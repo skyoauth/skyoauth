@@ -15,14 +15,13 @@
 // records; ffmpeg cuts the load lead-in and encodes. The player holds a pure
 // black screen for timing.js LEAD_IN_MS before its first frame (t0); the
 // renderer runs ffmpeg's blackdetect filter on the recording and starts the
-// mp4 at the end of the black interval nearest the page clock's estimate of
-// t0, so time 0 of the mp4 is t0 of the timeline and the VTT cues line up
-// (to about a frame of the 25 fps recording, as measured; see the README:
-// a measurement, not a guarantee). Every render logs the cut, the page
-// clock's estimate of t0 and their difference, and the cut must not be
-// later than that estimate by more than two recording frames, nor be
-// followed by more black (detectLeadIn); otherwise the render fails with
-// every number. During
+// mp4 at the end of its one black interval, so time 0 of the mp4 is t0 of
+// the timeline and the VTT cues line up (to about a frame of the 25 fps
+// recording, as measured; see the README: a measurement, not a guarantee).
+// Every render logs the cut, the page clock's estimate of t0 and their
+// difference. More than one black interval is ambiguous, and the cut must
+// not be later than that estimate by more than two recording frames
+// (detectLeadIn); otherwise the render fails with every number. During
 // the lead-in the player repaints a 4px corner square in two shades that
 // blackdetect counts as black, so the screencast keeps receiving black
 // frames (twice locally, before that repaint existed, a render found no
@@ -115,32 +114,35 @@ export const LEAD_IN_FILTER = 'blackdetect=d=0.01:pix_th=0.05:pic_th=0.98';
 // Finds the lead-in cut. `detect(filter)` runs blackdetect on the raw
 // recording and returns ffmpeg's stderr; `estimateMs` is the page-clock
 // estimate of t0 in the recording (an upper bound on it, to within
-// LEAD_IN_LATE_SLACK_MS). Takes the black interval whose end is nearest the
-// estimate. Returns { cutSeconds, black, deltaMs }, deltaMs the cut less
-// the estimate. Throws a RenderError with every number and every black
-// interval when no black interval is found, when the cut is later than
-// estimateMs + LEAD_IN_LATE_SLACK_MS, or when any black interval comes
-// after the cut: the player's frames are never black, so black after t0 is
-// a recording fault (frames that froze), whichever interval the cut took.
-// Such a cut is never used.
+// LEAD_IN_LATE_SLACK_MS). The recording must hold exactly one black
+// interval, the lead-in, and the cut is its end. Returns { cutSeconds,
+// black, deltaMs }, deltaMs the cut less the estimate. Throws a RenderError
+// with every number and every black interval when there is no black
+// interval; when there is more than one, as ambiguous (the player's frames
+// are never black, so the others are a start-up flash or frames that froze
+// or went blank, and which one ends at t0 cannot be told: a brief blackout
+// after t0 ending near the estimate looks like a lead-in); and when the cut
+// is later than estimateMs + LEAD_IN_LATE_SLACK_MS. Such a cut is never
+// used: a failed render is better than a misaligned video.
 export function detectLeadIn({ estimateMs, detect }) {
   const boundMs = estimateMs + LEAD_IN_LATE_SLACK_MS;
   const intervals = parseBlackIntervals(detect(LEAD_IN_FILTER));
   const numbers = `page-clock estimate ${Math.round(estimateMs)} ms, late bound ${Math.round(boundMs)} ms (estimate + ${LEAD_IN_LATE_SLACK_MS} ms, two ${RECORDING_FPS} fps frames)`;
   if (intervals.length === 0) throw new RenderError(`no black lead-in found in the recording: ${numbers}`);
-  const cutMsOf = (black) => Math.round(black.end * 1000);
-  const off = (black) => Math.abs(cutMsOf(black) - estimateMs);
-  const black = intervals.reduce((a, b) => (off(b) < off(a) ? b : a));
-  const deltaMs = Math.round(cutMsOf(black) - estimateMs);
-  const all = `black intervals ${intervals.map((i) => `${i.start.toFixed(3)}-${i.end.toFixed(3)} s`).join(', ')}`;
-  if (cutMsOf(black) > boundMs) {
-    throw new RenderError(`lead-in cut ${black.end.toFixed(3)} s is later than the page clock allows: ${numbers}, delta ${deltaMs} ms; ${all}`);
-  }
-  const after = intervals.filter((i) => i !== black && i.start >= black.end);
-  if (after.length > 0) {
+  const deltaOf = (i) => Math.round(Math.round(i.end * 1000) - estimateMs);
+  if (intervals.length > 1) {
     throw new RenderError(
-      `black after the lead-in cut ${black.end.toFixed(3)} s (the player's frames are never black: a frozen or blank recording), ` +
-        `first at ${after[0].start.toFixed(3)} s: ${numbers}, delta ${deltaMs} ms; ${all}`,
+      `lead-in cut is ambiguous: ${intervals.length} black intervals, and the player's frames are never black, so only one can be the lead-in ` +
+        `(the others are a start-up flash, or frames that froze or went blank): ${numbers}; black intervals ` +
+        intervals.map((i) => `${i.start.toFixed(3)}-${i.end.toFixed(3)} s (delta ${deltaOf(i)} ms)`).join(', '),
+    );
+  }
+  const [black] = intervals;
+  const deltaMs = deltaOf(black);
+  if (Math.round(black.end * 1000) > boundMs) {
+    throw new RenderError(
+      `lead-in cut ${black.end.toFixed(3)} s is later than the page clock allows: ${numbers}, delta ${deltaMs} ms; ` +
+        `black interval ${black.start.toFixed(3)}-${black.end.toFixed(3)} s`,
     );
   }
   return { cutSeconds: black.end, black, deltaMs };

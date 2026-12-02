@@ -129,9 +129,8 @@ The player holds a pure black screen for `LEAD_IN_MS` before its first frame
 first frame can come late, inside the lead-in, so it may hold less than
 `LEAD_IN_MS` of black: there is no minimum lead-in. The renderer runs
 ffmpeg's `blackdetect` on the raw recording once (any black frame counts; the
-player's own frames are never black) and starts the mp4 at the end of the
-black interval nearest the page clock's estimate of t0: time 0 of the mp4 is
-t0. In the measurements below the VTT cues lined up to about one frame of
+player's own frames are never black) and starts the mp4 at the end of its
+one black interval: time 0 of the mp4 is t0. In the measurements below the VTT cues lined up to about one frame of
 the 25 fps recording; that is what was measured, not a guarantee, and
 nothing in the render checks it to that precision.
 
@@ -153,22 +152,30 @@ and the player shows nothing but black from its load until t0, so the cut
 cannot be early. Every render logs `lead-in cut X s, page-clock estimate Y
 ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
 usually negative, by about the start-up time). A cut past the bound is never
-used: the render fails with the estimate, the bound, the delta and every
-black interval found. What it catches was seen under load: a
+used: the render fails with the estimate, the bound, the delta and the
+black interval. What it catches was seen under load: a
 recording whose frames froze for 4.4 s after t0 (black from 0.12 to 5.24 s,
 while the page clock put t0 near 0.9 s), which used to fail later with "the
 recording holds 20.5 s after t0" and now fails at the cut with the numbers.
 
-Black after the cut also fails the render, with the same numbers: since the
-player's frames are never black, any black interval that starts after the
-chosen one is a recording fault (frames that froze or went blank), even when
-the cut itself is within the bound. A start-up flash can make that happen:
-black ending at 0.04 s and at 5.24 s with the page clock at 905 ms puts the
-cut at 0.04 s, nearest the estimate, and would have left 5.1 s of black in
-the mp4. With 8 renders at once, 1 of 16 recordings showed the t0 frame and
-then 4.2 s of black (cut at 1.48 s, black again from 1.52 to 5.72 s) and
-passed before this check. Black before the chosen interval (a start-up
-flash) is ignored: the cut drops it.
+More than one black interval fails the render as ambiguous, with every
+interval, its delta, the estimate and the bound. The player's frames are
+never black, so only one interval can be the lead-in; the others are a
+start-up flash before it or frames that froze or went blank after t0, and
+the two cannot be told apart. Taking the interval nearest the estimate went
+wrong both ways: a recording whose player appeared at 0.640 s and then
+blacked out briefly to 0.960 s, with the page clock at 905 ms, was cut at
+0.960 s and showed the second caption 340 ms before its cue; and black
+ending at 0.040 s and at 5.240 s with the same page clock was cut at 0.040 s
+and left 5.1 s of black in the mp4. With 8 renders at once, 1 of 16
+recordings showed the t0 frame and then 4.2 s of black (black from 0.28 to
+1.48 s and again from 1.52 to 5.72 s); another 16 at the same load each
+had one black interval and passed.
+
+So a heavily loaded runner may fail renders, as ambiguous or past the late
+bound. That is deliberate: a failed render is better than a misaligned
+video. Rerun it on a quieter runner; `DEMO_KEEP_RAW` keeps the recording
+for a look.
 
 A cut a frame or two late is not caught by the bound; the quiet lead-in
 below is what keeps the cut on its frame, and the e2e test checks the
