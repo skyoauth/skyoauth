@@ -445,10 +445,14 @@ nothing fails.
 Limits and names, as built: the directory is looked up as given, with only
 trailing `/` and `/.` removed (a `..` is resolved by the file system, after
 any link before it); its own name is its last segment, or for `.` and `..`
-that of its real path. A manifest over 64 KiB is refused unread; a
+that of its real path as the OS resolves it (`a/link/..` is the parent of
+the link's target). A manifest over 64 KiB is refused unread, and no more
+than 64 KiB and one byte of it is ever read; a
 manifest, a journey line or a `--secret-file` too deeply nested to read is
 reported as such; at most 20 bad `journeys` entries, 20 listed journeys
-with no file and 20 unlisted entries are reported, then `... and N more`. In
+with no file and 20 bad directory entries (symlinks, nested directories,
+other non-regular files and unlisted entries, one count) are reported, then
+`... and N more`. In
 the joined stream a record over the byte cap keeps its step and its place
 in the windows. A file is read after an `lstat` and must be the same file
 (device and inode) once open; `O_NOFOLLOW` is added where Node has it (not
@@ -457,8 +461,10 @@ noticed). No name is echoed as given: a directory entry is printed only
 when it is `milestone.json` or a journey file name and matches no secret
 rule or value (else `<entry N>`), a journey id only when neither it nor its
 file name matches one (else its place, `journeys[2]`), a path argument that
-matches one is `<argument N>`, a printed path is joined as text and never
-normalized, and every printed name has its control and bidirectional
+matches one is `<argument N>` (also from `checkMilestone()` called
+directly), a secret's label (a `--secret-env` name, a `--secret-file` base
+name and key path) that matches one is `<secret N>`, a printed path is
+joined as text and never normalized, and every printed name has its control and bidirectional
 characters escaped (`<U+001B>`).
 
 **Accepted limit (the directory race):** the directory and its entries are

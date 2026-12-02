@@ -273,8 +273,9 @@ journey:
 options) checks, for each directory:
 
 1. the names: the directory is named the lower case of the milestone id, which matches `^M[1-5][ab]?$`; the
-   manifest is at most 64 KiB and has exactly the keys `milestone` and
-   `journeys` (each once), a non-empty list of journey ids of that
+   manifest is at most 64 KiB (no more than 64 KiB and one byte is ever
+   read, even from a file that grows while it is read) and has exactly the
+   keys `milestone` and `journeys` (each once), a non-empty list of journey ids of that
    milestone (`M1a-...`), each once; each listed journey has its file,
    named `<lower-case journey id>.jsonl`; the directory holds nothing else.
    Every entry is checked with `lstat`: a symlink (the directory itself,
@@ -340,7 +341,15 @@ given:
   text, never normalized (a `..` is printed as given), and a whole path
   that matches a secret value is printed with the entry's place instead;
 - a path argument (of `check` or `check-milestone`) that matches a secret
-  rule or value is `<argument N>`;
+  rule or value is `<argument N>`; `checkMilestone()` called directly names
+  its directory the same way by default (`argumentLabel`, shared with the
+  CLI), in its problems and in the note that the joined checks were skipped;
+- a secret's label in a message (`the value of DEMO_PW`, `the value of
+  recovery.test-key.json keys[0].seed`: a `--secret-env` name, or a
+  `--secret-file` base name and JSON key path) that matches a secret rule or
+  any configured value, its own included, is `<secret N>` instead, N its
+  place among the configured secrets (the `--secret-env` ones first, then
+  each `--secret-file` in order);
 - every other name printed (paths, `--secret-file` paths and labels,
   `--secret-env` names) has its control and bidirectional characters and
   line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
@@ -348,9 +357,12 @@ given:
 
 A manifest, a journey line or a `--secret-file` too deeply nested to read
 is reported as such (the last one as a usage error). At most 20 bad entries
-of `journeys`, 20 listed journeys with no file and 20 entries that are not
-listed (or, without a manifest, not a journey file) are reported one by
-one, then `... and N more`. With a bad manifest every
+of `journeys`, 20 listed journeys with no file and 20 bad directory entries
+are reported one by one, then `... and N more`. The bad directory entries
+share one count: symlinks, nested directories, other non-regular files,
+entries that cannot be read, and entries that are not listed (or, without a
+manifest, not a journey file); the last line names unlisted entries when
+only they were left out, else all of these kinds. With a bad manifest every
 `.jsonl` file of the directory is still checked alone, the joined checks
 are skipped (said on stderr), and the command goes on to the next
 directory. Exit 1 when anything failed, 2 on a usage error, including no
@@ -360,7 +372,9 @@ The directory is looked up as given: only trailing `/` and `/.` are
 removed (so `m1a/` and `m1a/.` still see a symlinked `m1a`), and a `..` is
 left to the file system, which resolves it after any link before it, as
 `ls` would. Its own name is the last segment, or for `.` and `..` the last
-segment of its real path (`check-milestone .` works inside it). Only the
+segment of its real path as the OS resolves it (`realpath(3)`, so
+`a/link/..` is the parent of the link's target, not `a`;
+`check-milestone .` works inside it). Only the
 directory itself and its entries are checked for links, not the
 directories above it, and only once: a directory replaced by a link after
 that check is not noticed (an accepted limit, section 6.3 of the proposal).
