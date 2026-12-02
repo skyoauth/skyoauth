@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { MAX_CHAPTER_CHARS, MAX_MANIFEST_BYTES, MAX_RECORD_BYTES, MAX_REPORTED_ENTRIES, checkMilestone, joinJourneys, main, parseManifest, printableName, readNoFollow, secretsFromFile, validateTranscript } from './transcript.mjs';
+import { MAX_CHAPTER_CHARS, MAX_MANIFEST_BYTES, MAX_RECORD_BYTES, MAX_REPORTED_ENTRIES, checkMilestone, joinJourneys, jsonErrorOffset, main, parseManifest, printableName, readNoFollow, scanJson, secretsFromFile, validateTranscript } from './transcript.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'transcript.mjs');
@@ -485,17 +485,17 @@ const RLO = String.fromCharCode(0x202e);
 const cliRun = (args, { env = {}, cwd } = {}) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', cwd, env: { PATH: process.env.PATH, ...env } });
 
 // An output record of exactly `bytes` bytes as a line of a journey file at
-// `step`: lines of 100 characters, the last one padded (at most 120).
-function outputOfBytes(step, bytes) {
+// `step`: lines of 100 `ch` characters, the last one padded (at most 120).
+function outputOfBytes(step, bytes, ch = 'y') {
   const size = (t) => Buffer.byteLength(line(step, 'output', t));
-  let text = 'y';
+  let text = ch;
   let last = 1;
   while (size(text) < bytes) {
     if (last >= 100 && bytes - size(text) >= 3) {
-      text += `${LF}y`;
+      text += `${LF}${ch}`;
       last = 1;
     } else {
-      text += 'y';
+      text += ch;
       last++;
     }
   }
@@ -657,8 +657,13 @@ describe('names in messages (lead item 7, review finding a)', () => {
     assert.ok(!(r.stdout + r.stderr).includes(name), r.stderr);
     const listedMissing = milestone({ 'm1a-2.jsonl': null });
     const l = cliRun(['check-milestone', '--secret-env', 'S', listedMissing], { env: { S: 'm1a-2.jsonl' } });
-    assert.ok(l.stderr.includes(`${listedMissing}/<listed file 2>: missing: milestone.json lists M1a-2`), l.stderr);
+    assert.ok(l.stderr.includes(`${listedMissing}/<listed file 2>: missing: milestone.json lists journeys[1]`), l.stderr);
     assert.ok(!l.stderr.includes('m1a-2.jsonl'), l.stderr);
+    // A journey file whose name matches: never in a window message either.
+    const across = milestone({ 'm1a-1.jsonl': journey('M1a-1: SAMPLE first', ['output', `token ${JWT.slice(0, 33)}`]), 'm1a-2.jsonl': journey('M1a-2: SAMPLE second', ['output', JWT.slice(33)]) });
+    const w = cliRun(['check-milestone', '--secret-env', 'S', across], { env: { S: 'm1a-2.jsonl' } });
+    assert.ok(w.stderr.includes(`${across}/<entry 2>:2: JWT-shaped string across the records on m1a-1.jsonl:2 - <entry 2>:2 (chapters removed)`), w.stderr);
+    assert.ok(!w.stderr.includes('m1a-2.jsonl'), w.stderr);
     const SECRET = 'path-secret-55555';
     const root = join(TMP, SECRET);
     mkdirSync(root);
@@ -758,5 +763,198 @@ describe('the directory\'s own name (review finding d)', () => {
       assert.equal(r.status, 1, arg);
       assert.match(r.stderr, /a symlink: a milestone directory must be a directory, not a link to one/, arg);
     }
+  });
+});
+
+describe('journey ids in messages (round 3, lead item 1)', () => {
+  const PIN = '98765432';
+  const D100 = '1'.repeat(100);
+  const D110 = '2'.repeat(110);
+  const manifest = (...journeys) => JSON.stringify({ milestone: 'M1a', journeys });
+  const run = (dir, env = {}) => cliRun(['check-milestone', ...(env.PIN ? ['--secret-env', 'PIN'] : []), dir], { env });
+  const leaks = (r, ...values) => values.filter((v) => (r.stdout + r.stderr).includes(v));
+
+  it('leaves out an id that matches a --secret-env value, by its place in the list', () => {
+    const bad = run(milestone({ 'milestone.json': manifest('M1a-1', 'M1a-2', `M1a-${PIN}`, `M1a-${PIN}`, `M1b-${PIN}`, 'M1b-7') }), { PIN });
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /milestone\.json: journeys\[3\] repeats journeys\[2\]: each journey is listed once\n/);
+    assert.match(bad.stderr, /milestone\.json: journeys\[4\] is not a journey of M1a: its id must start with M1a-\n/);
+    // An id that matches nothing is still printed.
+    assert.match(bad.stderr, /milestone\.json: journeys\[5\] \(M1b-7\) is not a journey of M1a/);
+    const missing = milestone({ 'milestone.json': manifest('M1a-1', 'M1a-2', `M1a-${PIN}`, 'M1a-4') });
+    const m = run(missing, { PIN });
+    assert.ok(m.stderr.includes(`${missing}/<listed file 3>: missing: milestone.json lists journeys[2]\n`), m.stderr);
+    assert.ok(m.stderr.includes(`${missing}/m1a-4.jsonl: missing: milestone.json lists M1a-4\n`), m.stderr);
+    for (const r of [bad, m]) assert.deepEqual(leaks(r, PIN), [], r.stderr);
+  });
+
+  it('leaves out a 100-digit and a 110-digit id (a hex run of 96 or more)', () => {
+    const bad = run(milestone({ 'milestone.json': manifest('M1a-1', 'M1a-2', `M1a-${D100}`, `M1a-${D100}`, `M1b-${D110}`) }));
+    assert.match(bad.stderr, /journeys\[3\] repeats journeys\[2\]/);
+    assert.match(bad.stderr, /journeys\[4\] is not a journey of M1a/);
+    const missing = milestone({ 'milestone.json': manifest('M1a-1', 'M1a-2', `M1a-${D100}`, `M1a-${D110}`) });
+    const m = run(missing);
+    assert.ok(m.stderr.includes(`${missing}/<listed file 3>: missing: milestone.json lists journeys[2]\n`), m.stderr);
+    assert.ok(m.stderr.includes(`${missing}/<listed file 4>: missing: milestone.json lists journeys[3]\n`), m.stderr);
+    for (const r of [bad, m]) assert.deepEqual(leaks(r, D100.slice(0, 20), D110.slice(0, 20)), [], r.stderr);
+  });
+
+  it('leaves out the ids of an over-long chapter, or of a chapter or a file name that matches a secret value', () => {
+    const hidden = "m1a-1.jsonl:1: the chapter names another journey than this file's (the ids are not shown: one matches a secret rule or value)";
+    const long = milestone({ 'm1a-1.jsonl': journey(`M1a-${D110}: t`) });
+    const p = problemsOf(long);
+    assert.ok(p.includes(hidden), p.join('\n'));
+    assert.ok(p.includes('m1a-1.jsonl:1: a chapter is at most 80 characters (code points), this one is 117'), p.join('\n'));
+    const l = run(long);
+    assert.deepEqual(leaks(l, D110.slice(0, 20)), [], l.stderr);
+    // The chapter's id matches the secret value.
+    const pinned = milestone({ 'm1a-1.jsonl': journey(`M1a-${PIN}: t`) });
+    assert.ok(problemsOf(pinned, { secrets: new Map([['PIN', PIN]]) }).includes(hidden));
+    assert.deepEqual(leaks(run(pinned, { PIN }), PIN), []);
+    // The file's id matches it: the file is listed, its chapter names another.
+    const named = milestone({ 'milestone.json': manifest('M1a-1', `M1a-${PIN}`), 'm1a-2.jsonl': null, [`m1a-${PIN}.jsonl`]: journey('M1a-2: t') });
+    const n = checkMilestone(named, { secrets: new Map([['PIN', PIN]]) });
+    assert.ok(n.problems.some((x) => x.message === hidden.slice('m1a-1.jsonl:1: '.length)), JSON.stringify(n.problems));
+    assert.deepEqual(leaks(run(named, { PIN }), PIN), []);
+    // A value that matches the id but not its lower-case file name.
+    const upper = milestone({ 'milestone.json': manifest('M1a-1', 'M1a-2', 'M1a-2345') });
+    const u = cliRun(['check-milestone', '--secret-env', 'S', upper], { env: { S: 'M1a-2345' } });
+    assert.ok(u.stderr.includes('missing: milestone.json lists journeys[2]\n'), u.stderr);
+    assert.ok(!u.stderr.includes('M1a-2345'), u.stderr);
+    // Without a secret, the ids are printed.
+    assert.deepEqual(problemsOf(milestone({ 'm1a-1.jsonl': journey('M1a-3: t') })), ["m1a-1.jsonl:1: the chapter names journey M1a-3, not this file's M1a-1"]);
+  });
+});
+
+describe('printed paths are built as text (round 3, lead item 2)', () => {
+  it('a `..` in the argument is printed as given, never collapsed into a secret value', () => {
+    const root = join(TMP, 'dotdot-print');
+    mkdirSync(join(root, 'zz9q', 'x'), { recursive: true });
+    cpSync(SAMPLE_M1A, join(root, 'zz9q', 'm1a'), { recursive: true });
+    writeFileSync(join(root, 'zz9q', 'm1a', 'm1a-2.jsonl'), journey('M1a-2: SAMPLE', ['output', 'Bearer abc123']));
+    const r = cliRun(['check-milestone', '--secret-env', 'S', 'zz9q/x/../m1a'], { cwd: root, env: { S: 'zz9q/m1a' } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes('zz9q/x/../m1a/m1a-2.jsonl:2: Bearer credential in "text"'), r.stderr);
+    assert.ok(!(r.stdout + r.stderr).includes('zz9q/m1a'), r.stderr);
+  });
+
+  it('a printed path that matches a secret value across the separator shows the entry by its place', () => {
+    const dir = milestone({ 'm1a-2.jsonl': journey('M1a-2: SAMPLE', ['output', 'Bearer abc123']) });
+    const r = cliRun(['check-milestone', '--secret-env', 'S', dir], { env: { S: 'm1a/m1a-2.jsonl' } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${dir}/<entry 2>:2: Bearer credential in "text"`), r.stderr);
+    assert.ok(!(r.stdout + r.stderr).includes('m1a/m1a-2.jsonl'), r.stderr);
+  });
+});
+
+describe('an over-cap record keeps its place in the joined stream (round 3, lead item 3)', () => {
+  it('no follow-on step or window message after it', () => {
+    const [a, b] = [JWT.slice(0, 33), JWT.slice(33)];
+    const dir = milestone({
+      'm1a-1.jsonl': journey('M1a-1: SAMPLE first', ...Array.from({ length: 11 }, (_, i) => ['caption', `SAMPLE ${i}`])),
+      // Commas: no secret rule's run continues through the big record.
+      'm1a-2.jsonl': `${line(0, 'chapter', `M1a-2: SAMPLE ${a}`)}\n${outputOfBytes(1, MAX_RECORD_BYTES, ',')}\n${line(2, 'caption', b)}\n`,
+    });
+    for (const f of ['m1a-1.jsonl', 'm1a-2.jsonl']) assert.deepEqual(validateTranscript(readFileSync(join(dir, f))).errors, [], f);
+    assert.deepEqual(problemsOf(dir), [`m1a-2.jsonl:2: record longer than ${MAX_RECORD_BYTES} bytes (in the joined milestone stream, as step 13)`]);
+  });
+
+  it('the kept record is never a valid record', () => {
+    const stream = `${line(0, 'chapter', 'M1a-1: t')}\n${outputOfBytes(1, MAX_RECORD_BYTES + 1)}\n${line(2, 'caption', 'd')}\n`;
+    const r = validateTranscript(Buffer.from(stream), { milestone: true, keepOverCap: true });
+    assert.deepEqual(r.errors, [{ line: 2, message: `record longer than ${MAX_RECORD_BYTES} bytes` }]);
+    assert.deepEqual(r.records.map((x) => x.step), [0, 2]);
+  });
+
+  it('a single file still skips an over-cap line (its text is not read)', () => {
+    const big = `${line(0, 'caption', 'c')}\n${outputOfBytes(1, MAX_RECORD_BYTES + 1)}\n${line(2, 'caption', 'd')}\n`;
+    assert.deepEqual(errorsOf(big), [
+      { line: 2, message: `record longer than ${MAX_RECORD_BYTES} bytes` },
+      { line: 3, message: '"step" must be 1 (steps count from 0 with no gap)' },
+    ]);
+  });
+});
+
+describe('deep nesting never stops the check (round 3, lead item 4)', () => {
+  const deepLine = '['.repeat(16000);
+
+  it('a journey line too deeply nested to locate its error is reported, and later directories are checked', () => {
+    assert.equal(jsonErrorOffset(deepLine), null);
+    assert.equal(jsonErrorOffset('[1,'), 3);
+    const dir = milestone({ 'm1a-2.jsonl': `${readFileSync(join(SAMPLE_M1A, 'm1a-2.jsonl'), 'utf8')}${deepLine}\n` });
+    const last = sampleLines('m1a-2.jsonl').length + 1;
+    assert.deepEqual(problemsOf(dir), [`m1a-2.jsonl:${last}: not JSON (nested too deeply to find the error)`]);
+    const r = cliRun(['check-milestone', dir, SAMPLE_M1A]);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stdout, /2 director\(ies\), 4 journey file\(s\), \d+ valid record\(s\), 1 director\(ies\) with errors/);
+  });
+
+  it('a deeply nested field of an otherwise readable record is refused, not serialized', () => {
+    const deep = `${'['.repeat(8000)}${']'.repeat(8000)}`;
+    assert.deepEqual(errorsOf(`{"step":0,"type":"caption","text":"x","allow":${deep}}\n`), [{ line: 1, message: '"allow" must be one of hex-across-lines' }]);
+  });
+
+  it('a --secret-file too deeply nested to read is a usage error', () => {
+    const deepFile = join(TMP, 'deep-secret.json');
+    writeFileSync(deepFile, `{"seed":"abcdefghij","x":${'['.repeat(20000)}}`);
+    const r = cliRun(['check', '--secret-file', deepFile, SAMPLE]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /deep-secret\.json: too deeply nested to read/);
+    // Readable by scanJson, but too deep for the walk over its keys.
+    const walkFile = join(TMP, 'deep-walk.json');
+    const deep = `${'['.repeat(4000)}${']'.repeat(4000)}`;
+    assert.doesNotThrow(() => scanJson(deep));
+    writeFileSync(walkFile, `{"x":${deep},"seed":"abcdefghij"}`);
+    assert.throws(() => secretsFromFile(walkFile), (e) => /deep-walk\.json: too deeply nested to read$/.test(e.message));
+  });
+});
+
+describe('unlisted entries are capped (round 3, lead item 5)', () => {
+  const extra = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`x${String(i).padStart(2, '0')}.txt`, 'x']));
+
+  it(`reports at most ${MAX_REPORTED_ENTRIES} entries not listed, then how many more`, () => {
+    const count = (p, what) => p.filter((x) => x.endsWith(what)).length;
+    const listed = ': not listed in milestone.json: a milestone directory holds only its manifest and the files of the journeys it lists';
+    const exact = problemsOf(milestone(extra(MAX_REPORTED_ENTRIES)));
+    assert.equal(count(exact, listed), MAX_REPORTED_ENTRIES);
+    assert.equal(exact.length, MAX_REPORTED_ENTRIES);
+    const dir = milestone(extra(MAX_REPORTED_ENTRIES + 5));
+    const more = problemsOf(dir);
+    assert.equal(count(more, listed), MAX_REPORTED_ENTRIES);
+    assert.equal(more.at(-1), `${dir}: ... and 5 more entries not listed in milestone.json`);
+    assert.equal(more.length, MAX_REPORTED_ENTRIES + 1);
+  });
+
+  it('the same without a manifest', () => {
+    const dir = milestone({ 'milestone.json': null, ...extra(MAX_REPORTED_ENTRIES + 3) });
+    const p = problemsOf(dir);
+    assert.equal(p.filter((x) => x.endsWith(': neither milestone.json nor a journey file (<lower-case journey id>.jsonl)')).length, MAX_REPORTED_ENTRIES);
+    assert.ok(p.includes(`${dir}: ... and 3 more entries that are neither milestone.json nor a journey file`), p.join('\n'));
+  });
+});
+
+describe('the directory is looked up as given (round 3, review finding a)', () => {
+  it('a `..` after a symlink is resolved by the file system, not lexically', () => {
+    const root = join(TMP, 'dotdot-lookup');
+    mkdirSync(join(root, 'real', 'sub'), { recursive: true });
+    mkdirSync(join(root, 'a'));
+    cpSync(SAMPLE_M1A, join(root, 'real', 'm1a'), { recursive: true });
+    symlinkSync(join(root, 'real', 'sub'), join(root, 'a', 'link'));
+    // The lexical reading, a/m1a, is a different directory, whose m1a-2
+    // fails.
+    cpSync(SAMPLE_M1A, join(root, 'a', 'm1a'), { recursive: true });
+    writeFileSync(join(root, 'a', 'm1a', 'm1a-2.jsonl'), journey('M1a-2: SAMPLE', ['output', 'Bearer abc123']));
+    const r = cliRun(['check-milestone', 'a/link/../m1a'], { cwd: root });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(cliRun(['check-milestone', 'a/m1a'], { cwd: root }).status, 1);
+  });
+
+  it('`..` names the directory by its real name', () => {
+    const dir = milestone();
+    mkdirSync(join(dir, 'zz'));
+    const r = cliRun(['check-milestone', '..'], { cwd: join(dir, 'zz') });
+    assert.equal(r.status, 1);
+    // Only the nested directory: the name check passed.
+    assert.equal(r.stderr, '../<entry 4>: a nested directory: a milestone directory holds only milestone.json and its journey files\n');
   });
 });

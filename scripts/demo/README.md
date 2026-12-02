@@ -155,7 +155,43 @@ recording reports that nothing was kept. `demo.yml` sets it and, when a step fai
 recordings as `demo-raw-recordings-N` (3 days). `render.e2e.test.mjs` checks that frame 0 is the player
 and that the caption bar changes at each cue boundary and not before;
 `vtt.test.mjs` runs the player's own script on a virtual clock and checks
-that each caption appears exactly at its cue's start.
+that each caption appears exactly at its cue's start, and that each title
+card (below) clears the terminal and the caption bar for exactly its step.
+
+### Chapters, the title card and the opening lead-in
+
+The player and the timing model know the `chapter` record of section 6.1
+of the proposal, `{"step":N,"type":"chapter","text":"M1a-2: <title>"}`
+(the checker knows it too: see "Chapters and milestone directories"
+below):
+
+- **Title card.** At a chapter's start the player clears the terminal and
+  the caption bar and shows the title, centred, until the chapter's step
+  ends. Its duration is the caption rule applied to the title (1200 ms plus
+  40 ms a code point), at least 1200 ms (`TITLE_CARD_MIN_MS`) and at most
+  3000 ms (`TITLE_CARD_MAX_MS`). After the card the terminal starts empty
+  and the caption bar stays empty until the next caption record.
+- **Captions track.** A chapter is not a caption and has no cue in
+  `<name>.vtt`. A caption's cue ends at the next caption's start or the
+  next chapter's start, whichever comes first (the last one at the end of
+  the video), which is when the player replaces or empties the bar.
+- **Chapters track** (`toChaptersVtt` in `vtt.mjs`, `timing.chapterCues`):
+  one cue per chapter, ids `chapter-<n>` (1-based, stream order), texts
+  escaped like captions, contiguous from 0 to the end of the video: chapter
+  1 starts at 0, every later one at its chapter record's start, and each
+  ends where the next starts. Without a chapter it is the `WEBVTT` header
+  alone.
+- **Opening lead-in.** A caption record with no `step`, allowed only as
+  the first record, lasts `OPENING_MS` (3000 ms) whatever its text: every
+  later time moves by `OPENING_MS` and no step changes (the typing speed
+  still follows each record's own step). Its captions cue has the id
+  `opening` and always ends at `OPENING_MS`, its own step's end: a step-0
+  caption or chapter replaces or empties the bar at that instant, and
+  before any other step 0 (output, a command or a note) the player
+  empties the bar itself, so the commit is never shown past the lead-in.
+  It is not `LEAD_IN_MS`, the black screen before t0 that the renderer
+  cuts: the opening is inside the timeline, from t0. Any other record
+  without a step is refused.
 
 ## Chapters and milestone directories
 
@@ -178,8 +214,7 @@ journey:
 `check-milestone <dir>...` (the same `--secret-env` and `--secret-file`
 options) checks, for each directory:
 
-1. the names: the directory (resolved, so `.` and `m1a/` work) is named
-   the lower case of the milestone id, which matches `^M[1-5][ab]?$`; the
+1. the names: the directory is named the lower case of the milestone id, which matches `^M[1-5][ab]?$`; the
    manifest is at most 64 KiB and has exactly the keys `milestone` and
    `journeys` (each once), a non-empty list of journey ids of that
    milestone (`M1a-...`), each once; each listed journey has its file,
@@ -189,8 +224,12 @@ options) checks, for each directory:
    no symlink is followed. A file is read only after an `lstat` and must be
    the same file (device and inode) once open; where Node has `O_NOFOLLOW`
    (Linux, macOS) the open also refuses a link. Windows has no
-   `O_NOFOLLOW` in Node, so there the `lstat` and the device and inode
-   comparison are the whole guard (not run on Windows);
+   `O_NOFOLLOW` in Node: there the guarantee is only that the file read is
+   the regular file that `lstat` saw at that path. A link put in its place
+   between the `lstat` and the open that leads to that same file is
+   followed without notice (what is read is still that file), and where a
+   file system reports no usable inode the comparison proves less;
+   none of this was run on Windows;
 2. each journey file alone, with every rule, plus its chapter as the first
    record, at step 0, naming the file's journey;
 3. the joined stream, the journeys in manifest order, each step renumbered
@@ -198,8 +237,9 @@ options) checks, for each directory:
    every journey file is valid, that stream is serialized and checked in
    milestone mode with every rule, so a record that renumbering pushes
    over the 16 KiB cap is refused (`record longer than 16384 bytes (in the
-   joined milestone stream, as step 13)`); each error is mapped back to its
-   file and line. When a file has errors, only the pairs across each
+   joined milestone stream, as step 13)`) and still keeps its step and its
+   place in the windows, so it causes no follow-on error; each error is
+   mapped back to its file and line. When a file has errors, only the pairs across each
    journey boundary (the last record of one journey and the next one's
    chapter) are checked, over every parsed record of every file, the ones
    with errors included;
@@ -234,6 +274,13 @@ given:
   value; any other entry is `<entry N>` (its place in the sorted listing),
   and a listed journey's missing file that matches a secret value is
   `<listed file N>`;
+- a journey id (in a manifest message, a missing file's message or a
+  chapter's) is printed only when neither it nor its file name matches a
+  secret rule or value (a 100-digit id is a hex run); else the message
+  names its place, `journeys[2]`, or leaves the ids out;
+- a printed path is the printed directory and the printed name joined as
+  text, never normalized (a `..` is printed as given), and a whole path
+  that matches a secret value is printed with the entry's place instead;
 - a path argument (of `check` or `check-milestone`) that matches a secret
   rule or value is `<argument N>`;
 - every other name printed (paths, `--secret-file` paths and labels,
@@ -241,13 +288,27 @@ given:
   line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
   rewrite a line or fake another message.
 
-A manifest that is too deeply nested to read is reported as such. At most
-20 bad entries of `journeys`, and at most 20 listed journeys with no file,
-are reported one by one, then `... and N more`. With a bad manifest every
+A manifest, a journey line or a `--secret-file` too deeply nested to read
+is reported as such (the last one as a usage error). At most 20 bad entries
+of `journeys`, 20 listed journeys with no file and 20 entries that are not
+listed (or, without a manifest, not a journey file) are reported one by
+one, then `... and N more`. With a bad manifest every
 `.jsonl` file of the directory is still checked alone, the joined checks
 are skipped (said on stderr), and the command goes on to the next
 directory. Exit 1 when anything failed, 2 on a usage error, including no
 directory at all, so a glob that matched nothing fails.
+
+The directory is looked up as given: only trailing `/` and `/.` are
+removed (so `m1a/` and `m1a/.` still see a symlinked `m1a`), and a `..` is
+left to the file system, which resolves it after any link before it, as
+`ls` would. Its own name is the last segment, or for `.` and `..` the last
+segment of its real path (`check-milestone .` works inside it). Only the
+directory itself and its entries are checked for links, not the
+directories above it, and only once: a directory replaced by a link after
+that check is not noticed (an accepted limit, section 6.3 of the proposal).
+
+The tests assume POSIX paths (`/` separators) and symlinks; they run on
+Linux only.
 
 `validateTranscript(bytes, { milestone: true })` is the milestone mode for
 a joined stream: it opens with a chapter at step 0 and allows a chapter at
@@ -255,13 +316,15 @@ a later step; `check` never uses it.
 
 Not built yet (section 6 of
 [the proposal](../../docs/proposals/demo-walkthroughs.md#6-chapters-and-one-video-per-milestone-design-not-built)):
-the title card in the player and the chapter timing, the chapters VTT, the
-milestone render (`render.mjs --milestone`, `--commit`), and the CI steps
-that run `check-milestone`. Until the player knows the `chapter` type,
-`render.mjs` refuses a transcript that holds one (the timing model throws
-on the unknown type). The sample milestone is invented but its id is
-`M1a`: it is rendered only by the e2e test, never into a published
-directory.
+the milestone render (`render.mjs --milestone`, `--commit`, which writes the
+opening caption and the chapters VTT, and the mp4 chapters), staged
+publication with one merged `SHA256SUMS`, and the CI steps that run
+`check-milestone`. `render.mjs` renders single transcripts only: after the
+transcript check, its `refuseChapters` guard refuses a transcript that
+holds a `chapter` record, before any tool runs; it writes no chapters VTT
+and no opening. The sample milestone is invented but its id is `M1a`: it is
+never rendered into a published directory (once the milestone render
+exists, only its e2e test renders it).
 
 ## Never committed
 

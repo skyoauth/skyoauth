@@ -328,10 +328,11 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
 ## 6. Chapters and one video per milestone (design, not built)
 
 **Lead pick** (the lead's design and rulings; written down here for review
-before any code). Built: item 1 of 6.11, the checker (the `chapter` record,
-the milestone mode, `check-milestone` and the sample milestone; see
-`scripts/demo/README.md`). Not built: the rest, which is the specification
-of the implementation PRs 2 to 4 of 6.11. The checks of
+before any code). Built: items 1 and 2 of 6.11, the checker (the `chapter`
+record, the milestone mode, `check-milestone` and the sample milestone) and
+the timing, player and VTT side (the title card, the chapters VTT,
+`OPENING_MS`); see `scripts/demo/README.md`. Not built: the rest, which is
+the specification of the implementation PRs 3 and 4 of 6.11. The checks of
 `scripts/demo/transcript.mjs` stay as they are; this section adds to them.
 
 **6.1 The `chapter` record.** A fifth record type,
@@ -441,17 +442,32 @@ directory. Exit status 1 when anything failed. With no directory at all it
 is a usage error (exit 2), like `check` with no file, so a glob that matched
 nothing fails.
 
-Limits and names, as built: the directory's own name is taken from the
-resolved path (`.` and `m1a/` work). A manifest over 64 KiB is refused
-unread; one too deeply nested to read is reported as such; at most 20 bad
-`journeys` entries and 20 listed journeys with no file are reported, then
-`... and N more`. A file is read after an `lstat` and must be the same file
+Limits and names, as built: the directory is looked up as given, with only
+trailing `/` and `/.` removed (a `..` is resolved by the file system, after
+any link before it); its own name is its last segment, or for `.` and `..`
+that of its real path. A manifest over 64 KiB is refused unread; a
+manifest, a journey line or a `--secret-file` too deeply nested to read is
+reported as such; at most 20 bad `journeys` entries, 20 listed journeys
+with no file and 20 unlisted entries are reported, then `... and N more`. In
+the joined stream a record over the byte cap keeps its step and its place
+in the windows. A file is read after an `lstat` and must be the same file
 (device and inode) once open; `O_NOFOLLOW` is added where Node has it (not
-on Windows). No name is echoed as given: a directory entry is printed only
+on Windows, where a link swapped in that leads to the same file is not
+noticed). No name is echoed as given: a directory entry is printed only
 when it is `milestone.json` or a journey file name and matches no secret
-rule or value (else `<entry N>`), a path argument that matches one is
-`<argument N>`, and every printed name has its control and bidirectional
+rule or value (else `<entry N>`), a journey id only when neither it nor its
+file name matches one (else its place, `journeys[2]`), a path argument that
+matches one is `<argument N>`, a printed path is joined as text and never
+normalized, and every printed name has its control and bidirectional
 characters escaped (`<U+001B>`).
+
+**Accepted limit (the directory race):** the directory and its entries are
+checked for links once, with `lstat`, and the entries are then read
+through the directory's path. A directory (or a directory above it)
+replaced by a link after that check is not noticed, so the files read could
+be another directory's. The checker runs on a CI checkout that nothing else
+writes to during the check; a guard would need directory file descriptors
+(`openat`), which Node does not offer.
 
 **6.4 Timing and the opening commit caption.** The milestone video plays
 the joined stream: every time comes from `timing.buildTimeline(joined
@@ -500,7 +516,9 @@ M1a-1: Bootstrap the operator
 ```
 
 The captions VTT keeps its format (`step-<joined step>` ids), plus an
-`opening` cue for the lead-in when there is one.
+`opening` cue for the lead-in when there is one. That cue always ends at
+`OPENING_MS`, the end of the lead-in: when step 0 is neither a caption nor
+a chapter, the player empties the caption bar there.
 
 **6.5 Outputs, chapters in the mp4, staged publication.**
 `render.mjs --milestone <dir>... [--commit <sha>] --out <dir>` writes per
