@@ -19,6 +19,7 @@ import {
   RECORDING_FRAME_MS,
   RenderError,
   TERMINAL_MAX_GREY,
+  TERMINAL_MIN_GREY,
   TERMINAL_ROWS,
   TITLE_BAR_MIN_GREY,
   TITLE_BAR_ROWS,
@@ -157,9 +158,18 @@ function greyFrame({ titleBar, terminal, caption = terminal, text = false }) {
 }
 const PLAYER = greyFrame({ titleBar: 213, terminal: 27, caption: 14, text: true });
 const BLANK_WHITE = Buffer.alloc(WIDTH * HEIGHT, 255);
+const BLACK = Buffer.alloc(WIDTH * HEIGHT, 0);
+
+// A recording as frameAt() sees it: `spans` are [untilSeconds, frame] in
+// order, each frame shown until its time (the last one until Infinity).
+const recording =
+  (...spans) =>
+  (seconds) =>
+    spans.find(([until]) => seconds < until)[1];
 
 // A detect() that answers its one call with `answer`, and a frameAt() that
-// answers with `frame`; both record their calls.
+// answers with `frame` (a frame, or a function of the time); both record
+// their calls.
 function scripted(answer, frame = PLAYER) {
   const filters = [];
   const seeks = [];
@@ -170,8 +180,7 @@ function scripted(answer, frame = PLAYER) {
   };
   const frameAt = (seconds) => {
     seeks.push(seconds);
-    assert.equal(seeks.length, 1, 'frameAt() called more than once');
-    return frame;
+    return typeof frame === 'function' ? frame(seconds) : frame;
   };
   return { detect, frameAt, filters, seeks };
 }
@@ -326,7 +335,10 @@ describe('the frame at the lead-in cut must show the player', () => {
   });
 
   it('refuses a black or dark frame with no title bar: no light title bar', () => {
-    assert.deepEqual(checkPlayerFrame(Buffer.alloc(WIDTH * HEIGHT, 0)).problems, ['no light title bar (rows 0-35 mean grey 0.0, at least 150 needed)']);
+    assert.deepEqual(checkPlayerFrame(BLACK).problems, [
+      'no light title bar (rows 0-35 mean grey 0.0, at least 150 needed)',
+      'no terminal background (rows 36-607 mean grey 0.0, at least 10 needed)',
+    ]);
     // The player's dark terminal and caption bar with no title bar above.
     assert.deepEqual(checkPlayerFrame(greyFrame({ titleBar: 27, terminal: 27, caption: 14, text: true })).problems.length, 1);
     assert.match(checkPlayerFrame(greyFrame({ titleBar: 27, terminal: 27, caption: 14 })).problems[0], /^no light title bar /);
@@ -343,12 +355,24 @@ describe('the frame at the lead-in cut must show the player', () => {
     assert.deepEqual(checkPlayerFrame(Buffer.alloc(640 * 360, 0)).problems, ['no 1280x720 frame (230400 bytes of grey)']);
   });
 
-  it('the thresholds are inclusive: title bar at least 150, terminal at most 100', () => {
+  it('refuses a light strip over black: the terminal must be the player\'s dark grey, not black', () => {
+    // A light title bar over a pure black terminal (and caption bar).
+    assert.deepEqual(checkPlayerFrame(greyFrame({ titleBar: 213, terminal: 0, caption: 0 })).problems, [
+      'no terminal background (rows 36-607 mean grey 0.0, at least 10 needed)',
+    ]);
+    // The same with the player's text on it: still too dark.
+    assert.match(checkPlayerFrame(greyFrame({ titleBar: 213, terminal: 0, caption: 0, text: true })).problems.join(), /^no terminal background \(rows 36-607 mean grey [0-9]\.\d, at least 10 needed\)$/);
+  });
+
+  it('the thresholds are inclusive: title bar at least 150, terminal 10 to 100', () => {
     assert.equal(TITLE_BAR_MIN_GREY, 150);
+    assert.equal(TERMINAL_MIN_GREY, 10);
     assert.equal(TERMINAL_MAX_GREY, 100);
     assert.deepEqual(checkPlayerFrame(greyFrame({ titleBar: 150, terminal: 100 })).problems, []);
+    assert.deepEqual(checkPlayerFrame(greyFrame({ titleBar: 150, terminal: 10 })).problems, []);
     assert.match(checkPlayerFrame(greyFrame({ titleBar: 149, terminal: 100 })).problems.join(), /^no light title bar /);
     assert.match(checkPlayerFrame(greyFrame({ titleBar: 150, terminal: 101 })).problems.join(), /^no dark terminal /);
+    assert.match(checkPlayerFrame(greyFrame({ titleBar: 150, terminal: 9 })).problems.join(), /^no terminal background /);
   });
 
   it("the reviewer's case fails: one black frame, then blank white until the player at 0.640 s", () => {
@@ -369,9 +393,47 @@ describe('the frame at the lead-in cut must show the player', () => {
 
   it('a black start-up frame followed by a black page with no title bar fails on the title bar', () => {
     assert.match(
-      failure(() => detectLeadIn({ estimateMs: 905, ...scripted(blackdetect([0, 0.84]), Buffer.alloc(WIDTH * HEIGHT, 0)) })),
-      /^lead-in cut 0\.840 s does not show the player: the frame at the cut has no light title bar \(rows 0-35 mean grey 0\.0, at least 150 needed\); /,
+      failure(() => detectLeadIn({ estimateMs: 905, ...scripted(blackdetect([0, 0.84]), BLACK) })),
+      /^lead-in cut 0\.840 s does not show the player: the frame at the cut has no light title bar \(rows 0-35 mean grey 0\.0, at least 150 needed\) and no terminal background \(.*\); /,
     );
+  });
+
+  // The blackout message for black interval `interval`, cut and
+  // estimate 905 ms, the player seen at `before` seconds.
+  const blackout = (interval, before, deltaMs) =>
+    `lead-in cut ${interval[1].toFixed(3)} s: the player was visible before the black interval (a blackout, not the lead-in): ` +
+    `the frame at ${before.toFixed(3)} s, one recording frame before it, shows the player (title bar mean grey ${checkPlayerFrame(PLAYER).titleBar.toFixed(1)}, ` +
+    `terminal ${checkPlayerFrame(PLAYER).terminal.toFixed(1)}): page-clock estimate 905 ms, late bound 985 ms (estimate + 80 ms, two 25 fps frames), ` +
+    `delta ${deltaMs} ms; black interval ${interval[0].toFixed(3)}-${interval[1].toFixed(3)} s`;
+
+  it('a blackout after the player fails: player 0-0.16 s, then black 0.16-0.24 s', () => {
+    // No lead-in in the recording: the player from its first frame, then
+    // two black frames. Cut at 0.240 s, the second caption would show at
+    // 1.000 s for its 1.240 s cue.
+    const s = scripted(blackdetect([0.16, 0.24]), recording([0.16, PLAYER], [0.24, BLACK], [Infinity, PLAYER]));
+    assert.equal(failure(() => detectLeadIn({ estimateMs: 905, ...s })), blackout([0.16, 0.24], 0.12, -665));
+    assert.deepEqual(s.seeks, [0.24, 0.12], 'the frame at the cut, then the one a recording frame before the black');
+  });
+
+  it('a blackout after the player fails: white, the player at 0.40 s, black 0.64-0.96 s', () => {
+    const s = scripted(blackdetect([0.64, 0.96]), recording([0.4, BLANK_WHITE], [0.64, PLAYER], [0.96, BLACK], [Infinity, PLAYER]));
+    assert.equal(failure(() => detectLeadIn({ estimateMs: 905, ...s })), blackout([0.64, 0.96], 0.6, 55));
+    assert.deepEqual(s.seeks, [0.96, 0.6]);
+  });
+
+  it('a lead-in after a blank start-up page passes: white, then black 0.20-0.84 s, then the player', () => {
+    const s = scripted(blackdetect([0.2, 0.84]), recording([0.2, BLANK_WHITE], [0.84, BLACK], [Infinity, PLAYER]));
+    const lead = detectLeadIn({ estimateMs: 905, ...s });
+    assert.equal(lead.cutSeconds, 0.84);
+    assert.deepEqual(s.seeks, [0.84, 0.16], 'the frame before the black was looked at');
+    // A black start-up frame before the lead-in passes too.
+    assert.equal(detectLeadIn({ estimateMs: 905, ...scripted(blackdetect([0.2, 0.84]), recording([0.2, BLACK], [0.84, BLACK], [Infinity, PLAYER])) }).cutSeconds, 0.84);
+  });
+
+  it('a lead-in from the first frame looks at no frame before it', () => {
+    const s = scripted(blackdetect([0, 0.84]), recording([0.84, BLACK], [Infinity, PLAYER]));
+    assert.equal(detectLeadIn({ estimateMs: 905, ...s }).cutSeconds, 0.84);
+    assert.deepEqual(s.seeks, [0.84]);
   });
 
   it('returns the measured frame of an accepted cut', () => {
@@ -404,12 +466,23 @@ describe('the recording covers the timeline, to within one recording frame', () 
     );
   });
 
+  it('compares whole milliseconds: inexact seconds exactly one frame short pass', () => {
+    // 3.28 - 0.8 is 2.4799999999999995 in floating point: 2.480 s, 40 ms
+    // short of 2.520 s, is one frame short and must pass.
+    assert.doesNotThrow(() => checkRecordingCovers({ rawSeconds: 3.28, cutSeconds: 0.8, totalMs: 2520 }));
+    assert.doesNotThrow(() => checkRecordingCovers({ rawSeconds: 3.28, cutSeconds: 0.8, totalMs: 2519 }));
+    assert.equal(
+      failure(() => checkRecordingCovers({ rawSeconds: 3.28, cutSeconds: 0.8, totalMs: 2521 })),
+      'the recording holds 2.480 s after t0, the timeline needs 2.521 s',
+    );
+  });
+
   it('render() uses it, with no hardcoded frame length', () => {
     const source = readFileSync(join(HERE, 'render.mjs'), 'utf8');
     const body = source.slice(source.indexOf('export async function render('), source.indexOf('const USAGE'));
     assert.match(body, /\n    checkRecordingCovers\(\{ rawSeconds, cutSeconds: leadIn, totalMs \}\);\n/);
     const covers = source.slice(source.indexOf('export function checkRecordingCovers('), source.indexOf('function probeDurationSeconds('));
-    assert.match(covers, /RECORDING_FRAME_MS \/ 1000/);
+    assert.match(covers, /\+ RECORDING_FRAME_MS < totalMs/);
     assert.doesNotMatch(source.replace(/^\s*\/\/.*$/gm, ''), /\b0\.04\b/, 'no 0.04 literal in render.mjs code');
   });
 });

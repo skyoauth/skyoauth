@@ -123,14 +123,18 @@ export const LEAD_IN_FILTER = 'blackdetect=d=0.01:pix_th=0.05:pic_th=0.98';
 // The player's picture (player.html), in rows of the WIDTH x HEIGHT frame:
 // the light title bar (#d0d7de, 36 px) and below it the dark terminal
 // (#161b22) down to the caption bar (112 px). The frame at the cut must
-// show both: the title bar's mean grey at least TITLE_BAR_MIN_GREY (about
-// 200 in a recording, dark title text included) and the terminal's at most
-// TERMINAL_MAX_GREY (about 30 when empty; a terminal full of text stays far
-// below 100). A blank white page fails the terminal, a black or blank dark
-// frame the title bar.
+// show both: the title bar's mean grey at least TITLE_BAR_MIN_GREY, and the
+// terminal's from TERMINAL_MIN_GREY to TERMINAL_MAX_GREY. A real recording's
+// frame at the cut measured title bar 209.9 (dark title text included) and
+// terminal 26.0 (empty), so the margins are about 60 below the title bar,
+// 16 below the terminal and 74 above it; a terminal full of text stays far
+// below 100. A blank white page fails the terminal's maximum, a black or
+// blank dark frame the title bar, and a light strip over black the
+// terminal's minimum.
 export const TITLE_BAR_ROWS = { top: 0, bottom: 36 };
 export const TERMINAL_ROWS = { top: 36, bottom: HEIGHT - 112 };
 export const TITLE_BAR_MIN_GREY = 150;
+export const TERMINAL_MIN_GREY = 10;
 export const TERMINAL_MAX_GREY = 100;
 
 // Mean of the 8-bit grey frame `grey` (WIDTH x HEIGHT) over rows
@@ -158,6 +162,9 @@ export function checkPlayerFrame(grey) {
   if (!(terminal <= TERMINAL_MAX_GREY)) {
     problems.push(`no dark terminal (rows ${TERMINAL_ROWS.top}-${TERMINAL_ROWS.bottom - 1} mean grey ${terminal.toFixed(1)}, at most ${TERMINAL_MAX_GREY} allowed)`);
   }
+  if (!(terminal >= TERMINAL_MIN_GREY)) {
+    problems.push(`no terminal background (rows ${TERMINAL_ROWS.top}-${TERMINAL_ROWS.bottom - 1} mean grey ${terminal.toFixed(1)}, at least ${TERMINAL_MIN_GREY} needed)`);
+  }
   return { titleBar, terminal, problems };
 }
 
@@ -175,11 +182,15 @@ export function checkPlayerFrame(grey) {
 // start-up flash or frames that froze or went blank, and which one ends at
 // t0 cannot be told: a brief blackout after t0 ending near the estimate
 // looks like a lead-in); when the cut is later than estimateMs +
-// LEAD_IN_LATE_SLACK_MS; and when the frame at the cut is not the player
-// (its light title bar over its dark terminal): a black start-up frame
-// followed by a blank page, with none of the lead-in, gives one black
-// interval and a cut that is early, which no clock bound catches. Such a
-// cut is never used: a failed render is better than a misaligned video.
+// LEAD_IN_LATE_SLACK_MS; when the frame at the cut is not the player (its
+// light title bar over its dark terminal): a black start-up frame followed
+// by a blank page, with none of the lead-in, gives one black interval and
+// a cut that is early, which no clock bound catches; and when the black
+// interval starts after the first frame and the frame one recording frame
+// before it shows the player: the player is never shown before t0, so
+// that interval is a blackout after t0 (a recording that caught none of
+// the lead-in), and its end is late. Such a cut is never used: a failed
+// render is better than a misaligned video.
 export function detectLeadIn({ estimateMs, detect, frameAt }) {
   if (typeof frameAt !== 'function') throw new TypeError('detectLeadIn: frameAt(seconds) is required: the frame at the cut is always checked');
   const boundMs = estimateMs + LEAD_IN_LATE_SLACK_MS;
@@ -210,12 +221,27 @@ export function detectLeadIn({ estimateMs, detect, frameAt }) {
         `black interval ${black.start.toFixed(3)}-${black.end.toFixed(3)} s`,
     );
   }
+  if (black.start > 0) {
+    const beforeSeconds = Math.max(0, Math.round(black.start * 1000 - RECORDING_FRAME_MS) / 1000);
+    const before = checkPlayerFrame(frameAt(beforeSeconds));
+    if (before.problems.length === 0) {
+      throw new RenderError(
+        `lead-in cut ${black.end.toFixed(3)} s: the player was visible before the black interval (a blackout, not the lead-in): ` +
+          `the frame at ${beforeSeconds.toFixed(3)} s, one recording frame before it, shows the player ` +
+          `(title bar mean grey ${before.titleBar.toFixed(1)}, terminal ${before.terminal.toFixed(1)}): ${numbers}, delta ${deltaMs} ms; ` +
+          `black interval ${black.start.toFixed(3)}-${black.end.toFixed(3)} s`,
+      );
+    }
+  }
   return { cutSeconds: black.end, black, deltaMs, frame };
 }
 
 // The seek of the encode and of the frame check: one spelling, after -i
-// in both (decode and drop the frames before it), so both start from the
-// same frame.
+// in both (decode and drop the frames before it). That both start from the
+// same frame relies on the recording's 25 fps grid (Playwright writes
+// -r 25): the cut is a frame time, blackdetect's black_end, which to the
+// millisecond of seekArg names that frame and no other. A recording off
+// such a grid could round the seek across a frame boundary.
 const seekArg = (seconds) => seconds.toFixed(3);
 
 // detectLeadIn's detect() and frameAt() on the raw recording, with ffmpeg.
@@ -235,10 +261,12 @@ export function ffmpegLeadInProbes(ffmpeg, rawPath) {
 // The recording must cover the whole timeline after the cut, to within
 // one recording frame (the same RECORDING_FRAME_MS the late bound counts
 // in). Throws a RenderError when it does not.
+// Compared in whole milliseconds: in seconds, 3.28 - 0.8 + 0.04 is a hair
+// under 2.52, and a recording exactly one frame short failed.
 export function checkRecordingCovers({ rawSeconds, cutSeconds, totalMs }) {
-  const available = rawSeconds - cutSeconds;
-  if (available + RECORDING_FRAME_MS / 1000 < totalMs / 1000) {
-    throw new RenderError(`the recording holds ${available.toFixed(3)} s after t0, the timeline needs ${(totalMs / 1000).toFixed(3)} s`);
+  const availableMs = Math.round(rawSeconds * 1000) - Math.round(cutSeconds * 1000);
+  if (availableMs + RECORDING_FRAME_MS < totalMs) {
+    throw new RenderError(`the recording holds ${(availableMs / 1000).toFixed(3)} s after t0, the timeline needs ${(totalMs / 1000).toFixed(3)} s`);
   }
 }
 
@@ -389,10 +417,13 @@ export async function render(transcriptPath, outDir, { secretEnv = [], secretFil
     if (drift > MAX_DRIFT_MS) throw new RenderError(`the player ran ${Math.round(drift)} ms off its schedule (cap ${MAX_DRIFT_MS} ms)`);
 
     // The player's frames are never black (its light title bar alone is
-    // over 2 % of the picture), so the end of the lead-in's black interval
-    // is t0 however late the recording started. detectLeadIn checks it
-    // against the page clock's late bound and checks that the frame at the
-    // cut is the player, and fails rather than use a cut that is not.
+    // over 2 % of the picture), so when the recording started before t0,
+    // however late within the lead-in, the end of its black interval is t0.
+    // When it started at or after t0 it holds none of the lead-in, and a
+    // black interval in it is a start-up frame or a blackout: detectLeadIn
+    // fails those by the frames (the frame at the cut must be the player,
+    // the frame before the black must not be), and a cut past the page
+    // clock's late bound by the clock. It fails rather than use such a cut.
     const rawSeconds = probeDurationSeconds(ffprobe, rawPath);
     let lead;
     try {

@@ -140,7 +140,9 @@ first frame can come late, inside the lead-in, so it may hold less than
 `LEAD_IN_MS` of black: there is no minimum lead-in. The renderer runs
 ffmpeg's `blackdetect` on the raw recording once (any black frame counts; the
 player's own frames are never black) and starts the mp4 at the end of its
-one black interval: time 0 of the mp4 is t0. In the measurements below the VTT cues lined up to about one frame of
+one black interval: when the recording started before t0, time 0 of the mp4
+is t0. A recording that started at or after t0 holds none of the lead-in;
+the checks of the frames below fail it. In the measurements below the VTT cues lined up to about one frame of
 the 25 fps recording; that is what was measured, not a guarantee, and
 nothing in the render checks it to that precision.
 
@@ -163,12 +165,27 @@ until t0, so the cut cannot be early, unless the recording caught a black
 start-up frame and none of the lead-in. That case is caught by the picture
 instead: the renderer checks the frame at the cut (the frame the mp4 starts
 from) and fails unless it shows the player, a light title bar (rows 0-35,
-mean grey at least 150) over a dark terminal (rows 36-607, mean grey at most
-100). A 25 fps recording with one black frame and then a blank white page
-until the player appears at 0.640 s has one black interval, 0-0.040 s,
-inside the late bound; its frame at the 0.040 s cut is white, so the render
-fails with `does not show the player: the frame at the cut has no dark
-terminal`, and a blank dark page fails on the title bar the same way. Every render logs `lead-in cut X s, page-clock estimate Y
+mean grey at least 150) over its dark grey terminal (rows 36-607, mean grey
+from 10 to 100; a real recording measured about 210 and 26). A 25 fps
+recording with one black frame and then a blank white page until the player
+appears at 0.640 s has one black interval, 0-0.040 s, inside the late bound;
+its frame at the 0.040 s cut is white, so the render fails with `does not
+show the player: the frame at the cut has no dark terminal`; a blank dark
+page fails on the title bar, and a light strip over black on the terminal's
+minimum (`no terminal background`).
+
+The frame before the black is checked too. The player is never shown before
+t0, so when the black interval starts after the recording's first frame,
+the frame one recording frame (40 ms) before it must not show the player.
+If it does, the interval is a blackout after t0 in a recording that caught
+none of the lead-in, its end is late, and the render fails with `the player
+was visible before the black interval (a blackout, not the lead-in)`: for
+example the player from 0 to 0.16 s and black to 0.24 s, cut at 0.24 s,
+would show the second caption at 1.000 s for its 1.240 s cue. A blank or
+black start-up page before the lead-in (white to 0.20 s, black to 0.84 s)
+passes, and a lead-in from the first frame needs no such check.
+
+Every render logs `lead-in cut X s, page-clock estimate Y
 ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
 usually negative, by about the start-up time). A cut past the bound is never
 used: the render fails with the estimate, the bound, the delta and the
@@ -220,7 +237,8 @@ render's own error, and a render that failed before the browser wrote a
 recording reports that nothing was kept. `demo.yml` sets it and, when a step fails, uploads the
 recordings as `demo-raw-recordings-N` (3 days). `render.e2e.test.mjs` checks that frame 0 is the player
 (title bar and terminal), runs the cut on clips generated with ffmpeg
-(`lavfi`, no browser) including the black-frame-then-white case above,
+(`lavfi`, no browser) including the black-frame-then-white and blackout
+cases above,
 and checks that the caption bar changes at each cue boundary and not
 before: unchanged is a mean difference below 4 and changed one above 6,
 disjoint ranges (a keyframe pulse measures 1.4-2.4, a caption change

@@ -108,8 +108,12 @@ describe('render.mjs end to end', () => {
   // Each render's lead-in line (cut, page-clock estimate, delta), printed
   // as a diagnostic so a run's log keeps them.
   const leadInLines = [];
+  // Each render's summary line, with its black interval (whether it starts
+  // at 0 or later, when the frame before it is checked too).
+  const summaryLines = [];
   const keepLeadIn = (line) => {
     if (line.startsWith('render: lead-in cut ')) leadInLines.push(line);
+    if (/^render: .* lead-in black /.test(line)) summaryLines.push(line);
   };
   const outA = join(TMP, 'a');
   const outB = join(TMP, 'b');
@@ -158,7 +162,7 @@ describe('render.mjs end to end', () => {
   });
 
   it('cuts the lead-in: the first frame already shows the player and the first caption', (t) => {
-    for (const line of leadInLines) t.diagnostic(line);
+    for (const line of [...leadInLines, ...summaryLines]) t.diagnostic(line);
     // The cut exists and is within the page clock's late bound (render()
     // enforces it). No minimum and no early-side bound: a recording whose
     // first frame comes late holds less than LEAD_IN_MS of black and its
@@ -236,6 +240,7 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
   const segment = {
     black: (d) => `color=c=black:${size}:d=${d}`,
     white: (d) => `color=c=white:${size}:d=${d}`,
+    strip: (d) => `color=c=black:${size}:d=${d},drawbox=x=0:y=0:w=${WIDTH}:h=36:color=0xd0d7de:t=fill`,
     dark: (d) => `color=c=0x161b22:${size}:d=${d}`,
     player: (d) =>
       `color=c=0x161b22:${size}:d=${d},drawbox=x=0:y=0:w=${WIDTH}:h=36:color=0xd0d7de:t=fill,drawbox=x=0:y=${HEIGHT - 112}:w=${WIDTH}:h=112:color=0x0b0e13:t=fill`,
@@ -249,7 +254,19 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
     assert.equal(r.status, 0, `${FFMPEG} could not write the ${name} clip (needs lavfi and libvpx): ${r.stderr}`);
     return path;
   };
-  const leadIn = (path, estimateMs = 905) => detectLeadIn({ estimateMs, ...ffmpegLeadInProbes(FFMPEG, path) });
+  // detectLeadIn on the clip; `seeks` collects the times frameAt() was asked for.
+  const leadIn = (path, seeks = [], estimateMs = 905) => {
+    const probes = ffmpegLeadInProbes(FFMPEG, path);
+    return detectLeadIn({
+      estimateMs,
+      detect: probes.detect,
+      frameAt: (seconds) => {
+        seeks.push(seconds);
+        return probes.frameAt(seconds);
+      },
+    });
+  };
+  const blackIn = (path) => parseBlackIntervals(ffmpegLeadInProbes(FFMPEG, path).detect(LEAD_IN_FILTER));
   const fails = (fn) => {
     let error;
     assert.throws(fn, (e) => {
@@ -285,6 +302,39 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
     const { detect } = ffmpegLeadInProbes(FFMPEG, path);
     assert.deepEqual(parseBlackIntervals(detect(LEAD_IN_FILTER)), [{ start: 0, end: 0.04 }]);
     assert.match(fails(() => leadIn(path)), /^lead-in cut 0\.040 s does not show the player: the frame at the cut has no light title bar \(rows 0-35 mean grey \d+\.\d, at least 150 needed\); /);
+  });
+
+  it('refuses one black frame followed by a light strip over black: no terminal background', () => {
+    const path = clip('black-frame-then-strip', ['black', 0.04], ['strip', 0.6], ['player', 2]);
+    assert.deepEqual(blackIn(path), [{ start: 0, end: 0.04 }]);
+    assert.match(fails(() => leadIn(path)), /^lead-in cut 0\.040 s does not show the player: the frame at the cut has no terminal background \(rows 36-607 mean grey \d\.\d, at least 10 needed\); /);
+  });
+
+  it('refuses a blackout after the player: player 0-0.16 s, black 0.16-0.24 s', () => {
+    const path = clip('player-then-blackout', ['player', 0.16], ['black', 0.08], ['player', 2]);
+    assert.deepEqual(blackIn(path), [{ start: 0.16, end: 0.24 }]);
+    const seeks = [];
+    assert.match(
+      fails(() => leadIn(path, seeks)),
+      /^lead-in cut 0\.240 s: the player was visible before the black interval \(a blackout, not the lead-in\): the frame at 0\.120 s, one recording frame before it, shows the player .*delta -665 ms; black interval 0\.160-0\.240 s$/,
+    );
+    assert.deepEqual(seeks, [0.24, 0.12]);
+  });
+
+  it('refuses a blackout after the player: white, the player at 0.40 s, black 0.64-0.96 s', () => {
+    const path = clip('white-player-blackout', ['white', 0.4], ['player', 0.24], ['black', 0.32], ['player', 2]);
+    assert.deepEqual(blackIn(path), [{ start: 0.64, end: 0.96 }]);
+    const seeks = [];
+    assert.match(fails(() => leadIn(path, seeks)), /^lead-in cut 0\.960 s: the player was visible before the black interval \(a blackout, not the lead-in\): the frame at 0\.600 s, .*delta 55 ms; /);
+    assert.deepEqual(seeks, [0.96, 0.6]);
+  });
+
+  it('accepts a lead-in after a blank start-up page: white, black 0.20-0.84 s, then the player', () => {
+    const path = clip('white-then-lead-in', ['white', 0.2], ['black', 0.64], ['player', 2]);
+    assert.deepEqual(blackIn(path), [{ start: 0.2, end: 0.84 }]);
+    const seeks = [];
+    assert.equal(leadIn(path, seeks).cutSeconds, 0.84);
+    assert.deepEqual(seeks, [0.84, 0.16]);
   });
 });
 
