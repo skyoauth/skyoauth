@@ -450,9 +450,14 @@ the link's target). A manifest over 64 KiB is refused unread, and no more
 than 64 KiB and one byte of it is ever read; a
 manifest, a journey line or a `--secret-file` too deeply nested to read is
 reported as such; at most 20 bad `journeys` entries, 20 listed journeys
-with no file and 20 bad directory entries (symlinks, nested directories,
-other non-regular files and unlisted entries, one count) are reported, then
-`... and N more`. In
+with no file, 20 listed journey files that are not regular files or cannot
+be read, and 20 other bad directory entries (entries that cannot be read,
+symlinks, nested directories, other non-regular files and unlisted
+entries, one count) are reported, then `... and N more`, counted after the
+journey files are read; `milestone.json`'s own entry message is never
+capped. The checks of each `.jsonl` file alone (every regular `.jsonl`
+file of the directory, listed or not) are not capped: an unlisted one
+left out of the count is still read and all its errors reported. In
 the joined stream a record over the byte cap keeps its step and its place
 in the windows. A file is read after an `lstat` and must be the same file
 (device and inode) once open; `O_NOFOLLOW` is added where Node has it (not
@@ -464,8 +469,12 @@ file name matches one (else its place, `journeys[2]`), a path argument that
 matches one is `<argument N>` (also from `checkMilestone()` called
 directly), a secret's label (a `--secret-env` name, a `--secret-file` base
 name and key path) that matches one is `<secret N>`, a printed path is
-joined as text and never normalized, and every printed name has its control and bidirectional
-characters escaped (`<U+001B>`).
+joined as text and never normalized, and every printed name has its
+control and bidirectional characters escaped (`<U+001B>`). Two
+`--secret-env` names that print the same keep both values (`#2`). A usage
+error about the options names a `--secret-env` or `--secret-file` that
+matches a value configured before it, or a secret rule, by its place
+(`--secret-file #2`), and such a key path as `field #3`.
 
 **Accepted limit (the directory race):** the directory and its entries are
 checked for links once, with `lstat`, and the entries are then read
@@ -474,6 +483,20 @@ replaced by a link after that check is not noticed, so the files read could
 be another directory's. The checker runs on a CI checkout that nothing else
 writes to during the check; a guard would need directory file descriptors
 (`openat`), which Node does not offer.
+
+**Accepted limit (aggregate size, deferred):** no limit is put on the total
+size of a milestone. Each journey file is checked alone, but when every one
+is valid the joined pass serializes all the journeys of the milestone into
+one string before it validates it, so a very large milestone can exceed
+the longest string the runtime allows, or its memory, and abort the run, and the directories after it in the same
+`check-milestone` call are then not checked. That is a failed check, not a
+leak: nothing of the records is printed.
+
+**Follow-ups to 6.3 (not built):**
+
+- incremental validation of the joined stream, or a per-milestone cap, so
+  that a large milestone fails alone instead of aborting the later
+  directories' checks.
 
 **6.4 Timing and the opening commit caption.** The milestone video plays
 the joined stream: every time comes from `timing.buildTimeline(joined

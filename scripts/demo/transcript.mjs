@@ -385,19 +385,31 @@ export function validateTranscript(bytes, options = {}) {
 // rule is named by the value's 1-based place among the configured secrets
 // instead, "the value of <secret 2>" (secretsFromEnv first, then each
 // --secret-file in order).
+// A value is also matched as printed (printableName): a label is printable,
+// so a value holding a TAB or an ESC shows in it only in that form, and the
+// same holds for transcript text that spells the printed form out.
 function rulesFor(secrets) {
-  const secretList = [...secrets].map(([label, v]) => [label, (Array.isArray(v) ? v : [v]).flatMap(secretVariants)]);
+  const asPrinted = (v) => [...new Set([v, printableName(v)])];
+  const secretList = [...secrets].map(([label, v]) => [label, (Array.isArray(v) ? v : [v]).flatMap(secretVariants).flatMap(asPrinted)]);
   const valueRules = secretList.map(([, values]) => ({ value: true, test: (t) => values.some((v) => t.includes(v)) }));
   const unnamed = [...SECRET_RULES, ...valueRules];
   const shown = (label, i) => (nameMatchesSecret(label, unnamed) ? `<secret ${i + 1}>` : label);
   return [...SECRET_RULES, ...secretList.map(([label], i) => ({ ...valueRules[i], name: `the value of ${shown(label, i)}` }))];
 }
 
+// Whether a name matches a secret rule or value as given or as printed
+// (printableName): a name is printed in its printable form, which can hold
+// a value its raw form does not.
+function printedMatchesSecret(name, rules) {
+  return nameMatchesSecret(name, rules) || nameMatchesSecret(printableName(name), rules);
+}
+
 // A path argument as messages name it, shared by main and checkMilestone:
 // printable (printableName), and `<argument N>` (N its 1-based place among
-// the paths, `index` + 1) when it matches a secret rule or one of `secrets`.
+// the paths, `index` + 1) when it matches a secret rule or one of `secrets`
+// as given or as printed.
 export function argumentLabel(path, index = 0, secrets = new Map()) {
-  return nameMatchesSecret(path, rulesFor(secrets)) ? `<argument ${index + 1}>` : printableName(path);
+  return printedMatchesSecret(path, rulesFor(secrets)) ? `<argument ${index + 1}>` : printableName(path);
 }
 
 // validateTranscript, also returning every record whose text could be read
@@ -695,18 +707,24 @@ export function recordsFromBytes(bytes, path, options) {
   return records;
 }
 
-// Collects --secret-env values from the environment. Throws a usage error
-// for an unset, empty or too short variable: a check that silently
-// checked nothing would read as a pass.
+// Collects --secret-env values from the environment, each under its
+// printable name. Two names that print the same (`A` + ESC and the literal
+// `A<U+001B>`) keep both values (addSecret: the later one under `#2`), so
+// no supplied value goes unchecked. Throws a usage error for an unset, empty
+// or too short variable: a check that silently checked nothing would read
+// as a pass. A usage error names the variable `--secret-env #N` (N its
+// 1-based place among the --secret-env options) when its name matches a
+// secret rule or a value collected before it.
 export function secretsFromEnv(names, env = process.env) {
   const secrets = new Map();
-  for (const name of names) {
+  for (const [i, name] of names.entries()) {
     const value = env[name];
-    if (value === undefined || value === '') throw new UsageError(`--secret-env ${printableName(name)}: the variable is unset or empty`);
+    const shown = () => (printedMatchesSecret(name, rulesFor(secrets)) ? `#${i + 1}` : printableName(name));
+    if (value === undefined || value === '') throw new UsageError(`--secret-env ${shown()}: the variable is unset or empty`);
     if (value.length < MIN_SECRET_LENGTH) {
-      throw new UsageError(`--secret-env ${printableName(name)}: the value is shorter than ${MIN_SECRET_LENGTH} characters and would match ordinary text`);
+      throw new UsageError(`--secret-env ${shown()}: the value is shorter than ${MIN_SECRET_LENGTH} characters and would match ordinary text`);
     }
-    secrets.set(printableName(name), value);
+    addSecret(secrets, printableName(name), value);
   }
   return secrets;
 }
@@ -744,22 +762,34 @@ export function mergeSecrets(target, source) {
 // value too short to check. A key that appears twice in one object keeps
 // both values (JSON.parse would keep only the last): the file is read with
 // scanJson, which keeps every entry.
-export function secretsFromFile(path) {
+// A usage error never prints a value already configured: `known` holds the
+// secrets collected before this file (the --secret-env values and the
+// earlier --secret-files), and the values this file gave before the error
+// count too. A path that matches one of them (or a secret rule) is shown as
+// `--secret-file #N` (N = `index` + 1, its place among the --secret-file
+// options), and a key path as `field #N` (N its 1-based place among the
+// file's secret fields, in the order they are read); otherwise both are
+// shown readable.
+export function secretsFromFile(path, { known = new Map(), index = 0 } = {}) {
+  const secrets = new Map();
+  const configured = () => rulesFor(mergeSecrets(new Map(known), secrets));
+  const fileShown = () => (printedMatchesSecret(path, configured()) ? `#${index + 1}` : printableName(path));
+  const usage = (message) => new UsageError(`--secret-file ${fileShown()}: ${message}`);
   let content;
   try {
     content = readFileSync(path, 'utf8');
   } catch (e) {
-    throw new UsageError(`--secret-file ${printableName(path)}: cannot read: ${e.code ?? 'error'}`);
+    throw usage(`cannot read: ${e.code ?? 'error'}`);
   }
   let json;
   try {
     json = scanJson(content);
   } catch (at) {
-    if (at instanceof RangeError) throw new UsageError(`--secret-file ${printableName(path)}: too deeply nested to read`);
+    if (at instanceof RangeError) throw usage('too deeply nested to read');
     if (typeof at !== 'number') throw at;
-    throw new UsageError(`--secret-file ${printableName(path)}: not JSON at character ${at + 1}`);
+    throw usage(`not JSON at character ${at + 1}`);
   }
-  const secrets = new Map();
+  let fields = 0;
   // A key name is part of a label (messages, rule names) only when it is
   // plain ([A-Za-z0-9_]); any other name could hold anything, so it is
   // shown by its 1-based position in its object instead: <key 3>. The
@@ -781,7 +811,11 @@ export function secretsFromFile(path) {
         const here = at ? `${at}.${segment(k, i)}` : segment(k, i);
         for (const v of byKey.get(k)) {
           if (SECRET_KEYS.has(k) && typeof v === 'string') {
-            if (v.length < MIN_SECRET_LENGTH) throw new UsageError(`--secret-file ${printableName(path)}: ${here} is shorter than ${MIN_SECRET_LENGTH} characters`);
+            fields++;
+            if (v.length < MIN_SECRET_LENGTH) {
+              const field = nameMatchesSecret(here, configured()) ? `field #${fields}` : here;
+              throw usage(`${field} is shorter than ${MIN_SECRET_LENGTH} characters`);
+            }
             addSecret(secrets, `${printableName(basename(path))} ${here}`, v);
           } else walk(v, here);
         }
@@ -791,10 +825,10 @@ export function secretsFromFile(path) {
   try {
     walk(json, '');
   } catch (e) {
-    if (e instanceof RangeError) throw new UsageError(`--secret-file ${printableName(path)}: too deeply nested to read`);
+    if (e instanceof RangeError) throw usage('too deeply nested to read');
     throw e;
   }
-  if (secrets.size === 0) throw new UsageError(`--secret-file ${printableName(path)}: no string under a key named ${[...SECRET_KEYS].join(', ')}`);
+  if (secrets.size === 0) throw usage(`no string under a key named ${[...SECRET_KEYS].join(', ')}`);
   return secrets;
 }
 
@@ -851,7 +885,8 @@ function idMatchesSecret(id, rules) {
 // as bigints) as the one lstat saw, so a file replaced between the two
 // (by a link or another file) is refused with code 'changed'. Where Node
 // has O_NOFOLLOW (POSIX; not Windows), the open also refuses a symlink
-// itself. With `maxBytes`, a larger file is not read: code 'too large',
+// itself. With `maxBytes` (a byte count, or Infinity for no limit), a
+// larger file is not read: code 'too large',
 // from its size once open and again from what is read, which is at most
 // maxBytes + 1 bytes, so a file that grows after the size check is never
 // read (or allocated) past that.
@@ -859,7 +894,6 @@ function idMatchesSecret(id, rules) {
 // and the open, and between the size check and the read.
 export function readNoFollow(path, maxBytes = Infinity, { beforeOpen = () => {}, beforeRead = () => {} } = {}) {
   const fail = (code) => Object.assign(new Error(code), { code });
-  if (maxBytes !== Infinity && !(Number.isSafeInteger(maxBytes) && maxBytes >= 0)) throw new TypeError('readNoFollow: maxBytes is a byte count or Infinity');
   const seen = lstatSync(path, { bigint: true });
   if (seen.isSymbolicLink()) throw fail('ELOOP');
   if (!seen.isFile()) throw fail('not a regular file');
@@ -1001,11 +1035,14 @@ export function joinJourneys(lists) {
 // the CLI names it: printable, and `<argument N>` when it matches a secret
 // rule or one of `secrets` (`argument`: its 0-based place among the CLI's
 // paths, default 0). A caller that passes its own `label` is responsible
-// for it. Returns { problems: [{ path, line, message }] (line null for a
+// for it. `afterList` and `beforeReads` are test hooks, called after the
+// directory is listed (before any lstat), and after the entries are
+// checked with lstat and before the journey files are read. Returns {
+// problems: [{ path, line, message }] (line null for a
 // name or manifest problem), notes: [string], files, records, milestone,
 // joined }: `joined` is the renumbered joined stream (joinJourneys) when
 // nothing failed, else null.
-export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, label: dirLabel = argumentLabel(dirArg, argument, secrets) } = {}) {
+export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, label: dirLabel = argumentLabel(dirArg, argument, secrets), afterList = () => {}, beforeReads = () => {} } = {}) {
   const problems = [];
   const notes = [];
   const result = { problems, notes, files: 0, records: 0, milestone: null, joined: null };
@@ -1067,55 +1104,77 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
   const shown = (name) => (recognized(name) && !nameMatchesSecret(name, rules) ? name : `<entry ${names.indexOf(name) + 1}>`);
   const pathOf = (name) => inDir(shown(name), inDir(`<entry ${names.indexOf(name) + 1}>`, dirShown));
 
-  // Entry diagnostics (an entry that cannot be read, a symlink, a nested
-  // directory, any other non-regular file, and below an unlisted file)
-  // share one budget: at most MAX_REPORTED_ENTRIES are reported one by
-  // one, and the rest are counted in one "... and N more" line after the
-  // unlisted entries.
-  let entryBudget = MAX_REPORTED_ENTRIES;
-  let omittedOther = 0;
-  let omittedUnlisted = 0;
-  const entryProblem = (name, message, unlisted = false) => {
-    if (entryBudget > 0) {
-      entryBudget--;
-      at(pathOf(name), message);
-    } else if (unlisted) omittedUnlisted++;
-    else omittedOther++;
-  };
-
-  // Every entry with lstat: only regular files may stay.
+  afterList();
+  // Every entry with lstat: only regular files may stay. The diagnostics
+  // are reported once the manifest is read, so that each goes to its cap.
   const regular = new Set();
+  const lstatProblems = [];
   for (const name of names) {
     let s;
     try {
       s = lstatSync(entryPath(name));
     } catch (e) {
-      entryProblem(name, `cannot read: ${e.code ?? 'error'}`);
+      lstatProblems.push([name, `cannot read: ${e.code ?? 'error'}`]);
       continue;
     }
-    if (s.isSymbolicLink()) entryProblem(name, 'a symlink: a milestone directory holds only regular files, and symlinks are not followed');
-    else if (s.isDirectory()) entryProblem(name, 'a nested directory: a milestone directory holds only milestone.json and its journey files');
-    else if (!s.isFile()) entryProblem(name, 'not a regular file');
+    if (s.isSymbolicLink()) lstatProblems.push([name, 'a symlink: a milestone directory holds only regular files, and symlinks are not followed']);
+    else if (s.isDirectory()) lstatProblems.push([name, 'a nested directory: a milestone directory holds only milestone.json and its journey files']);
+    else if (!s.isFile()) lstatProblems.push([name, 'not a regular file']);
     else regular.add(name);
   }
 
-  // The manifest.
+  // The manifest, read before anything is reported.
   let manifest = null;
+  const manifestProblems = [];
   const manifestPath = inDir(MANIFEST, dirShown);
-  if (!names.includes(MANIFEST)) at(manifestPath, 'missing: a milestone directory holds its manifest');
+  if (!names.includes(MANIFEST)) manifestProblems.push('missing: a milestone directory holds its manifest');
   else if (regular.has(MANIFEST)) {
     let bytes;
     try {
       bytes = readNoFollow(entryPath(MANIFEST), MAX_MANIFEST_BYTES);
     } catch (e) {
-      at(manifestPath, e.code === 'too large' ? `larger than ${MAX_MANIFEST_BYTES} bytes (64 KiB): a manifest lists journey ids only` : `cannot read: ${e.code ?? 'error'}`);
+      manifestProblems.push(e.code === 'too large' ? `larger than ${MAX_MANIFEST_BYTES} bytes (64 KiB): a manifest lists journey ids only` : `cannot read: ${e.code ?? 'error'}`);
     }
     if (bytes) {
       const parsed = parseManifest(bytes, { secrets });
-      if (parsed.problems) for (const p of parsed.problems) at(manifestPath, p);
+      if (parsed.problems) manifestProblems.push(...parsed.problems);
       else manifest = parsed;
     }
   }
+  const listed = manifest ? manifest.journeys.map((id) => ({ id, name: `${id.toLowerCase()}.jsonl` })) : [];
+  const listedNames = new Set(listed.map((j) => j.name));
+
+  // Entry diagnostics: an entry that cannot be lstat-ed, a symlink, a
+  // nested directory, any other non-regular file, an unlisted file, and a
+  // journey file that lstat saw as regular but that cannot be read. Each
+  // goes to one of three places, so the recognized names are always named
+  // however many other entries are bad (and sort before them):
+  //   - milestone.json's: always reported (one name);
+  //   - a listed journey file's: at most MAX_REPORTED_ENTRIES of them, then
+  //     one "... and N more listed journey files ..." line;
+  //   - any other entry's: one shared budget of MAX_REPORTED_ENTRIES, then
+  //     one "... and N more" line.
+  // The two count lines come after the journey files are read.
+  let entryBudget = MAX_REPORTED_ENTRIES;
+  let listedBudget = MAX_REPORTED_ENTRIES;
+  let omittedOther = 0;
+  let omittedUnlisted = 0;
+  let omittedListed = 0;
+  const entryProblem = (name, message, unlisted = false) => {
+    if (name === MANIFEST) at(pathOf(name), message);
+    else if (listedNames.has(name)) {
+      if (listedBudget > 0) {
+        listedBudget--;
+        at(pathOf(name), message);
+      } else omittedListed++;
+    } else if (entryBudget > 0) {
+      entryBudget--;
+      at(pathOf(name), message);
+    } else if (unlisted) omittedUnlisted++;
+    else omittedOther++;
+  };
+  for (const [name, message] of lstatProblems) entryProblem(name, message);
+  for (const p of manifestProblems) at(manifestPath, p);
   if (manifest) {
     result.milestone = manifest.milestone;
     if (dirName !== manifest.milestone.toLowerCase()) at(dirLabel, `the directory name is not ${manifest.milestone.toLowerCase()}, the lower case of the milestone id ${manifest.milestone}`);
@@ -1123,9 +1182,7 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
     at(dirLabel, 'the directory name is not a lower-case milestone id (such as m1a or m2)');
   }
 
-  // Listed, missing and unlisted files.
-  const listed = manifest ? manifest.journeys.map((id) => ({ id, name: `${id.toLowerCase()}.jsonl` })) : [];
-  const listedNames = new Set(listed.map((j) => j.name));
+  // Missing and unlisted files.
   const missing = listed.filter(({ name }) => !names.includes(name));
   // A missing file's name and its id come from a validated id; neither is
   // printed when it matches a secret rule or value (then by its place in
@@ -1141,12 +1198,8 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
     ? 'not listed in milestone.json: a milestone directory holds only its manifest and the files of the journeys it lists'
     : 'neither milestone.json nor a journey file (<lower-case journey id>.jsonl)';
   for (const name of unlisted) entryProblem(name, unlistedMessage, true);
-  if (omittedOther > 0) {
-    at(dirShown, `... and ${omittedOther + omittedUnlisted} more entries that are symlinks, nested directories, not regular files or not allowed in a milestone directory`);
-  } else if (omittedUnlisted > 0) {
-    at(dirShown, `... and ${omittedUnlisted} more ${manifest ? 'entries not listed in milestone.json' : 'entries that are neither milestone.json nor a journey file'}`);
-  }
 
+  beforeReads();
   // Each journey file alone: the listed ones in manifest order, then every
   // other regular .jsonl file.
   const alone = new Map();
@@ -1156,7 +1209,8 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
     try {
       bytes = readNoFollow(entryPath(name));
     } catch (e) {
-      at(pathOf(name), `cannot read: ${e.code ?? 'error'}`);
+      // lstat saw a regular file, the read failed: to its cap.
+      entryProblem(name, `cannot read: ${e.code ?? 'error'}`);
       continue;
     }
     const v = validateEntries(bytes, { secrets, journeyFile: name });
@@ -1164,6 +1218,14 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
     result.records += v.records.length;
     alone.set(name, v);
     for (const e of v.errors) at(pathOf(name), e.message, e.line);
+  }
+  // The counts of the entry diagnostics left out, after the reads, so that
+  // the files that could not be read are counted too.
+  if (omittedListed > 0) at(dirShown, `... and ${omittedListed} more listed journey files that are not regular files or cannot be read`);
+  if (omittedOther > 0) {
+    at(dirShown, `... and ${omittedOther + omittedUnlisted} more entries that cannot be read, are symlinks, nested directories or not regular files, or are not allowed in a milestone directory`);
+  } else if (omittedUnlisted > 0) {
+    at(dirShown, `... and ${omittedUnlisted} more ${manifest ? 'entries not listed in milestone.json' : 'entries that are neither milestone.json nor a journey file'}`);
   }
 
   if (!manifest || !listed.every((j) => alone.has(j.name))) {
@@ -1247,7 +1309,7 @@ export function main(argv, { env = process.env, out = console.log, error = conso
       );
     }
     const secrets = secretsFromEnv(names, env);
-    for (const f of secretFiles) mergeSecrets(secrets, secretsFromFile(f));
+    for (const [i, f] of secretFiles.entries()) mergeSecrets(secrets, secretsFromFile(f, { known: secrets, index: i }));
     // A path as messages name it (argumentLabel): printable, and never
     // shown when it matches a secret rule or value (then by its place
     // among the paths).

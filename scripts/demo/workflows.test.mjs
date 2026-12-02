@@ -158,10 +158,17 @@ export function demoProblems(demo) {
   const steps = text.split(/^(?= {6}- )/m);
   const step = (name) => steps.find((st) => st.startsWith(`      - name: ${name}\n`)) ?? '';
   const keys = / {10}mapfile -d '' secret_files < "\$RUNNER_TEMP\/demo-secret-files"\n/;
-  if (!keys.test(step('Check the transcripts')) || !/^ {10}node scripts\/demo\/transcript\.mjs check "\$\{secret_files\[@\]\}" /m.test(step('Check the transcripts'))) {
+  // The keys are an argument of the command itself: each step is read as
+  // whole commands (commands(), continuation lines joined), and the
+  // command that runs the script must hold "${secret_files[@]}" as one of
+  // its words.
+  const withKeys = (name, script) =>
+    keys.test(step(name)) &&
+    commands(step(name).split('\n')).some((c) => script.test(c) && / "\$\{secret_files\[@\]\}"(?: |$)/.test(c));
+  if (!withKeys('Check the transcripts', /^ {10}node scripts\/demo\/transcript\.mjs check /)) {
     out.push('demo.yml checks the transcripts without the test keys');
   }
-  if (!keys.test(step('Render the sample')) || !/^ {10}node scripts\/demo\/render\.mjs .* "\$\{secret_files\[@\]\}"$/m.test(step('Render the sample'))) {
+  if (!withKeys('Render the sample', /^ {10}node scripts\/demo\/render\.mjs /)) {
     out.push('demo.yml renders without the test keys');
   }
   for (const name of ['End-to-end test of the renderer', 'Render the sample']) {
@@ -254,6 +261,35 @@ describe('the wiring checks catch their mutants', () => {
     ],
   ];
   for (const [name, mutate, expected] of demoMutants) {
+    it(`demo.yml: ${name}`, () => {
+      const mutated = mutate(DEMO);
+      assert.notEqual(mutated, DEMO, 'the mutant changed nothing');
+      assert.ok(demoProblems(mutated).some((p) => expected.test(p)), JSON.stringify(demoProblems(mutated)));
+    });
+  }
+
+  // Passing fixtures: the approved commands split over continuation lines
+  // (the sample transcript and the test keys only) are not findings.
+  const split = (t) =>
+    t
+      .replace('node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', 'node scripts/demo/render.mjs \\\n            scripts/demo/sample/sample.transcript.jsonl \\\n            --out "$RUNNER_TEMP/demo" \\\n            "${secret_files[@]}"')
+      .replace('node scripts/demo/transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'node scripts/demo/transcript.mjs check \\\n            "${secret_files[@]}" \\\n            scripts/demo/sample/sample.transcript.jsonl');
+
+  it('demo.yml: the approved check and render, each over continuation lines, pass', () => {
+    const mutated = split(DEMO);
+    assert.equal(mutated.split('\\\n').length - 1, 5, 'both commands were split');
+    assert.deepEqual(demoProblems(mutated), []);
+  });
+
+  const splitMutants = [
+    ['split render without keys', (t) => split(t).replace(' \\\n            "${secret_files[@]}"\n', '\n'), /renders without the test keys/],
+    ['split check without keys', (t) => split(t).replace('check \\\n            "${secret_files[@]}" \\\n', 'check \\\n'), /checks the transcripts without the test keys/],
+    // The keys in another command of the same step do not count.
+    ['render keys moved to another command', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"\n', ' --out "$RUNNER_TEMP/demo"\n          echo "${secret_files[@]}"\n'), /renders without the test keys/],
+    ['check keys moved to another command', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl\n          echo "${secret_files[@]}"'), /checks the transcripts without the test keys/],
+    ['split render of the sample milestone with the keys', (t) => split(t).replace('            scripts/demo/sample/sample.transcript.jsonl \\\n            --out', '            scripts/demo/sample/m1a \\\n            --out'), /renders the sample milestone/],
+  ];
+  for (const [name, mutate, expected] of splitMutants) {
     it(`demo.yml: ${name}`, () => {
       const mutated = mutate(DEMO);
       assert.notEqual(mutated, DEMO, 'the mutant changed nothing');

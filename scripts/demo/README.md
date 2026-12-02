@@ -349,24 +349,63 @@ given:
   `--secret-file` base name and JSON key path) that matches a secret rule or
   any configured value, its own included, is `<secret N>` instead, N its
   place among the configured secrets (the `--secret-env` ones first, then
-  each `--secret-file` in order);
+  each `--secret-file` in order). Two `--secret-env` names that print the
+  same (`A` followed by ESC, and `A<U+001B>`) keep both values, the later
+  one labelled `A<U+001B> #2`;
+- a usage error about the options never prints a value configured before
+  it: a `--secret-env` name or a `--secret-file` path that matches a secret
+  rule or such a value is `--secret-env #N` or `--secret-file #N` (N its
+  place among the options of that kind), and a key path in a
+  `--secret-file` error that matches one is `field #N` (N its place among
+  the file's secret fields); otherwise they are printed readable;
 - every other name printed (paths, `--secret-file` paths and labels,
   `--secret-env` names) has its control and bidirectional characters and
   line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
   rewrite a line or fake another message.
 
 A manifest, a journey line or a `--secret-file` too deeply nested to read
-is reported as such (the last one as a usage error). At most 20 bad entries
-of `journeys`, 20 listed journeys with no file and 20 bad directory entries
-are reported one by one, then `... and N more`. The bad directory entries
-share one count: symlinks, nested directories, other non-regular files,
-entries that cannot be read, and entries that are not listed (or, without a
-manifest, not a journey file); the last line names unlisted entries when
-only they were left out, else all of these kinds. With a bad manifest every
-`.jsonl` file of the directory is still checked alone, the joined checks
-are skipped (said on stderr), and the command goes on to the next
-directory. Exit 1 when anything failed, 2 on a usage error, including no
+is reported as such (the last one as a usage error).
+
+Four kinds of message are capped at 20 each, then one `... and N more`
+line:
+
+- bad entries of `journeys`;
+- listed journeys with no file;
+- listed journey files that are not regular files (a symlink, a directory,
+  anything else) or cannot be read (with `lstat`, or opened or read after
+  `lstat` saw a regular file);
+- every other bad directory entry, in one shared count: an entry that
+  cannot be `lstat`-ed, a symlink, a nested directory, any other
+  non-regular file, a regular file that is not listed (or, without a
+  manifest, is not `milestone.json` or a journey file name), and an
+  unlisted `.jsonl` file that `lstat` saw as a regular file but that then
+  cannot be read (so such a file takes two places: not listed, and not
+  readable). Its count line names unlisted entries when only they were left
+  out, else all of these kinds.
+
+`milestone.json`'s own entry message (a symlink, not a regular file) is
+never capped, and the listed journey files have their own cap, so both are
+named however many other entries are bad. The count lines come after the
+journey files are read, so the files that could not be read are counted.
+
+Not capped: the checks of each file alone. Every regular `.jsonl` file of
+the directory is read and checked alone: the listed ones, and also every
+unlisted one (and, with a bad or missing manifest, every one), even when
+its "not listed" message was left out by the cap; each such file's errors
+are all reported, at its file and line. The manifest's other problems and
+the errors of the joined passes are not capped either. With a bad manifest
+the joined checks are skipped (said on stderr), and the command goes on to
+the next directory. Exit 1 when anything failed, 2 on a usage error, including no
 directory at all, so a glob that matched nothing fails.
+
+Not limited: the total size of a milestone. Each journey file is checked
+alone first, but the joined pass serializes every journey of the milestone
+into one string before it validates it, so a very large milestone can
+exceed the longest string the runtime allows, or its memory, and abort the
+run (an uncaught error, not a reported problem), and the directories after
+it are then not checked. That is a failed run, not a leak (nothing is printed from the
+records). Incremental validation or a per-milestone cap is a follow-up
+(section 6.3 of the proposal).
 
 The directory is looked up as given: only trailing `/` and `/.` are
 removed (so `m1a/` and `m1a/.` still see a symlinked `m1a`), and a `..` is
