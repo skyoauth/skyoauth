@@ -385,6 +385,34 @@ them (the client is Unix), with the access-control-list residual of
   fixture above. A binary-level journey in `pg` needs the binary's path
   from the job, failing loudly when missing (conformance layout: never
   pass vacuously): a CI change, Q8.
+  **As implemented:** the binary journey is in
+  `tests/harness/local_client_round_trip.rs`, next to the library round
+  trip, on the same `LocalTransport` in a private directory. The binary's
+  absolute path comes from the variable `SKYOAUTH_OPERATOR_BIN`: the job
+  that runs the `pg` target builds the binary (`cargo build -p
+  skyoauth-operator --locked`) and sets it, and each test of the binary
+  fails, with a message that says how to set it, when it is unset, empty,
+  not an absolute path or names no file (no skip). The journey, each step a
+  run of the binary: `status --reconcile bootstrap` before the bootstrap
+  (`repeat_bootstrap`), the bootstrap (exit 0, the IDs it printed are the
+  service's), its repeat (exit 1, `conflict`, with the hint), the
+  reconcile with the same flags (`matches (enabled: yes)`, the library's
+  verdict of the same state), `issue-challenge --out` (exit 0; `--out` a
+  new file of mode 0600 equal to the reply line the service sent, as a
+  relay between the binary and the socket saw it), `verify-challenge` and
+  `sign` offline with a test seed file (the response the library would
+  make), `preview`, `restore` (`revoked_credential_ids_complete: yes`),
+  its repeat (exit 1, `not_restorable`, with the hint), `status
+  --reconcile restore --response` (`committed`, every revoked ID) and the
+  bootstrap's reconcile, then `does_not_match`. A second test restores
+  2001 revoked IDs: `restore` lists the first 1000 with
+  `revoked_credential_ids_complete: no`, and `status`, with the reconcile
+  and without, lists all 2001 over three pages. Every exit code is checked
+  to be within 0 to 6 and every output printable ASCII, and no run may
+  print a seed (raw or hexadecimal), the signature (hexadecimal or
+  base64), an operator key's DER or public key, `M` or a path; the
+  recovery public keys only in `status` and `verify-challenge`, which
+  print them by design.
 - **Mutants** (by hand, each must turn a test red): a store failure after
   a write as 1; an unknown read as 5, or an unknown write as 6; not sent
   as 5; `--out` re-encoded from the parsed reply (a missing newline, say);
@@ -421,7 +449,12 @@ recommendation that was made with the question.
 8. **Tests:** the fake server with the fixture's real bytes in D2; the
    library journey with the approved `skyoauth-scenarios` dev-dependency
    (a separate PR); the binary journey in `pg` is a CI follow-up, the job
-   passing the binary's path and failing loudly when it is missing.
+   passing the binary's path and failing loudly when it is missing. As
+   implemented: the journey is in `tests/harness/local_client_round_trip.rs`
+   ("Testing plan", "The real service"); the binary's path reaches it as
+   `SKYOAUTH_OPERATOR_BIN`, which the job that runs the `pg` target sets
+   after building `-p skyoauth-operator --locked`, and its tests fail when
+   the variable is missing or names no file.
 
 Everything else in the proposal stands, including `--out` created new
 before the request is sent, and the output rules.

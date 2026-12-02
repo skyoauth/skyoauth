@@ -3,7 +3,10 @@
 //! job as `cargo nextest run -p skyoauth-scenarios --test pg`.
 //!
 //! Every test needs `SKYOAUTH_IT_DATABASE_URL` and fails without it
-//! ([`skyoauth_scenarios::pg::TestDb`]). Modules come from the layer
+//! ([`skyoauth_scenarios::pg::TestDb`]). The two binary tests of
+//! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
+//! absolute path of the built `skyoauth-operator`, and fail loudly without
+//! it. Modules come from the layer
 //! directories, so a test's full name is module-qualified, for example
 //! `security::a29::a29_neg_binding_on_other_tenants_source`, and its
 //! registry test ID is `nextest:skyoauth-scenarios/pg/<that name>`
