@@ -122,14 +122,24 @@ writes the reply line to --out exactly as the service sent it, and prints
 the operation, its expiry and the replacement's identity (to give
 verify-challenge as --replacement-identity). Once it has created --out,
 any other outcome leaves --out empty (a failed write to it is truncated
-away) and the message ends with: --out was created and is left empty:
-remove it; if --out cannot be emptied, the message says it may hold part
-of the challenge: remove it too. Remove --out only then: an --out that
-existed is never touched, and when only the output on standard output
-fails (exit 3), --out is complete. restore sends the response artifact
-(--response) and prints the replacement and the revoked credential IDs of
-its reply, with revoked_credential_ids_complete: yes or no (no: status
---response lists every one).
+away), and the message says: --out was created and is left empty: remove
+it. That is its last line, except on exit 6, where it is followed by:
+Nothing was changed by this command: it may be run again. If --out cannot
+be emptied, the message says it may hold part of the challenge: remove it
+too. No other message says to remove --out: an --out that existed is
+never touched, and when only the output on standard output fails
+(exit 3), --out is complete. Under a file-size limit (ulimit -f) the
+process may instead be killed by SIGXFSZ while it writes --out, before it
+can empty it, with no message and no exit code of its own: the challenge
+was issued, and --out is partial or empty: remove it. After an exit 5
+with no message (standard output and standard error both failed), --out
+may hold the complete challenge: if it is not empty, check it with
+verify-challenge first; to issue again, give a new --out path, since a
+repeat with the same --out fails while the file exists (exit 3: --out
+must be new). restore sends the response artifact (--response) and prints
+the replacement and the revoked credential IDs of its reply, with
+revoked_credential_ids_complete: yes or no (no: status --response lists
+every one).
 
 preview sends the response artifact (--response) and prints what its
 restore would enroll; preview and status change nothing on the service.

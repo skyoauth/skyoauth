@@ -3,11 +3,11 @@
 //! enrolled and the credential IDs it revoked
 //! (`docs/proposals/operator-cli-online.md`, "`preview` and `restore`").
 //!
-//! In this order: the response artifact is read and checked (exit 3 for
-//! the file, exit 1 for its bytes, and a signature that is not 64 bytes is
-//! refused, `refused (Length)`, never padded or cut), and only then is the
-//! socket's path checked and the one request sent. The signature is never
-//! printed.
+//! In this order: the response artifact is read and checked as `preview`
+//! reads it ([`online::response_request`]: exit 3 for the file, exit 1 for
+//! its bytes, and a signature that is not 64 bytes is refused,
+//! `refused (Length)`, never padded or cut), and only then is the socket's
+//! path checked and the one request sent. The signature is never printed.
 //!
 //! One request only: the reply lists at most 1000 revoked IDs with their
 //! count, and `revoked_credential_ids_complete: yes|no` says whether the
@@ -21,15 +21,9 @@
 
 use std::fmt::Write as _;
 
-use skyoauth_operator::{
-    local::{CallError, ErrorCode, Op, ResponseRequest},
-    recovery::VerifyError,
-};
+use skyoauth_operator::local::{CallError, ErrorCode, Op};
 
-use crate::{
-    Failure, Outcome, args::Restore, artifact, cmd_verify_response::MAX_RESPONSE_BYTES, input,
-    online, show::quoted,
-};
+use crate::{Failure, Outcome, args::Restore, online, show::quoted};
 
 /// What to run after a restore whose outcome is unknown.
 const RECONCILE: &str = "run skyoauth-operator status --reconcile restore --response FILE with \
@@ -50,15 +44,7 @@ pub fn run(flags: &Restore) -> Outcome {
 }
 
 fn restore(flags: &Restore) -> Result<String, Failure> {
-    let bytes = input::read_file("--response", &flags.response, MAX_RESPONSE_BYTES)?;
-    let response = artifact::response(&bytes)?;
-    // Refused here, before any connection: never padded or cut to 64.
-    let signature = <[u8; 64]>::try_from(response.signature.as_slice())
-        .map_err(|_| Failure::Refused(format!("refused (Length): {}", VerifyError::Length)))?;
-    let request = ResponseRequest {
-        operation_id: response.operation_id,
-        signature,
-    };
+    let request = online::response_request(&flags.response)?;
     let restored = online::client(&flags.socket)
         .restore(&request)
         .map_err(|err| {
