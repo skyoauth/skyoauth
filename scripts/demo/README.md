@@ -156,11 +156,19 @@ estimate the cut comes depends on how long `newPage()` and the recording's
 first frame take, and that is unbounded under load: with 8 renders at once,
 `newPage()` returned 87 to 298 ms late and the video started from 177 ms
 before to 383 ms after it returned, and a two-sided check (an estimate taken
-after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. None
-is needed either: the cut is the first non-black frame after the lead-in,
-and the player shows nothing but black from its load until t0, so the cut
-cannot be early, unless the recording caught a black start-up frame and none
-of the lead-in; that case is not yet detected (follow-up PR). Every render logs `lead-in cut X s, page-clock estimate Y
+after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. No
+clock check is needed on that side: the cut is the first non-black frame
+after the lead-in, and the player shows nothing but black from its load
+until t0, so the cut cannot be early, unless the recording caught a black
+start-up frame and none of the lead-in. That case is caught by the picture
+instead: the renderer checks the frame at the cut (the frame the mp4 starts
+from) and fails unless it shows the player, a light title bar (rows 0-35,
+mean grey at least 150) over a dark terminal (rows 36-607, mean grey at most
+100). A 25 fps recording with one black frame and then a blank white page
+until the player appears at 0.640 s has one black interval, 0-0.040 s,
+inside the late bound; its frame at the 0.040 s cut is white, so the render
+fails with `does not show the player: the frame at the cut has no dark
+terminal`, and a blank dark page fails on the title bar the same way. Every render logs `lead-in cut X s, page-clock estimate Y
 ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
 usually negative, by about the start-up time). A cut past the bound is never
 used: the render fails with the estimate, the bound, the delta and the
@@ -211,7 +219,12 @@ render; a copy that fails is reported on stderr and never replaces the
 render's own error, and a render that failed before the browser wrote a
 recording reports that nothing was kept. `demo.yml` sets it and, when a step fails, uploads the
 recordings as `demo-raw-recordings-N` (3 days). `render.e2e.test.mjs` checks that frame 0 is the player
-and that the caption bar changes at each cue boundary and not before;
+(title bar and terminal), runs the cut on clips generated with ffmpeg
+(`lavfi`, no browser) including the black-frame-then-white case above,
+and checks that the caption bar changes at each cue boundary and not
+before: unchanged is a mean difference below 4 and changed one above 6,
+disjoint ranges (a keyframe pulse measures 1.4-2.4, a caption change
+8.9-11.8);
 `vtt.test.mjs` runs the player's own script on a virtual clock and checks
 that each caption appears exactly at its cue's start, and that each title
 card (below) clears the terminal and the caption bar for exactly its step.

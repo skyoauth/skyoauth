@@ -4,9 +4,12 @@
 //
 // It renders the sample transcript twice and checks the mp4 (ffprobe:
 // 1280x720 H.264 yuv420p, 30 fps, no audio, faststart, duration of the
-// timeline), that the first frame is the player and not the black or blank
-// lead-in, that the caption bar changes at each VTT cue boundary, the VTT,
-// the checksums, and that both runs give the same transcript copy and VTT.
+// timeline), that the first frame is the player (its title bar and its
+// terminal) and not the black or blank lead-in, that the caption bar
+// changes at each VTT cue boundary, the VTT, the checksums, and that both
+// runs give the same transcript copy and VTT. Without the browser, it runs
+// the lead-in cut on recordings generated with ffmpeg (lavfi), and checks
+// the caption-change thresholds on synthetic caption bars.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -17,7 +20,22 @@ import { dirname, join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { FPS, HEIGHT, LEAD_IN_LATE_SLACK_MS, WIDTH, leadInLine, render } from './render.mjs';
+import {
+  FPS,
+  HEIGHT,
+  LEAD_IN_FILTER,
+  LEAD_IN_LATE_SLACK_MS,
+  RECORDING_FPS,
+  TERMINAL_MAX_GREY,
+  TITLE_BAR_MIN_GREY,
+  WIDTH,
+  checkPlayerFrame,
+  detectLeadIn,
+  ffmpegLeadInProbes,
+  leadInLine,
+  parseBlackIntervals,
+  render,
+} from './render.mjs';
 import timing from './timing.js';
 import { readTranscript } from './transcript.mjs';
 import { parseVtt, toVtt } from './vtt.mjs';
@@ -49,6 +67,23 @@ function meanAbsDiff(a, b) {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
   return sum / a.length;
+}
+
+// Two caption bars are unchanged when their mean absolute difference is
+// below CAPTION_UNCHANGED_BELOW, and changed when it is above
+// CAPTION_CHANGED_ABOVE; the ranges are disjoint, and a difference between
+// them is neither. A raw VP8 keyframe landing near a cue pulses the bar by
+// a mean of 1.4-2.4 (unchanged); a real caption change measures 8.9-11.8.
+const CAPTION_UNCHANGED_BELOW = 4;
+const CAPTION_CHANGED_ABOVE = 6;
+const captionUnchanged = (a, b) => meanAbsDiff(a, b) < CAPTION_UNCHANGED_BELOW;
+const captionChanged = (a, b) => meanAbsDiff(a, b) > CAPTION_CHANGED_ABOVE;
+
+// The first frame of `video` in 8-bit grey, WIDTH x HEIGHT.
+function firstFrame(video) {
+  const r = sh(FFMPEG, ['-v', 'error', '-i', video, '-frames:v', '1', '-vf', `scale=${WIDTH}:${HEIGHT},format=gray`, '-f', 'rawvideo', '-']);
+  assert.equal(r.status, 0, String(r.stderr));
+  return r.stdout;
 }
 
 // Top-level MP4 box types in file order.
@@ -133,11 +168,16 @@ describe('render.mjs end to end', () => {
     for (const r of [first, second]) {
       assert.ok(Number.isFinite(r.leadInSeconds) && r.leadInSeconds > 0, `lead-in cut ${r.leadInSeconds}`);
       assert.ok(r.leadInDeltaMs <= LEAD_IN_LATE_SLACK_MS, `delta ${r.leadInDeltaMs} ms`);
+      // render() checked the raw frame at the cut: the player's light title
+      // bar over its dark terminal.
+      t.diagnostic(`frame at the cut: title bar mean grey ${r.leadInFrame.titleBar.toFixed(1)}, terminal ${r.leadInFrame.terminal.toFixed(1)}`);
+      assert.ok(r.leadInFrame.titleBar >= TITLE_BAR_MIN_GREY && r.leadInFrame.terminal <= TERMINAL_MAX_GREY, JSON.stringify(r.leadInFrame));
     }
-    const r = sh(FFMPEG, ['-v', 'error', '-i', first.mp4, '-frames:v', '1', '-vf', 'crop=1280:36:0:0,format=gray', '-f', 'rawvideo', '-']);
-    assert.equal(r.status, 0);
-    const titleBar = r.stdout.reduce((a, b) => a + b, 0) / r.stdout.length;
-    assert.ok(titleBar > 150, `title bar mean grey ${titleBar}: frame 0 is not the player`);
+    // Frame 0 of each mp4 shows both regions too.
+    for (const r of [first, second]) {
+      const frame0 = checkPlayerFrame(firstFrame(r.mp4));
+      assert.deepEqual(frame0.problems, [], `frame 0 of ${r.mp4} is not the player`);
+    }
     const bar = captionBar(first.mp4, 0);
     assert.ok(bar.some((p) => p > 200), 'no caption text in frame 0');
   });
@@ -156,10 +196,8 @@ describe('render.mjs end to end', () => {
       const beforeA = captionBar(first.mp4, b - 0.5);
       const beforeB = captionBar(first.mp4, b - 0.15);
       const after = captionBar(first.mp4, b + 0.15);
-      // A raw VP8 keyframe landing near a cue pulses the bar by a mean of
-      // 1.4-2.4; a real caption change is 8.9-11.8. So 4 separates them.
-      assert.ok(meanAbsDiff(beforeA, beforeB) < 4, `caption bar changed before the cue at ${b} s`);
-      assert.ok(meanAbsDiff(beforeB, after) > 3, `caption bar did not change across the cue at ${b} s`);
+      assert.ok(captionUnchanged(beforeA, beforeB), `caption bar changed before the cue at ${b} s (mean diff ${meanAbsDiff(beforeA, beforeB).toFixed(2)})`);
+      assert.ok(captionChanged(beforeB, after), `caption bar did not change across the cue at ${b} s (mean diff ${meanAbsDiff(beforeB, after).toFixed(2)})`);
     }
   });
 
@@ -186,6 +224,116 @@ describe('render.mjs end to end', () => {
     assert.equal(sha256(second.transcript), sha256(first.transcript));
     assert.equal(sha256(first.transcript), sha256(SAMPLE));
     assert.equal(sha256(second.vtt), sha256(first.vtt));
+  });
+});
+
+describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', () => {
+  // lavfi sources for a 25 fps WIDTH x HEIGHT segment of `seconds`: black,
+  // a blank white page, a blank dark page (the terminal colour, no title
+  // bar) and the player (title bar, terminal, caption bar; player.html's
+  // colours).
+  const size = `s=${WIDTH}x${HEIGHT}:r=${RECORDING_FPS}`;
+  const segment = {
+    black: (d) => `color=c=black:${size}:d=${d}`,
+    white: (d) => `color=c=white:${size}:d=${d}`,
+    dark: (d) => `color=c=0x161b22:${size}:d=${d}`,
+    player: (d) =>
+      `color=c=0x161b22:${size}:d=${d},drawbox=x=0:y=0:w=${WIDTH}:h=36:color=0xd0d7de:t=fill,drawbox=x=0:y=${HEIGHT - 112}:w=${WIDTH}:h=112:color=0x0b0e13:t=fill`,
+  };
+  // Writes the segments, in order, as a VP8 webm like Playwright's.
+  const clip = (name, ...parts) => {
+    const path = join(TMP, `${name}.webm`);
+    const inputs = parts.flatMap(([kind, d]) => ['-f', 'lavfi', '-i', segment[kind](d)]);
+    const concat = `${parts.map((_, i) => `[${i}:v]`).join('')}concat=n=${parts.length}:v=1:a=0,format=yuv420p[v]`;
+    const r = sh(FFMPEG, ['-v', 'error', '-y', ...inputs, '-filter_complex', concat, '-map', '[v]', '-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '1M', '-qmin', '0', '-qmax', '50', '-crf', '8', path], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${FFMPEG} could not write the ${name} clip (needs lavfi and libvpx): ${r.stderr}`);
+    return path;
+  };
+  const leadIn = (path, estimateMs = 905) => detectLeadIn({ estimateMs, ...ffmpegLeadInProbes(FFMPEG, path) });
+  const fails = (fn) => {
+    let error;
+    assert.throws(fn, (e) => {
+      error = e;
+      return true;
+    });
+    assert.equal(error.constructor.name, 'RenderError');
+    return error.message;
+  };
+
+  it('cuts a black lead-in followed by the player at the first player frame', () => {
+    const path = clip('lead-in-then-player', ['black', 0.84], ['player', 2]);
+    const lead = leadIn(path);
+    assert.equal(lead.cutSeconds, 0.84);
+    assert.deepEqual(lead.frame.problems, []);
+    assert.ok(lead.frame.titleBar > 200 && lead.frame.terminal < 40, JSON.stringify(lead.frame));
+  });
+
+  it("refuses the reviewer's case: one black frame, blank white until the player at 0.640 s", () => {
+    const path = clip('black-frame-then-white', ['black', 0.04], ['white', 0.6], ['player', 2]);
+    // One black interval, 0-0.040 s, well inside the late bound: the clock
+    // alone accepts a 0.040 s cut, 600 ms early.
+    const { detect } = ffmpegLeadInProbes(FFMPEG, path);
+    assert.deepEqual(parseBlackIntervals(detect(LEAD_IN_FILTER)), [{ start: 0, end: 0.04 }]);
+    assert.match(
+      fails(() => leadIn(path)),
+      /^lead-in cut 0\.040 s does not show the player: the frame at the cut has no dark terminal \(rows 36-607 mean grey 2\d\d\.\d, at most 100 allowed\); .*delta -865 ms; black interval 0\.000-0\.040 s$/,
+    );
+  });
+
+  it('refuses one black frame followed by a blank dark page: no title bar', () => {
+    const path = clip('black-frame-then-dark', ['black', 0.04], ['dark', 0.6], ['player', 2]);
+    const { detect } = ffmpegLeadInProbes(FFMPEG, path);
+    assert.deepEqual(parseBlackIntervals(detect(LEAD_IN_FILTER)), [{ start: 0, end: 0.04 }]);
+    assert.match(fails(() => leadIn(path)), /^lead-in cut 0\.040 s does not show the player: the frame at the cut has no light title bar \(rows 0-35 mean grey \d+\.\d, at least 150 needed\); /);
+  });
+});
+
+describe('the caption-bar change thresholds (pure)', () => {
+  // A caption bar (1280 x 110 grey): background 14, with light "text"
+  // pixels (230) on every `step`-th pixel of rows 35..74 from column `from`
+  // to `to`.
+  const bar = (from, to, step = 3, shift = 0) => {
+    const b = Buffer.alloc(1280 * 110, 14);
+    for (let y = 35; y < 75; y++) for (let x = from; x < to; x += step) b[y * 1280 + x] = 230;
+    return shift ? Buffer.from(b.map((p) => Math.min(255, p + shift))) : b;
+  };
+
+  it('the unchanged and changed ranges are disjoint', () => {
+    assert.ok(CAPTION_UNCHANGED_BELOW < CAPTION_CHANGED_ABOVE);
+  });
+
+  it('a brightness pulse with no cue change is unchanged, and never a change', () => {
+    // A keyframe pulse: the whole bar brighter by 1-2 grey levels (mean
+    // 1.4-2.4 measured), or a lighter background at the text.
+    const base = bar(200, 1000);
+    for (const shift of [1, 2]) {
+      const pulse = bar(200, 1000, 3, shift);
+      assert.ok(captionUnchanged(base, pulse), `pulse of ${meanAbsDiff(base, pulse)}`);
+      assert.ok(!captionChanged(base, pulse), `pulse of ${meanAbsDiff(base, pulse)} counted as a change`);
+    }
+    // A pulse at the old overlap (more than 3, less than 4) is no change
+    // either: the old thresholds accepted it as both.
+    const overlap = bar(200, 1000, 3, 0);
+    for (let i = 0; i < overlap.length; i++) overlap[i] = Math.min(255, overlap[i] + (i % 2 ? 4 : 3));
+    const d = meanAbsDiff(base, overlap);
+    assert.ok(d > 3 && d < 4, `overlap pulse ${d}`);
+    assert.ok(captionUnchanged(base, overlap) && !captionChanged(base, overlap));
+  });
+
+  it('a different caption is a change, and never unchanged', () => {
+    // One caption's text, then another's elsewhere in the bar.
+    const a = bar(300, 600, 4);
+    const b = bar(640, 960, 4);
+    const d = meanAbsDiff(a, b);
+    assert.ok(d > 8 && d < 12, `caption change of ${d}, outside the measured 8.9-11.8`);
+    assert.ok(captionChanged(a, b) && !captionUnchanged(a, b));
+  });
+
+  it('a difference between the ranges is neither', () => {
+    const a = bar(200, 1000);
+    const b = Buffer.from(a.map((p) => Math.min(255, p + 5)));
+    assert.ok(Math.abs(meanAbsDiff(a, b) - 5) < 0.1);
+    assert.ok(!captionUnchanged(a, b) && !captionChanged(a, b));
   });
 });
 
