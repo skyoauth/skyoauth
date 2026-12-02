@@ -435,7 +435,7 @@ fn the_help_names_the_online_commands() {
         // process (the default action of `SIGXFSZ`) before it can empty it.
         "Under a file-size limit (ulimit -f) the\nprocess may instead be killed by SIGXFSZ \
          while it writes --out, before it\ncan empty it, with no message and no exit code of \
-         its own: the challenge\nwas issued, and --out is partial or empty: remove it.",
+         its own: the challenge\nwas issued, and --out is partial or empty. The signal can also come\nlater, when a redirected summary reaches its limit after --out was\nsaved: if the cause is unexplained, keep an --out that existed, and\ncheck a nonempty new --out with verify-challenge before removing it.",
         // An issue that committed whose output and error output both failed
         // is exit 5 with `--out` complete: verify it, reissue to a new path.
         "After an exit 5\nwith no message (standard output and standard error both failed), \

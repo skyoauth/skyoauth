@@ -173,7 +173,10 @@ before it can empty `--out`: the challenge was issued, `--out` is left
 partial or empty, and no message says so, with no exit code of its own
 (as for `sign`, [D1](operator-cli-artifacts.md)). The binary handles no
 signal; the exit 3 of a write over the limit holds only where `SIGXFSZ`
-is ignored.
+is ignored. The same signal can also come later, when a redirected summary
+reaches its size limit after `--out` was saved, so an unexplained signal
+does not show that `--out` is incomplete: keep an `--out` that existed,
+and verify a nonempty new `--out` (`verify-challenge`) before removing it.
 
 `LocalClient::issue_challenge` returns the parsed `Challenge`, not the
 reply's bytes, so the verbatim artifact needs a small library addition
@@ -316,7 +319,7 @@ As D1 (proposed where D1 did not decide it):
   no value (`PathError` names the problem, never the path).
 - Success of a write whose output then fails: exit 3 as D1, and standard
   error says what succeeded, so the operator does not repeat a committed
-  write: `the restore committed, but its output cannot be written: run
+  `bootstrap` or `restore`: `the restore committed, but its output cannot be written: run
   status --reconcile restore`; for `issue-challenge`, whose own write to
   `--out` fails after the issue, `the challenge was issued, but --out
   cannot be written: issue again`, after the line that names the `--out`
@@ -325,8 +328,12 @@ As D1 (proposed where D1 did not decide it):
   part of the challenge (above). A write to standard error that then fails
   too makes such a write exit 5, not 3: no message could say what it
   committed (with exit 5, standard error may be unavailable, so none of
-  these lines may have been printed), so it must not be repeated. A failed
-  write to standard error never lowers a 5.
+  these lines may have been printed), so a `bootstrap` or `restore` of it
+  must not be repeated, but reconciled. An `issue-challenge` is not
+  reconciled: after its 5 the rule is to verify a nonempty `--out` first
+  and to issue again, to a fresh `--out`, when an empty `--out` or none
+  shows that nothing was saved (the scripting rule under the exit codes
+  above). A failed write to standard error never lowers a 5.
 
 ## Idempotence
 

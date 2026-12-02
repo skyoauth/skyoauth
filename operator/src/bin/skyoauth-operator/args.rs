@@ -131,7 +131,11 @@ never touched, and when only the output on standard output fails
 (exit 3), --out is complete. Under a file-size limit (ulimit -f) the
 process may instead be killed by SIGXFSZ while it writes --out, before it
 can empty it, with no message and no exit code of its own: the challenge
-was issued, and --out is partial or empty: remove it. After an exit 5
+was issued, and --out is partial or empty. The signal can also come
+later, when a redirected summary reaches its limit after --out was
+saved: if the cause is unexplained, keep an --out that existed, and
+check a nonempty new --out with verify-challenge before removing it.
+After an exit 5
 with no message (standard output and standard error both failed), --out
 may hold the complete challenge: if it is not empty, check it with
 verify-challenge first; to issue again, give a new --out path, since a
