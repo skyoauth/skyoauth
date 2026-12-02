@@ -308,6 +308,20 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
 - **Redaction still applies:** no key, signature or credential bytes in a
   transcript, a caption or a video frame, with the same redaction check, which
   runs on every run.
+- **Characters refused in transcript text** (every record type, chapter
+  titles included), each reported by its code point and never stripped: CR
+  and the other C0 controls but LF, DEL and the C1 controls; the
+  bidirectional marks and embedding, override and isolate characters
+  (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069); the
+  invisible format characters U+00AD, U+180E, U+200B to U+200D, U+2060 to
+  U+2064 and U+FEFF, anywhere in the text (they show nothing and can split
+  a secret so that no rule sees it whole; a zero width joiner in an emoji
+  sequence is refused too); and the line and paragraph separators U+2028
+  and U+2029. A
+  printed name has the same characters escaped (`<U+200B>`). The Bearer
+  rule's blanks are a fixed list, not a regular expression's `\s`: space,
+  tab, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F and U+3000
+  (`scripts/demo/README.md`).
 - **Open questions of the release job** (not 7a to 7d, which are about the gate
   job of layout §6):
   - the trigger: `release: published` or a tag push;
@@ -458,8 +472,8 @@ when it is `milestone.json` or a journey file name and matches no secret
 rule or value (else `<entry N>`), a journey id only when neither it nor its
 file name matches one (else its place, `journeys[2]`), a path argument that
 matches one is `<argument N>`, a printed path is joined as text and never
-normalized, and every printed name has its control and bidirectional
-characters escaped (`<U+001B>`).
+normalized, and every printed name has its control, bidirectional and
+invisible characters escaped (`<U+001B>`, section 5).
 
 **Accepted limit (the directory race):** the directory and its entries are
 checked for links once, with `lstat`, and the entries are then read

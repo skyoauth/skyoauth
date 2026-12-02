@@ -958,3 +958,38 @@ describe('the directory is looked up as given (round 3, review finding a)', () =
     assert.equal(r.stderr, '../<entry 4>: a nested directory: a milestone directory holds only milestone.json and its journey files\n');
   });
 });
+
+// Invisible format characters and line/paragraph separators (refused in
+// transcript text, escaped in printed names), as [character, U+ code].
+const INVISIBLE = [0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff].map((cp) => [String.fromCodePoint(cp), cp.toString(16).toUpperCase().padStart(4, '0')]);
+
+describe('invisible characters in chapter titles and printed names', () => {
+  it('a chapter title holding one is refused with the control message', () => {
+    for (const [ch, code] of INVISIBLE) {
+      assert.deepEqual(errorsOf(journey(`M1a-1: SAMPLE ti${ch}tle`, ['caption', 'c'])), [{ line: 1, message: `control or bidirectional character U+${code} in "text"` }], code);
+    }
+  });
+
+  it('check-milestone refuses one in a journey\'s chapter title, at its file and line', () => {
+    const lines = sampleLines('m1a-2.jsonl');
+    const chapter = JSON.parse(lines[0]);
+    lines[0] = line(0, 'chapter', chapter.text.replace(' ', ' \u200b'));
+    const dir = milestone({ 'm1a-2.jsonl': `${lines.join('\n')}\n` });
+    assert.deepEqual(problemsOf(dir), ['m1a-2.jsonl:1: control or bidirectional character U+200B in "text"']);
+  });
+
+  it('printableName escapes each one, and leaves visible blanks (NBSP, U+3000) as they are', () => {
+    for (const [ch, code] of INVISIBLE) assert.equal(printableName(`a${ch}b`), `a<U+${code}>b`, code);
+    assert.equal(printableName('a\u00a0b\u3000c'), 'a\u00a0b\u3000c');
+  });
+
+  it('check prints a path holding one escaped', () => {
+    const parent = join(TMP, 'zw\u200bsp\u2028x');
+    mkdirSync(parent);
+    const r = cliRun(['check', join(parent, 'missing.jsonl')]);
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${printableName(parent)}/missing.jsonl: cannot read: ENOENT`), r.stderr);
+    assert.ok(printableName(parent).endsWith('zw<U+200B>sp<U+2028>x'));
+    assert.ok(!/[\u200b\u2028]/.test(r.stdout + r.stderr), JSON.stringify(r.stderr));
+  });
+});

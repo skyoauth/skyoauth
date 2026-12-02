@@ -63,8 +63,15 @@ unknown key names (so a rejected secret is not printed into a CI log); exit
 Refused in each line of a record's text:
 
 - unknown fields, types and allow markers; CR, other control characters and
-  bidirectional characters; a line over 120 characters; a record over
-  16 KiB; a missing final line feed;
+  bidirectional characters (the marks U+061C, U+200E and U+200F included);
+  the invisible format characters U+00AD (soft hyphen), U+180E, U+200B to
+  U+200D (zero width space, non-joiner, joiner), U+2060 (word joiner),
+  U+2061 to U+2064 and U+FEFF anywhere in the text; the line and paragraph
+  separators U+2028 and U+2029. Each is refused with its code point, never
+  stripped: it could split a secret so that no rule below sees it whole. A
+  zero width joiner in an emoji sequence is refused too. Also refused: a
+  line over 120 characters; a record over 16 KiB; a missing final line
+  feed;
 - timestamp-like values: a date with a time, an HTTP date, a time of day
   with seconds, a number of exactly 10 digits (seconds) or 13 (milliseconds)
   whose value is a Unix time from 2001-09-09 to 2286-11-20, whatever the
@@ -83,9 +90,10 @@ are what the allow marker below and the Authorization rule refer to:
   (any case; a header, or a quoted JSON or YAML key, also JSON-escaped as
   in `{\"Authorization\": \"Bearer ...\"}`) the Bearer value must be
   exactly `<redacted>` in the record: anything else, `<redacted>x`, an
-  empty value or `$TOKEN` included, is refused. The value ends at a blank,
-  a quote, a comma or a semicolon, or at an escape that decodes to a blank
-  or a quote: `\n`, `\r`, `\t`, `\"` or `\'`, lower case only. Any other
+  empty value or `$TOKEN` included, is refused. The value ends at a blank
+  (below), a line feed, a quote, a comma or a semicolon, or at an escape
+  that decodes to a blank or a quote: `\n`, `\r`, `\t`, `\"` or `\'`,
+  lower case only. Any other
   backslash is part of the value, so `<redacted>\\abc`, `<redacted>\/abc`,
   `<redacted>\b`, `<redacted>\f`, `<redacted>\u0041` and an upper-case
   `<redacted>\N` or `<redacted>\U1b2c3` are refused. When the value is
@@ -100,7 +108,15 @@ are what the allow marker below and the Authorization rule refer to:
   `resource_metadata` (any case: `WWW-Authenticate: Bearer
   realm="skyoauth"`, `Bearer error="invalid_token"`, also with JSON-escaped
   quotes). Any other `name=` after `Bearer` is a padded token and refused
-  (`Bearer dGhpc2lz...MTI=` in a JSON value, `Bearer a1b2c3d4=e5f6`);
+  (`Bearer dGhpc2lz...MTI=` in a JSON value, `Bearer a1b2c3d4=e5f6`).
+  A blank, in both rules (after `Bearer`, around the field's `:` or `=`,
+  and where a field's value ends), is a space, a tab, or one of the
+  visible Unicode spaces U+00A0 (no-break space), U+1680, U+2000 to
+  U+200A, U+202F, U+205F and U+3000: `Bearer` and a no-break space before
+  a token is refused like `Bearer` and a space, and `<redacted>`, a
+  no-break space and more text passes like `<redacted>` and a space.
+  Nothing else is a blank (not VT, FF, CR, U+2028, U+2029 or U+FEFF,
+  which the character rule refuses anyway);
 - a hex run of 96 digits or more (an Ed25519 signature is 128). A 64-digit
   run, a public key or a hash, passes: it cannot be told from a seed, so
   only the seeds given with `--secret-file` are refused at that size;
@@ -342,9 +358,11 @@ given:
 - a path argument (of `check` or `check-milestone`) that matches a secret
   rule or value is `<argument N>`;
 - every other name printed (paths, `--secret-file` paths and labels,
-  `--secret-env` names) has its control and bidirectional characters and
-  line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
-  rewrite a line or fake another message.
+  `--secret-env` names) has the characters the transcript text refuses
+  (control, bidirectional and invisible characters, U+2028 and U+2029)
+  and line feeds escaped as `<U+001B>` or `<U+200B>`, so a name cannot
+  move the cursor, rewrite a line, fake another message or hide a
+  character.
 
 A manifest, a journey line or a `--secret-file` too deeply nested to read
 is reported as such (the last one as a usage error). At most 20 bad entries
