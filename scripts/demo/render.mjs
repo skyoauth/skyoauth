@@ -99,13 +99,17 @@ export const RECORDING_FRAME_MS = 1000 / RECORDING_FPS;
 // depends on how long newPage() and the first frame take, which is
 // unbounded under load (with 8 renders at once newPage() returned 87 to
 // 298 ms late, and the video started from 177 ms before to 383 ms after
-// it returned), so there is no early-side check. None is needed: the cut
-// is the end of the lead-in's black interval, the first non-black frame,
-// and the player shows nothing but black from its load until t0. The bound
-// catches a cut seconds late (a recording whose frames froze for 4.4 s
-// after t0 under load, black from 0.12 to 5.24 s). A cut a frame or two
-// off is caught by nothing here; the quiet lead-in, checked by the e2e
-// test, is what keeps the cut on its frame.
+// it returned), so there is no early-side check. None is needed in the
+// usual case: the cut is the end of the lead-in's black interval, the first
+// non-black frame, and the player shows nothing but black from its load
+// until t0. The exception is a recording that caught a black start-up
+// frame and none of the lead-in: that case is not yet detected (follow-up
+// PR). The bound catches a cut later than the start-up time plus 80 ms
+// (measured start-up 69-503 ms under 8 concurrent renders), for example a
+// recording whose frames froze for 4.4 s after t0 under load, black from
+// 0.12 to 5.24 s. A cut a frame or two off is caught by nothing here; the
+// quiet lead-in, checked by the e2e test, is what keeps the cut on its
+// frame.
 export const LEAD_IN_LATE_SLACK_MS = 2 * RECORDING_FRAME_MS;
 // The one blackdetect run: any black frame counts (the player's own frames
 // are never black).

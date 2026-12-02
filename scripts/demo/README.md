@@ -149,7 +149,8 @@ before to 383 ms after it returned, and a two-sided check (an estimate taken
 after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. None
 is needed either: the cut is the first non-black frame after the lead-in,
 and the player shows nothing but black from its load until t0, so the cut
-cannot be early. Every render logs `lead-in cut X s, page-clock estimate Y
+cannot be early, unless the recording caught a black start-up frame and none
+of the lead-in; that case is not yet detected (follow-up PR). Every render logs `lead-in cut X s, page-clock estimate Y
 ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
 usually negative, by about the start-up time). A cut past the bound is never
 used: the render fails with the estimate, the bound, the delta and the
@@ -177,7 +178,9 @@ bound. That is deliberate: a failed render is better than a misaligned
 video. Rerun it on a quieter runner; `DEMO_KEEP_RAW` keeps the recording
 for a look.
 
-A cut a frame or two late is not caught by the bound; the quiet lead-in
+A mis-cut is caught only once it is later than the start-up time plus 80 ms
+(measured start-up 69-503 ms under 8 concurrent renders); a cut a frame or
+two late is not caught by the bound. The quiet lead-in
 below is what keeps the cut on its frame, and the e2e test checks the
 captions against the cues.
 

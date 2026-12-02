@@ -156,7 +156,9 @@ describe('render.mjs end to end', () => {
       const beforeA = captionBar(first.mp4, b - 0.5);
       const beforeB = captionBar(first.mp4, b - 0.15);
       const after = captionBar(first.mp4, b + 0.15);
-      assert.ok(meanAbsDiff(beforeA, beforeB) < 1, `caption bar changed before the cue at ${b} s`);
+      // A raw VP8 keyframe landing near a cue pulses the bar by a mean of
+      // 1.4-2.4; a real caption change is 8.9-11.8. So 4 separates them.
+      assert.ok(meanAbsDiff(beforeA, beforeB) < 4, `caption bar changed before the cue at ${b} s`);
       assert.ok(meanAbsDiff(beforeB, after) > 3, `caption bar did not change across the cue at ${b} s`);
     }
   });
