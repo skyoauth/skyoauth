@@ -104,7 +104,8 @@ const EXIT_USAGE: u8 = 2;
 /// by the effective user or not of mode 0600), the system clock could not
 /// be read, `--out` exists or could not be created or written, or the
 /// output could not be written (whatever the command's result was but 5;
-/// after a write that succeeded, the message says what was committed).
+/// after a write that succeeded, the message says what was committed: also
+/// after an issue whose `--out` cannot then be written).
 const EXIT_IO: u8 = 3;
 
 /// `verify-challenge`: every given check passed, but the replacement is not
@@ -116,9 +117,10 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// committed it (`bootstrap`, `issue-challenge`, `restore`). Do not repeat
 /// a `bootstrap` or a `restore`: the message's next line says what to run
 /// first; an `issue-challenge` cannot be reconciled, so the next line says
-/// to issue again. Also a write that committed but whose output and error
-/// output both could not be written: no message can say what it
-/// committed. `preview` and `status` never exit 5.
+/// to issue again. Also a write that committed but that no channel could
+/// say so: its output and error output both could not be written, or an
+/// issue whose `--out` could not be written and whose error output could
+/// not be either. `preview` and `status` never exit 5.
 const EXIT_UNKNOWN: u8 = 5;
 
 /// Nothing was changed by this command: the request was not sent, or the
@@ -140,6 +142,11 @@ enum Failure {
     Usage(String),
     /// [`EXIT_IO`].
     Io(String),
+    /// [`EXIT_IO`] after a write that committed: the message says what was
+    /// committed (an issue whose `--out` cannot then be written); when the
+    /// message cannot be written either, [`EXIT_UNKNOWN`].
+    #[cfg_attr(not(unix), allow(dead_code))]
+    IoAfterCommit(String),
     /// [`EXIT_NOT_CONFIRMED`].
     NotConfirmed(String),
     /// [`EXIT_UNKNOWN`].
@@ -155,7 +162,7 @@ impl Failure {
         match self {
             Self::Refused(_) => EXIT_REFUSED,
             Self::Usage(_) => EXIT_USAGE,
-            Self::Io(_) => EXIT_IO,
+            Self::Io(_) | Self::IoAfterCommit(_) => EXIT_IO,
             Self::NotConfirmed(_) => EXIT_NOT_CONFIRMED,
             Self::Unknown(_) => EXIT_UNKNOWN,
             Self::Unchanged(_) => EXIT_UNCHANGED,
@@ -167,6 +174,7 @@ impl Failure {
             Self::Refused(message)
             | Self::Usage(message)
             | Self::Io(message)
+            | Self::IoAfterCommit(message)
             | Self::NotConfirmed(message)
             | Self::Unknown(message)
             | Self::Unchanged(message) => message,
@@ -179,6 +187,7 @@ impl Failure {
         let (Self::Refused(message)
         | Self::Usage(message)
         | Self::Io(message)
+        | Self::IoAfterCommit(message)
         | Self::NotConfirmed(message)
         | Self::Unknown(message)
         | Self::Unchanged(message)) = &mut self;
@@ -298,8 +307,9 @@ fn main() -> ExitCode {
         }
     }
     // The result was not delivered: exit 3, whatever it was, and say why.
-    // A write that committed says so on standard error.
-    let mut says_committed = false;
+    // A write that committed says so on standard error, as does the message
+    // of a failure after a write that committed.
+    let mut says_committed = matches!(outcome.result, Err(Failure::IoAfterCommit(_)));
     if let Err(err) = write_output(&outcome.output) {
         code = EXIT_IO;
         errors.push_str(&format!(

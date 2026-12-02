@@ -120,11 +120,16 @@ file (mode 0600 on Unix; an existing file is never overwritten), before it
 sends the replacement's key file, trust anchor and new recovery key; it
 writes the reply line to --out exactly as the service sent it, and prints
 the operation, its expiry and the replacement's identity (to give
-verify-challenge as --replacement-identity). On any other outcome --out is
-left empty: remove it. restore sends the response artifact (--response)
-and prints the replacement and the revoked credential IDs of its reply,
-with revoked_credential_ids_complete: yes or no (no: status --response
-lists every one).
+verify-challenge as --replacement-identity). Once it has created --out,
+any other outcome leaves --out empty (a failed write to it is truncated
+away) and the message ends with: --out was created and is left empty:
+remove it; if --out cannot be emptied, the message says it may hold part
+of the challenge: remove it too. Remove --out only then: an --out that
+existed is never touched, and when only the output on standard output
+fails (exit 3), --out is complete. restore sends the response artifact
+(--response) and prints the replacement and the revoked credential IDs of
+its reply, with revoked_credential_ids_complete: yes or no (no: status
+--response lists every one).
 
 preview sends the response artifact (--response) and prints what its
 restore would enroll; preview and status change nothing on the service.
@@ -143,19 +148,19 @@ confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered), or the help was printed; 1 refused (sign: also a seed file of at
 most 128 bytes that is not a seed; online: also refused by the service, or
-a response whose signature is not 64 bytes or a request over 64 KiB,
-before anything is sent); 2 usage error; 3 a file, the clock or the output
-could not be read or written (sign: also a seed file that is not protected
-as above or is larger than 128 bytes; sign, issue-challenge: also an --out
+a response whose signature is not 64 bytes or a request over 64 KiB, before
+anything is sent); 2 usage error; 3 a file, the clock or the output could
+not be read or written (sign: also a seed file that is not protected as
+above or is larger than 128 bytes; sign, issue-challenge: also an --out
 that exists; after a write that succeeded, the message says what was
-committed; a 5 stays 5, and a write that succeeded whose standard error
-cannot be written either is 5); 4 (verify-challenge) every given check
-passed, but the replacement is not confirmed; 5 the outcome of a write
-(bootstrap, issue-challenge, restore) is unknown: do not repeat a
-bootstrap or a restore, reconcile first as the message says; an
-issue-challenge cannot be reconciled: issue again; 6 nothing was changed:
-the request was not sent, or the reply of preview or status cannot be
-believed; the same command may be run again.
+committed, as does an issue whose --out cannot then be written; a 5 stays
+5, and such a write whose standard error cannot be written either is 5);
+4 (verify-challenge) every given check passed, but the replacement is not
+confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore)
+is unknown: do not repeat a bootstrap or a restore, reconcile first as the
+message says; an issue-challenge cannot be reconciled: issue again;
+6 nothing was changed: the request was not sent, or the reply of preview
+or status cannot be believed; the same command may be run again.
 ";
 
 /// A command and its flags.

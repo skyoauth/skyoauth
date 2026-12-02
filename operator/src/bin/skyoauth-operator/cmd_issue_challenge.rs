@@ -15,10 +15,17 @@
 //! the key file (the service stays its authority: `verify-challenge`
 //! checks the challenge's against it).
 //!
-//! On any other outcome nothing is written to `--out`, which is left empty,
-//! and the message says so: the binary removes no file by path. An issue of
-//! unknown outcome (exit 5) cannot be reconciled: issue again (lead ruling
-//! Q5).
+//! On any other outcome once `--out` was created, `--out` is left empty
+//! (nothing is written to it, or what was written is truncated away when
+//! its write or synchronization fails), and the message's last line says
+//! to remove it: the binary removes no file by path. When it cannot be
+//! emptied, that line says it may hold part of the challenge. No other
+//! message says to remove `--out`: not one of an `--out` that existed,
+//! which nothing touched, nor the one of a success whose output failed,
+//! after which `--out` is complete. An issue of unknown outcome (exit 5)
+//! cannot be reconciled: issue again (lead ruling Q5). A write to `--out`
+//! that fails after the issue is exit 3, or 5 when its message cannot be
+//! written either ([`Failure::IoAfterCommit`]).
 //!
 //! [`LocalClient::issue_challenge_verbatim`]: skyoauth_operator::local::LocalClient::issue_challenge_verbatim
 
@@ -44,6 +51,10 @@ const AFTER_A_RETRY: &str = "if a restore of an earlier challenge for this repla
 
 /// The last line of the message of every failure once `--out` was created.
 const LEFT_EMPTY: &str = "--out was created and is left empty: remove it";
+
+/// The last line instead of [`LEFT_EMPTY`] when `--out` was written in part
+/// and cannot be emptied (followed by the kind of the error).
+const NOT_EMPTIED: &str = "--out was created and cannot be emptied";
 
 pub fn run(flags: &IssueChallenge) -> Outcome {
     match issue(flags) {
@@ -81,12 +92,18 @@ fn issue(flags: &IssueChallenge) -> Result<String, Failure> {
             };
             failure.with_line(LEFT_EMPTY)
         })?;
-    out_file::write(&mut out, &issued.line).map_err(|kind| {
-        Failure::Io(format!(
+    if let Err(kind) = out_file::write(&mut out, &issued.line) {
+        let last_line = match out_file::empty(&out) {
+            Ok(()) => LEFT_EMPTY.to_owned(),
+            Err(cleanup) => {
+                format!("{NOT_EMPTIED} ({cleanup}): it may hold part of the challenge: remove it")
+            }
+        };
+        return Err(Failure::IoAfterCommit(format!(
             "--out: the file cannot be written ({kind})\nthe challenge was issued, but --out \
-             cannot be written: issue again; --out may hold part of the challenge: remove it"
-        ))
-    })?;
+             cannot be written: issue again\n{last_line}"
+        )));
+    }
     let mut output = String::new();
     // Writing to a `String` cannot fail.
     let _ = write!(

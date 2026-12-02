@@ -155,9 +155,15 @@ output shows `operation_id`, `expires_at`, `expected_revision`,
 `replacement_identity` (`public_identity_of_spki` of `--credential-spki`,
 to pass to `verify-challenge --replacement-identity`; the service stays
 the authority for it) and `result: ok; …; check it on the workstation with
-verify-challenge`. On any other outcome nothing is written to `--out`,
-which is left empty, and the message says to remove it (D1's precedent:
-the binary removes no file by path).
+verify-challenge`. On any other outcome once `--out` was created, it is
+left empty: nothing is written to it, or, when its write or
+synchronization fails, what was written is truncated away; the message's
+last line is `--out was created and is left empty: remove it` (D1's
+precedent: the binary removes no file by path), or, when the truncation
+fails, that `--out` cannot be emptied and may hold part of the challenge:
+remove it. No other message says to remove `--out`: an `--out` that
+existed is never touched, and after a success whose output fails `--out`
+is complete.
 
 `LocalClient::issue_challenge` returns the parsed `Challenge`, not the
 reply's bytes, so the verbatim artifact needs a small library addition
@@ -205,12 +211,14 @@ D1's table, its meanings for 0 to 4 kept exactly, extended (proposed: Q2).
 | 2 | As D1: usage. Online also: a missing socket flag, a `--trust-ancestors` or wait out of its set, and an online command on a platform without Unix sockets (Q7). |
 | 3 | As D1: I/O. Online also: `--credential-spki`, `--challenge` or `--response` missing, unreadable or over its limit; `--out` that exists or cannot be created, written or synchronized. After a success the message says what succeeded (below). |
 | 4 | Unchanged: `verify-challenge` only; no online command exits 4. |
-| 5 | New. The outcome of a write is unknown (`CallError::Unknown` after `bootstrap`, `issue-challenge` or `restore`, `UncertainCommit` included): the service may have committed it. Do not repeat a `bootstrap` or a `restore`: reconcile first (`Retry::ReconcileFirst`); an `issue-challenge` cannot be reconciled: issue again (Q5). Also a write that committed whose output and error output both cannot be written. |
+| 5 | New. The outcome of a write is unknown (`CallError::Unknown` after `bootstrap`, `issue-challenge` or `restore`, `UncertainCommit` included): the service may have committed it. Do not repeat a `bootstrap` or a `restore`: reconcile first (`Retry::ReconcileFirst`); an `issue-challenge` cannot be reconciled: issue again (Q5). Also a write that committed but that no channel could say so: its output and error output both cannot be written, or an issue whose `--out` cannot be written and whose error output cannot be either. |
 | 6 | New. Nothing was changed by this command: the request was not sent (`CallError::NotSent`: the socket path refused, no connection, the total wait ran out before a byte was written), for every command; or `preview` or `status` got no reply that can be believed (`CallError::Unknown`, `PageMismatch` included), which change no row. The same command may be run again. |
 
-So 5 is `Retry::ReconcileFirst` and 6 is "nothing happened or nothing
-could have been written", which makes a script's rule simple: 6 may be
-retried, 5 never without the reconcile.
+So 5 is `Retry::ReconcileFirst` (or a commit that no channel could
+report) and 6 is "nothing happened or nothing could have been written",
+which makes a script's rule simple: 6 may be retried, 5 never without the
+reconcile, except after `issue-challenge`, which cannot be reconciled: its
+instruction after 5 is to issue again (Q5).
 
 ## Unknown outcomes and reconciling
 
@@ -294,10 +302,10 @@ As D1 (proposed where D1 did not decide it):
   error says what succeeded, so the operator does not repeat a committed
   write: `the restore committed, but its output cannot be written: run
   status --reconcile restore`; `the challenge was issued, but --out cannot
-  be written: issue again`. A write to standard error that then fails too
-  makes such a write exit 5, not 3: no message could say what it
-  committed, so it must not be repeated. A failed write to standard error
-  never lowers a 5.
+  be written: issue again` (then the line that says `--out` is left empty,
+  above). A write to standard error that then fails too makes such a write
+  exit 5, not 3: no message could say what it committed, so it must not be
+  repeated. A failed write to standard error never lowers a 5.
 
 ## Idempotence
 
@@ -417,6 +425,19 @@ recommendation that was made with the question.
 
 Everything else in the proposal stands, including `--out` created new
 before the request is sent, and the output rules.
+
+Two amendments since the rulings, with the slice 2 implementation:
+
+- **Exit 5 also covers "committed, but no channel could say so":** a write
+  that committed whose output and error output both cannot be written, or
+  an issue whose `--out` cannot be written and whose error output cannot
+  be either, exits 5, not 3 (ruling 2 defined 5 as an unknown outcome
+  only).
+- **The bootstrap-conflict hint:** a `conflict` from `bootstrap` adds `if
+  an earlier bootstrap may have committed, run status --reconcile
+  bootstrap with the same flags`, as lead ruling (c) does for a
+  `not_restorable` from `restore` and a `conflict` from `issue-challenge`
+  (Unknown outcomes and reconciling).
 
 ## Not verified
 

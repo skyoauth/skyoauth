@@ -388,8 +388,9 @@ fn online_usage_errors_are_exit_2() {
 
 /// The help names the five online commands, Unix only, their socket flags
 /// and the exit codes 5 and 6 (an issue-challenge of unknown outcome is
-/// issued again, never reconciled); it is printed for `--help` or `-h` where a
-/// flag of any is expected (never as a value).
+/// issued again, never reconciled), and when to remove an issue's `--out`
+/// (only when the message says so); it is printed for `--help` or `-h`
+/// where a flag of any is expected (never as a value).
 #[test]
 fn the_help_names_the_online_commands() {
     let help = online(&["--help"], &[]);
@@ -413,12 +414,19 @@ fn the_help_names_the_online_commands() {
         "issue-challenge creates --out, a new\nfile",
         "revoked_credential_ids_complete: yes or no",
         "On a\nplatform without Unix sockets, the online commands exit 2.",
-        "; 5 the outcome of a write\n(bootstrap, issue-challenge, restore) is unknown: do not \
-         repeat a\nbootstrap or a restore, reconcile first as the message says; an\n\
+        "; 5 the outcome of a write (bootstrap, issue-challenge, restore)\nis unknown: do not \
+         repeat a bootstrap or a restore, reconcile first as the\nmessage says; an \
          issue-challenge cannot be reconciled: issue again;",
-        "; a 5 stays 5, and a write that succeeded whose standard error\ncannot be written \
-         either is 5)",
-        "; 6 nothing was changed",
+        "after a write that succeeded, the message says what was\ncommitted, as does an issue \
+         whose --out cannot then be written; a 5 stays\n5, and such a write whose standard \
+         error cannot be written either is 5)",
+        "Once it has created --out,\nany other outcome leaves --out empty (a failed write to \
+         it is truncated\naway) and the message ends with: --out was created and is left \
+         empty:\nremove it; if --out cannot be emptied, the message says it may hold part\nof \
+         the challenge: remove it too. Remove --out only then: an --out that\nexisted is never \
+         touched, and when only the output on standard output\nfails (exit 3), --out is \
+         complete.",
+        "issue again;\n6 nothing was changed",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }

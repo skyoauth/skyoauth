@@ -2344,15 +2344,17 @@ fn a_write_unheard_on_both_outputs_is_exit_5() {
     }
 }
 
-/// A write to `--out` that fails after the challenge was issued is exit 3,
-/// and says that the challenge was issued and to issue again (the binary
-/// runs under `ulimit -f 0`, with `SIGXFSZ` ignored, so its write fails
-/// with `EFBIG`). Nothing is printed on standard output.
-#[test]
-fn an_out_write_that_fails_after_the_issue_is_exit_3() {
-    let fake = Fake::lines(&[golden_reply("issued")]);
-    let (rest, out) = Write::Issue.flags(&fake);
-    let script = r#"trap "" XFSZ; ulimit -f 0 || exit 99; exec "$0" "$@""#;
+/// Runs `issue-challenge` against `fake` with its golden flags under
+/// `ulimit -f blocks` (512-byte blocks), with `SIGXFSZ` ignored, so its
+/// write to `--out` fails with `EFBIG` past the limit; standard error
+/// `stderr`. Its output, and its `--out`.
+fn run_issue_limited(
+    fake: &Fake,
+    blocks: u32,
+    stderr: std::process::Stdio,
+) -> (std::process::Output, PathBuf) {
+    let (rest, out) = Write::Issue.flags(fake);
+    let script = format!(r#"trap "" XFSZ; ulimit -f {blocks} || exit 99; exec "$0" "$@""#);
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
@@ -2361,24 +2363,66 @@ fn an_out_write_that_fails_after_the_issue_is_exit_3() {
         .args(fake.flags())
         .args(rest)
         .stdin(std::process::Stdio::null())
-        // A coverage build writes its profile at exit, which `ulimit -f 0`
+        .stdout(std::process::Stdio::piped())
+        .stderr(stderr)
+        // A coverage build writes its profile at exit, which the limit
         // would fail and report on standard error.
         .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .expect("sh runs");
-    assert_eq!(fs::read(out.unwrap()).unwrap(), b"");
-    assert_eq!(fake.finish(), [golden_request("issue_challenge")]);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(3), "{stdout}{stderr}");
-    assert_eq!(stdout, "");
-    assert_eq!(
-        stderr,
-        format!(
-            "skyoauth-operator: --out: the file cannot be written ({})\nthe challenge was \
-             issued, but --out cannot be written: issue again; --out may hold part of the \
-             challenge: remove it\n",
-            io::ErrorKind::FileTooLarge
-        )
+    (output, out.unwrap())
+}
+
+/// The standard error of an issue whose write to `--out` failed with
+/// `EFBIG` and whose `--out` was then emptied.
+fn out_write_failed() -> String {
+    format!(
+        "skyoauth-operator: --out: the file cannot be written ({})\nthe challenge was issued, \
+         but --out cannot be written: issue again\n{LEFT_EMPTY}\n",
+        io::ErrorKind::FileTooLarge
+    )
+}
+
+/// A write to `--out` that fails after the challenge was issued is exit 3,
+/// says that the challenge was issued and to issue again, and leaves
+/// `--out` empty, which it says to remove: with no byte written
+/// (`ulimit -f 0`), and after a prefix was written (`ulimit -f 1`, one
+/// block of the reply line of 1444 bytes), which is truncated away.
+/// Nothing is printed on standard output.
+#[test]
+fn an_out_write_that_fails_after_the_issue_is_exit_3() {
+    assert!(
+        golden_reply("issued").len() > 512,
+        "a prefix fits the limit"
     );
+    for blocks in [0, 1] {
+        let fake = Fake::lines(&[golden_reply("issued")]);
+        let (output, out) = run_issue_limited(&fake, blocks, std::process::Stdio::piped());
+        assert_left_empty(&out);
+        assert_eq!(fake.finish(), [golden_request("issue_challenge")]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{blocks}: {stdout}{stderr}");
+        assert_eq!(
+            (stdout.as_str(), stderr),
+            ("", out_write_failed()),
+            "{blocks}"
+        );
+    }
+}
+
+/// A write to `--out` that fails after the challenge was issued, whose
+/// message cannot be written either (standard error a pipe whose reading
+/// end is closed), is exit 5, never 3: the challenge was issued and no
+/// channel could say so. `--out` is still left empty.
+#[test]
+fn an_out_write_that_fails_unheard_is_exit_5() {
+    let fake = Fake::lines(&[golden_reply("issued")]);
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    let (output, out) = run_issue_limited(&fake, 1, writer.into());
+    assert_left_empty(&out);
+    assert_eq!(fake.finish(), [golden_request("issue_challenge")]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
 }
