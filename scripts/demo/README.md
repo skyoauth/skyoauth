@@ -2,8 +2,9 @@
 
 The player, the transcript checker and the render script of
 [the demo walk-through proposal](../../docs/proposals/demo-walkthroughs.md)
-(§2 "The mechanism", §5). No journey exists yet: the only transcript is
-`sample/sample.transcript.jsonl`, an invented sample. A walk-through is not
+(§2 "The mechanism", §5, §6). No journey exists yet: the only transcripts
+are invented samples, `sample/sample.transcript.jsonl` and the sample
+milestone `sample/m1a/` (two short journeys). A walk-through is not
 evidence; only the conformance scenarios gate a release.
 
 ## Run
@@ -18,9 +19,10 @@ npx playwright install --with-deps chromium   # rendering only
 cd ../..
 
 node scripts/demo/transcript.mjs check scripts/demo/sample/sample.transcript.jsonl
+node scripts/demo/transcript.mjs check-milestone scripts/demo/sample/m1a
 node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out scripts/demo/out
 
-node --test scripts/demo/transcript.test.mjs scripts/demo/timing.test.mjs scripts/demo/vtt.test.mjs scripts/demo/workflows.test.mjs
+node --test scripts/demo/transcript.test.mjs scripts/demo/milestone.test.mjs scripts/demo/timing.test.mjs scripts/demo/vtt.test.mjs scripts/demo/workflows.test.mjs
 node --test scripts/demo/render.e2e.test.mjs   # needs Chromium and ffmpeg; fails without them
 ```
 
@@ -50,8 +52,9 @@ UTF-8 JSON lines, each exactly `{"step":N,"type":T,"text":S}` as
 `JSON.stringify` writes it (that key order, no spaces), optionally with a
 fourth key `"allow":"hex-across-lines"` (below), with a final line feed.
 `type` is `caption` (the caption bar), `command` (typed at the prompt),
-`output` or `note` (dim annotation lines, such as a captioned library call);
-only `output` and `note` may hold `\n`. `step` counts from 0 with no gap.
+`output` or `note` (dim annotation lines, such as a captioned library call),
+or `chapter` (a journey's title, below); only `output` and `note` may hold
+`\n`. `step` counts from 0 with no gap.
 Errors are `file:line:` messages that name the rule or the expected field,
 type or JSON position, and never repeat the record's text, its values or
 unknown key names (so a rejected secret is not printed into a CI log); exit
@@ -78,11 +81,18 @@ are what the allow marker below and the Authorization rule refer to:
 - a JWT-shaped string (`eyJ...` with two more dot-separated segments);
 - a Bearer credential. In an `Authorization` or `Proxy-Authorization` field
   (any case; a header, or a quoted JSON or YAML key, also JSON-escaped as
-  in `{\"Authorization\": \"Bearer ...\"}`) the Bearer value (up to a
-  blank, quote, backslash, comma or semicolon) must be exactly `<redacted>` in
-  the record: anything else, `<redacted>x`, an empty value or `$TOKEN`
-  included, is refused. Only in a joined form, which may glue the next line
-  or record to it, need the value merely start with `<redacted>`.
+  in `{\"Authorization\": \"Bearer ...\"}`) the Bearer value must be
+  exactly `<redacted>` in the record: anything else, `<redacted>x`, an
+  empty value or `$TOKEN` included, is refused. The value ends at a blank,
+  a quote, a comma or a semicolon, or at an escape that decodes to a blank
+  or a quote: `\n`, `\r`, `\t`, `\"` or `\'`, lower case only. Any other
+  backslash is part of the value, so `<redacted>\\abc`, `<redacted>\/abc`,
+  `<redacted>\b`, `<redacted>\f`, `<redacted>\u0041` and an upper-case
+  `<redacted>\N` or `<redacted>\U1b2c3` are refused. When the value is
+  quoted (`"Bearer ...`), an escape after it other than its closing quote
+  continues the string and is refused. Only in a joined form, which may
+  glue the next line or record to it, need the value merely start with
+  `<redacted>`.
   Elsewhere, `Bearer` and a token68 value with a digit or one of `_~+/=`,
   or of 16 characters or more; prose (`Bearer tokens are...`) and
   `<redacted>` pass, and so does an auth-param whose name is `realm`,
@@ -125,20 +135,78 @@ transcript (and the VTT made from it) is what is compared, never the mp4,
 which is only as stable as the browser and the encoder.
 
 The player holds a pure black screen for `LEAD_IN_MS` before its first frame
-(t0). The recording starts earlier, with the page load, so the renderer runs
-ffmpeg's `blackdetect` on the raw recording (any black frame counts; the
-player's own frames are never black) and starts the mp4 at the end of the
-first black interval: time 0 of the mp4 is t0 and the VTT cues line up to
-about one frame of the 25 fps recording. It also prints the lead-in as the
-page's clock saw it, as a cross-check (locally, over a dozen renders: cuts
-of 0.80 to 0.92 s against estimates of 852 to 932 ms, never more than 80 ms
-apart; the estimate is later, presumably because the recording starts a
-little after the page is created). During the lead-in the player repaints a
-4px corner square every animation frame in two shades that `blackdetect`
-still counts as black, so the screencast keeps receiving black frames: twice
-locally, before that repaint was added, a render failed with "no black
-lead-in found" (not reproduced in a dozen later renders; the cause was not
-confirmed). Set `DEMO_KEEP_RAW=<dir>` to keep the raw recording of a failed
+(t0). The recording usually starts earlier, with the page load, but its
+first frame can come late, inside the lead-in, so it may hold less than
+`LEAD_IN_MS` of black: there is no minimum lead-in. The renderer runs
+ffmpeg's `blackdetect` on the raw recording once (any black frame counts; the
+player's own frames are never black) and starts the mp4 at the end of its
+one black interval: time 0 of the mp4 is t0. In the measurements below the VTT cues lined up to about one frame of
+the 25 fps recording; that is what was measured, not a guarantee, and
+nothing in the render checks it to that precision.
+
+The cut is checked against a one-sided late bound from the page's own clock.
+The estimate is t0 (in the page's epoch time) less `Date.now()` taken just
+before `newPage()` is called. The recording cannot start before that call
+(Playwright times its frames from a recorder created inside it), so t0 in
+the recording is at most the estimate plus the time the t0 frame takes to
+reach the recording and the 25 fps frame grid: the render fails when the
+cut is later than the estimate plus `LEAD_IN_LATE_SLACK_MS`, two recording
+frames (80 ms). There is no early-side check. How much earlier than the
+estimate the cut comes depends on how long `newPage()` and the recording's
+first frame take, and that is unbounded under load: with 8 renders at once,
+`newPage()` returned 87 to 298 ms late and the video started from 177 ms
+before to 383 ms after it returned, and a two-sided check (an estimate taken
+after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. None
+is needed either: the cut is the first non-black frame after the lead-in,
+and the player shows nothing but black from its load until t0, so the cut
+cannot be early, unless the recording caught a black start-up frame and none
+of the lead-in; that case is not yet detected (follow-up PR). Every render logs `lead-in cut X s, page-clock estimate Y
+ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
+usually negative, by about the start-up time). A cut past the bound is never
+used: the render fails with the estimate, the bound, the delta and the
+black interval. What it catches was seen under load: a
+recording whose frames froze for 4.4 s after t0 (black from 0.12 to 5.24 s,
+while the page clock put t0 near 0.9 s), which used to fail later with "the
+recording holds 20.5 s after t0" and now fails at the cut with the numbers.
+
+More than one black interval fails the render as ambiguous, with every
+interval, its delta, the estimate and the bound. The player's frames are
+never black, so only one interval can be the lead-in; the others are a
+start-up flash before it or frames that froze or went blank after t0, and
+the two cannot be told apart. Taking the interval nearest the estimate went
+wrong both ways: a recording whose player appeared at 0.640 s and then
+blacked out briefly to 0.960 s, with the page clock at 905 ms, was cut at
+0.960 s and showed the second caption 340 ms before its cue; and black
+ending at 0.040 s and at 5.240 s with the same page clock was cut at 0.040 s
+and left 5.1 s of black in the mp4. With 8 renders at once, 1 of 16
+recordings showed the t0 frame and then 4.2 s of black (black from 0.28 to
+1.48 s and again from 1.52 to 5.72 s); another 16 at the same load each
+had one black interval and passed.
+
+So a heavily loaded runner may fail renders, as ambiguous or past the late
+bound. That is deliberate: a failed render is better than a misaligned
+video. Rerun it on a quieter runner; `DEMO_KEEP_RAW` keeps the recording
+for a look.
+
+A mis-cut is caught only once it is later than the start-up time plus 80 ms
+(measured start-up 69-503 ms under 8 concurrent renders); a cut a frame or
+two late is not caught by the bound. The quiet lead-in
+below is what keeps the cut on its frame, and the e2e test checks the
+captions against the cues.
+
+During the lead-in the player repaints a 4px corner square in two shades
+that `blackdetect` still counts as black, so the screencast keeps receiving
+black frames (twice locally, before that repaint was added, a render failed
+with "no black lead-in found"). The repaint stops `LEAD_IN_QUIET_MS` (300
+ms) before t0. While it ran up to t0, the screencast, busy with a frame
+every refresh, delivered the t0 frame 43 to 83 ms late (20 renders, against
+t0 measured from when each caption and output step became visible), so the
+cut was as late, every caption came that much early in the mp4, and 6 of 25
+e2e runs found the caption bar changing more than 150 ms before a cue. With
+the quiet end, the same measurement gave -17 to +15 ms (12 renders), and 35
+of 35 runs passed.
+
+Set `DEMO_KEEP_RAW=<dir>` to keep the raw recording of a failed
 render; a copy that fails is reported on stderr and never replaces the
 render's own error, and a render that failed before the browser wrote a
 recording reports that nothing was kept. `demo.yml` sets it and, when a step fails, uploads the
@@ -152,7 +220,8 @@ card (below) clears the terminal and the caption bar for exactly its step.
 
 The player and the timing model know the `chapter` record of section 6.1
 of the proposal, `{"step":N,"type":"chapter","text":"M1a-2: <title>"}`
-(the checker does not yet: see below):
+(the checker knows it too: see "Chapters and milestone directories"
+below):
 
 - **Title card.** At a chapter's start the player clears the terminal and
   the caption bar and shows the title, centred, until the chapter's step
@@ -182,15 +251,138 @@ of the proposal, `{"step":N,"type":"chapter","text":"M1a-2: <title>"}`
   cuts: the opening is inside the timeline, from t0. Any other record
   without a step is refused.
 
+## Chapters and milestone directories
+
+A `chapter` record, `{"step":0,"type":"chapter","text":"M1a-2: Recover the
+operator"}`, is a journey's title: one line of at most 80 code points, a
+journey id (`M1a-2`, matching `^M[1-5][ab]?-[1-9][0-9]*$`), a colon, a space
+and a title; no `allow` marker. Its text is transcript text: every rule
+above and the `--secret-env` and `--secret-file` values apply to it. In a
+single file (`check`) there is at most one, and only as the first record, at
+step 0. The sample transcript holds none.
+
+A milestone directory holds `milestone.json` and one transcript per
+journey:
+
+```text
+<m>/milestone.json   {"milestone":"M1a","journeys":["M1a-1","M1a-2"]}
+<m>/<journey>.jsonl  m1a-1.jsonl, m1a-2.jsonl, ...
+```
+
+`check-milestone <dir>...` (the same `--secret-env` and `--secret-file`
+options) checks, for each directory:
+
+1. the names: the directory is named the lower case of the milestone id, which matches `^M[1-5][ab]?$`; the
+   manifest is at most 64 KiB and has exactly the keys `milestone` and
+   `journeys` (each once), a non-empty list of journey ids of that
+   milestone (`M1a-...`), each once; each listed journey has its file,
+   named `<lower-case journey id>.jsonl`; the directory holds nothing else.
+   Every entry is checked with `lstat`: a symlink (the directory itself,
+   the manifest or a journey file) or a nested directory is an error, and
+   no symlink is followed. A file is read only after an `lstat` and must be
+   the same file (device and inode) once open; where Node has `O_NOFOLLOW`
+   (Linux, macOS) the open also refuses a link. Windows has no
+   `O_NOFOLLOW` in Node: there the guarantee is only that the file read is
+   the regular file that `lstat` saw at that path. A link put in its place
+   between the `lstat` and the open that leads to that same file is
+   followed without notice (what is read is still that file), and where a
+   file system reports no usable inode the comparison proves less;
+   none of this was run on Windows;
+2. each journey file alone, with every rule, plus its chapter as the first
+   record, at step 0, naming the file's journey;
+3. the joined stream, the journeys in manifest order, each step renumbered
+   to the records of the earlier journeys plus its step in its file. When
+   every journey file is valid, that stream is serialized and checked in
+   milestone mode with every rule, so a record that renumbering pushes
+   over the 16 KiB cap is refused (`record longer than 16384 bytes (in the
+   joined milestone stream, as step 13)`) and still keeps its step and its
+   place in the windows, so it causes no follow-on error; each error is
+   mapped back to its file and line. When a file has errors, only the pairs across each
+   journey boundary (the last record of one journey and the next one's
+   chapter) are checked, over every parsed record of every file, the ones
+   with errors included;
+4. the same records without the chapters, each keeping its file and line:
+   the pair of the last record of one journey and the first record of the
+   next, reported as `(chapters removed)`;
+5. every chapter's text joined, in manifest order (directly and with a
+   space), reported as `(titles joined)`.
+
+A run of `output` and `note` records never spans a journey boundary (a
+chapter ends it), so the passes 3 and 4 add only the pairs across it; every
+other window is one file's, already checked alone. Not found: a value split
+over three or more records across a boundary (the last record of one
+journey, the next chapter and the next journey's first record; or two
+records on one side and one on the other). The lead accepted that gap: the
+title card clears the terminal, so the pieces are never on screen together.
+
+A record refused for its fields (an unknown key, a missing `step` or
+`type`) is never in the valid records, but when its `text` is a string it
+keeps its place: its text is checked, and it stays its neighbours'
+neighbour in every window. Its valid `step` still counts, so the next record
+is not refused for a gap.
+
+Errors are printed at a file and line, never at a joined line
+(`m1a-2.jsonl:1: JWT-shaped string across the records on m1a-1.jsonl:14 -
+m1a-2.jsonl:1 (texts joined)`); an error already reported for a file alone
+is not repeated, and allow markers carry over. Names are never echoed as
+given:
+
+- a directory entry is printed only when it is `milestone.json` or a journey
+  file name and matches no secret rule or `--secret-env`/`--secret-file`
+  value; any other entry is `<entry N>` (its place in the sorted listing),
+  and a listed journey's missing file that matches a secret value is
+  `<listed file N>`;
+- a journey id (in a manifest message, a missing file's message or a
+  chapter's) is printed only when neither it nor its file name matches a
+  secret rule or value (a 100-digit id is a hex run); else the message
+  names its place, `journeys[2]`, or leaves the ids out;
+- a printed path is the printed directory and the printed name joined as
+  text, never normalized (a `..` is printed as given), and a whole path
+  that matches a secret value is printed with the entry's place instead;
+- a path argument (of `check` or `check-milestone`) that matches a secret
+  rule or value is `<argument N>`;
+- every other name printed (paths, `--secret-file` paths and labels,
+  `--secret-env` names) has its control and bidirectional characters and
+  line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
+  rewrite a line or fake another message.
+
+A manifest, a journey line or a `--secret-file` too deeply nested to read
+is reported as such (the last one as a usage error). At most 20 bad entries
+of `journeys`, 20 listed journeys with no file and 20 entries that are not
+listed (or, without a manifest, not a journey file) are reported one by
+one, then `... and N more`. With a bad manifest every
+`.jsonl` file of the directory is still checked alone, the joined checks
+are skipped (said on stderr), and the command goes on to the next
+directory. Exit 1 when anything failed, 2 on a usage error, including no
+directory at all, so a glob that matched nothing fails.
+
+The directory is looked up as given: only trailing `/` and `/.` are
+removed (so `m1a/` and `m1a/.` still see a symlinked `m1a`), and a `..` is
+left to the file system, which resolves it after any link before it, as
+`ls` would. Its own name is the last segment, or for `.` and `..` the last
+segment of its real path (`check-milestone .` works inside it). Only the
+directory itself and its entries are checked for links, not the
+directories above it, and only once: a directory replaced by a link after
+that check is not noticed (an accepted limit, section 6.3 of the proposal).
+
+The tests assume POSIX paths (`/` separators) and symlinks; they run on
+Linux only.
+
+`validateTranscript(bytes, { milestone: true })` is the milestone mode for
+a joined stream: it opens with a chapter at step 0 and allows a chapter at
+a later step; `check` never uses it.
+
 Not built yet (section 6 of
 [the proposal](../../docs/proposals/demo-walkthroughs.md#6-chapters-and-one-video-per-milestone-design-not-built)):
-the `chapter` record in `transcript.mjs` and `check-milestone`, the
-milestone render (`render.mjs --milestone`, `--commit`, which writes the
+the milestone render (`render.mjs --milestone`, `--commit`, which writes the
 opening caption and the chapters VTT, and the mp4 chapters), staged
-publication with one merged `SHA256SUMS`, and the CI steps. `render.mjs`
-renders single transcripts only and refuses a `chapter` record (its
-transcript check does not know the type); it writes no chapters VTT and no
-opening.
+publication with one merged `SHA256SUMS`, and the CI steps that run
+`check-milestone`. `render.mjs` renders single transcripts only: after the
+transcript check, its `refuseChapters` guard refuses a transcript that
+holds a `chapter` record, before any tool runs; it writes no chapters VTT
+and no opening. The sample milestone is invented but its id is `M1a`: it is
+never rendered into a published directory (once the milestone render
+exists, only its e2e test renders it).
 
 ## Never committed
 
