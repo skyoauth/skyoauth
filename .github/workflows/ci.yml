@@ -918,6 +918,22 @@ jobs:
           trap - EXIT
           echo "The role can create, connect to and drop a database ($db)"
 
+      # Tests of `pg` that run the operator binary read its path from
+      # SKYOAUTH_OPERATOR_BIN and fail when it is unset or missing: Cargo
+      # sets CARGO_BIN_EXE_<name> only for the binary's own package, and the
+      # build of the `pg` target does not build it. No target directory is
+      # configured (.cargo/config.toml, this file), so it is target/debug
+      # under the checkout, as the JUnit path below assumes too.
+      - name: Build the operator binary
+        run: |
+          cargo build --locked -p skyoauth-operator
+          bin="$GITHUB_WORKSPACE/target/debug/skyoauth-operator"
+          if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+            echo "::error::cargo build did not produce the executable $bin"
+            exit 1
+          fi
+          echo "SKYOAUTH_OPERATOR_BIN=$bin" >> "$GITHUB_ENV"
+
       - name: Run scenario tests
         run: cargo nextest run --locked -p skyoauth-scenarios --test pg --profile ci
 
