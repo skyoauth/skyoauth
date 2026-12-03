@@ -154,7 +154,9 @@ describe('chapters: the title card', () => {
 
 describe('the opening lead-in', () => {
   it('lasts OPENING_MS whatever its text, before step 0, and moves every later time by OPENING_MS', () => {
-    assert.ok(Number.isSafeInteger(timing.OPENING_MS) && timing.OPENING_MS > 0);
+    // Pinned (the lead's follow-up on #220): the opening of every
+    // milestone video, and render.mjs's playback deadline, depend on it.
+    assert.equal(timing.OPENING_MS, 3000);
     const plain = timing.buildTimeline(JOINED);
     const opened = timing.buildTimeline([OPENING, ...JOINED]);
     assert.equal(opened.length, plain.length + 1);
