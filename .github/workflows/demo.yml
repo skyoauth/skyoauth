@@ -1,8 +1,11 @@
 name: Demo
 
 # Renders the demo walk-through videos (docs/proposals/demo-walkthroughs.md
-# §2 and §5, scripts/demo/README.md). No journey exists yet, so it renders
-# only the sample transcript, after the renderer's end-to-end test.
+# §2, §5 and §6, scripts/demo/README.md): after the renderer's end-to-end
+# test, the sample transcript and every golden milestone directory
+# (tests/demo/golden/*/; none yet), each opening with a caption that names
+# the rendered commit (§6.4). The sample milestone (scripts/demo/sample/m1a)
+# is never rendered here: it is invented, but its id is M1a (§6.7).
 #
 # A demo failure makes this workflow red and visible, but it must not block
 # a merge or a release: only conformance gates a release. This workflow is
@@ -37,13 +40,46 @@ jobs:
   render:
     name: Render demo videos
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # §6.5: 15 minutes (setup, the e2e test and the sample render) plus,
+    # for each golden milestone, twice its video length in minutes plus 2,
+    # rounded up. No golden milestone yet, so 15; the PR that adds a
+    # golden directory raises it (workflows.test.mjs computes the value
+    # from the committed goldens and fails until it matches).
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
+      # The rendered tree is the commit the opening caption names (§6.4):
+      # on a pull_request run the pull request's head, not the merge commit
+      # GITHUB_SHA names there (the head is the same pull request's code, so
+      # the trust is unchanged: pull_request, read-only token, no persisted
+      # credentials); github.sha otherwise.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      # The --commit value: the first 12 hex digits of that same commit,
+      # through env (never spliced into the script), compared with the
+      # checkout and validated as render.mjs does (^[0-9a-f]{7,12}$, in the C
+      # locale), then read by the render steps from $RUNNER_TEMP.
+      - name: Name the rendered commit
+        shell: bash
+        env:
+          COMMIT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          LC_ALL: C
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$COMMIT_SHA" ]; then
+            echo "The checkout is not the commit the opening caption names"
+            exit 1
+          fi
+          commit="${COMMIT_SHA:0:12}"
+          if ! [[ "$commit" =~ ^[0-9a-f]{7,12}$ ]]; then
+            echo "The commit is not 7 to 12 lower-case hex digits"
+            exit 1
+          fi
+          printf '%s' "$commit" > "$RUNNER_TEMP/demo-commit"
+          echo "The opening caption names commit $commit"
 
       - uses: actions/setup-node@v7
         with:
@@ -96,22 +132,61 @@ jobs:
           DEMO_KEEP_RAW: ${{ runner.temp }}/demo-raw
         run: node --test scripts/demo/render.e2e.test.mjs
 
+      # The render steps run whether or not the e2e test passed (§6.7), in
+      # the shape workflows.test.mjs pins (no working-directory, no cd, no
+      # folded block, one approved command each).
       - name: Render the sample
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           DEMO_KEEP_RAW: ${{ runner.temp }}/demo-raw
         run: |
           mapfile -d '' secret_files < "$RUNNER_TEMP/demo-secret-files"
-          node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$RUNNER_TEMP/demo" "${secret_files[@]}"
+          commit=$(<"$RUNNER_TEMP/demo-commit")
+          node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"
 
+      # Only the golden milestones, tests/demo/golden/*/ (nullglob: none is
+      # an empty list, not the pattern; dotglob: a hidden directory is
+      # passed and refused for its name). Never scripts/demo/sample/ (§6.7).
+      # Every directory is rendered even when one fails; the step then
+      # fails and lists the failures.
+      - name: Render the milestones
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          DEMO_KEEP_RAW: ${{ runner.temp }}/demo-raw
+        run: |
+          mapfile -d '' secret_files < "$RUNNER_TEMP/demo-secret-files"
+          commit=$(<"$RUNNER_TEMP/demo-commit")
+          shopt -s nullglob dotglob
+          milestones=(tests/demo/golden/*/)
+          echo "Golden milestone directories: ${#milestones[@]}"
+          if [ "${#milestones[@]}" -eq 0 ]; then
+            echo "No golden milestone directory yet: nothing to render"
+            exit 0
+          fi
+          node scripts/demo/render.mjs --milestone "${milestones[@]}" --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"
+
+      # Runs whatever rendered (a failed render still publishes the others,
+      # §6.10); never continue-on-error, since the upload depends on it.
       - name: Verify the checksums
+        id: verify
+        if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}/demo
         run: sha256sum --strict -c SHA256SUMS
 
       # Not a conformance leg: NOT_CONFORMANCE in scripts/ci/report-conformance.mjs
       # lists it. 90 days is the most a public repository keeps an artifact
-      # (unverified on this repository's settings).
+      # (unverified on this repository's settings). The globs take only the
+      # files directly in the output directory (the chapters VTT under
+      # *.vtt, the manifest copies as *.milestone.json), never the
+      # .staging-XXXXXX directory a killed render leaves there, so a
+      # downloaded demo-videos-N passes sha256sum -c. Only after a passing
+      # check: !cancelled() keeps the upload after a failed render or e2e
+      # test (what rendered and verified is still uploaded), and the
+      # outcome gate skips it when the check failed or did not run.
       - name: Upload the videos
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: demo-videos-${{ github.run_attempt }}
@@ -119,6 +194,7 @@ jobs:
             ${{ runner.temp }}/demo/*.mp4
             ${{ runner.temp }}/demo/*.vtt
             ${{ runner.temp }}/demo/*.transcript.jsonl
+            ${{ runner.temp }}/demo/*.milestone.json
             ${{ runner.temp }}/demo/SHA256SUMS
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           if-no-files-found: error

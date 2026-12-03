@@ -226,6 +226,37 @@ jobs:
           for key in "${keys[@]}"; do secret_files+=(--secret-file "$key"); done
           node scripts/demo/transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl "${goldens[@]}"
 
+      # The milestone directories (docs/proposals/demo-walkthroughs.md §6.3,
+      # §6.7): the sample milestone, always passed so the list is never
+      # empty, and every tests/demo/golden/*/ directory (none yet), against
+      # the values of every committed test key. nullglob: with no golden
+      # directory the glob passes nothing, not itself; dotglob: a hidden
+      # directory is passed too, and refused for its name. A .jsonl under
+      # tests/demo/golden/ outside a milestone directory fails the step; its
+      # name is not printed (the checker never echoes a name as given), the
+      # find in the message lists it. workflows.test.mjs pins this step.
+      - name: Check the milestones
+        if: success() || failure()
+        shell: bash
+        run: |
+          test -d tests/demo/golden
+          shopt -s nullglob dotglob
+          milestones=(tests/demo/golden/*/)
+          mapfile -d '' strays < <(find tests/demo/golden -name '*.jsonl' ! -path 'tests/demo/golden/*/*' -print0)
+          mapfile -d '' keys < <(find tests/conformance/fixtures -type f -name '*.test-key.json' -print0 | LC_ALL=C sort -z)
+          echo "Golden milestone directories: ${#milestones[@]}; test-key files: ${#keys[@]}"
+          if [ "${#strays[@]}" -ne 0 ]; then
+            echo "${#strays[@]} .jsonl file(s) under tests/demo/golden/ outside a milestone directory; list them with: find tests/demo/golden -name '*.jsonl' ! -path 'tests/demo/golden/*/*'"
+            exit 1
+          fi
+          if [ "${#keys[@]}" -eq 0 ]; then
+            echo "No *.test-key.json under tests/conformance/fixtures: no test key values to check against"
+            exit 1
+          fi
+          secret_files=()
+          for key in "${keys[@]}"; do secret_files+=(--secret-file "$key"); done
+          node scripts/demo/transcript.mjs check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"
+
   rust:
     name: Rust format, lint, test, docs (${{ matrix.arch }})
     needs: changes
