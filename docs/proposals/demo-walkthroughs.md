@@ -4,15 +4,15 @@ Status: Draft; the pipeline is implemented, the journeys are not. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
 check (schema, timestamps, secret shapes and the committed test-key seeds),
-an invented sample transcript, the `demo-transcripts` job of `ci.yml` (in
-`CI passed`), the separate `demo.yml` workflow that renders the sample into
-run artifacts, and the Dependabot entry for its one npm dependency,
-`playwright`. Not implemented: the journey runner and every journey of
-section 1, the golden transcripts (`tests/demo/golden/` is empty), the
-redaction at the source (section 2, item 2), the CI steps that render one
-video per milestone (section 6.11, PR 4; the checker, the chapters and the
-milestone render of PRs 1 to 3 are built), and the release assets of
-section 5. The rest of this text is the plan as
+an invented sample transcript and sample milestone, the chapters and the
+milestone render (section 6, all four PRs of 6.11), the `demo-transcripts`
+job of `ci.yml` (in `CI passed`, with `check-milestone`), the separate
+`demo.yml` workflow that renders the sample transcript and every golden
+milestone directory into run artifacts, and the Dependabot entry for its
+one npm dependency, `playwright`. Not implemented: the journey runner and
+every journey of section 1, the golden transcripts (`tests/demo/golden/` is
+empty), the redaction at the source (section 2, item 2), and the release
+assets of section 5. The rest of this text is the plan as
 proposed. It answers a request
 of the user (2026-11-27): "a demo walk-through video for the CUJs (no need to
 show every permutation) of each milestone". Each choice is labelled **lead
@@ -340,8 +340,8 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
     them (unverified).
 - **Not built yet:** the release job and release assets, which wait for
   these questions. Built: the pipeline only, without journeys (the status
-  line above): `demo.yml` renders the sample transcript into run artifacts
-  (`demo-videos-N`, 7 days on a pull request, 90 otherwise; the raw
+  line above): `demo.yml` renders the sample transcript and every golden
+  milestone directory (none yet) into run artifacts (`demo-videos-N`, 7 days on a pull request, 90 otherwise; the raw
   recordings of a failed render, `demo-raw-recordings-N`, 3 days) and is not in
   `CI passed`; the `demo-transcripts` job of `ci.yml` checks the committed
   transcripts and is.
@@ -349,13 +349,13 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
 ## 6. Chapters and one video per milestone
 
 **Lead pick** (the lead's design and rulings; written down here for review
-before any code). Built: items 1 to 3 of 6.11, the checker (the `chapter`
+before any code). Built: all four items of 6.11, the checker (the `chapter`
 record, the milestone mode, `check-milestone` and the sample milestone),
 the timing, player and VTT side (the title card, the chapters VTT,
-`OPENING_MS`) and the renderer (`render.mjs --milestone`, `--commit`, the
-mp4 chapters, staged publication and the deadlines; "As built" in 6.5);
-see `scripts/demo/README.md`. Not built: PR 4 (the CI steps), which is
-specified in 6.7 and 6.11. The checks of
+`OPENING_MS`), the renderer (`render.mjs --milestone`, `--commit`, the
+mp4 chapters, staged publication and the deadlines; "As built" in 6.5) and
+the CI steps ("As built" in 6.7); see `scripts/demo/README.md`. No golden
+milestone exists yet: the first journey PR adds one (6.7). The checks of
 `scripts/demo/transcript.mjs` stay as they are; this section adds to them.
 
 **6.1 The `chapter` record.** A fifth record type,
@@ -675,7 +675,13 @@ raced (`Promise.race`) against a timer of the timeline's length plus 60 s,
 and on expiry the browser is closed; each ffmpeg call is spawned with a
 timeout and a hard kill (`SIGKILL`). The job's `timeout-minutes` is 15 (setup
 and the e2e test) plus, for each milestone, twice its video length in minutes
-plus 2, rounded up; the PR that adds a milestone raises it.
+plus 2, rounded up; the PR that adds a milestone raises it. As built (PR 4):
+15 now, with no golden milestone (down from 30; the 15 also covers the
+sample transcript's render, 26 s with the lead-in), and `workflows.test.mjs`
+computes the value from the committed golden directories (the length is
+the timeline of the stream as played with `--commit`, from `timing.js`) and
+fails until `timeout-minutes` equals it. For scale, the sample milestone
+plays 28 s and would add 3.
 
 **As built (PR 3)**, where the text above left a choice or was silent:
 
@@ -684,10 +690,12 @@ plus 2, rounded up; the PR that adds a milestone raises it.
   output's start, so without a correction every chapter came out early by
   the cut. The metadata input carries `-itsoffset <cut>` (the same seconds
   as `-ss`), and the mp4 chapters then equal the chapters VTT to the
-  millisecond. **Only ffmpeg 6.1.1 was checked** (Ubuntu 24.04's, the local
-  build); another version, such as the one on the CI runner, may shift the
-  chapters differently or read the metadata file differently. The next
-  item makes such a difference fail the render instead of publishing it.
+  millisecond. **Only ffmpeg 6.1.1 is verified** (Ubuntu 24.04's
+  `6.1.1-3ubuntu5`, locally and on the runner, where `demo.yml` installs it
+  with apt, as the log of #236's `demo.yml` run shows): another version may
+  shift the chapters or read the metadata file differently, and the
+  per-render chapter check of the next item turns such a difference into a
+  failed render instead of a published one.
 - **The mp4 chapters are checked on every render** (6.6), not only in the
   e2e test: after the encode, `ffprobe -show_chapters` must give exactly
   `timing.chapterCues` of the played stream (as many chapters, each start
@@ -733,12 +741,22 @@ plus 2, rounded up; the PR that adds a milestone raises it.
   its `<out>/.staging-XXXXXX` directory and its raw recording directory
   (`$TMPDIR/skyoauth-demo-raw-XXXXXX`) are left behind (a file already
   linked into `--out` stays too, without its `SHA256SUMS` line, if the
-  signal came during the publication). A leftover staging directory does no
-  harm to a later render: the pre-check looks only at its own output names
-  and `SHA256SUMS` (a pure test renders next to a leftover one), and
-  `demo.yml`'s upload globs (`$RUNNER_TEMP/demo/*.mp4`, `*.vtt`,
-  `*.transcript.jsonl` and `SHA256SUMS`) match only files directly in the
-  output directory, never inside `.staging-*/` (read in `demo.yml`, not run).
+  signal came during the publication). Nor are the child processes
+  stopped: a signal during the encode leaves ffmpeg running to the end of
+  the encode, writing into the staging directory (checked in PR 4: ffmpeg
+  lived on 3.7 s after a SIGTERM and 5.9 s after a SIGKILL of the render,
+  and left its mp4 there); a kill during the playback can leave Chromium
+  and the Playwright recorder running: an earlier review run on `main` saw about 15–20 s; two later checks
+  did not reproduce it (≤0.2 s after SIGINT or SIGTERM, ≤2 s after
+  SIGKILL); how long they outlive a kill is not bounded here. A leftover
+  staging directory does no harm to a later render: the pre-check looks only at its own
+  output names and `SHA256SUMS` (a pure test renders next to a leftover
+  one), and `demo.yml`'s upload globs (`$RUNNER_TEMP/demo/*.mp4`, `*.vtt`,
+  `*.transcript.jsonl`, `*.milestone.json` and `SHA256SUMS`) match only
+  files directly in the output directory, never inside `.staging-*/`
+  (`mkdtemp`'s six random letters and digits cannot end that directory's
+  name in `.mp4`, `.vtt` or `.json`; checked in PR 4 with bash globs over a
+  leftover directory, not with the upload action's own matcher).
   On a CI runner both directories go with the job.
 
 **6.6 Determinism.** Unchanged rule: the transcripts are compared, never the
@@ -778,6 +796,74 @@ after the encode and fails otherwise (6.5, "As built").
   - The raw recordings are uploaded on failure, as today, in per-milestone
     subdirectories.
   - `timeout-minutes` follows the 6.5 formula.
+
+**As built (PR 4).**
+
+- `ci.yml`, `demo-transcripts`: a step "Check the milestones" (`if:
+  success() || failure()`, so it runs after a failed transcript check too)
+  runs `transcript.mjs check-milestone "${secret_files[@]}"
+  scripts/demo/sample/m1a "${milestones[@]}"`, the keys built as the
+  transcript check builds them (every `*.test-key.json` under
+  `tests/conformance/fixtures`; none fails the step), and
+  `milestones=(tests/demo/golden/*/)` under `shopt -s nullglob dotglob`:
+  with no golden directory the glob passes nothing, not the pattern, and
+  the sample keeps the list non-empty; a hidden directory is passed too
+  and refused for its name. A `.jsonl` under `tests/demo/golden/` that is
+  not inside a directory there (`find tests/demo/golden -name '*.jsonl' !
+  -path 'tests/demo/golden/*/*'`) fails the step, by count: its name is not
+  printed, as the checker never echoes one. One nested deeper is refused by
+  `check-milestone` (a nested directory), and every `.jsonl` under
+  `tests/demo` is still checked alone by the transcript check.
+- `demo.yml`: the checkout has `ref: ${{ github.event_name ==
+  'pull_request' && github.event.pull_request.head.sha || github.sha }}`
+  and `persist-credentials: false`. A step "Name the rendered commit" takes
+  the same expression through `env:` (never spliced into the script),
+  fails unless `git rev-parse HEAD` equals it, takes its first 12
+  characters, validates them as `^[0-9a-f]{7,12}$` (in the C locale) and
+  writes them to `$RUNNER_TEMP/demo-commit`. Both render steps read that
+  file and pass `--commit`: the sample transcript too, so the commit wiring
+  runs on every run before any golden exists (its lead-in is the fixed
+  `Demo walk-through at commit <sha>`). "Render the milestones" passes
+  `milestones=(tests/demo/golden/*/)`, under the same `shopt`, to
+  `render.mjs --milestone`, and with no directory says so and renders
+  nothing. The render and verify steps run `if: ${{ !cancelled() }}`; the
+  verify step has `id: verify` and no `continue-on-error`, and the upload
+  runs `if: ${{ !cancelled() && steps.verify.outcome == 'success' }}`, so
+  an artifact is uploaded only after a passing `sha256sum --strict -c`
+  (`!cancelled()` keeps it after a failed render or e2e test, whose
+  verified outputs are still uploaded); the upload adds `*.milestone.json`.
+- **The release job must take videos only from a successful run** (or
+  verify `SHA256SUMS` itself): a `demo.yml` run that is red because one
+  milestone failed still uploads the milestones that rendered and passed
+  the checksum check, and the run's own result is the only sign that
+  something is missing.
+- `workflows.test.mjs` pins, each with mutants it must catch: the
+  `check-milestone` step's shape, glob, keys, stray-file failure and exact
+  command; in `demo.yml` the checkout and the commit step exactly, no `${{
+  }}` inside any script, no `defaults:`, `render.mjs` only in the two render
+  steps, each in one shape (`if: ${{ !cancelled() }}`, `shell: bash`, only
+  `DEMO_KEEP_RAW` in `env:`, a `run: |` block: no `working-directory`,
+  folded block or other shell), with one exact whole command (nothing
+  chained to it: no `|| true`, `; true` or trailing `&`), no `cd`, `pushd`
+  or `popd`, and positive allow-lists on its variables (`milestones` is
+  only ever the one glob and its expansions, so `--milestone` names only
+  `tests/demo/golden/*/`); `scripts/demo/sample` named nowhere in
+  `demo.yml` but as the sample transcript; the verify step exactly and the
+  upload gated on its outcome; the upload globs exactly; the triggers with
+  nothing under or after `workflow_dispatch:`; the actions at any major tag
+  (`@v<N>`, so a Dependabot bump passes; `@main` or a SHA fails); and the
+  timeout of 6.5, computed when the test runs, so a golden directory that
+  cannot be timed fails those tests, not the whole file.
+- **A milestone PR** adds `tests/demo/golden/<m>/` (its `milestone.json`
+  and one golden file per journey, 6.2) and raises `demo.yml`'s
+  `timeout-minutes` to the value `workflows.test.mjs` names; no other
+  workflow line changes.
+- Not pinned: a write into `tests/demo/golden/` by another step at run
+  time (only naming `scripts/demo/sample` in `demo.yml` is refused); an
+  environment set where the render steps' `env:` pin does not reach:
+  `BASH_ENV` (or another variable bash reads) one level up, in the job's or
+  the workflow's `env:`, or through `$GITHUB_ENV`; and anything hidden
+  behind `eval` or an indirect expansion.
 
 **6.8 Size and retention.** Measured on the sample (23.2 s, mostly a still
 terminal): 518 kB, about 180 kbit/s or 1.3 MB a minute. A five-minute
@@ -850,7 +936,7 @@ transcript lands before PR 4, which puts `check-milestone` in CI.
    staged publication with rollback, the deadlines, the merged `SHA256SUMS`,
    the single-transcript lead-in text (6.4), the e2e test, which is the only
    place the sample milestone is rendered (6.7).
-4. (not built) CI: the `ci.yml` `check-milestone` step, the `demo.yml`
+4. (built) CI: the `ci.yml` `check-milestone` step, the `demo.yml`
    render, verify and upload steps, the `--commit` value and the head-SHA
    checkout on `pull_request` (6.4), no render of the sample milestone
    (6.7), the timeout, the wiring tests and the docs. The journeys and their
@@ -907,6 +993,26 @@ Cost: recording is real time, about five minutes per milestone plus setup.
   badge job).
 - Recorded: D6 and the key algorithm set (S7) are recorded in tasks §13 (#195); D3 is the widening rule there. Not yet in the repository: the `secret_namespace` generator ruling (the IR-034 interim rule itself is in the repository, `service/src/admin/mod.rs`, lead decision 2026-11-24). Also not found: the slice names S3b to S10b beyond the splits tasks §13 states, and the slices C2 (#191), C3 (#192) and C4. This text depends on these being recorded in tasks §13.
 - The 90-day cap of `retention-days` on public repositories is from memory, not read.
+- The CI wiring of PR 4 (6.7, "As built") was run locally step by step,
+  with bash as the runner calls it. #243's runs at `48ff336` (`demo.yml`
+  run 47036795545, `ci.yml` run 47036795518, both green; logs read with
+  `gh api`) verified on GitHub: the checkout of the pull request's head
+  from the same repository (`git checkout --force 48ff336...`, and the
+  opening caption naming `48ff33651fb2`); the upload with
+  `*.milestone.json` matching nothing (4 files uploaded, since
+  `if-no-files-found: error` is satisfied by the other globs); ffmpeg
+  `6.1.1-3ubuntu5` on the runner; and `check-milestone` over the sample
+  alone (0 golden directories). Not verified there: the checkout from a
+  fork; the `!cancelled()` paths after a failed step; the upload's gate on
+  the verify outcome (added after that run); a golden milestone's render
+  on the runner; and the job's timeout.
+- Version skew on a `pull_request` run: the workflow file is read from the
+  merge commit, but the scripts come from the head checkout. A pull request
+  behind `main` therefore runs the merged `demo.yml` (with `main`'s
+  changes to it) against its own, older `scripts/demo`; a workflow change
+  on `main` that needs a script change fails such a pull request's demo
+  run until it merges `main`. `ci.yml` checks out the merge commit, so it
+  has no such skew.
 - Whether each journey needs exactly the slices listed was not checked slice
   by slice beyond the above.
 - The "demoable now" tables list what the repository has at `a6a75e5` as read;

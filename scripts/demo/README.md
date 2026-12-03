@@ -30,8 +30,9 @@ node --test scripts/demo/render.e2e.test.mjs   # needs Chromium and ffmpeg; fail
 `render.mjs` reads the transcript once and uses that snapshot for
 validation, playback, the captions, the copy and its checksum. It writes
 `<name>.mp4` (H.264, yuv420p, 1280x720, 30 fps, no audio,
-faststart), `<name>.vtt` and a byte copy `<name>.transcript.jsonl`, and adds
-their lines to `SHA256SUMS`. It never replaces a file: rendering the same
+faststart), `<name>.vtt`, `<name>.chapters.vtt` when the transcript has a
+chapter record (at its step 0, below) and a byte copy
+`<name>.transcript.jsonl`, and adds their lines to `SHA256SUMS`. It never replaces a file: rendering the same
 transcript again into the same `--out` fails (use a fresh directory, or
 remove the old files and their `SHA256SUMS` lines). `<name>` is the file
 name without `.jsonl` and `.transcript`, and must be plain (letters, digits,
@@ -528,9 +529,10 @@ a later step; `check` never uses it.
 `render.mjs --milestone <dir>... --out <dir> [--commit <sha>]` renders each
 milestone directory (built in chapters PR 3, section 6.11 of
 [the proposal](../../docs/proposals/demo-walkthroughs.md#6-chapters-and-one-video-per-milestone)).
-The CI steps that run it are not built yet (PR 4); the sample milestone is
-rendered only by `render.e2e.test.mjs`, into its own temporary directory,
-never into a published one (its id is `M1a`, but it is invented).
+`demo.yml` runs it over every `tests/demo/golden/*/` directory (none yet;
+[CI](#ci) below); the sample milestone is rendered only by
+`render.e2e.test.mjs`, into its own temporary directory, never into a
+published one (its id is `M1a`, but it is invented).
 
 - **The check.** Each directory is checked by `checkMilestone` with every
   rule, the same `--secret-env` and `--secret-file` values, and the same
@@ -576,9 +578,11 @@ never into a published one (its id is `M1a`, but it is invented).
   chapter text track), no audio, the container's brand tags and the
   muxer's own stream tags only. Two encodes with the bitexact flags were
   byte-identical, and the frame at the cut is unchanged by the second input.
-  **Checked with ffmpeg 6.1.1 only**: another version (the CI runner's, say)
-  may shift chapters or read the metadata file differently, so every render
-  checks its result: after the encode, ffprobe's chapters must equal
+  **Only ffmpeg 6.1.1 is verified** (Ubuntu 24.04's `6.1.1-3ubuntu5`,
+  locally and on the CI runner, where `demo.yml` installs it with apt):
+  another version may shift chapters or read the metadata file differently,
+  and the per-render chapter check turns such a difference into a failed
+  render. That check: after the encode, ffprobe's chapters must equal
   `timing.chapterCues` of the played stream (as many, each start and end to
   the millisecond, each title), or the render fails and publishes nothing
   (the e2e test also compares them with the chapters VTT, titles holding
@@ -606,11 +610,18 @@ never into a published one (its id is `M1a`, but it is invented).
   cancelled CI job) leaves its `<out>/.staging-XXXXXX` directory and its raw
   recording directory (`$TMPDIR/skyoauth-demo-raw-XXXXXX`) behind, and, if
   it was killed while publishing, the files already linked in without their
-  `SHA256SUMS` lines (remove them before rendering again). A leftover
+  `SHA256SUMS` lines (remove them before rendering again). Nor are the
+  child processes stopped: a signal during the encode leaves ffmpeg
+  running to the end of the encode, writing into the staging directory
+  (checked: 3.7 s on after a SIGTERM, 5.9 s after a SIGKILL); a kill during
+  the playback can leave Chromium and the Playwright recorder running:
+  an earlier review run on `main` saw about 15–20 s; two later checks
+  did not reproduce it (≤0.2 s after SIGINT or SIGTERM, ≤2 s after
+  SIGKILL); how long they outlive a kill is not bounded here. A leftover
   staging directory is ignored: the pre-check looks only at the render's
   own output names and `SHA256SUMS`, and `demo.yml`'s upload globs
-  (`*.mp4`, `*.vtt`, `*.transcript.jsonl`, `SHA256SUMS` directly in the
-  output directory) do not reach into it.
+  (`*.mp4`, `*.vtt`, `*.transcript.jsonl`, `*.milestone.json`,
+  `SHA256SUMS` directly in the output directory) do not reach into it.
 - **Failures.** With several directories every one is rendered, a failed
   one does not stop the next, and the run ends with exit 1 and
   `render: N of M milestone(s) failed: <dir>, ...`.
@@ -621,6 +632,57 @@ never into a published one (its id is `M1a`, but it is invented).
   `TOOL_TIMEOUT_MS` (120 s), or for a call on the recording (the duration
   probe, blackdetect, the frame checks, the encode) 120 s plus four times
   the timeline's length.
+
+## CI
+
+- **`ci.yml`, job `demo-transcripts`** (in `CI passed`, on every change):
+  the pure self-tests, `check` over every `.jsonl` under `tests/demo` and
+  the sample transcript, and the step "Check the milestones":
+
+  ```bash
+  shopt -s nullglob dotglob
+  milestones=(tests/demo/golden/*/)
+  node scripts/demo/transcript.mjs check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"
+  ```
+
+  with `--secret-file` for every committed `*.test-key.json` (none fails the
+  step). The sample milestone is always passed, so the list is never empty;
+  with no golden directory the glob passes nothing (`nullglob`), and a
+  hidden directory is passed (`dotglob`) and refused for its name. A
+  `.jsonl` under `tests/demo/golden/` that is not inside a directory there
+  fails the step (counted, not named; `find tests/demo/golden -name
+  '*.jsonl' ! -path 'tests/demo/golden/*/*'` lists them).
+- **`demo.yml`** (not in `CI passed`): the checkout is
+  `github.event.pull_request.head.sha` on a `pull_request` run (not the
+  merge commit) and `github.sha` otherwise, with `persist-credentials:
+  false` and a read-only token. The step "Name the rendered commit" takes
+  the same value through `env:`, checks that it is the commit checked out,
+  and keeps its first 12 characters, validated as `^[0-9a-f]{7,12}$`, for
+  `--commit`. After the e2e test, and whether or not it passed (`if: ${{
+  !cancelled() }}`): "Render the sample" (the sample transcript, with
+  `--commit`), "Render the milestones" (`render.mjs --milestone` over
+  `tests/demo/golden/*/` only, never `scripts/demo/sample/`; nothing to do
+  with no golden directory) and the `sha256sum --strict -c` check; then,
+  only when that check passed (`if: ${{ !cancelled() &&
+  steps.verify.outcome == 'success' }}`), the upload of `*.mp4`, `*.vtt`
+  (the chapters VTT included), `*.transcript.jsonl`, `*.milestone.json`
+  and `SHA256SUMS` as `demo-videos-N`. A run that is red because one
+  milestone failed still uploads the others, so whatever publishes them
+  (the release job, section 5 of the proposal) takes them only from a
+  successful run. `workflows.test.mjs` pins all of this, with a mutant
+  for each rule (section 6.7 of the proposal lists the pins).
+- **The timeout.** The render job's `timeout-minutes` is 15 (setup, the
+  e2e test and the sample transcript's render) plus, for each golden
+  milestone, twice its video length in minutes plus 2, rounded up; with no
+  golden milestone it is 15. `workflows.test.mjs` computes the value from
+  the committed golden directories (`expectedTimeoutMinutes`: the length
+  of the stream as played with `--commit`) and fails until the workflow
+  has it.
+- **A milestone PR** adds `tests/demo/golden/<m>/` (`milestone.json` and
+  one golden file per journey, above) and sets `demo.yml`'s
+  `timeout-minutes` to the value the failing `workflows.test.mjs` names
+  (the sample milestone, 28 s, would add 3). Nothing else in the workflows
+  changes: both globs pick the new directory up.
 
 ## Never committed
 

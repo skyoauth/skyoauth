@@ -8,6 +8,8 @@
 // Writes into <dir>, for <name>.transcript.jsonl or <name>.jsonl:
 //   <name>.mp4               H.264, yuv420p, 1280x720, 30 fps, no audio, faststart
 //   <name>.vtt               WebVTT captions (timing.js, as the player shows them)
+//   <name>.chapters.vtt      the chapters (kind="chapters"), only when the
+//                            transcript has a chapter record (at its step 0)
 //   <name>.transcript.jsonl  a byte copy of the transcript
 // and for a milestone directory (transcript.mjs checkMilestone), <m> the
 // lower case of its validated milestone id, never a path:
@@ -511,8 +513,11 @@ export function escapeFfmetadata(text) {
 }
 
 // A chapter time of an ffprobe report in ms: `value` in `timeBase`
-// ("1/1000"), exactly, or NaN when it is not a whole millisecond or cannot
-// be read.
+// ("1/1000"), exactly when it is a whole millisecond, else the fraction
+// (never equal to a cue's whole millisecond, so the check fails and its
+// message shows how far off it is); NaN only when it cannot be read (the
+// value not a safe integer, or the time base not two positive integers
+// joined by a slash).
 function probedMs(value, timeBase) {
   const m = /^([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(String(timeBase));
   if (!m || !Number.isSafeInteger(value)) return NaN;
