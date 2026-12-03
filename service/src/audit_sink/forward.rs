@@ -1017,12 +1017,20 @@ mod tests {
         }
 
         /// Creates the `NOLOGIN` role `{name}_fwd`, dropped with the
-        /// database. It is recorded before it is created, so a creation
-        /// that commits and then reports an error is still dropped.
+        /// database, and makes the connecting login a member of it, so
+        /// that [`Db::options`] can connect as it (`SET ROLE`). A
+        /// superuser may set any role. A login with `CREATEROLE` that is
+        /// not one holds only `ADMIN OPTION` on a role it creates (from
+        /// PostgreSQL 16 on, with no `SET` option and, by default, no
+        /// membership), so `SET ROLE` is refused with "permission denied
+        /// to set role" until the membership is granted. The role is
+        /// recorded before it is created, so a creation that commits and
+        /// then reports an error is still dropped.
         async fn create_role(&mut self) -> String {
             let role = format!("{}_fwd", self.name);
             self.roles.push(role.clone());
             run(self.pool(), &format!("CREATE ROLE {role} NOLOGIN")).await;
+            run(self.pool(), &format!("GRANT {role} TO CURRENT_USER")).await;
             role
         }
 
