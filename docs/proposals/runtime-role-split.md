@@ -1,10 +1,12 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8; not implemented.
-Drafted as a plan, revised 2026-11-26 after review. Nothing here is
-implemented: this text changes no code, no migration, no contract and no
-test, adds no dependency and serves no endpoint. Each choice is labelled
+refusal, R6, R7a and Q-roles as recommended, with R8. PR 1 of the rollout
+(section 6) is implemented; PRs 2 to 5 are not.
+Drafted as a plan, revised 2026-11-26 after review. As drafted, this
+text changed no code, no migration, no contract and no test, added no
+dependency and served no endpoint; what PR 1 implemented, and where it
+differs from the plan, is under "PR 1 as implemented" in section 6. Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -451,6 +453,30 @@ root and migrations READMEs; the test session owns `service/tests/*`,
   4. **test:** R8's negatives.
   5. **coding, in the slice that gives `serve()` a pool:** the server reads
      the runtime URL, runs R8 before binding, and warns per R7.
+
+**PR 1 as implemented.** The grants file is
+`service/src/persistence/runtime_privileges.sql`, embedded by
+`persistence::runtime_privileges`; `migrate` passes the role name in the
+transaction-local setting `skyoauth.runtime_role`, and the file holds the
+section 4 table as one JSON literal that every step reads. Step 2 also
+fails when a table of the schema has no entry, or an entry names no
+table. Step 4 is limited, until PR 3 replaces it with R8's comparison: in
+the same transaction it compares the runtime role's effective privileges
+with the table (`INSERT`, `UPDATE` and `DELETE` column by column, `SELECT`
+required where listed and a `WARNING` where not, no `TRUNCATE`,
+`TRIGGER`, `REFERENCES` or sequence privilege, `USAGE` on the schema),
+and does not yet warn about other roles that can write the tables.
+`USAGE` on the schema is granted only when the migrate role has the
+schema owner's privileges; otherwise the runtime role relies on
+`PUBLIC`'s, which step 4 requires. The R3 refusals apply to the runtime
+role and every role it is a member of. `migrate` does not parse the
+runtime URL. `PGHOSTADDR` is refused when it is set and nonempty, whatever
+its value. The server's R7 WARN is wired now (it reads no database
+configuration yet), and `main.rs`'s usage text names the new variables.
+The tests of PR 2 that need a runtime role are not part of it; it adds the
+completeness test (an ignored database unit test that needs only
+`CREATEDB`), the config unit tests, and the `cli.rs` and `redaction.rs`
+tests without a database.
 
 ## Neighbouring note: S6 trust-anchor enforcement
 

@@ -39,24 +39,73 @@ SKYOAUTH_IT_DATABASE_URL=postgres://skyoauth:skyoauth@localhost:5432/skyoauth \
 ### Database migrations
 
 The server does not need a database yet and never migrates on start.
-Migrations are an explicit deploy step:
+Migrations are an explicit deploy step, run as an operator step or a
+pre-deploy job before the server rollout. A deployment has two database
+roles ([runtime-role proposal](docs/proposals/runtime-role-split.md)): the
+migrate role, which runs `migrate` and owns every table and function, and
+the runtime role, a `NOLOGIN` group role that owns nothing and that
+`migrate` grants exactly the privileges the service needs:
+
+```bash
+SKYOAUTH_DATABASE_MIGRATE_URL=postgres://migrator:password@host:5432/skyoauth \
+SKYOAUTH_DATABASE_RUNTIME_ROLE=skyoauth_runtime \
+  cargo run -p skyoauth-service -- migrate
+```
+
+Without `SKYOAUTH_DATABASE_MIGRATE_URL`, `migrate` falls back to
+`SKYOAUTH_DATABASE_URL`, grants nothing and logs a WARN that the deployment
+has one role, so the append-only guard triggers are a tripwire only (the
+table owner can disable them):
 
 ```bash
 SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   cargo run -p skyoauth-service -- migrate
 ```
 
-| Variable                                 | Meaning                                        |
-| ---------------------------------------- | ---------------------------------------------- |
-| `SKYOAUTH_DATABASE_URL`                  | `postgres://` or `postgresql://` URL, required |
-| `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                |
-| `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` | Connection wait, 1 to 300 seconds, default 10  |
+| Variable                                 | Meaning                                                                                                                                                            |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SKYOAUTH_DATABASE_URL`                  | The runtime URL (`postgres://` or `postgresql://`), for the server once it uses the database; `migrate` uses it only when `SKYOAUTH_DATABASE_MIGRATE_URL` is unset |
+| `SKYOAUTH_DATABASE_MIGRATE_URL`          | The migrate role's URL, read by `migrate` only; when set and nonempty, `migrate` uses it and applies the runtime role's grants                                     |
+| `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
+| `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |
+| `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` | Connection wait, 1 to 300 seconds, default 10                                                                                                                      |
 
+- PostgreSQL 15 or later is required.
 - The database must use the `UTF8` encoding, and the migration role must own
   it, or at least have `CREATE` on the `public` schema.
+- The runtime role is created by the operator, once per instance, with a
+  name of its own: roles are cluster-wide, and two instances in one cluster
+  must not share one. The server logs in as a member of it
+  (`GRANT skyoauth_runtime TO <login role>`) that inherits its privileges
+  (the `INHERIT` attribute and, on PostgreSQL 16 or later, a membership
+  granted `WITH INHERIT TRUE`), so a credential rotates by adding a member
+  without rerunning `migrate`. Before migrating, `migrate` refuses a runtime
+  role that does not exist, is the migrate role, is a superuser, has
+  `CREATEROLE`, or is a member of the migrate role (or of a superuser or
+  `CREATEROLE` role).
+- With the migrate URL set, `migrate` re-applies the runtime role's grants
+  after the migrations on every run, in one transaction
+  (`service/src/persistence/runtime_privileges.sql`): it revokes every
+  privilege on the schema's tables and sequences from the runtime role and
+  from `PUBLIC`, grants the role its privileges, and grants `USAGE` on the
+  schema when the migrate role has the schema owner's privileges (otherwise
+  the runtime role relies on `PUBLIC`'s `USAGE`). It fails, exits non-zero
+  and grants nothing when the migrate role does not own (or have the
+  privileges of the owner of) every table, sequence and function of the
+  schema, when a table has no entry in the grants file, or when the runtime
+  role's resulting privileges differ from the grants file (a grant made by
+  another grantor, or held through a membership, survives the revoke); an
+  extra `SELECT` is a WARN only. A renamed runtime role keeps its old
+  grants until the operator removes them (`REVOKE` or `DROP ROLE`).
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
   transaction mode. Waiting for the lock has no timeout yet (follow-up).
+  The runtime URL may go through such a pooler. The server's environment
+  should not carry the migrate URL: the server logs a WARN at start when
+  `SKYOAUTH_DATABASE_MIGRATE_URL` is set there.
+- The single-role fallback is for existing deployments only: a later change
+  makes the server check its own privileges at start and refuse to run as
+  the table owner, with no opt-out.
 - TLS is strict by default. A URL without `sslmode` gets `verify-full` for a
   remote host and sqlx's `prefer` for `localhost`, a loopback address or a Unix
   socket; the ambient `PGSSLMODE` variable is ignored. An explicit `sslmode`
@@ -71,6 +120,15 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   `CaUsedAsEndEntity`. Other `PG*` variables (`PGHOST`, `PGUSER`,
   `PGSSLROOTCERT` and so on) are still read for settings the URL omits; put
   what matters in the URL.
+- The migrate URL and the runtime URL are checked and get this TLS default
+  each on its own: nothing written in one is inherited by the other, and
+  errors name the variable that was read. The ambient `PG*` variables
+  (`PGHOSTADDR`, `PGPASSWORD`, `PGUSER`, `PGSSLROOTCERT`, `PGSSLCERT`,
+  `PGSSLKEY`, `PGOPTIONS`, `PGAPPNAME`, `PGHOST`, `PGPORT`, `PGDATABASE`)
+  apply to both alike. `PGHOSTADDR` would redirect both connections and
+  decide the "remote" judgement of both, so `migrate` refuses it when both
+  `SKYOAUTH_DATABASE_MIGRATE_URL` and `SKYOAUTH_DATABASE_URL` are set; put
+  `hostaddr` in each URL that needs one.
 - The URL is checked before sqlx reads it and rejected, with an error that
   repeats none of it, if it has an unencoded `@`, `/`, `?` or `#` in the user
   name or password, an unencoded `@` or `/` in the database name, an unencoded

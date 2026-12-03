@@ -32,9 +32,24 @@
 //! a transaction-pooling proxy such as PgBouncer in transaction mode, and
 //! waiting for it has no timeout; a lock timeout is a follow-up.
 //!
-//! TLS to the database is strict by default: without `sslmode` in the URL, a
-//! remote host gets `verify-full` and a loopback or Unix-socket host gets
-//! `prefer`, whatever `PGSSLMODE` says (see [`DatabaseConfig`]). "Remote" is
+//! The deployment has two roles (`docs/proposals/runtime-role-split.md`):
+//! the migrate role, which runs [`migrate`] and owns every table and
+//! function, and the runtime role, a group role that owns nothing. With
+//! `SKYOAUTH_DATABASE_MIGRATE_URL` set ([`MigrateConfig`]), the `migrate`
+//! command refuses, before migrating, a runtime role that is missing, is
+//! the migrate role or could become it ([`check_runtime_role`]), and after
+//! the migrations it re-applies the runtime role's grants on every run
+//! ([`apply_runtime_privileges`]): one transaction under its own advisory
+//! lock, which fails, granting nothing, when the migrate role does not own
+//! the schema's objects or the resulting privileges differ from the grants
+//! file. Without it, `migrate` falls back
+//! to `SKYOAUTH_DATABASE_URL` as the deployment's one role and grants
+//! nothing; the guard triggers are then a tripwire only.
+//!
+//! TLS to the database is strict by default, for each URL on its own: without
+//! `sslmode` in the URL, a remote host gets `verify-full` and a loopback or
+//! Unix-socket host gets `prefer`, whatever `PGSSLMODE` says (see
+//! [`DatabaseConfig`]). "Remote" is
 //! judged on the `hostaddr` when one is set (in the URL, through `PGHOSTADDR`
 //! or as [`DatabaseConfig::new`]'s argument), because sqlx dials it instead of
 //! the host name, and on the host name otherwise. An explicit weaker mode for
@@ -45,11 +60,11 @@
 //! `CaUsedAsEndEntity`, so issue the server a leaf certificate from a
 //! separate CA and name that CA in `sslrootcert`.
 //!
-//! [`DatabaseConfig`]'s `Debug` shows the SSL mode and the `hostaddr` and
-//! omits the password, and a URL whose user-info password has an unencoded
-//! `@`, `/`, `?` or `#` is rejected before sqlx parses it, so a password in
-//! the user-info part cannot surface as a database name or an unrecognized
-//! query parameter. A `password` in the query string is a value like any
+//! [`DatabaseConfig`]'s `Debug` shows the purpose (`migrate` or `runtime`),
+//! the SSL mode and the `hostaddr` and omits the password and the URL, and a
+//! URL whose user-info password has an unencoded `@`, `/`, `?` or `#` is
+//! rejected before sqlx parses it, so a password in the user-info part
+//! cannot surface as a database name or an unrecognized query parameter. A `password` in the query string is a value like any
 //! other, so the query is checked as well: a `#` fragment, a second `?`, a
 //! key sqlx does not act on (sqlx logs it with its value; see
 //! [`QUERY_KEYS`]) and a `?` in the user or database name are rejected, with
@@ -61,11 +76,13 @@
 
 mod config;
 pub mod registry;
+mod runtime_privileges;
 
 pub use config::{
     ACQUIRE_TIMEOUT_VAR, ConfigError, DATABASE_URL_VAR, DatabaseConfig, MAX_CONNECTIONS_VAR,
-    QUERY_KEYS,
+    MIGRATE_URL_VAR, MigrateConfig, Purpose, QUERY_KEYS, RUNTIME_ROLE_VAR,
 };
+pub use runtime_privileges::{RuntimeRoleError, apply_runtime_privileges, check_runtime_role};
 pub use sqlx::{PgPool, migrate::MigrateError};
 
 use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
