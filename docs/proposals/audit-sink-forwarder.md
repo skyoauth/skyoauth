@@ -26,7 +26,9 @@ tasks section 3 "Instance security policy"):
   promotion (IR-053; A19).
 - The trust store is the operator's CA file only: no system roots, no
   `webpki-roots`, no `rustls-pemfile`. Test certificates are committed
-  test-only PEM fixtures (lead rulings, 2026-12-03).
+  test-only fixtures, a JSON envelope holding the PEM in a
+  `*.test-key.json` file under `tests/conformance/fixtures/` (lead
+  rulings, 2026-12-03).
 
 Not in this proposal: writing `audit_sink_config_digest` and
 `audit_sink_validated_at` (the mirror, S8, O4 of
@@ -368,19 +370,29 @@ asserts the sentinel is in no `Display`, `Debug` or captured log line.
 ## Test certificates (lead ruling, 2026-12-03)
 
 A committed `openssl` script generates a CA, a server and a client leaf (and
-the wrong-CA, wrong-name, expired and not-yet-valid variants the tests need)
-with a far-future `notAfter`; the PEM output is committed under a fixtures
-directory marked test-only and allowlisted for the repository's secret
-scanners. Expiry tests inject time through `ClientConfig::time_provider`.
-The fixture set is shared with the operator remote client
-(the operator remote client proposal, #238). No `rcgen`.
+the wrong-CA, wrong-name, expired and not-yet-valid variants the tests need).
+Its PEM output is committed in one form: a JSON envelope holding the PEM,
+in a test-only key file named by the `*.test-key.json` convention under
+`tests/conformance/fixtures/` (`_tls/`), the convention whose anchor
+(`tests/conformance/fixtures/**/*.test-key.json`) any future
+secret-scanning allow-list must use ([conformance
+layout](../testing/conformance-layout.md)); no raw PEM file is committed.
+The validity windows: the CA and every good leaf from 2026-01-01T00:00:00Z
+to 2126-01-01T00:00:00Z, the expired leaf from 2026-01-01T00:00:00Z to
+2026-02-01T00:00:00Z, the not-yet-valid leaf from 2125-01-01T00:00:00Z to
+2126-01-01T00:00:00Z. Tests fix the time at 2026-06-01T00:00:00Z through
+`ClientConfig::time_provider` (and the test server's), so no result depends
+on the day a test runs. The fixture set is shared with the operator remote
+client (the operator remote client proposal, #238, "Tests"). No
+`rcgen`.
 
 ## Slices, owners and order
 
 1. **Fixtures and the TLS test acceptor (test session), first.** The
-   `openssl` script, the PEM set under the fixtures convention of the lead's
-   ruling, and an in-process acceptor that records frames and can misbehave
-   (close early, stall, drop mid-batch, never reply to `close_notify`). The
+   `openssl` script, the PEM set in its JSON envelope (a `*.test-key.json`
+   file under `tests/conformance/fixtures/_tls/`, the lead's ruling), and
+   an in-process acceptor that records frames and can misbehave (close
+   early, stall, drop mid-batch, never reply to `close_notify`). The
    operator remote client proposal (#238) shares the fixture set.
 2. **D6a (coding): configuration, digest, validation.** `SinkConfig`, the
    digest, `validate` (with the `close_notify` exchange), step kinds and
