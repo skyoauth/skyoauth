@@ -1,7 +1,7 @@
 # Proposal: demo walk-throughs of the critical user journeys, one video per milestone
 
-Status: Draft; the pipeline and the journey runner are implemented, one
-journey is. Implemented
+Status: Draft; the pipeline and the journey runner are implemented, two
+journeys are. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
 check (schema, timestamps, secret shapes and the committed test-key seeds),

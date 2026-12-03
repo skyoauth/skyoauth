@@ -53,11 +53,15 @@
 //!    deployment-local socket's, not the router's, so it has no HTTP
 //!    status: a note says so).
 //!
-//! After every refusal, [`unchanged_line`] reads every table of the
+//! Once per class of refusal, [`unchanged_line`] reads every table of the
 //! database back (its rows, as text, and their count; [`fingerprint`]) and
-//! the audit chain, and fails the journey if anything changed: no write
-//! left behind, the refused call's transaction committed regardless (as
-//! `security::a48` does, so a savepoint's leftovers would show).
+//! the audit chain, against the ledger taken before that class, and fails
+//! the journey if anything changed: no write left behind. The library
+//! levers' transactions are committed whatever the outcome (as
+//! `security::a48` does, so a savepoint's leftovers would show); the
+//! bootstrap levers' are rolled back on `Err` by their caller
+//! (`Bootstrap::run`, as `bootstrap_instance`'s caller must), so a write
+//! inside a refused bootstrap's own transaction cannot be seen here.
 //!
 //! The journey asserts every outcome as it goes, so it fails, whatever its
 //! golden says, if a lever is no longer refused, is refused with another
@@ -93,10 +97,10 @@ use skyoauth_service::operation::{ApprovalError, Gated, Submission, submit_widen
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, AdminRole, AdminRoleBindingChanges, BootstrapError, BootstrapRequest, ChainVerdict,
-        EgressPurpose, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewTenant,
-        OperatorRequest, OperatorScope, RegistryError, Status, bootstrap_instance,
-        verify_audit_chain,
+        self, AdminRole, AdminRoleBindingChanges, AssertionProfile, BootstrapError,
+        BootstrapRequest, ChainVerdict, EgressPurpose, NewAdminCredential, NewAdminIdentity,
+        NewAdminRoleBinding, NewTenant, OperatorRequest, OperatorScope, RegistryError, Status,
+        TrustSourceKind, bootstrap_instance, verify_audit_chain,
     },
 };
 use skyoauth_service::trust::{SourceWriteError, submit_create_source};
@@ -331,6 +335,28 @@ fn approval_refusal(what: &str, outcome: &Result<Gated<impl Sized>, ApprovalErro
         status,
         "from_approval",
     )
+}
+
+/// A toggle request's outcome with no status: the typed error only,
+/// for a lever whose served write would answer 401, not this library
+/// mapping's 403 (`admin_http`'s 401-versus-403 note). Panics unless it
+/// is `Unauthorized`.
+#[track_caller]
+fn approval_typed_refusal(
+    what: &str,
+    outcome: &Result<Gated<impl Sized>, ApprovalError>,
+) -> String {
+    let name = match outcome {
+        Ok(Gated::Applied(_)) => "applied",
+        Ok(Gated::Pending(_)) => "pending",
+        Err(ApprovalError::Unauthorized) => "ApprovalError::Unauthorized",
+        Err(_) => "another approval error",
+    };
+    assert!(
+        name == "ApprovalError::Unauthorized",
+        "{what}: {name}, where ApprovalError::Unauthorized was expected"
+    );
+    format!("refused: {name}")
 }
 
 #[track_caller]
@@ -756,6 +782,13 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
     t.caption("A missing role: the instance auditor writes a trust source in the tenant");
     t.command("trust::submit_create_source(the auditor's key, oidc_discovery, on_demand_jwt)");
     let source = on_demand_source(&tenant, new_id(&ids, IdKind::TrustSource));
+    // The command above names these two fields: they are asserted, not
+    // taken on trust from the shared builder.
+    assert!(
+        matches!(source.kind, TrustSourceKind::OidcDiscovery)
+            && matches!(source.assertion_profile, AssertionProfile::OnDemandJwt),
+        "the command text names an oidc_discovery, on_demand_jwt source"
+    );
     let (operation_id, event_id) = (
         new_id(&ids, IdKind::AdministrativeOperation),
         new_id(&ids, IdKind::AuditEvent),
@@ -1023,6 +1056,7 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
 
     // 5. The same token and claim at library level.
     t.caption("At library level: a token or a claim names no operator, and authorizes no write");
+    let before = ledger(pool).await;
     for (what, presented) in [
         ("the ID token", token.as_str()),
         ("the role claim", ROLE_CLAIM),
@@ -1040,9 +1074,8 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
         );
         t.output(&["no operator: the same None as a never-registered key"]);
     }
-    let before = ledger(pool).await;
     t.command("operation::submit_widening_toggle(the ID token as the key, revision 1, on)");
-    let shown = approval_refusal(
+    let shown = approval_typed_refusal(
         "the toggle with the ID token",
         &toggle(pool, &ids, &token, 5).await,
     );

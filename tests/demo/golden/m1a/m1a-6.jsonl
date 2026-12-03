@@ -58,7 +58,7 @@
 {"step":57,"type":"command","text":"registry::authorize_operator(the role claim as the key, instance, security_admin)"}
 {"step":58,"type":"output","text":"no operator: the same None as a never-registered key"}
 {"step":59,"type":"command","text":"operation::submit_widening_toggle(the ID token as the key, revision 1, on)"}
-{"step":60,"type":"output","text":"refused: ApprovalError::Unauthorized -> 403 forbidden (admin_http::from_approval)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":60,"type":"output","text":"refused: ApprovalError::Unauthorized\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
 {"step":61,"type":"note","text":"A library write answers one Unauthorized for an unknown key and a missing role;\nthe slice that serves a write splits it into 401 and 403, as the router does"}
 {"step":62,"type":"caption","text":"A closed bootstrap: a second one is refused, whatever it brings"}
 {"step":63,"type":"command","text":"registry::bootstrap_instance(new IDs, a new key, another instance ID)"}
