@@ -41,8 +41,9 @@
 //!    existing directory (an empty value is an error, not "unset") apart
 //!    from the golden tree: one that is, lies in or holds
 //!    `tests/demo/golden`, or whose copy's milestone directory or file
-//!    resolves into it (a symlink, `..`, a relative path, a hard link of
-//!    the golden), is refused before anything is written.
+//!    resolves into it (a symlink, `..`, a relative path, a dangling
+//!    symlink at the copy's file whose target would lie in it, a hard link
+//!    of the golden), is refused before anything is written.
 //! 4. Unless blessing, the golden is read and passes the same format and
 //!    redaction checks (against the same secrets) before anything is
 //!    written: a golden that fails them is reported by line or step and
@@ -599,8 +600,9 @@ fn read_golden(journey: &Journey, golden: &Path, shown: &str, secrets: &Secrets)
 /// Refuses an `SKYOAUTH_DEMO_OUT` directory `out` whose copy could touch
 /// the golden tree of `golden` (`<tree>/<m>/<file>`), all paths resolved
 /// (symlinks, `..`, relative paths): `out` inside the tree or holding it,
-/// the copy's milestone directory or file resolving into it, or the
-/// copy's file a hard link of the golden. Runs before anything is written.
+/// the copy's milestone directory or file resolving into it (a dangling
+/// symlink at the file by [`link_target`]), or the copy's file a hard link
+/// of the golden. Runs before anything is written.
 fn refuse_overlap(out: &Path, journey: &Journey, golden: &Path, shown: &str) {
     let refuse = |what: &str| -> ! {
         panic!(
@@ -628,6 +630,14 @@ fn refuse_overlap(out: &Path, journey: &Journey, golden: &Path, shown: &str) {
     if fs::canonicalize(&file).is_ok_and(|path| overlaps(&path)) {
         refuse("the copy's file");
     }
+    // A symlink at the copy's file whose target does not exist yet:
+    // canonicalizing it fails, so its target is resolved as far as it
+    // exists. One that cannot be resolved is refused too.
+    if fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink())
+        && link_target(&file).is_none_or(|path| overlaps(&path))
+    {
+        refuse("the copy's file is a link that resolves into it");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -637,6 +647,35 @@ fn refuse_overlap(out: &Path, journey: &Journey, golden: &Path, shown: &str) {
         {
             refuse("the copy's file is a hard link of the golden");
         }
+    }
+}
+
+/// Where the symlink `link` leads: each link of the chain followed (at
+/// most 40, a relative target read from the link's directory), then the
+/// longest part of the path that exists resolved (`canonicalize`) and the
+/// rest, which does not exist yet, appended. `None` when the chain is
+/// longer or a link cannot be read, or when the part that does not exist
+/// holds a `..` (it cannot be resolved without the directories it names).
+fn link_target(link: &Path) -> Option<PathBuf> {
+    let mut path = link.to_path_buf();
+    let mut hops = 0;
+    while fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        hops += 1;
+        if hops > 40 {
+            return None;
+        }
+        let target = fs::read_link(&path).ok()?;
+        path = path.parent()?.join(target);
+    }
+    let mut missing = Vec::new();
+    let mut base = path.as_path();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(base) {
+            resolved.extend(missing.iter().rev());
+            return Some(resolved);
+        }
+        missing.push(base.file_name()?.to_owned());
+        base = base.parent()?;
     }
 }
 
@@ -1242,7 +1281,7 @@ fn blessing_is_refused_in_ci_and_needs_exactly_one() {
     assert!(bless(&table(&[(BLESS_VAR, "1")])));
     assert!(!bless(&table(&[])));
     assert!(!bless(&table(&[("CI", ""), ("GITHUB_ACTIONS", "true")])));
-    let refused: [EnvCase<'_>; 6] = [
+    let refused: [EnvCase<'_>; 9] = [
         (
             "CI empty",
             &[(BLESS_VAR, "1"), ("CI", "")],
@@ -1271,6 +1310,21 @@ fn blessing_is_refused_in_ci_and_needs_exactly_one() {
         (
             "an empty value",
             &[(BLESS_VAR, "")],
+            "must be unset or exactly 1",
+        ),
+        (
+            "1 after a space",
+            &[(BLESS_VAR, " 1")],
+            "must be unset or exactly 1",
+        ),
+        (
+            "1 before a space",
+            &[(BLESS_VAR, "1 ")],
+            "must be unset or exactly 1",
+        ),
+        (
+            "1 before a line feed",
+            &[(BLESS_VAR, "1\n")],
             "must be unset or exactly 1",
         ),
     ];
@@ -1550,4 +1604,160 @@ fn a_golden_step_number_is_never_printed() {
         message.contains("golden line 2: \"step\" must be 1"),
         "{message}"
     );
+}
+
+/// Every file under `dir`, recursively, as paths (a symlink listed, not
+/// followed): the golden tree before and after a refused export.
+#[cfg(test)]
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if fs::symlink_metadata(&path).unwrap().is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Follow-up to #260 (B1, mutant M13): the copy's destination is a
+/// dangling symlink whose target, not yet existing, lies in the golden
+/// tree. The export is refused before anything is written: the golden is
+/// unchanged, no file is created in the golden tree, and nothing is staged.
+/// Below that check, the staged write never writes through such a link
+/// either: it replaces the link with a file of its own and never creates
+/// the link's target.
+#[cfg(unix)]
+#[test]
+fn a_dangling_destination_link_into_the_goldens_is_refused_before_any_write() {
+    let (transcript, dir, golden) =
+        scratch_tree("a_dangling_destination_link_into_the_goldens_is_refused_before_any_write");
+    let root = golden.parent().unwrap().parent().unwrap().to_owned();
+    let mismatching = transcript.to_jsonl().replace("applied", "pending");
+    fs::write(&golden, &mismatching).unwrap();
+    let tree_before = files_under(&root);
+    let cases: [(&str, PathBuf); 4] = [
+        (
+            "a new file in the golden's milestone directory",
+            root.join("m1a").join("m1a-98.jsonl"),
+        ),
+        (
+            "a file in a milestone directory not yet created",
+            root.join("m1z").join("m1a-99.jsonl"),
+        ),
+        (
+            "a relative target",
+            Path::new("..")
+                .join("..")
+                .join("golden")
+                .join("m1a")
+                .join("m1a-97.jsonl"),
+        ),
+        (
+            "a target through a missing directory and .., not resolvable",
+            root.join("m1z").join("..").join("m1a").join("m1a-96.jsonl"),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, target) in &cases {
+        let out = dir.join("out");
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(out.join("m1a")).unwrap();
+        let dest = out.join("m1a").join("m1a-99.jsonl");
+        std::os::unix::fs::symlink(target, &dest).unwrap();
+        let mode = Mode {
+            out: Some(out.clone()),
+            bless: false,
+        };
+        let message = panic_message(|| {
+            finish_with(&transcript, &Secrets::new(), &golden, "scratch", &mode);
+        })
+        .unwrap_or_default();
+        if !message.contains("overlaps the golden") {
+            wrong.push(format!(
+                "{label}: not refused: {}",
+                message.lines().next().unwrap_or_default()
+            ));
+        }
+        if fs::read_to_string(&golden).unwrap() != mismatching {
+            wrong.push(format!("{label}: the golden changed"));
+        }
+        if files_under(&root) != tree_before {
+            wrong.push(format!("{label}: a file was created in the golden tree"));
+        }
+        if files_under(&out) != vec![dest.clone()] {
+            wrong.push(format!(
+                "{label}: something was written to the output directory"
+            ));
+        }
+    }
+    // The staged write alone, below the check.
+    let (label, target) = &cases[0];
+    let out = dir.join("out");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(out.join("m1a")).unwrap();
+    let dest = out.join("m1a").join("m1a-99.jsonl");
+    std::os::unix::fs::symlink(target, &dest).unwrap();
+    match write_copy(&out.join("m1a"), "m1a-99.jsonl", "a transcript\n") {
+        Ok(()) => {
+            let meta = fs::symlink_metadata(&dest).unwrap();
+            if !meta.file_type().is_file() || fs::read_to_string(&dest).unwrap() != "a transcript\n"
+            {
+                wrong.push(format!(
+                    "{label}, staged write: the link was not replaced by the copy"
+                ));
+            }
+        }
+        Err(err) => wrong.push(format!("{label}, staged write: failed: {err}")),
+    }
+    if files_under(&root) != tree_before {
+        wrong.push(format!(
+            "{label}, staged write: a file was created in the golden tree"
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Follow-up to #260 (B2, mutant M16): `<OUT>/m1a` is a symlink to an
+/// existing directory inside the golden tree that holds no file of this
+/// journey, so only the milestone directory check sees the overlap (the
+/// copy's file does not exist there yet). Refused before anything is
+/// written: the golden is intact and the directory stays empty.
+#[cfg(unix)]
+#[test]
+fn a_milestone_directory_linked_inside_the_goldens_is_refused_before_any_write() {
+    let (transcript, dir, golden) =
+        scratch_tree("a_milestone_directory_linked_inside_the_goldens_is_refused_before_any_write");
+    let root = golden.parent().unwrap().parent().unwrap().to_owned();
+    fs::write(&golden, transcript.to_jsonl()).unwrap();
+    fs::create_dir_all(root.join("m1b")).unwrap();
+    let tree_before = files_under(&root);
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    std::os::unix::fs::symlink(root.join("m1b"), out.join("m1a")).unwrap();
+    let mode = Mode {
+        out: Some(out),
+        bless: false,
+    };
+    let message = panic_message(|| {
+        finish_with(&transcript, &Secrets::new(), &golden, "scratch", &mode);
+    })
+    .unwrap_or_default();
+    let mut wrong = Vec::new();
+    if !message.contains("overlaps the golden") || !message.contains("milestone directory") {
+        wrong.push(format!(
+            "not refused by the milestone check: {}",
+            message.lines().next().unwrap_or_default()
+        ));
+    }
+    if fs::read_to_string(&golden).unwrap() != transcript.to_jsonl() {
+        wrong.push("the golden changed".to_owned());
+    }
+    if files_under(&root) != tree_before {
+        wrong.push("a file was created in the golden tree".to_owned());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
