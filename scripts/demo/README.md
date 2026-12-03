@@ -62,9 +62,30 @@ unknown key names (so a rejected secret is not printed into a CI log); exit
 
 Refused in each line of a record's text:
 
-- unknown fields, types and allow markers; CR, other control characters and
-  bidirectional characters; a line over 120 characters; a record over
-  16 KiB; a missing final line feed;
+- unknown fields, types and allow markers;
+- these characters, anywhere in the text: CR and the other C0 controls
+  but LF, DEL and the C1 controls; every format character (Unicode
+  category `Cf`: the bidirectional marks, embeddings, overrides and
+  isolates, the soft hyphen, zero width space, non-joiner and joiner, word
+  joiner, the invisible operators, U+FEFF, the tag characters U+E0001 and
+  U+E0020 to U+E007F, and the rest); every `Default_Ignorable_Code_Point`
+  (also the variation selectors, U+034F, the Hangul fillers U+115F, U+1160,
+  U+3164 and U+FFA0, and unassigned ignorable code points); a lone
+  surrogate (`Cs`, only reachable as a JSON escape such as `\ud800` with no
+  partner); and by name the line and paragraph separators U+2028 and
+  U+2029 and U+2800 (Braille pattern blank). They show nothing, or make a
+  line read differently from its bytes, and could split a secret so that
+  no rule below sees it whole. They are refused, never stripped. A record
+  holding any of them gets one message, `control or bidirectional
+  character U+XXXX in "text"`, naming the first one by its whole code
+  point (`U+E0001`, not two UTF-16 halves; `U+D800` for a lone
+  surrogate). Accepted costs: an emoji with variation selector 16
+  (U+FE0F), a zero width joiner sequence and a subdivision flag (tag
+  characters) are refused, and so are ZWNJ, ZWJ, RLM and LRM in
+  non-English text. The properties follow the Unicode version of Node's
+  ICU;
+- a line over 120 characters; a record over 16 KiB; a missing final line
+  feed;
 - timestamp-like values: a date with a time, an HTTP date, a time of day
   with seconds, a number of exactly 10 digits (seconds) or 13 (milliseconds)
   whose value is a Unix time from 2001-09-09 to 2286-11-20, whatever the
@@ -83,9 +104,10 @@ are what the allow marker below and the Authorization rule refer to:
   (any case; a header, or a quoted JSON or YAML key, also JSON-escaped as
   in `{\"Authorization\": \"Bearer ...\"}`) the Bearer value must be
   exactly `<redacted>` in the record: anything else, `<redacted>x`, an
-  empty value or `$TOKEN` included, is refused. The value ends at a blank,
-  a quote, a comma or a semicolon, or at an escape that decodes to a blank
-  or a quote: `\n`, `\r`, `\t`, `\"` or `\'`, lower case only. Any other
+  empty value or `$TOKEN` included, is refused. The value ends at a blank
+  (below), a line feed, a quote, a comma or a semicolon, or at an escape
+  that decodes to a blank or a quote: `\n`, `\r`, `\t`, `\"` or `\'`,
+  lower case only. Any other
   backslash is part of the value, so `<redacted>\\abc`, `<redacted>\/abc`,
   `<redacted>\b`, `<redacted>\f`, `<redacted>\u0041` and an upper-case
   `<redacted>\N` or `<redacted>\U1b2c3` are refused. When the value is
@@ -99,8 +121,19 @@ are what the allow marker below and the Authorization rule refer to:
   `scope`, `error`, `error_description`, `error_uri` or
   `resource_metadata` (any case: `WWW-Authenticate: Bearer
   realm="skyoauth"`, `Bearer error="invalid_token"`, also with JSON-escaped
-  quotes). Any other `name=` after `Bearer` is a padded token and refused
-  (`Bearer dGhpc2lz...MTI=` in a JSON value, `Bearer a1b2c3d4=e5f6`);
+  quotes, and with blanks between the name and its `=`:
+  `Bearer error_description = "expired"`). Any other `name=` after
+  `Bearer` is a padded token and refused
+  (`Bearer dGhpc2lz...MTI=` in a JSON value, `Bearer a1b2c3d4=e5f6`).
+  A blank, in both rules (after `Bearer`, around the field's `:` or `=`,
+  where a field's value ends, and before an auth-param's `=`), is a
+  space, a tab, or one of the visible Unicode spaces U+00A0 (no-break
+  space), U+1680, U+2000 to
+  U+200A, U+202F, U+205F and U+3000: `Bearer` and a no-break space before
+  a token is refused like `Bearer` and a space, and `<redacted>`, a
+  no-break space and more text passes like `<redacted>` and a space.
+  Nothing else is a blank (not VT, FF, CR, U+2028, U+2029 or U+FEFF,
+  which the character rule refuses anyway);
 - a hex run of 96 digits or more (an Ed25519 signature is 128). A 64-digit
   run, a public key or a hash, passes: it cannot be told from a seed, so
   only the seeds given with `--secret-file` are refused at that size;
@@ -405,9 +438,16 @@ given:
   `field #N` (N the place among the options of that kind, or among the
   file's secret fields); otherwise they are printed readable;
 - every other name printed (paths, `--secret-file` paths and labels,
-  `--secret-env` names) has its control and bidirectional characters and
-  line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
-  rewrite a line or fake another message.
+  `--secret-env` names) has the characters the transcript text refuses
+  (the class above) and line feeds escaped, each as its whole code point:
+  `<U+001B>`, `<U+200B>`, `<U+E0001>`, and `<U+D800>` for a lone surrogate
+  in a name passed through the API (a command-line argument cannot hold
+  one: bytes that are not UTF-8 arrive as U+FFFD, which is visible and
+  printed as is). So a name cannot move the cursor, rewrite a line, fake
+  another message or hide a character. `render.mjs` does the same for the
+  transcript path, the `--out` paths (its own messages, the files it
+  lists, a failed tool's command line and stderr tail), the
+  `DEMO_KEEP_RAW` destination and an unexpected argument.
 
 A manifest, a journey line or a `--secret-file` too deeply nested to read
 is reported as such (the last one as a usage error).

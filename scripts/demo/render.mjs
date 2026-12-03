@@ -43,7 +43,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import timing from './timing.js';
-import { argumentLabel, configuredSecrets, recordsFromBytes } from './transcript.mjs';
+import { argumentLabel, configuredSecrets, printableName, recordsFromBytes } from './transcript.mjs';
 import { toVtt } from './vtt.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -60,15 +60,22 @@ export function outputName(transcriptPath) {
   return basename(transcriptPath).replace(/\.jsonl$/, '').replace(/\.transcript$/, '');
 }
 
-// Runs cmd; stdout and stderr are strings, or Buffers with { encoding: 'buffer' }.
-function run(cmd, args, what, { encoding = 'utf8' } = {}) {
+// Runs a tool. Its messages print the command, its arguments (an argument
+// can be an --out path) and each line of its stderr tail (ffmpeg echoes its
+// paths) through printableName.
+export function run(cmd, args, what, { encoding = 'utf8' } = {}) {
   const r = spawnSync(cmd, args, { encoding, maxBuffer: 64 * 1024 * 1024 });
   if (r.error) {
     throw new RenderError(
-      r.error.code === 'ENOENT' ? `${what} not found (${cmd}): install it (Ubuntu: apt-get install ffmpeg) or set its path` : `${what}: ${r.error.message}`,
+      r.error.code === 'ENOENT'
+        ? `${what} not found (${printableName(cmd)}): install it (Ubuntu: apt-get install ffmpeg) or set its path`
+        : `${what}: ${printableName(r.error.message)}`,
     );
   }
-  if (r.status !== 0) throw new RenderError(`${what} failed (exit ${r.status}): ${cmd} ${args.join(' ')}\n${String(r.stderr).slice(-4000)}`);
+  if (r.status !== 0) {
+    const tail = String(r.stderr).slice(-4000).split('\n').map(printableName).join('\n');
+    throw new RenderError(`${what} failed (exit ${r.status}): ${[cmd, ...args].map(printableName).join(' ')}\n${tail}`);
+  }
   return r;
 }
 
@@ -370,15 +377,35 @@ async function record(records, rawDir) {
 // Writes the VTT, the transcript copy and SHA256SUMS beside <name>.mp4 in
 // outDir, from the snapshot `bytes` and its `records` (never from the input
 // path). Returns the four paths.
+// A write error names outDir through printableName, never as Node's own
+// message (which holds the raw path).
 export function publishFiles({ outDir, name, bytes, records }) {
   const mp4 = `${name}.mp4`;
   const vtt = `${name}.vtt`;
   const copy = `${name}.transcript.jsonl`;
-  writeFileSync(join(outDir, vtt), toVtt(records));
-  writeFileSync(join(outDir, copy), bytes);
-  const sums = [copy, mp4, vtt].sort().map((f) => `${sha256(join(outDir, f))}  ${f}\n`).join('');
-  writeFileSync(join(outDir, 'SHA256SUMS'), sums);
+  try {
+    writeFileSync(join(outDir, vtt), toVtt(records));
+    writeFileSync(join(outDir, copy), bytes);
+    const sums = [copy, mp4, vtt].sort().map((f) => `${sha256(join(outDir, f))}  ${f}\n`).join('');
+    writeFileSync(join(outDir, 'SHA256SUMS'), sums);
+  } catch (e) {
+    throw new RenderError(`--out ${printableName(outDir)}: cannot write: ${e.code ?? 'error'}`);
+  }
   return { mp4: join(outDir, mp4), vtt: join(outDir, vtt), transcript: join(outDir, copy), sums: join(outDir, 'SHA256SUMS') };
+}
+
+// Creates the --out directory; an error names it through printableName.
+export function makeOutDir(outDir) {
+  try {
+    mkdirSync(outDir, { recursive: true });
+  } catch (e) {
+    throw new RenderError(`--out ${printableName(outDir)}: cannot create: ${e.code ?? 'error'}`);
+  }
+}
+
+// The log line that lists the published files, each through printableName.
+export function wroteLine(files) {
+  return `wrote ${[files.mp4, files.vtt, files.transcript, files.sums].map(printableName).join(', ')}`;
 }
 
 // DEMO_KEEP_RAW=<dir>: copies the raw recording directory of a failed
@@ -399,9 +426,9 @@ export function keepRawRecording(rawDir, dest) {
   try {
     mkdirSync(dest, { recursive: true });
     cpSync(rawDir, dest, { recursive: true });
-    return `kept the raw recording in ${dest}`;
+    return `kept the raw recording in ${printableName(dest)}`;
   } catch (e) {
-    return `DEMO_KEEP_RAW: could not keep the raw recording in ${dest} (${e.code ?? 'error'})`;
+    return `DEMO_KEEP_RAW: could not keep the raw recording in ${printableName(dest)} (${e.code ?? 'error'})`;
   }
 }
 
@@ -416,6 +443,16 @@ export function refuseChapters(records) {
   }
 }
 
+// Reads the transcript once (render's snapshot). A read error names the
+// file by `label`, not by the raw path Node's own message would print.
+export function readSnapshot(path, label) {
+  try {
+    return readFileSync(path);
+  } catch (e) {
+    throw new RenderError(`${label}: cannot read: ${e.code ?? 'error'}`);
+  }
+}
+
 export async function render(transcriptPath, outDir, { secretEnv = [], secretFiles = [], env = process.env, log = console.log, warn = console.error } = {}) {
   // As transcript.mjs main (configuredSecrets): a --secret-env error prints
   // no configured value, a --secret-file error none configured before it.
@@ -425,13 +462,11 @@ export async function render(transcriptPath, outDir, { secretEnv = [], secretFil
   // The one read of the transcript: validation, playback, the captions, the
   // published copy and its checksum all use this snapshot, so a file
   // changed during the render cannot publish unchecked bytes.
-  let bytes;
-  try {
-    bytes = readFileSync(transcriptPath);
-  } catch (readError) {
-    throw new RenderError(`${argumentLabel(transcriptPath, 0, secrets)}: cannot read: ${readError.code ?? 'error'}`);
-  }
-  const records = recordsFromBytes(bytes, transcriptPath, { secrets });
+  // `label` is how messages name the transcript: argumentLabel (printable,
+  // and `<argument 1>` when the path matches a secret rule or value).
+  const label = argumentLabel(transcriptPath, 0, secrets);
+  const bytes = readSnapshot(transcriptPath, label);
+  const records = recordsFromBytes(bytes, label, { secrets });
   refuseChapters(records);
   const { ffmpeg, ffprobe } = requireTools(env);
   const timeline = timing.buildTimeline(records);
@@ -465,7 +500,7 @@ export async function render(transcriptPath, outDir, { secretEnv = [], secretFil
     log(`render: ${leadInLine(lead, leadInEstimateMs)}`);
     checkRecordingCovers({ rawSeconds, cutSeconds: leadIn, totalMs });
 
-    mkdirSync(outDir, { recursive: true });
+    makeOutDir(outDir);
     const name = outputName(transcriptPath);
     const mp4 = `${name}.mp4`;
     run(
@@ -502,7 +537,7 @@ export async function render(transcriptPath, outDir, { secretEnv = [], secretFil
         `lead-in black ${black.start.toFixed(3)}-${black.end.toFixed(3)} s; ` +
         `max step drift ${result.maxDriftMs} ms`,
     );
-    log(`render: wrote ${result.mp4}, ${result.vtt}, ${result.transcript}, ${result.sums}`);
+    log(`render: ${wroteLine(result)}`);
     return result;
   } catch (e) {
     // DEMO_KEEP_RAW=<dir> keeps the raw recording of a failed render there;
@@ -531,7 +566,7 @@ export async function main(argv) {
       return 0;
     } else if (!a.startsWith('--') && transcript === undefined) transcript = a;
     else {
-      console.error(`render: unexpected argument ${JSON.stringify(a)}\n${USAGE}`);
+      console.error(`render: unexpected argument ${printableName(JSON.stringify(a))}\n${USAGE}`);
       return 2;
     }
   }

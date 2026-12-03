@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { BEARER_AUTH_PARAMS, JsonObject, MAX_COLUMNS, MAX_RECORD_BYTES, UNIX_MAX_S, hasBearerCredential, hasLongBase64url, hasUnixTime, jsonErrorOffset, main, mergeSecrets, scanJson, secretsFromFile, secretVariants, validateTranscript } from './transcript.mjs';
+import { BEARER_AUTH_PARAMS, JsonObject, MAX_COLUMNS, MAX_RECORD_BYTES, UNIX_MAX_S, hasBearerCredential, hasLongBase64url, hasUnixTime, jsonErrorOffset, main, mergeSecrets, printableName, readTranscript, recordsFromBytes, scanJson, secretsFromFile, secretVariants, validateTranscript } from './transcript.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'transcript.mjs');
@@ -882,5 +882,325 @@ describe('CLI', () => {
     assert.equal(main(['check', SAMPLE], { out: (s) => out.push(s), error: (s) => err.push(s) }), 0);
     assert.deepEqual(err, []);
     assert.equal(out.length, 1);
+  });
+});
+
+// Invisible format characters and line/paragraph separators: refused in
+// transcript text with the control message (none is stripped). Each is
+// [character, its U+ code].
+const hexOf = (c) => c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+const INVISIBLE = [0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff].map((cp) => [String.fromCodePoint(cp), hexOf(String.fromCodePoint(cp))]);
+// The blanks the Bearer rules take as separators (BLANK in transcript.mjs),
+// as an independent list: SP, HT, NBSP, U+1680, U+2000 to U+200A, U+202F,
+// U+205F, U+3000. HT is also a control character, so a transcript refuses
+// it anyway; VISIBLE_BLANKS are the others but SP.
+const BLANK_CPS = [0x20, 0x09, 0xa0, 0x1680, ...Array.from({ length: 11 }, (_, i) => 0x2000 + i), 0x202f, 0x205f, 0x3000];
+const VISIBLE_BLANKS = BLANK_CPS.filter((cp) => cp !== 0x20 && cp !== 0x09).map((cp) => [String.fromCodePoint(cp), hexOf(String.fromCodePoint(cp))]);
+// The \s members that are no longer Bearer separators.
+const DROPPED_FROM_S = [0x0b, 0x0c, 0x0d, 0x2028, 0x2029, 0xfeff].map((cp) => [String.fromCodePoint(cp), hexOf(String.fromCodePoint(cp))]);
+const controlMessage = (code) => new RegExp(`^control or bidirectional character U\\+${code} in "text"$`);
+// Every BMP code point but the surrogates, as a one-character string.
+const BMP = Array.from({ length: 0x10000 }, (_, cp) => cp).filter((cp) => cp < 0xd800 || cp > 0xdfff);
+// Asserts that a list of mismatching code points is empty, printing only
+// its length and first entries: a deepEqual diff of a list of thousands
+// (a mutant that breaks a whole class) can exhaust the heap.
+const assertNone = (list) => assert.ok(list.length === 0, `${list.length} mismatches, first: ${list.slice(0, 20).join(' ')}`);
+
+describe('invisible characters (refused, never stripped)', () => {
+  it('refuses each one in plain text of every type, with its code', () => {
+    for (const [ch, code] of INVISIBLE) {
+      rejects(rec(2, 'output', `a${ch}b`), controlMessage(code));
+      rejects(rec(0, 'caption', `a${ch}b`), controlMessage(code), 0);
+      rejects(rec(1, 'command', `a${ch}b`), controlMessage(code), 1);
+      rejects(rec(3, 'note', `a${ch}b`), controlMessage(code), 3);
+      rejects(rec(2, 'output', `${ch}`), controlMessage(code));
+    }
+  });
+
+  it('refuses each one inside a JWT-shaped token, before its first dot (where it would break the JWT rule)', () => {
+    for (const [ch, code] of INVISIBLE) {
+      const split = `eyJhbGci${ch}OiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl`;
+      rejects(rec(2, 'output', split), controlMessage(code));
+      rejects(rec(2, 'output', `token: ${split} end`), controlMessage(code));
+    }
+  });
+
+  it('refuses each one in a Bearer context: inside a token, after <redacted>, as the gap after Bearer and around Authorization:', () => {
+    for (const [ch, code] of INVISIBLE) {
+      for (const text of [
+        `Bearer abc${ch}123`,
+        `Bearer${ch}abc123`,
+        `Bearer ${ch}abc123`,
+        `Bearer${ch}tokens are shown`,
+        `Authorization: Bearer <redacted>${ch}`,
+        `Authorization: Bearer <redacted>${ch}abc`,
+        `Authorization: Bearer${ch}<redacted>`,
+        `Authorization:${ch}Bearer <redacted>`,
+        `Authorization${ch}: Bearer <redacted>`,
+        `{"authorization":${ch}"Bearer <redacted>"}`,
+      ]) {
+        rejects(rec(2, 'output', text), controlMessage(code));
+      }
+    }
+  });
+
+  it('refuses a zero width joiner in an emoji sequence too (an accepted cost)', () => {
+    rejects(rec(2, 'output', 'dev: \u{1f469}\u200d\u{1f4bb}'), controlMessage('200D'));
+  });
+
+  it('refuses U+FEFF inside the text (the leading byte order mark has its own message)', () => {
+    rejects(rec(2, 'output', 'a\ufeffb'), controlMessage('FEFF'));
+    assert.ok(check(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), file(BASE)])).errors.some((e) => /byte order mark/.test(e.message)));
+  });
+
+  // The refused class, as an oracle written apart from transcript.mjs: C0
+  // but LF, DEL and C1, every Cf (format), Default_Ignorable_Code_Point and
+  // Cs (surrogate) code point, the line and paragraph separators U+2028 and
+  // U+2029, and U+2800 (Braille pattern blank). Every plane, U+0000 to
+  // U+10FFFF; a surrogate (U+D800 to U+DFFF) is tested as a lone one.
+  const PROPS = /^[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cs}]$/u;
+  const refusedCp = (cp) => (cp < 0x20 && cp !== 0x0a) || (cp >= 0x7f && cp <= 0x9f) || cp === 0x2028 || cp === 0x2029 || cp === 0x2800 || PROPS.test(String.fromCodePoint(cp));
+  const ALL = Array.from({ length: 0x110000 }, (_, cp) => cp);
+  const REFUSED = ALL.filter(refusedCp);
+  const hex = (cp) => cp.toString(16).toUpperCase().padStart(4, '0');
+
+  it('the oracle covers the characters listed by name, and U+2800, U+3164, U+FFA0, variation selectors and tag characters', () => {
+    for (const cp of [0x00ad, 0x034f, 0x061c, 0x115f, 0x1160, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2060, 0x2064, 0x2066, 0x2069, 0x2800, 0x3164, 0xfe00, 0xfe0f, 0xfeff, 0xffa0, 0xd800, 0xdfff, 0xe0001, 0xe0020, 0xe007f, 0xe0100]) {
+      assert.ok(refusedCp(cp), hex(cp));
+    }
+    for (const cp of [0x0a, 0x20, 0xa0, 0x3000, 0x41, 0xe9, 0x1f600, 0x1f469, 0x10000, 0x10ffff]) assert.ok(!refusedCp(cp), hex(cp));
+  });
+
+  it('refuses every code point of the class, on every plane, with its full code point (one record each)', () => {
+    const records = REFUSED.map((cp, step) => rec(step, 'caption', `x${String.fromCodePoint(cp)}x`));
+    const { errors } = check(file(records));
+    const byLine = new Map();
+    for (const e of errors) if (/^control or bidirectional character /.test(e.message)) byLine.set(e.line, e.message);
+    const wrong = REFUSED.filter((cp, i) => byLine.get(i + 1) !== `control or bidirectional character U+${hex(cp)} in "text"`).map(hex);
+    assertNone(wrong);
+  });
+
+  it('refuses nothing else, on every plane (100 code points per record)', () => {
+    const others = ALL.filter((cp) => cp !== 0x0a && !refusedCp(cp));
+    const PER_RECORD = 100;
+    const PER_FILE = 2000;
+    let refused = 0;
+    for (let f = 0; f < others.length; f += PER_RECORD * PER_FILE) {
+      const records = [];
+      for (let i = f; i < Math.min(f + PER_RECORD * PER_FILE, others.length); i += PER_RECORD) {
+        records.push(rec(records.length, 'caption', String.fromCodePoint(...others.slice(i, i + PER_RECORD))));
+      }
+      refused += check(file(records)).errors.filter((e) => /^control or bidirectional character /.test(e.message)).length;
+    }
+    assert.equal(refused, 0);
+  });
+
+  it('escapes exactly the class (and LF) in printed names, on every plane, as the full code point', () => {
+    const wrong = [];
+    for (const cp of ALL) {
+      const ch = String.fromCodePoint(cp);
+      const expected = refusedCp(cp) || cp === 0x0a ? `x<U+${hex(cp)}>x` : `x${ch}x`;
+      if (printableName(`x${ch}x`) !== expected) wrong.push(hex(cp));
+    }
+    assertNone(wrong);
+  });
+
+  it('a lone surrogate, written as a JSON escape, is refused by its code point; a pair is one astral code point', () => {
+    const BS = String.fromCharCode(92);
+    for (const [escape, code] of [['ud800', 'D800'], ['udbff', 'DBFF'], ['udc00', 'DC00'], ['udfff', 'DFFF']]) {
+      const line = `{"step":2,"type":"output","text":"a${BS}${escape}b"}`;
+      assert.equal(line, rec(2, 'output', `a${String.fromCharCode(parseInt(escape.slice(1), 16))}b`), 'JSON.stringify writes the escape');
+      rejects(line, new RegExp(`^control or bidirectional character U\\+${code} in "text"$`));
+    }
+    // A high surrogate then a low one is a pair: U+E0001, not two surrogates.
+    rejects(rec(2, 'output', `a${String.fromCodePoint(0xe0001)}b`), /^control or bidirectional character U\+E0001 in "text"$/);
+    accepts(rec(2, 'output', `a${String.fromCodePoint(0x1f600)}b`));
+  });
+});
+
+describe('Bearer blanks (BLANK, not \\s)', () => {
+  it('takes each visible blank after Bearer as a space: a token after it is refused', () => {
+    for (const [b, code] of VISIBLE_BLANKS) {
+      for (const text of [`Bearer${b}abc123`, `bearer${b}${b}abcdefghijklmnopqrstuvwxyz`, `Authorization: Bearer${b}abc`, `Authorization: Bearer${b}${b}abc`]) {
+        assert.equal(hasBearerCredential(text), true, `${code}: ${JSON.stringify(text)}`);
+        rejects(rec(2, 'output', text), /^Bearer credential in "text"$/);
+      }
+      // Prose and <redacted> after it pass, as with a space.
+      for (const text of [`Bearer${b}tokens are shown as their type.`, `Authorization: Bearer${b}<redacted>`, `WWW-Authenticate: Bearer${b}realm="skyoauth"`]) {
+        assert.equal(hasBearerCredential(text), false, `${code}: ${JSON.stringify(text)}`);
+        accepts(rec(2, 'output', text));
+      }
+    }
+  });
+
+  it('takes each visible blank around the Authorization colon or equals sign as a space', () => {
+    for (const [b, code] of VISIBLE_BLANKS) {
+      for (const text of [`Authorization:${b}Bearer abc`, `Authorization${b}:${b}Bearer abc`, `authorization${b}=${b}'Bearer abc'`, `{"authorization":${b}"Bearer abc"}`]) {
+        assert.equal(hasBearerCredential(text), true, `${code}: ${JSON.stringify(text)}`);
+        rejects(rec(2, 'output', text), /^Bearer credential in "text"$/);
+      }
+      for (const text of [`Authorization:${b}Bearer <redacted>`, `Authorization${b}:${b}Bearer${b}<redacted>`, `{"authorization":${b}"Bearer <redacted>"}`]) {
+        assert.equal(hasBearerCredential(text), false, `${code}: ${JSON.stringify(text)}`);
+        accepts(rec(2, 'output', text));
+      }
+    }
+  });
+
+  it('ends an Authorization value at each blank, as at a space: <redacted>, a blank, then a token passes', () => {
+    for (const cp of BLANK_CPS) {
+      const b = String.fromCodePoint(cp);
+      assert.equal(hasBearerCredential(`Authorization: Bearer <redacted>${b}abc`), false, hexOf(b));
+      assert.equal(hasBearerCredential(`{"authorization": "Bearer <redacted>"${b}x}`), false, hexOf(b));
+    }
+    for (const [b] of VISIBLE_BLANKS) accepts(rec(2, 'output', `Authorization: Bearer <redacted>${b}abc`));
+  });
+
+  it('no longer takes VT, FF, CR, U+2028, U+2029 or U+FEFF as a separator: a transcript refuses each as a control, and the Bearer rules see them as part of the value', () => {
+    for (const [ch, code] of DROPPED_FROM_S) {
+      // The Authorization value runs on through it (it ended there before):
+      // <redacted> then the character is not exactly <redacted>.
+      assert.equal(hasBearerCredential(`Authorization: Bearer <redacted>${ch}abc`), true, code);
+      assert.equal(hasBearerCredential(`Authorization: Bearer <redacted>${ch}`), true, code);
+      // It is no gap after Bearer or around the colon.
+      assert.equal(hasBearerCredential(`Bearer${ch}abc123`), false, code);
+      assert.equal(hasBearerCredential(`Authorization:${ch}Bearer abc`), false, code);
+      // A transcript refuses it before any Bearer rule matters.
+      for (const text of [`Authorization: Bearer <redacted>${ch}abc`, `Bearer${ch}abc123`, `Authorization:${ch}Bearer <redacted>`]) {
+        rejects(rec(2, 'output', text), controlMessage(code));
+      }
+    }
+    // LF still ends the value (a record's line break).
+    assert.equal(hasBearerCredential('Authorization: Bearer <redacted>\nabc'), false);
+  });
+
+  it('uses exactly BLANK as the gap after Bearer, around the colon and as the value terminator (all of the BMP)', () => {
+    const blank = new Set(BLANK_CPS);
+    const word = (cp) => /\w/.test(String.fromCodePoint(cp));
+    const mismatches = (predicate, expected) => BMP.filter((cp) => predicate(String.fromCodePoint(cp)) !== expected(cp)).map((cp) => cp.toString(16));
+    // The general rule: Bearer, blanks, token.
+    assertNone(mismatches((c) => hasBearerCredential(`Bearer${c}abc123`), (cp) => blank.has(cp)));
+    // The gap after Bearer in a field: <redacted> after a blank passes; a
+    // word character makes another word (no field, no general match).
+    assertNone(mismatches((c) => !hasBearerCredential(`Authorization: Bearer${c}<redacted>`), (cp) => blank.has(cp) || word(cp)));
+    // After the colon (a quote may open the value there).
+    assertNone(mismatches((c) => hasBearerCredential(`Authorization:${c}Bearer x`), (cp) => blank.has(cp) || cp === 0x22 || cp === 0x27));
+    // Before the colon (also a backslash, of a JSON-escaped key's quote).
+    assertNone(mismatches((c) => hasBearerCredential(`Authorization${c}:Bearer x`), (cp) => blank.has(cp) || cp === 0x22 || cp === 0x27 || cp === 0x5c));
+    // The value terminator: blanks, LF, quotes, comma, semicolon.
+    assertNone(mismatches((c) => !hasBearerCredential(`Authorization: Bearer <redacted>${c}abc`), (cp) => blank.has(cp) || [0x0a, 0x22, 0x27, 0x2c, 0x3b].includes(cp)));
+  });
+});
+
+describe('paths in validation messages are printable', () => {
+  // Built from code points, so this file holds no invisible character.
+  const ZWSP = String.fromCodePoint(0x200b);
+  const LSEP = String.fromCodePoint(0x2028);
+  const raw = (s) => s.includes(ZWSP) || s.includes(LSEP);
+  const dir = join(TMP, `pz${ZWSP}w${LSEP}x`);
+  mkdirSync(dir);
+  const bad = join(dir, 'bad.jsonl');
+  writeFileSync(bad, file([rec(0, 'output', 'Bearer abc123')]));
+  const shown = `${join(TMP, 'pz<U+200B>w<U+2028>x')}/bad.jsonl`;
+
+  it('recordsFromBytes and readTranscript label their messages with printableName', () => {
+    assert.throws(() => recordsFromBytes(readFileSync(bad), bad), (e) => e.message === `${shown}:1: Bearer credential in "text"`);
+    assert.throws(() => readTranscript(bad), (e) => e.message === `${shown}:1: Bearer credential in "text"` && !raw(e.message));
+  });
+
+  it('check prints the path escaped, for an invalid and a missing file', () => {
+    const r = spawnSync(process.execPath, [SCRIPT, 'check', bad, join(dir, 'missing.jsonl')], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${shown}:1: Bearer credential in "text"\n`), r.stderr);
+    assert.ok(r.stderr.includes(`${join(TMP, 'pz<U+200B>w<U+2028>x')}/missing.jsonl: cannot read: ENOENT\n`), r.stderr);
+    assert.ok(!raw(r.stdout + r.stderr));
+  });
+
+  it('check-milestone prints the directory escaped', () => {
+    const parent = join(TMP, `mz${ZWSP}w${LSEP}x`);
+    const m1a = join(parent, 'm1a');
+    mkdirSync(m1a, { recursive: true });
+    for (const f of ['milestone.json', 'm1a-1.jsonl', 'm1a-2.jsonl']) writeFileSync(join(m1a, f), readFileSync(join(HERE, 'sample', 'm1a', f)));
+    writeFileSync(join(m1a, 'm1a-2.jsonl'), file([rec(0, 'chapter', 'M1a-2: SAMPLE'), rec(1, 'output', 'Bearer abc123')]));
+    const r = spawnSync(process.execPath, [SCRIPT, 'check-milestone', m1a], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${join(TMP, 'mz<U+200B>w<U+2028>x')}/m1a/m1a-2.jsonl:2: Bearer credential in "text"\n`), r.stderr);
+    assert.ok(!raw(r.stdout + r.stderr));
+  });
+});
+
+describe('Bearer auth-params: any blank before the =', () => {
+  // Each blank of BLANK_CHARS between a recognized auth-param name and its
+  // = (one or two of them) passes as a space does. HT is also refused as a
+  // control in a transcript, so only the function is checked for it.
+  it('passes each recognized name followed by each blank, then =', () => {
+    for (const cp of BLANK_CPS) {
+      const b = String.fromCodePoint(cp);
+      for (const name of BEARER_AUTH_PARAMS) {
+        for (const text of [`WWW-Authenticate: Bearer ${name}${b}="v"`, `Bearer ${name}${b}${b}= "v"`, `Bearer${b}${name}${b}=v`]) {
+          assert.equal(hasBearerCredential(text), false, `${hexOf(b)}: ${JSON.stringify(text)}`);
+          if (cp !== 0x09) accepts(rec(2, 'output', text));
+        }
+      }
+    }
+  });
+
+  it('still refuses a token or an unknown name followed by a blank and =', () => {
+    for (const cp of BLANK_CPS) {
+      const b = String.fromCodePoint(cp);
+      for (const text of [`Bearer abc123${b}="v"`, `Bearer access_token${b}=abc`, `Bearer dGhpc2lzYXNlY3JldHRva2Vu${b}=x`]) {
+        assert.equal(hasBearerCredential(text), true, `${hexOf(b)}: ${JSON.stringify(text)}`);
+      }
+    }
+  });
+
+  it('takes as a blank before = exactly BLANK_CHARS (all of the BMP)', () => {
+    const blank = new Set(BLANK_CPS);
+    // error_description holds an underscore, so it is a credential unless
+    // it is read as an auth-param.
+    const passes = BMP.filter((cp) => !hasBearerCredential(`Bearer error_description${String.fromCodePoint(cp)}="v"`));
+    assertNone(passes.filter((cp) => !blank.has(cp)).map((cp) => cp.toString(16)));
+    assertNone([...blank].filter((cp) => !passes.includes(cp)).map((cp) => cp.toString(16)));
+  });
+});
+
+describe('refused characters: accepted costs and Bearer positions', () => {
+  const cps = (...list) => String.fromCodePoint(...list);
+  const control = (code) => new RegExp(`^control or bidirectional character U\\+${code} in "text"$`);
+
+  it('refuses an emoji with variation selector 16, and a subdivision flag (tag characters)', () => {
+    // Red heart: U+2764 U+FE0F. Flag of England: U+1F3F4, the tags
+    // g b e n g (U+E0067 U+E0062 U+E0065 U+E006E U+E0067), cancel tag U+E007F.
+    rejects(rec(2, 'output', `love ${cps(0x2764, 0xfe0f)}`), control('FE0F'));
+    rejects(rec(2, 'output', `flag ${cps(0x1f3f4, 0xe0067, 0xe0062, 0xe0065, 0xe006e, 0xe0067, 0xe007f)}`), control('E0067'));
+    // The same pictographs without the selector or the tags pass.
+    accepts(rec(2, 'output', `love ${cps(0x2764)} flag ${cps(0x1f3f4)}`));
+  });
+
+  it('refuses ZWNJ and ZWJ in non-English text, and RLM and LRM', () => {
+    // Persian "mi-khaham" with ZWNJ; Malayalam chillu with ZWJ; Hebrew with RLM; LRM.
+    rejects(rec(2, 'output', cps(0x645, 0x6cc, 0x200c, 0x62e, 0x648, 0x627, 0x647, 0x645)), control('200C'));
+    rejects(rec(2, 'output', cps(0xd28, 0xd4d, 0x200d)), control('200D'));
+    rejects(rec(2, 'output', `${cps(0x5e9, 0x5dc, 0x5d5, 0x5dd)}${cps(0x200f)} 1`), control('200F'));
+    rejects(rec(2, 'output', `a${cps(0x200e)}b`), control('200E'));
+  });
+
+  it('refuses U+2800, U+FFA0 and U+3164 after Bearer and in the Authorization positions (as control characters)', () => {
+    for (const [cp, code] of [[0x2800, '2800'], [0xffa0, 'FFA0'], [0x3164, '3164'], [0x115f, '115F']]) {
+      const ch = cps(cp);
+      for (const text of [
+        `Bearer${ch}abc123`,
+        `Bearer${ch}tokens are shown`,
+        `Bearer ${ch}abc123`,
+        `Authorization: Bearer${ch}<redacted>`,
+        `Authorization:${ch}Bearer <redacted>`,
+        `Authorization${ch}: Bearer <redacted>`,
+        `Authorization: Bearer <redacted>${ch}abc`,
+        `WWW-Authenticate: Bearer realm${ch}="x"`,
+      ]) {
+        rejects(rec(2, 'output', text), control(code));
+      }
+      // Not a blank: no Bearer rule reads it as a gap.
+      assert.equal(hasBearerCredential(`Bearer${ch}abc123`), false, code);
+    }
   });
 });
