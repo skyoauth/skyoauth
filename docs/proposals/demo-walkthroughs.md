@@ -176,8 +176,9 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    exports; written, synchronized, renamed, and removed if a step fails);
    a directory that, resolved (symlinks,
    `..`, a relative path), is, lies in or holds the golden tree, or whose
-   copy would resolve into it or be a hard link of the golden, is refused
-   before anything is written. The golden test always compares with
+   copy would resolve into it (a dangling symlink at the copy's file
+   included, its target resolved as far as it exists) or be a hard link of
+   the golden, is refused before anything is written. The golden test always compares with
    `tests/demo/golden/<m>/<journey>.jsonl`, which it reads and checks like
    a transcript (format and redaction, against the run's secrets) before
    anything is written, and fails with a line diff of the two checked texts
@@ -209,7 +210,8 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    and the run's machine-specific values: the database URL as
    written, and, each alone as the harness's connection parser decodes it
    (percent-decoding included), its user, password, database name and
-   host, its host and port, the test database's and template's names, the
+   host, and a Unix socket's directory and socket file
+   (`<dir>/.s.PGSQL.<port>`), its host and port, the test database's and template's names, the
    workspace, test binary, temporary and home paths and the host name
    (values shorter than 8 characters, such as a port alone or a PID, are
    not checked).
@@ -734,7 +736,7 @@ and on expiry the browser is closed; each ffmpeg call is spawned with a
 timeout and a hard kill (`SIGKILL`). The job's `timeout-minutes` is 15 (setup
 and the e2e test) plus, for each milestone, twice its video length in minutes
 plus 2, rounded up; the PR that adds a milestone raises it. As built (PR 4):
-15 now, with no golden milestone (down from 30; the 15 also covers the
+15 at PR 4, with no golden milestone then (down from 30; the 15 also covers the
 sample transcript's render, 26 s with the lead-in), and `workflows.test.mjs`
 computes the value from the committed golden directories (the length is
 the timeline of the stream as played with `--commit`, from `timing.js`) and

@@ -67,7 +67,9 @@
 //! `SKYOAUTH_IT_DATABASE_URL` (it holds a password), its user and password
 //! together and its host and port as written, and, each alone as the
 //! harness's parser decodes them (`PgConnectOptions`, percent-decoding
-//! included), its user, its password, its database name and its host;
+//! included), its user, its password, its database name and its host,
+//! and for a Unix socket its directory (as given and without a trailing
+//! `/`) and its socket file `<dir>/.s.PGSQL.<port>`;
 //! the test database's and its template's names,
 //! the package and workspace directories, the test binary's path, the
 //! current and temporary directories, the home directory, the host name,
@@ -212,6 +214,34 @@ impl Secrets {
                 self.add_machine("the database URL's database", database);
             }
             self.add_machine("the database URL's host", options.get_host());
+            self.add_socket(&options);
+        }
+    }
+
+    /// The Unix socket of `options`: the directory the parser keeps
+    /// (`get_socket`, from a URL host or a `host` parameter that starts
+    /// with `/`, percent-decoded), or else a host that is a path (one from
+    /// `PGHOST`), as given and without a trailing `/`, and the socket file
+    /// in it, `<dir>/.s.PGSQL.<port>`, as the parser derives it; each a
+    /// machine value.
+    fn add_socket(&mut self, options: &PgConnectOptions) {
+        let socket = match options.get_socket() {
+            Some(dir) => dir.to_str(),
+            None => Some(options.get_host()).filter(|host| host.starts_with('/')),
+        };
+        if let Some(dir) = socket {
+            let bare = dir.trim_end_matches('/');
+            self.add_machine("the database URL's socket directory", dir);
+            if bare != dir {
+                self.add_machine("the database URL's socket directory", bare);
+            }
+            self.add_machine(
+                "the database URL's socket file",
+                &format!(
+                    "{bare}/.s.PGSQL.{}",
+                    super::runner::decimal(u64::from(options.get_port()))
+                ),
+            );
         }
     }
 
@@ -2082,4 +2112,102 @@ fn printed(message: Option<String>, value: &str) -> String {
         || "no message".to_owned(),
         |m| m.replace(value, "<the configured value>"),
     )
+}
+
+/// Follow-up to #260 (C): a URL that names a Unix socket directory, in any
+/// spelling the harness's parser reads (`?host=/dir`, a percent-encoded
+/// host, a trailing `/`), registers the directory (as given and without a
+/// trailing `/`) and the socket file `<dir>/.s.PGSQL.<port>` as machine
+/// values: a transcript holding either is refused. So does a host that is
+/// a path (from `PGHOST`). A directory shorter
+/// than [`MIN_SECRET_LENGTH`] (`/tmp`) is not checked, its socket file is.
+#[test]
+fn a_socket_directory_in_the_database_url_is_refused() {
+    let directory = "the database URL's socket directory";
+    let file = "the database URL's socket file";
+    let cases: [UrlCase<'_>; 4] = [
+        (
+            "postgres://demo_user@localhost/demo_database?host=/run/pg-sockets-1",
+            &[
+                ("/run/pg-sockets-1", directory),
+                ("/run/pg-sockets-1/.s.PGSQL.5432", file),
+            ],
+            &[],
+        ),
+        (
+            "postgres://%2Fvar%2Frun%2Fpostgresql/demo_database",
+            &[
+                ("/var/run/postgresql", directory),
+                ("/var/run/postgresql/.s.PGSQL.5432", file),
+            ],
+            &[],
+        ),
+        (
+            "postgres:///demo_database?host=/srv/pg-run/&port=5436",
+            &[
+                ("/srv/pg-run/", directory),
+                ("/srv/pg-run", directory),
+                ("/srv/pg-run/.s.PGSQL.5436", file),
+            ],
+            &[],
+        ),
+        (
+            "postgres:///demo_database?host=/tmp",
+            &[("/tmp/.s.PGSQL.5432", file)],
+            &["/tmp"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    // A host that is a path, as `PGHOST=/run/pg-host-dir` gives it (a URL
+    // never does: the parser keeps such a host as the socket).
+    let mut secrets = Secrets::new();
+    secrets.add_socket(
+        &PgConnectOptions::new_without_pgpass()
+            .host("/run/pg-host-dir")
+            .port(5440),
+    );
+    for (value, label) in [
+        ("/run/pg-host-dir", directory),
+        ("/run/pg-host-dir/.s.PGSQL.5440", file),
+    ] {
+        let records = [
+            record(0, Kind::Chapter, "M1a-99: a test"),
+            record(1, Kind::Output, &format!("connected through {value} now")),
+        ];
+        if !check(&records, &[], &secrets).contains(&format!("step 1: the value of {label}")) {
+            wrong.push(format!(
+                "a host that is a path: {value} not refused as {label}"
+            ));
+        }
+    }
+    for (url, refused, unchecked) in cases {
+        let mut secrets = Secrets::new();
+        secrets.add_database_url(url);
+        for (value, label) in refused {
+            let records = [
+                record(0, Kind::Chapter, "M1a-99: a test"),
+                record(1, Kind::Output, &format!("connected through {value} now")),
+            ];
+            let found = check(&records, &[], &secrets);
+            if !found
+                .iter()
+                .any(|f| f == &format!("step 1: the value of {label}"))
+            {
+                wrong.push(format!("{url}: {value} not refused as {label}: {found:?}"));
+            }
+        }
+        for value in unchecked {
+            let records = [
+                record(0, Kind::Chapter, "M1a-99: a test"),
+                record(1, Kind::Output, &format!("connected through {value} now")),
+            ];
+            let found = check(&records, &[], &secrets);
+            if !found.is_empty() {
+                wrong.push(format!(
+                    "{url}: {value:?}, under 8 characters, refused: {found:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
