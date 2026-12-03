@@ -404,10 +404,6 @@ async fn bootstrap_on_an_empty_database_enrolls_closes_and_audits() {
     db.drop([pool]).await;
 }
 
-/// After commit, any second bootstrap, the same request or another, is the
-/// same `AlreadyClosed` and changes nothing; so is one on a new pool and
-/// connection, which is what a restart sees: the database is the only
-/// input that says bootstrap is closed.
 /// Bootstrap runs as the runtime role of
 /// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
 /// that inherits the test database's own runtime role, which holds only
@@ -436,6 +432,10 @@ async fn bootstrap_runs_as_the_runtime_role() {
     db.drop([pool, runtime]).await;
 }
 
+/// After commit, any second bootstrap, the same request or another, is the
+/// same `AlreadyClosed` and changes nothing; so is one on a new pool and
+/// connection, which is what a restart sees: the database is the only
+/// input that says bootstrap is closed.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_second_bootstrap_after_commit_is_already_closed_and_changes_nothing() {

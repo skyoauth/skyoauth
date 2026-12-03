@@ -415,16 +415,18 @@ root and migrations READMEs; the test session owns `service/tests/*`,
   `create_login_role` (`service/tests/common/mod.rs:128`,
   `tests/src/pg.rs:187`).
 - **The harness.** Both harnesses (kept in step, as `tests/src/pg.rs:53-58`
-  requires) apply the grants file when they build the template, to a
-  cluster-wide `NOLOGIN` group role of the harness's own name, created if
-  absent under the template advisory lock (`TEMPLATE_LOCK_KEY`,
-  `tests/src/pg.rs`; the review saw 2 of 30 concurrent unlocked creates
-  fail with `23505`); the template digest covers the grants file.
-  As built, the runtime role is one per test database instead, because
-  R8 refuses a shared one ("PR 2b as built").
-  `TestDb::runtime_pool()` returns a pool of a fresh, inheriting login role
-  that is a member of it. That needs `CREATEROLE` for every database test,
-  which CI's superuser has; the root `README.md` test-role table says so.
+  requires) give each test database its own runtime role,
+  `<database>_runtime`, `NOLOGIN`: `TestDb::runtime_role()` creates it on
+  first use, runs `check_runtime_role` and `apply_runtime_privileges` (as
+  `migrate` does) on that database, and the role is dropped after the
+  database. The template holds no runtime grants. (The first plan, one
+  cluster-wide group role granted in the template, with the template
+  digest covering the grants file, fails R8: the role holds privileges in
+  every copy, so `check_role` refuses it with `OtherDatabase`; "PR 2b as
+  built".) `TestDb::runtime_pool()` returns a pool of a fresh, inheriting
+  login role that is a member of it. That needs `CREATEROLE` for the tests
+  that use it, which CI's superuser has; the root `README.md` test-role
+  table says so.
 - **Tests the PRs commit to:**
   - completeness: every table of the schema is classified in the grants
     file (a table a later migration adds without an entry fails);
@@ -468,16 +470,17 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        (#235) run as the runtime role, with the guards, not a missing
        privilege, refusing an enabled and an impersonation grant.
      - **PR 2b**, right after PR 2a and before PR 4: the harness change
-       above (both harnesses apply the grants file to the cluster-wide
-       `NOLOGIN` role under `TEMPLATE_LOCK_KEY`, and the template digest
-       covers the grants file); `TestDb::runtime_pool()`; the root README
-       test-role table for it; each writer of section 4 run once as the
-       runtime role, which catches an entry of the grants file that loses
-       an `UPDATE` column a writer needs (PR 2a's tests take their
-       expectation from the same table, so such an entry passes them: the
-       review's J01 and J06); the temporary-table shadow tests rerun as
-       the runtime role; and a catalog check that no function of the
-       schema is `SECURITY DEFINER`.
+       above (both harnesses give each test database its own `NOLOGIN`
+       runtime role, `<database>_runtime`, with the grants file applied to
+       it in that database only; the template holds no runtime grants);
+       `TestDb::runtime_pool()`; the root README test-role table for it;
+       each writer of section 4 run once as the runtime role, which
+       catches an entry of the grants file that loses an `UPDATE` column a
+       writer needs (PR 2a's tests take their expectation from the same
+       table, so such an entry passes them: the review's J01 and J06); the
+       temporary-table shadow tests rerun as the runtime role; and a
+       catalog check that no function of the current schema is
+       `SECURITY DEFINER`.
        Tracked from the review of PR 2a: J04, an entry that gains an
        `UPDATE` column no writer needs (`actor_principal_kind` on
        `service_grant`), passes PR 2a's tests for the same reason; PR 2b
@@ -579,16 +582,33 @@ migration or grants file change.
   `the_harness_runtime_login_holds_exactly_the_grants_file` (also: the
   role is the database's own and reaches no other database); in the
   scenarios, `harness::pg_runtime_role` (each sibling copy's role reaches
-  only its own database and no template, a fresh copy holds no runtime
-  grants, a second grants step changes nothing, the role is dropped with
-  its database, and the runtime login inherits it).
+  only its own database and no template, a fresh copy has no ACL entry
+  that names a role but the owner, a second grants step changes nothing,
+  the role is dropped with its database, and the runtime login inherits
+  it and is named by no ACL entry anywhere in the cluster). "Names a
+  role" is read from `pg_shdepend` (`deptype` `a`, one row for each object
+  and role an ACL names), not by walking the ACL columns of the schema, its
+  tables and their columns, so a sequence, function, type, default
+  privilege or the database's own `CONNECT` and `TEMP` is found too; a test
+  creates a grantee of each kind and, with the old scan, misses four of
+  eight. Known limit: the `SECURITY DEFINER` check reads the functions of
+  the current schema only; a function in another schema is not seen (R5
+  covers the schema the migrations create).
 - *J04*: `the_runtime_role_updates_only_columns_a_writer_sets`
   (`admin_service_grant.rs`) revokes each granted `UPDATE` column of
   `service_identity` and `service_grant` from the group in turn, runs that
   table's update writer as the runtime role, and requires `42501`; and
-  requires the granted list to be the writer's. It kills J04. An extra
-  column on any other table still passes every test (the knockout covers
-  only these two tables).
+  requires the granted list to be the writer's. It kills J04. The other
+  tables are covered by a pin: the grants file's privilege table is the
+  only source that the verify step and the runtime-role tests compare the
+  database with, so an entry that gained a column passed them all (the
+  review of PR 2b reproduced this with `recovery_state.bootstrap_closed`
+  and `admin_role_binding.role`, among other tables).
+  `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
+  in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
+  columns for all 28 tables, written out in the test, and compares each
+  entry with them; widening an entry now takes a second edit. The two
+  gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the
   PR 2b tests (as a superuser, PostgreSQL 16.15): of 145 one-step
   narrowings (each `UPDATE` column removed, each `SELECT`, `INSERT` and

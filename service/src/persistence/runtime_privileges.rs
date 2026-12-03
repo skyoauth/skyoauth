@@ -268,6 +268,158 @@ mod tests {
         assert_eq!(entries["service_grant_binding"].update, ["grant_id"]);
     }
 
+    /// The `UPDATE` columns of section 4's table, written out here and not
+    /// read from the grants file: the grants file's privilege table is the
+    /// only source the verify step and the runtime-role tests compare the
+    /// database with, so an entry that gained a column (`recovery_state`'s
+    /// `bootstrap_closed`, say) would pass them all. Widening an entry takes
+    /// a second edit, here, and a reviewer sees both. Every list includes
+    /// `revision` where the table has one (section 4's header sentence), and
+    /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
+    #[test]
+    fn the_grants_file_updates_exactly_the_columns_of_section_4() {
+        let pinned: [(&str, &[&str]); 28] = [
+            ("_sqlx_migrations", &[]),
+            ("admin_credential", &["status", "revoked_at"]),
+            ("admin_identity", &["status"]),
+            ("admin_role_binding", &["status", "revision"]),
+            (
+                "administrative_operation",
+                &[
+                    "consumed_at",
+                    "revoked_at",
+                    "revocation_operation_id",
+                    "outcome",
+                    "revision",
+                ],
+            ),
+            (
+                "audience_tenant_assignment",
+                &[
+                    "allowed_profiles",
+                    "allowed_scopes",
+                    "constraint_versions",
+                    "status",
+                    "revision",
+                ],
+            ),
+            ("audit_chain_head", &["sequence", "head_hash"]),
+            ("audit_event", &[]),
+            ("consumed_assertion", &[]),
+            ("egress_allowlist_entry", &["status", "revision"]),
+            (
+                "instance_security_policy",
+                &[
+                    "widening_second_approver",
+                    "single_actor_mode",
+                    "audit_sink_config_digest",
+                    "audit_sink_validated_at",
+                    "revision",
+                ],
+            ),
+            ("principal", &["name", "status", "revision"]),
+            (
+                "principal_binding",
+                &[
+                    "name",
+                    "profile",
+                    "claim_match_policy",
+                    "status",
+                    "revision",
+                ],
+            ),
+            (
+                "recovery_state",
+                &["recovery_public_key", "recovery_key_epoch", "revision"],
+            ),
+            (
+                "resource_action",
+                &[
+                    "required_scopes",
+                    "accepted_profiles",
+                    "required_resource_dimensions",
+                    "live_check_required",
+                    "status",
+                    "revision",
+                ],
+            ),
+            (
+                "resource_server",
+                &[
+                    "name",
+                    "allowed_profiles",
+                    "scopes",
+                    "constraint_versions",
+                    "status",
+                    "revision",
+                ],
+            ),
+            (
+                "resource_server_checker",
+                &["public_mtls_identity", "status", "revision"],
+            ),
+            ("resource_server_checker_tenant", &[]),
+            ("schema_info", &[]),
+            (
+                "service_grant",
+                &[
+                    "name",
+                    "scopes",
+                    "default_scopes",
+                    "resource_constraints",
+                    "max_ttl",
+                    "valid_until",
+                    "status",
+                    "activation_state",
+                    "revision",
+                ],
+            ),
+            ("service_grant_binding", &["grant_id"]),
+            ("service_grant_resource_server", &[]),
+            (
+                "service_identity",
+                &[
+                    "name",
+                    "max_scopes",
+                    "max_resource_constraints",
+                    "status",
+                    "revision",
+                ],
+            ),
+            ("service_identity_resource_server", &[]),
+            ("tenant", &["name", "status", "revision"]),
+            ("trust_keyset", &["name", "status", "revision"]),
+            ("trust_keyset_version", &["status", "revision"]),
+            (
+                "trust_source",
+                &[
+                    "name",
+                    "exact_issuer",
+                    "discovery_url",
+                    "token_review_endpoint",
+                    "ca_bundle_ref",
+                    "ca_fingerprint",
+                    "reviewer_credential_ref",
+                    "review_timeout_ms",
+                    "audiences",
+                    "algorithms",
+                    "proof_bounds",
+                    "assertion_profile",
+                    "stale_revocation_acknowledged",
+                    "replay_mode",
+                    "status",
+                    "revision",
+                ],
+            ),
+        ];
+        let entries = grants_file_entries();
+        let pinned_tables: Vec<&str> = pinned.iter().map(|(table, _)| *table).collect();
+        assert_eq!(pinned_tables, CLASSIFIED);
+        for (table, columns) in pinned {
+            assert_eq!(entries[table].update, columns, "{table}");
+        }
+    }
+
     #[test]
     fn runtime_role_refusals_name_the_variable_and_no_value() {
         for err in [

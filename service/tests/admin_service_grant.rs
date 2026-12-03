@@ -1107,7 +1107,7 @@ async fn owner_sql(pool: &PgPool, sql: String) {
 async fn the_runtime_role_updates_only_columns_a_writer_sets() {
     let (mut db, pool) = seeded().await;
     let runtime = db.runtime_pool().await;
-    let group = db.runtime_role().await;
+    let group = db.runtime_role_name();
     let ids = SequentialIds::with_seed(500);
     for (table, write, expected) in [
         (

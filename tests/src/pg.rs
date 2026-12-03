@@ -200,7 +200,7 @@ impl TestDb {
         let role = self.runtime_role_name();
         if !self.roles.contains(&role) {
             let mut admin = PgConnection::connect(&self.admin_url).await.unwrap();
-            execute(&mut admin, format!("CREATE ROLE {role} NOLOGIN")).await;
+            create_role(&mut admin, &role, format!("CREATE ROLE {role} NOLOGIN")).await;
             self.roles.push(role.clone());
             let _ = admin.close().await;
         }
@@ -269,7 +269,7 @@ impl TestDb {
             .database(&self.name);
         let mut admin = PgConnection::connect_with(&connect).await.unwrap();
         let create = format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'");
-        execute(&mut admin, create).await;
+        create_role(&mut admin, &role, create).await;
         self.roles.push(role.clone());
         for grant in grants {
             execute(&mut admin, format!("GRANT {grant} TO {role}")).await;
@@ -537,6 +537,21 @@ impl std::error::Error for DropError {
 /// Runs one statement built from generated names only (digits, hex and
 /// underscores) or test-written SQL ([`TestDb::create_login_role`]), never
 /// from input.
+/// Runs `statement`, a `CREATE ROLE` of `role`; when it fails (the statement
+/// is not printed: it may carry the role's password), says what the harness
+/// needs.
+async fn create_role(conn: &mut PgConnection, role: &str, statement: String) {
+    if let Err(err) = sqlx::raw_sql(AssertSqlSafe(statement))
+        .execute(&mut *conn)
+        .await
+    {
+        panic!(
+            "CREATE ROLE {role} failed: {err}; the tests that create roles need the role of \
+             {IT_DATABASE_URL_VAR} to have CREATEROLE (or be a superuser)"
+        );
+    }
+}
+
 async fn execute(conn: &mut PgConnection, statement: String) {
     if let Err(err) = sqlx::raw_sql(AssertSqlSafe(statement.clone()))
         .execute(&mut *conn)

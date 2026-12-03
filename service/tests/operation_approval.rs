@@ -1047,11 +1047,6 @@ async fn a_gated_toggle_is_a_pending_operation() {
     db.drop([pool]).await;
 }
 
-/// An approval by another `security_admin` writes, in order, its
-/// `approve` event, the `approve` operation, the policy row with its
-/// `instance_security_policy.update` event by the requester, and the
-/// operation consumed and `applied`, all at the one clock sample. The
-/// reverse toggle goes through the same flow.
 /// The toggle's writes apply as the runtime role of
 /// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
 /// that inherits the test database's own runtime role, which holds only
@@ -1102,6 +1097,11 @@ async fn the_toggles_writes_apply_as_the_runtime_role() {
     db.drop([pool, runtime]).await;
 }
 
+/// An approval by another `security_admin` writes, in order, its
+/// `approve` event, the `approve` operation, the policy row with its
+/// `instance_security_policy.update` event by the requester, and the
+/// operation consumed and `applied`, all at the one clock sample. The
+/// reverse toggle goes through the same flow.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_approval_applies_the_toggle_at_its_one_clock_sample() {

@@ -1019,10 +1019,6 @@ async fn a_gated_create_is_pending_until_a_second_approver_applies_it() {
     db.drop([pool]).await;
 }
 
-/// A gated enable, a re-enable of an enabled version included, is pending
-/// with a plan of the version, its keyset and its stored fingerprint, and
-/// its approval runs the enable at the operation's expected revision; a
-/// disable of the target meanwhile makes it stale, and nothing is written.
 /// Every keyset write applies as the runtime role of
 /// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
 /// that inherits the test database's own runtime role, which holds only
@@ -1144,6 +1140,10 @@ async fn every_keyset_write_applies_as_the_runtime_role() {
     db.drop([pool, runtime]).await;
 }
 
+/// A gated enable, a re-enable of an enabled version included, is pending
+/// with a plan of the version, its keyset and its stored fingerprint, and
+/// its approval runs the enable at the operation's expected revision; a
+/// disable of the target meanwhile makes it stale, and nothing is written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_gated_enable_and_re_enable_are_pending_until_approved() {

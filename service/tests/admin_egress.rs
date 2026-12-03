@@ -543,10 +543,6 @@ async fn every_egress_write_refuses_every_other_operator() {
     db.drop([pool]).await;
 }
 
-/// Every egress write applies for an instance `security_admin` (the
-/// bootstrapped one included): the row with a generated ID (a create) or
-/// the next revision and the new status, and its instance event, last; the
-/// chain verifies.
 /// Every egress write applies as the runtime role of
 /// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
 /// that inherits the test database's own runtime role, which holds only
@@ -572,6 +568,10 @@ async fn every_egress_write_applies_as_the_runtime_role() {
     db.drop([pool, runtime]).await;
 }
 
+/// Every egress write applies for an instance `security_admin` (the
+/// bootstrapped one included): the row with a generated ID (a create) or
+/// the next revision and the new status, and its instance event, last; the
+/// chain verifies.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn every_egress_write_applies_with_its_event() {

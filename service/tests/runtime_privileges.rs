@@ -328,7 +328,9 @@ async fn the_grants_step_gives_the_runtime_role_exactly_the_grants_file() {
 /// function would run with the owner's privileges, so the runtime role
 /// could reach through it what the grants file withholds. The guards are
 /// `SECURITY INVOKER` and resolve their tables through a pinned
-/// `search_path` instead.
+/// `search_path` instead. Known limit: it reads the functions of the
+/// current schema only, which is where the migrations create them, so a
+/// definer function in another schema is not seen.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn no_function_of_the_schema_is_security_definer() {
@@ -367,7 +369,7 @@ async fn the_harness_runtime_login_holds_exactly_the_grants_file() {
     let (tables, _) = assert_privileges_are_the_grants_file(&pool, &login).await;
     assert_eq!(tables, grants_file_entries().len());
     check_runtime_role(&pool, &login).await.unwrap();
-    let group = db.runtime_role().await;
+    let group = db.runtime_role_name();
     check_runtime_role(&pool, &group).await.unwrap();
     let (inherit, login_ok, member): (bool, bool, bool) = sqlx::query_as(
         "SELECT r.rolinherit, r.rolcanlogin, pg_has_role(r.rolname, $2, 'USAGE')
