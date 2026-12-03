@@ -54,10 +54,10 @@
 //!    status: a note says so).
 //!
 //! Once per class of refusal, [`unchanged_line`] reads every table of the
-//! database back (its rows, as text, and their count; [`fingerprint`]) and
-//! the audit chain, against the ledger taken before that class, and fails
-//! the journey if anything changed: no write left behind. The library
-//! levers' transactions are committed whatever the outcome (as
+//! database back (its rows, as text, and their count) and the audit chain,
+//! against the ledger taken before that class ([`crate::security::ledger`]),
+//! and fails the journey if anything changed: no write left behind. The
+//! library levers' transactions are committed whatever the outcome (as
 //! `security::a48` does, so a savepoint's leftovers would show); the
 //! bootstrap levers' are rolled back on `Err` by their caller
 //! (`Bootstrap::run`, as `bootstrap_instance`'s caller must), so a write
@@ -98,17 +98,17 @@ use skyoauth_service::persistence::{
     PgPool,
     registry::{
         self, AdminRole, AdminRoleBindingChanges, AssertionProfile, BootstrapError,
-        BootstrapRequest, ChainVerdict, EgressPurpose, NewAdminCredential, NewAdminIdentity,
-        NewAdminRoleBinding, NewTenant, OperatorRequest, OperatorScope, RegistryError, Status,
-        TrustSourceKind, bootstrap_instance, verify_audit_chain,
+        BootstrapRequest, EgressPurpose, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
+        NewTenant, OperatorRequest, OperatorScope, RegistryError, Status, TrustSourceKind,
+        bootstrap_instance,
     },
 };
 use skyoauth_service::trust::{SourceWriteError, submit_create_source};
-use sqlx::AssertSqlSafe;
 
 use super::m1a_9::{on_demand_source, test_recovery_public_key};
 use super::redaction::{self, Secrets};
 use super::runner::{self, Journey, Transcript, count};
+use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
 use crate::security::wire_fixture::{
     Answer, FixedClock, WireError, assert_wire_error, at, get_with, key, wire_error,
 };
@@ -188,104 +188,12 @@ fn id_token(admin_id: &str) -> String {
 // ---------------------------------------------------------------------------
 // No write left behind
 
-/// Every table of the test database's schema, by name (byte-wise): its row
-/// count and the MD5 of its rows' text, sorted. Equal fingerprints mean
-/// that no row was inserted, updated or deleted anywhere. Read-only SQL of
-/// this module, as `security::a32`'s `counts` and `security::a48`'s
-/// `events`: the registry lists neither every table nor audit events. The
-/// digests hold `DEFAULT now()` columns, so they are compared, never
-/// shown.
-type Fingerprint = Vec<(String, i64, String)>;
-
-async fn fingerprint(pool: &PgPool) -> Fingerprint {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT c.relname::text FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') \
-         ORDER BY c.relname::text COLLATE \"C\"",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    for written in [
-        "admin_credential",
-        "admin_identity",
-        "admin_role_binding",
-        "administrative_operation",
-        "audit_event",
-        "egress_allowlist_entry",
-        "instance_security_policy",
-        "recovery_state",
-        "trust_source",
-    ] {
-        assert!(
-            tables.iter().any(|table| table == written),
-            "the fingerprint does not see the table {written}"
-        );
-    }
-    let mut fingerprint = Vec::new();
-    for table in tables {
-        assert!(
-            table.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
-            "an unexpected table name"
-        );
-        let (rows, digest): (i64, String) = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT count(*), md5(coalesce(string_agg(t::text, E'\\n' \
-             ORDER BY t::text COLLATE \"C\"), '')) FROM \"{table}\" t"
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        fingerprint.push((table, rows, digest));
-    }
-    fingerprint
-}
-
-/// The last sequence of the intact audit chain.
-async fn audit_head(pool: &PgPool) -> i64 {
-    let mut connection = pool.acquire().await.unwrap();
-    match verify_audit_chain(&mut connection).await.unwrap() {
-        ChainVerdict::Intact { last_sequence } => last_sequence,
-        broken => panic!("the audit chain is broken: {broken:?}"),
-    }
-}
-
-/// The state a refusal must leave as it was: every table and the audit
-/// chain.
-#[derive(PartialEq)]
-struct Ledger {
-    tables: Fingerprint,
-    head: i64,
-}
-
-async fn ledger(pool: &PgPool) -> Ledger {
-    Ledger {
-        tables: fingerprint(pool).await,
-        head: audit_head(pool).await,
-    }
-}
-
 /// The line a transcript shows after a refusal, once every table and the
-/// audit chain are found as `before` left them. Panics otherwise.
+/// audit chain are found as `before` left them ([`assert_unchanged`]).
+/// Panics otherwise.
 #[track_caller]
 fn unchanged(what: &str, before: &Ledger, after: &Ledger) -> String {
-    assert!(
-        after.head == before.head,
-        "{what}: the audit chain moved from {} to {}",
-        before.head,
-        after.head
-    );
-    for (old, new) in before.tables.iter().zip(&after.tables) {
-        assert!(
-            old == new,
-            "{what}: a refusal left a write behind in the table {}",
-            new.0
-        );
-    }
-    assert!(
-        after.tables.len() == before.tables.len(),
-        "{what}: the tables changed"
-    );
+    assert_unchanged(what, before, after);
     format!(
         "written: nothing (every table row for row as before; audit chain intact, last sequence {})",
         count(after.head)

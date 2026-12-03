@@ -29,7 +29,9 @@
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
 //! and A49 wire tests and of `demo::m1a_6`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
-//! seeding. None of them is a
+//! seeding. `security::ledger` is a helper module of the A22 wire tests and
+//! of `demo::m1a_6`: every table's rows and the audit chain head, which a
+//! refusal must leave as they were. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
@@ -138,6 +140,8 @@ mod security {
     mod egress_fixture;
     #[path = "grant_fixture.rs"]
     mod grant_fixture;
+    #[path = "ledger.rs"]
+    pub(crate) mod ledger;
     #[path = "selection_fixture.rs"]
     mod selection_fixture;
     #[path = "source_rows.rs"]
