@@ -2,9 +2,10 @@
 
 The player, the transcript checker and the render script of
 [the demo walk-through proposal](../../docs/proposals/demo-walkthroughs.md)
-(§2 "The mechanism", §5, §6). Two journeys exist, M1a-6 and M1a-9, with
-their golden transcripts in `tests/demo/golden/m1a/` ([Journeys and golden
-transcripts](#journeys-and-golden-transcripts), below); the other
+(§2 "The mechanism", §5, §6). Three journeys exist, M1a-6, M1a-8 and
+M1a-9, with their golden transcripts in `tests/demo/golden/m1a/`
+([Journeys and golden transcripts](#journeys-and-golden-transcripts),
+below); the other
 transcripts here are invented samples, `sample/sample.transcript.jsonl`
 and the sample milestone `sample/m1a/` (two short journeys). A
 walk-through is not evidence; only the conformance scenarios gate a
@@ -65,8 +66,8 @@ value, the later ones labelled `#2`, `#3`, ...
 
 The journeys are Rust tests of the `pg` target of `skyoauth-scenarios`, in
 `tests/demo/` (`demo::runner`, `demo::redaction` and one module per
-journey, today `demo::m1a_6` and `demo::m1a_9`; layout §1.2, "Demo
-journeys"). Each drives
+journey, today `demo::m1a_6`, `demo::m1a_8` and `demo::m1a_9`; layout
+§1.2, "Demo journeys"). Each drives
 the service libraries on fresh test databases and writes a transcript
 that passes the format and redaction checks (the rules of
 `transcript.mjs`, mirrored in Rust and pinned to this file) before
@@ -771,7 +772,7 @@ published one (its id is `M1a`, but it is invented).
 - **The timeout.** The render job's `timeout-minutes` is 15 (setup, the
   e2e test and the sample transcript's render) plus, for each golden
   milestone, twice its video length in minutes plus 2, rounded up; with no
-  golden milestone it is 15; with `m1a` (M1a-6 and M1a-9) it is 27.
+  golden milestone it is 15; with `m1a` (M1a-6, M1a-8 and M1a-9) it is 31.
   `workflows.test.mjs` computes the value from the committed golden
   directories (`expectedTimeoutMinutes`: the length of the stream as
   played with `--commit`) and fails until the workflow has it.

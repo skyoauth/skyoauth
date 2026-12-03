@@ -1,0 +1,44 @@
+{"step":0,"type":"chapter","text":"M1a-8: One single-use proof, two replicas, one issuance"}
+{"step":1,"type":"caption","text":"A single_use proof is consumed once: two replicas present it, one issues, the other is refused"}
+{"step":2,"type":"note","text":"Captioned library calls at the registry: Consumed means the caller may issue, Replay that it denies;\nthe issuance itself is the token exchange of M2"}
+{"step":3,"type":"caption","text":"Setup: a tenant, the bootstrapped instance, an egress entry and a single_use source"}
+{"step":4,"type":"command","text":"registry::test_support::create_tenant(name: \"example\")"}
+{"step":5,"type":"output","text":"tenant: ten_00000000000000000000000001\nstatus: enabled"}
+{"step":6,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
+{"step":7,"type":"output","text":"security_admin: adm_00000000000000000000000001\nrecovery key: the public key of recovery.test-key.json (its seed is never shown)"}
+{"step":8,"type":"command","text":"admin::create_egress_entry(purpose: oidc_discovery, destination: the source's discovery URL)"}
+{"step":9,"type":"output","text":"egress entry: egr_00000000000000000000000001\ndestination: https://token.actions.githubusercontent.com/.well-known/openid-configuration\nstatus: enabled"}
+{"step":10,"type":"command","text":"registry::test_support::create_trust_source(oidc_discovery, on_demand_jwt, replay_mode: single_use)"}
+{"step":11,"type":"output","text":"id: tsrc_00000000000000000000000001\nname: github\nkind: oidc_discovery\nexact_issuer: https://token.actions.githubusercontent.com\nassertion_profile: on_demand_jwt\nreplay_mode: single_use\nstatus: enabled"}
+{"step":12,"type":"caption","text":"Two replicas: each its own pool of one connection, as two service replicas would be"}
+{"step":13,"type":"command","text":"rep::Replicas::start(2)"}
+{"step":14,"type":"output","text":"the first replica and the second replica: one connection each, one backend session each\nthe same database, the same source"}
+{"step":15,"type":"caption","text":"Staged, not a race: the first replica consumes proof 1 and holds its transaction open"}
+{"step":16,"type":"command","text":"first replica: BEGIN; registry::consume_assertion(proof 1)"}
+{"step":17,"type":"output","text":"Consumed, in a transaction still open: it may issue only once that commits"}
+{"step":18,"type":"command","text":"second replica: registry::consume_assertion(proof 1)"}
+{"step":19,"type":"output","text":"waiting: seen blocked behind the first replica's open transaction (pg_blocking_pids)"}
+{"step":20,"type":"caption","text":"The first replica commits; the second replica's consume then returns Replay"}
+{"step":21,"type":"command","text":"first replica: COMMIT"}
+{"step":22,"type":"output","text":"the first replica's consume is committed: it issues\nsecond replica: Replay: refused, no issuance"}
+{"step":23,"type":"command","text":"read back: the consumed_assertion rows of proof 1's key"}
+{"step":24,"type":"output","text":"1 row for the key, the first replica's\nissuances for proof 1: 1"}
+{"step":25,"type":"caption","text":"Later, both replicas present proof 1 again: both refused"}
+{"step":26,"type":"command","text":"rep::Replicas::race(both replicas: registry::consume_assertion(proof 1))"}
+{"step":27,"type":"output","text":"first replica: Replay: refused\nsecond replica: Replay: refused\n1 row for the key, the first replica's"}
+{"step":28,"type":"caption","text":"Staged again with proof 2, and this time the first replica rolls back"}
+{"step":29,"type":"command","text":"first replica: BEGIN; registry::consume_assertion(proof 2)"}
+{"step":30,"type":"output","text":"Consumed, in a transaction still open: it may issue only once that commits"}
+{"step":31,"type":"command","text":"second replica: registry::consume_assertion(proof 2)"}
+{"step":32,"type":"output","text":"waiting: seen blocked behind the first replica's open transaction (pg_blocking_pids)"}
+{"step":33,"type":"command","text":"first replica: ROLLBACK"}
+{"step":34,"type":"output","text":"the first replica's consume is undone: it issues nothing\nsecond replica: Consumed: the key was freed; it may issue"}
+{"step":35,"type":"command","text":"read back: the consumed_assertion rows of proof 2's key"}
+{"step":36,"type":"output","text":"1 row for the key, the second replica's\nissuances for proof 2: 1"}
+{"step":37,"type":"caption","text":"A free race: both replicas present the same proof at once, 8 rounds, a new proof each"}
+{"step":38,"type":"note","text":"Both present the same proof under the same digest-key version, so the row is the same whoever wins;\nthe winner is whichever replica PostgreSQL ordered first, and is not shown"}
+{"step":39,"type":"command","text":"rep::Replicas::race(both replicas: registry::consume_assertion(proof N)), N = 3 to 10"}
+{"step":40,"type":"output","text":"proof 3: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 4: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 5: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 6: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 7: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 8: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 9: Consumed 1, Replay 1; rows for the key: 1; issuances: 1\nproof 10: Consumed 1, Replay 1; rows for the key: 1; issuances: 1"}
+{"step":41,"type":"command","text":"read back: every consumed_assertion row"}
+{"step":42,"type":"output","text":"10 rows for 10 proofs: one row, one issuance per proof"}
+{"step":43,"type":"caption","text":"One single-use proof, one issuance: whatever the order, the other replica is refused"}

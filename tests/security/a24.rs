@@ -14,7 +14,9 @@
 //! `trust_source_single_use_replay_check` requires), created through the
 //! registry API. Keys are fixed 32-byte digests; the times are fixed
 //! constants passed by the test, as the caller passes them (the registry
-//! reads no clock).
+//! reads no clock). The source, the proofs, the stored rows and the
+//! winners of a race come from `security::consume_fixture`, which the demo
+//! journey M1a-8 (`demo::m1a_8`) shares.
 //!
 //! - **Positive.** Of N replicas racing on one key, exactly one consumes and
 //!   every other is a replay, and the key has exactly one row, the
@@ -85,10 +87,7 @@
 //! between caller transactions, the mapping of every `consumed_assertion`
 //! check, the no-update trigger).
 
-use std::{
-    fmt::Debug,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fmt::Debug, time::Duration};
 
 use skyoauth_scenarios::{
     pg::TestDb,
@@ -97,25 +96,18 @@ use skyoauth_scenarios::{
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, AssertionProfile, Consumption, InvariantKind, JsonObject, NewConsumedAssertion,
-        NewTenant, NewTrustSource, RegistryError, ReplayMode, Status, TrustSourceKind,
+        self, Consumption, InvariantKind, NewConsumedAssertion, NewTenant, RegistryError, Status,
     },
 };
 use sqlx::{Connection, Postgres, pool::PoolConnection};
 
+use super::consume_fixture::{
+    RETENTION, T0, at, consumed_by, consumption, rows, single_use_source, stored,
+};
 use super::egress_fixture::Egress;
-
-const ISSUER: &str = "https://token.actions.githubusercontent.com";
 
 /// The composite foreign key `(tenant_id, trust_source_id)` of `0005`.
 const SOURCE_FKEY: &str = "consumed_assertion_trust_source_id_fkey";
-
-/// 2026-01-02T03:04:05Z, in seconds from the Unix epoch: the fixed
-/// `consumed_at` of every row.
-const T0: u64 = 1_767_323_045;
-
-/// The fixed retention window: `retain_until` is `T0` plus ten minutes.
-const RETENTION: u64 = 600;
 
 /// The `statement_timeout` of a replica blocked behind a holder: long
 /// enough for the harness to observe the wait first.
@@ -140,39 +132,9 @@ const B: Side = Side {
 /// (owner, intruder): the intruder's consume names the owner's source.
 const DIRECTIONS: [(Side, Side); 2] = [(A, B), (B, A)];
 
-fn at(secs: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(secs)
-}
-
 /// The fixed 32-byte digest number `n`: `n` in every byte.
 fn digest(n: u8) -> Vec<u8> {
     [n; 32].to_vec()
-}
-
-/// A `single_use` source: `on_demand_jwt` on `oidc_discovery`.
-fn single_use_source(tenant: &str, id: &str, name: &str) -> NewTrustSource {
-    NewTrustSource {
-        id: id.into(),
-        tenant_id: tenant.into(),
-        name: name.into(),
-        kind: TrustSourceKind::OidcDiscovery,
-        exact_issuer: ISSUER.into(),
-        discovery_url: Some(format!("{ISSUER}/.well-known/openid-configuration")),
-        jwks_keyset_id: None,
-        cluster_id: None,
-        token_review_endpoint: None,
-        ca_bundle_ref: None,
-        ca_fingerprint: None,
-        reviewer_credential_ref: None,
-        review_timeout_ms: None,
-        audiences: vec!["https://skyoauth.example".into()],
-        algorithms: Some(vec!["RS256".into()]),
-        proof_bounds: JsonObject::new(),
-        assertion_profile: AssertionProfile::OnDemandJwt,
-        stale_revocation_acknowledged: None,
-        replay_mode: ReplayMode::SingleUse,
-        status: Status::Enabled,
-    }
 }
 
 /// Tenants `ten_a` and `ten_b`, each with its `single_use` source, whose
@@ -205,47 +167,7 @@ async fn two_tenants() -> (TestDb, PgPool) {
 /// Proof `n` of `side`'s source under digest-key `version`, consumed at
 /// `T0` and kept for `RETENTION`.
 fn proof(side: Side, n: u8, version: &str) -> NewConsumedAssertion {
-    NewConsumedAssertion {
-        tenant_id: side.tenant.into(),
-        trust_source_id: side.source.into(),
-        replay_key_digest: digest(n),
-        digest_key_version: version.into(),
-        consumed_at: at(T0),
-        retain_until: at(T0 + RETENTION),
-    }
-}
-
-/// A stored row: tenant, source, digest, digest-key version, and
-/// `consumed_at` and `retain_until` in microseconds.
-type Row = (String, String, Vec<u8>, String, i64, i64);
-
-fn stored(new: &NewConsumedAssertion) -> Row {
-    let micros = |time: SystemTime| {
-        i64::try_from(time.duration_since(UNIX_EPOCH).unwrap().as_micros()).unwrap()
-    };
-    (
-        new.tenant_id.clone(),
-        new.trust_source_id.clone(),
-        new.replay_key_digest.clone(),
-        new.digest_key_version.clone(),
-        micros(new.consumed_at),
-        micros(new.retain_until),
-    )
-}
-
-/// Every row of `consumed_assertion`, in key order.
-async fn rows(pool: &PgPool) -> Vec<Row> {
-    sqlx::query_as(
-        "SELECT tenant_id::text, trust_source_id::text, replay_key_digest, \
-                digest_key_version::text, \
-                (extract(epoch FROM consumed_at) * 1000000)::bigint, \
-                (extract(epoch FROM retain_until) * 1000000)::bigint \
-           FROM consumed_assertion \
-          ORDER BY tenant_id COLLATE \"C\", trust_source_id COLLATE \"C\", replay_key_digest",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap()
+    consumption(side.tenant, side.source, digest(n), version)
 }
 
 /// The digest-key versions of the rows with `side`'s key `n`: which
@@ -261,21 +183,6 @@ async fn versions(pool: &PgPool, side: Side, n: u8) -> Vec<String> {
     .fetch_all(pool)
     .await
     .unwrap()
-}
-
-/// The replicas whose outcome is `Consumed`; every other outcome must be a
-/// `Replay`, and an error fails the test at the caller's line.
-#[track_caller]
-fn consumed_by(outcomes: Vec<Result<Consumption, RegistryError>>) -> Vec<usize> {
-    let mut consumed = Vec::new();
-    for (replica, outcome) in outcomes.into_iter().enumerate() {
-        match outcome {
-            Ok(Consumption::Consumed) => consumed.push(replica),
-            Ok(Consumption::Replay) => {}
-            Err(err) => panic!("replica {replica}: {err:?}"),
-        }
-    }
-    consumed
 }
 
 #[track_caller]

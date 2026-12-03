@@ -1,6 +1,6 @@
 # Proposal: demo walk-throughs of the critical user journeys, one video per milestone
 
-Status: Draft; the pipeline and the journey runner are implemented, two
+Status: Draft; the pipeline and the journey runner are implemented, three
 journeys are. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
@@ -11,9 +11,10 @@ job of `ci.yml` (in `CI passed`, with `check-milestone`), the separate
 `demo.yml` workflow that renders the sample transcript and every golden
 milestone directory into run artifacts, and the Dependabot entry for its
 one npm dependency, `playwright`; the journey runner and the redaction at
-the source (section 2, items 1 and 2, "As built" there), and two
-journeys, M1a-9 and M1a-6 (at library level and on the admin read router
-with a verified peer), with their golden transcripts in
+the source (section 2, items 1 and 2, "As built" there), and three
+journeys, M1a-9, M1a-6 (at library level and on the admin read router
+with a verified peer) and M1a-8 (at library level on the replica
+harness), with their golden transcripts in
 `tests/demo/golden/m1a/`. Not
 implemented: every other journey of section 1, and the release assets of
 section 5. The rest of this text is the plan as
@@ -76,6 +77,16 @@ built.
 | M1a-8 | Optional: the replay primitive: one single-use proof, two replicas, one issuance | A24 | the replica harness (merged, library) | two replicas, one winner, the loser refused |
 | M1a-9 | Optional: `single_use` refused (A54, partial) | A54 (the M1a stage `single_use rejection`; the renewal with a reused then a rotated token is the M2 stage, T21.6, T23.1, T23.5 and T23.6, and there is no workload library in M1a) | the registry writes (library) | a reusable TokenReview source accepted, a `single_use` enrollment or import refused |
 | M1a-10 | Optional: the local socket refuses another UID | T13.4 (the root-only local transport tests, #178) | the local transport (merged, library); it needs root and a second local user, so it runs in the root step of `service-nextest` (profile `ci-root`), not in `scenarios-pg` | a second UID refused at the socket; the service UID served |
+
+M1a-8 as built (`demo::m1a_8`): the order that names a winner is staged
+with one waiter (the first replica consumes in an open transaction, the
+second is seen blocked behind it, then the first commits or rolls back);
+the free races are symmetric (both replicas present the same proof with
+the same values) and show only the outcomes, never the winner. A holder
+with two queued `INSERT ... ON CONFLICT DO NOTHING` waiters does not name a
+winner: both wait on the holder's transaction, not on each other, wake
+together when it rolls back and race again, so which one consumes is not
+deterministic (measured; the journey's module docs give the counts).
 
 ### M1b: human authority and state
 
