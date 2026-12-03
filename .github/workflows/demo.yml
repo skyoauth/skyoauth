@@ -69,16 +69,18 @@ jobs:
           fi
           ffmpeg -hide_banner -version | head -n 1
 
-      # The seeds of every committed test key (--secret-file), as in ci.yml's
-      # demo-transcripts job: the check and the render refuse a transcript
-      # that shows one. No test key at all fails the step.
+      # The values of every committed test key (--secret-file: the recovery
+      # seeds, the TLS keys' whole PEM texts and the encrypted key's
+      # password), as in ci.yml's demo-transcripts job: the check and the
+      # render refuse a transcript that shows one. No test key at all fails
+      # the step.
       - name: List the test keys
         shell: bash
         run: |
           mapfile -d '' keys < <(find tests/conformance/fixtures -type f -name '*.test-key.json' -print0 | LC_ALL=C sort -z)
           echo "test-key files: ${#keys[@]}"
           if [ "${#keys[@]}" -eq 0 ]; then
-            echo "No *.test-key.json under tests/conformance/fixtures: nothing to check the seeds against"
+            echo "No *.test-key.json under tests/conformance/fixtures: no test key values to check against"
             exit 1
           fi
           for key in "${keys[@]}"; do printf -- '--secret-file\0%s\0' "$key"; done > "$RUNNER_TEMP/demo-secret-files"
