@@ -1,8 +1,8 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PR 1 of the rollout
-(section 6) is implemented; PRs 2 to 5 are not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1 and 2a of the
+rollout (section 6) are implemented; PRs 2b to 5 are not.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
@@ -411,7 +411,7 @@ root and migrations READMEs; the test session owns `service/tests/*`,
   `the_policy_row_lock_needs_the_prescribed_grant`
   (`schema_operation_approval_guard.rs:1308`, `:1438`), and A24's
   `INSERT`-only role (`tests/security/a24.rs:799`). They keep using
-  `create_login_role` (`service/tests/common/mod.rs:118`,
+  `create_login_role` (`service/tests/common/mod.rs:128`,
   `tests/src/pg.rs:187`).
 - **The harness.** Both harnesses (kept in step, as `tests/src/pg.rs:53-58`
   requires) apply the grants file when they build the template, to a
@@ -437,7 +437,9 @@ root and migrations READMEs; the test session owns `service/tests/*`,
     grant; a `PUBLIC` grant; `pg_execute_server_program` and
     `pg_write_server_files`; the database owner; a role with privileges in
     another database; `session_replication_role` settable; a pending, a
-    changed and an unknown migration;
+    changed and an unknown migration; a privilege held through a
+    membership; a grant made by another grantor (the survivors S21 to S23
+    and S25 to S27 of the review of PR 2a, #239);
   - `migrate` with two URLs, with the fallback, and without the runtime
     role variable (`service/tests/cli.rs`); the redaction tests for the new
     variable (`service/tests/redaction.rs`).
@@ -447,11 +449,45 @@ root and migrations READMEs; the test session owns `service/tests/*`,
      tests, the root README's variable table and deployment notes (R4a,
      R7), and the reconciliation below. Nothing changes unless
      `SKYOAUTH_DATABASE_MIGRATE_URL` is set, so no existing test moves.
-  2. **test:** the harness, `runtime_pool()` and the tests above except
-     R8's negatives.
+  2. **test**, in two PRs:
+     - **PR 2a:** the grants step's database tests
+       (`service/tests/runtime_privileges.rs`, #239), with the roles each
+       test creates and no harness change: the runtime role's privileges
+       against the grants file's table, column by column; the revokes; the
+       refusals and roll-backs of step 2 and the limited step 4; the
+       ownership check over tables, functions and sequences; the advisory
+       lock and concurrent `migrate` runs; `migrate` with the migrate URL,
+       its refusals and its non-zero exit when the grants step fails; R3's
+       refusals of `check_runtime_role`, members of a superuser role among
+       them (the one test that needs a superuser, which CI's
+       `SKYOAUTH_IT_REQUIRE_SUPERUSER` makes required); and `DELETE` on
+       `service_grant`, through the registry's `delete_service_grant`
+       (#235) run as the runtime role, with the guards, not a missing
+       privilege, refusing an enabled and an impersonation grant.
+     - **PR 2b**, right after PR 2a and before PR 4: the harness change
+       above (both harnesses apply the grants file to the cluster-wide
+       `NOLOGIN` role under `TEMPLATE_LOCK_KEY`, and the template digest
+       covers the grants file); `TestDb::runtime_pool()`; the root README
+       test-role table for it; each writer of section 4 run once as the
+       runtime role, which catches an entry of the grants file that loses
+       an `UPDATE` column a writer needs (PR 2a's tests take their
+       expectation from the same table, so such an entry passes them: the
+       review's J01 and J06); the temporary-table shadow tests rerun as
+       the runtime role; and a catalog check that no function of the
+       schema is `SECURITY DEFINER`.
+       Tracked from the review of PR 2a: J04, an entry that gains an
+       `UPDATE` column no writer needs (`actor_principal_kind` on
+       `service_grant`), passes PR 2a's tests for the same reason.
   3. **coding:** R8's checks as a library function, not wired, with unit
-     tests; R2's verify step switches to it.
+     tests; R2's verify step switches to it. PR 3 also tightens again the
+     `USAGE` assertion of
+     `the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_schema`,
+     which PR 2a loosened to SQLSTATE `P0001` and a message that contains
+     `USAGE` until PR 3 settles the verify step's message.
   4. **test:** R8's negatives.
+     Tracked from the review of PR 2a: R13, `apply_runtime_privileges`
+     setting `skyoauth.runtime_role` for the session instead of the
+     transaction, passes PR 2a's tests.
   5. **coding, in the slice that gives `serve()` a pool:** the server reads
      the runtime URL and runs R8 before binding. The R7 WARN is already
      wired in PR 1.
