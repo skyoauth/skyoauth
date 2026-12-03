@@ -41,10 +41,16 @@
 //! the migrations it re-applies the runtime role's grants on every run
 //! ([`apply_runtime_privileges`]): one transaction under its own advisory
 //! lock, which fails, granting nothing, when the migrate role does not own
-//! the schema's objects or the resulting privileges differ from the grants
-//! file. Without it, `migrate` falls back
-//! to `SKYOAUTH_DATABASE_URL` as the deployment's one role and grants
-//! nothing; the guard triggers are then a tripwire only.
+//! the schema's objects or when R8's role check ([`check_role`]), run on
+//! the runtime role in the same transaction, refuses it. Without it,
+//! `migrate` falls back to `SKYOAUTH_DATABASE_URL` as the deployment's one
+//! role and grants nothing; the guard triggers are then a tripwire only.
+//!
+//! R8's start checks are a library for now: [`check_schema`] compares the
+//! applied migrations with the embedded ones, and [`check_role`] refuses a
+//! role that owns or can become an owner, or whose privileges differ from
+//! the grants file. The server does not run them yet; the slice that gives
+//! it a pool runs both before serving.
 //!
 //! TLS to the database is strict by default, for each URL on its own: without
 //! `sslmode` in the URL, a remote host gets `verify-full` and a loopback or
@@ -77,13 +83,20 @@
 mod config;
 pub mod registry;
 mod runtime_privileges;
+mod start_checks;
 
 pub use config::{
     ACQUIRE_TIMEOUT_VAR, ConfigError, DATABASE_URL_VAR, DatabaseConfig, MAX_CONNECTIONS_VAR,
     MIGRATE_URL_VAR, MigrateConfig, Purpose, QUERY_KEYS, RUNTIME_ROLE_VAR,
 };
-pub use runtime_privileges::{RuntimeRoleError, apply_runtime_privileges, check_runtime_role};
+pub use runtime_privileges::{
+    GrantsStepError, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
+};
 pub use sqlx::{PgPool, migrate::MigrateError};
+pub use start_checks::{
+    RoleCheckError, RoleReport, RoleSubject, RoleViolation, RoleWarning, SchemaCheckError,
+    SchemaProblem, check_role, check_schema,
+};
 
 use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
 

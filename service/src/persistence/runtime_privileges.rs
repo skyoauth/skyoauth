@@ -1,27 +1,48 @@
 //! The runtime role's privileges: the refusals `migrate` applies to the
 //! runtime role before migrating, and the grants step it runs after the
-//! migrations (`docs/proposals/runtime-role-split.md`, R2, R3 and section 4).
+//! migrations (`docs/proposals/runtime-role-split.md`, R2, R3, R8 and
+//! section 4).
 //!
 //! Both run only when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, on the migrate
 //! role's connection, for the runtime group role named by
 //! `SKYOAUTH_DATABASE_RUNTIME_ROLE` ([`MigrateConfig`](super::MigrateConfig)).
 //! The grants live in `runtime_privileges.sql` next to this file, which is
 //! not a migration: it is embedded here, re-applied on every run, and keeps
-//! deployment role names out of the checksummed migrations.
+//! deployment role names out of the checksummed migrations. Its privilege
+//! table (the `$expected$` literal) is also the expectation of R8's role
+//! check ([`check_role`]), which verifies the step before it commits.
 
 use std::fmt;
 
 use sqlx::{Connection, PgPool};
 
 use super::config::RUNTIME_ROLE_VAR;
+use super::start_checks::{RoleCheckError, RoleReport, RoleSubject, RoleViolation, check_role};
 
-/// The grants step, run in one transaction: a dedicated transaction-level
-/// advisory lock; a check that every table of the schema is classified and
-/// that the migrate role owns every table, sequence and function; `REVOKE
-/// ALL` on every table and sequence from the runtime role and from
-/// `PUBLIC`, then the grants; and a check of the runtime role's resulting
-/// table and column privileges against the grants (see the file).
+/// The grants step's SQL, run in one transaction: a dedicated
+/// transaction-level advisory lock; a check that a schema is selected,
+/// that every table of the schema is classified and that the migrate role
+/// owns every table, sequence, function and type; `REVOKE ALL` on every
+/// table and sequence from the runtime role and from `PUBLIC`, then the
+/// grants (see the file). [`apply_runtime_privileges`] then runs [`check_role`] in the
+/// same transaction.
 const RUNTIME_PRIVILEGES_SQL: &str = include_str!("runtime_privileges.sql");
+
+/// The privilege table of the grants file: the JSON text of its
+/// `$expected$` literal, one entry per table of the schema with `select`,
+/// `insert` and `delete` (table-level) and `update` (the columns granted
+/// `UPDATE`). The grants step reads it in SQL, and [`check_role`] passes
+/// it to its catalog query as its expectation, so the file is the one
+/// source of truth for both.
+pub(super) fn expected_privileges_json() -> &'static str {
+    // The literal is part of the embedded file, so this either always
+    // finds it or never does; the unit tests below pin that it does.
+    RUNTIME_PRIVILEGES_SQL
+        .split_once("$expected$\n")
+        .and_then(|(_, rest)| rest.split_once("\n$expected$"))
+        .map(|(json, _)| json)
+        .expect("the grants file has a closed $expected$ literal")
+}
 
 /// Why `migrate` refuses the runtime role before migrating.
 #[derive(Debug)]
@@ -112,17 +133,77 @@ pub async fn check_runtime_role(pool: &PgPool, runtime_role: &str) -> Result<(),
     }
 }
 
+/// Why the grants step failed. Either way it granted nothing: the
+/// transaction was rolled back.
+#[derive(Debug)]
+pub enum GrantsStepError {
+    /// The grants step's SQL failed, its own refusals included (SQLSTATE
+    /// `P0001`: no schema selected, a table the grants file does not
+    /// classify, a migrate role that does not own the schema's objects).
+    /// The message is the database's.
+    Database(sqlx::Error),
+    /// R8's role check ([`check_role`]) refused the runtime role after the
+    /// grants, in the same transaction: its privileges differ from the
+    /// grants file, or it could reach the tables by another route.
+    Refused(Vec<RoleViolation>),
+}
+
+impl GrantsStepError {
+    /// The database error, for [`GrantsStepError::Database`].
+    pub fn database_error(&self) -> Option<&sqlx::Error> {
+        match self {
+            Self::Database(err) => Some(err),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for GrantsStepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(err) => write!(f, "{err}"),
+            Self::Refused(violations) => {
+                write!(
+                    f,
+                    "grants step: after granting, the role check refuses the runtime role, \
+                     or its privileges differ from the grants file; rolled back, nothing \
+                     was granted: "
+                )?;
+                super::start_checks::write_list(f, violations)
+            }
+        }
+    }
+}
+
+impl std::error::Error for GrantsStepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(err) => err.source(),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for GrantsStepError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err)
+    }
+}
+
 /// Applies the grants step to `runtime_role` in one transaction, on the
-/// migrate role's connection. It fails, and grants nothing, when a table of
-/// the schema has no entry in the grants file, when the migrate role does
-/// not own (or have the privileges of the owner of) every table, sequence
-/// and function of the schema, or when the runtime role's resulting
-/// privileges differ from the grants file. `migrate` calls it after the
-/// migrations, on every run.
+/// migrate role's connection, and verifies it with R8's role check
+/// ([`check_role`] for [`RoleSubject::Named`]) in the same transaction
+/// before it commits. It fails, and grants nothing, when no schema is
+/// selected, when a table of the schema has no entry in the grants file,
+/// when the migrate role does not own (or have the privileges of the owner
+/// of) every table, sequence, function and type of the schema, or when the
+/// role check refuses the runtime role. The role check's warnings (an extra
+/// `SELECT`, another role that can write the tables) are logged and
+/// returned. `migrate` calls it after the migrations, on every run.
 pub async fn apply_runtime_privileges(
     pool: &PgPool,
     runtime_role: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<RoleReport, GrantsStepError> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_catalog.set_config('skyoauth.runtime_role', $1, true)")
@@ -132,7 +213,22 @@ pub async fn apply_runtime_privileges(
     sqlx::raw_sql(RUNTIME_PRIVILEGES_SQL)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await
+    // R2 step 4: R8's role check, on the grants just made, before commit.
+    let report = match check_role(&mut tx, RoleSubject::Named(runtime_role)).await {
+        Ok(report) => report,
+        Err(RoleCheckError::Violations(violations)) => {
+            // Dropping the transaction would roll it back too; a failed
+            // rollback leaves it to the server, which never commits it.
+            let _ = tx.rollback().await;
+            return Err(GrantsStepError::Refused(violations));
+        }
+        Err(RoleCheckError::Database(err)) => return Err(err.into()),
+    };
+    tx.commit().await?;
+    for warning in &report.notices {
+        tracing::warn!(runtime_role, "grants step: {warning}");
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -154,15 +250,16 @@ mod tests {
     }
 
     /// The privilege table of the grants file, parsed from its
-    /// `$expected$` literal.
+    /// `$expected$` literal, as [`check_role`] receives it.
     fn grants_file_entries() -> BTreeMap<String, Entry> {
-        let (_, rest) = RUNTIME_PRIVILEGES_SQL
-            .split_once("$expected$\n")
-            .expect("the grants file has an $expected$ literal");
-        let (json, _) = rest
-            .split_once("\n$expected$")
-            .expect("the $expected$ literal is closed");
-        serde_json::from_str(json).expect("the privilege table is JSON")
+        serde_json::from_str(expected_privileges_json()).expect("the privilege table is JSON")
+    }
+
+    #[test]
+    fn the_expected_literal_is_the_whole_json_object() {
+        let json = expected_privileges_json();
+        assert!(json.starts_with("{\n") && json.ends_with("\n}"), "{json}");
+        assert!(!json.contains("$expected$"));
     }
 
     /// The tables of section 4 of the proposal.

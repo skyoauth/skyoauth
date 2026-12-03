@@ -1,12 +1,13 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1 and 2a of the
-rollout (section 6) are implemented; PRs 2b to 5 are not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a and 3 of
+the rollout (section 6) are implemented; PRs 2b, 4 and 5 are not.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
-differs from the plan, is under "PR 1 as implemented" in section 6. Each choice is labelled
+differs from the plan, is under "PR 1 as implemented" and "PR 3 as
+implemented" in section 6. Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -63,8 +64,12 @@ with the pinned `search_path` of the guard functions".
   adding a new member without rerunning `migrate`. The login role must
   inherit the group's privileges (the `INHERIT` attribute, and on
   PostgreSQL 16 or later a membership granted `WITH INHERIT TRUE`): R8
-  checks inherited privileges only, so a non-inheriting login is refused as
-  lacking them.
+  requires the privileges of section 4 of the role the queries run as
+  (`current_user`), so a non-inheriting login is refused as lacking them.
+  A non-inheriting login whose sessions start as the runtime role (a
+  stored `ALTER ROLE <login> SET role = '<runtime role>'`) passes, and is
+  equivalent for security: R8 checks the login's _R_, which contains the
+  runtime role, and finds the privileges on the runtime role.
 - **R2 (lead pick): the grants step.** The grants live in one embedded SQL
   file that is not a migration (sketched as
   `service/src/persistence/runtime_privileges.sql`, outside
@@ -80,8 +85,9 @@ with the pinned `search_path` of the guard functions".
      (`XX000`; the review saw about 24 of 60 runs per cluster). A dedicated
      key keeps the step independent of sqlx's private key derivation; a run
      that migrates while another grants converges on its own grants step.
-  2. Check that the migrate role owns every table, sequence and function of
-     the schema (or is a member of their owner). A non-owner with some
+  2. Check that the migrate role owns every table, sequence, function and
+     type (domain, enum, range, standalone composite) of the schema (or is
+     a member of their owner). A non-owner with some
      privilege gets only `WARNING`s from `GRANT` and `REVOKE`, and `migrate`
      would exit successfully with nothing granted.
   3. `REVOKE ALL` on `ALL TABLES IN SCHEMA` and `ALL SEQUENCES IN SCHEMA`
@@ -89,11 +95,12 @@ with the pinned `search_path` of the guard functions".
      revoke from the role), then the grants of section 4 and `USAGE` on the
      schema. Every name is quoted with `format('%I', …)`; the schema is
      `current_schema()`.
-  4. Verify the result with R8's comparison for the runtime role, in the
-     same transaction, and roll back on any difference. Warn when another
+  4. Verify the result with R8's role check for the runtime role, in the
+     same transaction, and roll back on any refusal. Warn when another
      role holds `INSERT`, `UPDATE` or `DELETE` on the schema's tables: a
      renamed runtime role keeps its stale grants, which only the operator
-     removes (`REVOKE` or `DROP ROLE`).
+     removes (`REVOKE` or `DROP ROLE`). Implemented by PR 3
+     (`check_role`; see "PR 3 as implemented").
 
   Rejected: `GRANT`s inside the migrations to a fixed role name (a
   cluster-wide name hard-coded into checksummed files, a role that must
@@ -190,21 +197,33 @@ ruled them together, as recommended (2026-11-27, relayed by the lead).
     (`pg_has_role(…, 'MEMBER')`, which also counts a membership without
     `INHERIT` that `SET ROLE` can still use). A refusal when any role in _R_
     is a superuser, has `CREATEROLE` (on 15 it can grant itself membership in
-    the owner role), owns any table, sequence or function of the schema, owns
+    the owner role), owns any table, sequence, function or type of the
+    schema (PR 3 counts types: an owner of a domain can `DROP DOMAIN …
+    CASCADE`, dropping every column of that type), owns
     the database (`pg_database.datdba`), or is a member of
-    `pg_execute_server_program` or `pg_write_server_files`; when the login has
+    `pg_execute_server_program` or `pg_write_server_files` (and, on
+    PostgreSQL 17 or later, `pg_maintain`); when the login has
     `CREATE` on the schema or `TRUNCATE`, `TRIGGER` or `REFERENCES` on any
-    table; when, column by column (`has_column_privilege`, since
-    `has_table_privilege` is false when only column grants exist), it holds an
-    `INSERT`, `UPDATE` or `DELETE` that section 4 does not list, or lacks one
+    table (and, on 17 or later, `MAINTAIN`, which lets it `VACUUM`,
+    `ANALYZE`, `REINDEX`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` and `LOCK
+    TABLE`; `has_table_privilege(…, 'MAINTAIN')` is an error before 17, so
+    the check asks only then); when, column by column
+    (`has_column_privilege`, since `has_table_privilege` is false when only
+    column grants exist), it holds an `INSERT`, `UPDATE` or `DELETE` that section 4 does not list, or lacks one
     that it lists; when a `PUBLIC` grant gives it any of those; when any role
     in _R_ owns objects or holds privileges in another database of the cluster
     (`pg_shdepend` rows with another `dbid`); or when it may set
     `session_replication_role`, which turns off the foreign keys:
     `has_parameter_privilege` and a `SET LOCAL session_replication_role =
-replica` probe in a transaction that is rolled back. An extra `SELECT` is
-    a WARN only. `migrate`'s verify step (R2 step 4) reuses the same
-    comparison.
+    replica` probe in a transaction that is rolled back. The probe runs as
+    the connection's role only: `migrate` checks the runtime role, a
+    `NOLOGIN` group role, from the migrate role's session, where it cannot
+    be probed, so there `has_parameter_privilege` alone speaks for it. An
+    extra `SELECT` is a WARN only. As implemented (PR 3), the grants file's
+    own verify block is removed: `migrate` runs this role check
+    (`check_role`) on the runtime role inside the grants transaction, as
+    R2 step 4, and commits only when it passes; see "PR 3 as
+    implemented" for what it adds to this text.
 
   The checks land as a library function now and are wired by the first
   slice that gives `serve()` a pool.
@@ -478,13 +497,29 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        Tracked from the review of PR 2a: J04, an entry that gains an
        `UPDATE` column no writer needs (`actor_principal_kind` on
        `service_grant`), passes PR 2a's tests for the same reason.
-  3. **coding:** R8's checks as a library function, not wired, with unit
-     tests; R2's verify step switches to it. PR 3 also tightens again the
-     `USAGE` assertion of
+  3. **coding (implemented; see "PR 3 as implemented"):** R8's checks as a
+     library function, not wired to the server, with unit and database
+     tests. The grants file's verify block (step 4) is removed: R2 step 4
+     is `check_role` on the runtime role, run in the grants transaction
+     before it commits. The `USAGE` assertion of
      `the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_schema`,
      which PR 2a loosened to SQLSTATE `P0001` and a message that contains
-     `USAGE` until PR 3 settles the verify step's message.
-  4. **test:** R8's negatives.
+     `USAGE`, is exact again: the refusal is `GrantsStepError::Refused`
+     and the test asserts its whole message, which names only the missing
+     `USAGE` and its fix.
+  4. **test:** R8's negatives. Refusal paths PR 3's tests do not reach,
+     where a mutant that drops or narrows the path survives them:
+     `TRUNCATE`, `TRIGGER` and `REFERENCES` by any route (no test grants
+     them, directly, through `PUBLIC` or through a membership); a missing
+     `DELETE` on a table the grants file lists it for; sequence privileges
+     (no sequence exists; a test must create one); `CREATE` on the schema,
+     and privileges in another database, held through a membership; the
+     table-level extras (`DELETE` and the rest) held through a membership;
+     and the `ROLE ALL` form of a stored `session_replication_role`
+     setting. `CREATE` on the database through a membership, a role-wide
+     and an upper-case stored setting, owned enums, ranges and composite
+     types, and the probe's naming of the login are tested since the
+     second review round of PR 3.
      Tracked from the review of PR 2a: R13, `apply_runtime_privileges`
      setting `skyoauth.runtime_role` for the session instead of the
      transaction, passes PR 2a's tests.
@@ -498,31 +533,131 @@ root and migrations READMEs; the test session owns `service/tests/*`,
 transaction-local setting `skyoauth.runtime_role`, and the file holds the
 section 4 table as one JSON literal that every step reads. Step 2 also
 fails when a table of the schema has no entry, or an entry names no
-table. Step 4 is limited, until PR 3 replaces it with R8's comparison: in
-the same transaction it compares the runtime role's effective privileges
+table. Step 4 was limited until PR 3 replaced it with R8's role check: in
+the same transaction it compared the runtime role's effective privileges
 with the table (`INSERT`, `UPDATE` and `DELETE` column by column, `SELECT`
 required where listed and a `WARNING` where not, no `TRUNCATE`,
 `TRIGGER`, `REFERENCES` or sequence privilege, `USAGE` on the schema),
-and does not yet warn about other roles that can write the tables.
-`USAGE` on the schema is granted only when the migrate role has the
-schema owner's privileges; otherwise the runtime role relies on
-`PUBLIC`'s, which step 4 requires. The R3 refusals apply to the runtime
+and did not warn about other roles that can write the tables.
+`USAGE` on the schema was granted only when the migrate role had the
+schema owner's privileges (PR 3: when it holds `USAGE WITH GRANT
+OPTION`); otherwise the runtime role relies on `PUBLIC`'s, which step 4
+requires. The R3 refusals apply to the runtime
 role and every role it is a member of. `migrate` does not parse the
 runtime URL. `PGHOSTADDR` is refused when it is set and nonempty, whatever
 its value. The server's R7 WARN is wired now (it reads no database
 configuration yet), and `main.rs`'s usage text names the new variables.
-**Known window until PR 3.** The PR 1 checks do not catch a runtime role
-that can become an owner or reach the tables by other routes: a
-non-inheriting member of the table-owner role when the owner is not the
-migrate role; the database owner used as the runtime role; `CREATE` on the
-schema held through `PUBLIC` or a stale grant; and membership in
-`pg_execute_server_program`. R3's ruled list is unchanged and PR 1 adds no
-code for these. R8 closes the window: PR 3 in `migrate`, PR 5 at server
-start.
+**Known window, closed in `migrate` by PR 3.** The PR 1 checks did not
+catch a runtime role that can become an owner or reach the tables by other
+routes. PR 3 closes them in `migrate` (`check_role` runs in the grants
+transaction), each refused by a named violation: a non-inheriting member
+of the table-owner role when the owner is not the migrate role
+(`OwnsObjects`, through the owner); the database owner used as the
+runtime role (`OwnsDatabase`); `CREATE` on the schema held through
+`PUBLIC` or a stale grant (`CreateOnSchema`, naming `PUBLIC` or the
+grantee); and membership in `pg_execute_server_program` or
+`pg_write_server_files` (`ServerRole`). R3's ruled list is unchanged. The
+server start check (PR 5) is not wired yet.
 The tests of PR 2 that need a runtime role are not part of it; it adds the
 completeness test (an ignored database unit test that needs only
 `CREATEDB`), the config unit tests, and the `cli.rs` and `redaction.rs`
 tests without a database.
+
+**PR 3 as implemented.** R8's checks are
+`service/src/persistence/start_checks.rs`: `check_schema(conn)` and
+`check_role(conn, subject)`, with `RoleSubject::CurrentUser` (the
+server's login; also probes `session_replication_role`) or
+`RoleSubject::Named` (the grants step). `check_role` returns a
+`RoleReport`, whose `notices` are the warnings (the library's source
+check in `service/tests/ungated_writes_private.rs` refuses the identifier
+`warnings`), or `RoleCheckError::Violations`, every violation collected
+and sorted; each message names the problem and the step or
+privilege to remove with identifiers only. The catalog is read in one
+statement, in a transaction (a savepoint inside a caller's transaction)
+that is rolled back, with the grants file's `$expected$` table passed as
+`jsonb`, so the file stays the one source of truth. Step 4 of the grants
+file is gone: `apply_runtime_privileges` runs steps 1 to 3, then
+`check_role` on the runtime role in the same transaction, rolls back on a
+refusal (`GrantsStepError::Refused`, no longer SQLSTATE `P0001`) and
+commits otherwise, logging the warnings. Where it goes beyond the text of
+R8: a privilege the grants file does not list is refused when any role in
+_R_ holds it, not only the login, since `SET ROLE` reaches a
+non-inheriting membership; one it lists must be held by the role the
+queries run as (`current_user`: the login itself, or the runtime role when
+a stored `ALTER ROLE <login> SET role` starts the login's sessions as it);
+a missing `SELECT` is refused as in PR 1's step 4; owning the schema
+counts as owning its objects (its owner can drop them); owning another
+database counts with privileges in one; a `PUBLIC` grant of a write
+privilege is refused as such; a superuser's _R_ is itself and its
+privileges are not compared. Step 2 of the grants file now also refuses a
+migrate role without `USAGE` on the schema (no schema is then selected,
+and the `REVOKE` would fail with a bare `42501`), and its ownership
+message names the fix. `MAINTAIN` and `pg_maintain` are checked from
+PostgreSQL 17 on. CI's PostgreSQL 17.12 executes the version-gated
+`MAINTAIN` call on every role check; the refusal paths are exercised only
+by `the_role_check_refuses_maintain_from_postgresql_17_on` and
+`the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on`,
+which run on 17 or later only (on 16.15, where this PR's runs were made,
+they return at once).
+
+From the review of PR 3, `check_role` also: builds _R_ and the refusals
+for `RoleSubject::CurrentUser` from `session_user`, the login, since a
+stored `ALTER ROLE login SET role = '<runtime>'` makes `current_user` the
+runtime role while `SET ROLE NONE` returns to the login (the privileges
+the grants file lists must still be held by `current_user`, the role the
+queries run as); refuses a grants-file entry with no table in
+`current_schema()` (`TablesMissing`: an empty `$user` schema first in the
+`search_path` made both checks compare nothing), and `check_schema` reads
+`_sqlx_migrations` only when that name resolves to the table of
+`current_schema()`; refuses a `session_replication_role` other than
+`origin` in the session (`CurrentUser`) or in a stored setting of the
+role or the database (`Named`, from `pg_db_role_setting`), which a login
+that may not set the parameter still runs with; counts the schema's types
+(domains, enums, ranges, standalone composite types; not the row types of
+tables or views, nor array types) as owned objects, as step 2 of the
+grants file now does for the migrate role (an owner of
+`skyoauth_scope_list` can `DROP DOMAIN … CASCADE`, which drops six
+columns); and refuses `CREATE` on the current database held by a role in
+_R_ or by `PUBLIC` (`CreateOnDatabase`; `CONNECT` and `TEMPORARY`, which
+`PUBLIC` holds by default, are not refused).
+
+Residual risks, and conditions for PR 5:
+
+- The grants step's advisory lock is per database. Two first-time
+  `migrate` runs on two databases of one cluster that name the same
+  runtime role can both commit: each role check runs before the other's
+  grants are visible. The next run of either, and PR 5's start check,
+  refuse the role (`OtherDatabase`).
+- Privileges on a database (`CONNECT`, `CREATE`, `TEMPORARY`) are a
+  shared object's: their `pg_shdepend` row has `dbid` 0, which the
+  other-database check's `dbid` match missed. It now also reads the ACL of
+  every other database from `pg_database.datacl` (one shared catalog, so
+  one query sees them all) and refuses a role in _R_ named there
+  (`OtherDatabase`), so a `CONNECT` granted to the runtime role on another
+  database is refused too. On the current database `CREATE` is refused
+  (`CreateOnDatabase`, `has_database_privilege` over _R_); `CONNECT` and
+  `TEMPORARY` there are legitimate, including a `CONNECT` the operator
+  grants after revoking it from `PUBLIC`.
+- `RoleSubject::Named`, which `migrate` uses, sees the stored
+  `session_replication_role` settings of the runtime role and of the
+  database, not those of the server's login (unknown to `migrate`) nor
+  the cluster default (`postgresql.conf`, `ALTER SYSTEM`). Only
+  `RoleSubject::CurrentUser`, which reads the session's value, refuses
+  those. PR 5 must run `check_role` with `RoleSubject::CurrentUser` on a
+  runtime connection at start. Its message could name the setting's
+  origin from `pg_settings.source`; it names `ALTER ROLE … RESET` and the
+  database's setting today.
+- The checks compare `current_schema()` of the connection they run on.
+  PR 5 should return or log the checked schema, and pin the runtime
+  pool's `search_path` (or assert `current_schema()` in an after-connect
+  hook), so that every pooled connection uses the schema that was
+  checked.
+- A harness runtime role shared across databases (one cluster-wide
+  `NOLOGIN` role granted in the template database) holds privileges in
+  every clone of the template and in their siblings, so R8 refuses it
+  there with `OtherDatabase`. PR 2b's harness and PR 5's start check need
+  a role per database, or a harness that runs the role check only where
+  the role is used alone.
 
 ## Neighbouring note: S6 trust-anchor enforcement
 
@@ -567,7 +702,7 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
   not start. Acceptable before the first tagged release (no upgrade path);
   to revisit with the upgrade contract.
 - **Stale grants.** A renamed runtime role keeps its grants until the
-  operator revokes them. `migrate` does not warn about them in PR 1.
+  operator revokes them. `migrate` warns about them since PR 3.
 - **Sequences.** None today; the revoke already covers
   `ALL SEQUENCES IN SCHEMA`, and a migration that adds one needs its grant
   in the grants file (the completeness test catches a missing table, not a
@@ -586,8 +721,11 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
   another table name would have been missed (none was found: the two
   dynamic `UPDATE`s, `admin/workload.rs:321-329`, pick from two fixed
   strings). The R8 catalog probes (`pg_shdepend`, the `SET LOCAL` probe,
-  the `MEMBER` lookup on 15 and on 16 or later) are designs for PR 3 and
-  were not run here.
+  the `MEMBER` lookup on 15 and on 16 or later) were designs for PR 3 when
+  this text was written; PR 3's tests ran them on 16.15 locally. CI's
+  17.12 executes the version-gated `MAINTAIN` call, and the `MAINTAIN` and
+  `pg_maintain` refusal tests, added with the review of PR 3, run on 17 or
+  later only.
 
 ## What this does not do
 
