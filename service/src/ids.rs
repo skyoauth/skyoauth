@@ -51,8 +51,11 @@
 //!
 //! # Generators
 //!
-//! [`IdGenerator`] is the interface a write path takes. **It has no
-//! production caller yet**: the registry writers still take caller-supplied
+//! [`IdGenerator`] is the interface a write path takes. **Its one
+//! production caller is the server's start**: `serve()` passes a
+//! [`RandomIds`] to the policy mirror (`persistence::registry::mirror`) for
+//! the IDs of its audit events, and the sink task one for those of its
+//! validation records. Otherwise the registry writers still take caller-supplied
 //! IDs (migrations README, "Rust registry surface"), and the audited
 //! workload and egress allowlist writes of [`crate::admin`], which take a
 //! `&dyn IdGenerator` for every ID they create, have no endpoint yet, and

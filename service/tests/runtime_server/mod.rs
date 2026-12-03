@@ -23,9 +23,10 @@ use sqlx::AssertSqlSafe;
 
 use crate::common::TestDb;
 
-/// The server binary with none of the database or audit sink variables of
-/// the test environment, on an ephemeral port, logging at INFO without
-/// colour. `url`, when given, is its `SKYOAUTH_DATABASE_URL`.
+/// The server binary with none of the database, audit sink or
+/// `SKYOAUTH_SINGLE_ACTOR_MODE` variables of the test environment, on an
+/// ephemeral port, logging at INFO without colour. `url`, when given, is
+/// its `SKYOAUTH_DATABASE_URL`.
 pub fn server_command(url: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
@@ -37,6 +38,7 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_AUDIT_SINK_SERVER_NAME")
         .env_remove("SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE")
         .env_remove("SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE")
+        .env_remove("SKYOAUTH_SINGLE_ACTOR_MODE")
         // As in `cli.rs`: the child dials the URL's own host.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")

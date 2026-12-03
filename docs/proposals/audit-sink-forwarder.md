@@ -34,7 +34,8 @@ tasks section 3 "Instance security policy"):
 
 Not in this proposal: writing `audit_sink_config_digest` and
 `audit_sink_validated_at` (the mirror, S8, O4 of
-[mirror-revision-rule.md](mirror-revision-rule.md)), refusing key enrollment
+[mirror-revision-rule.md](mirror-revision-rule.md); "S8: the digest and
+the validation time" below says how the forwarder takes part), refusing key enrollment
 without a sink (S7, D7), and the OTLP-logs variant.
 
 ## Dependencies
@@ -566,7 +567,8 @@ departs from it (each a **pick**):
   written above). When it returns no row, the same
   transaction reads the cursor's and the policy row's digests to tell the
   cases apart: no policy row or a `NULL` digest (`NotMirrored`: a warning,
-  not a failure, and the steady state until S8), a different policy digest
+  not a failure; the steady state before S8, and since S8 only after
+  another start cleared the digest), a different policy digest
   (`DigestMismatch`), a cursor advanced under another digest
   (`SinkChanged`), or a lease held by a matching replica (`Busy`).
 - **Transactions.** Each of the three is `READ COMMITTED` with
@@ -640,7 +642,8 @@ departs from it (each a **pick**):
   and any other waits the 2 s poll. A timeout of the whole cycle logs no
   `outage_head` (the head is not known to the timed-out step).
 - **Lease owner**: 16 bytes of `getrandom` in hex, one per `Forwarder`. At
-  shutdown `run` drops a cycle in progress (its batch is sent again) and
+  shutdown `run` drops a cycle in progress (an unconfirmed batch is sent
+  again; one whose cursor advance already committed is not) and
   releases the lease within 10 s, the pool's connection included (review
   of #254); past that it logs `audit_sink.release_timeout` and returns, and
   the lease expires on its own (120 s).
@@ -712,14 +715,17 @@ marked as the lead's):
   and the failure count) at every failed attempt, forwards nothing (no
   lease is taken), counts the failure in `SinkStatus.consecutive_failures`
   and tries again after the forwarder's backoff (1 s doubled per failure
-  up to 60 s, jittered as "Backoff" above; at the cap one line a minute).
+  up to 60 s, jittered as "Backoff" above). At the cap each pause is 30 to
+  60 s and a validation takes up to its connect and close deadlines on
+  top, so one to two lines a minute.
   A pass sets `SinkStatus.validated`, resets the failure count (so the
   first forwarding failure backs off from 1 s), logs `audit sink
   validated; forwarding` at INFO and runs `Forwarder::run`. The
   validation uses the forwarder's own TLS client and its connect and close
-  deadlines (10 s each, as `validate()`). Its time (`SystemTime`) is not
-  used yet: it is the policy row's `audit_sink_validated_at`, which S8's
-  mirror writes.
+  deadlines (10 s each, as `validate()`). Since S8 its time
+  (`SystemTime`) is recorded in the policy row's `audit_sink_validated_at`
+  before the forwarding starts (see "S8: the digest and the validation
+  time").
 - **No periodic re-validation** in D6c: once validated, the sink is not
   validated again until the next start; a sink whose certificate later
   expires or changes fails its batches (`delivery_failed`, with the step)
@@ -732,8 +738,10 @@ marked as the lead's):
   3: "observed sink health is a metric and health signal").
 - **The digest write stays S8.** The task forwards nothing until the
   policy row holds `audit_sink_config_digest`, as in D6b
-  (`audit_sink.not_mirrored` once a minute until then); D6c's tests seed
-  the digest by SQL. D6d (the handover) stays out of scope.
+  (`audit_sink.not_mirrored` once a minute until then); D6c's tests seeded
+  the digest by SQL. Since S8 the server's start writes it before the task
+  is spawned, and the tests use that write. D6d (the handover) stays out
+  of scope.
 - **The random source.** `SinkTask::spawn` fails only when the lease owner
   cannot be drawn (`ForwarderInitError`); `serve()` then logs
   `audit_sink.init_failed` and serves without a forwarder, as for a
@@ -807,6 +815,51 @@ instead of alerting and retrying. The lead's default, implemented here, is
 to alert and retry, so a sink outage never blocks a restart (IR-053;
 A19); the alternative would stop a deployment whose sink is down from
 starting at all.
+
+### S8: the digest and the validation time
+
+S8's writer (`service/src/persistence/registry/mirror.rs`;
+[mirror-revision-rule.md](mirror-revision-rule.md), "S8 implemented")
+writes both sink columns of the policy row. The write has two steps,
+because the validation runs in the background beside the listener (D6c)
+and the startup transaction does not wait for it.
+
+1. **At start, the mirror** (`mirror::sync`, in `serve()` after the start
+   checks, before the task is spawned and before the listener binds)
+   writes the digest of the configuration `serve()` read, or `NULL` for
+   no sink or one that cannot be built. A changed digest goes in with
+   `audit_sink_validated_at` `NULL`, in the same UPDATE. An unchanged
+   digest keeps its time. The mirror never writes a time. `serve()` tells
+   the task whether this start's mirror created the row or changed the
+   digest (`MirroredDigest`).
+2. **After the validation, the forwarder** records the result with
+   `mirror::record_validation`, its own short transaction on the runtime
+   pool. It locks the policy row `FOR NO KEY UPDATE`, makes one
+   compare-and-set UPDATE, and appends one
+   `instance_security_policy.change_sink` event when it wrote. Its
+   timeouts are the forwarder's statement timeout, and a stop signal
+   drops it.
+   - **A pass** writes the validation time only
+     `WHERE audit_sink_config_digest = <the validated digest> AND
+     audit_sink_validated_at IS NULL`. An unchanged digest that already
+     holds a time is not refreshed (O4). The write is logged at INFO, and
+     then the forwarding starts.
+   - **A failure** clears the time only
+     `WHERE audit_sink_config_digest = <the digest> AND
+     audit_sink_validated_at IS NOT NULL`. A sink "present but failed
+     validation" then reads as not configured (IR-053). The clear is
+     logged as WARN `audit_sink.validation_cleared`. Only the first
+     failure of a run is recorded, and only when the start left the
+     digest unchanged; a changed digest went in without a time. The
+     retries go on as in D6c.
+   - **The compare on the digest** stops one replica from writing its
+     result over another's configuration. When a second start has
+     changed the digest meanwhile, the result names a digest the row no
+     longer holds, and nothing is written. That replica then raises
+     `audit_sink.digest_mismatch` at its next cycle, as in D6b.
+   - A failed record is `audit_sink.store_failed` (step
+     `record_validation`). It stops nothing: a pass still forwards,
+     because the lease checks the digest, not the time.
 
 ## Reconciliation
 

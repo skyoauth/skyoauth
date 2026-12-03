@@ -259,7 +259,9 @@ const STEPS: [(&str, &str); 6] = [
 /// [`REGISTRY_PRIVATE`] or a step, by the module that defines it (from the
 /// crate root) and the module that re-exports it, if any. Each authorizes,
 /// gates, verifies or audits for its own public caller (the registry's
-/// `bootstrap_steps`, `issue_steps` and `restore_steps`; `crate::trust`'s
+/// `bootstrap_steps`, `issue_steps` and `restore_steps`, and the policy
+/// mirror's `append_mirror_event`, which appends the startup mirror's
+/// events; `crate::trust`'s
 /// `append_stamped` and `*_steps`; `crate::operation`'s approval steps,
 /// `toggle_steps` and `insert_pending`, the pending branch of every gated
 /// `submit_*`; `crate::admin`'s `append_event` and the `write_*` helpers of
@@ -273,7 +275,7 @@ const STEPS: [(&str, &str); 6] = [
 /// ungated write as surely as a forwarder of the writer: the source check
 /// counts where each is named too, and the probes require each to be
 /// unreachable from outside the crate.
-const CALLERS: [(&str, &str, &str); 30] = [
+const CALLERS: [(&str, &str, &str); 31] = [
     ("admin::egress", "admin", "append_egress_event"),
     ("admin::egress", "admin", "write_egress_status"),
     ("admin::workload", "admin", "append_event"),
@@ -296,6 +298,11 @@ const CALLERS: [(&str, &str, &str); 30] = [
         "persistence::registry::recovery",
         "persistence::registry",
         "restore_steps",
+    ),
+    (
+        "persistence::registry::mirror",
+        "persistence::registry",
+        "append_mirror_event",
     ),
     ("operation::toggle", "operation", "insert_pending"),
     ("operation::toggle", "operation", "toggle_steps"),
@@ -495,7 +502,10 @@ const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"]
 /// `insert_pending`, which the gated `submit_*` writes call); the audit append
 /// is also named, through `test_support`, by the `append` that seeds the
 /// audit sink forwarder's database unit tests (it follows their
-/// `impl Drop for Db`). The resource
+/// `impl Drop for Db`), and by the policy mirror's private
+/// `append_mirror_event`, which its crate-private `sync_in` and
+/// `record_validation_in` call (the public `sync`, the server's startup
+/// write of its own deployment configuration, calls `sync_in`). The resource
 /// server, assignment, checker, action, tenant and principal writers, the
 /// service identity writers and the grant create, update and delete are
 /// defined and re-exported `pub(crate)`, named by their wrapper, and called
@@ -632,6 +642,11 @@ trust/keyset.rs |         impl Drop for Db { | create_admin_role_binding | 1
 trust/source.rs | use crate::persistence::registry::{ | append_audit_event | 1
 trust/source.rs | async fn append_stamped( | append_audit_event | 1
 audit_sink/forward.rs |     impl Drop for Db { | append_audit_event | 1
+persistence/registry/mirror.rs | use super::{ | append_audit_event | 1
+persistence/registry/mirror.rs | async fn append_mirror_event( | append_audit_event | 1
+persistence/registry/mirror.rs | async fn append_mirror_event( | append_mirror_event | 1
+persistence/registry/mirror.rs | pub(crate) async fn sync_in( | append_mirror_event | 3
+persistence/registry/mirror.rs | pub(crate) async fn record_validation_in( | append_mirror_event | 1
 persistence/registry/audience.rs | pub(crate) async fn create_resource_server_checker<'e>( | create_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn update_resource_server_checker<'e>( | update_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn add_resource_server_checker_tenant<'e>( | add_resource_server_checker_tenant | 1

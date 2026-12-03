@@ -20,9 +20,9 @@
 //!
 //! # Digest gating
 //!
-//! The forwarder forwards nothing until S8's mirror writes the policy row's
-//! `audit_sink_config_digest`, and then only while that digest is its own
-//! and the cursor was never advanced under another one: the acquire's
+//! The forwarder forwards nothing unless the policy row's
+//! `audit_sink_config_digest`, which the server's start writes (S8), is its
+//! own, and the cursor was never advanced under another one: the acquire's
 //! `WHERE` holds both predicates, so a replica with another digest never
 //! takes the lease and cannot starve one that matches. A cursor advanced
 //! under another digest means the sink changed; the forwarder refuses and
@@ -87,9 +87,15 @@ use super::{
     config::{SinkConfig, SinkConfigError},
     cursor::{self, Acked, Bound, Holder, Lease, StoreError, Timeouts},
     frame::{self, FrameError, hex},
+    task::MirroredDigest,
     validate::{self, StepKind},
 };
-use crate::persistence::registry::{AuditEvent, first_oversized_event, read_events_after};
+use crate::ids::RandomIds;
+use crate::persistence::registry::{
+    AuditEvent, first_oversized_event,
+    mirror::{self, Recorded, Validation},
+    read_events_after,
+};
 
 /// How often a standing condition is logged again: the forwarder's
 /// standing alerts and the outage head, and the
@@ -265,8 +271,8 @@ pub enum Cycle {
     CaughtUp,
     /// Another forwarder with this digest holds the lease.
     Busy,
-    /// The policy row holds no sink digest: S8's mirror has not written
-    /// one. Nothing is forwarded.
+    /// The policy row holds no sink digest: the last start mirrored no
+    /// sink. Nothing is forwarded.
     NotMirrored,
     /// The policy row's digest is not this forwarder's: refused.
     DigestMismatch,
@@ -321,6 +327,10 @@ pub struct Forwarder {
     /// When the outage's head line was last logged; `None` outside an
     /// outage.
     outage_logged: Option<Instant>,
+    /// Whether, and how, [`validate_then_run`](Self::validate_then_run)
+    /// records its validations in the policy row (S8): what the startup
+    /// mirror did with this sink's digest. `None` records nothing.
+    recording: Option<MirroredDigest>,
 }
 
 impl fmt::Debug for Forwarder {
@@ -389,7 +399,20 @@ impl Forwarder {
             status: watch::Sender::new(SinkStatus::configured(validated)),
             standing: None,
             outage_logged: None,
+            recording: None,
         })
+    }
+
+    /// This forwarder, recording its validations in the policy row's
+    /// `audit_sink_validated_at` under its digest (O4 of
+    /// `docs/proposals/mirror-revision-rule.md`): a pass writes the
+    /// validation time where none is stored; the first failure clears a
+    /// stored time when `mirrored` is [`MirroredDigest::Unchanged`] (a
+    /// changed digest went in with no time). The server's
+    /// [`SinkTask`](super::SinkTask) sets it.
+    pub(super) fn recording(mut self, mirrored: MirroredDigest) -> Self {
+        self.recording = Some(mirrored);
+        self
     }
 
     /// A receiver of the forwarder's [`SinkStatus`], updated after every
@@ -408,8 +431,9 @@ impl Forwarder {
     /// idle forwarder sleeps 2 seconds between cycles; one that has more to
     /// send starts the next cycle at once; after a failure it backs off
     /// exponentially, 1 to 60 seconds, jittered. A cycle in progress when
-    /// `shutdown` completes is dropped: its connection closes, the cursor
-    /// does not move and the next holder sends the batch again.
+    /// `shutdown` completes is dropped: its connection closes and, unless
+    /// the cursor's advance had already committed, the cursor does not
+    /// move and the next holder sends the batch again.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
@@ -453,6 +477,13 @@ impl Forwarder {
     /// [`SinkStatus::validated`], resets the failure count and starts
     /// forwarding. A shutdown during a validation drops it; no lease is
     /// held then.
+    ///
+    /// A forwarder set [`recording`](Self::recording) also writes the
+    /// result to the policy row before it goes on: the time of a pass, and
+    /// the first failure of a digest the mirror found unchanged as a
+    /// cleared time (see `mirror::record_validation`). A failed write is
+    /// logged (`audit_sink.store_failed`, step `record_validation`) and
+    /// does not stop the forwarder.
     pub(super) async fn validate_then_run(self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
@@ -461,7 +492,15 @@ impl Forwarder {
                 validated = self.validate() => validated,
             };
             match validated {
-                Ok(_) => break,
+                Ok(at) => {
+                    if self.recording.is_some() {
+                        tokio::select! {
+                            () = &mut shutdown => return,
+                            () = self.record(Validation::Passed(at)) => {}
+                        }
+                    }
+                    break;
+                }
                 Err(error) => {
                     self.status.send_modify(SinkStatus::failed);
                     let failures = self.status.borrow().consecutive_failures;
@@ -471,6 +510,12 @@ impl Forwarder {
                         consecutive_failures = failures,
                         "audit sink validation failed; nothing is forwarded until it passes"
                     );
+                    if failures == 1 && self.recording == Some(MirroredDigest::Unchanged) {
+                        tokio::select! {
+                            () = &mut shutdown => return,
+                            () = self.record(Validation::Failed) => {}
+                        }
+                    }
                     let pause = self.backoff();
                     tokio::select! {
                         () = &mut shutdown => return,
@@ -485,6 +530,36 @@ impl Forwarder {
         });
         tracing::info!("audit sink validated; forwarding");
         self.run(shutdown).await;
+    }
+
+    /// Writes `validation` to the policy row under this forwarder's digest,
+    /// within the forwarder's statement timeout, and logs what it did.
+    async fn record(&self, validation: Validation) {
+        let recorded = mirror::record_validation(
+            &self.pool,
+            &self.holder.digest,
+            validation,
+            &RandomIds::new(),
+            SystemTime::now(),
+            self.settings.timeouts.statement,
+        )
+        .await;
+        match recorded {
+            Ok(Recorded::Written) => {
+                tracing::info!("audit sink: the validation time is recorded in the policy row");
+            }
+            Ok(Recorded::Cleared) => tracing::warn!(
+                alert = "audit_sink.validation_cleared",
+                "audit sink: the validation failed, so the policy row's validation time is \
+                 cleared; the sink reads as not configured until a validation passes"
+            ),
+            Ok(Recorded::Unchanged | Recorded::OtherDigest) => {}
+            Err(error) => tracing::error!(
+                alert = "audit_sink.store_failed",
+                step = "record_validation",
+                "audit sink: a database step failed: {error}"
+            ),
+        }
     }
 
     /// One validation of the sink with this forwarder's client and
@@ -1112,7 +1187,7 @@ mod tests {
     }
 
     /// The instance policy row with `digest` as its sink digest, as S8's
-    /// mirror will write it (seeded by SQL; D6b's tests): a changed digest
+    /// mirror writes it (seeded by SQL in these unit tests): a changed digest
     /// keeps the revision, and an unchanged one writes nothing
     /// (`docs/proposals/mirror-revision-rule.md`).
     async fn policy(pool: &PgPool, digest: Option<[u8; 32]>) {
@@ -2303,6 +2378,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .clone();
+        let failed_at = Instant::now();
         assert!(failed.configured && !failed.validated, "{failed:?}");
         // Within the backoff: nothing acquired, nothing sent.
         let row = cursor_row(pool).await;
@@ -2313,6 +2389,23 @@ mod tests {
                 "alert=\"audit_sink.validate_failed\" step=\"handshake\" consecutive_failures=1"
             ),
             "{logs}"
+        );
+        // The next validation waits for the backoff after one failure,
+        // exactly 1 second (`backoff(1, ..)` is its minimum): the second
+        // validation, against a clean sink, passes within milliseconds of
+        // its start.
+        let validated = tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.validated),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        let waited = failed_at.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900) && waited < Duration::from_secs(5),
+            "{waited:?}: {validated:?}"
         );
         let forwarded = tokio::time::timeout(
             Duration::from_secs(10),

@@ -1,8 +1,12 @@
-use std::process::ExitCode;
+use std::{process::ExitCode, time::SystemTime};
 
 use skyoauth_service::{
-    audit_sink::{self, SinkConfig, SinkTask},
-    persistence::{self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig},
+    audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
+    ids::RandomIds,
+    persistence::{
+        self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
+        registry::mirror::{self, Deployment, MirrorOutcome, MirroredSink},
+    },
 };
 use tokio::{net::TcpListener, signal, sync::oneshot};
 use tracing_subscriber::EnvFilter;
@@ -47,7 +51,10 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 the runtime role of $SKYOAUTH_DATABASE_URL; refuses to start
                 unless the schema is migrated and the role passes the start
                 checks (it owns nothing and holds the grants file's
-                privileges); with $SKYOAUTH_AUDIT_SINK_ENDPOINT set,
+                privileges); mirrors $SKYOAUTH_SINGLE_ACTOR_MODE (true
+                or false, default false) and the audit sink's
+                configuration digest into the instance security policy
+                row before it listens; with $SKYOAUTH_AUDIT_SINK_ENDPOINT set,
                 validates the audit sink in the background and forwards
                 the audit events to it (a partial or invalid sink
                 configuration alerts and forwards nothing; the server
@@ -89,9 +96,16 @@ async fn main() -> ExitCode {
 /// signal. A refusal is an error, so the process exits 1, before the
 /// listener is bound.
 ///
-/// After the checks it reads the audit sink's configuration: none is an
-/// INFO line. A partial or invalid one never stops the server (IR-053;
-/// A19): a [`SinkTask::config_error`] task forwards nothing and raises
+/// After the checks it reads the audit sink's configuration once and
+/// mirrors the deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE` and
+/// the sink's digest (none for a partial or invalid configuration), into
+/// the instance security policy row ([`mirror::sync`], one transaction as
+/// the runtime role, inserting the row if there is none), before the
+/// listener binds. A mirror that fails refuses the start (exit 1, fail
+/// closed: the row would not reflect the deployment); a changed row is a
+/// WARN naming the columns, never a digest. A sink configuration with no
+/// sink variable is an INFO line. A partial or invalid one never stops the
+/// server (IR-053; A19): a [`SinkTask::config_error`] task forwards nothing and raises
 /// `audit_sink.config_invalid`, naming the variable, at once and every 60
 /// seconds. A configured sink gets a [`SinkTask`] on a handle of the
 /// runtime pool, spawned before the listener binds: it validates the sink
@@ -116,6 +130,8 @@ async fn serve() -> Result<(), String> {
         );
     }
     let config = DatabaseConfig::from_env().map_err(|err| err.to_string())?;
+    let single_actor_mode =
+        persistence::single_actor_mode_from_env().map_err(|err| err.to_string())?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -146,6 +162,54 @@ async fn serve() -> Result<(), String> {
     }
     tracing::info!(schema = %start.schema, "start checks passed");
     let pool = runtime.into_pool();
+    // Read once: the mirror and the sink task see the same configuration.
+    let sink_config = SinkConfig::from_env();
+    let deployment = Deployment {
+        single_actor_mode,
+        sink: match &sink_config {
+            Ok(Some(sink)) => MirroredSink::Configured {
+                digest: sink.digest(),
+            },
+            // IR-053: a partial or invalid sink is not configured.
+            Ok(None) | Err(_) => MirroredSink::Absent,
+        },
+    };
+    // Bounded by the database's own timeouts (the acquire timeout, per
+    // statement) and, as a whole, by twice the acquire timeout.
+    let bound = config.acquire_timeout();
+    let ids = RandomIds::new();
+    let mirrored = tokio::select! {
+        mirrored = tokio::time::timeout(
+            bound.saturating_mul(2),
+            mirror::sync(&pool, &deployment, &ids, SystemTime::now(), bound),
+        ) => Some(mirrored),
+        () = &mut shutdown => None,
+    };
+    let outcome = match mirrored {
+        Some(Ok(Ok(outcome))) => outcome,
+        Some(Ok(Err(err))) => {
+            pool.close().await;
+            return Err(refused_by_mirror(&err.to_string()));
+        }
+        Some(Err(_)) => {
+            pool.close().await;
+            return Err(refused_by_mirror(&format!(
+                "the policy mirror did not finish within twice {}",
+                persistence::ACQUIRE_TIMEOUT_VAR
+            )));
+        }
+        None => {
+            tracing::info!("stop signal received during the policy mirror; not serving");
+            pool.close().await;
+            return Ok(());
+        }
+    };
+    log_mirror(&outcome, &deployment);
+    let mirrored_digest = if outcome.created || outcome.digest_changed {
+        MirroredDigest::Changed
+    } else {
+        MirroredDigest::Unchanged
+    };
     // One stop signal for the listener and the sink task. The sender is
     // dropped with the listener's future, so the task also stops when the
     // listener fails or ends without a signal.
@@ -157,7 +221,7 @@ async fn serve() -> Result<(), String> {
     let stopped = async move {
         let _ = stopped.await;
     };
-    let sink_task = match SinkConfig::from_env() {
+    let sink_task = match sink_config {
         Ok(None) => {
             tracing::info!(
                 "no audit sink is configured ({} is not set); audit events are not forwarded",
@@ -168,7 +232,7 @@ async fn serve() -> Result<(), String> {
         // Never a refusal (IR-053; A19): the task alerts, naming the
         // variable, and forwards nothing; the server serves.
         Err(err) => Some(SinkTask::config_error(err, stopped)),
-        Ok(Some(sink)) => match SinkTask::spawn(pool.clone(), sink, stopped) {
+        Ok(Some(sink)) => match SinkTask::spawn(pool.clone(), sink, mirrored_digest, stopped) {
             Ok(task) => {
                 tracing::info!("audit sink configured; validating it in the background");
                 Some(task)
@@ -189,6 +253,52 @@ async fn serve() -> Result<(), String> {
     }
     pool.close().await;
     result
+}
+
+/// The error of a start the policy mirror refused: `reason` names no value
+/// of the configuration, no URL and no digest.
+fn refused_by_mirror(reason: &str) -> String {
+    format!(
+        "the server refuses to start: the instance security policy row could not be \
+         brought in line with the deployment configuration: {reason}"
+    )
+}
+
+/// The mirror's one log line: INFO when it created the row or the row
+/// already matched, WARN (`policy_mirror.changed`) naming the changed
+/// columns, never a digest (O7(b) of
+/// `docs/proposals/mirror-revision-rule.md`: the mismatch's log line).
+fn log_mirror(outcome: &MirrorOutcome, deployment: &Deployment) {
+    let sink = match deployment.sink {
+        MirroredSink::Absent => "absent",
+        MirroredSink::Configured { .. } => "configured",
+    };
+    if outcome.created {
+        tracing::info!(
+            instance_id = %outcome.instance_id,
+            single_actor_mode = deployment.single_actor_mode,
+            sink,
+            "instance security policy row created from the deployment configuration"
+        );
+        return;
+    }
+    let changed = outcome.changed_columns();
+    if changed.is_empty() {
+        tracing::info!(
+            revision = outcome.revision,
+            "instance security policy row matches the deployment configuration"
+        );
+    } else {
+        tracing::warn!(
+            alert = "policy_mirror.changed",
+            columns = %changed.join(","),
+            single_actor_mode = deployment.single_actor_mode,
+            sink,
+            revision = outcome.revision,
+            "the deployment configuration differed from the instance security policy row; \
+             the row now mirrors it, at the same revision"
+        );
+    }
 }
 
 async fn listen(shutdown: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {

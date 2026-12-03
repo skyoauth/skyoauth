@@ -334,7 +334,77 @@ async fn foundation_catalog_pins_collation_triggers_indexes_and_search_path() {
     .unwrap();
     assert_eq!(default, None);
 
+    // The policy revision guard diffs rows with to_jsonb(), which writes SQL
+    // NULL and JSON null alike, so a json or jsonb column of the policy row
+    // must be NOT NULL or named as mirrored. None allows NULL.
+    assert!(
+        nullable_json_policy_columns(&pool).await.is_empty(),
+        "a nullable json or jsonb column on instance_security_policy"
+    );
+
     assert_functions_pin_search_path(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The columns of `instance_security_policy` of type `json` or `jsonb`, or
+/// of a domain over either, that allow `NULL`.
+async fn nullable_json_policy_columns<'c>(
+    executor: impl Executor<'c, Database = Postgres>,
+) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+         WHERE a.attrelid = to_regclass(quote_ident(current_schema()) || '.instance_security_policy')
+           AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull
+           AND (CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END)
+               IN ('json'::regtype, 'jsonb'::regtype)
+           AND NOT (t.typtype = 'd' AND t.typnotnull)
+         ORDER BY a.attnum",
+    )
+    .fetch_all(executor)
+    .await
+    .unwrap()
+}
+
+/// The catalog check above finds a nullable `json` or `jsonb` column of
+/// the policy row, and such a column is the gap it guards: in one UPDATE
+/// with a mirrored column, a change of it from SQL `NULL` to JSON `null`
+/// is not seen, so the operator-owned change keeps the revision. All in a
+/// transaction that is rolled back.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_nullable_json_policy_column_is_found_by_the_catalog_check() {
+    let (db, pool) = migrated().await;
+    run(&pool, POLICY).await;
+    let mut transaction = pool.begin().await.unwrap();
+    run(
+        &mut *transaction,
+        "CREATE DOMAIN maybe_json AS json;
+         CREATE DOMAIN some_json AS json NOT NULL;
+         ALTER TABLE instance_security_policy
+             ADD COLUMN extra jsonb,
+             ADD COLUMN required jsonb NOT NULL DEFAULT '{}',
+             ADD COLUMN via_domain maybe_json,
+             ADD COLUMN via_strict_domain some_json DEFAULT '{}',
+             ADD COLUMN note text",
+    )
+    .await;
+    assert_eq!(
+        nullable_json_policy_columns(&mut *transaction).await,
+        ["extra", "via_domain"]
+    );
+    run(
+        &mut *transaction,
+        "UPDATE instance_security_policy SET extra = 'null', single_actor_mode = true",
+    )
+    .await;
+    let row: (bool, i64) =
+        sqlx::query_as("SELECT extra IS NOT NULL, revision FROM instance_security_policy")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+    assert_eq!(row, (true, 1), "the change of extra went unversioned");
+    transaction.rollback().await.unwrap();
+    assert!(nullable_json_policy_columns(&pool).await.is_empty());
     db.drop([pool]).await;
 }
 
@@ -896,6 +966,38 @@ async fn policy_revision_versions_operator_owned_columns_only() {
     let (db, pool) = migrated().await;
     // No session setup: the default replication mode.
     assert_policy_revision_rule(&pool, "SELECT 1").await;
+    db.drop([pool]).await;
+}
+
+/// The insert path of `skyoauth_check_policy_revision()` holds in replica
+/// mode too: a row starts at revision 1.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn policy_revision_insert_starts_at_revision_1_under_replica_role() {
+    let (db, pool) = migrated().await;
+    let mut conn = pool.acquire().await.unwrap();
+    run(&mut *conn, "SET session_replication_role = replica").await;
+    assert_rejected_with_message(
+        &mut conn,
+        "SK001",
+        r"INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest, revision) VALUES ('inst_1', '\x01', 2)",
+        "instance_security_policy rows start at revision 1, not 2",
+    )
+    .await;
+    conn.close().await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    run(
+        &mut *conn,
+        r"SET session_replication_role = replica;
+          INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest, revision) VALUES ('inst_1', '\x01', 1)",
+    )
+    .await;
+    conn.close().await.unwrap();
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM instance_security_policy")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 1);
     db.drop([pool]).await;
 }
 

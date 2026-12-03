@@ -45,8 +45,8 @@
 //!
 //! Bootstrap is one event: `recovery_state.create` records the policy row
 //! too when bootstrap inserts it, so `instance_security_policy.create`,
-//! which stays in the action table for a later startup path, is not
-//! written here (provisional lead pick, 2026-11-21; identity-registry
+//! which the server's startup mirror writes when it creates the row
+//! ([`super::mirror`]), is not written here (provisional lead pick, 2026-11-21; identity-registry
 //! section 5.2 and IR-059). A distinct bootstrap action may replace the name later;
 //! that changes no stored event's hash. No `administrative_operation` row
 //! is written (inferred: bootstrap is not an operator API write and has no
@@ -73,7 +73,7 @@
 //!   check, statements after the wait, see the first's committed recovery
 //!   state: [`BootstrapError::AlreadyClosed`]. When the first rolls back,
 //!   the second's insert goes on and it bootstraps. A transaction that
-//!   commits only a policy row meanwhile, as a startup path might, is
+//!   commits only a policy row meanwhile, as the startup mirror might, is
 //!   adopted like a row found by the first lock: the same `instance_id`
 //!   bootstraps, another is [`BootstrapError::InstanceIdMismatch`].
 //! - With a policy row, the second waits for the first's row lock; when
@@ -128,21 +128,23 @@
 //! for byte; another is [`BootstrapError::InstanceIdMismatch`], which names
 //! neither value, and nothing is written.
 //!
-//! The startup path does not exist yet. A startup that creates the row
-//! before bootstrap needs an `instance_id` then, which contradicts
-//! "generated at first bootstrap" unless startup generates it and
-//! bootstrap adopts it, as here. When bootstrap inserts the row, the other
-//! columns take their defaults (`single_actor_mode` and
-//! `widening_second_approver` false, no audit sink) until the startup
-//! mirror of IR-053 exists: that mirror, not bootstrap, writes deployment
-//! configuration into the row. For the startup-path change:
+//! The server's start creates the row before any bootstrap can run on its
+//! database ([`super::mirror::sync`], S8), so it generates the
+//! `instance_id` then, with the generator of this module, and bootstrap
+//! adopts it: "generated at first bootstrap" holds in that the ID is
+//! generated once, before the first bootstrap, and never changes. When
+//! bootstrap inserts the row itself (no server has started on the
+//! database), the other columns take their defaults (`single_actor_mode`
+//! and `widening_second_approver` false, no audit sink) until the next
+//! start mirrors the deployment configuration: that mirror, not
+//! bootstrap, writes it into the row. Two consequences:
 //!
 //! - a stored `instance_id` that is not a lowercase hyphenated UUIDv7 (the
 //!   database checks only its length) equals no request that passes
 //!   validation, so bootstrap is impossible on that database and fails
-//!   closed with [`BootstrapError::InstanceIdMismatch`]; startup must
-//!   write a lowercase UUIDv7;
-//! - a startup insert that races a bootstrap on an empty database and
+//!   closed with [`BootstrapError::InstanceIdMismatch`]; the start writes
+//!   a lowercase UUIDv7 ([`InstanceIdError`] when it cannot);
+//! - a start's insert that races a bootstrap on an empty database and
 //!   commits first is adopted by that bootstrap (or is a mismatch), not a
 //!   false [`BootstrapError::AlreadyClosed`].
 //!
@@ -396,6 +398,75 @@ pub(crate) fn is_lowercase_uuid_v7(id: &str) -> bool {
         })
         && bytes[14] == b'7'
         && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+}
+
+/// Why `new_instance_id` gave no `instance_id`. `Display` is fixed text
+/// per variant; neither carries the clock's value or the operating
+/// system's error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceIdError {
+    /// The clock reads before 1970 or past the 48-bit millisecond range of
+    /// a UUIDv7 (the year 10889).
+    Clock,
+    /// The operating system's CSPRNG failed; no ID is made from another
+    /// source.
+    SourceFailed,
+}
+
+impl fmt::Display for InstanceIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Clock => "the clock is outside the range of a UUIDv7 timestamp",
+            Self::SourceFailed => "the operating system's random source failed",
+        })
+    }
+}
+
+impl std::error::Error for InstanceIdError {}
+
+/// A new `instance_id` (IR-057): a UUIDv7 in lowercase hyphenated form, the
+/// form [`is_lowercase_uuid_v7`] accepts, from `now` in whole milliseconds
+/// and 74 bits of the operating system's CSPRNG (`getrandom::fill`). The
+/// startup mirror inserts the policy row with it when there is none
+/// (`docs/proposals/mirror-revision-rule.md`, section 3); bootstrap then
+/// adopts the row.
+pub(crate) fn new_instance_id(now: SystemTime) -> Result<String, InstanceIdError> {
+    instance_id_from(now, getrandom::fill)
+}
+
+/// `new_instance_id` with the random source passed in (unit tests): the
+/// RFC 9562 layout, 48 bits of Unix milliseconds big-endian, version `7`,
+/// 12 random bits, the variant `10`, then 62 random bits. The 10 bytes
+/// `fill` writes give the random bits; the version and variant overwrite
+/// the top bits of bytes 0 and 2.
+fn instance_id_from(
+    now: SystemTime,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, InstanceIdError> {
+    let millis = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| InstanceIdError::Clock)?
+        .as_millis();
+    let millis = u64::try_from(millis)
+        .ok()
+        .filter(|millis| *millis < 1 << 48)
+        .ok_or(InstanceIdError::Clock)?;
+    let mut random = [0u8; 10];
+    fill(&mut random).map_err(|_| InstanceIdError::SourceFailed)?;
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    bytes[6] = 0x70 | (random[0] & 0x0f);
+    bytes[7] = random[1];
+    bytes[8] = 0x80 | (random[2] & 0x3f);
+    bytes[9..].copy_from_slice(&random[3..]);
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push_str(&format!("{byte:02x}"));
+    }
+    Ok(id)
 }
 
 /// Whether `value` is 1 to 2048 bytes.
@@ -668,6 +739,96 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    fn filled(byte: u8) -> impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error> {
+        move |bytes: &mut [u8]| {
+            bytes.fill(byte);
+            Ok(())
+        }
+    }
+
+    /// The generator's layout, with the clock and the random source
+    /// injected: the milliseconds big-endian first, then the version over
+    /// the top of the first random byte and the variant over the top of
+    /// the third, the rest random.
+    #[test]
+    fn a_generated_instance_id_is_a_lowercase_uuid_v7_of_the_clock() {
+        let now = UNIX_EPOCH + Duration::from_millis(0x0193_6f4e_8a2b);
+        let ones = instance_id_from(now, filled(0xff)).unwrap();
+        assert_eq!(ones, "01936f4e-8a2b-7fff-bfff-ffffffffffff");
+        let zeros = instance_id_from(now, filled(0x00)).unwrap();
+        assert_eq!(zeros, "01936f4e-8a2b-7000-8000-000000000000");
+        let counting = instance_id_from(now, |bytes: &mut [u8]| {
+            assert_eq!(bytes.len(), 10);
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                *byte = 0x10 * u8::try_from(index).unwrap() + 0x0a;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(counting, "01936f4e-8a2b-7a1a-aa3a-4a5a6a7a8a9a");
+        for id in [&ones, &zeros, &counting] {
+            assert!(is_lowercase_uuid_v7(id), "{id}");
+        }
+        // Sub-millisecond time is dropped; the epoch and the last
+        // millisecond of the 48-bit range are valid.
+        assert_eq!(
+            instance_id_from(now + Duration::from_micros(999), filled(0)).unwrap(),
+            zeros
+        );
+        assert_eq!(
+            instance_id_from(UNIX_EPOCH, filled(0)).unwrap(),
+            "00000000-0000-7000-8000-000000000000"
+        );
+        let last = UNIX_EPOCH + Duration::from_millis((1 << 48) - 1);
+        assert_eq!(
+            instance_id_from(last, filled(0xff)).unwrap(),
+            "ffffffff-ffff-7fff-bfff-ffffffffffff"
+        );
+    }
+
+    /// IDs of later milliseconds sort after earlier ones, whatever their
+    /// random bits; the production source gives distinct IDs.
+    #[test]
+    fn instance_ids_follow_the_clock_in_milliseconds() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        let earlier = instance_id_from(now, filled(0xff)).unwrap();
+        let later = instance_id_from(now + Duration::from_millis(1), filled(0x00)).unwrap();
+        assert!(earlier < later, "{earlier} {later}");
+        let first = new_instance_id(now).unwrap();
+        let second = new_instance_id(now).unwrap();
+        assert!(is_lowercase_uuid_v7(&first), "{first}");
+        assert_ne!(first, second);
+        assert_eq!(first[..13], second[..13]);
+        assert_eq!(&first[..13], &earlier[..13]);
+    }
+
+    /// A clock before 1970 or past the 48-bit range, or a failed random
+    /// source, gives no ID; the error text carries no value.
+    #[test]
+    fn no_instance_id_without_a_clock_in_range_or_a_random_source() {
+        assert_eq!(
+            instance_id_from(UNIX_EPOCH - Duration::from_millis(1), filled(0)),
+            Err(InstanceIdError::Clock)
+        );
+        assert_eq!(
+            instance_id_from(UNIX_EPOCH + Duration::from_millis(1 << 48), filled(0)),
+            Err(InstanceIdError::Clock)
+        );
+        let failing = |_: &mut [u8]| Err(getrandom::Error::UNEXPECTED);
+        assert_eq!(
+            instance_id_from(UNIX_EPOCH, failing),
+            Err(InstanceIdError::SourceFailed)
+        );
+        assert_eq!(
+            InstanceIdError::Clock.to_string(),
+            "the clock is outside the range of a UUIDv7 timestamp"
+        );
+        assert_eq!(
+            InstanceIdError::SourceFailed.to_string(),
+            "the operating system's random source failed"
+        );
     }
 
     #[test]

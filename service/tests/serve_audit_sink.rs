@@ -16,8 +16,11 @@
 //! `tests/conformance/fixtures/_tls/tls.test-key.json`, read at run time
 //! (the library's misbehaving acceptor is a unit-test module). The server
 //! runs with the real clock, at which every good certificate of the set
-//! is valid (2026-01-01 to 2126-01-01). The policy row's sink digest is
-//! seeded by SQL, as S8's mirror will write it.
+//! is valid (2026-01-01 to 2126-01-01). The server's startup mirror (S8 of
+//! `docs/proposals/mirror-revision-rule.md`) writes the policy row's sink
+//! digest before the listener binds, and the forwarder records its
+//! validation result in the row; a test that needs another row seeds it by
+//! SQL before the start.
 //!
 //! The tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE` (see
 //! `common/mod.rs`); each creates and drops its own database and roles.
@@ -227,17 +230,40 @@ fn digest(vars: &[(&'static str, OsString)]) -> [u8; 32] {
     .digest()
 }
 
-/// The policy row with `digest` as its sink digest, as S8's mirror will
-/// write it.
-async fn seed_digest(pool: &PgPool, digest: [u8; 32]) {
+/// A policy row from an earlier start: `digest` as its sink digest,
+/// validated a minute ago.
+async fn seed_validated(pool: &PgPool, digest: [u8; 32]) {
     sqlx::query(
-        "INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) \
-         VALUES ('inst_1', $1)",
+        "INSERT INTO instance_security_policy \
+         (instance_id, audit_sink_config_digest, audit_sink_validated_at) \
+         VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', $1, now() - interval '1 minute')",
     )
     .bind(digest.to_vec())
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// The policy row's sink digest and whether it holds a validation time.
+async fn policy_sink(pool: &PgPool) -> (Option<Vec<u8>>, bool) {
+    sqlx::query_as(
+        "SELECT audit_sink_config_digest, audit_sink_validated_at IS NOT NULL \
+         FROM instance_security_policy",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The actions of the policy row's events, in sequence order.
+async fn policy_events(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT action FROM audit_event WHERE action LIKE 'instance_security_policy.%' \
+         ORDER BY sequence",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 /// Appends an event through the chain's own writer.
@@ -404,7 +430,10 @@ async fn eventually<F: Future<Output = bool>>(deadline: Duration, mut check: imp
 
 /// The server forwards the committed events to a configured sink that
 /// validates, keeps serving, and at SIGTERM stops the forwarder, which
-/// releases its cursor lease before the pool closes; the exit is 0.
+/// releases its cursor lease before the pool closes; the exit is 0. The
+/// startup mirror created the policy row with the sink's digest (event 3),
+/// and the validation's pass wrote its time there (event 4), before the
+/// first batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_configured_sink_receives_the_events_and_the_lease_is_released_at_sigterm() {
@@ -413,7 +442,6 @@ async fn a_configured_sink_receives_the_events_and_the_lease_is_released_at_sigt
     let sink = Sink::start(&fixture).await;
     let ca = CaFile::new(&fixture.certificate("server_ca"));
     let vars = sink_vars(&sink.address.to_string(), &ca);
-    seed_digest(&runtime.pool, digest(&vars)).await;
     append(&runtime.pool, "aud_1").await;
     append(&runtime.pool, "aud_2").await;
 
@@ -427,17 +455,28 @@ async fn a_configured_sink_receives_the_events_and_the_lease_is_released_at_sigt
         "{logs}"
     );
     eventually(Duration::from_secs(30), || async {
-        cursor(&runtime.pool).await.0 == 2
+        cursor(&runtime.pool).await.0 == 4
     })
     .await;
-    assert_eq!(sink.sequences(), [1, 2]);
+    assert_eq!(sink.sequences(), [1, 2, 3, 4]);
+    assert_eq!(
+        policy_sink(&runtime.pool).await,
+        (Some(digest(&vars).to_vec()), true)
+    );
+    assert_eq!(
+        policy_events(&runtime.pool).await,
+        [
+            "instance_security_policy.create",
+            "instance_security_policy.change_sink"
+        ]
+    );
     // An event appended while the server runs goes too.
     append(&runtime.pool, "aud_3").await;
     eventually(Duration::from_secs(30), || async {
-        cursor(&runtime.pool).await.0 == 3
+        cursor(&runtime.pool).await.0 == 5
     })
     .await;
-    assert_eq!(sink.sequences(), [1, 2, 3]);
+    assert_eq!(sink.sequences(), [1, 2, 3, 4, 5]);
     assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
     assert!(cursor(&runtime.pool).await.1, "the lease is held");
 
@@ -447,21 +486,107 @@ async fn a_configured_sink_receives_the_events_and_the_lease_is_released_at_sigt
     assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(
         cursor(&runtime.pool).await,
-        (3, false),
+        (5, false),
         "the lease is released"
     );
     let logs = server.logs();
     assert!(logs.contains("audit sink validated; forwarding"), "{logs}");
+    assert!(
+        logs.contains("the validation time is recorded in the policy row"),
+        "{logs}"
+    );
     assert!(!logs.contains("audit_sink.validate_failed"), "{logs}");
+    assert!(!logs.contains("audit_sink.not_mirrored"), "{logs}");
+    assert!(!logs.contains("audit_sink.digest_mismatch"), "{logs}");
+    assert!(!logs.contains("audit_sink.store_failed"), "{logs}");
     assert!(!logs.contains("audit_sink.stop_timeout"), "{logs}");
     assert!(!logs.contains(&sink.address.to_string()), "{logs}");
+    runtime.drop().await;
+}
+
+/// At SIGTERM the server waits for the forwarder before it closes the
+/// pool, so the lease release gets a connection even when it must wait for
+/// one. With a pool of one connection, the forwarder's lease renewal holds
+/// that connection while it waits for a cursor lock this test holds; the
+/// stop signal drops the cycle, whose connection returns to the pool only
+/// once its statement ends, which is when the test lets the lock go. The
+/// release waits for it, then releases the lease. Were the pool closed
+/// before the task ended, the release's wait would fail (the pool is
+/// closed) and the lease would stay held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_server_closes_the_pool_only_after_the_forwarder_released_its_lease() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let sink = Sink::start(&fixture).await;
+    let ca = CaFile::new(&fixture.certificate("server_ca"));
+    let vars = sink_vars(&sink.address.to_string(), &ca);
+    append(&runtime.pool, "aud_1").await;
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .envs(vars.iter().cloned())
+        .env("SKYOAUTH_DATABASE_MAX_CONNECTIONS", "1");
+    let mut server = Running::spawn(command);
+    server.address();
+    // `aud_1`, the mirror's `create` and the validation's `change_sink`.
+    eventually(Duration::from_secs(30), || async {
+        cursor(&runtime.pool).await == (3, true)
+    })
+    .await;
+
+    // The cursor row locked; the next lease renewal (2 seconds apart) waits
+    // for it on the server's only connection. Its lock wait is bounded at 5
+    // seconds, so the lock is held well under that once it waits.
+    let mut holder = runtime.pool.acquire().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN; SELECT one FROM audit_sink_cursor FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    eventually(Duration::from_secs(10), || async {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder_pid)
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    server.sigterm();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+
+    let (code, took) = server.exit_within(Duration::from_secs(30));
+    let logs = server.logs();
+    assert_eq!(code, Some(0), "{logs}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(
+        cursor(&runtime.pool).await,
+        (3, false),
+        "the lease is released: {logs}"
+    );
+    assert!(!logs.contains("audit_sink.store_failed"), "{logs}");
+    assert!(!logs.contains("audit_sink.release_timeout"), "{logs}");
+    assert!(!logs.contains("audit_sink.stop_timeout"), "{logs}");
     runtime.drop().await;
 }
 
 /// A sink whose certificate the CA file does not sign: the validation
 /// fails (`certificate_untrusted`), which alerts and is retried, nothing
 /// is forwarded although the policy row holds the digest, and the server
-/// serves; SIGTERM stops it at once.
+/// serves; SIGTERM stops it at once. The row held a validation time of an
+/// earlier start for the same digest: the first failure clears it, with
+/// one `change_sink` event and the `audit_sink.validation_cleared` alert;
+/// the retries write nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_sink_that_fails_validation_alerts_forwards_nothing_and_the_server_serves() {
@@ -470,13 +595,20 @@ async fn a_sink_that_fails_validation_alerts_forwards_nothing_and_the_server_ser
     let sink = Sink::start(&fixture).await;
     let ca = CaFile::new(&fixture.certificate("unrelated_ca"));
     let vars = sink_vars(&sink.address.to_string(), &ca);
-    seed_digest(&runtime.pool, digest(&vars)).await;
+    seed_validated(&runtime.pool, digest(&vars)).await;
     append(&runtime.pool, "aud_1").await;
 
     let mut command = server_command(Some(&runtime.url));
     command.envs(vars.iter().cloned());
     let mut server = Running::spawn(command);
     let address = server.address();
+    // The mirror leaves an unchanged digest and its time as they are (the
+    // first failure, which may already have run, clears the time).
+    let logs = server.logs();
+    assert!(
+        logs.contains("instance security policy row matches the deployment configuration"),
+        "{logs}"
+    );
     server.wait_for(
         "alert=\"audit_sink.validate_failed\" step=\"certificate_untrusted\" \
          consecutive_failures=1",
@@ -488,12 +620,26 @@ async fn a_sink_that_fails_validation_alerts_forwards_nothing_and_the_server_ser
     assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
     assert_eq!(cursor(&runtime.pool).await, (0, false));
     assert!(sink.sequences().is_empty());
+    assert_eq!(
+        policy_sink(&runtime.pool).await,
+        (Some(digest(&vars).to_vec()), false)
+    );
+    assert_eq!(
+        policy_events(&runtime.pool).await,
+        ["instance_security_policy.change_sink"]
+    );
 
     server.sigterm();
     let (code, took) = server.exit_within(Duration::from_secs(30));
     assert_eq!(code, Some(0), "{}", server.logs());
     assert!(took < Duration::from_secs(5), "{took:?}");
     let logs = server.logs();
+    let cleared: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("alert=\"audit_sink.validation_cleared\""))
+        .collect();
+    assert_eq!(cleared.len(), 1, "{logs}");
+    assert!(cleared[0].contains(" WARN "), "{logs}");
     assert!(!logs.contains("audit sink validated"), "{logs}");
     assert!(!logs.contains(&sink.address.to_string()), "{logs}");
     runtime.drop().await;
@@ -638,5 +784,106 @@ async fn without_a_sink_the_server_logs_one_line_and_serves() {
         "{logs}"
     );
     assert!(!logs.contains("WARN") && !logs.contains("ERROR"), "{logs}");
+    runtime.drop().await;
+}
+
+/// Another replica's start (here, SQL) writes another sink digest into the
+/// policy row while the server forwards: the forwarder's next cycle finds
+/// the row's digest is not its configuration's, alerts with
+/// `audit_sink.digest_mismatch` and forwards nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn another_replicas_digest_in_the_row_stops_the_forwarding() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let sink = Sink::start(&fixture).await;
+    let ca = CaFile::new(&fixture.certificate("server_ca"));
+    let vars = sink_vars(&sink.address.to_string(), &ca);
+    append(&runtime.pool, "aud_1").await;
+
+    let mut command = server_command(Some(&runtime.url));
+    command.envs(vars.iter().cloned());
+    let mut server = Running::spawn(command);
+    server.address();
+    eventually(Duration::from_secs(30), || async {
+        cursor(&runtime.pool).await.0 == 3
+    })
+    .await;
+    // As the other replica's mirror writes it: the new digest, no time.
+    sqlx::query(
+        "UPDATE instance_security_policy \
+         SET audit_sink_config_digest = $1, audit_sink_validated_at = NULL",
+    )
+    .bind([0x5a_u8; 32].to_vec())
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+    append(&runtime.pool, "aud_2").await;
+    let logs = server.wait_for(
+        "alert=\"audit_sink.digest_mismatch\"",
+        Duration::from_secs(30),
+    );
+    assert!(logs.contains(" ERROR "), "{logs}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(cursor(&runtime.pool).await.0, 3);
+    assert_eq!(sink.sequences(), [1, 2, 3]);
+
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    assert_eq!(code, Some(0), "{}", server.logs());
+    runtime.drop().await;
+}
+
+/// A sink configuration the server cannot build mirrors as no sink: a row
+/// that held a digest and its validation time from an earlier start is
+/// cleared to no digest and no time, at the same revision, with one
+/// `change_sink` event and one WARN naming both columns; the server serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_unbuildable_sink_configuration_mirrors_as_no_sink() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let sink = Sink::start(&fixture).await;
+    let ca = CaFile::new(&fixture.certificate("server_ca"));
+    let vars = sink_vars(&sink.address.to_string(), &ca);
+    seed_validated(&runtime.pool, digest(&vars)).await;
+
+    let mut command = server_command(Some(&runtime.url));
+    // The endpoint without its CA file.
+    command.env(ENDPOINT_VAR, sink.address.to_string());
+    let mut server = Running::spawn(command);
+    let address = server.address();
+    assert_eq!(policy_sink(&runtime.pool).await, (None, false));
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM instance_security_policy")
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(
+        policy_events(&runtime.pool).await,
+        ["instance_security_policy.change_sink"]
+    );
+    assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
+
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    let logs = server.logs();
+    assert_eq!(code, Some(0), "{logs}");
+    let changed: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("alert=\"policy_mirror.changed\""))
+        .collect();
+    assert_eq!(changed.len(), 1, "{logs}");
+    assert!(changed[0].contains(" WARN "), "{logs}");
+    assert!(
+        changed[0].contains("columns=audit_sink_config_digest,audit_sink_validated_at"),
+        "{logs}"
+    );
+    assert!(changed[0].contains("sink=\"absent\""), "{logs}");
+    assert!(
+        logs.contains("alert=\"audit_sink.config_invalid\""),
+        "{logs}"
+    );
+    assert!(!logs.contains(&sink.address.to_string()), "{logs}");
     runtime.drop().await;
 }
