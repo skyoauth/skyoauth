@@ -167,7 +167,10 @@ jobs:
           fi
           node scripts/demo/render.mjs --milestone "${milestones[@]}" --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"
 
+      # Runs whatever rendered (a failed render still publishes the others,
+      # §6.10); never continue-on-error, since the upload depends on it.
       - name: Verify the checksums
+        id: verify
         if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}/demo
         run: sha256sum --strict -c SHA256SUMS
@@ -178,9 +181,12 @@ jobs:
       # files directly in the output directory (the chapters VTT under
       # *.vtt, the manifest copies as *.milestone.json), never the
       # .staging-XXXXXX directory a killed render leaves there, so a
-      # downloaded demo-videos-N passes sha256sum -c.
+      # downloaded demo-videos-N passes sha256sum -c. Only after a passing
+      # check: !cancelled() keeps the upload after a failed render or e2e
+      # test (what rendered and verified is still uploaded), and the
+      # outcome gate skips it when the check failed or did not run.
       - name: Upload the videos
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: demo-videos-${{ github.run_attempt }}

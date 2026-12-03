@@ -745,12 +745,11 @@ plays 28 s and would add 3.
   stopped: a signal during the encode leaves ffmpeg running to the end of
   the encode, writing into the staging directory (checked in PR 4: ffmpeg
   lived on 3.7 s after a SIGTERM and 5.9 s after a SIGKILL of the render,
-  and left its mp4 there); a kill during the playback leaves Chromium and
-  the Playwright recorder running for a while, about 15 to 20 s as
-  observed on `main` (in a check in PR 4 they were gone within 0.2 s
-  of a SIGINT or SIGTERM, which Playwright's own handlers answer by closing
-  the browser, and within 2 s of a SIGKILL). A leftover staging directory
-  does no harm to a later render: the pre-check looks only at its own
+  and left its mp4 there); a kill during the playback can leave Chromium
+  and the Playwright recorder running: an earlier review run on `main` saw about 15–20 s; two later checks
+  did not reproduce it (≤0.2 s after SIGINT or SIGTERM, ≤2 s after
+  SIGKILL); how long they outlive a kill is not bounded here. A leftover
+  staging directory does no harm to a later render: the pre-check looks only at its own
   output names and `SHA256SUMS` (a pure test renders next to a leftover
   one), and `demo.yml`'s upload globs (`$RUNNER_TEMP/demo/*.mp4`, `*.vtt`,
   `*.transcript.jsonl`, `*.milestone.json` and `SHA256SUMS`) match only
@@ -827,28 +826,44 @@ after the encode and fails otherwise (6.5, "As built").
   `Demo walk-through at commit <sha>`). "Render the milestones" passes
   `milestones=(tests/demo/golden/*/)`, under the same `shopt`, to
   `render.mjs --milestone`, and with no directory says so and renders
-  nothing. The render, verify and upload steps run `if: ${{ !cancelled()
-  }}`; the upload adds `*.milestone.json`.
+  nothing. The render and verify steps run `if: ${{ !cancelled() }}`; the
+  verify step has `id: verify` and no `continue-on-error`, and the upload
+  runs `if: ${{ !cancelled() && steps.verify.outcome == 'success' }}`, so
+  an artifact is uploaded only after a passing `sha256sum --strict -c`
+  (`!cancelled()` keeps it after a failed render or e2e test, whose
+  verified outputs are still uploaded); the upload adds `*.milestone.json`.
+- **The release job must take videos only from a successful run** (or
+  verify `SHA256SUMS` itself): a `demo.yml` run that is red because one
+  milestone failed still uploads the milestones that rendered and passed
+  the checksum check, and the run's own result is the only sign that
+  something is missing.
 - `workflows.test.mjs` pins, each with mutants it must catch: the
   `check-milestone` step's shape, glob, keys, stray-file failure and exact
   command; in `demo.yml` the checkout and the commit step exactly, no `${{
   }}` inside any script, no `defaults:`, `render.mjs` only in the two render
   steps, each in one shape (`if: ${{ !cancelled() }}`, `shell: bash`, only
   `DEMO_KEEP_RAW` in `env:`, a `run: |` block: no `working-directory`,
-  folded block or other shell), with one exact command, no `cd`, `pushd` or
-  `popd`, and positive allow-lists on its variables (`milestones` is only
-  ever the one glob and its expansions, so `--milestone` names only
+  folded block or other shell), with one exact whole command (nothing
+  chained to it: no `|| true`, `; true` or trailing `&`), no `cd`, `pushd`
+  or `popd`, and positive allow-lists on its variables (`milestones` is
+  only ever the one glob and its expansions, so `--milestone` names only
   `tests/demo/golden/*/`); `scripts/demo/sample` named nowhere in
-  `demo.yml` but as the sample transcript; the upload globs exactly; and the
-  timeout of 6.5.
+  `demo.yml` but as the sample transcript; the verify step exactly and the
+  upload gated on its outcome; the upload globs exactly; the triggers with
+  nothing under or after `workflow_dispatch:`; the actions at any major tag
+  (`@v<N>`, so a Dependabot bump passes; `@main` or a SHA fails); and the
+  timeout of 6.5, computed when the test runs, so a golden directory that
+  cannot be timed fails those tests, not the whole file.
 - **A milestone PR** adds `tests/demo/golden/<m>/` (its `milestone.json`
   and one golden file per journey, 6.2) and raises `demo.yml`'s
   `timeout-minutes` to the value `workflows.test.mjs` names; no other
   workflow line changes.
 - Not pinned: a write into `tests/demo/golden/` by another step at run
-  time (only naming `scripts/demo/sample` in `demo.yml` is refused), an
-  environment set through `$GITHUB_ENV` (such as `BASH_ENV`), and anything
-  hidden behind `eval` or an indirect expansion.
+  time (only naming `scripts/demo/sample` in `demo.yml` is refused); an
+  environment set where the render steps' `env:` pin does not reach:
+  `BASH_ENV` (or another variable bash reads) one level up, in the job's or
+  the workflow's `env:`, or through `$GITHUB_ENV`; and anything hidden
+  behind `eval` or an indirect expansion.
 
 **6.8 Size and retention.** Measured on the sample (23.2 s, mostly a still
 terminal): 518 kB, about 180 kbit/s or 1.3 MB a minute. A five-minute
@@ -979,10 +994,25 @@ Cost: recording is real time, about five minutes per milestone plus setup.
 - Recorded: D6 and the key algorithm set (S7) are recorded in tasks §13 (#195); D3 is the widening rule there. Not yet in the repository: the `secret_namespace` generator ruling (the IR-034 interim rule itself is in the repository, `service/src/admin/mod.rs`, lead decision 2026-11-24). Also not found: the slice names S3b to S10b beyond the splits tasks §13 states, and the slices C2 (#191), C3 (#192) and C4. This text depends on these being recorded in tasks §13.
 - The 90-day cap of `retention-days` on public repositories is from memory, not read.
 - The CI wiring of PR 4 (6.7, "As built") was run locally step by step,
-  with bash as the runner calls it, not on GitHub: not run there are the
-  checkout of `github.event.pull_request.head.sha` (also from a fork),
-  the `!cancelled()` conditions, the upload action's glob matching (only
-  bash globs were checked) and the job's timeout.
+  with bash as the runner calls it. #243's runs at `48ff336` (`demo.yml`
+  run 47036795545, `ci.yml` run 47036795518, both green; logs read with
+  `gh api`) verified on GitHub: the checkout of the pull request's head
+  from the same repository (`git checkout --force 48ff336...`, and the
+  opening caption naming `48ff33651fb2`); the upload with
+  `*.milestone.json` matching nothing (4 files uploaded, since
+  `if-no-files-found: error` is satisfied by the other globs); ffmpeg
+  `6.1.1-3ubuntu5` on the runner; and `check-milestone` over the sample
+  alone (0 golden directories). Not verified there: the checkout from a
+  fork; the `!cancelled()` paths after a failed step; the upload's gate on
+  the verify outcome (added after that run); a golden milestone's render
+  on the runner; and the job's timeout.
+- Version skew on a `pull_request` run: the workflow file is read from the
+  merge commit, but the scripts come from the head checkout. A pull request
+  behind `main` therefore runs the merged `demo.yml` (with `main`'s
+  changes to it) against its own, older `scripts/demo`; a workflow change
+  on `main` that needs a script change fails such a pull request's demo
+  run until it merges `main`. `ci.yml` checks out the merge commit, so it
+  has no such skew.
 - Whether each journey needs exactly the slices listed was not checked slice
   by slice beyond the above.
 - The "demoable now" tables list what the repository has at `a6a75e5` as read;

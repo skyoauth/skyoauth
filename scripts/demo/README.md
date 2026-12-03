@@ -614,10 +614,10 @@ published one (its id is `M1a`, but it is invented).
   child processes stopped: a signal during the encode leaves ffmpeg
   running to the end of the encode, writing into the staging directory
   (checked: 3.7 s on after a SIGTERM, 5.9 s after a SIGKILL); a kill during
-  the playback leaves Chromium and the Playwright recorder running for a
-  while, about 15 to 20 s as observed on `main` (in a later check they were
-  gone within 0.2 s of a SIGINT or SIGTERM, which Playwright's own handlers
-  answer by closing the browser, and within 2 s of a SIGKILL). A leftover
+  the playback can leave Chromium and the Playwright recorder running:
+  an earlier review run on `main` saw about 15–20 s; two later checks
+  did not reproduce it (≤0.2 s after SIGINT or SIGTERM, ≤2 s after
+  SIGKILL); how long they outlive a kill is not bounded here. A leftover
   staging directory is ignored: the pre-check looks only at the render's
   own output names and `SHA256SUMS`, and `demo.yml`'s upload globs
   (`*.mp4`, `*.vtt`, `*.transcript.jsonl`, `*.milestone.json`,
@@ -662,10 +662,14 @@ published one (its id is `M1a`, but it is invented).
   !cancelled() }}`): "Render the sample" (the sample transcript, with
   `--commit`), "Render the milestones" (`render.mjs --milestone` over
   `tests/demo/golden/*/` only, never `scripts/demo/sample/`; nothing to do
-  with no golden directory), the `sha256sum --strict -c` check and the
-  upload of `*.mp4`, `*.vtt` (the chapters VTT included),
-  `*.transcript.jsonl`, `*.milestone.json` and `SHA256SUMS` as
-  `demo-videos-N`. `workflows.test.mjs` pins all of this, with a mutant
+  with no golden directory) and the `sha256sum --strict -c` check; then,
+  only when that check passed (`if: ${{ !cancelled() &&
+  steps.verify.outcome == 'success' }}`), the upload of `*.mp4`, `*.vtt`
+  (the chapters VTT included), `*.transcript.jsonl`, `*.milestone.json`
+  and `SHA256SUMS` as `demo-videos-N`. A run that is red because one
+  milestone failed still uploads the others, so whatever publishes them
+  (the release job, section 5 of the proposal) takes them only from a
+  successful run. `workflows.test.mjs` pins all of this, with a mutant
   for each rule (section 6.7 of the proposal lists the pins).
 - **The timeout.** The render job's `timeout-minutes` is 15 (setup, the
   e2e test and the sample transcript's render) plus, for each golden

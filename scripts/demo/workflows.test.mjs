@@ -16,15 +16,17 @@
 // caption names, from the approved expression only; the check and the
 // renders against the committed test keys, each render step in one approved
 // shape (`if: ${{ !cancelled() }}`, `shell: bash`, DEMO_KEEP_RAW only, a
-// `run: |` block, no `cd`) running one approved command; the milestones
+// `run: |` block, no `cd`) running one approved whole command, with
+// nothing chained to it; the milestones
 // rendered only from tests/demo/golden/*/ (a positive allow-list), never
 // the sample milestone (scripts/demo/sample/m1a: invented, but its id is
 // M1a, so a render would publish an invented m1a.mp4; proposal 6.7); the
-// checksum verification and the video upload `if: ${{ !cancelled() }}`,
-// with the approved globs; a raw-recording upload only on failure (its own
-// artifact name, 3 days, no error when empty); the job's timeout-minutes
-// from the 6.5 rule over the committed golden milestones; and it is not
-// wired into ci.yml.
+// checksum verification `if: ${{ !cancelled() }}` (never
+// continue-on-error) and the video upload only after it passed, with the
+// approved globs; a raw-recording upload only on failure (its own
+// artifact name, 3 days, no error when empty); actions at any major tag
+// (`@v<N>`); the job's timeout-minutes from the 6.5 rule over the
+// committed golden milestones; and it is not wired into ci.yml.
 //
 // The workflows are read as text with strict line patterns (the layout
 // ci.yml uses: two-space indents, block lists), not with a YAML library;
@@ -113,12 +115,14 @@ export function runScript(step) {
 // pins compare.
 const words = (command) => command.trim().split(/\s+/).join(' ');
 
-// The simple commands of `script` that match `re`: there is at least one,
-// and each is exactly `approved` (word for word, so no argument can be added,
-// dropped, moved or replaced).
+// The whole commands of `script` (commands(): continuation lines joined, a
+// trailing comment dropped) that match `re`: there is at least one, and
+// each is exactly `approved`, word for word. So no argument can be added,
+// dropped, moved or replaced, and nothing can be chained to it (`|| true`,
+// a trailing `&`, `; true`) to hide its failure or detach it.
 function onlyCommand(script, re, approved) {
   const found = commands(script.split('\n'))
-    .flatMap(simpleCommands)
+    .map((c) => c.replace(/(^|\s)#.*$/, ''))
     .filter((c) => re.test(c));
   return found.length > 0 && found.every((c) => words(c) === approved);
 }
@@ -158,7 +162,10 @@ const COMMIT_READ = 'commit=$(<"$RUNNER_TEMP/demo-commit")';
 // caption take it from this one expression, through `with:` and `env:`,
 // never spliced into a script.
 export const COMMIT_EXPRESSION = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}";
-const CHECKOUT_STEP = ['      - uses: actions/checkout@v7', '        with:', `          ref: ${COMMIT_EXPRESSION}`, '          persist-credentials: false', ''].join('\n');
+// Actions are pinned by major tag (`@v7`), as in ci.yml: any `@v<N>` is
+// accepted, so a Dependabot bump passes, and nothing else (`@main`, a SHA).
+const majorTag = (text) => text.replace(/^( *(?:- )?uses: actions\/[a-z-]+)@v[0-9]+$/gm, '$1@v<N>');
+const CHECKOUT_STEP = ['      - uses: actions/checkout@v<N>', '        with:', `          ref: ${COMMIT_EXPRESSION}`, '          persist-credentials: false', ''].join('\n');
 const COMMIT_STEP = [
   '      - name: Name the rendered commit',
   '        shell: bash',
@@ -177,6 +184,14 @@ const COMMIT_STEP = [
   '          fi',
   `          printf '%s' "$commit" > "$RUNNER_TEMP/demo-commit"`,
   '          echo "The opening caption names commit $commit"',
+  '',
+].join('\n');
+const VERIFY_STEP = [
+  '      - name: Verify the checksums',
+  '        id: verify',
+  '        if: ${{ !cancelled() }}',
+  '        working-directory: ${{ runner.temp }}/demo',
+  '        run: sha256sum --strict -c SHA256SUMS',
   '',
 ].join('\n');
 const UPLOAD_PATHS = ['*.mp4', '*.vtt', '*.transcript.jsonl', '*.milestone.json', 'SHA256SUMS'].map((g) => `            \${{ runner.temp }}/demo/${g}`).join('\n');
@@ -305,7 +320,7 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
     const body = m[3].split('\n').filter(Boolean).map((l) => l.trim());
     if (m[2].trim() !== '' || body.length !== 1 || body[0] !== 'contents: read') out.push(`demo.yml has a permissions block other than contents: read: ${JSON.stringify(m[0])}`);
   }
-  if (!/^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {4}paths:\n {6}- scripts\/demo\/\*\*\n {6}- tests\/demo\/\*\*\n {6}- \.github\/workflows\/demo\.yml\n {2}workflow_dispatch:\n/m.test(`${text}\n`)) {
+  if (!/^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {4}paths:\n {6}- scripts\/demo\/\*\*\n {6}- tests\/demo\/\*\*\n {6}- \.github\/workflows\/demo\.yml\n {2}workflow_dispatch:\n(?! )/m.test(`${text}\n`)) {
     out.push('demo.yml triggers are not push to main, pull_request on its paths and workflow_dispatch');
   }
   const all = jobs(text);
@@ -361,8 +376,8 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   // merge commit (proposal 6.4), without persisted credentials: one
   // checkout, exactly the approved step.
   const checkouts = steps.filter((st) => /actions\/checkout/.test(st));
-  if (checkouts.length !== 1 || checkouts[0].trimEnd() !== CHECKOUT_STEP.trimEnd()) {
-    out.push(`demo.yml does not check out exactly the commit it names, once (actions/checkout@v7 with ref: ${COMMIT_EXPRESSION} and persist-credentials: false)`);
+  if (checkouts.length !== 1 || majorTag(checkouts[0].trimEnd()) !== CHECKOUT_STEP.trimEnd()) {
+    out.push(`demo.yml does not check out exactly the commit it names, once (actions/checkout@v<N> with ref: ${COMMIT_EXPRESSION} and persist-credentials: false)`);
   }
   // The commit the opening caption names: exactly the approved step
   // (COMMIT_EXPRESSION through env, the checkout compared with it, the
@@ -412,21 +427,25 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
     }
   }
   if (!/^ {8}env:\n {10}DEMO_KEEP_RAW: \$\{\{ runner\.temp \}\}\/demo-raw$/m.test(step('End-to-end test of the renderer'))) out.push('demo.yml step "End-to-end test of the renderer" does not set DEMO_KEEP_RAW');
-  // Verify and upload whatever rendered, whether or not the e2e test or a
-  // render failed (6.7).
-  for (const name of ['Verify the checksums', 'Upload the videos']) {
-    if (!/^ {8}if: \$\{\{ !cancelled\(\) \}\}$/m.test(step(name))) out.push(`demo.yml step "${name}" does not run if: \${{ !cancelled() }}`);
+  // Verify whatever rendered, whether or not the e2e test or a render
+  // failed (6.7), and upload only after that check passed: the Verify step
+  // exactly (its id, !cancelled(), in the output directory, never
+  // continue-on-error), and the upload gated on its outcome.
+  const verify = step('Verify the checksums');
+  if (/^ {8}continue-on-error:/m.test(verify)) out.push('demo.yml step "Verify the checksums" continues on error: a failed check would not stop the upload');
+  if (verify.trimEnd() !== VERIFY_STEP.trimEnd()) out.push('demo.yml does not verify SHA256SUMS exactly as approved (id: verify, if: ${{ !cancelled() }}, in the output directory)');
+  if (!/^ {8}if: \$\{\{ !cancelled\(\) && steps\.verify\.outcome == 'success' \}\}$/m.test(step('Upload the videos'))) {
+    out.push("demo.yml step \"Upload the videos\" does not run only after a passing checksum check (if: ${{ !cancelled() && steps.verify.outcome == 'success' }})");
   }
-  if (!/^ {8}working-directory: \$\{\{ runner\.temp \}\}\/demo\n {8}run: sha256sum --strict -c SHA256SUMS$/m.test(step('Verify the checksums'))) out.push('demo.yml does not verify SHA256SUMS in the output directory');
   // The upload: the files directly in the output directory (never the
   // .staging-XXXXXX directory of a killed render), the milestone manifest
   // copies included; the chapters VTT is under *.vtt.
   const paths = /^ {10}path: \|\n((?: {12}.*\n)*)/m.exec(`${step('Upload the videos')}\n`)?.[1] ?? '';
   if (paths.trimEnd() !== UPLOAD_PATHS) out.push('demo.yml does not upload exactly *.mp4, *.vtt, *.transcript.jsonl, *.milestone.json and SHA256SUMS of the output directory');
   const raw = step('Upload the raw recordings of failed renders');
+  if (!/^ {8}uses: actions\/upload-artifact@v[0-9]+$/m.test(raw)) out.push('demo.yml does not upload the raw recordings with actions/upload-artifact@v<N>');
   const rawExpected = [
     /^ {8}if: failure\(\)$/m,
-    /^ {8}uses: actions\/upload-artifact@v7$/m,
     /^ {10}name: demo-raw-recordings-\$\{\{ github\.run_attempt \}\}$/m,
     /^ {10}path: \$\{\{ runner\.temp \}\}\/demo-raw$/m,
     /^ {10}retention-days: 3$/m,
@@ -521,6 +540,8 @@ describe('the wiring checks catch their mutants', () => {
     ['milestone check without the goldens', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' scripts/demo/sample/m1a'), /does not run exactly/],
     ['milestone check without the keys', inCiStep('check-milestone "${secret_files[@]}" ', 'check-milestone '), /does not run exactly/],
     ['milestone check keys after &&', inCiStep('check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"', 'check-milestone scripts/demo/sample/m1a "${milestones[@]}" && echo "${secret_files[@]}"'), /does not run exactly/],
+    ['milestone check failure hidden', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"\n', ' scripts/demo/sample/m1a "${milestones[@]}" || true\n'), /does not run exactly/],
+    ['milestone check in the background', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"\n', ' scripts/demo/sample/m1a "${milestones[@]}" &\n'), /does not run exactly/],
     ['milestone check with an extra argument', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' scripts/demo/sample/m1a "${milestones[@]}" --secret-env HOME'), /does not run exactly/],
     ['a second milestone check, without keys', inCiStep('          node scripts/demo/transcript.mjs check-milestone', '          node scripts/demo/transcript.mjs check-milestone scripts/demo/sample/m1a\n          node scripts/demo/transcript.mjs check-milestone'), /does not run exactly/],
     ['milestone check with no keys listed', inCiStep("-name '*.test-key.json'", "-name '*.nothing'"), /"Check the milestones" .* every \*\.test-key\.json/],
@@ -541,6 +562,8 @@ describe('the wiring checks catch their mutants', () => {
     });
   }
 
+  // An expected pattern built only when it is tested.
+  const lazy = (make) => ({ test: (p) => make().test(p) });
   // A step of demo.yml, for the mutants below.
   const demoStep = (name) => (t) => new RegExp(`^ {6}- name: ${name}\\n(?: {8}.*\\n|\\n)*`, 'm').exec(t)[0];
   const inStep = (name, from, to) => (t) => t.replace(demoStep(name)(t), demoStep(name)(t).replace(from, to));
@@ -555,6 +578,8 @@ describe('the wiring checks catch their mutants', () => {
     ['upload tolerates no files', (t) => t.replace('if-no-files-found: error', 'if-no-files-found: warn'), /error on no files/],
     ['retention', (t) => t.replace('&& 7 || 90', '&& 7 || 400'), /retention/],
     ['wider trigger', (t) => t.replace('  pull_request:\n    paths:\n', '  pull_request:\n    branches: ["**"]\n    paths:\n'), /triggers/],
+    ['inputs under workflow_dispatch', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n    inputs:\n      milestone:\n        type: string\n'), /triggers/],
+    ['a trigger after workflow_dispatch', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
     ['no test keys listed', (t) => t.replace("find tests/conformance/fixtures -type f -name '*.test-key.json'", "find tests/conformance/fixtures -type f -name '*.nothing'"), /every \*\.test-key\.json/],
     ['no keys is not a failure', (t) => t.replace(/(if \[ "\$\{#keys\[@\]\}" -eq 0 \]; then\n(?: {12}.*\n)*) {12}exit 1\n/, '$1            true\n'), /failing when there is none/],
     ['check without keys', (t) => t.replace('transcript.mjs check "${secret_files[@]}" ', 'transcript.mjs check '), /checks the transcripts without the test keys/],
@@ -567,6 +592,7 @@ describe('the wiring checks catch their mutants', () => {
     ['raw upload always', (t) => t.replace('        if: failure()\n', ''), /raw recordings only on failure/],
     ['raw upload under the video name', (t) => t.replace('name: demo-raw-recordings-${{ github.run_attempt }}', 'name: demo-videos-${{ github.run_attempt }}'), /raw recordings only on failure/],
     ['raw upload kept long', (t) => t.replace('          retention-days: 3\n', '          retention-days: 90\n'), /raw recordings only on failure/],
+    ['raw upload from a branch', inStep('Upload the raw recordings of failed renders', 'actions/upload-artifact@v7', 'actions/upload-artifact@main'), /raw recordings with actions\/upload-artifact@v<N>/],
     ['raw upload errors when empty', (t) => t.replace('if-no-files-found: ignore', 'if-no-files-found: error'), /raw recordings only on failure/],
     ['sample milestone rendered', (t) => t.replace('node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'node scripts/demo/render.mjs --milestone scripts/demo/sample/m1a '), /renders the sample milestone/],
     ['sample milestone rendered beside the sample', (t) => t.replace('render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'render.mjs scripts/demo/sample/sample.transcript.jsonl --milestone scripts/demo/sample/m1a/ '), /renders the sample milestone/],
@@ -591,6 +617,10 @@ describe('the wiring checks catch their mutants', () => {
     ['milestones read from a list', inStep('Render the milestones', 'milestones=(tests/demo/golden/*/)', 'mapfile -t milestones < "$RUNNER_TEMP/list"'), /does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
     ['milestones without nullglob', inStep('Render the milestones', '          shopt -s nullglob dotglob\n', ''), /does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
     ['a literal milestone directory', inStep('Render the milestones', '--milestone "${milestones[@]}"', '--milestone tests/demo/golden/m1a/'), /"Render the milestones" does not run exactly/],
+    ['milestone render failure hidden', inStep('Render the milestones', ' "${secret_files[@]}"\n', ' "${secret_files[@]}" || true\n'), /"Render the milestones" does not run exactly/],
+    ['milestone render in the background', inStep('Render the milestones', ' "${secret_files[@]}"\n', ' "${secret_files[@]}" &\n'), /"Render the milestones" does not run exactly/],
+    ['sample render failure hidden', inStep('Render the sample', ' "${secret_files[@]}"\n', ' "${secret_files[@]}" || true\n'), /"Render the sample" does not run exactly/],
+    ['sample render followed by true', inStep('Render the sample', ' "${secret_files[@]}"\n', ' "${secret_files[@]}"; true\n'), /"Render the sample" does not run exactly/],
     ['a second render command in the milestone step', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          node scripts/demo/render.mjs --milestone tests/demo/golden/m1a --out "$RUNNER_TEMP/demo"\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly/],
     ['milestone render in a third step', (t) => t.replace('      - name: Verify the checksums\n', '      - name: Render more\n        shell: bash\n        run: node scripts/demo/render.mjs --milestone tests/demo/golden/m1a/ --out "$RUNNER_TEMP/demo"\n\n      - name: Verify the checksums\n'), /runs render\.mjs outside the steps/],
     ['milestone render step renamed', (t) => t.replace('      - name: Render the milestones\n', '      - name: Render the golden milestones\n'), /has 0 "Render the milestones" steps|runs render\.mjs outside the steps/],
@@ -612,6 +642,9 @@ describe('the wiring checks catch their mutants', () => {
     ['checkout of the merge commit', (t) => t.replace(`          ref: ${COMMIT_EXPRESSION}\n`, ''), /does not check out exactly the commit it names/],
     ['checkout of github.sha', (t) => t.replace(`          ref: ${COMMIT_EXPRESSION}\n`, '          ref: ${{ github.sha }}\n'), /does not check out exactly the commit it names/],
     ['checkout of the merge commit sha', (t) => t.replace(`          ref: ${COMMIT_EXPRESSION}\n`, '          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}\n'), /does not check out exactly the commit it names/],
+    ['checkout of a branch', (t) => t.replace('actions/checkout@v7', 'actions/checkout@main'), /does not check out exactly the commit it names/],
+    ['checkout of a commit of the action', (t) => t.replace('actions/checkout@v7', 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683'), /does not check out exactly the commit it names/],
+    ['checkout of a minor tag', (t) => t.replace('actions/checkout@v7', 'actions/checkout@v7.1'), /does not check out exactly the commit it names/],
     ['checkout with persisted credentials', (t) => t.replace('          persist-credentials: false\n', '          persist-credentials: true\n'), /does not check out exactly the commit it names/],
     ['a second checkout', (t) => t.replace('      - name: Name the rendered commit\n', '      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n\n      - name: Name the rendered commit\n'), /does not check out exactly the commit it names/],
     ['commit from github.sha alone', (t) => t.replace(`          COMMIT_SHA: ${COMMIT_EXPRESSION}\n`, '          COMMIT_SHA: ${{ github.sha }}\n'), /does not name the rendered commit exactly as approved/],
@@ -627,16 +660,26 @@ describe('the wiring checks catch their mutants', () => {
     ['sample render with its own commit', inStep('Render the sample', '          commit=$(<"$RUNNER_TEMP/demo-commit")\n', '          commit=$(<"$RUNNER_TEMP/demo-commit")\n          commit=0123456789ab\n'), /"Render the sample" does not pass the commit/],
     ['milestone render without reading the commit', inStep('Render the milestones', '          commit=$(<"$RUNNER_TEMP/demo-commit")\n', ''), /"Render the milestones" does not pass the commit/],
     // Verify and upload (6.7).
-    ['verify only on success', inStep('Verify the checksums', '        if: ${{ !cancelled() }}\n', ''), /"Verify the checksums" does not run if/],
-    ['upload only on success', inStep('Upload the videos', '        if: ${{ !cancelled() }}\n', ''), /"Upload the videos" does not run if/],
+    ['verify only on success', inStep('Verify the checksums', '        if: ${{ !cancelled() }}\n', ''), /does not verify SHA256SUMS exactly as approved/],
     ['verify elsewhere', inStep('Verify the checksums', 'working-directory: ${{ runner.temp }}/demo\n', 'working-directory: ${{ runner.temp }}\n'), /does not verify SHA256SUMS/],
+    ['verify without its id', inStep('Verify the checksums', '        id: verify\n', ''), /does not verify SHA256SUMS exactly as approved/],
+    ['verify that continues on error', inStep('Verify the checksums', '        id: verify\n', '        id: verify\n        continue-on-error: true\n'), /"Verify the checksums" continues on error/],
+    ['verify of another file', inStep('Verify the checksums', 'sha256sum --strict -c SHA256SUMS', 'sha256sum --strict -c SHA256SUMS || true'), /does not verify SHA256SUMS exactly as approved/],
+    // Upload only what passed the check (F2 of #243's review).
+    ['upload after a failed check', inStep('Upload the videos', " && steps.verify.outcome == 'success' }}", ' }}'), /does not run only after a passing checksum check/],
+    ['upload only on success', inStep('Upload the videos', "        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}\n", ''), /does not run only after a passing checksum check/],
+    ['upload on the conclusion', inStep('Upload the videos', 'steps.verify.outcome', 'steps.verify.conclusion'), /does not run only after a passing checksum check/],
+    ['upload unless the check failed', inStep('Upload the videos', "steps.verify.outcome == 'success'", "steps.verify.outcome != 'failure'"), /does not run only after a passing checksum check/],
+    ['upload even after a cancel', inStep('Upload the videos', "${{ !cancelled() && steps.verify.outcome == 'success' }}", "${{ always() && steps.verify.outcome == 'success' }}"), /does not run only after a passing checksum check/],
     ['upload without the manifests', (t) => t.replace('            ${{ runner.temp }}/demo/*.milestone.json\n', ''), /does not upload exactly/],
     ['upload without the videos', (t) => t.replace('            ${{ runner.temp }}/demo/*.mp4\n', ''), /does not upload exactly/],
     ['upload of the staging directories', (t) => t.replace('            ${{ runner.temp }}/demo/SHA256SUMS\n', '            ${{ runner.temp }}/demo/SHA256SUMS\n            ${{ runner.temp }}/demo/.staging-*\n'), /does not upload exactly/],
     ['upload of everything below', (t) => t.replace('            ${{ runner.temp }}/demo/*.vtt\n', '            ${{ runner.temp }}/demo/**/*.vtt\n'), /does not upload exactly/],
-    // The timeout (6.5), whatever golden milestones are committed.
-    ['a longer timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+$/m, `    timeout-minutes: ${expectedTimeoutMinutes() + 1}`), new RegExp(`timeout-minutes is ${expectedTimeoutMinutes() + 1}, not ${expectedTimeoutMinutes()} `)],
-    ['a shorter timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+$/m, `    timeout-minutes: ${expectedTimeoutMinutes() - 1}`), new RegExp(`timeout-minutes is ${expectedTimeoutMinutes() - 1}, not ${expectedTimeoutMinutes()} `)],
+    // The timeout (6.5), whatever golden milestones are committed. The value
+    // is computed when the test runs (lazily), so a golden directory that
+    // cannot be timed fails these tests alone, not the whole file.
+    ['a longer timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+$/m, `    timeout-minutes: ${expectedTimeoutMinutes() + 1}`), lazy(() => new RegExp(`timeout-minutes is ${expectedTimeoutMinutes() + 1}, not ${expectedTimeoutMinutes()} `))],
+    ['a shorter timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+$/m, `    timeout-minutes: ${expectedTimeoutMinutes() - 1}`), lazy(() => new RegExp(`timeout-minutes is ${expectedTimeoutMinutes() - 1}, not ${expectedTimeoutMinutes()} `))],
     ['no timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+\n/m, ''), /timeout-minutes is missing, not [0-9]+ /],
   ];
   for (const [name, mutate, expected] of demoMutants) {
@@ -708,6 +751,13 @@ describe('the wiring checks catch their mutants', () => {
       assert.ok(demoProblems(mutated).some((p) => expected.test(p)), JSON.stringify(demoProblems(mutated)));
     });
   }
+
+  it('demo.yml: a Dependabot bump of every action to another major tag passes', () => {
+    const bumped = DEMO.replaceAll('@v7', '@v12');
+    assert.equal(bumped.split('@v12').length - 1, 4, 'checkout, setup-node and both uploads were bumped');
+    assert.notEqual(bumped, DEMO);
+    assert.deepEqual(demoProblems(bumped), []);
+  });
 
   it('commands joins shell continuation lines into one command', () => {
     assert.deepEqual(commands(['  run: a \\', '    b \\  ', '    c', 'd', 'e \\']), ['  run: a b c', 'd', 'e']);
