@@ -1,6 +1,7 @@
 # Proposal: serving the deployment-local socket (the binding slice)
 
-Status: Proposal, reviewed by the lead on 2026-12-03: Q1 to Q7 are decided
+Status: Slice 0 (#266) is merged and Slice 1 (#268) is in review, as of
+2026-12-03; slices 1-root, 2 and 3 are open. Proposal, reviewed by the lead on 2026-12-03: Q1 to Q7 are decided
 (see [Questions](#questions)) and the rulings of that review are applied
 here; pod access stays the user's open question. This PR changes no code
 and no contract: the contract text the slices need is proposed below, for

@@ -9,6 +9,7 @@ mod common;
 mod runtime_server;
 
 use std::process::Command;
+use std::time::Duration;
 
 use runtime_server::{RuntimeDb, server_command, spawn_until_listening};
 
@@ -25,7 +26,15 @@ async fn sigterm_shuts_the_service_down_gracefully() {
         .unwrap();
     assert!(status.success());
 
-    // Success (rather than death by signal) means the graceful path ran.
-    assert!(child.wait().unwrap().success());
+    // Success (rather than death by signal) means the graceful path ran. A
+    // stop that never arrives fails after a deadline instead of hanging.
+    // A server still running at the deadline is killed, so its status is
+    // death by signal and the assertion fails.
+    let output = child.wait_with_output_within(Duration::from_secs(60));
     runtime.drop().await;
+    assert!(
+        output.status.success(),
+        "the server did not stop gracefully within 60 seconds of SIGTERM: {:?}",
+        output.status
+    );
 }
