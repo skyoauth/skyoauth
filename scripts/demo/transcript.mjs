@@ -22,11 +22,10 @@
 // `step` counts from 0 with no gap. The checker refuses anything a
 // published video must never carry or that would make two runs differ:
 // unknown fields, types or allow markers; timestamp-like values
-// (TIMESTAMP_RULES, per line); CR and other control or bidirectional
-// characters, invisible format characters (zero width space, joiner and
-// non-joiner, word joiner, soft hyphen, U+FEFF and the others of CONTROL)
-// and U+2028 and U+2029, refused and never stripped; a line longer than the
-// cap; a missing final line feed; and
+// (TIMESTAMP_RULES, per line); CR and the other characters of CONTROL
+// (controls, format characters, default ignorable code points, lone
+// surrogates, U+2028, U+2029 and U+2800), refused and never stripped; a
+// line longer than the cap; a missing final line feed; and
 // the SECRET_RULES (PEM blocks, JWT-shaped strings, Bearer credentials,
 // signature-sized hex and base64url runs) and the values of --secret-env
 // variables and --secret-file keys, each also across line breaks and
@@ -159,6 +158,8 @@ const AUTHORIZATION_BEARER = new RegExp(
   'g',
 );
 const BEARER_TOKEN = new RegExp(String.raw`\bbearer${BLANK}+([A-Za-z0-9._~+/-]+)(=*)`, 'gi');
+// After a recognized auth-param name: blanks, then its =.
+const AUTH_PARAM_EQUALS = new RegExp(`^${BLANK}*=`);
 
 // A Bearer credential, either of:
 //   - an Authorization or Proxy-Authorization field (any case, as a header
@@ -185,11 +186,11 @@ const BEARER_TOKEN = new RegExp(String.raw`\bbearer${BLANK}+([A-Za-z0-9._~+/-]+)
 //     is 16 characters or longer. Not a credential: prose ("Bearer tokens
 //     are shown as their type"), a redacted value (<redacted>), and an
 //     auth-param (RFC 9110 §11.2) whose name is one of BEARER_AUTH_PARAMS
-//     (any case), as in `WWW-Authenticate:
-//     Bearer realm="skyoauth"` or `Bearer error="invalid_token"`: the name
-//     directly followed by =, or by exactly one = and then a quote (also
-//     JSON-escaped, \") or a token character. Any other name=... is a padded token
-//     (`Bearer dGhpc2lz=`, `Bearer a1b2=c3`).
+//     (any case), as in `WWW-Authenticate: Bearer realm="skyoauth"` or
+//     `Bearer error="invalid_token"`: the name followed by blanks (none or
+//     more, BLANK_CHARS, AUTH_PARAM_EQUALS) and =, or by exactly one = and
+//     then a quote (also JSON-escaped, \") or a token character. Any other
+//     name=... is a padded token (`Bearer dGhpc2lz=`, `Bearer a1b2=c3`).
 export function hasBearerCredential(text, { joined = false } = {}) {
   for (const m of text.matchAll(AUTHORIZATION_BEARER)) {
     const [, quote, value] = m;
@@ -200,7 +201,7 @@ export function hasBearerCredential(text, { joined = false } = {}) {
   for (const m of text.matchAll(BEARER_TOKEN)) {
     const rest = text.slice(m.index + m[0].length);
     const authParam =
-      BEARER_AUTH_PARAMS.includes(m[1].toLowerCase()) && ((m[2] === '' && /^[ \t]*=/.test(rest)) || (m[2] === '=' && /^(?:\\?"|[A-Za-z0-9!#$%&'*+.^_`|~-])/.test(rest)));
+      BEARER_AUTH_PARAMS.includes(m[1].toLowerCase()) && ((m[2] === '' && AUTH_PARAM_EQUALS.test(rest)) || (m[2] === '=' && /^(?:\\?"|[A-Za-z0-9!#$%&'*+.^_`|~-])/.test(rest)));
     if (authParam) continue;
     const value = (m[1] + m[2]).replace(/[.-]+$/, '');
     if (/[0-9_~+/=]/.test(value) || value.length >= 16) return true;
@@ -215,25 +216,39 @@ export function hasLongBase64url(text) {
   return false;
 }
 
-// C0 controls other than LF, DEL, C1 controls; the bidirectional marks
-// (U+061C, U+200E, U+200F) and embedding, override and isolate characters
-// (U+202A to U+202E, U+2066 to U+2069), which can make a line read
-// differently from its bytes; the invisible format characters, which show
-// nothing and can split a value so that no secret rule sees it whole: soft
-// hyphen U+00AD, U+180E, zero width space, non-joiner and joiner (U+200B to
-// U+200D), word joiner U+2060, the invisible operators U+2061 to U+2064 and
-// U+FEFF; and the line and paragraph separators U+2028 and U+2029. Refused,
-// never stripped (a zero width joiner in an emoji sequence too).
-const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u;
+// The characters refused in transcript text and escaped in printed names:
+// C0 controls other than LF, DEL and C1 controls; every format character
+// (general category Cf: the bidirectional marks, embeddings, overrides and
+// isolates, soft hyphen, zero width space, non-joiner and joiner, word
+// joiner, the invisible operators, U+FEFF, the tag characters U+E0001 and
+// U+E0020 to U+E007F, ...); every Default_Ignorable_Code_Point (also the
+// variation selectors, the combining grapheme joiner U+034F, the Hangul
+// fillers U+115F, U+1160, U+3164 and U+FFA0, and unassigned ignorable code
+// points); every surrogate (Cs), which only a lone surrogate can match (a
+// JSON escape such as \ud800 with no partner: a pair is one astral code
+// point); and, by name, the line and paragraph separators U+2028 and U+2029
+// (Zl, Zp) and U+2800 (Braille pattern blank, So), which show nothing.
+// These can make a line read differently from its bytes, or split a value
+// so that no secret rule sees it whole. Refused, never stripped. Accepted
+// costs: an emoji with variation selector 16 (U+FE0F), a zero width joiner
+// sequence and a subdivision flag (tag characters) are refused, and so are
+// ZWNJ, ZWJ, RLM and LRM in non-English text. The properties follow the
+// Unicode version of Node's ICU.
+const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cs}]/u;
 
 // Control, bidirectional and invisible characters (CONTROL) and line feeds,
 // in a name.
 const NAME_UNSAFE = new RegExp(`[\\n]|${CONTROL.source}`, 'gu');
 
 // A file or directory name as a message prints it: each character of
-// CONTROL, and a line feed, as <U+XXXX>, so a name can neither move the
-// cursor (ESC), rewrite the line (CR), start a line that looks like another
-// message (LF, U+2028) nor hide a character (U+200B).
+// CONTROL, and a line feed, as <U+XXXX> with the whole code point (four to
+// six hex digits: <U+E0001> for a tag character, not its two UTF-16
+// halves), so a name can neither move the cursor (ESC), rewrite the line
+// (CR), start a line that looks like another message (LF, U+2028) nor hide
+// a character (U+200B). A lone surrogate in a JavaScript string prints as
+// <U+D800> (its own code unit). A name read from the operating system as
+// bytes that are not UTF-8 reaches us already decoded to U+FFFD, which is
+// visible and printed as is.
 export function printableName(name) {
   return String(name).replace(NAME_UNSAFE, (c) => `<${describeChar(c)}>`);
 }
@@ -695,11 +710,13 @@ export function readTranscript(path, options) {
 }
 
 // Validates bytes already read (a snapshot); `path` only labels the
-// messages. Throws like readTranscript.
+// messages, through printableName (which leaves an already printable label,
+// such as <argument 1>, as it is). Throws like readTranscript.
 export function recordsFromBytes(bytes, path, options) {
   const { records, errors } = validateTranscript(bytes, options);
   if (errors.length) {
-    const e = new Error(errors.map((x) => `${path}:${x.line}: ${x.message}`).join('\n'));
+    const label = printableName(path);
+    const e = new Error(errors.map((x) => `${label}:${x.line}: ${x.message}`).join('\n'));
     e.diagnostics = errors;
     throw e;
   }

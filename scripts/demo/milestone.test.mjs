@@ -993,3 +993,23 @@ describe('invisible characters in chapter titles and printed names', () => {
     assert.ok(!/[\u200b\u2028]/.test(r.stdout + r.stderr), JSON.stringify(r.stderr));
   });
 });
+
+describe('printed names: astral code points and lone surrogates', () => {
+  it('printableName prints an astral code point whole and a lone surrogate as its code unit', () => {
+    assert.equal(printableName(`a${String.fromCodePoint(0xe0001)}b`), 'a<U+E0001>b');
+    assert.equal(printableName(`a${String.fromCharCode(0xd800)}b${String.fromCharCode(0xdfff)}`), 'a<U+D800>b<U+DFFF>');
+    // A pair is a visible astral character, not two surrogates.
+    assert.equal(printableName(`a${String.fromCodePoint(0x1f600)}b`), `a${String.fromCodePoint(0x1f600)}b`);
+  });
+
+  it('checkMilestone names a directory holding a lone surrogate (as the API can pass it) escaped', () => {
+    const bad = join(TMP, `lone${String.fromCharCode(0xd800)}`);
+    assert.deepEqual(checkMilestone(bad).problems, [{ path: join(TMP, 'lone<U+D800>'), line: null, message: 'cannot read: ENOENT' }]);
+  });
+
+  it('a lone surrogate cannot reach the CLI: the argument arrives as U+FFFD, which is visible and printed as is', () => {
+    const r = cliRun(['check', join(TMP, `nope${String.fromCharCode(0xd800)}x.jsonl`)]);
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr, `${join(TMP, `nope${String.fromCodePoint(0xfffd)}x.jsonl`)}: cannot read: ENOENT\n`);
+  });
+});
