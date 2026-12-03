@@ -2,14 +2,23 @@
 // ffprobe, and fails (never skips) when one is missing.
 //   node --test scripts/demo/render.e2e.test.mjs
 //
-// It renders the sample transcript twice and checks the mp4 (ffprobe:
-// 1280x720 H.264 yuv420p, 30 fps, no audio, faststart, duration of the
-// timeline), that the first frame is the player (its title bar and its
-// terminal) and not the black or blank lead-in, that the caption bar
-// changes at each VTT cue boundary, the VTT, the checksums, and that both
-// runs give the same transcript copy and VTT. Without the browser, it runs
-// the lead-in cut on recordings generated with ffmpeg (lavfi), and checks
-// the caption-change thresholds on synthetic caption bars.
+// It renders the sample transcript twice, once with --commit (the opening
+// caption), and the sample milestone (scripts/demo/sample/m1a) once with
+// --commit, into the test's own temporary directories: this is the only
+// place the sample milestone is ever rendered (docs/proposals/
+// demo-walkthroughs.md §6.7; demo.yml never renders it). It checks the mp4
+// (ffprobe: 1280x720 H.264 yuv420p, 30 fps, no audio, faststart, duration
+// of the timeline; the milestone's one video and one data stream, and its
+// chapters equal to the chapters VTT to the millisecond, titles holding
+// each of \ = ; #), that the first frame is the player (its title bar and
+// its terminal) and not the black or blank lead-in, that the caption bar
+// changes at each VTT cue boundary (a chapter's start and the opening's
+// end included), the VTTs, the published transcripts, the checksums, and
+// that both sample runs give the same transcript copy. It checks failed
+// renders: nothing published, the raw recording kept per milestone, the
+// playback deadline. Without the browser, it runs the lead-in cut on
+// recordings generated with ffmpeg (lavfi), and checks the caption-change
+// thresholds on synthetic caption bars.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -35,16 +44,24 @@ import {
   leadInLine,
   parseBlackIntervals,
   render,
+  renderMilestone,
 } from './render.mjs';
 import timing from './timing.js';
-import { readTranscript } from './transcript.mjs';
-import { parseVtt, toVtt } from './vtt.mjs';
+import { checkMilestone, readTranscript } from './transcript.mjs';
+import { parseVtt, toChaptersVtt, toVtt } from './vtt.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'render.mjs');
 const SAMPLE = join(HERE, 'sample', 'sample.transcript.jsonl');
+const SAMPLE_M1A = join(HERE, 'sample', 'm1a');
 const RECORDS = readTranscript(SAMPLE);
 const TOTAL_MS = timing.totalMs(timing.buildTimeline(RECORDS));
+// The commit of the renders with an opening caption.
+const COMMIT = '0123456789ab';
+const OPENED = [{ type: 'caption', text: `Demo walk-through at commit ${COMMIT}` }, ...RECORDS];
+const JOINED = checkMilestone(SAMPLE_M1A).joined;
+const MILESTONE = [{ type: 'caption', text: `M1a at commit ${COMMIT}` }, ...JOINED];
+const MILESTONE_MS = timing.totalMs(timing.buildTimeline(MILESTONE));
 const TMP = mkdtempSync(join(tmpdir(), 'demo-render-e2e-'));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 const FFMPEG = process.env.FFMPEG || 'ffmpeg';
@@ -102,9 +119,77 @@ function topLevelBoxes(path) {
   return boxes;
 }
 
+// Every time the caption bar must change: each cue's start and end (a cue
+// ends at the next one's start, at a chapter's start or at the opening's
+// end, where the bar empties), but 0 and the end of the video.
+function barChanges(vttText, totalMs) {
+  const times = new Set();
+  for (const c of parseVtt(vttText)) for (const t of [c.startMs, c.endMs]) if (t > 0 && t < totalMs) times.add(t);
+  return [...times].sort((a, b) => a - b);
+}
+
+// Whether a caption bar shows text (the light caption text) or is empty
+// (its dark background only). The mean difference of a change to or from
+// an empty bar is one text's pixels, not two: a 26-character caption
+// emptied measured 4.02, below CAPTION_CHANGED_ABOVE, so such a change is
+// checked by the text it shows instead.
+const BAR_TEXT_ABOVE = 200;
+const BAR_EMPTY_BELOW = 100;
+const barMax = (bar) => bar.reduce((m, p) => (p > m ? p : m), 0);
+const barHasText = (bar) => barMax(bar) > BAR_TEXT_ABOVE;
+const barEmpty = (bar) => barMax(bar) < BAR_EMPTY_BELOW;
+
+// The caption bar is unchanged from 0.5 s to 0.15 s before each change in
+// `changes` (ms) and changed across it (0.15 s either side): to another
+// caption by the mean difference, and to or from an empty bar (no cue of
+// `cues` covers the time) by its text.
+function checkBarChanges(mp4, changes, cues) {
+  const shown = (ms) => cues.some((c) => c.startMs <= ms && ms < c.endMs);
+  for (const ms of changes) {
+    const b = ms / 1000;
+    const beforeA = captionBar(mp4, b - 0.5);
+    const beforeB = captionBar(mp4, b - 0.15);
+    const after = captionBar(mp4, b + 0.15);
+    assert.ok(captionUnchanged(beforeA, beforeB), `caption bar changed before the cue boundary at ${b} s (mean diff ${meanAbsDiff(beforeA, beforeB).toFixed(2)})`);
+    const from = shown(ms - 150);
+    const to = shown(ms + 150);
+    assert.ok(from || to, `no cue on either side of ${b} s`);
+    if (from && to) {
+      assert.ok(captionChanged(beforeB, after), `caption bar did not change across the cue boundary at ${b} s (mean diff ${meanAbsDiff(beforeB, after).toFixed(2)})`);
+    } else {
+      const [text, empty] = from ? [beforeB, after] : [after, beforeB];
+      assert.ok(barHasText(text) && barEmpty(empty), `caption bar did not ${from ? 'empty' : 'fill'} at ${b} s (brightest pixel ${barMax(beforeB)} before, ${barMax(after)} after)`);
+    }
+  }
+}
+
+const probeJson = (mp4, ...what) => {
+  const r = sh(FFPROBE, ['-v', 'error', ...what, '-of', 'json', mp4], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+};
+
+// The H.264 video stream of every render.
+function checkVideoStream(v) {
+  assert.equal(v.codec_type, 'video');
+  assert.equal(v.codec_name, 'h264');
+  assert.equal(v.width, WIDTH);
+  assert.equal(v.height, HEIGHT);
+  assert.equal(v.pix_fmt, 'yuv420p');
+  assert.equal(v.r_frame_rate, `${FPS}/1`);
+  assert.equal(v.avg_frame_rate, `${FPS}/1`);
+}
+
+const sumsOf = (dir) =>
+  readFileSync(join(dir, 'SHA256SUMS'), 'utf8')
+    .trimEnd()
+    .split('\n')
+    .map((l) => l.split('  '));
+
 describe('render.mjs end to end', () => {
   let first;
   let second;
+  let ms;
   // Each render's lead-in line (cut, page-clock estimate, delta), printed
   // as a diagnostic so a run's log keeps them.
   const leadInLines = [];
@@ -117,6 +202,7 @@ describe('render.mjs end to end', () => {
   };
   const outA = join(TMP, 'a');
   const outB = join(TMP, 'b');
+  const outM = join(TMP, 'm');
 
   before(async () => {
     // Preconditions are assertions: a missing tool fails the suite.
@@ -130,35 +216,76 @@ describe('render.mjs end to end', () => {
     });
     await browser.close();
     first = await render(SAMPLE, outA, { log: keepLeadIn });
-    second = await render(SAMPLE, outB, { log: keepLeadIn });
+    second = await render(SAMPLE, outB, { log: keepLeadIn, commit: COMMIT });
+    ms = await renderMilestone(SAMPLE_M1A, outM, { log: keepLeadIn, commit: COMMIT });
   });
 
-  it('writes the mp4, the VTT, the transcript copy and SHA256SUMS', () => {
-    for (const f of ['sample.mp4', 'sample.vtt', 'sample.transcript.jsonl', 'SHA256SUMS']) assert.ok(existsSync(join(outA, f)), f);
+  it('writes the mp4, the VTT, the transcript copy and SHA256SUMS, and nothing else', () => {
+    for (const out of [outA, outB]) assert.deepEqual(readdirSync(out).sort(), ['SHA256SUMS', 'sample.mp4', 'sample.transcript.jsonl', 'sample.vtt']);
     assert.deepEqual(first.mp4, join(outA, 'sample.mp4'));
   });
 
+  it('writes the milestone outputs under the milestone id, and nothing else (no staging directory left)', () => {
+    assert.deepEqual(readdirSync(outM).sort(), ['SHA256SUMS', 'm1a.chapters.vtt', 'm1a.milestone.json', 'm1a.mp4', 'm1a.transcript.jsonl', 'm1a.vtt']);
+    assert.equal(ms.mp4, join(outM, 'm1a.mp4'));
+    assert.equal(ms.chaptersVtt, join(outM, 'm1a.chapters.vtt'));
+    assert.equal(ms.manifest, join(outM, 'm1a.milestone.json'));
+    assert.equal(ms.chapters, 2);
+    assert.equal(ms.opening, `M1a at commit ${COMMIT}`);
+  });
+
   it('encodes 1280x720 H.264 yuv420p at a fixed 30 fps, no audio, for the length of the timeline', () => {
-    const r = sh(FFPROBE, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', first.mp4], { encoding: 'utf8' });
-    assert.equal(r.status, 0, r.stderr);
-    const probe = JSON.parse(r.stdout);
-    assert.equal(probe.streams.length, 1, 'one stream, no audio');
-    const [v] = probe.streams;
-    assert.equal(v.codec_type, 'video');
-    assert.equal(v.codec_name, 'h264');
-    assert.equal(v.width, WIDTH);
-    assert.equal(v.height, HEIGHT);
-    assert.equal(v.pix_fmt, 'yuv420p');
-    assert.equal(v.r_frame_rate, `${FPS}/1`);
-    assert.equal(v.avg_frame_rate, `${FPS}/1`);
+    for (const [r, totalMs] of [
+      [first, TOTAL_MS],
+      [second, TOTAL_MS + timing.OPENING_MS],
+    ]) {
+      const probe = probeJson(r.mp4, '-show_streams', '-show_format', '-show_chapters');
+      assert.equal(probe.streams.length, 1, 'one stream: no audio, and no chapter track without a chapter');
+      checkVideoStream(probe.streams[0]);
+      assert.deepEqual(probe.chapters, []);
+      const duration = Number(probe.format.duration);
+      assert.ok(Math.abs(duration - totalMs / 1000) <= FRAME_SLACK_S, `duration ${duration} s, timeline ${totalMs / 1000} s`);
+    }
+    assert.equal(second.totalMs, TOTAL_MS + timing.OPENING_MS);
+  });
+
+  it('the milestone mp4: one video stream, one data stream (the chapter track), no audio, for the length of the timeline', () => {
+    const probe = probeJson(ms.mp4, '-show_streams', '-show_format');
+    assert.deepEqual(probe.streams.map((s) => s.codec_type).sort(), ['data', 'video']);
+    checkVideoStream(probe.streams.find((s) => s.codec_type === 'video'));
     const duration = Number(probe.format.duration);
-    assert.ok(Math.abs(duration - TOTAL_MS / 1000) <= FRAME_SLACK_S, `duration ${duration} s, timeline ${TOTAL_MS / 1000} s`);
+    assert.ok(Math.abs(duration - MILESTONE_MS / 1000) <= FRAME_SLACK_S, `duration ${duration} s, timeline ${MILESTONE_MS / 1000} s`);
+    assert.equal(ms.totalMs, MILESTONE_MS);
+    // No metadata but the chapters: the container's own brand tags only,
+    // as without chapters.
+    for (const r of [first, ms]) {
+      const tags = Object.keys(probeJson(r.mp4, '-show_format').format.tags ?? {}).sort();
+      assert.deepEqual(tags, ['compatible_brands', 'major_brand', 'minor_version'], r.mp4);
+    }
+  });
+
+  it('the mp4 chapters equal the chapters VTT to the millisecond, titles (with \\ = ; #) included', (t) => {
+    const { chapters } = probeJson(ms.mp4, '-show_chapters');
+    const vtt = parseVtt(readFileSync(ms.chaptersVtt, 'utf8'));
+    t.diagnostic(`mp4 chapters ${JSON.stringify(chapters.map((c) => [c.start, c.end, c.tags?.title]))}`);
+    assert.equal(chapters.length, 2);
+    assert.deepEqual(
+      chapters.map((c) => ({ timeBase: c.time_base, startMs: c.start, endMs: c.end, title: c.tags?.title })),
+      vtt.map((c) => ({ timeBase: '1/1000', startMs: c.startMs, endMs: c.endMs, title: c.text })),
+    );
+    const titles = chapters.map((c) => c.tags.title);
+    for (const ch of ['\\', '=', ';', '#']) assert.ok(titles.some((x) => x.includes(ch)), `a title with ${ch}`);
+    // Chapter 1 covers the opening; the last ends at the end of the video.
+    assert.equal(vtt[0].startMs, 0);
+    assert.equal(vtt.at(-1).endMs, MILESTONE_MS);
   });
 
   it('puts the moov box before mdat (faststart)', () => {
-    const boxes = topLevelBoxes(first.mp4);
-    assert.ok(boxes.includes('moov') && boxes.includes('mdat'), boxes.join(','));
-    assert.ok(boxes.indexOf('moov') < boxes.indexOf('mdat'), boxes.join(','));
+    for (const r of [first, ms]) {
+      const boxes = topLevelBoxes(r.mp4);
+      assert.ok(boxes.includes('moov') && boxes.includes('mdat'), boxes.join(','));
+      assert.ok(boxes.indexOf('moov') < boxes.indexOf('mdat'), boxes.join(','));
+    }
   });
 
   it('cuts the lead-in: the first frame already shows the player and the first caption', (t) => {
@@ -169,7 +296,7 @@ describe('render.mjs end to end', () => {
     // cut is still t0, and the estimate runs late by the start-up time,
     // which load makes as long as it likes. Frame 0 (below) and the caption
     // changes at the cues check where the cut is.
-    for (const r of [first, second]) {
+    for (const r of [first, second, ms]) {
       assert.ok(Number.isFinite(r.leadInSeconds) && r.leadInSeconds > 0, `lead-in cut ${r.leadInSeconds}`);
       assert.ok(r.leadInDeltaMs <= LEAD_IN_LATE_SLACK_MS, `delta ${r.leadInDeltaMs} ms`);
       // render() checked the raw frame at the cut: the player's light title
@@ -177,31 +304,47 @@ describe('render.mjs end to end', () => {
       t.diagnostic(`frame at the cut: title bar mean grey ${r.leadInFrame.titleBar.toFixed(1)}, terminal ${r.leadInFrame.terminal.toFixed(1)}`);
       assert.ok(r.leadInFrame.titleBar >= TITLE_BAR_MIN_GREY && r.leadInFrame.terminal <= TERMINAL_MAX_GREY, JSON.stringify(r.leadInFrame));
     }
-    // Frame 0 of each mp4 shows both regions too.
-    for (const r of [first, second]) {
+    // Frame 0 of each mp4 shows both regions too, and a caption: the first
+    // caption, or the opening.
+    for (const r of [first, second, ms]) {
       const frame0 = checkPlayerFrame(firstFrame(r.mp4));
       assert.deepEqual(frame0.problems, [], `frame 0 of ${r.mp4} is not the player`);
+      assert.ok(captionBar(r.mp4, 0).some((p) => p > 200), `no caption text in frame 0 of ${r.mp4}`);
     }
-    const bar = captionBar(first.mp4, 0);
-    assert.ok(bar.some((p) => p > 200), 'no caption text in frame 0');
   });
 
   it('logs the lead-in cut, page-clock estimate and delta of each render, once', () => {
     assert.deepEqual(
       leadInLines,
-      [first, second].map((r) => `render: ${leadInLine({ cutSeconds: r.leadInSeconds, deltaMs: r.leadInDeltaMs }, r.leadInEstimateMs)}`),
+      [first, second, ms].map((r) => `render: ${leadInLine({ cutSeconds: r.leadInSeconds, deltaMs: r.leadInDeltaMs }, r.leadInEstimateMs)}`),
     );
   });
 
   it('changes the caption bar at each VTT cue boundary and not between them', () => {
-    const cues = parseVtt(readFileSync(first.vtt, 'utf8'));
-    for (const cue of cues.slice(1)) {
-      const b = cue.startMs / 1000;
-      const beforeA = captionBar(first.mp4, b - 0.5);
-      const beforeB = captionBar(first.mp4, b - 0.15);
-      const after = captionBar(first.mp4, b + 0.15);
-      assert.ok(captionUnchanged(beforeA, beforeB), `caption bar changed before the cue at ${b} s (mean diff ${meanAbsDiff(beforeA, beforeB).toFixed(2)})`);
-      assert.ok(captionChanged(beforeB, after), `caption bar did not change across the cue at ${b} s (mean diff ${meanAbsDiff(beforeB, after).toFixed(2)})`);
+    const vtt = readFileSync(first.vtt, 'utf8');
+    checkBarChanges(first.mp4, barChanges(vtt, TOTAL_MS), parseVtt(vtt));
+  });
+
+  it('with --commit, the opening caption ends at OPENING_MS, where the step-0 caption replaces it', () => {
+    const vtt = readFileSync(second.vtt, 'utf8');
+    const changes = barChanges(vtt, second.totalMs);
+    assert.equal(changes[0], timing.OPENING_MS);
+    checkBarChanges(second.mp4, changes, parseVtt(vtt));
+  });
+
+  it('the milestone: the bar changes at each cue, empties at the opening\'s end and at each chapter start', () => {
+    const vtt = readFileSync(ms.vtt, 'utf8');
+    const changes = barChanges(vtt, MILESTONE_MS);
+    const chapterStarts = timing.chapterCues(MILESTONE).slice(1).map((c) => c.startMs);
+    // Step 0 is a chapter: the opening's cue ends at OPENING_MS, and each
+    // later chapter's start ends the caption before it.
+    assert.equal(changes[0], timing.OPENING_MS);
+    for (const s of chapterStarts) assert.ok(changes.includes(s), `chapter start ${s}`);
+    checkBarChanges(ms.mp4, changes, parseVtt(vtt));
+    // During each title card the bar is empty.
+    for (const c of timing.chapterCues(MILESTONE)) {
+      const card = timing.buildTimeline(MILESTONE)[MILESTONE.findIndex((r) => r.type === 'chapter' && r.text === c.text)];
+      assert.ok(barEmpty(captionBar(ms.mp4, (card.startMs + card.endMs) / 2000)), `bar not empty during the card of ${c.text}`);
     }
   });
 
@@ -210,24 +353,46 @@ describe('render.mjs end to end', () => {
     assert.equal(vtt, toVtt(RECORDS));
     assert.equal(parseVtt(vtt).length, RECORDS.filter((r) => r.type === 'caption').length);
     assert.equal(first.captions, 3);
+    assert.equal(readFileSync(second.vtt, 'utf8'), toVtt(OPENED));
+    assert.equal(parseVtt(readFileSync(second.vtt, 'utf8'))[0].id, 'opening');
   });
 
-  it('writes SHA256SUMS that verify', () => {
-    const lines = readFileSync(first.sums, 'utf8').trimEnd().split('\n');
-    assert.deepEqual(
-      lines.map((l) => l.split('  ')[1]),
-      ['sample.mp4', 'sample.transcript.jsonl', 'sample.vtt'],
-    );
-    for (const l of lines) {
-      const [hash, name] = l.split('  ');
-      assert.equal(hash, sha256(join(outA, name)), name);
+  it('the milestone: the captions VTT, the chapters VTT, the joined transcript and the manifest copy', () => {
+    assert.equal(readFileSync(ms.vtt, 'utf8'), toVtt(MILESTONE));
+    assert.equal(readFileSync(ms.chaptersVtt, 'utf8'), toChaptersVtt(MILESTONE));
+    // The joined golden stream exactly: steps renumbered, no opening record.
+    const published = readFileSync(ms.transcript, 'utf8');
+    assert.equal(published, JOINED.map((r) => `${JSON.stringify(r)}\n`).join(''));
+    assert.ok(published.split('\n').filter(Boolean).every((l) => Number.isSafeInteger(JSON.parse(l).step)));
+    assert.ok(!published.includes(COMMIT));
+    assert.deepEqual(readFileSync(ms.manifest), readFileSync(join(SAMPLE_M1A, 'milestone.json')));
+  });
+
+  it('writes SHA256SUMS that verify, sorted by name', () => {
+    for (const [out, names] of [
+      [outA, ['sample.mp4', 'sample.transcript.jsonl', 'sample.vtt']],
+      [outM, ['m1a.chapters.vtt', 'm1a.milestone.json', 'm1a.mp4', 'm1a.transcript.jsonl', 'm1a.vtt']],
+    ]) {
+      const lines = sumsOf(out);
+      assert.deepEqual(
+        lines.map((l) => l[1]),
+        names,
+      );
+      for (const [hash, name] of lines) assert.equal(hash, sha256(join(out, name)), name);
+      const check = sh('sha256sum', ['--strict', '-c', 'SHA256SUMS'], { cwd: out, encoding: 'utf8' });
+      assert.equal(check.status, 0, check.stdout + check.stderr);
     }
   });
 
-  it('gives an identical transcript copy and VTT on a rerun (the mp4 is not compared)', () => {
+  it('gives an identical transcript copy on a rerun (the mp4 is not compared), with or without --commit', () => {
     assert.equal(sha256(second.transcript), sha256(first.transcript));
     assert.equal(sha256(first.transcript), sha256(SAMPLE));
-    assert.equal(sha256(second.vtt), sha256(first.vtt));
+  });
+
+  it('refuses to render the same outputs again into a directory that has them', async () => {
+    const sums = readFileSync(join(outM, 'SHA256SUMS'));
+    await assert.rejects(renderMilestone(SAMPLE_M1A, outM, { log: () => {} }), (e) => e.constructor.name === 'RenderError' && /^--out .*: m1a\.mp4 already exists; .*: a render never replaces a published file/.test(e.message));
+    assert.deepEqual(readFileSync(join(outM, 'SHA256SUMS')), sums);
   });
 });
 
@@ -347,6 +512,16 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
 });
 
 describe('the caption-bar change thresholds (pure)', () => {
+  it('an empty bar and a bar with text are told apart by their brightest pixel', () => {
+    const empty = Buffer.alloc(1280 * 110, 14);
+    const pulse = Buffer.alloc(1280 * 110, 16);
+    const text = Buffer.from(empty);
+    for (let x = 600; x < 700; x += 3) text[50 * 1280 + x] = 230;
+    assert.ok(barEmpty(empty) && barEmpty(pulse) && !barHasText(empty));
+    assert.ok(barHasText(text) && !barEmpty(text));
+    assert.ok(BAR_EMPTY_BELOW < BAR_TEXT_ABOVE);
+  });
+
   // A caption bar (1280 x 110 grey): background 14, with light "text"
   // pixels (230) on every `step`-th pixel of rows 35..74 from column `from`
   // to `to`.
@@ -448,14 +623,16 @@ describe('render.mjs failures', () => {
     assert.equal(existsSync(out), false);
   });
 
-  it('fails with a clear message when the browser is missing', () => {
+  it('fails with a clear message when the browser is missing, and publishes nothing', () => {
     const out = join(TMP, 'nobrowser');
     const r = cli([SAMPLE, '--out', out], { PLAYWRIGHT_BROWSERS_PATH: mkdtempSync(join(TMP, 'no-browsers-')) });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /render: cannot launch Chromium for Playwright/);
     assert.match(r.stderr, /npx playwright install --with-deps chromium/);
     assert.doesNotMatch(r.stderr, /DEMO_KEEP_RAW|raw recording/);
-    assert.equal(existsSync(join(out, 'sample.mp4')), false);
+    // The output directory exists (the pre-check made it) and is empty: no
+    // file, no staging directory.
+    assert.deepEqual(readdirSync(out), []);
   });
 
   it('with no recording written, DEMO_KEEP_RAW says so and keeps nothing', () => {
@@ -468,14 +645,62 @@ describe('render.mjs failures', () => {
     assert.equal(existsSync(keep), false);
   });
 
-  it('keeps the raw recording of a render that failed after recording', () => {
+  it('keeps the raw recording of a render that failed after recording, in <DEMO_KEEP_RAW>/<name>/', () => {
     const keep = join(TMP, 'keep-raw');
-    const r = cli([short(), '--out', join(TMP, 'failed-keep')], { ...failingFfmpeg(), DEMO_KEEP_RAW: keep });
+    const out = join(TMP, 'failed-keep');
+    const r = cli([short(), '--out', out], { ...failingFfmpeg(), DEMO_KEEP_RAW: keep });
     assert.equal(r.status, 1);
-    assert.match(r.stderr, re(`render: kept the raw recording in ${keep}`));
+    assert.match(r.stderr, re(`render: kept the raw recording in ${keep}/short\n`));
     assert.match(r.stderr, /render: ffmpeg blackdetect failed \(exit 1\)/);
-    const kept = readdirSync(keep);
+    assert.deepEqual(readdirSync(keep), ['short']);
+    const kept = readdirSync(join(keep, 'short'));
     assert.ok(kept.length > 0 && kept.every((f) => f.endsWith('.webm')), JSON.stringify(kept));
+    assert.deepEqual(readdirSync(out), [], 'nothing published, no staging directory left');
+  });
+
+  // A one-journey milestone <TMP>/<parent>/<m> of a chapter and a caption: a
+  // few seconds of recording (not the sample milestone, which only the end
+  // to end render above renders).
+  const tinyMilestone = (parent, id) => {
+    const dir = join(TMP, parent, id.toLowerCase());
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'milestone.json'), JSON.stringify({ milestone: id, journeys: [`${id}-1`] }));
+    writeFileSync(join(dir, `${id.toLowerCase()}-1.jsonl`), `${JSON.stringify({ step: 0, type: 'chapter', text: `${id}-1: SAMPLE failed render` })}\n{"step":1,"type":"caption","text":"SAMPLE: a failed render"}\n`);
+    return dir;
+  };
+
+  it('with --milestone, renders every directory after a failure, keeps each raw recording in its own subdirectory, publishes nothing failed', () => {
+    const keep = join(TMP, 'keep-raw-milestones');
+    const out = join(TMP, 'failed-milestones');
+    const one = tinyMilestone('tiny-a', 'M1a');
+    const two = tinyMilestone('tiny-b', 'M1b');
+    const r = cli(['--milestone', one, two, '--out', out, '--commit', 'abc1234'], { ...failingFfmpeg(), DEMO_KEEP_RAW: keep });
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr.match(/render: ffmpeg blackdetect failed \(exit 1\)/g)?.length, 2, r.stderr);
+    assert.match(r.stderr, re(`render: kept the raw recording in ${keep}/m1a\n`));
+    assert.match(r.stderr, re(`render: kept the raw recording in ${keep}/m1b\n`));
+    assert.ok(r.stderr.endsWith(`render: 2 of 2 milestone(s) failed: ${one}, ${two}\n`), r.stderr);
+    assert.deepEqual(readdirSync(keep).sort(), ['m1a', 'm1b']);
+    for (const m of ['m1a', 'm1b']) assert.ok(readdirSync(join(keep, m)).every((f) => f.endsWith('.webm')), m);
+    assert.deepEqual(readdirSync(out), []);
+  });
+
+  it('gives up a playback past its deadline: the browser is closed, nothing is published', async () => {
+    const out = join(TMP, 'deadline');
+    const env = { ...process.env };
+    delete env.DEMO_KEEP_RAW;
+    const started = Date.now();
+    const warnings = [];
+    await assert.rejects(
+      render(short(), out, { env, log: () => {}, warn: (l) => warnings.push(l), playbackDeadlineMs: 500 }),
+      (e) => {
+        assert.equal(e.message, `the playback did not finish within 0.500 s (a timeline of ${(timing.totalMs(timing.buildTimeline([{ step: 0, type: 'caption', text: 'SAMPLE: a failed render' }])) / 1000).toFixed(3)} s): the browser was closed`);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - started < 15000, `took ${Date.now() - started} ms`);
+    assert.deepEqual(readdirSync(out), []);
+    assert.deepEqual(warnings, []);
   });
 
   it('a DEMO_KEEP_RAW that cannot be written does not hide the render error', () => {

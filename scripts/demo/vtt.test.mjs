@@ -116,6 +116,14 @@ describe('WebVTT', () => {
     assert.equal(toVtt(JOINED).includes('opening'), false);
   });
 
+  it('refuses an empty cue text and a line break in one (captions and chapters)', () => {
+    for (const text of ['', 'a\nb', 'a\rb', 'a\r\nb']) {
+      assert.throws(() => toVtt([r(0, 'caption', text)]), /^Error: vtt: cue step-0 has an empty text or a line break$/, JSON.stringify(text));
+      assert.throws(() => toChaptersVtt([r(0, 'chapter', text)]), /^Error: vtt: cue chapter-1 has an empty text or a line break$/, JSON.stringify(text));
+    }
+    assert.throws(() => toVtt([{ type: 'caption', text: '' }]), /cue opening has an empty text/);
+  });
+
   it('writes only the header without captions', () => {
     assert.equal(toVtt([r(0, 'command', 'ls')]), 'WEBVTT\n');
     assert.deepEqual(parseVtt('WEBVTT\n'), []);
@@ -478,6 +486,40 @@ describe('player chapters (player.html in a VM with a virtual clock)', () => {
     assert.equal(run.result.events[0].step, undefined);
     assert.equal(run.endAt - run.t0, timing.totalMs(tl));
     assert.equal(run.result.totalMs, timing.totalMs(tl));
+  });
+});
+
+describe('player: a chapter as the first record, no opening (a milestone rendered without --commit)', () => {
+  it('shows the title card from t0 with an empty caption bar, and the captions on their cues', async () => {
+    const run = await playInVm(JOINED);
+    const tl = timing.buildTimeline(JOINED);
+    assert.equal(run.done, true);
+    // The card from t0 to the chapter's end, in a cleared terminal.
+    assert.deepEqual(run.log.filter((e) => e.cls === 'card').map((e) => [e.at, e.text]), [
+      [0, JOINED[0].text],
+      [tl[6].startMs, JOINED[6].text],
+    ]);
+    assert.deepEqual(run.removed.filter((e) => e.cls === 'card').map((e) => e.at), [tl[0].endMs, tl[6].endMs]);
+    // The bar is never shown with text before the first caption: it is
+    // emptied at t0 and changes only on the captions track's cues.
+    const changes = run.log.filter((e) => e.id === 'caption').map((e) => [e.at, e.text]);
+    assert.deepEqual(changes, [
+      [0, ''],
+      [tl[1].startMs, 'first caption'],
+      [tl[4].startMs, 'cut short by the next chapter'],
+      [tl[6].startMs, ''],
+      [tl[8].startMs, 'second journey caption'],
+    ]);
+    const cues = parseVtt(toVtt(JOINED));
+    assert.deepEqual(cues.map((c) => c.id), ['step-1', 'step-4', 'step-8']);
+    for (const cue of cues) assert.ok(changes.some(([at, text]) => at === cue.startMs && text === cue.text), cue.id);
+    assert.equal(cues[1].endMs, tl[6].startMs, 'cut at the next chapter');
+    assert.equal(run.endAt - run.t0, timing.totalMs(tl));
+    // The chapters track starts at 0 with no opening to cover.
+    assert.deepEqual(timing.chapterCues(JOINED).map((c) => [c.startMs, c.endMs]), [
+      [0, tl[6].startMs],
+      [tl[6].startMs, timing.totalMs(tl)],
+    ]);
   });
 });
 

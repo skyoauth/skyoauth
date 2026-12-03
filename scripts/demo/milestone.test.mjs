@@ -155,6 +155,15 @@ describe('the sample milestone', () => {
     assert.ok(r.joined.filter((x) => x.type === 'chapter').every((x) => /\bSAMPLE\b/.test(x.text)));
   });
 
+  it('returns the manifest bytes it checked (render.mjs publishes them), and null when anything failed', () => {
+    const r = checkMilestone(SAMPLE_M1A);
+    assert.ok(Buffer.isBuffer(r.manifestBytes));
+    assert.deepEqual(r.manifestBytes, readFileSync(join(SAMPLE_M1A, 'milestone.json')));
+    const dir = milestone({ 'notes.txt': 'x' });
+    assert.equal(checkMilestone(dir).manifestBytes, null);
+    assert.equal(checkMilestone(milestone({ 'milestone.json': '{}' })).manifestBytes, null);
+  });
+
   it('has two journeys whose titles hold each of \\ = ; # (for the mp4 chapter escaping, §6.6)', () => {
     const titles = checkMilestone(SAMPLE_M1A).joined.filter((x) => x.type === 'chapter').map((x) => x.text);
     assert.equal(titles.length, 2);

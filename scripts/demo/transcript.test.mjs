@@ -1213,3 +1213,45 @@ describe('a repeated Bearer word does not hide the token', () => {
     assert.equal(hasBearerCredential('Bearer Bearer tokens are shown'), false);
   });
 });
+
+describe('the Bearer value drops its trailing . and - in linear time', () => {
+  it('drops every trailing . and -, and nothing else, before the length rule', () => {
+    // 15 characters after the trim: not a credential; 16 or more: one.
+    for (const text of ['Bearer abcdefghijklmno.', 'Bearer abcdefghijklmno-', 'Bearer abcdefghijklmn.-.', 'Bearer abc.-.def.', 'Bearer ...']) {
+      assert.equal(hasBearerCredential(text), false, text);
+    }
+    for (const text of ['Bearer abcdefghijklmnop.', 'Bearer abcdefghijklmn.-.x', 'Bearer a.b.c.d.e.f.g.h.i.', 'Bearer abc1.']) {
+      assert.equal(hasBearerCredential(text), true, text);
+    }
+  });
+
+  it('checks a 159 KB transcript of dot runs in well under a second (the old trailing-punctuation regex was quadratic: about 8 s)', () => {
+    // A Bearer word, then ten output records of dots: the run window joins
+    // them into one Bearer value of about 159 000 dots that ends in `a`.
+    const lines = [rec(0, 'output', `Bearer ${'.'.repeat(15900)}`)];
+    for (let i = 1; i < 10; i++) lines.push(rec(i, 'output', '.'.repeat(15900) + (i === 9 ? 'a' : '')));
+    const bytes = file(lines);
+    assert.ok(bytes.length > 155_000, String(bytes.length));
+    const started = performance.now();
+    const { errors } = check(bytes);
+    const elapsed = performance.now() - started;
+    assert.ok(errors.some((e) => /Bearer credential/.test(e.message)), JSON.stringify(errors.map((e) => e.message)));
+    assert.ok(elapsed < 1000, `${elapsed.toFixed(0)} ms`);
+  });
+});
+
+describe('recordsFromBytes names a secret-matching path by its place', () => {
+  it('`{ secrets, argument: 2 }` labels a path that holds a configured value `<argument 3>`', () => {
+    const value = 'records-secret-not-real-5';
+    const secrets = new Map([['DEMO_SECRET', value]]);
+    const path = join(TMP, `${value}.jsonl`);
+    const bytes = file([rec(0, 'output', 'Bearer abc123')]);
+    assert.throws(
+      () => recordsFromBytes(bytes, path, { secrets, argument: 2 }),
+      (e) => e.message === '<argument 3>:1: Bearer credential in "text"' && !e.message.includes(value),
+    );
+    // The default place is the first; a path matching nothing is printed.
+    assert.throws(() => recordsFromBytes(bytes, path, { secrets }), (e) => e.message === '<argument 1>:1: Bearer credential in "text"');
+    assert.throws(() => recordsFromBytes(bytes, path, { argument: 2 }), (e) => e.message === `${path}:1: Bearer credential in "text"`);
+  });
+});

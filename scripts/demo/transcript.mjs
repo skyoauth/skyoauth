@@ -208,7 +208,13 @@ export function hasBearerCredential(text, { joined = false } = {}) {
     const authParam =
       BEARER_AUTH_PARAMS.includes(m[1].toLowerCase()) && ((m[2] === '' && AUTH_PARAM_EQUALS.test(rest)) || (m[2] === '=' && /^(?:\\?"|[A-Za-z0-9!#$%&'*+.^_`|~-])/.test(rest)));
     if (authParam) continue;
-    const value = (m[1] + m[2]).replace(/[.-]+$/, '');
+    // The trailing . and - dropped by a loop from the end: a regular
+    // expression `[.-]+$` retries from every start of a long run that is
+    // not at the end, and takes quadratic time.
+    const token = m[1] + m[2];
+    let end = token.length;
+    while (end > 0 && (token[end - 1] === '.' || token[end - 1] === '-')) end--;
+    const value = token.slice(0, end);
     if (/[0-9_~+/=]/.test(value) || value.length >= 16) return true;
   }
   return false;
@@ -1115,12 +1121,14 @@ export function joinJourneys(lists) {
 // checked with lstat and before the journey files are read. Returns {
 // problems: [{ path, line, message }] (line null for a
 // name or manifest problem), notes: [string], files, records, milestone,
-// joined }: `joined` is the renumbered joined stream (joinJourneys) when
-// nothing failed, else null.
+// joined, manifestBytes }: `joined` is the renumbered joined stream
+// (joinJourneys) and `manifestBytes` the bytes of milestone.json that were
+// checked (render.mjs publishes them as they are) when nothing failed, else
+// null.
 export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, label: dirLabel = argumentLabel(dirArg, argument, secrets), afterList = () => {}, beforeReads = () => {} } = {}) {
   const problems = [];
   const notes = [];
-  const result = { problems, notes, files: 0, records: 0, milestone: null, joined: null };
+  const result = { problems, notes, files: 0, records: 0, milestone: null, joined: null, manifestBytes: null };
   const at = (path, message, line = null) => problems.push({ path, line, message });
   const rules = rulesFor(secrets);
   // The directory as given, trimmed (trimDirArg) but not normalized, so a
@@ -1200,6 +1208,7 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
 
   // The manifest, read before anything is reported.
   let manifest = null;
+  let manifestBytes = null;
   const manifestProblems = [];
   const manifestPath = inDir(MANIFEST, dirShown);
   if (!names.includes(MANIFEST)) manifestProblems.push('missing: a milestone directory holds its manifest');
@@ -1213,7 +1222,10 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
     if (bytes) {
       const parsed = parseManifest(bytes, { secrets });
       if (parsed.problems) manifestProblems.push(...parsed.problems);
-      else manifest = parsed;
+      else {
+        manifest = parsed;
+        manifestBytes = bytes;
+      }
     }
   }
   const listed = manifest ? manifest.journeys.map((id) => ({ id, name: `${id.toLowerCase()}.jsonl` })) : [];
@@ -1344,7 +1356,10 @@ export function checkMilestone(dirArg, { secrets = new Map(), argument = 0, labe
   const titles = tagged.filter((e) => e.type === 'chapter');
   if (titles.length > 1) checkGroups([titles], rules, report('chapter titles', 'titles joined'));
 
-  if (problems.length === 0) result.joined = joined;
+  if (problems.length === 0) {
+    result.joined = joined;
+    result.manifestBytes = manifestBytes;
+  }
   return result;
 }
 

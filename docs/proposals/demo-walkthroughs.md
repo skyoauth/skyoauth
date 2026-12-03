@@ -9,9 +9,10 @@ an invented sample transcript, the `demo-transcripts` job of `ci.yml` (in
 run artifacts, and the Dependabot entry for its one npm dependency,
 `playwright`. Not implemented: the journey runner and every journey of
 section 1, the golden transcripts (`tests/demo/golden/` is empty), the
-redaction at the source (section 2, item 2), chapter markers and one
-video per milestone (designed in section 6, for the lead's review), and the
-release assets of section 5. The rest of this text is the plan as
+redaction at the source (section 2, item 2), the CI steps that render one
+video per milestone (section 6.11, PR 4; the checker, the chapters and the
+milestone render of PRs 1 to 3 are built), and the release assets of
+section 5. The rest of this text is the plan as
 proposed. It answers a request
 of the user (2026-11-27): "a demo walk-through video for the CUJs (no need to
 show every permutation) of each milestone". Each choice is labelled **lead
@@ -315,17 +316,16 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
   characters, U+FEFF, the tag characters, ...); every
   `Default_Ignorable_Code_Point` (also the variation selectors and the
   Hangul fillers U+3164 and U+FFA0); a lone surrogate (`Cs`, as a JSON
-  escape); and U+2028, U+2029, U+2800, U+FFFC and U+1D159. They show nothing or reorder the
-  line, and can split a secret so that no rule sees it whole. A record
-  holding any of them is refused with one message naming the first by its
-  whole code point (`U+E0001`, `U+D800`). Accepted costs: emoji with
-  variation selector 16, zero width joiner sequences and subdivision flags
-  are refused, and so are ZWNJ, ZWJ, RLM and LRM in non-English text. Not
-  found: a character a font draws with no ink (U+A948 under Unifont), because
-  the class is defined by Unicode properties and the listed code points, not
-  by rendering. A
-  printed name has the same characters escaped (`<U+200B>`,
-  `<U+E0001>`). The Bearer
+  escape); and U+2028, U+2029, U+2800, U+FFFC and U+1D159. They show
+  nothing or reorder the line, and can split a secret so that no rule sees
+  it whole. A record holding any of them is refused with one message
+  naming the first by its whole code point (`U+E0001`, `U+D800`). Accepted
+  costs: emoji with variation selector 16, zero width joiner sequences and
+  subdivision flags are refused, and so are ZWNJ, ZWJ, RLM and LRM in
+  non-English text. Not found: a character a font draws with no ink
+  (U+A948 under Unifont), because the class is defined by Unicode
+  properties and the listed code points, not by rendering. A printed name
+  has the same characters escaped (`<U+200B>`, `<U+E0001>`). The Bearer
   rule's blanks are a fixed list, not a regular expression's `\s`: space,
   tab, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F and U+3000
   (`scripts/demo/README.md`).
@@ -346,14 +346,16 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
   `CI passed`; the `demo-transcripts` job of `ci.yml` checks the committed
   transcripts and is.
 
-## 6. Chapters and one video per milestone (design, not built)
+## 6. Chapters and one video per milestone
 
 **Lead pick** (the lead's design and rulings; written down here for review
-before any code). Built: items 1 and 2 of 6.11, the checker (the `chapter`
-record, the milestone mode, `check-milestone` and the sample milestone) and
+before any code). Built: items 1 to 3 of 6.11, the checker (the `chapter`
+record, the milestone mode, `check-milestone` and the sample milestone),
 the timing, player and VTT side (the title card, the chapters VTT,
-`OPENING_MS`); see `scripts/demo/README.md`. Not built: the rest, which is
-the specification of the implementation PRs 3 and 4 of 6.11. The checks of
+`OPENING_MS`) and the renderer (`render.mjs --milestone`, `--commit`, the
+mp4 chapters, staged publication and the deadlines; "As built" in 6.5);
+see `scripts/demo/README.md`. Not built: PR 4 (the CI steps), which is
+specified in 6.7 and 6.11. The checks of
 `scripts/demo/transcript.mjs` stay as they are; this section adds to them.
 
 **6.1 The `chapter` record.** A fifth record type,
@@ -514,9 +516,18 @@ writes to during the check; a guard would need directory file descriptors
 size of a milestone. Each journey file is checked alone, but when every one
 is valid the joined pass serializes all the journeys of the milestone into
 one string before it validates it, so a very large milestone can exceed
-the longest string the runtime allows, or its memory, and abort the run, and the directories after it in the same
-`check-milestone` call are then not checked. That is a failed check, not a
-leak: nothing of the records is printed.
+the longest string the runtime allows, or its memory, and abort the run,
+and the directories after it in the same `check-milestone` call are then
+not checked. That is a failed check, not a leak: nothing of the records is
+printed.
+
+Both accepted limits apply to `render.mjs --milestone` too: it reads a
+milestone only through `checkMilestone` (one read, then the joined stream
+it validated and the manifest bytes it parsed are played and published),
+so a render inherits the directory race and the aggregate size limit. A
+milestone too large to join fails its own render like any other failure
+(the next directories are still rendered, exit 1 at the end), unless the
+process runs out of memory and aborts.
 
 **Follow-ups to 6.3 (not built):**
 
@@ -534,6 +545,19 @@ leak: nothing of the records is printed.
   (`readNoFollow` without a cap) and then checked line by line
   (`MAX_RECORD_BYTES` per record), so a very large journey file is in
   memory before any check rejects it.
+- two names that `render.mjs` prints are not checked against the secret
+  rules and values, only escaped (the paragraph on printed names above
+  lists those that are): the `--out` directory, in the success line
+  (`render: wrote <out>/m1a.mp4, ...`) and in the `--out` errors, and the
+  `DEMO_KEEP_RAW` directory. The output names themselves are covered: a
+  single transcript's name must match no secret rule or value (the render
+  fails before any tool), and a milestone's is its validated id.
+- a `--secret-file` error is raised as its file loads (`configuredSecrets`),
+  so its path, or a key path in it, is checked against the values
+  configured before it but not those of a later `--secret-file`, which is
+  not loaded yet: a path that holds a value only a later file configures is
+  printed. Closing it is optional: defer the file errors, as the
+  `--secret-env` errors are, until every file is loaded.
 
 **6.4 Timing and the opening commit caption.** The milestone video plays
 the joined stream: every time comes from `timing.buildTimeline(joined
@@ -635,6 +659,43 @@ timeout and a hard kill (`SIGKILL`). The job's `timeout-minutes` is 15 (setup
 and the e2e test) plus, for each milestone, twice its video length in minutes
 plus 2, rounded up; the PR that adds a milestone raises it.
 
+**As built (PR 3)**, where the text above left a choice or was silent:
+
+- **The chapters move with the cut.** The lead-in cut is an output `-ss`,
+  and ffmpeg 6.1.1 moves the chapters it copies from an input by the
+  output's start, so without a correction every chapter came out early by
+  the cut. The metadata input carries `-itsoffset <cut>` (the same seconds
+  as `-ss`), and the mp4 chapters then equal the chapters VTT to the
+  millisecond (e2e).
+- **One data stream only with chapters.** A single transcript with no
+  chapter record has no chapter, so its mp4 has no data stream (one video
+  stream, as before); a single transcript writes no chapters VTT. With a
+  chapter record at step 0 it has one chapter, as the e2e sample milestone
+  has two.
+- **Outputs are never replaced.** ffmpeg runs with `-n`, not `-y`, and the
+  single-transcript render goes through the same staged publication, so
+  rendering into a `--out` that already holds the outputs fails the
+  pre-check (the README's example uses a fresh directory). A single
+  transcript's output name must be plain (letters, digits, `.`, `_`, `-`,
+  not first `.` or `-`, so `SHA256SUMS` can list it) and match no secret
+  rule or value.
+- **`SHA256SUMS`, strictly:** each line `<64 lower-case hex>  <name>` (two
+  spaces, text mode, no `*`), the name plain, the names strictly ascending
+  (so none twice), a final line feed, at most 1 MiB; an empty file is
+  accepted. A link or a non-regular file is refused (`readNoFollow`). A
+  parse error names the line number only. One writer at a time: two
+  renders into one `--out` at once are not supported, since the later
+  rename would drop the other's new lines (a lock is a follow-up if CI
+  ever runs them in parallel).
+- **The staging directory** is `<out>/.staging-XXXXXX`; the pre-check
+  reports the output names before it reads `SHA256SUMS`, and `SHA256SUMS`
+  is read again strictly just before it is rewritten (a name listed since
+  the pre-check fails the render, and nothing is published).
+- **The tool timeouts:** `TOOL_TIMEOUT_MS` (120 s) for a call that does not
+  read the recording, and 120 s plus four times the timeline's length for
+  one that does (the duration probe, blackdetect, the frame checks, the
+  encode), each with `SIGKILL`.
+
 **6.6 Determinism.** Unchanged rule: the transcripts are compared, never the
 mp4. Compared byte for byte between two runs: each journey file (the harness
 against its golden) and the derived joined stream, captions VTT, chapters
@@ -730,24 +791,24 @@ test, and a mutant the test kills:
 **6.11 Implementation breakdown.** Four PRs, each with its tests. No golden
 transcript lands before PR 4, which puts `check-milestone` in CI.
 
-1. `transcript.mjs`: the `chapter` type, the milestone mode, the names and
-   the manifest, `check-milestone`, the join, the stripped pass, the title
-   window and the error mapping; an invented sample milestone under
-   `scripts/demo/sample/m1a/` (two short journeys, captions marked `SAMPLE`)
-   so the milestone path runs in CI before any real journey.
-2. `timing.js`, `player.html`, `vtt.mjs`: the title card and its duration, the
-   empty caption bar after it, caption cues cut at a chapter, the chapters
-   VTT, `OPENING_MS`.
-3. `render.mjs`: `--milestone`, `--commit` and the lead-in with the
+1. (built) `transcript.mjs`: the `chapter` type, the milestone mode, the
+   names and the manifest, `check-milestone`, the join, the stripped pass,
+   the title window and the error mapping; an invented sample milestone
+   under `scripts/demo/sample/m1a/` (two short journeys, captions marked
+   `SAMPLE`) so the milestone path runs in CI before any real journey.
+2. (built) `timing.js`, `player.html`, `vtt.mjs`: the title card and its
+   duration, the empty caption bar after it, caption cues cut at a chapter,
+   the chapters VTT, `OPENING_MS`.
+3. (built) `render.mjs`: `--milestone`, `--commit` and the lead-in with the
    final-stream validation, the ffmpeg chapter metadata (`-map_metadata 1`),
    staged publication with rollback, the deadlines, the merged `SHA256SUMS`,
    the single-transcript lead-in text (6.4), the e2e test, which is the only
    place the sample milestone is rendered (6.7).
-4. CI: the `ci.yml` `check-milestone` step, the `demo.yml` render, verify and
-   upload steps, the `--commit` value and the head-SHA checkout on
-   `pull_request` (6.4), no render of the sample milestone (6.7), the
-   timeout, the wiring tests and the docs. The journeys and their golden files are separate later PRs, as in
-   section 2.
+4. (not built) CI: the `ci.yml` `check-milestone` step, the `demo.yml`
+   render, verify and upload steps, the `--commit` value and the head-SHA
+   checkout on `pull_request` (6.4), no render of the sample milestone
+   (6.7), the timeout, the wiring tests and the docs. The journeys and their
+   golden files are separate later PRs, as in section 2.
 
 ## Decisions requested
 
