@@ -443,7 +443,7 @@ fn chain_links(case: &Value) -> u64 {
 
 /// Runs every case this process can build, each in a fresh case root,
 /// and returns the names of the cases run and of those skipped.
-pub fn run_socket_path_cases(fixture: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+fn run_socket_path_cases(fixture: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
     let probe = TempDir::new();
     let roles = Roles::of(probe.uid());
     drop(probe);
