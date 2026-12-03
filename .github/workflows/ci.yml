@@ -144,18 +144,30 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/root-transport-run.test.mjs
 
+      # TLS test fixtures (docs/testing/conformance-layout.md 1.3): the
+      # committed _tls set against its documented properties with openssl
+      # (preinstalled on the runner), the checker's mutants and a fresh
+      # generation.
+      - name: Check and self-test the TLS fixtures
+        if: success() || failure()
+        run: node --test scripts/ci/check-tls-fixtures.test.mjs
+
   # Demo walk-through transcripts (docs/proposals/demo-walkthroughs.md §2
   # and §5, scripts/demo/README.md): the pure self-tests of scripts/demo
   # (every *.test.mjs but *.e2e.test.mjs: no browser, no ffmpeg) and the
   # transcript check over every committed transcript. The check refuses
   # known shapes and known values only: PEM headers, JWT-shaped strings,
   # Bearer credentials, hex runs of 96 or more digits, base64url runs of 86
-  # or more characters, and the seeds of the committed *.test-key.json
-  # fixtures, each also across line breaks and adjacent records; plus
-  # wall-clock values and control characters per line. It does not find a
-  # credential of another shape (a 64-digit hex key or seed not in a
-  # fixture, a short opaque token without the Bearer scheme, a password),
-  # so a reviewer still reads every golden transcript. Like docs-check it
+  # or more characters, and the values of the committed *.test-key.json
+  # fixtures (the recovery seeds; of a PEM key, its whole text, each base64
+  # body line of 8 or more characters, the joined body and the DER bytes as
+  # hex in either case and as base64url; the encrypted key's password), each
+  # also across line breaks and adjacent records; plus wall-clock values and
+  # control characters per line. It does not find a credential of another
+  # shape (a 64-digit hex key or seed not in a fixture, a short opaque token
+  # without the Bearer scheme, a password), nor a part of a key's DER, such
+  # as its private scalar or seed, in hex or base64, so a reviewer still
+  # reads every golden transcript. Like docs-check it
   # runs for every change, docs-only ones included, so it does not need
   # `changes`. The rendering (Chromium, ffmpeg) is in demo.yml, which
   # `ci-passed` does not need. `npm ci` installs playwright from the
@@ -192,8 +204,10 @@ jobs:
           node --test "${tests[@]}"
 
       # The golden transcripts under tests/demo (none yet: the directory
-      # holds only .gitkeep) and the sample, against the seeds of every
-      # committed test key (--secret-file). The checker refuses an empty
+      # holds only .gitkeep) and the sample, against the values of every
+      # committed test key (--secret-file: the recovery seeds, the TLS keys'
+      # PEM texts, body lines and DER in hex and base64url, and the encrypted
+      # key's password). The checker refuses an empty
       # file list (exit 2); the sample keeps the list non-empty, and the
       # golden and key counts are printed, so no golden is a visible state,
       # not a vacuous pass. No test key at all fails the step.
@@ -206,12 +220,43 @@ jobs:
           mapfile -d '' keys < <(find tests/conformance/fixtures -type f -name '*.test-key.json' -print0 | LC_ALL=C sort -z)
           echo "Golden transcripts under tests/demo: ${#goldens[@]}; test-key files: ${#keys[@]}"
           if [ "${#keys[@]}" -eq 0 ]; then
-            echo "No *.test-key.json under tests/conformance/fixtures: nothing to check the seeds against"
+            echo "No *.test-key.json under tests/conformance/fixtures: no test key values to check against"
             exit 1
           fi
           secret_files=()
           for key in "${keys[@]}"; do secret_files+=(--secret-file "$key"); done
           node scripts/demo/transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl "${goldens[@]}"
+
+      # The milestone directories (docs/proposals/demo-walkthroughs.md §6.3,
+      # §6.7): the sample milestone, always passed so the list is never
+      # empty, and every tests/demo/golden/*/ directory (none yet), against
+      # the values of every committed test key. nullglob: with no golden
+      # directory the glob passes nothing, not itself; dotglob: a hidden
+      # directory is passed too, and refused for its name. A .jsonl under
+      # tests/demo/golden/ outside a milestone directory fails the step; its
+      # name is not printed (the checker never echoes a name as given), the
+      # find in the message lists it. workflows.test.mjs pins this step.
+      - name: Check the milestones
+        if: success() || failure()
+        shell: bash
+        run: |
+          test -d tests/demo/golden
+          shopt -s nullglob dotglob
+          milestones=(tests/demo/golden/*/)
+          mapfile -d '' strays < <(find tests/demo/golden -name '*.jsonl' ! -path 'tests/demo/golden/*/*' -print0)
+          mapfile -d '' keys < <(find tests/conformance/fixtures -type f -name '*.test-key.json' -print0 | LC_ALL=C sort -z)
+          echo "Golden milestone directories: ${#milestones[@]}; test-key files: ${#keys[@]}"
+          if [ "${#strays[@]}" -ne 0 ]; then
+            echo "${#strays[@]} .jsonl file(s) under tests/demo/golden/ outside a milestone directory; list them with: find tests/demo/golden -name '*.jsonl' ! -path 'tests/demo/golden/*/*'"
+            exit 1
+          fi
+          if [ "${#keys[@]}" -eq 0 ]; then
+            echo "No *.test-key.json under tests/conformance/fixtures: no test key values to check against"
+            exit 1
+          fi
+          secret_files=()
+          for key in "${keys[@]}"; do secret_files+=(--secret-file "$key"); done
+          node scripts/demo/transcript.mjs check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"
 
   rust:
     name: Rust format, lint, test, docs (${{ matrix.arch }})

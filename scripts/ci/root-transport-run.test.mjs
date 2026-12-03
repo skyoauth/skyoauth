@@ -7,9 +7,11 @@
 // and branches outside the selections (in tests and in test helpers), and
 // the selections' test counts, which it refuses to take where a
 // selection's tests come from what it cannot count (a test-writing macro,
-// rstest, test_case, a cfg_attr); and the files no test target compiles
-// in, which must hold no test and no notice. Attributes are read from the
-// code with its comments blanked, one attribute however it is wrapped.
+// rstest, test_case, a cfg_attr, a macro passed a test); and the files no
+// test target compiles in, which must hold no test and no notice.
+// Attributes are read from the code with its comments blanked, one
+// attribute however it is wrapped, and each cfg where it applies (its item
+// or module).
 // Every file it writes lives under one temporary directory, removed
 // afterwards (a scratch copy of a source lives in memory only); nothing
 // runs as root or reaches a network.
@@ -409,30 +411,53 @@ const macroCalls = cached((file) => {
 });
 
 // An attribute's text (between `#[` and `]`, comments blanked, white
-// space collapsed): { text, inner, path, cfg, pathValue, test, generator }.
-// `test` is a test attribute the scan counts (`#[test]`,
-// `#[tokio::test...]`); `generator`, one that makes tests it cannot count:
-// any other attribute with a path segment that says test (`test_case`,
-// `test_log::test`, `async_std::test`, `wasm_bindgen_test`), the attribute
-// macros of rstest and the like, or a `cfg_attr` that applies one of these.
+// space collapsed): { text, inner, path, cfg, pathValue, predicate,
+// applied, test, generator }. `path` is its path with white space and a
+// leading `::` dropped (`#[::tokio::test]` is `tokio::test`). `test` is a
+// test attribute the scan counts (`#[test]`, `#[tokio::test...]`);
+// `generator`, one that makes tests it cannot count: any other attribute
+// with a path segment that says test (`test_case`, `test_log::test`,
+// `async_std::test`, `wasm_bindgen_test`), the attribute macros of rstest
+// and the like, or a `cfg_attr` that applies one of these. A `cfg_attr`'s
+// `predicate` and the paths of the attributes it `applied` are its
+// top-level arguments, split at the commas outside nested lists and string
+// literals (`allow(dead_code, clippy::x)` is one attribute, `allow`).
 const COUNTED_TESTS = ['test', 'tokio::test'];
 const GENERATING = /test|^(rstest|case|values|fixture|template|apply|proptest|quickcheck|serial|parallel)$/;
-function attribute(text, inner, line) {
-  const path = /^[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*/.exec(text)?.[0].replace(/\s+/g, '') ?? '';
-  const args = text.slice(/^[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*/.exec(text)?.[0].length ?? 0).trim();
-  const test = COUNTED_TESTS.includes(path);
-  let generator = !test && path.split('::').some((segment) => GENERATING.test(segment));
-  if (path === 'cfg_attr') {
-    // The attributes it applies: after its predicate's top-level comma.
-    let depth = 0;
-    let comma = -1;
-    for (let k = 0; k < args.length && comma < 0; k++) {
-      if (args[k] === '(') depth++;
-      else if (args[k] === ')') depth--;
-      else if (args[k] === ',' && depth === 1) comma = k;
+const ATTRIBUTE_PATH = /^(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*/;
+const pathOf = (text) => ATTRIBUTE_PATH.exec(text)?.[0].replace(/\s+/g, '').replace(/^::/, '') ?? '';
+const generating = (path) => path !== '' && !COUNTED_TESTS.includes(path) && path.split('::').some((segment) => GENERATING.test(segment));
+// The top-level parts of a list's inside: split at the commas outside
+// nested brackets and string literals, each trimmed, empty ones dropped.
+function topLevel(text) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let k = 0; k < text.length; k++) {
+    if (text[k] === '"') {
+      for (k++; k < text.length && text[k] !== '"'; k++) if (text[k] === '\\') k++;
+    } else if ('([{'.includes(text[k])) depth++;
+    else if (')]}'.includes(text[k])) depth--;
+    else if (text[k] === ',' && depth === 0) {
+      parts.push(text.slice(from, k).trim());
+      from = k + 1;
     }
-    const applied = comma < 0 ? '' : args.slice(comma + 1, -1);
-    if (applied.split(',').some((a) => /^[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*/.exec(a.trim())?.[0].replace(/\s+/g, '').split('::').some((segment) => segment === 'test' || GENERATING.test(segment)))) generator = true;
+  }
+  parts.push(text.slice(from).trim());
+  return parts.filter((p) => p !== '');
+}
+function attribute(text, inner, line) {
+  const path = pathOf(text);
+  const args = text.slice(ATTRIBUTE_PATH.exec(text)?.[0].length ?? 0).trim();
+  const test = COUNTED_TESTS.includes(path);
+  let generator = generating(path);
+  let predicate = null;
+  let applied = [];
+  if (path === 'cfg_attr' && /^\(.*\)$/.test(args)) {
+    const [first = null, ...rest] = topLevel(args.slice(1, -1));
+    predicate = first;
+    applied = rest.map(pathOf);
+    if (applied.some((p) => COUNTED_TESTS.includes(p) || generating(p))) generator = true;
   }
   return {
     text,
@@ -441,10 +466,79 @@ function attribute(text, inner, line) {
     path,
     cfg: path === 'cfg' && /^\(.*\)$/.test(args) ? args.slice(1, -1).trim() : null,
     pathValue: path === 'path' ? (/^=\s*"([^"]*)"$/.exec(args)?.[1] ?? null) : null,
+    predicate,
+    applied,
     test,
     generator,
   };
 }
+// Every attribute of some code (outer and inner, wherever it stands: on an
+// item, on a parameter, in a macro's body or its arguments), each
+// attribute() and { at, end }, its offsets. `bare` is the same text with
+// the literals kept (lex), for the text of each.
+function attributesIn(code, bare = code, lineAt = () => 0, where = 'code') {
+  const out = [];
+  for (const m of code.matchAll(/#\s*(!?)\s*\[/g)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = open;
+    for (; close < code.length; close++) {
+      if ('([{'.includes(code[close])) depth++;
+      else if (')]}'.includes(code[close]) && --depth === 0) break;
+    }
+    if (code[close] !== ']') throw new Error(`${where}:${lineAt(m.index)}: an attribute that is not closed`);
+    out.push({ ...attribute(bare.slice(open + 1, close).replace(/\s+/g, ' ').trim(), m[1] === '!', lineAt(m.index)), at: m.index, end: close + 1 });
+  }
+  return out;
+}
+const fileAttributes = cached((file) => {
+  const { code, bare, lineAt } = lexed(file);
+  return attributesIn(code, bare, lineAt, file);
+});
+// Whether a cfg predicate names `test` as a condition that holds: the bare
+// word `test`, not under a `not(...)` (an odd number of them), and not a
+// string or a key's value (`feature = "test-support"`). Code under it is
+// test code; under `cfg(not(test))` it is not.
+function cfgNamesTest(expr) {
+  const tokens = expr.match(/\w+|"(?:[^"\\]|\\.)*"|[(),=]/g) ?? [];
+  let k = 0;
+  let found = false;
+  const parse = (negated) => {
+    const name = tokens[k++];
+    if (['any', 'all', 'not'].includes(name) && tokens[k] === '(') {
+      k++;
+      while (k < tokens.length && tokens[k] !== ')') {
+        parse(name === 'not' ? !negated : negated);
+        if (tokens[k] === ',') k++;
+      }
+      k++;
+    } else if (tokens[k] === '=') k += 2;
+    else if (name === 'test' && !negated) found = true;
+  };
+  while (k < tokens.length) {
+    parse(false);
+    if (tokens[k] === ',') k++;
+  }
+  return found;
+}
+// The macro_rules! of a file: { name, line, offset, open, close, body },
+// its body as code (comments and literals blanked) and its delimiters'
+// offsets.
+const macroRules = cached((file) => {
+  const { code, lineAt } = lexed(file);
+  const out = [];
+  for (const m of code.matchAll(/\bmacro_rules\s*!\s*([A-Za-z_]\w*)\s*([([{])/g)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = open;
+    for (; close < code.length; close++) {
+      if ('([{'.includes(code[close])) depth++;
+      else if (')]}'.includes(code[close]) && --depth === 0) break;
+    }
+    out.push({ name: m[1], line: lineAt(m.index), offset: m.index, open, close, body: code.slice(open, close + 1) });
+  }
+  return out;
+});
 // The attributes that start a line of a file's code (after its
 // indentation): 0-based line -> { end, attrs }, `end` the line the last of
 // them closes on. Several on one line, and one written over several lines
@@ -454,10 +548,14 @@ function attribute(text, inner, line) {
 // (`fn`, `mod`, `impl`) or an attribute is a test, a test-generating one or
 // a `#[path]` (rustfmt writes none of these so); otherwise (an attribute on
 // a parameter or a field, which rustfmt writes on the line of its code:
-// `    #[cfg(unix)] fd: i32,`) the line is code, and no entry.
+// `    #[cfg(unix)] fd: i32,`) the line is code, and no entry. In a
+// macro_rules! body, which rustfmt leaves as written, an attribute and code
+// on one line (`#[allow(dead_code)] fn $name() {}`) are a template's text:
+// code, and no entry (uncountedTests reads the body's test attributes).
 const ITEM = /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:const|async|unsafe|default)\s+|extern\s*(?:"[^"]*"\s*)?)*(?:fn|mod|impl)\b/;
 const attributeLines = cached((file) => {
   const { code, bare, starts, lineAt } = lexed(file);
+  const bodies = macroRules(file);
   const codeLines = code.split('\n');
   const out = new Map();
   for (let k = 0; k < codeLines.length; k++) {
@@ -487,7 +585,8 @@ const attributeLines = cached((file) => {
     }
     const end = lineAt(Math.min(at, code.length - 1)) - 1;
     if (trailing !== null) {
-      if (ITEM.test(trailing) || attrs.some((a) => a.test || a.generator || a.path === 'path')) {
+      const template = bodies.some((b) => b.open < starts[k] && starts[k] < b.close);
+      if (!template && (ITEM.test(trailing) || attrs.some((a) => a.test || a.generator || a.path === 'path'))) {
         throw new Error(`${file}:${k + 1}: #[${attrs.map((a) => a.text).join('] #[')}] and code on one line: write each attribute on lines of its own, as rustfmt does`);
       }
       continue;
@@ -505,15 +604,30 @@ const attributeLines = cached((file) => {
 // included file is scanned as part of the file that includes it). It reads
 // the code alone (comments and literals blanked), and every `mod`, `#[path]`
 // and `include!` there must be one it followed, else it throws: a module
-// it could not follow would be a file no check reads.
+// it could not follow would be a file no check reads. A file's inner cfg
+// (`#![cfg(...)]`) is one of the inner attributes at its top, before any
+// item; one inside an inline module (`mod x {\n    #![cfg(...)]`) is that
+// module's, not the file's.
+const fileInnerCfgs = (file) => {
+  const items = attributeLines(file);
+  const out = [];
+  const codeLines = lexed(file).code.split('\n');
+  for (let k = 0; k < codeLines.length; k++) {
+    const item = items.get(k);
+    if (item) {
+      out.push(...item.attrs.filter((a) => a.inner && a.cfg !== null).map((a) => a.cfg));
+      k = item.end;
+    } else if (codeLines[k].trim() !== '') break;
+  }
+  return out;
+};
 function moduleFiles(root) {
   const out = [];
   const walk = (file, dir, path, cfgs) => {
     const { code } = lexed(file);
     const codeLines = code.split('\n');
     const items = attributeLines(file);
-    const inner = [...items.values()].flatMap(({ attrs }) => attrs.filter((a) => a.inner && a.cfg !== null).map((a) => a.cfg));
-    const own = [...cfgs, ...inner];
+    const own = [...cfgs, ...fileInnerCfgs(file)];
     out.push({ file, path, cfgs: own });
     const stack = [{ indent: -1, dir, path, cfgs: own }];
     let pathAttr = null;
@@ -531,6 +645,7 @@ function moduleFiles(root) {
       const item = items.get(k);
       if (item) {
         skip = item.end;
+        if (stack.length > 1) stack.at(-1).cfgs.push(...item.attrs.filter((x) => x.inner && x.cfg !== null).map((x) => x.cfg));
         for (const a of item.attrs.filter((x) => !x.inner)) {
           if (a.path === 'path') {
             if (a.pathValue === null) throw new Error(`${file}:${a.line}: #[${a.text}]: a #[path] that is not one string literal`);
@@ -575,32 +690,67 @@ function moduleFiles(root) {
   return out;
 }
 
-// The functions of a file: { name, start, end, test, cfgs, mods, public },
-// with their 0-based first and last lines (the closing `}` at the `fn`'s
-// indentation; a declaration without a body, or a body on one line, ends
-// where it starts), whether an attribute above is `#[test]` or
-// `#[tokio::test...]`, the cfg predicates of its attributes and of the
-// inline modules around it, those modules' path (`a::b::`), and whether
-// it is visible outside its module (`pub`, `pub(crate)`, `pub(super)`,
-// `pub(in ...)`; not `pub(self)`). And its inline modules: { path, start,
-// end }, their 0-based lines (the `mod NAME {` and its closing `}`).
+// The functions of a file: { name, start, end, test, cfgs, mods,
+// visibility, owner }, with their 0-based first and last lines (the
+// closing `}` at the `fn`'s indentation; a declaration without a body, or a
+// body on one line, ends where it starts), whether an attribute above is
+// `#[test]` or `#[tokio::test...]`, the cfg predicates of its attributes
+// and of the inline modules around it (their inner `#![cfg]` too), those
+// modules' path (`a::b::`), its visibility as written (`pub`,
+// `pub(crate)`, `pub(super)`, `pub(in ...)`, `pub(self)` or none; reachOf
+// reads it), and the `impl` or `trait` block it is in, if any: { kind: 'impl', trait, type }
+// (whether it implements a trait, and then the implementing type's name)
+// or { kind: 'trait', visibility, mods }.
+// Its inline modules: { path, start, end, from, cfgs }, their 0-based lines
+// (the `mod NAME {` and its closing `}`; `from`, its first attribute's).
+// Its types, by name: [{ visibility, mods }] (struct, enum, union, type).
+// Its statics and consts: { name, visibility, start, end, mods }. And the
+// extents of its items under attributes: { start, end, cfgs }, from the
+// first attribute to the item's last line, with the item's cfg predicates
+// (cfgsAt).
 const scopes = cached((file) => {
   const { code, starts } = lexed(file);
   const codeLines = code.split('\n');
   const items = attributeLines(file);
   const out = [];
   const mods = [];
+  const types = new Map();
+  const statics = [];
+  const extents = [];
   const stack = [{ indent: -1, path: '', cfgs: [] }];
+  const indentOf = (l) => l.length - l.trimStart().length;
+  // The last line of an item that starts on line k: the first later line
+  // at its indentation that starts with a closing bracket (`)`, `});`,
+  // `}`), past a `where` clause and its `{`, or the line before the next
+  // line at its indentation or less (an item on one line ends there). (A
+  // function's own end is found from its `fn` line.)
+  const itemEnd = (k) => {
+    const indent = indentOf(codeLines[k]);
+    for (let j = k + 1; j < codeLines.length; j++) {
+      const l = codeLines[j].trimEnd();
+      if (l.trim() === '' || indentOf(l) > indent) continue;
+      if (indentOf(l) < indent) return j - 1;
+      if (/^\s*[)\]}]/.test(l)) return j;
+      if (!/^\s*(?:where|\{)$/.test(l)) return j - 1;
+    }
+    return codeLines.length - 1;
+  };
   let attrCfgs = [];
   let attrTest = false;
+  let attrStart = -1;
   let skip = -1;
   codeLines.forEach((text, k) => {
     if (k <= skip) return;
     const trimmed = text.trimEnd();
-    if (stack.length > 1 && trimmed === `${' '.repeat(stack.at(-1).indent)}}`) stack.pop().mod.end = k;
+    if (stack.length > 1 && trimmed === `${' '.repeat(stack.at(-1).indent)}}`) {
+      const closed = stack.pop();
+      if (closed.mod) closed.mod.end = k;
+    }
     const item = items.get(k);
     if (item) {
       skip = item.end;
+      if (attrStart < 0) attrStart = k;
+      if (stack.length > 1) stack.at(-1).cfgs.push(...item.attrs.filter((x) => x.inner && x.cfg !== null).map((x) => x.cfg));
       for (const a of item.attrs.filter((x) => !x.inner)) {
         if (a.cfg !== null) attrCfgs.push(a.cfg);
         if (a.test) attrTest = true;
@@ -608,38 +758,82 @@ const scopes = cached((file) => {
       return;
     }
     if (trimmed === '') return;
+    const top = stack.at(-1);
+    const itemCfgs = [...top.cfgs, ...attrCfgs];
+    const vis = /^\s*(pub(?:\s*\([^)]*\))?\s+)?/.exec(text)[1]?.replace(/\s+/g, '').replace(/^pub\(in/, 'pub(in ') ?? '';
+    let end = null;
     const mod = /^(\s*)(?:pub(?:\([^)]*\))? )?mod (\w+)\s*\{$/.exec(trimmed);
     if (mod) {
-      const path = `${stack.at(-1).path}${mod[2]}::`;
-      mods.push({ path, start: k, end: codeLines.length - 1 });
-      stack.push({ indent: mod[1].length, path, cfgs: [...stack.at(-1).cfgs, ...attrCfgs], mod: mods.at(-1) });
+      const path = `${top.path}${mod[2]}::`;
+      const cfgs = [...itemCfgs];
+      mods.push({ path, start: k, end: codeLines.length - 1, from: attrStart < 0 ? k : attrStart, cfgs });
+      stack.push({ indent: mod[1].length, path, cfgs, mod: mods.at(-1) });
+    }
+    const block = /^(\s*)(?:pub(?:\([^)]*\))? )?(?:unsafe )?(impl|trait)\b(.*)$/.exec(trimmed);
+    if (block) {
+      const opens = codeLines.findIndex((l, j) => j >= k && /[{;}]$/.test(l.trimEnd()));
+      if (opens >= 0 && codeLines[opens].trimEnd().endsWith('{')) {
+        const header = codeLines.slice(k, opens + 1).join(' ').replace(/\s+/g, ' ').trim();
+        let owner;
+        if (block[2] === 'trait') owner = { kind: 'trait', visibility: vis, mods: top.path };
+        else {
+          // `impl<..> Trait for Type<..> {`: the type after ` for ` (a
+          // higher-ranked bound is written `for<'a>`, with no space).
+          const forAt = /\bfor\s+/.exec(header);
+          const target = (forAt ? header.slice(forAt.index + forAt[0].length) : '').replace(/^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)*/, '');
+          owner = { kind: 'impl', trait: forAt !== null, type: /^(?:[A-Za-z_]\w*\s*::\s*)*([A-Za-z_]\w*)/.exec(target)?.[1] ?? null };
+        }
+        stack.push({ indent: block[1].length, path: top.path, cfgs: [...itemCfgs], owner });
+        skip = opens;
+        end = itemEnd(k);
+      }
+    }
+    const type = /^\s*(?:pub(?:\([^)]*\))? )?(?:struct|enum|union|type) ([A-Za-z_]\w*)/.exec(text);
+    if (type) {
+      if (!types.has(type[1])) types.set(type[1], []);
+      types.get(type[1]).push({ visibility: vis, mods: top.path });
+    }
+    const constant = /^\s*(?:pub(?:\([^)]*\))? )?(?:static|const)\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:/.exec(text);
+    if (constant) {
+      end = itemEnd(k);
+      statics.push({ name: constant[1], visibility: vis, start: k, end, mods: top.path });
     }
     const fn = /^(\s*)(pub(?:\([^)]*\))? )?(?:const )?(?:async )?(?:unsafe )?(?:extern "\s*" )?fn (\w+)/.exec(text);
     if (fn) {
       const rest = code.slice(starts[k]);
       const brace = rest.indexOf('{');
       const semi = rest.indexOf(';');
-      let end = k;
+      end = k;
       if (brace >= 0 && (semi < 0 || brace < semi) && !/\}$/.test(trimmed)) {
         end = codeLines.findIndex((l, j) => j > k && l.trimEnd() === `${fn[1]}}`);
         if (end < 0) throw new Error(`${file}:${k + 1}: fn ${fn[3]}: no closing } at its indentation`);
       }
-      const visibility = fn[2]?.replace(/\s+/g, '') ?? '';
-      out.push({ name: fn[3], start: k, end, test: attrTest, cfgs: [...stack.at(-1).cfgs, ...attrCfgs], mods: stack.at(-1).path, public: visibility !== '' && visibility !== 'pub(self)' });
+      const visibility = fn[2]?.replace(/\s+/g, '').replace(/^pub\(in/, 'pub(in ') ?? '';
+      out.push({ name: fn[3], start: k, end, test: attrTest, cfgs: itemCfgs, mods: top.path, visibility, owner: top.owner });
     }
+    if (attrCfgs.length && !mod) extents.push({ start: attrStart, end: end ?? itemEnd(k), cfgs: itemCfgs });
     attrCfgs = [];
     attrTest = false;
+    attrStart = -1;
   });
-  return { fns: out, mods };
+  return { fns: out, mods, types, statics, extents };
 });
 const functions = (file) => scopes(file).fns;
+// The cfg predicates code on a 1-based line of a file is under, within
+// the file (its module file's own are moduleFiles' cfgs): of the inline
+// modules around it and of the items under attributes around it (the
+// attributes' lines too).
+const cfgsAt = (file, line) => {
+  const { mods, extents } = scopes(file);
+  return [...mods, ...extents].filter((e) => (e.from ?? e.start) <= line - 1 && line - 1 <= e.end).flatMap((e) => e.cfgs);
+};
 // The path of the inline modules (`a::b::`) around a 1-based line.
 const modsAt = (file, line) => scopes(file).mods.filter((m) => m.start <= line - 1 && line - 1 <= m.end).at(-1)?.path ?? '';
 // The innermost function around a 1-based line, if any.
 const functionAt = (file, line) => functions(file).filter((f) => f.start <= line - 1 && line - 1 <= f.end).at(-1);
 
 // Every test target of the workspace, as nextest names its binary: { id,
-// kind, root }. From the manifests: the workspace's members and of each its
+// kind, root, dir }, `dir` its member's directory. From the manifests: the workspace's members and of each its
 // library (`src/lib.rs`: its unit tests), its binary (`src/main.rs`) and
 // `src/bin/*` binaries, `tests/*.rs` and `tests/*/main.rs` unless
 // `autotests = false`, and each `[[test]]`. A manifest table or a
@@ -699,6 +893,7 @@ function workspaceTargets() {
       const name = /^name = "([^"]+)"$/m.exec(body)[1];
       out.push({ id: `${pkg}::${name}`, kind: 'test', root: join(dir, /^path = "([^"]+)"$/m.exec(body)?.[1] ?? `tests/${name}.rs`) });
     }
+    for (const t of out) t.dir ??= dir;
   }
   return out;
 }
@@ -716,13 +911,140 @@ const workspaceFilesOnce = cached(() => {
   return files;
 });
 const workspaceFiles = () => workspaceFilesOnce('all');
-// Whether a line of a file, in this function (if any), is in a selection
-// in every target and module the file is in: its module is in a
-// selection's prefix, or the function is the test a selection names.
-const inSelections = (file, f) =>
-  workspaceFiles()
+// Which code can reach a function or a static: an item is visible in the
+// module path (`a::b::`, '' the crate root) its visibility names and in
+// every module under it (reachOf, for one declared in the module `own`):
+// its own module (none, `pub(self)`), its parent (`pub(super)`), the module
+// of `pub(in crate::..|self::..|super::..)`, or the whole crate (`pub`,
+// `pub(crate)`). An integration test target is a crate of its own: a
+// `pub` helper of it is visible to that target's tests only, so a helper
+// of a selection that selects its whole target is in it whatever its
+// visibility. A method of a trait impl has no visibility of its own: it
+// is visible where its type is (the type's declaration in the same file;
+// none there, the whole crate), and a trait's methods where the trait is.
+// This is the declared reach, not narrowed by the modules around it: it
+// can only be wider than the real one. What calls a helper is another
+// matter (reachedFromOutside): it is matched by name, and can be missed.
+const parentOf = (path) => path.replace(/[A-Za-z_]\w*::$/, '');
+function reachOf(own, visibility) {
+  if (visibility === '' || visibility === 'pub(self)') return own;
+  if (visibility === 'pub(super)') return parentOf(own);
+  const named = /^pub\(in (.+)\)$/.exec(visibility);
+  if (!named) return '';
+  const [first, ...rest] = named[1].replace(/\s+/g, '').split('::');
+  let path = { crate: '', self: own, super: parentOf(own) }[first];
+  if (path === undefined) return '';
+  for (const segment of rest) path = segment === 'super' ? parentOf(path) : `${path}${segment}::`;
+  return path;
+}
+// The longest module path that starts every one of these.
+const commonPath = (paths) =>
+  paths.reduce((a, b) => {
+    const x = a.split('::');
+    const y = b.split('::');
+    let i = 0;
+    while (i < x.length - 1 && i < y.length - 1 && x[i] === y[i]) i++;
+    return x.slice(0, i).map((s) => `${s}::`).join('');
+  });
+// The units of a file that code can call or name: its functions and its
+// statics and consts outside any function: { name, start, end, mods, fn }
+// or { ..., item }, and `body`, their code with their own `fn NAME` or
+// `static NAME` blanked.
+const unitsOf = cached((file) => {
+  const { fns, statics } = scopes(file);
+  const codeLines = lexed(file).code.split('\n');
+  const body = (u, keyword) => codeLines.slice(u.start, u.end + 1).join('\n').replace(new RegExp(`\\b${keyword}\\s+(?:mut\\s+)?${u.name}\\b`), '');
+  return [
+    ...fns.map((f) => ({ name: f.name, start: f.start, end: f.end, mods: f.mods, fn: f, body: body(f, 'fn') })),
+    ...statics.filter((s) => !fns.some((f) => f.start <= s.start && s.start <= f.end)).map((s) => ({ name: s.name, start: s.start, end: s.end, mods: s.mods, item: s, body: body(s, '(?:static|const)') })),
+  ];
+});
+// The module path a unit of a file is visible in, the file being at module
+// path `path` (reachOf).
+function unitReach(file, path, unit) {
+  if (unit.item) return reachOf(`${path}${unit.item.mods}`, unit.item.visibility);
+  const { owner } = unit.fn;
+  if (owner?.kind === 'trait') return reachOf(`${path}${owner.mods}`, owner.visibility);
+  if (owner?.kind === 'impl' && owner.trait) {
+    const types = scopes(file).types.get(owner.type) ?? [];
+    return types.length ? commonPath(types.map((t) => reachOf(`${path}${t.mods}`, t.visibility))) : '';
+  }
+  return reachOf(`${path}${unit.mods}`, unit.fn.visibility);
+}
+// Whether a unit of a file (in a target `bin`, at module path `path`) is in
+// a selection by what can reach it: a test whose module is in a selection's
+// prefix or that a selection names; else, code whose reach (unitReach) is
+// in a selection's prefix.
+function unitInSelection(bin, path, file, unit) {
+  if (unit.fn?.test) return SELECTIONS.some(([b, prefix]) => b === bin && (isPrefix(prefix) ? `${path}${unit.mods}`.startsWith(prefix) : `${path}${unit.mods}${unit.name}` === prefix));
+  const reach = unitReach(file, path, unit);
+  return SELECTIONS.some(([b, prefix]) => b === bin && isPrefix(prefix) && reach.startsWith(prefix));
+}
+// The units of a target's code under a module path that code outside the
+// selections can run: those not in a selection (unitInSelection), and,
+// over and over, each unit whose name the code of one of them holds (a
+// call, a use of a static; by name, so a same-named unit counts too), and
+// each method of a trait impl whose type's name the code of one of them
+// holds (a `Drop`, `PartialEq`, `Deref` or `Display` impl runs with no
+// call of it by name). A private helper of a selection that a `pub`
+// function of it calls is reached so, as a test outside the selections
+// can call that function. A unit that code reaches without naming it or
+// its type (through a trait object, a generic bound or a value made
+// elsewhere) is not seen: a false negative, so this can miss a reach as
+// well as count one too many.
+function reachedFromOutside(bin, scope) {
+  const units = [];
+  for (const [file, entries] of workspaceFiles()) {
+    for (const { bin: b, path } of entries) {
+      if (b !== bin || !(path.startsWith(scope) || scope.startsWith(path))) continue;
+      for (const unit of unitsOf(file)) if (`${path}${unit.mods}`.startsWith(scope)) units.push({ file, path, unit });
+    }
+  }
+  const reached = new Set(units.filter(({ file, path, unit }) => !unitInSelection(bin, path, file, unit)));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const u of units) {
+      if (reached.has(u)) continue;
+      const name = new RegExp(`\\b${u.unit.name}\\b`);
+      const owner = u.unit.fn?.owner;
+      const type = owner?.type ? new RegExp(`\\b${owner.type}\\b`) : null;
+      if ([...reached].some((r) => name.test(r.unit.body) || type?.test(r.unit.body))) {
+        reached.add(u);
+        grew = true;
+      }
+    }
+  }
+  return new Set([...reached].map((r) => r.unit));
+}
+// Whether a line of a file is in a selection in every target and module
+// the file is in: it compiles in the root step's build (its module file's
+// cfgs and those around it hold, cfgOn: a root-only test compiled out on
+// the runner runs as root nowhere), and the unit around it (the innermost
+// function, else a static or const) is in a selection (unitInSelection)
+// and, if no test, no code outside the selections reaches it
+// (reachedFromOutside, over the whole selection its reach is in, so that a
+// chain through the selection's other modules is followed); code in no
+// unit, when its module is in a selection's prefix. Known, not fixed: a
+// branch on root in a macro_rules! body counts by where the body is
+// written, and a `#[macro_export]` macro in a selected module can be
+// called anywhere in the binary, outside the selections too.
+function inSelections(file, line) {
+  const f = functionAt(file, line);
+  const unit = unitsOf(file).find((u) => (f ? u.fn === f : u.item && u.start <= line - 1 && line - 1 <= u.end));
+  const reached = new Map();
+  return workspaceFiles()
     .get(file)
-    .every(({ bin, path }) => SELECTIONS.some(([b, prefix]) => b === bin && (isPrefix(prefix) ? path.startsWith(prefix) : f?.test === true && `${path}${f.mods}${f.name}` === prefix)));
+    .every(({ bin, path, cfgs }) => {
+      if (!SELECTIONS.some(([b]) => b === bin) || ![...cfgs, ...cfgsAt(file, line)].every(cfgOn)) return false;
+      if (!unit) return SELECTIONS.some(([b, prefix]) => b === bin && isPrefix(prefix) && `${path}${modsAt(file, line)}`.startsWith(prefix));
+      if (!unitInSelection(bin, path, file, unit)) return false;
+      if (unit.fn?.test) return true;
+      const scope = unitReach(file, path, unit);
+      const wide = SELECTIONS.find(([b, prefix]) => b === bin && isPrefix(prefix) && scope.startsWith(prefix))[1];
+      if (!reached.has(`${bin} ${wide}`)) reached.set(`${bin} ${wide}`, reachedFromOutside(bin, wide));
+      return !reached.get(`${bin} ${wide}`).has(unit);
+    });
+}
 
 // The selections' targets: binary ID and crate root.
 const TARGETS = [
@@ -750,10 +1072,15 @@ const SCANNED = [...new Set(TARGETS.map(([bin]) => bin))].flatMap((bin) => {
 // The tests of a selection (its binary ID and its prefix or test name) that
 // compile in the root step's build: their names as nextest lists them
 // (module path and function), from the test functions (`#[test]`,
-// `#[tokio::test]`) of its target's files whose name it covers (starts
-// with its prefix, or is its test's name), leaving out those under a cfg
-// that does not hold there (cfgOn). Every test attribute in those files
-// must be on a function it found, else it throws.
+// `#[tokio::test]`, `#[::tokio::test]`) of its target's files whose name it
+// covers (starts with its prefix, or is its test's name), leaving out those
+// under a cfg that does not hold there (cfgOn; its own, its inline
+// modules' and those of an item around it, such as a macro call under a
+// cfg, cfgsAt). Every test attribute in
+// those files must be on a function it found, else it throws; one in a
+// macro_rules! body, and a test function written there (`#[test] fn
+// fixed_name() {}`), is a template's (uncountedTests reads those), not a
+// test of the file.
 function sourceTests(bin, prefix) {
   const uncounted = uncountedTests(bin, prefix);
   if (uncounted.length) throw new Error(uncounted.join('\n'));
@@ -761,23 +1088,135 @@ function sourceTests(bin, prefix) {
   const names = [];
   const seen = new Set();
   for (const m of moduleFiles(root)) {
-    const fns = functions(m.file).filter((f) => f.test && covers(prefix, `${m.path}${f.mods}${f.name}`));
+    const tests = functions(m.file).filter((f) => f.test && !inMacroBody(m.file, lexed(m.file).starts[f.start]));
+    const fns = tests.filter((f) => covers(prefix, `${m.path}${f.mods}${f.name}`));
     if (fns.length === 0) continue;
     if (seen.has(m.file)) throw new Error(`${m.file} is in ${bin} twice`);
     seen.add(m.file);
-    const attrs = (lexed(m.file).code.match(/#\s*\[\s*(?:tokio\s*::\s*)?test\b/g) ?? []).length;
-    if (attrs !== functions(m.file).filter((f) => f.test).length) throw new Error(`${m.file}: ${attrs} test attributes, ${functions(m.file).filter((f) => f.test).length} on functions found: write each on a line of its own above its fn`);
-    for (const f of fns) if ([...m.cfgs, ...f.cfgs].every(cfgOn)) names.push(`${m.path}${f.mods}${f.name}`);
+    const attrs = fileAttributes(m.file).filter((a) => a.test && !inMacroBody(m.file, a.at)).length;
+    if (attrs !== tests.length) throw new Error(`${m.file}: ${attrs} test attributes, ${tests.length} on functions found: write each on a line of its own above its fn`);
+    for (const f of fns) if ([...m.cfgs, ...f.cfgs, ...cfgsAt(m.file, f.start + 1)].every(cfgOn)) names.push(`${m.path}${f.mods}${f.name}`);
   }
   return names;
 }
 
-// The macro_rules! of a file: { name, line, offset, body }, its body as code
-// (comments and literals blanked).
-const macroRules = cached((file) => {
+// Whether an offset of a file's code is in a macro_rules! body.
+const inMacroBody = (file, at) => macroRules(file).some((m) => m.open < at && at < m.close);
+// Whether code holds a test attribute or a test-generating one (a path
+// segment `test`, or one GENERATING matches, or a cfg_attr that applies
+// one), as a macro body would.
+const writesTests = (code) => attributesIn(code).some((a) => a.test || a.generator);
+// The outer attributes right before an offset of a file's code, nearest
+// first: those that end, past white space and comments only, where the
+// next begins, each read whole however long or wrapped (no window), and
+// none of a neighbouring item (a `;` or `}` stops the walk).
+function attributesBefore(file, at) {
+  const { code, bare, lineAt } = lexed(file);
+  const out = [];
+  let p = at;
+  for (;;) {
+    let close = p - 1;
+    while (close >= 0 && /\s/.test(code[close])) close--;
+    if (code[close] !== ']') return out;
+    let depth = 0;
+    let open = close;
+    for (; open >= 0; open--) {
+      if (')]}'.includes(code[open])) depth++;
+      else if ('([{'.includes(code[open]) && --depth === 0) break;
+    }
+    let hash = open - 1;
+    while (hash >= 0 && /\s/.test(code[hash])) hash--;
+    if (open < 0 || code[open] !== '[' || code[hash] !== '#') return out;
+    out.push(attribute(bare.slice(open + 1, close).replace(/\s+/g, ' ').trim(), false, lineAt(hash)));
+    p = hash;
+  }
+}
+// Whether a macro_rules! (its offset in a file's code) is `#[macro_export]`,
+// or under a cfg_attr that applies it.
+const exported = (file, at) => attributesBefore(file, at).some((a) => a.path === 'macro_export' || a.applied.includes('macro_export'));
+// The workspace libraries a member's code can call macros of: its own and
+// those of its path dependencies ([dependencies], [dev-dependencies], and
+// their [target.*] tables; not [build-dependencies], which only its build
+// script calls). A dependency is read as `NAME = "version"`, `NAME = {
+// ... }` on one line, or dotted keys (`NAME.path = "..."`, `NAME.package =
+// "..."`, `NAME.workspace = true`); its package is its `package` (a
+// rename) or its name. A dependency on a workspace member that is not a
+// path dependency, an inline table over several lines, or any other line
+// of these tables that names a member throws, to be read here.
+function librariesOf(dir) {
+  const members = workspaceTargets().filter((t) => t.kind === 'lib');
+  const named = (text) => members.some((t) => new RegExp(`(?:^|[^\\w-])${escapeRe(t.id)}(?:$|[^\\w-])`).test(text));
+  const deps = new Map();
+  const where = `${dir}/Cargo.toml`;
+  let table = '';
+  for (const line of manifest(where).split('\n')) {
+    const header = /^\[\[?([^\]]+)\]\]?$/.exec(line);
+    if (header) {
+      table = header[1];
+      continue;
+    }
+    if (!/^(?:target\..+\.)?(?:dev-)?dependencies$/.test(table) || /^\s*(?:#.*)?$/.test(line)) continue;
+    const m = /^([\w-]+)(?:\.(\w+))?\s*=\s*(.*)$/.exec(line);
+    if (!m || (m[2] === undefined && m[3].startsWith('{') && !m[3].includes('}'))) {
+      if (named(line)) throw new Error(`${where}: ${line}: a dependency line librariesOf does not read`);
+      continue;
+    }
+    const [, name, field, value] = m;
+    if (!deps.has(name)) deps.set(name, {});
+    const dep = deps.get(name);
+    const string = (key, text) => new RegExp(`\\b${key}\\s*=\\s*"([^"]+)"`).exec(text)?.[1];
+    if (field === undefined) {
+      dep.path ??= string('path', value);
+      dep.package ??= string('package', value);
+    } else if (field === 'path' || field === 'package') dep[field] = /^"([^"]+)"/.exec(value)?.[1];
+  }
+  const dirs = new Set([dir]);
+  for (const [name, dep] of deps) {
+    if (dep.path !== undefined) dirs.add(normalize(join(dir, dep.path)));
+    else if (members.some((t) => t.id === (dep.package ?? name))) throw new Error(`${where}: ${name}: a workspace dependency that is not a path dependency: read it in librariesOf`);
+  }
+  return members.filter((t) => dirs.has(t.dir));
+}
+// The macros that generate tests, as code of a workspace member can call
+// them: those of other crates (EXTERNAL_TEST_MACROS), and of the
+// macro_rules! of its own files (`files`) and the `#[macro_export]` ones of
+// the libraries it can call (librariesOf), each whose body writes a test
+// attribute or calls one of these (a wrapper of a test macro, wherever it
+// is defined), over and over. A macro_rules! of a crate it cannot call
+// (another test target's, a library's own unexported one, a library it
+// does not depend on) is none of them.
+const EXTERNAL_TEST_MACROS = ['proptest', 'quickcheck', 'test_case', 'test_matrix', 'parameterized', 'rstest_reuse'];
+const callsIn = (code) => [...code.matchAll(/\b([A-Za-z_]\w*)\s*!\s*[([{]/g)].map((m) => m[1]);
+function testMacroNames(dir, files) {
+  const candidates = [
+    ...files.flatMap((file) => macroRules(file)),
+    ...librariesOf(dir)
+      .flatMap((t) => moduleFiles(t.root))
+      .flatMap(({ file }) => macroRules(file).filter((m) => exported(file, m.offset))),
+  ];
+  const names = new Set(EXTERNAL_TEST_MACROS);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const m of candidates) {
+      if (names.has(m.name) || !(writesTests(m.body) || callsIn(m.body).some((name) => names.has(name)))) continue;
+      names.add(m.name);
+      grew = true;
+    }
+  }
+  return names;
+}
+function testMacros(bin) {
+  const target = workspaceTargets().find((t) => t.id === bin);
+  return testMacroNames(target.dir, moduleFiles(target.root).map(({ file }) => file));
+}
+// The macro calls of a file's code (`name!(...)`, `path::name! { ... }`;
+// not macro_rules!): { name, line, at, open, close }, with its delimiters'
+// offsets.
+const macroCallsIn = cached((file) => {
   const { code, lineAt } = lexed(file);
   const out = [];
-  for (const m of code.matchAll(/\bmacro_rules\s*!\s*([A-Za-z_]\w*)\s*([([{])/g)) {
+  for (const m of code.matchAll(/\b([A-Za-z_]\w*)\s*!\s*([([{])/g)) {
+    if (m[1] === 'macro_rules') continue;
     const open = m.index + m[0].length - 1;
     let depth = 0;
     let close = open;
@@ -785,56 +1224,45 @@ const macroRules = cached((file) => {
       if ('([{'.includes(code[close])) depth++;
       else if (')]}'.includes(code[close]) && --depth === 0) break;
     }
-    out.push({ name: m[1], line: lineAt(m.index), offset: m.index, body: code.slice(open, close + 1) });
+    out.push({ name: m[1], line: lineAt(m.index), at: m.index, open, close });
   }
   return out;
 });
-// Whether code holds a test attribute or a test-generating one (a path
-// segment `test`, or one GENERATING matches), as a macro body would.
-const writesTests = (code) => [...code.matchAll(/#\s*!?\s*\[\s*((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)/g)].some((m) => m[1].replace(/\s+/g, '').split('::').some((segment) => segment === 'test' || GENERATING.test(segment)));
-// Whether a macro_rules! (its offset in the code) is `#[macro_export]`.
-const exported = (code, at) => /macro_export/.test(/(?:#\s*\[[^\]]*\]\s*)*$/.exec(code.slice(Math.max(0, at - 400), at))[0]);
-// The macros that generate tests, as a binary can call them: those of
-// other crates (EXTERNAL_TEST_MACROS), the macro_rules! of the binary's own
-// files and the `#[macro_export]` ones of the workspace's libraries whose
-// body writes a test attribute. A macro_rules! of another crate that it
-// cannot call (another test target's, a library's own) is none of them.
-const EXTERNAL_TEST_MACROS = ['proptest', 'quickcheck', 'test_case', 'test_matrix', 'parameterized', 'rstest_reuse'];
-function testMacros(bin) {
-  const root = workspaceTargets().find((t) => t.id === bin).root;
-  const own = moduleFiles(root).flatMap(({ file }) => macroRules(file).filter((m) => writesTests(m.body)));
-  const libraries = workspaceTargets()
-    .filter((t) => t.kind === 'lib')
-    .flatMap((t) => moduleFiles(t.root))
-    .flatMap(({ file }) => macroRules(file).filter((m) => writesTests(m.body) && exported(lexed(file).code, m.offset)));
-  return new Set([...EXTERNAL_TEST_MACROS, ...own.map((m) => m.name), ...libraries.map((m) => m.name)]);
-}
 // Whether code at a module path (`a::b::`) can hold tests of the selection
 // of this prefix or test name: the prefix starts the path, or the path is
 // the named test's module.
 const inSelectionModule = (prefix, path) => (isPrefix(prefix) ? path.startsWith(prefix) : path === prefix.slice(0, prefix.lastIndexOf('::') + 2));
 // What would make a selection's test count wrong in sourceTests, in the
-// code of its binary that can hold its tests (inSelectionModule): a
-// macro_rules! that writes a test attribute, a call of a macro that
-// generates tests (testMacros), or a test-generating attribute (rstest,
-// test_case, a cfg_attr that applies a test attribute): each is a test the
-// sources do not show as a `#[test]` function, so MIN_TESTS could not
+// code of its binary that can hold its tests (inSelectionModule) and that
+// compiles in the root step's build (its module file's cfgs and those
+// around it, cfgsAt, hold): a macro_rules! that writes a test attribute
+// (a cfg_attr that applies one too), a call of a macro that generates
+// tests (testMacros; in a macro_rules! body too), a call of any other
+// macro that is passed a test or
+// test-generating attribute (what it makes of it, the sources do not
+// show), or a test-generating attribute (rstest, test_case, a cfg_attr
+// whose predicate holds and that applies a test attribute): each is a test
+// the sources do not show as a `#[test]` function, so MIN_TESTS could not
 // follow it. The binary's other code is not read here: no count of the
 // selection changes there.
 function uncountedTests(bin, prefix) {
   const root = workspaceTargets().find((t) => t.id === bin).root;
   const names = testMacros(bin);
   const out = [];
-  for (const { file, path } of moduleFiles(root)) {
-    const covered = (line) => inSelectionModule(prefix, `${path}${modsAt(file, line)}`);
+  for (const { file, path, cfgs } of moduleFiles(root)) {
+    const covered = (line) => inSelectionModule(prefix, `${path}${modsAt(file, line)}`) && [...cfgs, ...cfgsAt(file, line)].every(cfgOn);
     for (const m of macroRules(file)) if (covered(m.line) && writesTests(m.body)) out.push(`${file}:${m.line}: macro_rules! ${m.name} writes a test attribute: the tests it generates cannot be counted (MIN_TESTS); write them as #[test] functions`);
-    const { code, lineAt } = lexed(file);
-    for (const m of code.matchAll(/\b([A-Za-z_]\w*)\s*!\s*[([{]/g)) if (m[1] !== 'macro_rules' && names.has(m[1]) && covered(lineAt(m.index))) out.push(`${file}:${lineAt(m.index)}: ${m[1]}! generates tests that cannot be counted (MIN_TESTS); write them as #[test] functions`);
-    for (const m of code.matchAll(/#\s*!?\s*\[\s*((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)/g)) {
-      const attr = m[1].replace(/\s+/g, '');
-      if (!COUNTED_TESTS.includes(attr) && attr.split('::').some((segment) => GENERATING.test(segment)) && covered(lineAt(m.index))) out.push(`${file}:${lineAt(m.index)}: #[${attr}] generates tests that cannot be counted (MIN_TESTS); write them as #[test] functions`);
+    const { code } = lexed(file);
+    for (const call of macroCallsIn(file)) {
+      if (!covered(call.line)) continue;
+      if (names.has(call.name)) out.push(`${file}:${call.line}: ${call.name}! generates tests that cannot be counted (MIN_TESTS); write them as #[test] functions`);
+      else if (writesTests(code.slice(call.open, call.close + 1))) out.push(`${file}:${call.line}: ${call.name}! is passed a test attribute: the tests it makes of it cannot be counted (MIN_TESTS); write them as #[test] functions`);
     }
-    for (const { attrs } of attributeLines(file).values()) for (const a of attrs) if (a.path === 'cfg_attr' && a.generator && covered(a.line)) out.push(`${file}:${a.line}: #[${a.text}] applies a test attribute under a condition: tests that cannot be counted (MIN_TESTS)`);
+    for (const a of fileAttributes(file)) {
+      if (!a.generator || !covered(a.line)) continue;
+      if (a.path !== 'cfg_attr') out.push(`${file}:${a.line}: #[${a.path}] generates tests that cannot be counted (MIN_TESTS); write them as #[test] functions`);
+      else if (cfgOn(a.predicate)) out.push(`${file}:${a.line}: #[${a.text}] applies a test attribute under a condition: tests that cannot be counted (MIN_TESTS)`);
+    }
   }
   return out;
 }
@@ -1641,10 +2069,12 @@ const ROOT_ALLOWLIST = [
 
 // Every root-only finding of the workspace's test targets: { file, line,
 // kind, fn, source, selected }, `selected` when, in every target and module
-// the file is in, its module is in a selection's prefix or its function is
-// the test a selection names. A helper visible outside its module (`pub`,
-// `pub(crate)`, ...) is in no selection, even in a selection's module: a
-// test outside the selections can call it.
+// the file is in, it is in a selection (inSelections): a test of a
+// selection's module or the test a selection names, or a helper or static
+// that no code outside the selections can reach (its visibility, its
+// target, the callers that pass it on). A test outside the selections can
+// call a helper visible outside them, so its root branch is no
+// selection's.
 const testTargetsOnce = cached(() => new Set(workspaceTargets().filter((t) => t.kind === 'test').map((t) => t.id)));
 const testTargets = () => testTargetsOnce('all');
 function rootOnlyFindings() {
@@ -1659,18 +2089,18 @@ function rootOnlyFindings() {
     // in a library or binary in a test function, or in a function or file
     // under a cfg that names `test` (its unit tests' helpers).
     const entries = workspaceFiles().get(file);
-    const testFile = entries.some(({ bin, cfgs }) => testTargets().has(bin) || cfgs.some((p) => /\btest\b/.test(p)));
+    const testFile = entries.some(({ bin, cfgs }) => testTargets().has(bin) || cfgs.some(cfgNamesTest));
     code.split('\n').forEach((c, k) => {
       if (found.has(k + 1)) return;
       if (/\bPEER_USER_VAR\b/.test(c)) found.set(k + 1, 'the peer user variable');
       else if (ROOT_BRANCH.test(c)) {
         const f = functionAt(file, k + 1);
-        if (testFile || f?.test || f?.cfgs.some((p) => /\btest\b/.test(p))) found.set(k + 1, 'a branch on root');
+        if (testFile || f?.test || cfgsAt(file, k + 1).some(cfgNamesTest)) found.set(k + 1, 'a branch on root');
       }
     });
     for (const [line, kind] of [...found].sort((a, b) => a[0] - b[0])) {
       const f = functionAt(file, line);
-      out.push({ file, line, kind, fn: f?.name, source: lines[line - 1].trim(), selected: !(f && !f.test && f.public) && inSelections(file, f) });
+      out.push({ file, line, kind, fn: f?.name, source: lines[line - 1].trim(), selected: inSelections(file, line) });
     }
   }
   return out;
@@ -1801,24 +2231,35 @@ const NOT_IN_A_TARGET = {
   'operator/src/bin/skyoauth-operator/show.rs': OPERATOR_BIN,
 };
 
-// What a file no test target compiles in must not hold: a test (a test
-// or test-generating attribute, or anything under `cfg(test)`), which
-// would never run, nor a notice (`NOTICE:`), which no run would ever
-// check. It is production code, read as a library's own code is: a branch
-// on root (the operator's trust rule, `uid == 0 || uid == owner`) or a
-// message that something needs root is no test's and is not a finding.
+// What a file no test target compiles in must not hold. Such a file is
+// built, but never as a test: the operator binary's files (its `[[bin]]`
+// has `test = false`) are compiled, with no test harness and without
+// `cfg(test)`, into the binary that the operator target's tests run
+// (`CARGO_BIN_EXE_skyoauth-operator`; as root, too, in the root step's
+// `cli::sign::seed_file_protection_on_unix`), and the build script is
+// compiled and run by cargo before any test. So a test there (a test or
+// test-generating attribute, a cfg_attr that applies one, a call of a
+// test-generating macro, or code under a cfg that names `test`,
+// cfgNamesTest) is never compiled as a test and never runs; and a notice
+// (`NOTICE:`) there could only reach a run's output through the test that
+// runs the binary, where no check here classifies it: the notice checks
+// read the test targets' files only. The rest is production code, read as
+// a library's own code is: a branch on root (the operator's trust rule,
+// `uid == 0 || uid == owner`) or a message that something needs root is no
+// test's and is not a finding.
 function notInATargetProblems() {
   const out = [];
-  for (const file of Object.keys(NOT_IN_A_TARGET)) {
-    const { code, literals, lineAt } = lexed(file);
-    for (const m of code.matchAll(/#\s*!?\s*\[\s*((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)/g)) {
-      const path = m[1].replace(/\s+/g, '');
-      if (COUNTED_TESTS.includes(path) || path.split('::').some((segment) => GENERATING.test(segment))) out.push(`${file}:${lineAt(m.index)}: #[${path}] in a file no test target compiles in: that test never runs`);
+  const members = /^members = \[([^\]]*)\]$/m.exec(manifest('Cargo.toml'))[1].match(/"[^"]+"/g).map((s) => JSON.parse(s));
+  const files = Object.keys(NOT_IN_A_TARGET);
+  for (const file of files) {
+    const dir = members.find((m) => file.startsWith(`${m}/`));
+    const names = testMacroNames(dir, files.filter((f) => f.startsWith(`${dir}/`)));
+    for (const a of fileAttributes(file)) {
+      if ((a.test || a.generator) && a.path !== 'cfg_attr') out.push(`${file}:${a.line}: #[${a.path}] in a file no test target compiles in: that test never runs`);
+      else if ((a.cfg !== null && cfgNamesTest(a.cfg)) || (a.path === 'cfg_attr' && a.generator)) out.push(`${file}:${a.line}: #[${a.text}] in a file no test target compiles in: that test code never runs`);
     }
-    for (const { attrs } of attributeLines(file).values()) {
-      for (const a of attrs) if ((a.cfg !== null && /\btest\b/.test(a.cfg)) || (a.path === 'cfg_attr' && a.generator)) out.push(`${file}:${a.line}: #[${a.text}] in a file no test target compiles in: that test code never runs`);
-    }
-    for (const { text, line } of literals) if (text.includes('NOTICE:')) out.push(`${file}:${line}: notice text in a file no test target compiles in: ${text}`);
+    for (const call of macroCallsIn(file)) if (names.has(call.name)) out.push(`${file}:${call.line}: ${call.name}! generates tests in a file no test target compiles in: they never run`);
+    for (const { text, line } of lexed(file).literals) if (text.includes('NOTICE:')) out.push(`${file}:${line}: notice text in a file no test target compiles in: ${text}`);
   }
   return out;
 }
@@ -2058,11 +2499,444 @@ describe('the workspace\'s Rust sources', () => {
     withSources({ [lp]: `${read(lp)}\n${helper('pub(self) ')}\n` }, () => assert.deepEqual(rootOnlyProblems(), []));
     // A helper of a selection's module visible outside it is in no
     // selection: a test outside them (here `support`'s callers) can call it.
-    for (const vis of ['pub ', 'pub(crate) ', 'pub(super) ', 'pub(in crate::local_path) ']) {
+    for (const vis of ['pub ', 'pub(crate) ', 'pub(super) ', 'pub(in crate) ', 'pub(in super) ']) {
       withSources({ [lp]: `${read(lp)}\n${helper(vis)}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /operator\/tests\/local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn as_root_helper\)/, vis));
     }
     withSources({ [lp]: `${read(lp)}\nimpl Roles {\n    pub(crate) fn as_root(uid: u32) -> bool {\n        uid == 0\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /a branch on root outside the four selections \(fn as_root\)/));
     withSources({ [socket]: `${read(socket)}\npub fn as_root_in_the_library() -> bool { rustix::process::geteuid().as_raw() == 0 }\n` }, () => assert.deepEqual(rootOnlyProblems(), []));
+  });
+
+  // What can reach a helper decides whether it is in a selection: its
+  // visibility as written, in the module it is declared in (`pub(super)`
+  // in an inline module of `local_path` is `local_path`'s), the target (an
+  // integration test target is a crate: a selection of its whole target
+  // holds all of its code), a trait impl's type or a trait's visibility,
+  // and a static's or const's own visibility. A private helper that a
+  // helper outside the selections calls (or one that calls it, and so on)
+  // is outside them too.
+  test('a helper is in a selection when no code outside the selections can reach it', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const lt = 'service/tests/local_transport.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    const plus = (file, text) => ({ [file]: `${read(file)}\n${text}` });
+    const outside = (name) => new RegExp(`operator/tests/local_path/mod\\.rs:\\d+: a branch on root outside the four selections \\(${name}\\)`);
+    for (const [texts, re] of [
+      // A trait impl's method (no visibility of its own) of a type visible
+      // in the whole crate, or of a type not declared in the file; a
+      // trait's default method, of a trait visible in the whole crate.
+      [plus(lp, `pub(crate) struct Probe;\nimpl Default for Probe {\n    fn default() -> Self {\n        if ${branch} {}\n        Probe\n    }\n}\n`), outside('fn default')],
+      [plus(lp, `impl<T> From<T> for Elsewhere<T> {\n    fn from(_: T) -> Self {\n        if ${branch} {}\n        todo!()\n    }\n}\n`), outside('fn from')],
+      [plus(lp, `pub trait AsRoot {\n    fn as_root(&self) -> bool {\n        ${branch}\n    }\n}\n`), outside('fn as_root')],
+      // A static or const visible outside the module, on one line or over
+      // several.
+      [plus(lp, `pub(crate) static AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n`), outside('no function')],
+      [plus(lp, `pub static AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {\n    let root = ${branch};\n    root\n});\n`), outside('no function')],
+      // A private helper, called by a helper visible in the whole crate,
+      // directly or through another private one, or read by a public
+      // static.
+      [plus(lp, `fn as_root_helper() -> bool {\n    ${branch}\n}\npub fn wrapper() -> bool {\n    as_root_helper()\n}\n`), outside('fn as_root_helper')],
+      [plus(lp, `fn as_root_helper() -> bool {\n    ${branch}\n}\nfn middle() -> bool {\n    as_root_helper()\n}\npub(crate) fn wrapper() -> bool {\n    middle()\n}\n`), outside('fn as_root_helper')],
+      [plus(lp, `fn as_root_helper() -> bool {\n    ${branch}\n}\npub static WRAPPED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(as_root_helper);\n`), outside('fn as_root_helper')],
+      // A helper of the pg target's selected module visible in the target.
+      [plus('tests/harness/socket_path_fixture.rs', `pub(crate) fn as_root_helper() -> bool {\n    ${branch}\n}\n`), /tests\/harness\/socket_path_fixture\.rs:\d+: a branch on root outside the four selections \(fn as_root_helper\)/],
+    ]) {
+      withSources(texts, () => assert.match(rootOnlyProblems().join('\n'), re, Object.values(texts)[0].slice(-160)));
+    }
+    for (const texts of [
+      // `local_transport` is selected whole: a helper of any visibility, a
+      // public static, a trait impl of a public type, in its crate root.
+      plus(lt, `pub fn as_root_helper() -> bool {\n    ${branch}\n}\npub(crate) fn as_root_too() -> bool {\n    ${branch}\n}\n`),
+      plus(lt, `pub static AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n`),
+      plus(lt, `pub struct Probe;\nimpl Default for Probe {\n    fn default() -> Self {\n        if ${branch} {}\n        Probe\n    }\n}\n`),
+      // In `local_path`: a visibility that names `local_path` or a module in
+      // it, from an inline module.
+      plus(lp, `mod inner {\n    pub(super) fn as_root_helper() -> bool {\n        ${'rustix::process::geteuid().as_raw() == 0'}\n    }\n}\n`),
+      plus(lp, `mod inner {\n    pub(in crate::local_path) fn as_root_helper() -> bool {\n        ${branch}\n    }\n    pub(in super::inner) fn also() -> bool {\n        ${branch}\n    }\n}\n`),
+      plus(lp, `pub(in crate::local_path) fn as_root_helper() -> bool {\n    ${branch}\n}\npub(self) fn also() -> bool {\n    ${branch}\n}\n`),
+      // A trait impl of a private type, a private trait, a private static.
+      plus(lp, `struct Probe;\nimpl Default for Probe {\n    fn default() -> Self {\n        if ${branch} {}\n        Probe\n    }\n}\n`),
+      plus(lp, `trait AsRoot {\n    fn as_root(&self) -> bool {\n        ${branch}\n    }\n}\n`),
+      plus(lp, `struct Probe<F>(F);\nimpl<F: for<'a> Fn(&'a u8)> Default for Probe<F> {\n    fn default() -> Self {\n        if ${branch} {}\n        todo!()\n    }\n}\n`),
+      // A test of the selected module written inline in its parent's file.
+      { 'tests/pg.rs': edited('tests/pg.rs', '    #[path = "socket_path_fixture.rs"]\n    mod socket_path_fixture;\n', `    mod socket_path_fixture {\n        #[test]\n        fn as_root() {\n            if ${branch} {}\n        }\n    }\n`) },
+      plus(lp, `static AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n`),
+      // A private helper that only the selection's tests and private
+      // helpers call (the real `Roles::of` is one).
+      plus(lp, `fn as_root_helper() -> bool {\n    ${branch}\n}\nfn middle() -> bool {\n    as_root_helper()\n}\n#[test]\nfn calls_it() {\n    assert!(middle() || !middle());\n}\n`),
+    ]) {
+      withSources(texts, () => assert.deepEqual(rootOnlyProblems(), [], Object.values(texts)[0].slice(-160)));
+    }
+    // The real `local_path`: `Roles::of` branches on root, and is called by
+    // the private `run_socket_path_cases` only; made `pub`, a test outside
+    // the selections could reach the branch through it.
+    assert.ok(rootOnlyFindings().some((f) => f.file === lp && f.fn === 'of' && f.selected));
+    withSources({ [lp]: edited(lp, '\nfn run_socket_path_cases(', '\npub fn run_socket_path_cases(') }, () => assert.match(rootOnlyProblems().join('\n'), outside('fn of')));
+  });
+
+  // A cfg predicate is test code's when it names `test` as a condition that
+  // holds: `cfg(test)`, `cfg(any(test, ...))`; not `cfg(not(test))` (code
+  // that a test build leaves out) nor a string such as a feature's name.
+  test('cfgNamesTest: `test` itself, not negated, not in a string', () => {
+    for (const [expr, want] of [
+      ['test', true],
+      ['any(test, feature = "x")', true],
+      ['all(unix, test)', true],
+      ['not(not(test))', true],
+      ['all(not(unix), test)', true],
+      ['not(test)', false],
+      ['all(unix, not(test))', false],
+      ['not(any(test, unix))', false],
+      ['feature = "test"', false],
+      ['feature = "test-support"', false],
+      ['feature = "a\\"test"', false],
+      ['test = "x"', false],
+      ['unix', false],
+      ['tests', false],
+    ]) {
+      assert.equal(cfgNamesTest(expr), want, expr);
+    }
+  });
+
+  // Vicaya's #217 item 5: a predicate is parsed, not matched for the word
+  // `test`, and a cfg_attr's arguments are split at their top-level commas
+  // only.
+  test('`cfg(not(test))`, a feature named test-something and a multi-lint allow are not test code', () => {
+    const bin = 'operator/src/bin/skyoauth-operator/seed_file.rs';
+    const socket = 'service/src/local_transport/socket.rs';
+    const lp = 'operator/tests/local_path/mod.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    for (const text of ['#[cfg(not(test))]\nfn production() {}\n', '#[cfg(feature = "test-support")]\nfn support() {}\n', '#[cfg(all(unix, not(test)))]\nmod production {}\n', '#[cfg_attr(not(test), allow(dead_code, clippy::test_attr_in_doctest))]\nfn quiet() {}\n']) {
+      withSources({ [bin]: `${read(bin)}\n${text}` }, () => assert.deepEqual(notInATargetProblems(), [], text));
+    }
+    for (const text of [`#[cfg(not(test))]\nfn production() -> bool {\n    ${branch}\n}\n`, `#[cfg(feature = "test-support")]\npub fn support() -> bool {\n    ${branch}\n}\n`, `#[cfg(not(test))]\nmod production {\n    pub fn as_root() -> bool {\n        ${branch}\n    }\n}\n`]) {
+      withSources({ [socket]: `${read(socket)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
+    }
+    for (const text of ['#[cfg_attr(test, allow(dead_code, clippy::test_attr_in_doctest))]\nfn quiet() {}\n', '#[cfg_attr(feature = "a,test", allow(dead_code))]\nfn quiet() {}\n', '#[cfg_attr(unix, doc = "see #[test], test")]\nfn quiet() {}\n']) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(minProblems(), [], text));
+    }
+    // Still test code, or a test applied: `test` under two `not`s, in an
+    // `all`; a cfg_attr that applies a test after a nested list.
+    for (const [text, re] of [
+      ['#[cfg(not(not(test)))]\nfn helper() {}\n', /#\[cfg\(not\(not\(test\)\)\)\] in a file no test target/],
+      ['#[cfg(all(unix, test))]\nmod tests {}\n', /#\[cfg\(all\(unix, test\)\)\] in a file no test target/],
+      ['#[cfg_attr(unix, allow(dead_code), test)]\nfn never_runs() {}\n', /#\[cfg_attr\(unix, allow\(dead_code\), test\)\] in a file no test target/],
+    ]) {
+      withSources({ [bin]: `${read(bin)}\n${text}` }, () => assert.match(notInATargetProblems().join('\n'), re, text));
+    }
+    withSources({ [socket]: `${read(socket)}\n#[cfg(test)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the four selections \(no function\)/));
+    withSources({ [socket]: `${read(socket)}\n#[cfg(all(unix, test))]\nmod more {\n    fn as_root() -> bool {\n        ${branch}\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the four selections \(fn as_root\)/));
+    withSources({ [lp]: `${read(lp)}\n#[cfg_attr(unix, allow(dead_code), test)]\nfn c() {}\n` }, () => assert.throws(() => minProblems(), /applies a test attribute under a condition/));
+  });
+
+  // Vicaya's #217 item 2: a cfg holds for the module or item it is on. An
+  // inline module's inner `#![cfg]` is that module's, not its file's; a
+  // generator, a test-writing macro or a cfg_attr under a cfg that does not
+  // hold on the runner (a macOS-only parameterized test) makes no test
+  // there, so no count can be wrong.
+  test('a cfg applies to its own module or item: an inline module\'s inner cfg, a generator compiled out', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const count = () => sourceTests('skyoauth-operator::operator', 'local_path::').length;
+    const base = count();
+    for (const [text, want] of [
+      ['mod other {\n    #![cfg(windows)]\n    #[test]\n    fn w() {}\n}\n', base],
+      ['mod other {\n    #![cfg(unix)]\n    #[test]\n    fn w() {}\n}\n', base + 1],
+      ['mod other {\n    #![cfg(\n        windows\n    )]\n    mod deeper {\n        #[test]\n        fn w() {}\n    }\n}\n#[test]\nfn outside_it() {}\n', base + 1],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.equal(count(), want, text));
+    }
+    // An inline module's inner cfg on a `mod NAME;` in it, and not on its
+    // siblings.
+    const root = 'operator/tests/operator.rs';
+    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', 'mod wrapped {\n    #![cfg(windows)]\n}\n#[cfg(unix)]\nmod local_path;') }, () => assert.equal(count(), base));
+    withSources({ [root]: `${read(root)}\nmod extra {\n    #![cfg(windows)]\n    mod sub;\n}\n`, 'operator/tests/extra/sub.rs': '#[test]\nfn w() {}\n' }, () =>
+      assert.deepEqual(moduleFiles(root).find((m) => m.file === 'operator/tests/extra/sub.rs')?.cfgs, ['windows']),
+    );
+    const generators = [
+      '#[cfg(target_os = "macos")]\nmod mac {\n    #[rstest::rstest]\n    #[case(1)]\n    fn r(#[case] n: u32) {}\n}\n',
+      '#[cfg(target_os = "macos")]\n#[rstest]\nfn r() {}\n',
+      '#[rstest]\n#[cfg(target_os = "macos")]\nfn r() {}\n',
+      'mod mac {\n    #![cfg(target_os = "macos")]\n    #[test_case(1)]\n    fn tc(n: u32) {}\n}\n',
+      '#[cfg(target_os = "macos")]\nmacro_rules! many {\n    ($name:ident) => {\n        #[test]\n        fn $name() {}\n    };\n}\n',
+      '#[cfg(target_os = "macos")]\nproptest::proptest! {\n    #[test]\n    fn p(n in 0u32..9) {}\n}\n',
+      '#[cfg_attr(target_os = "macos", test)]\nfn c() {}\n',
+      '#[cfg(windows)]\nimpl Roles {\n    #[rstest]\n    fn r() {}\n}\n',
+      '#[cfg(windows)]\nimpl<T> Default for Probe<T>\nwhere\n    T: Default,\n{\n    #[rstest]\n    fn r() {}\n}\n',
+    ];
+    for (const text of generators) withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(minProblems(), [], text));
+    // The same where the cfg holds on the runner still throws; a cfg it
+    // cannot evaluate throws, to be classified.
+    for (const text of generators) {
+      withSources({ [lp]: `${read(lp)}\n${text.replaceAll('target_os = "macos"', 'target_os = "linux"').replace('#[cfg(windows)]', '#[cfg(unix)]')}` }, () => assert.throws(() => minProblems(), /generates tests|writes a test attribute|applies a test attribute/, text));
+    }
+    withSources({ [lp]: `${read(lp)}\n#[cfg(miri)]\n#[rstest]\nfn r() {}\n` }, () => assert.throws(() => minProblems(), /miri is not classified/));
+  });
+
+  // Vicaya's #217 item 3: the consistency check of sourceTests (every test
+  // attribute of a file is on a function it found) leaves out a
+  // macro_rules! body, a template whose test attributes uncountedTests
+  // reads where they could change a count.
+  test('a test-writing macro outside the selection, in a file with a selected test, changes no count', () => {
+    const macro = (indent) => ['macro_rules! many {', '    ($name:ident) => {', '        #[test]', '        fn $name() {}', '    };', '}', 'many!(one);'].map((l) => `${indent}${l}`).join('\n');
+    withSources({ [SIGN_FILE]: `${read(SIGN_FILE)}\nmod generated {\n${macro('    ')}\n}\n` }, () => assert.deepEqual(minProblems(), []));
+    withSources({ 'tests/harness/socket_path_fixture.rs': `${read('tests/harness/socket_path_fixture.rs')}\n${macro('')}\n` }, () => assert.throws(() => minProblems(), /macro_rules! many writes a test attribute/));
+  });
+
+  // Vicaya's #217 item 1, and the forwarding gap of the #217 PR: a macro
+  // body is read with the attribute parser (a cfg_attr that applies a test
+  // in it is a test-writing macro), a macro of any name passed a test
+  // attribute where a selection's tests are throws, and a file no test
+  // target compiles in calls no test-generating macro.
+  test('a macro body\'s cfg_attr, a test passed to a macro, and a generator call outside any target are caught', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const support = 'operator/tests/support/mod.rs';
+    const library = 'operator/src/lib.rs';
+    const conditional = 'macro_rules! many {\n    ($name:ident) => {\n        #[cfg_attr(unix, test)]\n        fn $name() {}\n    };\n}\n';
+    const plus = (file, text) => `${read(file)}\n${text}`;
+    for (const [texts, re] of [
+      [{ [support]: plus(support, conditional), [lp]: plus(lp, 'many!(one);\n') }, /local_path\/mod\.rs:\d+: many! generates tests/],
+      [{ [library]: plus(library, `#[macro_export]\n${conditional.replace('cfg_attr(unix, test)', 'cfg_attr(\n            all(),\n            tokio::test\n        )')}`), [lp]: plus(lp, 'skyoauth_operator::many!(one);\n') }, /local_path\/mod\.rs:\d+: many! generates tests/],
+      [{ [support]: plus(support, 'macro_rules! wrap {\n    ($($item:item)*) => {\n        $($item)*\n    };\n}\n'), [lp]: plus(lp, 'wrap! {\n    #[test]\n    fn wrapped() {}\n}\n') }, /local_path\/mod\.rs:\d+: wrap! is passed a test attribute/],
+      [{ [lp]: plus(lp, 'elsewhere::forward!(\n    #[rstest]\n    fn r() {}\n);\n') }, /forward! is passed a test attribute/],
+    ]) {
+      withSources(texts, () => assert.throws(() => minProblems(), re));
+    }
+    // A macro whose body only applies a lint under a condition writes no
+    // test; a macro passed other attributes, or called outside the
+    // selections with a test, changes no count.
+    for (const texts of [
+      { [support]: plus(support, conditional.replace('cfg_attr(unix, test)', 'cfg_attr(test, allow(dead_code))')), [lp]: plus(lp, 'many!(one);\n') },
+      { [lp]: plus(lp, 'wrap! {\n    #[allow(dead_code)]\n    fn wrapped() {}\n}\n') },
+      { [OPERATOR_OTHER]: plus(OPERATOR_OTHER, 'wrap! {\n    #[test]\n    fn wrapped() {}\n}\n') },
+    ]) {
+      withSources(texts, () => assert.deepEqual(minProblems(), []));
+    }
+    const bin = 'operator/src/bin/skyoauth-operator/seed_file.rs';
+    for (const [texts, re] of [
+      [{ [bin]: plus(bin, 'proptest::proptest! {\n    fn p(n in 0u32..9) {}\n}\n') }, /seed_file\.rs:\d+: proptest! generates tests in a file no test target compiles in/],
+      [{ [bin]: plus(bin, 'test_case::test_matrix!(1, 2);\n') }, /test_matrix! generates tests in a file no test target/],
+      [{ [library]: plus(library, `#[macro_export]\n${conditional}`), [bin]: plus(bin, 'skyoauth_operator::many!(one);\n') }, /seed_file\.rs:\d+: many! generates tests in a file no test target/],
+      [{ [bin]: plus(bin, conditional) }, /seed_file\.rs:\d+: #\[cfg_attr\(unix, test\)\] in a file no test target/],
+      [{ [bin]: plus(bin, '#[::tokio::test]\nasync fn never_runs() {}\n') }, /#\[tokio::test\] in a file no test target/],
+    ]) {
+      withSources(texts, () => assert.match(notInATargetProblems().join('\n'), re));
+    }
+    withSources({ [bin]: plus(bin, 'macro_rules! quiet {\n    ($name:ident) => {\n        fn $name() {}\n    };\n}\nquiet!(one);\n') }, () => assert.deepEqual(notInATargetProblems(), []));
+  });
+
+  // The lead's #217 residual 1: rustfmt leaves a macro_rules! body as
+  // written, so an attribute and code on one line there is a template, not
+  // an item the scan misreads; outside a body it still throws.
+  test('an attribute and code on one line in a macro_rules! body is a template, not an error', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const quiet = 'macro_rules! quiet {\n    ($name:ident) => {\n        #[allow(dead_code)] fn $name() {}\n        #[cfg(unix)] mod $name {}\n    };\n}\nquiet!(one);\n';
+    for (const file of [OTHER_TARGET, lp, 'operator/src/bin/skyoauth-operator/seed_file.rs', 'service/src/lib.rs']) {
+      withSources({ [file]: `${read(file)}\n${quiet}` }, () => {
+        assert.deepEqual(rootOnlyProblems(), [], file);
+        assert.deepEqual(minProblems(), [], file);
+        assert.deepEqual(notInATargetProblems(), [], file);
+      });
+    }
+    // A test attribute so in a body where a selection's tests are: the
+    // macro writes a test.
+    withSources({ [lp]: `${read(lp)}\n${quiet.replace('#[allow(dead_code)]', '#[test]')}` }, () => assert.throws(() => minProblems(), /macro_rules! quiet writes a test attribute/));
+    withSources({ [lp]: `${read(lp)}\n#[allow(dead_code)] fn $name() {}\n` }, () => assert.throws(() => minProblems(), /and code on one line/));
+  });
+
+  // The lead's #217 residual 2: `#[macro_export]` is read from the
+  // attributes right before a macro_rules!, whole, however far back they
+  // start (a long doc comment between), and only its own.
+  test('#[macro_export] is read however far before its macro_rules!, and never a neighbour\'s', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const library = 'operator/src/lib.rs';
+    const writing = 'macro_rules! many {\n    ($name:ident) => {\n        #[test]\n        fn $name() {}\n    };\n}\n';
+    const doc = Array.from({ length: 12 }, (_, k) => `/// Line ${k} of a long documentation comment, as a macro of the library has one.`).join('\n');
+    for (const before of [`#[macro_export]\n${doc}\n`, `#[macro_export]\n#[cfg_attr(all(), doc = concat!["a"])]\n`, '#[macro_export] ', '#[cfg_attr(feature = "x", macro_export)]\n', `#[macro_export(\n    local_inner_macros\n)]\n${doc}\n#[doc(hidden)]\n`]) {
+      withSources({ [library]: `${read(library)}\n${before}${writing}`, [lp]: `${read(lp)}\nskyoauth_operator::many!(one);\n` }, () => {
+        assert.ok(testMacros('skyoauth-operator::operator').has('many'), before);
+        assert.throws(() => minProblems(), /local_path\/mod\.rs:\d+: many! generates tests/, before);
+      });
+    }
+    // A neighbour's export, an inner attribute of the file, an unexported
+    // macro under a long doc comment.
+    for (const before of ['#[macro_export]\nmacro_rules! other {\n    () => {};\n}\n', '#[macro_export]\nmacro_rules! other (\n    () => ()\n);\n', '#[macro_export]\nconst X: [u8; 1] = [0];\n', `${doc}\n`, '#[doc(hidden)]\n']) {
+      withSources({ [library]: `${read(library)}\n${before}${writing}`, [lp]: `${read(lp)}\nmacro_rules! many {\n    ($name:ident) => {\n        fn $name() {}\n    };\n}\nmany!(one);\n` }, () => {
+        assert.ok(!testMacros('skyoauth-operator::operator').has('many'), before);
+        assert.deepEqual(minProblems(), [], before);
+      });
+    }
+  });
+
+  // The #217 PR's gap: `#[::tokio::test]` (a leading `::`) is a test
+  // attribute like `#[tokio::test]`, counted, and `#[::rstest::rstest]` a
+  // generator.
+  test('`#[::tokio::test]` is counted and `#[::rstest::rstest]` is a generator', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const base = sourceTests('skyoauth-operator::operator', 'local_path::').length;
+    const min = minOf('skyoauth-operator::operator', 'local_path::');
+    withSources({ [lp]: `${read(lp)}\n#[::tokio::test]\nasync fn colon() {}\n#[:: tokio :: test(flavor = "current_thread")]\nasync fn spaced() {}\n` }, () => {
+      assert.equal(sourceTests('skyoauth-operator::operator', 'local_path::').length, base + 2);
+      assert.match(minProblems().join('\n'), new RegExp(`local_path::\\*: ${base + 2} tests in the sources, MIN_TESTS says ${min}`));
+    });
+    withSources({ [lp]: `${read(lp)}\n#[::rstest::rstest]\nfn r() {}\n` }, () => assert.throws(() => minProblems(), /#\[rstest::rstest\] generates tests/));
+    withSources({ [lp]: `${read(lp)}\n#[::tokio::test]\nfn\nsplit() {}\n` }, () => assert.throws(() => minProblems(), /test attributes, \d+ on functions found/));
+  });
+
+  // The #217 PR's gap: the exported macros a binary can call are those of
+  // its own package's library and its path dependencies; another library's
+  // test-writing macro of the same name is none of them.
+  // A dependency is read in each form Cargo takes on one line: an inline
+  // table, dotted keys, a `package` rename; anything else that names a
+  // workspace member throws instead of being skipped.
+  test('librariesOf reads dotted keys and renames, and throws on a member it cannot read', () => {
+    const op = 'operator/Cargo.toml';
+    const dev = (text) => ({ [op]: edited(op, '[dev-dependencies]\n', `[dev-dependencies]\n${text}\n`) });
+    const ids = () => librariesOf('operator').map((t) => t.id).sort();
+    for (const text of [
+      'skyoauth-service.path = "../service"',
+      'skyoauth-service.version = "0.1.0"\nskyoauth-service.path = "../service"',
+      'svc = { package = "skyoauth-service", path = "../service" }',
+      'svc.package = "skyoauth-service"\nsvc.path = "../service"',
+    ]) {
+      withSources(dev(text), () => assert.deepEqual(ids(), ['skyoauth-operator', 'skyoauth-service'], text));
+    }
+    // Not a member, or a member only in a comment: nothing to read.
+    for (const text of ['other-crate.workspace = true', 'renamed = { package = "other-crate", version = "1" }', '# skyoauth-service is not a dependency of the operator', 'skyoauth-service-mock = {\n    version = "1",\n}']) {
+      withSources(dev(text), () => assert.deepEqual(ids(), ['skyoauth-operator'], text));
+    }
+    for (const [text, re] of [
+      ['skyoauth-service.workspace = true', /skyoauth-service: a workspace dependency that is not a path dependency/],
+      ['skyoauth-service = "0.1.0"', /skyoauth-service: a workspace dependency that is not a path dependency/],
+      ['svc = { package = "skyoauth-service", version = "0.1.0" }', /svc: a workspace dependency that is not a path dependency/],
+      ['svc.package = "skyoauth-service"', /svc: a workspace dependency that is not a path dependency/],
+      ['"skyoauth-service" = { path = "../service" }', /"skyoauth-service" = \{ path = "\.\.\/service" \}: a dependency line librariesOf does not read/],
+      ['skyoauth-service = {\n    path = "../service",\n}', /skyoauth-service = \{: a dependency line librariesOf does not read/],
+    ]) {
+      withSources(dev(text), () => assert.throws(() => librariesOf('operator'), re, text));
+    }
+    // A dependency's own table is no table the target discovery reads.
+    withSources({ [op]: `${read(op)}\n[dev-dependencies.skyoauth-service]\npath = "../service"\n` }, () => assert.throws(() => librariesOf('operator'), /\[dev-dependencies\.skyoauth-service\]: a table the target discovery does not read/));
+  });
+
+  // Review of #241, F1: a macro whose body calls a test macro (a wrapper,
+  // wherever it is defined) is a test macro itself, and a test macro called
+  // in a macro_rules! body where a selection's tests are is caught.
+  test('a wrapper of a test macro is a test macro, and a test macro called in a macro body is caught', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const support = 'operator/tests/support/mod.rs';
+    const library = 'operator/src/lib.rs';
+    const many = 'macro_rules! many {\n    ($name:ident) => {\n        #[test]\n        fn $name() {}\n    };\n}\n';
+    const wrapper = (inner) => `macro_rules! wrapper {\n    ($n:ident) => {\n        ${inner}!($n);\n    };\n}\n`;
+    const plus = (file, text) => `${read(file)}\n${text}`;
+    for (const [texts, re] of [
+      [{ [support]: plus(support, many), [lp]: plus(lp, `${wrapper('many')}wrapper!(one);\n`) }, /local_path\/mod\.rs:\d+: many! generates tests/],
+      [{ [support]: plus(support, `${many}${wrapper('many')}`), [lp]: plus(lp, 'wrapper!(one);\n') }, /local_path\/mod\.rs:\d+: wrapper! generates tests/],
+      [{ [support]: plus(support, `${wrapper('many')}${many}`), [lp]: plus(lp, 'wrapper!(one);\n') }, /local_path\/mod\.rs:\d+: wrapper! generates tests/],
+      [{ [support]: plus(support, `${many}${wrapper('many')}${wrapper('wrapper').replaceAll('wrapper', 'outer').replace('outer!($n)', 'wrapper!($n)')}`), [lp]: plus(lp, 'outer!(one);\n') }, /local_path\/mod\.rs:\d+: outer! generates tests/],
+      [{ [library]: plus(library, `#[macro_export]\n${wrapper('$crate::quickcheck')}`), [lp]: plus(lp, 'skyoauth_operator::wrapper!(one);\n') }, /local_path\/mod\.rs:\d+: wrapper! generates tests/],
+      [{ [lp]: plus(lp, 'macro_rules! qc {\n    () => {\n        quickcheck::quickcheck! {\n            fn p(n: u32) -> bool {\n                n == n\n            }\n        }\n    };\n}\nqc!();\n') }, /local_path\/mod\.rs:\d+: quickcheck! generates tests/],
+    ]) {
+      withSources(texts, () => assert.throws(() => minProblems(), re));
+    }
+    for (const texts of [
+      // A wrapper of a macro that writes no test; a wrapper of a test macro
+      // called outside the selections only.
+      { [support]: plus(support, `${many.replace('#[test]\n        ', '')}${wrapper('many')}`), [lp]: plus(lp, 'wrapper!(one);\n') },
+      { [support]: plus(support, `${many}${wrapper('many')}`), [OPERATOR_OTHER]: plus(OPERATOR_OTHER, 'wrapper!(one);\n') },
+    ]) {
+      withSources(texts, () => assert.deepEqual(minProblems(), []));
+    }
+    const bin = 'operator/src/bin/skyoauth-operator/seed_file.rs';
+    withSources({ [bin]: plus(bin, `${wrapper('proptest::proptest')}wrapper!(one);\n`) }, () => assert.match(notInATargetProblems().join('\n'), /seed_file\.rs:\d+: wrapper! generates tests in a file no test target compiles in/));
+  });
+
+  // Review of #241, F4: a test function written in a macro_rules! body is
+  // the template's, on the function side of the count as on the
+  // attribute side.
+  test('a test function with a fixed name in a macro body is not counted as one of the file\'s', () => {
+    const fixed = 'mod generated {\n    macro_rules! fixed {\n        () => {\n            #[test]\n            fn fixed_name() {}\n        };\n    }\n    fixed!();\n}\n';
+    withSources({ [SIGN_FILE]: `${read(SIGN_FILE)}\n${fixed}` }, () => assert.deepEqual(minProblems(), []));
+    withSources({ [SIGN_FILE]: `${read(SIGN_FILE)}\n${fixed}#[test]\nfn\nsplit() {}\n` }, () => assert.throws(() => minProblems(), /cli\/sign\.rs: \d+ test attributes, \d+ on functions found/));
+  });
+
+  // Review of #241, F2 and F3: a chain through the selection's other
+  // modules is followed (what a `pub` function of the selection calls in
+  // an inline module, and on), and a trait impl's methods run where code
+  // names its type (`Drop` runs with no call by name).
+  test('a private helper reached through another module of the selection, or through a trait impl, is outside the selections', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    const chain = (vis, open) => `mod inner {\n    fn hidden() -> bool {\n        ${branch}\n    }\n    ${vis}fn middle() -> bool {\n        hidden()\n    }\n}\n${open}fn open() -> bool {\n    inner::middle()\n}\n`;
+    const guard = (open) => `struct Guard;\nimpl Drop for Guard {\n    fn drop(&mut self) {\n        if ${branch} {}\n    }\n}\n${open}fn open() {\n    let _guard = Guard;\n}\n`;
+    for (const [text, name] of [
+      [chain('pub(super) ', 'pub '), 'hidden'],
+      [chain('pub(in crate::local_path) ', 'pub(crate) '), 'hidden'],
+      [guard('pub '), 'drop'],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the four selections \\(fn ${name}\\)`), text));
+    }
+    // An inherent method runs only where it is called: naming its type is
+    // no call.
+    const inherent = `struct Guard;\nimpl Guard {\n    fn as_root(&self) -> bool {\n        ${branch}\n    }\n}\npub fn open() {\n    let _guard = Guard;\n}\n`;
+    for (const text of [chain('pub(super) ', ''), chain('pub(in crate::local_path) ', ''), guard(''), inherent]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
+    }
+  });
+
+  // Review of #241, P1: a root-only test or helper of a selection that does
+  // not compile on the runner runs as root nowhere: it is no selection's.
+  test('root-only code of a selection compiled out on the runner is outside the selections', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    for (const [text, name] of [
+      [`#[cfg(target_os = "macos")]\n#[test]\nfn mac_only() {\n    if ${branch} {}\n}\n`, 'fn mac_only'],
+      [`mod mac {\n    #![cfg(target_os = "macos")]\n    fn helper() -> bool {\n        ${branch}\n    }\n}\n`, 'fn helper'],
+      [`#[cfg(windows)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n`, 'no function'],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the four selections \\(${name}\\)`), text));
+    }
+    withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "linux")]\n#[test]\nfn linux_only() {\n    if ${branch} {}\n}\n` }, () => assert.deepEqual(rootOnlyProblems(), []));
+    // The module file's own cfg: `local_path` compiled out.
+    const root = 'operator/tests/operator.rs';
+    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(windows)]\nmod local_path;') }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn of\)/));
+  });
+
+  // Review of #241, F5: a file under a cfg that names `test` (a library's
+  // test-only module file) holds test code; code in no function or static
+  // (a macro_rules! body) is classified by its module; an item's extent
+  // ends before the next item at its indentation.
+  test('a test-only module file, code in no unit, and an item ending at its next sibling are classified', () => {
+    const lib = 'service/src/lib.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    const extra = 'service/src/root_extra.rs';
+    const helper = `pub fn as_root() -> bool {\n    ${branch}\n}\n`;
+    withSources({ [lib]: `${read(lib)}\n#[cfg(test)]\nmod root_extra;\n`, [extra]: helper }, () => assert.match(rootOnlyProblems().join('\n'), /service\/src\/root_extra\.rs:2: a branch on root outside the four selections \(fn as_root\)/));
+    withSources({ [lib]: `${read(lib)}\n#[cfg(not(test))]\nmod root_extra;\n`, [extra]: helper }, () => assert.deepEqual(rootOnlyProblems(), []));
+    withSources({ [lib]: `${read(lib)}\nmod root_extra;\n`, [extra]: `#![cfg(test)]\n${helper}` }, () => assert.match(rootOnlyProblems().join('\n'), /root_extra\.rs:3: a branch on root outside the four selections/));
+    // A macro_rules! body: in no unit, by its module.
+    const lp = 'operator/tests/local_path/mod.rs';
+    const macro = `macro_rules! as_root {\n    () => {\n        ${branch}\n    };\n}\n`;
+    withSources({ [lp]: `${read(lp)}\n${macro}` }, () => assert.deepEqual(rootOnlyProblems(), []));
+    withSources({ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\n${macro}` }, () => assert.match(rootOnlyProblems().join('\n'), /challenge\/mod\.rs:\d+: a branch on root outside the four selections \(no function\)/));
+    // The cfg of a one-line item does not reach the next item at its
+    // indentation: the generator after it is still read.
+    withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "macos")]\nconst MAC: u8 = 1;\n#[rstest]\nfn r() {}\n` }, () => assert.throws(() => minProblems(), /#\[rstest\] generates tests/));
+  });
+
+  test('a library the package does not depend on exports no test macro to it', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const service = 'service/src/lib.rs';
+    const writing = '#[macro_export]\nmacro_rules! many {\n    ($name:ident) => {\n        #[test]\n        fn $name() {}\n    };\n}\n';
+    const quiet = 'macro_rules! many {\n    ($name:ident) => {\n        fn $name() {}\n    };\n}\nmany!(one);\n';
+    assert.deepEqual(librariesOf('operator').map((t) => t.id), ['skyoauth-operator']);
+    assert.deepEqual(librariesOf('tests').map((t) => t.id).sort(), ['skyoauth-operator', 'skyoauth-scenarios', 'skyoauth-service']);
+    withSources({ [service]: `${read(service)}\n${writing}`, [lp]: `${read(lp)}\n${quiet}` }, () => {
+      assert.ok(!testMacros('skyoauth-operator::operator').has('many'));
+      assert.ok(testMacros('skyoauth-scenarios::pg').has('many'));
+      assert.deepEqual(minProblems(), []);
+    });
+    const op = 'operator/Cargo.toml';
+    withSources({ [op]: edited(op, '[dev-dependencies]\n', '[dev-dependencies]\nskyoauth-service = { path = "../service" }\n'), [service]: `${read(service)}\n${writing}` }, () => assert.ok(testMacros('skyoauth-operator::operator').has('many')));
+    withSources({ [op]: edited(op, '[dev-dependencies]\n', '[dev-dependencies]\nskyoauth-service = { workspace = true }\n') }, () => assert.throws(() => librariesOf('operator'), /skyoauth-service: a workspace dependency that is not a path dependency/));
   });
 
   // Tests the sources do not show as `#[test]` functions would leave
@@ -2238,9 +3112,11 @@ describe('the workspace\'s Rust sources', () => {
   });
 
   // The operator binary's files (`test = false`) and the build script are
-  // compiled by no test target: a test there would never run, and a
-  // notice there would never be checked. The rest is production code: a
-  // branch on root or a message that says root is its own business.
+  // compiled by no test target (the binary is built for the operator
+  // target's tests to run, never as a test): a test there would never run,
+  // and a notice there is in no file the notice checks read. The rest is
+  // production code: a branch on root or a message that says root is its
+  // own business.
   test('a file no test target compiles in holds no test and no notice', () => {
     assert.deepEqual(notInATargetProblems(), []);
     const bin = 'operator/src/bin/skyoauth-operator/seed_file.rs';
