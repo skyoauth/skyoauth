@@ -85,12 +85,13 @@
 //!   depends on the answer.
 //! - Service principals and grants: a service principal is created with its
 //!   service identity (slice S3b, not built), and grants likewise.
-//! - The production generator: it needs an approved CSPRNG dependency
-//!   (`skyoauth_service::ids`, "Generators"). These tests use
-//!   `SequentialIds`, so distinct IDs here show that the write path takes
-//!   every ID from the generator and derives none from a label, not that the
-//!   generator's output is random or unguessable. The ID format is the ID
-//!   module's own unit tests' to check.
+//! - The production generator: `RandomIds` exists
+//!   (`skyoauth_service::ids`, "Generators") but has no production caller
+//!   yet, and these tests do not use it. They use `SequentialIds`, so
+//!   distinct IDs here show that the write path takes every ID from the
+//!   generator and derives none from a label, not that the generator's
+//!   output is random or unguessable. The ID format and `RandomIds` are
+//!   the ID module's own unit tests' to check.
 //! - A refused duplicate uses up the ID it generated (`skyoauth_service::admin`,
 //!   "Errors and rollback"); no test asserts either way about that.
 //! - The request layer (slice S4): no endpoint calls these writes yet, so
