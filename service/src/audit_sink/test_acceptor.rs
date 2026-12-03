@@ -19,7 +19,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::rustls::{
-    self, RootCertStore, ServerConfig, ServerConnection,
+    self, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     server::WebPkiClientVerifier,
     time_provider::TimeProvider,
@@ -99,6 +99,8 @@ pub(super) enum Behaviour {
     /// Completes the handshake, waits for the client's `close_notify` and
     /// FIN, answers with its own `close_notify` and closes with a FIN.
     Clean,
+    /// As [`Behaviour::Clean`], offering TLS 1.2 only.
+    CleanTls12,
     /// Accepts the TCP connection and never reads or writes.
     Stall,
     /// Reads the first bytes of the client's handshake, then drops the
@@ -119,6 +121,9 @@ pub(super) enum Behaviour {
     /// Sends application data after the client's `close_notify`, then
     /// closes cleanly.
     DataAfterClose,
+    /// Answers the client's `close_notify` with its own and then holds the
+    /// connection open, never sending its FIN.
+    HalfOpen,
 }
 
 /// What the acceptor saw.
@@ -130,6 +135,8 @@ pub(super) struct Report {
     pub(super) client_certificate: bool,
     /// The client's `close_notify` arrived.
     pub(super) client_close_notify: bool,
+    /// The negotiated protocol version, once the handshake completed.
+    pub(super) version: Option<ProtocolVersion>,
 }
 
 /// A running acceptor; dropping it stops it.
@@ -148,9 +155,24 @@ impl Acceptor {
         client_ca: Option<&str>,
         behaviour: Behaviour,
     ) -> Self {
+        Self::start_on(fixture, "127.0.0.1:0", server, client_ca, behaviour).await
+    }
+
+    /// [`Acceptor::start`] listening on `bind`, an address with port 0.
+    pub(super) async fn start_on(
+        fixture: &Fixture,
+        bind: &str,
+        server: &str,
+        client_ca: Option<&str>,
+        behaviour: Behaviour,
+    ) -> Self {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let versions: &[&rustls::SupportedProtocolVersion] = match behaviour {
+            Behaviour::CleanTls12 => &[&rustls::version::TLS12],
+            _ => rustls::DEFAULT_VERSIONS,
+        };
         let builder = ServerConfig::builder_with_details(provider.clone(), fixture.clock())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap();
         let builder = match client_ca {
             None => builder.with_no_client_auth(),
@@ -176,7 +198,7 @@ impl Acceptor {
                 PrivateKeyDer::from_pem_slice(fixture.private_key(server).as_bytes()).unwrap(),
             )
             .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(bind).await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -229,6 +251,7 @@ async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, behaviour: Behavio
     }
     report.handshake = true;
     report.client_certificate = conn.peer_certificates().is_some();
+    report.version = conn.protocol_version();
     if wait_for_close_notify(&mut conn, &mut tcp).await.is_err() {
         read_to_end(&mut tcp).await;
         return report;
@@ -254,6 +277,11 @@ async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, behaviour: Behavio
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
             let _ = tcp.shutdown().await;
+        }
+        Behaviour::HalfOpen => {
+            conn.send_close_notify();
+            let _ = flush(&mut conn, &mut tcp).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
         _ => {
             conn.send_close_notify();

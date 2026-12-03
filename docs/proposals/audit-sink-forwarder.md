@@ -361,7 +361,8 @@ lead's note), or the lead says if a file is wanted.
 
 **Redaction.** Errors are step kinds, never the underlying text: `resolve`,
 `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
-`certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`, `timeout`.
+`certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`,
+`peer_silent`, `timeout`.
 `rustls` error text is **never** printed (`NotValidForNameContext` prints
 the certificate's names), and neither `Display` nor `Debug` of any D6 type
 holds an endpoint, a name, a path or a key. A test connects to an acceptor
@@ -424,30 +425,67 @@ server yet. Where it settles what the text above leaves open (each a
   configuration once, so a key of an unsupported kind or one that does not
   match the client certificate is a configuration error.
 - A DNS name or server name with a trailing dot is refused (one spelling
-  per name in the digest); an IPv6 zone is refused; the port is decimal
-  digits only. The certificate files hold only `CERTIFICATE` sections (a
-  private key in the CA file is refused); the key file holds exactly one
-  PEM section, a PKCS#8, SEC 1 or PKCS#1 private key. No size cap on the
-  files.
+  per name in the digest); a U-label (non-ASCII) name and an IPv6 zone are
+  refused; the port is decimal digits only. The endpoint's host may not be
+  an unspecified address: `0.0.0.0`, `[::]` and the IPv4-mapped
+  `[::ffff:0.0.0.0]` are refused (a sink cannot listen there).
+- Each file must be a regular file (a symbolic link to one is followed)
+  of at most 1 MiB: a FIFO would block the read, a device need not end.
+- PEM: `rustls-pki-types` silently skips a section whose label it does not
+  know, so D6a checks the labels first. In the certificate files (the CA
+  file and the client certificate file), every line holding `-----BEGIN`
+  must start a `CERTIFICATE` section: a private key, a `TRUSTED
+  CERTIFICATE` or an `ENCRYPTED PRIVATE KEY` section is refused. The key
+  file holds exactly one section, labelled `PRIVATE KEY` (PKCS#8), `EC
+  PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY` (PKCS#1); any other label, an
+  `ENCRYPTED PRIVATE KEY` or a `CERTIFICATE` among them, is refused. The
+  key kinds the `ring` provider accepts are RSA of 2048 to 4096 bits, ECDSA
+  on P-256 or P-384 and Ed25519; another kind is `InvalidClientKey`. A
+  sink certificate with a P-521 key fails validation, as `peer_alert` when
+  the sink sends an alert, since the client offers no P-521 signature
+  scheme (a review observation, not tested: the fixture set holds no P-521
+  certificate).
 - The digest's `endpoint` writes an IPv6 host in brackets
   (`[2001:db8::1]:6514`), and `server_name` writes an IP literal without
   them.
 - `validate` has two deadlines of 10 s, as "Deadlines" says: resolve,
   connect and handshake together, then the `close_notify` exchange, so it
-  takes at most 20 s. The resolved addresses are tried in order. It returns
-  the validation time (`SystemTime`) and logs nothing; the caller (D6c)
-  raises the alert.
-- Step kinds: `peer_silent` is one ("Reading and forwarding"), besides the
-  eleven of "Redaction". An early `close_notify` or data from the sink, data
+  can take about 20 s. D6c must keep it off the startup critical path (run
+  it beside startup, not before the listener). Resolution is `getaddrinfo`
+  on a `tokio` blocking-pool thread: when the deadline passes, the thread
+  stays held until `getaddrinfo` returns. The resolved addresses are tried
+  in order, one at a time. It returns the validation time (`SystemTime`)
+  and logs nothing; the caller (D6c) raises the alert.
+- Step kinds: the twelve of "Redaction", `peer_silent` among them
+  ("Reading and forwarding"). An early `close_notify` or data from the sink, data
   after our `close_notify`, a close without the sink's `close_notify`, a
   reset, or no FIN in time after the sink's `close_notify` are `drain`; a
   not-yet-valid certificate is `certificate_expired`; an alert after the
   handshake (a refused client certificate in TLS 1.3) is `peer_alert`; a
-  stall of our own `close_notify` is `timeout`.
+  stall of our own `close_notify` (or of the half-close) is `timeout`, and
+  an error while sending it is `write`.
 - The tests use an acceptor of their own (`audit_sink::test_acceptor`, unit
   tests only), as the test session's acceptor (slice 1) is not on main;
   they read the committed fixture set at run time and fix both clocks at
-  its `clock`.
+  its `clock`. The `[::1]` endpoint test returns early on a host without
+  IPv6 loopback.
+
+**Known gaps, for D6b** (the forwarder reuses this connect and close code):
+
+- The connection attempts are sequential, with no timeout per address: a
+  blackholed first address (one that drops the SYN) uses up the whole
+  10 s connect deadline, and the addresses after it are never tried. D6b
+  must fix this (a per-address timeout, or attempts in parallel with a
+  delay, as Happy Eyeballs does).
+- Detecting an early close (step 1 of the exchange) polls the read side
+  once, without waiting, after the handshake: it sees only what has
+  arrived by the end of the handshake. A `close_notify` or data arriving
+  later, while ours is in flight, is the crossing of closes that "Reading
+  and forwarding" describes and cannot rule out from the sender's side.
+- An IPv4-mapped IPv6 endpoint (`[::ffff:192.0.2.1]:6514`) gives the
+  default server name `::ffff:192.0.2.1`, an IPv6 address, which does not
+  match an IPv4 subjectAltName `192.0.2.1`: such an endpoint needs
+  `SKYOAUTH_AUDIT_SINK_SERVER_NAME`, or the IPv4 form.
 
 ## Reconciliation
 
@@ -458,8 +496,9 @@ slice that makes them stale:
   old sink" (change handover, above); "observed sink health is a metric and
   health signal" (`SinkStatus` is that signal); "Still open: the sink TLS
   trust settings and alert routing" (trust is the operator's CA file; alert
-  routing stays open).
-- threat-model lines 1406 to 1407: the same "still open" sentence.
+  routing stays open: amended in D6a).
+- threat-model lines 1406 to 1408: the same "still open" sentence (amended
+  in D6a).
 - ADR-002 item 4 (the sink requirement and "sink delivery failures", the
   lines about the sink in its item 4 and the audit of emergency disable): the
   same sink wording, unchanged by D6a and D6b; D6 adds no contradiction, but

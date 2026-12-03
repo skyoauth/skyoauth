@@ -63,7 +63,9 @@ pub enum StepKind {
     Drain,
     /// The sink did not answer our `close_notify` with its own in time.
     PeerSilent,
-    /// DNS resolution, connect and handshake did not finish in time.
+    /// DNS resolution, connect and handshake did not finish in time, or
+    /// sending our `close_notify` and the half-close stalled past the
+    /// deadline of the closing exchange.
     Timeout,
 }
 
@@ -182,14 +184,7 @@ async fn connect(
         if addresses.is_empty() {
             return Err(StepKind::Resolve);
         }
-        let mut tcp = None;
-        for address in addresses {
-            if let Ok(stream) = TcpStream::connect(address).await {
-                tcp = Some(stream);
-                break;
-            }
-        }
-        let tcp = tcp.ok_or(StepKind::Connect)?;
+        let tcp = connect_first(addresses).await.ok_or(StepKind::Connect)?;
         TlsConnector::from(client_config)
             .connect(config.server_name(), tcp)
             .await
@@ -198,6 +193,18 @@ async fn connect(
     timeout_at(Instant::now() + limit, steps)
         .await
         .unwrap_or(Err(StepKind::Timeout))
+}
+
+/// Connects to the first of `addresses` that accepts, trying them in
+/// order, one at a time; `None` when none does. A failed address moves on
+/// to the next.
+async fn connect_first(addresses: impl IntoIterator<Item = SocketAddr>) -> Option<TcpStream> {
+    for address in addresses {
+        if let Ok(stream) = TcpStream::connect(address).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 /// The `close_notify` exchange (see [`validate()`]), within `limit`.
@@ -213,11 +220,7 @@ async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), Ste
     let deadline = Instant::now() + limit;
     // 2. Our close_notify, then the TCP half-close, held until the sink's
     //    close_notify arrives.
-    match timeout_at(deadline, tls.shutdown()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(StepKind::Write),
-        Err(_) => return Err(StepKind::Timeout),
-    }
+    shutdown_step(timeout_at(deadline, tls.shutdown()).await.ok())?;
     // 3. The sink's close_notify: a clean TLS end of stream.
     let mut buffer = [0u8; 512];
     match timeout_at(deadline, tls.read(&mut buffer)).await {
@@ -232,6 +235,17 @@ async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), Ste
     match timeout_at(deadline, tcp.read(&mut buffer)).await {
         Ok(Ok(0)) => Ok(()),
         _ => Err(StepKind::Drain),
+    }
+}
+
+/// The outcome of sending our `close_notify` and the half-close, `None`
+/// when the deadline passed: an I/O error is a failed write, the deadline a
+/// timeout.
+fn shutdown_step(outcome: Option<io::Result<()>>) -> Result<(), StepKind> {
+    match outcome {
+        Some(Ok(())) => Ok(()),
+        Some(Err(_)) => Err(StepKind::Write),
+        None => Err(StepKind::Timeout),
     }
 }
 
@@ -420,6 +434,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ipv6_literal_endpoint_validates() {
+        // A host without IPv6 loopback cannot run this test.
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        let fixture = Fixture::load();
+        let acceptor = Acceptor::start_on(
+            &fixture,
+            "[::1]:0",
+            "server_localhost",
+            None,
+            Behaviour::Clean,
+        )
+        .await;
+        let endpoint = acceptor.address.to_string();
+        assert!(endpoint.starts_with("[::1]:"), "{endpoint}");
+        let config = config(&fixture, &endpoint, "server_ca", None, None);
+        run(&fixture, &config, LONG, LONG).await.unwrap();
+        assert!(acceptor.report().await.client_close_notify);
+    }
+
+    #[tokio::test]
+    async fn a_tls_1_2_only_sink_validates() {
+        let (result, acceptor) = against("server_localhost", Behaviour::CleanTls12, None).await;
+        result.unwrap();
+        let report = acceptor.report().await;
+        assert_eq!(report.version, Some(rustls::ProtocolVersion::TLSv1_2));
+        assert!(report.client_close_notify);
+    }
+
+    #[tokio::test]
+    async fn the_addresses_are_tried_in_order_until_one_accepts() {
+        let refused = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (first, second) = (first.local_addr().unwrap(), second.local_addr().unwrap());
+        let peer = |stream: Option<TcpStream>| stream.expect("a connection").peer_addr().unwrap();
+        assert_eq!(peer(connect_first([refused, second]).await), second);
+        assert_eq!(peer(connect_first([refused, refused, first]).await), first);
+        assert_eq!(peer(connect_first([first, second]).await), first);
+        assert!(connect_first([refused]).await.is_none());
+        assert!(connect_first([]).await.is_none());
+    }
+
+    #[tokio::test]
     async fn an_ed25519_server_key_validates() {
         let (result, _acceptor) = against("server_localhost_ed25519", Behaviour::Clean, None).await;
         result.unwrap();
@@ -544,6 +606,26 @@ mod tests {
         );
         let result = run(&fixture, &config, LONG, SHORT).await;
         assert_eq!(step(result), StepKind::PeerSilent);
+    }
+
+    #[tokio::test]
+    async fn a_sink_that_never_sends_its_fin_is_a_drain_failure() {
+        let fixture = Fixture::load();
+        let acceptor =
+            Acceptor::start(&fixture, "server_localhost", None, Behaviour::HalfOpen).await;
+        let config = config(
+            &fixture,
+            &acceptor.address.to_string(),
+            "server_ca",
+            None,
+            None,
+        );
+        // The acceptor holds the connection open for 60 s: without a
+        // deadline on the wait for its FIN, this would outlast the bound.
+        let result = tokio::time::timeout(LONG, run(&fixture, &config, LONG, SHORT))
+            .await
+            .expect("the wait for the FIN has a deadline");
+        assert_eq!(step(result), StepKind::Drain);
     }
 
     #[tokio::test]
@@ -686,5 +768,13 @@ mod tests {
         let plain = || io::Error::from(io::ErrorKind::ConnectionReset);
         assert_eq!(handshake_step(&plain()), StepKind::Handshake);
         assert_eq!(read_step(&plain()), StepKind::Drain);
+    }
+
+    #[test]
+    fn a_failed_close_notify_send_is_a_write_failure() {
+        assert_eq!(shutdown_step(Some(Ok(()))), Ok(()));
+        let broken = io::Error::from(io::ErrorKind::BrokenPipe);
+        assert_eq!(shutdown_step(Some(Err(broken))), Err(StepKind::Write));
+        assert_eq!(shutdown_step(None), Err(StepKind::Timeout));
     }
 }

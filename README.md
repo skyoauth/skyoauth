@@ -229,10 +229,28 @@ server are later slices, so the server does not read these variables yet.
 - An empty variable counts as unset. No variable at all means no sink is
   configured. A partial configuration (the endpoint without the CA file, a
   CA file, server name or client file without the endpoint, one client file
-  without the other) is an error, and so is an unreadable, empty or
-  unparsable file, a certificate file with a section other than
-  `CERTIFICATE`, or a key that does not match the client certificate. There
-  is no plaintext fallback. Errors name the variable, never its value.
+  without the other) is an error. There is no plaintext fallback. Errors
+  name the variable, never its value.
+- Each file must be a regular file (a symbolic link to one is followed) of
+  at most 1 MiB: a FIFO, a device, a directory, an unreadable, empty or
+  larger file is an error.
+- A certificate file holds only `CERTIFICATE` sections, at least one: a
+  line with `-----BEGIN` that does not start a `CERTIFICATE` section is an
+  error, a `TRUSTED CERTIFICATE` or `ENCRYPTED PRIVATE KEY` section among
+  them (the PEM parser would skip such a section silently; the
+  configuration refuses it). The key file holds exactly one section, a
+  `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY`
+  (PKCS#1) one; an encrypted key is refused.
+- The client key may be RSA of 2048 to 4096 bits (PKCS#8 or PKCS#1), ECDSA
+  on P-256 or P-384 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds the
+  `ring` provider signs with. Any other kind (ECDSA on P-521, Ed448, RSA
+  outside 2048 to 4096 bits) is refused as an unsupported key, and so is a
+  key that does not match the client certificate.
+- The endpoint's host is not an unspecified address: `0.0.0.0`, `[::]` and
+  `[::ffff:0.0.0.0]` are refused. A DNS name, in the endpoint or the server
+  name, is ASCII: a U-label (a name with non-ASCII characters) is refused;
+  write its A-label (`xn--` form) instead. A trailing dot and an IPv6 zone
+  are refused too.
 - A configuration or validation error leaves the sink not configured; it
   will raise an alert and never stop the service, so emergency disable and
   standby promotion are never refused.
@@ -240,10 +258,17 @@ server are later slices, so the server does not read these variables yet.
   the CA file and the server name, sends no event, and runs the
   `close_notify` exchange: the sink must answer our `close_notify` with its
   own and then close the TCP connection cleanly. Resolve, connect and
-  handshake have 10 seconds together, the exchange another 10. A failure
-  reports only its step (`resolve`, `connect`, `handshake`,
-  `certificate_untrusted`, `certificate_name`, `certificate_expired`,
-  `protocol`, `peer_alert`, `write`, `drain`, `peer_silent`, `timeout`).
+  handshake have 10 seconds together, the exchange another 10, so a
+  validation can take up to 20 seconds. The resolved addresses are tried in
+  order, one at a time. A failure reports only its step (`resolve`,
+  `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
+  `certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`,
+  `peer_silent`, `timeout`).
+- The sink's certificate must use a key the `ring` provider verifies (RSA,
+  ECDSA on P-256 or P-384, Ed25519): we do not offer the P-521 signature
+  schemes, so a sink certificate with a P-521 key fails validation, as
+  `peer_alert` when the sink answers with an alert (a review observation;
+  the test fixtures hold no P-521 certificate).
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.
