@@ -2,8 +2,8 @@
 //! `docs/proposals/audit-sink-forwarder.md`).
 //!
 //! `serve()` reads the sink configuration after the start checks and, when
-//! one is set, starts a [`SinkTask`] on the runtime pool before it binds
-//! the listener: the task validates the sink and then forwards, off the
+//! one is set, starts a [`SinkTask`] on the runtime pool before the
+//! listener serves: the task validates the sink and then forwards, off the
 //! startup critical path (a validation can take about 20 seconds). It
 //! ends when its shutdown future completes, the server's stop signal, and
 //! the server waits for it, within [`SinkTask::STOP_BOUND`], before it
@@ -27,6 +27,21 @@ use super::{
     config::{SinkConfig, SinkConfigError},
     forward::{ALERT_REPEAT, Forwarder, ForwarderInitError, SinkStatus},
 };
+
+/// What the server's startup mirror did with the sink's configuration
+/// digest (S8; `docs/proposals/mirror-revision-rule.md`, O4), which decides
+/// what a [`SinkTask`] records of a failed validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirroredDigest {
+    /// The mirror wrote the digest at this start (a new row, or a changed
+    /// configuration): the row's validation time is `NULL` already, so a
+    /// failure writes nothing.
+    Changed,
+    /// The row held the digest already: the first failed validation clears
+    /// a stored validation time, so a sink that failed validation reads as
+    /// not configured (IR-053).
+    Unchanged,
+}
 
 /// The audit sink's background task: validation, then forwarding; or, for
 /// a configuration error, its periodic alert (see the module docs).
@@ -101,6 +116,13 @@ impl SinkTask {
     /// completes, and then releases the lease. A failed validation never
     /// stops the server (IR-053; A19).
     ///
+    /// The task records the validation in the policy row, which the
+    /// startup mirror has written first (`mirrored`, what it did with the
+    /// digest): a pass writes the validation time where none is stored;
+    /// the first failure clears a stored time when the digest was
+    /// [`MirroredDigest::Unchanged`]. A result whose write fails is kept
+    /// and written again after a backoff until the write ends.
+    ///
     /// # Errors
     ///
     /// When the operating system's random source cannot give the lease
@@ -112,9 +134,11 @@ impl SinkTask {
     pub fn spawn(
         pool: PgPool,
         sink: SinkConfig,
+        mirrored: MirroredDigest,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Self, ForwarderInitError> {
-        Ok(Self::start(Forwarder::new(pool, sink, false)?, shutdown))
+        let forwarder = Forwarder::new(pool, sink, false)?.recording(mirrored);
+        Ok(Self::start(forwarder, shutdown))
     }
 
     /// Spawns the task of `forwarder` (tests pass one with their own

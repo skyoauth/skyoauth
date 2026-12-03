@@ -9,7 +9,8 @@ section 13, D6). The database change of section 5 is implemented by the
 first S8 PR (database only): `0002` is amended in place, the existing tests
 listed under "Tests" are repaired and the database tests of "New tests"
 are added. The mirror writer (sections 3, 4 and 6) and its service tests
-are the next S8 PR. This text changes no contract. The rule itself was
+are implemented by the second S8 PR; "S8 implemented" records its picks.
+This text changes no contract. The rule itself was
 already a lead decision: "a mirror write must not bump the revision"
 (tasks section 13, "Plan splits", `docs/skyoauth-tasks.md:1025`; lead
 decision, 2026-11-24, changeable through ordinary review). This text works
@@ -187,8 +188,9 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
   nothing different it writes nothing and appends no event. Its lock
   serializes with a trust write's `FOR SHARE` and with a toggle or approve,
   as any write of the row does.
-- **Sink validation (O4).** The sink is validated at every startup. The
-  mirror writes `audit_sink_validated_at` only when:
+- **Sink validation (O4).** The sink is validated at every startup. As
+  O4 was decided, one step at the start would write
+  `audit_sink_validated_at` only when:
   - the digest changed: the validation time on success, `NULL` on failure;
   - the digest is unchanged and the stored time is `NULL`, and validation
     now passes: the validation time;
@@ -197,10 +199,18 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
     as not configured (IR-053).
 
   An unchanged digest that validates again is not written: no refresh, no
-  event. If the clock has gone back, a changed digest with a time not
-  later than the stored one is refused by the sink-validation trigger
-  (`0002`:166-193) and startup fails closed (inferred). O4 depends on D6
-  (see O5).
+  event. O4 depends on D6 (see O5).
+
+  S8 builds it in two steps instead ("S8 implemented", "The validation
+  time is written in two steps"): the startup mirror writes a changed
+  digest with a `NULL` time and never writes a time, and the forwarder
+  later records the validation's result in a transaction of its own,
+  writing a time only where the row holds the validated digest and no
+  time. So no UPDATE changes the digest and sets a time together, and the
+  one-step design's refusal when the clock has gone back (a changed
+  digest with a time not later than the stored one, refused by the
+  sink-validation trigger, `0002`:243-269, failing the start closed)
+  cannot be reached. The trigger stays as a guard against other writers.
 
 - **Order.** The mirror appends its events after the row write, taking the
   audit head last, in the order the migrations README sets
@@ -213,7 +223,13 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
   on for the whole instance, until a startup with the intended
   configuration turns it off again. That follows from IR-053 trusting
   deployment configuration; the audit event and the mismatch metric are
-  the detection.
+  the detection. As S8 builds it, the chain shows that a start changed
+  the row but not in which direction: a `mirror` event does not say
+  whether `single_actor_mode` went on or off, a `create` event does not
+  record the initial mode, and a `change_sink` event does not say whether
+  the sink was set, cleared or validated. Only the WARN line of the start
+  (or of the forwarder) and the row itself show that ("S8 implemented",
+  "Logs and the metric").
 - IR-053 places the mirror at startup. A periodic reconcile while running
   is not found in the sources; if S8 adds one, the same rule applies.
 
@@ -325,14 +341,15 @@ the external sink's, not a row write, and is outside this proposal.
   touch it.
 - S8 owns the deployment-policy mirror (tasks :1025). Its full scope is
   not found in the sources beyond that note and D7 ("taken after S8",
-  tasks :1022). Inferred: the database change of section 5 lands in the S8
-  PR, so the rule and its only writer arrive together. Until then no
-  service code writes a mirrored column: bootstrap inserts defaults
+  tasks :1022). The rule and its writer arrive in two PRs, not one: the
+  database rule of section 5 in the first S8 PR (#259), the writer of
+  sections 3, 4 and 6 in the second. Between the two no service code
+  writes a mirrored column: bootstrap inserts defaults
   (`bootstrap.rs:131-138`) and the conformance stand-in `seed_policy`
   inserts the row before bootstrap (`conformance-layout.md:96`). Neither is
   an UPDATE. The test helpers that UPDATE mirrored columns are listed
-  under "Tests"; the stand-in is to be replaced by the mirror when it
-  exists (same item).
+  under "Tests"; the stand-in is to be replaced by the mirror (same item;
+  the second PR does not replace it, see "S8 implemented").
 
 ## Tests
 
@@ -587,6 +604,159 @@ ordinary review; none touches a user ruling.
   `audit_sink_validated_at` and O4 applies. No question of this proposal
   is open.
 
+## S8 implemented
+
+The second S8 PR implements sections 3, 4 and 6:
+`service/src/persistence/registry/mirror.rs` (`sync` and
+`record_validation`), wired into `serve()` (`service/src/main.rs`) and
+into the sink task (`service/src/audit_sink/forward.rs`). The tests of
+"Service (S8)" are in `service/tests/policy_mirror.rs` (the library on a
+real database, as the runtime role), `service/tests/serve_policy_mirror.rs`
+and `service/tests/serve_audit_sink.rs` (the server binary). The picks,
+all inferred unless a decision is named:
+
+- **The variable.** `SKYOAUTH_SINGLE_ACTOR_MODE` is exactly `true` or
+  `false`. Unset or empty is `false`, as an empty value is unset for
+  every other variable. Any other value, `TRUE` and `1` included, refuses
+  the start before the server connects; the error names the variable,
+  never the value. The variable is a security-posture switch (README).
+- **When (O7(a)).** After the start checks and the listener's bind,
+  before the sink task is spawned and before the listener serves, in one
+  transaction on one connection of the runtime pool, as the runtime role,
+  begun `READ COMMITTED` whatever the connection's default isolation (a
+  `REPEATABLE READ` default would turn the waits on the row and the head
+  into serialization failures). `SKYOAUTH_ADDR` is resolved before the
+  server connects, so an address that is not one refuses the start then;
+  the bind follows the checks, so an address that cannot be listened on
+  (in use, say) refuses the start (exit 1) before the mirror writes. Each
+  statement is bounded by `lock_timeout` and `statement_timeout` set to
+  the acquire timeout (at equal values the statement timeout fires
+  first, SQLSTATE 57014), and the whole by twice the acquire timeout. An
+  error or a timeout refuses the start (exit 1, no secret in the
+  message), and the connection is closed, not returned to the pool. An
+  error means nothing was written, except when the `COMMIT` was sent and
+  its answer lost: the write may then have committed, with its events,
+  and the next start finds the row matching. A stop signal during the
+  mirror exits 0 without serving.
+- **What the stop signal does not cut short.** The sink's certificate and
+  key files are read synchronously, before the mirror, and a stop signal
+  does not interrupt that read. The pool's `close()` at exit has no
+  deadline of its own: it waits for the connections in use to come back.
+- **No row.** `INSERT ... ON CONFLICT DO NOTHING` at revision 1, with an
+  `instance_id` that is a lowercase hyphenated UUIDv7 of the clock and the
+  operating system's random source (`new_instance_id` in `bootstrap.rs`;
+  no new dependency), and one `instance_security_policy.create` event,
+  previous revision `NULL` and new revision 1, since no row stood before
+  it. If another start inserted the row first, the mirror locks that row
+  and compares it as below. Bootstrap adopts the row.
+- **A row exists.** The mirror locks the row `FOR NO KEY UPDATE` and
+  compares `single_actor_mode` and the digest. If both match it writes
+  nothing, not even a no-op UPDATE. Otherwise it issues one UPDATE of the
+  two columns that sets `audit_sink_validated_at` to `NULL` in the same
+  statement when the digest differs. Then it appends `change_sink` if the
+  digest changed and `mirror` if `single_actor_mode` changed, in that
+  order, each with previous = new = the row's revision (O3). The append
+  takes the audit head after the row lock. The UPDATE names no
+  operator-owned column and not `revision`.
+- **The sink as the mirror sees it.** A configured sink mirrors its
+  digest. No sink variable, or a partial or invalid configuration that
+  cannot be built, mirrors as no sink: digest and validation time both
+  `NULL`, since such a sink is not configured (IR-053).
+- **The validation time is written in two steps (O4).** The mirror never
+  writes a time, and a changed digest goes in with `NULL`. The sink
+  validation runs in the background beside the listener (D6c), so the
+  startup transaction does not wait for it. The forwarder then records
+  the result with `record_validation`, in a short transaction of its own
+  that takes the same locks in the same order:
+  - a pass writes the time only where the row still holds the digest the
+    validation was for and holds no time (a compare-and-set on the
+    digest);
+  - a failure clears a stored time under the same compare. Only the first
+    failure of a run is recorded, and only for an unchanged digest, since
+    a changed one has no time to clear;
+  - each write appends one `change_sink` event;
+  - a result for a digest the row no longer holds writes nothing, for
+    example when another replica's start changed the digest meanwhile;
+  - a result whose write fails (a lock wait past the acquire timeout, a
+    lost connection) is kept and written again after the forwarder's
+    backoff, between validations and between forwarding cycles, until it
+    is written or the row holds another digest; forwarding does not wait
+    for it. Like the mirror, the record is begun `READ COMMITTED`.
+
+  So O4's "the validation time on success, `NULL` on failure" for a
+  changed digest is two commits: `NULL` at the mirror, then the time at
+  the pass. In between, the sink reads as not validated, which is not
+  configured.
+- **Logs and the metric (O7(b)).** Each start logs one line about the
+  mirror. INFO when it created the row or the row matched. WARN
+  `policy_mirror.changed` when it changed the row; the line names the
+  changed columns and the revision and never shows a digest. Recording a
+  validation logs INFO for a written time and WARN
+  `audit_sink.validation_cleared` for a cleared one. The metric is not
+  built: the service exports no metrics yet. Its inferred name, kept for
+  when it does, is `skyoauth_policy_mirror_changed_total`. The events do
+  not carry the direction of a change: `mirror` does not say on or off,
+  `create` does not record the initial `single_actor_mode`, and
+  `change_sink` does not say set, cleared or validated. Only these WARN
+  and INFO lines and the row do, so a review of the chain alone cannot
+  tell a stray start that turned single-actor mode on from the start
+  that turned it off again.
+- **Startup latency.** Normally one short transaction: a lock, a compare
+  and, only after a configuration change, an UPDATE and one or two
+  appends. That is a few milliseconds on a local database. In the worst
+  case it waits for the policy row's lock, held by a toggle or approve in
+  flight or by another replica's mirror, or for the audit head's lock.
+  Each wait is bounded by the acquire timeout (default 10 s), and the
+  whole by twice that, after which the start fails closed. Validation is
+  off this path.
+- **Visibility.** `mirror::sync` is `pub` because the binary, a separate
+  crate, calls it, as `bootstrap_instance` is. `record_validation` and
+  the in-transaction forms are crate-private; tests reach them through
+  `test_support`. The scan in `service/tests/ungated_writes_private.rs`
+  lists the mirror's appends.
+
+### Clearing a sink is not a widening
+
+A restart whose sink configuration is absent, partial or invalid clears
+the digest and the validation time, and a failed validation clears the
+time. Neither step is gated, and neither is a widening:
+
+- D3 calls a write widening if it "can make some request succeed that
+  failed before" (tasks :1034). Only the forwarder reads the sink
+  columns; no admin or token request decides anything on them, so
+  clearing them makes no request succeed that failed before.
+- D3's list of gated writes is closed and does not name a mirror write,
+  and IR-052's gate covers online operator writes. IR-053 says
+  deployment configuration is "applied at restart and recorded in an
+  audit event at startup", and the mirror is that path.
+- The cost is weaker auditing, not wider access. Events stay in the
+  database chain, which `verify_audit_chain` still verifies, but they are
+  no longer forwarded off the host until a configured sink validates.
+- Detection: the `change_sink` event in the chain, the WARN
+  `policy_mirror.changed` (or `audit_sink.validation_cleared`) of the
+  start that cleared it, the `audit_sink.config_invalid` alert of a
+  partial configuration, and, on every other replica still configured
+  with the sink, `audit_sink.not_mirrored` at its next cycle (the row
+  holds no digest, so its lease reads `Lease::PolicyUnset`; a row that
+  holds another sink's digest is `audit_sink.digest_mismatch` instead).
+  The `change_sink` event does not say that the sink was cleared rather
+  than set or validated; the WARN line and the row do.
+- Turning `single_actor_mode` from `false` to `true` weakens the second
+  approver gate. It stays as O7 records it: the deployment is trusted
+  (IR-053), and there is no fencing. The `mirror` event shows that a
+  start changed the mode, not that it turned it on; the WARN
+  `policy_mirror.changed` of that start and the row show the direction.
+
+### Not done in this PR
+
+- No periodic reconcile while running (section 3, last bullet).
+- The conformance stand-in `seed_policy` is not replaced:
+  `conformance-layout.md` is not edited here.
+- IR-053's sentence that a mirror write keeps the revision is still for a
+  later contract PR (see "Reconciliation").
+- No egress-allowlist mirror: the startup mirror writes only
+  `single_actor_mode` and the sink columns.
+
 ## Reconciliation
 
 When accepted, the S8 PR (or a docs PR before it) updates the items
@@ -613,4 +783,9 @@ IR-053 and `conformance-layout.md` remain.
   landed in #193 without it), with one sentence that a mirror write keeps
   the row's revision;
 - `docs/testing/conformance-layout.md:96`, when the mirror replaces
-  `seed_policy`.
+  `seed_policy`;
+- `docs/contracts/identity-registry.md`, section 5.2, "Adopting the policy
+  row" (:263-269), which says "The startup path does not exist yet" and
+  that a row bootstrap inserts takes the column defaults "until the IR-053
+  startup mirror exists": S8 built that path, so the sentences are stale.
+  They are for the Q7 slice's contract PR, not edited here.

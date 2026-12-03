@@ -6,9 +6,9 @@
 //! `idle_in_transaction_session_timeout`, so no database lock is held while
 //! the forwarder talks to the network. Every statement compares the
 //! forwarder's own configuration digest with the policy row's
-//! `audit_sink_config_digest`: until S8's mirror writes that column it is
-//! `NULL`, `$own = NULL` is never true, and nothing is acquired or
-//! advanced.
+//! `audit_sink_config_digest`: while that column is `NULL` (no row yet, or
+//! the server's start mirrored no sink; S8), `$own = NULL` is never true,
+//! and nothing is acquired or advanced.
 
 use std::time::Duration;
 
@@ -92,8 +92,8 @@ pub(super) enum Lease {
     Held(Acked, Bound),
     /// Another forwarder with a matching digest holds the lease.
     Busy,
-    /// The policy row has no sink digest (S8's mirror has not written one,
-    /// or the sink is not configured), or there is no policy row.
+    /// The policy row has no sink digest (the last start mirrored no sink),
+    /// or there is no policy row.
     PolicyUnset,
     /// The policy row's digest is not this forwarder's.
     PolicyMismatch,

@@ -523,8 +523,11 @@
 //!   records only the entry until that change lands. The degraded health
 //!   signal of dependent sources and the fail-closed fetch are the
 //!   fetcher's (T11.2, T11.8).
-//! - The deployment-policy mirror of the egress allowlist, which is slice
-//!   S8, not these writers; nothing here bumps a revision for it.
+//! - A deployment-policy mirror of the egress allowlist. S8's startup
+//!   mirror (`persistence::registry::mirror`) writes only the policy row's
+//!   `single_actor_mode` and sink columns; no egress mirror has landed,
+//!   and none would be these writers. Nothing here bumps a revision for
+//!   one.
 //!
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`AUDIT_ACTIONS`]: crate::persistence::registry::AUDIT_ACTIONS

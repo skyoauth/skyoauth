@@ -6,8 +6,10 @@
 //! The sink is a syslog-over-TLS receiver. Its endpoint, server name and
 //! TLS trust are deployment configuration, read from the environment by
 //! [`SinkConfig::from_lookup`] and never stored in the database; the
-//! instance security policy row will hold only the
-//! [digest](SinkConfig::digest) and the validation time (the mirror, S8).
+//! instance security policy row holds only the
+//! [digest](SinkConfig::digest), which the server's start writes, and the
+//! validation time, which the [`SinkTask`] records (S8;
+//! `crate::persistence::registry::mirror`).
 //! The trust store is the operator's CA file only: no system roots.
 //!
 //! The [`Forwarder`] (D6b) reads the committed audit events after its
@@ -15,8 +17,8 @@
 //! RFC 5424 messages in RFC 5425 octet-counted framing, sends them a batch
 //! per TLS connection and advances the cursor only once the sink confirmed
 //! the batch. It holds a lease on the cursor, never a lock across network
-//! I/O, and forwards nothing until S8's mirror writes the policy row's
-//! `audit_sink_config_digest` (see its module docs).
+//! I/O, and forwards nothing unless the policy row's
+//! `audit_sink_config_digest` is its own (see its module docs).
 //!
 //! The server starts a [`SinkTask`] (D6c) after its start checks when a
 //! sink is configured: it validates the sink off the startup critical path
@@ -60,7 +62,7 @@ pub use config::{
 };
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;
-pub use task::SinkTask;
+pub use task::{MirroredDigest, SinkTask};
 pub use validate::{StepKind, ValidateError, validate};
 
 #[cfg(test)]

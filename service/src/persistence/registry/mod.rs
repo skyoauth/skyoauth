@@ -75,7 +75,7 @@
 //!   `widening_second_approver` toggle) advances it the same way, but a
 //!   write of only its mirrored columns (`single_actor_mode` and the audit
 //!   sink fields), which only the startup mirror of deployment
-//!   configuration makes (IR-053; not written yet, S8), is not a
+//!   configuration makes (IR-053; [`mirror`], S8), is not a
 //!   compare-and-set and keeps the revision
 //!   (`docs/proposals/mirror-revision-rule.md`). The expected revision is
 //!   only compared, never computed with, so any `i64`, `i64::MAX` included,
@@ -448,6 +448,7 @@ mod event_actions;
 mod events;
 mod grant;
 mod instance;
+pub mod mirror;
 mod model;
 mod operation;
 mod operator;
@@ -482,8 +483,8 @@ pub(crate) use audience::{
     update_resource_server_checker,
 };
 pub use bootstrap::{
-    BootstrapError, BootstrapOutcome, BootstrapRequest, RECOVERY_PUBLIC_KEY_LENGTH,
-    bootstrap_instance,
+    BootstrapError, BootstrapOutcome, BootstrapRequest, InstanceIdError,
+    RECOVERY_PUBLIC_KEY_LENGTH, bootstrap_instance,
 };
 // Crate-private: `crate::local_transport` (Unix only) checks a request's
 // values with the registry's own checks before it calls bootstrap and

@@ -1092,7 +1092,12 @@ the read at the end on its own: a schema created ahead of the pinned one
 by another session after a read of `pg_namespace` in a rolled-back
 savepoint, with the read's statement already prepared on the connection,
 is the schema it finds; with `current_schema()` alone it finds the old
-one. Each test creates a
+one. That unit test is the only test of the end read's call site
+choice: it tests `read_session_again` itself, and the server tests above
+do not tell it from `read_session`, so a mutant that makes
+`check_session` call `read_session` at the end survives them; a change to
+that call site needs this unit test, or a server test that tells the two
+reads apart, kept with it. Each test creates a
 runtime role of its own database, as the last residual risk above
 requires. The server tests of `cli.rs` and `shutdown.rs` were adapted:
 the R7 WARN test now runs the server without a database, with a

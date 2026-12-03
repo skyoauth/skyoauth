@@ -1,8 +1,9 @@
 //! The instance security policy and the egress allowlist (`0002`). The
 //! policy row is read only here: its writes carry service rules this module
-//! does not hold (the startup mirror owns `single_actor_mode` and the sink
-//! fields; IR-052..IR-054), so they come with the operator and policy work
-//! (inferred). The egress allowlist has two bare writers,
+//! does not hold (IR-052..IR-054), so they live with them: the startup
+//! mirror of `single_actor_mode` and the sink fields in
+//! [`super::mirror`], the `widening_second_approver` toggle in
+//! `crate::operation` (inferred). The egress allowlist has two bare writers,
 //! [`create_egress_allowlist_entry`] and [`update_egress_allowlist_entry`],
 //! crate-private (`pub(crate)`): they authorize no one, append no audit
 //! event, check no destination syntax and know no second-approver rule, so
