@@ -1,0 +1,69 @@
+{"step":0,"type":"chapter","text":"M1a-6: Fail closed: missing role, token for a credential, closed bootstrap"}
+{"step":1,"type":"caption","text":"Fail closed: each lever refused with its typed error, one status per class, nothing written"}
+{"step":2,"type":"note","text":"Captioned library calls, and the admin read router with an already-verified peer (no TLS acceptor serves it yet, S6)"}
+{"step":3,"type":"caption","text":"Setup: the bootstrapped instance, a tenant and its operators"}
+{"step":4,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
+{"step":5,"type":"output","text":"security_admin: adm_00000000000000000000000001\nrecovery key: the public key of recovery.test-key.json (its seed is never shown)\naudit chain intact, last sequence 1"}
+{"step":6,"type":"command","text":"registry::test_support::create_tenant(name: \"example\")"}
+{"step":7,"type":"output","text":"tenant: ten_00000000000000000000000001"}
+{"step":8,"type":"command","text":"registry::test_support::create_admin_identity, _credential, _role_binding (three operators)"}
+{"step":9,"type":"output","text":"auditor: adm_00000000000000000000000002, of the instance\ntrust_admin: adm_00000000000000000000000003, of tenant ten_00000000000000000000000001\nsecurity_admin: adm_00000000000000000000000004, a second one\neach with one enabled credential, a key registered for it"}
+{"step":10,"type":"caption","text":"Control: the security_admin's own request to turn widening_second_approver on is taken"}
+{"step":11,"type":"command","text":"operation::submit_widening_toggle(the first security_admin's key, revision 1, on)"}
+{"step":12,"type":"output","text":"pending: operation oper_00000000000000000000000001, instance_security_policy_update\nawaiting a second security_admin; the policy row unchanged, revision 1\naudit chain intact, last sequence 2"}
+{"step":13,"type":"caption","text":"A missing role: the tenant's trust_admin requests the instance toggle"}
+{"step":14,"type":"command","text":"operation::submit_widening_toggle(the trust_admin's key, revision 1, on)"}
+{"step":15,"type":"output","text":"refused: ApprovalError::Unauthorized -> 403 forbidden (admin_http::from_approval)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":16,"type":"caption","text":"A missing role: the instance auditor writes an egress allowlist entry"}
+{"step":17,"type":"command","text":"admin::create_egress_entry(the auditor's key, oidc_discovery, https://ci.example/.well-known/openid-configuration)"}
+{"step":18,"type":"output","text":"refused: AdminWriteError::Unauthorized -> 403 forbidden (admin_http::from_admin_write)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":19,"type":"caption","text":"A missing role: the instance auditor writes a trust source in the tenant"}
+{"step":20,"type":"command","text":"trust::submit_create_source(the auditor's key, oidc_discovery, on_demand_jwt)"}
+{"step":21,"type":"output","text":"refused: SourceWriteError::Unauthorized -> 403 forbidden (admin_http::from_source_write)\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":22,"type":"caption","text":"On the wire: the admin read router, with a verified peer; the security_admin reads"}
+{"step":23,"type":"command","text":"GET /admin/v1/operations, verified peer: the first security_admin's key"}
+{"step":24,"type":"output","text":"-> 200, one open operation: oper_00000000000000000000000001 instance_security_policy_update"}
+{"step":25,"type":"command","text":"GET /admin/v1/operations/oper_00000000000000000000000001, verified peer: the first security_admin's key"}
+{"step":26,"type":"output","text":"-> 200, the operation: oper_00000000000000000000000001 instance_security_policy_update"}
+{"step":27,"type":"caption","text":"The second security_admin reads too, before its binding is disabled"}
+{"step":28,"type":"command","text":"GET /admin/v1/operations/oper_00000000000000000000000001, verified peer: the second security_admin's key"}
+{"step":29,"type":"output","text":"-> 200, the operation: oper_00000000000000000000000001 instance_security_policy_update"}
+{"step":30,"type":"command","text":"registry::test_support::update_admin_role_binding(role_00000000000000000000000004, revision 1, disabled)"}
+{"step":31,"type":"output","text":"binding: role_00000000000000000000000004, status disabled, revision 2"}
+{"step":32,"type":"caption","text":"A missing role on the wire: one 403, the same bytes for every lever"}
+{"step":33,"type":"command","text":"GET /admin/v1/operations, verified peer: the instance auditor's key"}
+{"step":34,"type":"output","text":"-> 403 {\"error\":\"forbidden\"}"}
+{"step":35,"type":"command","text":"GET /admin/v1/operations, the auditor, with headers naming the first security_admin"}
+{"step":36,"type":"output","text":"ID token: audience https://admin.example.test, scope roles security_admin, value <redacted>\nauthorization: Bearer <redacted>\nx-forwarded-user: adm_00000000000000000000000001\nx-forwarded-email: admin@example.test\nx-admin-role: security_admin\n-> 403 {\"error\":\"forbidden\"}"}
+{"step":37,"type":"command","text":"GET /admin/v1/operations/oper_00000000000000000000000001, verified peer: the tenant's trust_admin's key"}
+{"step":38,"type":"output","text":"-> 403 {\"error\":\"forbidden\"}"}
+{"step":39,"type":"command","text":"GET /admin/v1/operations/oper_00000000000000000000000001, verified peer: the second security_admin's key"}
+{"step":40,"type":"output","text":"-> 403 {\"error\":\"forbidden\"}"}
+{"step":41,"type":"output","text":"the first security_admin reads each of those targets: 200\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":42,"type":"caption","text":"A token or a claim in place of a registered credential: one 401, the same bytes"}
+{"step":43,"type":"command","text":"GET /admin/v1/operations, no verified peer, the ID token in Authorization"}
+{"step":44,"type":"output","text":"ID token: audience https://admin.example.test, scope roles security_admin, value <redacted>\nauthorization: Bearer <redacted>\n-> 401 {\"error\":\"unauthenticated\"}"}
+{"step":45,"type":"command","text":"GET /admin/v1/operations, no verified peer, the admin's registered key in headers"}
+{"step":46,"type":"output","text":"x-client-cert, x-ssl-client-cert, x-forwarded-client-cert: the first security_admin's key\n-> 401 {\"error\":\"unauthenticated\"}"}
+{"step":47,"type":"command","text":"GET /admin/v1/operations, no verified peer, user and role headers"}
+{"step":48,"type":"output","text":"x-forwarded-user: adm_00000000000000000000000001\nx-forwarded-email: admin@example.test\nx-admin-role: security_admin\n-> 401 {\"error\":\"unauthenticated\"}"}
+{"step":49,"type":"command","text":"GET /admin/v1/operations/oper_00000000000000000000000001, verified peer: the ID token itself, as the identity"}
+{"step":50,"type":"output","text":"-> 401 {\"error\":\"unauthenticated\"}"}
+{"step":51,"type":"command","text":"GET /admin/v1/operations/oper_00000000000000000000000001, verified peer: the role claim \"roles=security_admin\""}
+{"step":52,"type":"output","text":"-> 401 {\"error\":\"unauthenticated\"}"}
+{"step":53,"type":"output","text":"each is the 401 of a request with no peer and no header, byte for byte\nthe registered key as the verified peer reads each of those targets: 200\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":54,"type":"caption","text":"At library level: a token or a claim names no operator, and authorizes no write"}
+{"step":55,"type":"command","text":"registry::authorize_operator(the ID token as the key, instance, security_admin)"}
+{"step":56,"type":"output","text":"no operator: the same None as a never-registered key"}
+{"step":57,"type":"command","text":"registry::authorize_operator(the role claim as the key, instance, security_admin)"}
+{"step":58,"type":"output","text":"no operator: the same None as a never-registered key"}
+{"step":59,"type":"command","text":"operation::submit_widening_toggle(the ID token as the key, revision 1, on)"}
+{"step":60,"type":"output","text":"refused: ApprovalError::Unauthorized\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":61,"type":"note","text":"A library write answers one Unauthorized for an unknown key and a missing role;\nthe slice that serves a write splits it into 401 and 403, as the router does"}
+{"step":62,"type":"caption","text":"A closed bootstrap: a second one is refused, whatever it brings"}
+{"step":63,"type":"command","text":"registry::bootstrap_instance(new IDs, a new key, another instance ID)"}
+{"step":64,"type":"output","text":"refused: BootstrapError::AlreadyClosed\noperator adm_00000000000000000000000005: not found; its key authorizes no security_admin\nrecovery state: the first instance's, closed, key epoch 1\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":65,"type":"command","text":"registry::bootstrap_instance(the first request, replayed)"}
+{"step":66,"type":"output","text":"refused: BootstrapError::AlreadyClosed\noperator adm_00000000000000000000000005: not found; its key authorizes no security_admin\nrecovery state: the first instance's, closed, key epoch 1\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 2)"}
+{"step":67,"type":"note","text":"Bootstrap has no HTTP status: it is the deployment-local socket's, never the admin router's"}
+{"step":68,"type":"caption","text":"Every lever refused: 403 for a missing role, 401 for a token or claim, bootstrap closed"}

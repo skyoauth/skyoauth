@@ -1,7 +1,7 @@
 # Proposal: demo walk-throughs of the critical user journeys, one video per milestone
 
-Status: Draft; the pipeline and the journey runner are implemented, one
-journey is. Implemented
+Status: Draft; the pipeline and the journey runner are implemented, two
+journeys are. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
 check (schema, timestamps, secret shapes and the committed test-key seeds),
@@ -11,8 +11,10 @@ job of `ci.yml` (in `CI passed`, with `check-milestone`), the separate
 `demo.yml` workflow that renders the sample transcript and every golden
 milestone directory into run artifacts, and the Dependabot entry for its
 one npm dependency, `playwright`; the journey runner and the redaction at
-the source (section 2, items 1 and 2, "As built" there), and the first
-journey, M1a-9, with its golden transcript in `tests/demo/golden/m1a/`. Not
+the source (section 2, items 1 and 2, "As built" there), and two
+journeys, M1a-9 and M1a-6 (at library level and on the admin read router
+with a verified peer), with their golden transcripts in
+`tests/demo/golden/m1a/`. Not
 implemented: every other journey of section 1, and the release assets of
 section 5. The rest of this text is the plan as
 proposed. It answers a request

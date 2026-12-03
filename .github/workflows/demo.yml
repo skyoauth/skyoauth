@@ -42,10 +42,10 @@ jobs:
     runs-on: ubuntu-24.04
     # §6.5: 15 minutes (setup, the e2e test and the sample render) plus,
     # for each golden milestone, twice its video length in minutes plus 2,
-    # rounded up: 21 with the golden milestone m1a; the PR that adds or
+    # rounded up: 27 with the golden milestone m1a; the PR that adds or
     # lengthens a golden milestone raises it (workflows.test.mjs computes
     # the value from the committed goldens and fails until it matches).
-    timeout-minutes: 21
+    timeout-minutes: 27
     permissions:
       contents: read
     steps:
