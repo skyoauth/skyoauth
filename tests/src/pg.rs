@@ -2,10 +2,14 @@
 //! template database per test).
 //!
 //! The tests need `SKYOAUTH_IT_DATABASE_URL`, a URL for a role that may
-//! create databases (`CREATEDB`) and, for the tests that call
-//! [`TestDb::create_login_role`] (A24) or [`TestDb::runtime_pool`], roles
-//! (`CREATEROLE`). CI connects as
-//! a superuser. A role that is not one also needs membership in
+//! create databases (`CREATEDB`) and, for the tests that create roles, roles
+//! (`CREATEROLE`): those that call [`TestDb::create_login_role`] (A24, A25
+//! and the harness's teardown and runtime role tests),
+//! [`TestDb::runtime_role`] or [`TestDb::runtime_pool`] (the harness's
+//! runtime role tests). Without `CREATEROLE` such a test panics at its
+//! first `CREATE ROLE` with a message that names the missing attribute; the
+//! other tests need none. CI connects as a superuser (the `POSTGRES_USER`
+//! of the PostgreSQL image). A role that is not one also needs membership in
 //! `pg_signal_backend` (`GRANT pg_signal_backend TO <role>`): the harness
 //! drops databases with `DROP DATABASE … WITH (FORCE)`, which terminates the
 //! backends still connected to them, and without that membership PostgreSQL
@@ -109,6 +113,8 @@ const TEMPLATE_LOCK_KEY: i64 = 0x736b_796f_6175_7468;
 pub struct TestDb {
     admin_url: String,
     name: String,
+    /// The template this database was copied from ([`TestDb::template`]).
+    template: String,
     config: DatabaseConfig,
     /// Roles created for this test, its logins and its runtime role;
     /// dropped after the database.
@@ -172,9 +178,19 @@ impl TestDb {
             config: config_for(&admin_url, &name, 4),
             admin_url,
             name,
+            template,
             roles: Vec::new(),
             dropped: false,
         }
+    }
+
+    /// The name of the template database this test's database was copied
+    /// from, `skyoauth_scn_tpl_<migrations>_<role>`: the template of the
+    /// embedded migrations and the role of `SKYOAUTH_IT_DATABASE_URL`. The
+    /// cluster may retain others (other roles, other migration sets); this
+    /// is the one this test uses. Reads nothing and changes nothing.
+    pub fn template(&self) -> &str {
+        &self.template
     }
 
     /// The name of this database's runtime role, `<database>_runtime`
@@ -534,9 +550,6 @@ impl std::error::Error for DropError {
     }
 }
 
-/// Runs one statement built from generated names only (digits, hex and
-/// underscores) or test-written SQL ([`TestDb::create_login_role`]), never
-/// from input.
 /// Runs `statement`, a `CREATE ROLE` of `role`; when it fails (the statement
 /// is not printed: it may carry the role's password), says what the harness
 /// needs.
@@ -552,6 +565,9 @@ async fn create_role(conn: &mut PgConnection, role: &str, statement: String) {
     }
 }
 
+/// Runs one statement built from generated names only (digits, hex and
+/// underscores) or test-written SQL ([`TestDb::create_login_role`]), never
+/// from input.
 async fn execute(conn: &mut PgConnection, statement: String) {
     if let Err(err) = sqlx::raw_sql(AssertSqlSafe(statement.clone()))
         .execute(&mut *conn)

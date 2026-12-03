@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use skyoauth_scenarios::pg::{INSUFFICIENT_PRIVILEGE, TestDb};
-use skyoauth_service::persistence::{self, PgPool};
+use skyoauth_service::persistence::{self, PgPool, RoleSubject};
 
 /// Every privilege `grantee` holds directly on the schema of `pool`, its
 /// tables and their columns, as `schema privilege`, `table privilege` or
@@ -60,9 +60,10 @@ async fn databases_of(pool: &PgPool, role: &str) -> BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-/// The roles, other than the current user, that an ACL of this database
-/// names, of whatever kind of object: the schema, a table, a column, a
-/// sequence, a function, a type, a default privilege, or the database itself
+/// The roles, other than the current user, that an ACL of the application
+/// schema (`current_schema()`) or of the current database names: on the
+/// schema, a table, a column, a sequence, a function or a type of it, a
+/// default privilege (for the schema or global), or the database itself
 /// (`CONNECT`, `TEMP`). `PUBLIC` is not a role, the owner's own entry is
 /// left out, and so is the schema owner's.
 ///
@@ -70,7 +71,10 @@ async fn databases_of(pool: &PgPool, role: &str) -> BTreeSet<String> {
 /// and role an ACL names) finds a kind of object that nobody thought of, but
 /// PostgreSQL records no dependency on a pinned role, and every predefined
 /// role (`pg_monitor`, `pg_read_all_data`, ...) is pinned; so the ACL
-/// column of each catalog that holds one is read directly as well.
+/// column of each catalog that holds one is read directly as well, for the
+/// application schema and the current database only. A predefined role
+/// named by an ACL in another schema of the database is therefore not
+/// found; the migrations create no other schema.
 async fn grantees(pool: &PgPool) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT r.rolname::text
@@ -126,17 +130,21 @@ async fn grantees(pool: &PgPool) -> BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-/// The roles, other than the owner, that the database-level ACL of a
-/// template database names, as `database role`. PostgreSQL does not copy
-/// that ACL when it clones a database, and the dependency a database-level
-/// grant records has no database of its own, so neither a fresh copy nor
-/// the per-database dependency check can see a stale grant on a template.
-async fn template_acl_grantees(pool: &PgPool) -> BTreeSet<String> {
+/// The roles, other than the owner, that the database-level ACL of
+/// `template` names: the template the test's database was copied from
+/// ([`TestDb::template`]). PostgreSQL does not copy that ACL when it clones
+/// a database, and the dependency a database-level grant records has no
+/// database of its own, so neither a fresh copy nor the per-database
+/// dependency check can see a stale grant on a template. Only that one:
+/// the cluster retains the templates of other roles and other migration
+/// sets, which this run neither builds nor copies.
+async fn template_acl_grantees(pool: &PgPool, template: &str) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT d.datname::text || ' ' || g.rolname::text
+        "SELECT g.rolname::text
          FROM pg_database d, aclexplode(d.datacl) a JOIN pg_roles g ON g.oid = a.grantee
-         WHERE starts_with(d.datname, 'skyoauth_scn_tpl_') AND g.oid <> d.datdba",
+         WHERE d.datname = $1 AND g.oid <> d.datdba",
     )
+    .bind(template)
     .fetch_all(pool)
     .await
     .unwrap();
@@ -327,7 +335,9 @@ async fn each_database_has_its_own_runtime_role_and_reaches_no_other() {
         .await
         .unwrap();
 
-    // The template, and a copy made now, hold no runtime grants.
+    // The template, and a copy made now, hold no runtime grants. The ACL
+    // read is of the template these copies come from; the runtime roles
+    // reach no template at all.
     let third = TestDb::create().await;
     let third_pool = third.pool().await;
     assert_eq!(grantees(&third_pool).await, BTreeSet::new());
@@ -337,8 +347,16 @@ async fn each_database_has_its_own_runtime_role_and_reaches_no_other() {
     .fetch_all(&third_pool)
     .await
     .unwrap();
-    assert!(!templates.is_empty());
-    assert_eq!(template_acl_grantees(&third_pool).await, BTreeSet::new());
+    let template = third.template();
+    assert_eq!((first.template(), second.template()), (template, template));
+    assert!(
+        templates.iter().any(|name| name == template),
+        "{template} is not among {templates:?}"
+    );
+    assert_eq!(
+        template_acl_grantees(&third_pool, template).await,
+        BTreeSet::new()
+    );
     for role in [&first_role, &second_role] {
         let reached = databases_of(&third_pool, role).await;
         assert!(
@@ -365,8 +383,10 @@ async fn each_database_has_its_own_runtime_role_and_reaches_no_other() {
 
 /// The runtime pool connects as a login that inherits its database's
 /// runtime role and is named by no ACL entry of any kind (`pg_shdepend`);
-/// both pass the server's runtime role check, and the login is refused what
-/// the grants file withholds.
+/// both pass the server's runtime role check, a connection of the pool
+/// passes R8's role check of its login (`check_role`,
+/// `RoleSubject::CurrentUser`) with no warning, and the login is refused
+/// what the grants file withholds.
 #[tokio::test]
 async fn the_runtime_pool_inherits_the_grants_file() {
     let mut db = TestDb::create().await;
@@ -405,6 +425,16 @@ async fn the_runtime_pool_inherits_the_grants_file() {
     persistence::check_runtime_role(&pool, &login)
         .await
         .unwrap();
+    // R8's role check as the server runs it, on a connection of the runtime
+    // pool: the login (`session_user`), its session's settings, and the
+    // probe of `session_replication_role`, which only a session of the
+    // login can run.
+    let mut conn = runtime.acquire().await.unwrap();
+    let report = persistence::check_role(&mut conn, RoleSubject::CurrentUser)
+        .await
+        .unwrap_or_else(|err| panic!("the role check of {login} on the runtime pool: {err}"));
+    assert_eq!(report.notices, [], "{login}");
+    drop(conn);
 
     let tenants: i64 = sqlx::query_scalar("SELECT count(*) FROM tenant")
         .fetch_one(&runtime)
