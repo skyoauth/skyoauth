@@ -923,7 +923,8 @@ const workspaceFiles = () => workspaceFilesOnce('all');
 // is visible where its type is (the type's declaration in the same file;
 // none there, the whole crate), and a trait's methods where the trait is.
 // This is the declared reach, not narrowed by the modules around it: it
-// can only be wider than the real one.
+// can only be wider than the real one. What calls a helper is another
+// matter (reachedFromOutside): it is matched by name, and can be missed.
 const parentOf = (path) => path.replace(/[A-Za-z_]\w*::$/, '');
 function reachOf(own, visibility) {
   if (visibility === '' || visibility === 'pub(self)') return own;
@@ -982,9 +983,15 @@ function unitInSelection(bin, path, file, unit) {
 // The units of a target's code under a module path that code outside the
 // selections can run: those not in a selection (unitInSelection), and,
 // over and over, each unit whose name the code of one of them holds (a
-// call, a use of a static; by name, so a same-named unit counts too).
-// A private helper of a selection that a `pub` function of it calls is
-// reached so, as a test outside the selections can call that function.
+// call, a use of a static; by name, so a same-named unit counts too), and
+// each method of a trait impl whose type's name the code of one of them
+// holds (a `Drop`, `PartialEq`, `Deref` or `Display` impl runs with no
+// call of it by name). A private helper of a selection that a `pub`
+// function of it calls is reached so, as a test outside the selections
+// can call that function. A unit that code reaches without naming it or
+// its type (through a trait object, a generic bound or a value made
+// elsewhere) is not seen: a false negative, so this can miss a reach as
+// well as count one too many.
 function reachedFromOutside(bin, scope) {
   const units = [];
   for (const [file, entries] of workspaceFiles()) {
@@ -999,7 +1006,9 @@ function reachedFromOutside(bin, scope) {
     for (const u of units) {
       if (reached.has(u)) continue;
       const name = new RegExp(`\\b${u.unit.name}\\b`);
-      if ([...reached].some((r) => name.test(r.unit.body))) {
+      const owner = u.unit.fn?.owner;
+      const type = owner?.type ? new RegExp(`\\b${owner.type}\\b`) : null;
+      if ([...reached].some((r) => name.test(r.unit.body) || type?.test(r.unit.body))) {
         reached.add(u);
         grew = true;
       }
@@ -1008,23 +1017,32 @@ function reachedFromOutside(bin, scope) {
   return new Set([...reached].map((r) => r.unit));
 }
 // Whether a line of a file is in a selection in every target and module
-// the file is in: the unit around it (the innermost function, else a
-// static or const) is in a selection (unitInSelection) and, if no test,
-// no code outside the selections reaches it (reachedFromOutside); code in
-// no unit, when its module is in a selection's prefix.
+// the file is in: it compiles in the root step's build (its module file's
+// cfgs and those around it hold, cfgOn: a root-only test compiled out on
+// the runner runs as root nowhere), and the unit around it (the innermost
+// function, else a static or const) is in a selection (unitInSelection)
+// and, if no test, no code outside the selections reaches it
+// (reachedFromOutside, over the whole selection its reach is in, so that a
+// chain through the selection's other modules is followed); code in no
+// unit, when its module is in a selection's prefix. Known, not fixed: a
+// branch on root in a macro_rules! body counts by where the body is
+// written, and a `#[macro_export]` macro in a selected module can be
+// called anywhere in the binary, outside the selections too.
 function inSelections(file, line) {
   const f = functionAt(file, line);
   const unit = unitsOf(file).find((u) => (f ? u.fn === f : u.item && u.start <= line - 1 && line - 1 <= u.end));
   const reached = new Map();
   return workspaceFiles()
     .get(file)
-    .every(({ bin, path }) => {
+    .every(({ bin, path, cfgs }) => {
+      if (!SELECTIONS.some(([b]) => b === bin) || ![...cfgs, ...cfgsAt(file, line)].every(cfgOn)) return false;
       if (!unit) return SELECTIONS.some(([b, prefix]) => b === bin && isPrefix(prefix) && `${path}${modsAt(file, line)}`.startsWith(prefix));
       if (!unitInSelection(bin, path, file, unit)) return false;
       if (unit.fn?.test) return true;
       const scope = unitReach(file, path, unit);
-      if (!reached.has(`${bin} ${scope}`)) reached.set(`${bin} ${scope}`, reachedFromOutside(bin, scope));
-      return !reached.get(`${bin} ${scope}`).has(unit);
+      const wide = SELECTIONS.find(([b, prefix]) => b === bin && isPrefix(prefix) && scope.startsWith(prefix))[1];
+      if (!reached.has(`${bin} ${wide}`)) reached.set(`${bin} ${wide}`, reachedFromOutside(bin, wide));
+      return !reached.get(`${bin} ${wide}`).has(unit);
     });
 }
 
@@ -1060,7 +1078,8 @@ const SCANNED = [...new Set(TARGETS.map(([bin]) => bin))].flatMap((bin) => {
 // modules' and those of an item around it, such as a macro call under a
 // cfg, cfgsAt). Every test attribute in
 // those files must be on a function it found, else it throws; one in a
-// macro_rules! body is a template's (uncountedTests reads those), not a
+// macro_rules! body, and a test function written there (`#[test] fn
+// fixed_name() {}`), is a template's (uncountedTests reads those), not a
 // test of the file.
 function sourceTests(bin, prefix) {
   const uncounted = uncountedTests(bin, prefix);
@@ -1069,12 +1088,13 @@ function sourceTests(bin, prefix) {
   const names = [];
   const seen = new Set();
   for (const m of moduleFiles(root)) {
-    const fns = functions(m.file).filter((f) => f.test && covers(prefix, `${m.path}${f.mods}${f.name}`));
+    const tests = functions(m.file).filter((f) => f.test && !inMacroBody(m.file, lexed(m.file).starts[f.start]));
+    const fns = tests.filter((f) => covers(prefix, `${m.path}${f.mods}${f.name}`));
     if (fns.length === 0) continue;
     if (seen.has(m.file)) throw new Error(`${m.file} is in ${bin} twice`);
     seen.add(m.file);
     const attrs = fileAttributes(m.file).filter((a) => a.test && !inMacroBody(m.file, a.at)).length;
-    if (attrs !== functions(m.file).filter((f) => f.test).length) throw new Error(`${m.file}: ${attrs} test attributes, ${functions(m.file).filter((f) => f.test).length} on functions found: write each on a line of its own above its fn`);
+    if (attrs !== tests.length) throw new Error(`${m.file}: ${attrs} test attributes, ${tests.length} on functions found: write each on a line of its own above its fn`);
     for (const f of fns) if ([...m.cfgs, ...f.cfgs, ...cfgsAt(m.file, f.start + 1)].every(cfgOn)) names.push(`${m.path}${f.mods}${f.name}`);
   }
   return names;
@@ -1117,41 +1137,73 @@ const exported = (file, at) => attributesBefore(file, at).some((a) => a.path ===
 // The workspace libraries a member's code can call macros of: its own and
 // those of its path dependencies ([dependencies], [dev-dependencies], and
 // their [target.*] tables; not [build-dependencies], which only its build
-// script calls). A dependency on a workspace member that is not a path
-// dependency throws, to be read here.
+// script calls). A dependency is read as `NAME = "version"`, `NAME = {
+// ... }` on one line, or dotted keys (`NAME.path = "..."`, `NAME.package =
+// "..."`, `NAME.workspace = true`); its package is its `package` (a
+// rename) or its name. A dependency on a workspace member that is not a
+// path dependency, an inline table over several lines, or any other line
+// of these tables that names a member throws, to be read here.
 function librariesOf(dir) {
   const members = workspaceTargets().filter((t) => t.kind === 'lib');
-  const dirs = new Set([dir]);
+  const named = (text) => members.some((t) => new RegExp(`(?:^|[^\\w-])${escapeRe(t.id)}(?:$|[^\\w-])`).test(text));
+  const deps = new Map();
+  const where = `${dir}/Cargo.toml`;
   let table = '';
-  for (const line of manifest(join(dir, 'Cargo.toml')).split('\n')) {
+  for (const line of manifest(where).split('\n')) {
     const header = /^\[\[?([^\]]+)\]\]?$/.exec(line);
     if (header) {
       table = header[1];
       continue;
     }
-    if (!/^(?:target\..+\.)?(?:dev-)?dependencies$/.test(table)) continue;
-    const dep = /^([\w-]+)\s*=\s*(.*)$/.exec(line);
-    if (!dep) continue;
-    const path = /\bpath\s*=\s*"([^"]+)"/.exec(dep[2])?.[1];
-    if (path !== undefined) dirs.add(normalize(join(dir, path)));
-    else if (members.some((t) => t.id === dep[1])) throw new Error(`${dir}/Cargo.toml: ${dep[1]}: a workspace dependency that is not a path dependency: read it in librariesOf`);
+    if (!/^(?:target\..+\.)?(?:dev-)?dependencies$/.test(table) || /^\s*(?:#.*)?$/.test(line)) continue;
+    const m = /^([\w-]+)(?:\.(\w+))?\s*=\s*(.*)$/.exec(line);
+    if (!m || (m[2] === undefined && m[3].startsWith('{') && !m[3].includes('}'))) {
+      if (named(line)) throw new Error(`${where}: ${line}: a dependency line librariesOf does not read`);
+      continue;
+    }
+    const [, name, field, value] = m;
+    if (!deps.has(name)) deps.set(name, {});
+    const dep = deps.get(name);
+    const string = (key, text) => new RegExp(`\\b${key}\\s*=\\s*"([^"]+)"`).exec(text)?.[1];
+    if (field === undefined) {
+      dep.path ??= string('path', value);
+      dep.package ??= string('package', value);
+    } else if (field === 'path' || field === 'package') dep[field] = /^"([^"]+)"/.exec(value)?.[1];
+  }
+  const dirs = new Set([dir]);
+  for (const [name, dep] of deps) {
+    if (dep.path !== undefined) dirs.add(normalize(join(dir, dep.path)));
+    else if (members.some((t) => t.id === (dep.package ?? name))) throw new Error(`${where}: ${name}: a workspace dependency that is not a path dependency: read it in librariesOf`);
   }
   return members.filter((t) => dirs.has(t.dir));
 }
 // The macros that generate tests, as code of a workspace member can call
-// them: those of other crates (EXTERNAL_TEST_MACROS), the macro_rules! of
-// its own files (`files`) and the `#[macro_export]` ones of the libraries
-// it can call (librariesOf) whose body writes a test attribute. A
-// macro_rules! of a crate it cannot call (another test target's, a
-// library's own unexported one, a library it does not depend on) is none
-// of them.
+// them: those of other crates (EXTERNAL_TEST_MACROS), and of the
+// macro_rules! of its own files (`files`) and the `#[macro_export]` ones of
+// the libraries it can call (librariesOf), each whose body writes a test
+// attribute or calls one of these (a wrapper of a test macro, wherever it
+// is defined), over and over. A macro_rules! of a crate it cannot call
+// (another test target's, a library's own unexported one, a library it
+// does not depend on) is none of them.
 const EXTERNAL_TEST_MACROS = ['proptest', 'quickcheck', 'test_case', 'test_matrix', 'parameterized', 'rstest_reuse'];
+const callsIn = (code) => [...code.matchAll(/\b([A-Za-z_]\w*)\s*!\s*[([{]/g)].map((m) => m[1]);
 function testMacroNames(dir, files) {
-  const own = files.flatMap((file) => macroRules(file).filter((m) => writesTests(m.body)));
-  const libraries = librariesOf(dir)
-    .flatMap((t) => moduleFiles(t.root))
-    .flatMap(({ file }) => macroRules(file).filter((m) => writesTests(m.body) && exported(file, m.offset)));
-  return new Set([...EXTERNAL_TEST_MACROS, ...own.map((m) => m.name), ...libraries.map((m) => m.name)]);
+  const candidates = [
+    ...files.flatMap((file) => macroRules(file)),
+    ...librariesOf(dir)
+      .flatMap((t) => moduleFiles(t.root))
+      .flatMap(({ file }) => macroRules(file).filter((m) => exported(file, m.offset))),
+  ];
+  const names = new Set(EXTERNAL_TEST_MACROS);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const m of candidates) {
+      if (names.has(m.name) || !(writesTests(m.body) || callsIn(m.body).some((name) => names.has(name)))) continue;
+      names.add(m.name);
+      grew = true;
+    }
+  }
+  return names;
 }
 function testMacros(bin) {
   const target = workspaceTargets().find((t) => t.id === bin);
@@ -1185,7 +1237,8 @@ const inSelectionModule = (prefix, path) => (isPrefix(prefix) ? path.startsWith(
 // compiles in the root step's build (its module file's cfgs and those
 // around it, cfgsAt, hold): a macro_rules! that writes a test attribute
 // (a cfg_attr that applies one too), a call of a macro that generates
-// tests (testMacros), a call of any other macro that is passed a test or
+// tests (testMacros; in a macro_rules! body too), a call of any other
+// macro that is passed a test or
 // test-generating attribute (what it makes of it, the sources do not
 // show), or a test-generating attribute (rstest, test_case, a cfg_attr
 // whose predicate holds and that applies a test attribute): each is a test
@@ -1201,7 +1254,7 @@ function uncountedTests(bin, prefix) {
     for (const m of macroRules(file)) if (covered(m.line) && writesTests(m.body)) out.push(`${file}:${m.line}: macro_rules! ${m.name} writes a test attribute: the tests it generates cannot be counted (MIN_TESTS); write them as #[test] functions`);
     const { code } = lexed(file);
     for (const call of macroCallsIn(file)) {
-      if (!covered(call.line) || inMacroBody(file, call.at)) continue;
+      if (!covered(call.line)) continue;
       if (names.has(call.name)) out.push(`${file}:${call.line}: ${call.name}! generates tests that cannot be counted (MIN_TESTS); write them as #[test] functions`);
       else if (writesTests(code.slice(call.open, call.close + 1))) out.push(`${file}:${call.line}: ${call.name}! is passed a test attribute: the tests it makes of it cannot be counted (MIN_TESTS); write them as #[test] functions`);
     }
@@ -2731,6 +2784,144 @@ describe('the workspace\'s Rust sources', () => {
   // The #217 PR's gap: the exported macros a binary can call are those of
   // its own package's library and its path dependencies; another library's
   // test-writing macro of the same name is none of them.
+  // A dependency is read in each form Cargo takes on one line: an inline
+  // table, dotted keys, a `package` rename; anything else that names a
+  // workspace member throws instead of being skipped.
+  test('librariesOf reads dotted keys and renames, and throws on a member it cannot read', () => {
+    const op = 'operator/Cargo.toml';
+    const dev = (text) => ({ [op]: edited(op, '[dev-dependencies]\n', `[dev-dependencies]\n${text}\n`) });
+    const ids = () => librariesOf('operator').map((t) => t.id).sort();
+    for (const text of [
+      'skyoauth-service.path = "../service"',
+      'skyoauth-service.version = "0.1.0"\nskyoauth-service.path = "../service"',
+      'svc = { package = "skyoauth-service", path = "../service" }',
+      'svc.package = "skyoauth-service"\nsvc.path = "../service"',
+    ]) {
+      withSources(dev(text), () => assert.deepEqual(ids(), ['skyoauth-operator', 'skyoauth-service'], text));
+    }
+    // Not a member, or a member only in a comment: nothing to read.
+    for (const text of ['other-crate.workspace = true', 'renamed = { package = "other-crate", version = "1" }', '# skyoauth-service is not a dependency of the operator', 'skyoauth-service-mock = {\n    version = "1",\n}']) {
+      withSources(dev(text), () => assert.deepEqual(ids(), ['skyoauth-operator'], text));
+    }
+    for (const [text, re] of [
+      ['skyoauth-service.workspace = true', /skyoauth-service: a workspace dependency that is not a path dependency/],
+      ['skyoauth-service = "0.1.0"', /skyoauth-service: a workspace dependency that is not a path dependency/],
+      ['svc = { package = "skyoauth-service", version = "0.1.0" }', /svc: a workspace dependency that is not a path dependency/],
+      ['svc.package = "skyoauth-service"', /svc: a workspace dependency that is not a path dependency/],
+      ['"skyoauth-service" = { path = "../service" }', /"skyoauth-service" = \{ path = "\.\.\/service" \}: a dependency line librariesOf does not read/],
+      ['skyoauth-service = {\n    path = "../service",\n}', /skyoauth-service = \{: a dependency line librariesOf does not read/],
+    ]) {
+      withSources(dev(text), () => assert.throws(() => librariesOf('operator'), re, text));
+    }
+    // A dependency's own table is no table the target discovery reads.
+    withSources({ [op]: `${read(op)}\n[dev-dependencies.skyoauth-service]\npath = "../service"\n` }, () => assert.throws(() => librariesOf('operator'), /\[dev-dependencies\.skyoauth-service\]: a table the target discovery does not read/));
+  });
+
+  // Review of #241, F1: a macro whose body calls a test macro (a wrapper,
+  // wherever it is defined) is a test macro itself, and a test macro called
+  // in a macro_rules! body where a selection's tests are is caught.
+  test('a wrapper of a test macro is a test macro, and a test macro called in a macro body is caught', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const support = 'operator/tests/support/mod.rs';
+    const library = 'operator/src/lib.rs';
+    const many = 'macro_rules! many {\n    ($name:ident) => {\n        #[test]\n        fn $name() {}\n    };\n}\n';
+    const wrapper = (inner) => `macro_rules! wrapper {\n    ($n:ident) => {\n        ${inner}!($n);\n    };\n}\n`;
+    const plus = (file, text) => `${read(file)}\n${text}`;
+    for (const [texts, re] of [
+      [{ [support]: plus(support, many), [lp]: plus(lp, `${wrapper('many')}wrapper!(one);\n`) }, /local_path\/mod\.rs:\d+: many! generates tests/],
+      [{ [support]: plus(support, `${many}${wrapper('many')}`), [lp]: plus(lp, 'wrapper!(one);\n') }, /local_path\/mod\.rs:\d+: wrapper! generates tests/],
+      [{ [support]: plus(support, `${wrapper('many')}${many}`), [lp]: plus(lp, 'wrapper!(one);\n') }, /local_path\/mod\.rs:\d+: wrapper! generates tests/],
+      [{ [support]: plus(support, `${many}${wrapper('many')}${wrapper('wrapper').replaceAll('wrapper', 'outer').replace('outer!($n)', 'wrapper!($n)')}`), [lp]: plus(lp, 'outer!(one);\n') }, /local_path\/mod\.rs:\d+: outer! generates tests/],
+      [{ [library]: plus(library, `#[macro_export]\n${wrapper('$crate::quickcheck')}`), [lp]: plus(lp, 'skyoauth_operator::wrapper!(one);\n') }, /local_path\/mod\.rs:\d+: wrapper! generates tests/],
+      [{ [lp]: plus(lp, 'macro_rules! qc {\n    () => {\n        quickcheck::quickcheck! {\n            fn p(n: u32) -> bool {\n                n == n\n            }\n        }\n    };\n}\nqc!();\n') }, /local_path\/mod\.rs:\d+: quickcheck! generates tests/],
+    ]) {
+      withSources(texts, () => assert.throws(() => minProblems(), re));
+    }
+    for (const texts of [
+      // A wrapper of a macro that writes no test; a wrapper of a test macro
+      // called outside the selections only.
+      { [support]: plus(support, `${many.replace('#[test]\n        ', '')}${wrapper('many')}`), [lp]: plus(lp, 'wrapper!(one);\n') },
+      { [support]: plus(support, `${many}${wrapper('many')}`), [OPERATOR_OTHER]: plus(OPERATOR_OTHER, 'wrapper!(one);\n') },
+    ]) {
+      withSources(texts, () => assert.deepEqual(minProblems(), []));
+    }
+    const bin = 'operator/src/bin/skyoauth-operator/seed_file.rs';
+    withSources({ [bin]: plus(bin, `${wrapper('proptest::proptest')}wrapper!(one);\n`) }, () => assert.match(notInATargetProblems().join('\n'), /seed_file\.rs:\d+: wrapper! generates tests in a file no test target compiles in/));
+  });
+
+  // Review of #241, F4: a test function written in a macro_rules! body is
+  // the template's, on the function side of the count as on the
+  // attribute side.
+  test('a test function with a fixed name in a macro body is not counted as one of the file\'s', () => {
+    const fixed = 'mod generated {\n    macro_rules! fixed {\n        () => {\n            #[test]\n            fn fixed_name() {}\n        };\n    }\n    fixed!();\n}\n';
+    withSources({ [SIGN_FILE]: `${read(SIGN_FILE)}\n${fixed}` }, () => assert.deepEqual(minProblems(), []));
+    withSources({ [SIGN_FILE]: `${read(SIGN_FILE)}\n${fixed}#[test]\nfn\nsplit() {}\n` }, () => assert.throws(() => minProblems(), /cli\/sign\.rs: \d+ test attributes, \d+ on functions found/));
+  });
+
+  // Review of #241, F2 and F3: a chain through the selection's other
+  // modules is followed (what a `pub` function of the selection calls in
+  // an inline module, and on), and a trait impl's methods run where code
+  // names its type (`Drop` runs with no call by name).
+  test('a private helper reached through another module of the selection, or through a trait impl, is outside the selections', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    const chain = (vis, open) => `mod inner {\n    fn hidden() -> bool {\n        ${branch}\n    }\n    ${vis}fn middle() -> bool {\n        hidden()\n    }\n}\n${open}fn open() -> bool {\n    inner::middle()\n}\n`;
+    const guard = (open) => `struct Guard;\nimpl Drop for Guard {\n    fn drop(&mut self) {\n        if ${branch} {}\n    }\n}\n${open}fn open() {\n    let _guard = Guard;\n}\n`;
+    for (const [text, name] of [
+      [chain('pub(super) ', 'pub '), 'hidden'],
+      [chain('pub(in crate::local_path) ', 'pub(crate) '), 'hidden'],
+      [guard('pub '), 'drop'],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the four selections \\(fn ${name}\\)`), text));
+    }
+    // An inherent method runs only where it is called: naming its type is
+    // no call.
+    const inherent = `struct Guard;\nimpl Guard {\n    fn as_root(&self) -> bool {\n        ${branch}\n    }\n}\npub fn open() {\n    let _guard = Guard;\n}\n`;
+    for (const text of [chain('pub(super) ', ''), chain('pub(in crate::local_path) ', ''), guard(''), inherent]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
+    }
+  });
+
+  // Review of #241, P1: a root-only test or helper of a selection that does
+  // not compile on the runner runs as root nowhere: it is no selection's.
+  test('root-only code of a selection compiled out on the runner is outside the selections', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    for (const [text, name] of [
+      [`#[cfg(target_os = "macos")]\n#[test]\nfn mac_only() {\n    if ${branch} {}\n}\n`, 'fn mac_only'],
+      [`mod mac {\n    #![cfg(target_os = "macos")]\n    fn helper() -> bool {\n        ${branch}\n    }\n}\n`, 'fn helper'],
+      [`#[cfg(windows)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n`, 'no function'],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the four selections \\(${name}\\)`), text));
+    }
+    withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "linux")]\n#[test]\nfn linux_only() {\n    if ${branch} {}\n}\n` }, () => assert.deepEqual(rootOnlyProblems(), []));
+    // The module file's own cfg: `local_path` compiled out.
+    const root = 'operator/tests/operator.rs';
+    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(windows)]\nmod local_path;') }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn of\)/));
+  });
+
+  // Review of #241, F5: a file under a cfg that names `test` (a library's
+  // test-only module file) holds test code; code in no function or static
+  // (a macro_rules! body) is classified by its module; an item's extent
+  // ends before the next item at its indentation.
+  test('a test-only module file, code in no unit, and an item ending at its next sibling are classified', () => {
+    const lib = 'service/src/lib.rs';
+    const branch = 'rustix::process::geteuid().as_raw() == 0';
+    const extra = 'service/src/root_extra.rs';
+    const helper = `pub fn as_root() -> bool {\n    ${branch}\n}\n`;
+    withSources({ [lib]: `${read(lib)}\n#[cfg(test)]\nmod root_extra;\n`, [extra]: helper }, () => assert.match(rootOnlyProblems().join('\n'), /service\/src\/root_extra\.rs:2: a branch on root outside the four selections \(fn as_root\)/));
+    withSources({ [lib]: `${read(lib)}\n#[cfg(not(test))]\nmod root_extra;\n`, [extra]: helper }, () => assert.deepEqual(rootOnlyProblems(), []));
+    withSources({ [lib]: `${read(lib)}\nmod root_extra;\n`, [extra]: `#![cfg(test)]\n${helper}` }, () => assert.match(rootOnlyProblems().join('\n'), /root_extra\.rs:3: a branch on root outside the four selections/));
+    // A macro_rules! body: in no unit, by its module.
+    const lp = 'operator/tests/local_path/mod.rs';
+    const macro = `macro_rules! as_root {\n    () => {\n        ${branch}\n    };\n}\n`;
+    withSources({ [lp]: `${read(lp)}\n${macro}` }, () => assert.deepEqual(rootOnlyProblems(), []));
+    withSources({ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\n${macro}` }, () => assert.match(rootOnlyProblems().join('\n'), /challenge\/mod\.rs:\d+: a branch on root outside the four selections \(no function\)/));
+    // The cfg of a one-line item does not reach the next item at its
+    // indentation: the generator after it is still read.
+    withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "macos")]\nconst MAC: u8 = 1;\n#[rstest]\nfn r() {}\n` }, () => assert.throws(() => minProblems(), /#\[rstest\] generates tests/));
+  });
+
   test('a library the package does not depend on exports no test macro to it', () => {
     const lp = 'operator/tests/local_path/mod.rs';
     const service = 'service/src/lib.rs';

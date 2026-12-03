@@ -139,7 +139,7 @@
 //! | | `InvalidDestination` (a create's submitted destination) | 400 | `invalid_request` |
 //! | | `InvalidStoredDestination` (an enable's stored destination) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
-//! | | `SecondApproverRequired` (gate on, no egress operation kind yet) | 409 | `conflict` |
+//! | | `SecondApproverRequired` (gate on, no egress or grant operation kind yet) | 409 | `conflict` |
 //! | | `PolicyUnavailable` (effectively unreachable: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |

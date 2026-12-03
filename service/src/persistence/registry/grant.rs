@@ -270,11 +270,7 @@ pub(super) async fn update_principal_binding<'e>(
 /// order).
 ///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn create_service_identity<'e>(
+pub(crate) async fn create_service_identity<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewServiceIdentity,
 ) -> Result<ServiceIdentity, RegistryError> {
@@ -339,11 +335,7 @@ pub async fn list_service_identities<'e>(
 /// Replaces the mutable columns of a service identity of `tenant_id` at
 /// `expected_revision` and advances its revision by one. Its audiences are
 /// unchanged.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn update_service_identity<'e>(
+pub(crate) async fn update_service_identity<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     id: &str,
@@ -384,11 +376,7 @@ pub(super) async fn update_service_identity<'e>(
 /// after this call (migrations README, "What 0010 adds").
 ///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn add_service_identity_resource_server<'e>(
+pub(crate) async fn add_service_identity_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     service_id: &str,
@@ -416,11 +404,7 @@ pub(super) async fn add_service_identity_resource_server<'e>(
 /// of `tenant_id` at `expected_revision` and advances its revision by one,
 /// returning the new revision. An audience not listed is
 /// [`RegistryError::NotFound`] and changes nothing.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn remove_service_identity_resource_server<'e>(
+pub(crate) async fn remove_service_identity_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     service_id: &str,
@@ -466,11 +450,7 @@ pub(super) async fn remove_service_identity_resource_server<'e>(
 /// transaction.
 ///
 /// [`InvariantKind::AssignmentActive`]: super::InvariantKind::AssignmentActive
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn create_service_grant<'e>(
+pub(crate) async fn create_service_grant<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewServiceGrant,
 ) -> Result<ServiceGrant, RegistryError> {
@@ -553,11 +533,7 @@ pub async fn list_service_grants<'e>(
 /// Replaces the mutable columns of a grant of `tenant_id` at
 /// `expected_revision` and advances its revision by one. Its actor, target,
 /// mode, bindings and audiences are unchanged.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn update_service_grant<'e>(
+pub(crate) async fn update_service_grant<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
     id: &str,
@@ -585,6 +561,47 @@ pub(super) async fn update_service_grant<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+/// Hard-deletes the grant of `tenant_id` at `expected_revision` with its
+/// binding and audience rows, in one statement, so the delete is whole or
+/// nothing on any executor (ADR-008 item 3; migrations README: "hard-delete
+/// a binding or grant only under ADR-008 item 3, deleting a grant's list
+/// rows first"). The grant row is locked `FOR UPDATE` at the expected
+/// revision before its list rows are deleted, as a list-set change locks
+/// it first. A grant of another tenant, or none, is
+/// [`RegistryError::NotFound`]; another revision is
+/// [`RegistryError::StaleRevision`]. The `0006` guard refuses an enabled
+/// grant and every impersonation grant with `SK001`
+/// ([`RegistryError::Guard`]), and nothing is deleted. Nothing else in the
+/// schema references a grant, so a disabled grant of another mode is
+/// unreferenced once its own list rows go (inferred: no approval or
+/// audit-required record names a grant in M1a).
+pub(crate) async fn delete_service_grant<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(), RegistryError> {
+    let row = sqlx::query(
+        "WITH target AS (SELECT id FROM service_grant \
+         WHERE id = $1 AND tenant_id = $3 AND revision = $2 FOR UPDATE), \
+         bindings AS (DELETE FROM service_grant_binding \
+         WHERE grant_id IN (SELECT id FROM target) RETURNING grant_id), \
+         audiences AS (DELETE FROM service_grant_resource_server \
+         WHERE grant_id IN (SELECT id FROM target) RETURNING grant_id), \
+         deleted AS (DELETE FROM service_grant WHERE id IN (SELECT id FROM target) \
+         RETURNING revision) \
+         SELECT (SELECT revision FROM deleted) AS revision, \
+         (SELECT revision FROM service_grant WHERE id = $1 AND tenant_id = $3) \
+         AS current_revision, true AS listed",
+    )
+    .bind(id)
+    .bind(expected_revision)
+    .bind(tenant_id)
+    .fetch_one(executor)
+    .await?;
+    list_change(&row, expected_revision).map(|_| ())
 }
 
 /// Adds `binding_id` to the allowed bindings of the grant of `tenant_id` at

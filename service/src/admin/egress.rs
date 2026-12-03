@@ -25,7 +25,7 @@ use sqlx::{Postgres, Transaction};
 use url::Url;
 
 use super::workload::security_admin;
-use super::{AdminRequest, AdminWriteError, Audited};
+use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
 use crate::ids::IdKind;
 use crate::operation::{OUTCOME_SUCCESS, Requester};
 use crate::persistence::registry::{
@@ -34,7 +34,6 @@ use crate::persistence::registry::{
 };
 use crate::trust::source::is_canonical_destination;
 use crate::trust::write::in_savepoint;
-use crate::trust::write::{Mode, lock_policy_shared, policy_mode};
 
 /// The audit action of a create (identity-registry IR-059; the names of
 /// [`AUDIT_ACTIONS`](crate::persistence::registry::AUDIT_ACTIONS)).
@@ -85,31 +84,6 @@ fn host_has_star(destination: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// The gate's request steps 3 and 4 for a widening egress write (a create
-/// or an enable), after the authorization: without `acknowledge_widening`,
-/// [`AdminWriteError::WideningNotAcknowledged`]; then the
-/// `instance_security_policy` row `FOR SHARE` (D10), whose absence is
-/// [`AdminWriteError::PolicyUnavailable`] (D18), and the mode of the
-/// proposal's mode table for a requester who holds instance
-/// `security_admin`: applied at once with the returned outcome,
-/// `success_widening` with `widening_second_approver` off (D23) or
-/// `success_single_actor` with it and `single_actor_mode` on (Q4); any
-/// other mode is [`AdminWriteError::SecondApproverRequired`] (IR-052: no
-/// effect before an approval, which an egress write cannot request yet).
-async fn widening_outcome(
-    transaction: &mut Transaction<'_, Postgres>,
-    acknowledge_widening: bool,
-) -> Result<&'static str, AdminWriteError> {
-    if !acknowledge_widening {
-        return Err(AdminWriteError::WideningNotAcknowledged);
-    }
-    let policy = lock_policy_shared::<AdminWriteError>(transaction).await?;
-    match policy_mode::<AdminWriteError>(true, policy.as_ref())? {
-        Mode::Apply(outcome) => Ok(outcome),
-        Mode::Pending => Err(AdminWriteError::SecondApproverRequired),
-    }
-}
-
 /// Step 6: the write's event, last, with a generated ID: an instance event
 /// (no tenant) with the entry as its object and `outcome`.
 async fn append_egress_event(
@@ -157,7 +131,7 @@ pub async fn create_egress_entry(
 ) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening).await?;
+        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
         if !is_valid_destination(&new.exact_destination) {
             return Err(AdminWriteError::InvalidDestination);
         }
@@ -225,7 +199,7 @@ pub async fn enable_egress_entry(
 ) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening).await?;
+        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
         let target = (id, expected_revision);
         write_egress_status(
             transaction,
