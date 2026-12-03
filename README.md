@@ -281,8 +281,9 @@ at the next start:
 - After its start checks and its listener's bind, and before it serves,
   the server writes them into the instance security policy row, as the
   runtime role, in one transaction. A `SKYOAUTH_ADDR` that is not an
-  address, or one the server cannot listen on (in use, say), stops the
-  start with exit 1 before anything is written. If there is no row yet,
+  address (a value that is not UTF-8 included, refused without repeating
+  it), or one the server cannot listen on (in use, say), stops the start
+  with exit 1 before anything is written. If there is no row yet,
   it creates one at revision 1, with a new `instance_id`, and bootstrap
   later adopts that row. If the row
   differs, the server updates only the differing columns:
