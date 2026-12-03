@@ -388,9 +388,11 @@ fn online_usage_errors_are_exit_2() {
 
 /// The help names the five online commands, Unix only, their socket flags
 /// and the exit codes 5 and 6 (an issue-challenge of unknown outcome is
-/// issued again, never reconciled), and when to remove an issue's `--out`
-/// (only when the message says so); it is printed for `--help` or `-h`
-/// where a flag of any is expected (never as a value).
+/// issued again, never reconciled), when to remove an issue's `--out`
+/// (when the message says so, before the exit-6 line that it may be run
+/// again, or after a kill by `SIGXFSZ`), and what to do with an `--out`
+/// that an exit 5 with no message left complete; it is printed for
+/// `--help` or `-h` where a flag of any is expected (never as a value).
 #[test]
 fn the_help_names_the_online_commands() {
     let help = online(&["--help"], &[]);
@@ -420,12 +422,26 @@ fn the_help_names_the_online_commands() {
         "after a write that succeeded, the message says what was\ncommitted, as does an issue \
          whose --out cannot then be written; a 5 stays\n5, and such a write whose standard \
          error cannot be written either is 5)",
+        // On exit 6 the line that says to remove `--out` comes before the
+        // one that says the command may be run again, as it is printed.
         "Once it has created --out,\nany other outcome leaves --out empty (a failed write to \
-         it is truncated\naway) and the message ends with: --out was created and is left \
-         empty:\nremove it; if --out cannot be emptied, the message says it may hold part\nof \
-         the challenge: remove it too. Remove --out only then: an --out that\nexisted is never \
-         touched, and when only the output on standard output\nfails (exit 3), --out is \
-         complete.",
+         it is truncated\naway), and the message says: --out was created and is left empty: \
+         remove\nit. That is its last line, except on exit 6, where it is followed \
+         by:\nNothing was changed by this command: it may be run again. If --out cannot\nbe \
+         emptied, the message says it may hold part of the challenge: remove it\ntoo. No other \
+         message says to remove --out: an --out that existed is\nnever touched, and when only \
+         the output on standard output fails\n(exit 3), --out is complete.",
+        // The empty `--out` does not hold when a file-size limit kills the
+        // process (the default action of `SIGXFSZ`) before it can empty it.
+        "Under a file-size limit (ulimit -f) the\nprocess may instead be killed by SIGXFSZ \
+         while it writes --out, before it\ncan empty it, with no message and no exit code of \
+         its own: the challenge\nwas issued, and --out is partial or empty. The signal can also come\nlater, when a redirected summary reaches its limit after --out was\nsaved: if the cause is unexplained, keep an --out that existed, and\ncheck a nonempty new --out with verify-challenge before removing it.",
+        // An issue that committed whose output and error output both failed
+        // is exit 5 with `--out` complete: verify it, reissue to a new path.
+        "After an exit 5\nwith no message (standard output and standard error both failed), \
+         --out\nmay hold the complete challenge: if it is not empty, check it with\n\
+         verify-challenge first; to issue again, give a new --out path, since a\nrepeat with \
+         the same --out fails while the file exists (exit 3: --out\nmust be new).",
         "issue again;\n6 nothing was changed",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
