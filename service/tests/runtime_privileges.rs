@@ -41,6 +41,7 @@ mod common;
 use std::{
     collections::{BTreeMap, BTreeSet},
     process::{Command, Output},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
@@ -447,21 +448,71 @@ async fn the_grants_step_revokes_public_grants() {
         .await
         .unwrap();
     assert_privileges_are_the_grants_file(&pool, &runtime_role).await;
-    // No ACL entry of the schema's tables, sequences or columns names
-    // PUBLIC (grantee 0).
-    let public: Vec<String> = sqlx::query_scalar(
-        "SELECT c.relname || coalesce('.' || a.attname, '') || ': ' || acl.privilege_type \
+    assert_eq!(public_acl_entries(&pool).await, (vec![], vec![]));
+    db.drop([pool]).await;
+}
+
+/// The ACL entries naming `PUBLIC` (grantee 0) of the schema's tables and
+/// sequences, as `relation: PRIVILEGE`, then of their columns, as
+/// `relation.column: PRIVILEGE`. Two queries, so that a relation's column
+/// ACLs never hide its own ACL.
+async fn public_acl_entries(pool: &PgPool) -> (Vec<String>, Vec<String>) {
+    let relations = sqlx::query_scalar(
+        "SELECT c.relname || ': ' || acl.privilege_type \
          FROM pg_catalog.pg_class AS c \
-         LEFT JOIN pg_catalog.pg_attribute AS a \
-           ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL \
-         CROSS JOIN LATERAL aclexplode(coalesce(a.attacl, c.relacl)) AS acl \
+         CROSS JOIN LATERAL aclexplode(c.relacl) AS acl \
          WHERE c.relnamespace = to_regnamespace(current_schema()) \
-           AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND acl.grantee = 0",
+           AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND acl.grantee = 0 \
+         ORDER BY 1",
     )
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await
     .unwrap();
-    assert!(public.is_empty(), "PUBLIC still holds {public:?}");
+    let columns = sqlx::query_scalar(
+        "SELECT c.relname || '.' || a.attname || ': ' || acl.privilege_type \
+         FROM pg_catalog.pg_class AS c \
+         JOIN pg_catalog.pg_attribute AS a \
+           ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL \
+         CROSS JOIN LATERAL aclexplode(a.attacl) AS acl \
+         WHERE c.relnamespace = to_regnamespace(current_schema()) \
+           AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND acl.grantee = 0 \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (relations, columns)
+}
+
+/// `PUBLIC` grants that the grants file also gives the runtime role are
+/// revoked too, at the table and at the column level of one table: the
+/// verify step cannot see them (the runtime role is meant to hold them),
+/// so only the ACLs show they survived. `audit_chain_head` is such a table,
+/// and it has column ACLs after the step, which must not hide its table
+/// ACL.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_grants_step_revokes_public_grants_the_runtime_role_may_hold() {
+    let (db, pool, runtime_role) = migrated_with_runtime_role().await;
+    run(
+        &pool,
+        "GRANT SELECT ON audit_chain_head TO PUBLIC; \
+         GRANT UPDATE (sequence) ON audit_chain_head TO PUBLIC",
+    )
+    .await;
+    assert_eq!(
+        public_acl_entries(&pool).await,
+        (
+            vec!["audit_chain_head: SELECT".to_string()],
+            vec!["audit_chain_head.sequence: UPDATE".to_string()]
+        ),
+        "the setup"
+    );
+    apply_runtime_privileges(&pool, &runtime_role)
+        .await
+        .unwrap();
+    assert_privileges_are_the_grants_file(&pool, &runtime_role).await;
+    assert_eq!(public_acl_entries(&pool).await, (vec![], vec![]));
     db.drop([pool]).await;
 }
 
@@ -806,6 +857,15 @@ fn migrate_command(url: &str, runtime_role: &str) -> Command {
     command
         .arg("migrate")
         .env_remove("SKYOAUTH_DATABASE_URL")
+        // Not inherited, as in `cli.rs`: the child dials the URL's own host
+        // (or the URL's `hostaddr`). `MigrateConfig` refuses `PGHOSTADDR`
+        // only when both `SKYOAUTH_DATABASE_URL` and
+        // `SKYOAUTH_DATABASE_MIGRATE_URL` are set (`persistence/config.rs`),
+        // which the removal above already rules out; an inherited one would
+        // be dialled instead. The fixture's own connections (`TestDb`,
+        // parsed with `PgConnectOptions::from_str`) do honour it, so with
+        // `PGHOSTADDR` set the child and the fixture can reach different
+        // servers.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_MIGRATE_URL", url)
         .env("SKYOAUTH_DATABASE_RUNTIME_ROLE", runtime_role)
@@ -813,6 +873,51 @@ fn migrate_command(url: &str, runtime_role: &str) -> Command {
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "info");
     command
+}
+
+/// The URL `migrate` gets ([`TestDb::database_url`]) names the test's
+/// database as sqlx parses it, which is how `migrate` reads it, whatever
+/// `dbname` pairs the admin URL carries; the other pairs are kept, in order.
+/// Needs no database.
+#[test]
+fn the_migrate_url_names_the_test_database_whatever_the_admin_url_says() {
+    const DB: &str = "skyoauth_test_1_2_3";
+    // The premise: sqlx takes a `dbname` pair over the path.
+    let premise = PgConnectOptions::from_str("postgres://u@127.0.0.1:5432/a?dbname=b").unwrap();
+    assert_eq!(premise.get_database(), Some("b"));
+    let base = "postgres://u:p@127.0.0.1:5432";
+    let cases = [
+        (format!("{base}/admin"), format!("{base}/{DB}")),
+        (base.to_string(), format!("{base}/{DB}")),
+        (format!("{base}/admin?dbname=other"), format!("{base}/{DB}")),
+        (format!("{base}?dbname=other"), format!("{base}/{DB}")),
+        (
+            format!("{base}/admin?db%6Eame=other"),
+            format!("{base}/{DB}"),
+        ),
+        (
+            format!(
+                "{base}/admin?sslmode=disable&dbname=other&application_name=a%20b\
+                 &dbname=again&options[search_path]=x"
+            ),
+            format!("{base}/{DB}?sslmode=disable&application_name=a%20b&options[search_path]=x"),
+        ),
+        (
+            format!("{base}/admin?application_name=x&dbname=other"),
+            format!("{base}/{DB}?application_name=x"),
+        ),
+        // sqlx matches keys case-sensitively and ignores `DBNAME`.
+        (
+            format!("{base}/admin?DBNAME=other"),
+            format!("{base}/{DB}?DBNAME=other"),
+        ),
+    ];
+    for (admin_url, expected) in cases {
+        let url = common::url_with_database(&admin_url, DB);
+        assert_eq!(url, expected, "from {admin_url}");
+        let parsed = PgConnectOptions::from_str(&url).unwrap();
+        assert_eq!(parsed.get_database(), Some(DB), "from {admin_url}");
+    }
 }
 
 fn all_output(output: &Output) -> String {
