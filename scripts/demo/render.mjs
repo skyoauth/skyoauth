@@ -42,7 +42,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import timing from './timing.js';
-import { mergeSecrets, recordsFromBytes, secretsFromEnv, secretsFromFile } from './transcript.mjs';
+import { argumentLabel, configuredSecrets, recordsFromBytes } from './transcript.mjs';
 import { toVtt } from './vtt.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -280,12 +280,20 @@ export function refuseChapters(records) {
 }
 
 export async function render(transcriptPath, outDir, { secretEnv = [], secretFiles = [], env = process.env, log = console.log, warn = console.error } = {}) {
-  const secrets = secretsFromEnv(secretEnv, env);
-  for (const f of secretFiles) mergeSecrets(secrets, secretsFromFile(f));
+  // As transcript.mjs main (configuredSecrets): a --secret-env error prints
+  // no configured value, a --secret-file error none configured before it.
+  // The transcript path is printed as argumentLabel names it (`<argument 1>`
+  // when it matches a secret rule or value).
+  const secrets = configuredSecrets(secretEnv, secretFiles, env);
   // The one read of the transcript: validation, playback, the captions, the
   // published copy and its checksum all use this snapshot, so a file
   // changed during the render cannot publish unchecked bytes.
-  const bytes = readFileSync(transcriptPath);
+  let bytes;
+  try {
+    bytes = readFileSync(transcriptPath);
+  } catch (readError) {
+    throw new RenderError(`${argumentLabel(transcriptPath, 0, secrets)}: cannot read: ${readError.code ?? 'error'}`);
+  }
   const records = recordsFromBytes(bytes, transcriptPath, { secrets });
   refuseChapters(records);
   const { ffmpeg, ffprobe } = requireTools(env);

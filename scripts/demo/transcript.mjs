@@ -696,11 +696,15 @@ export function readTranscript(path, options) {
 }
 
 // Validates bytes already read (a snapshot); `path` only labels the
-// messages. Throws like readTranscript.
-export function recordsFromBytes(bytes, path, options) {
+// messages, as argumentLabel names it (printable, and `<argument N>` when
+// it matches a secret rule or one of `options.secrets`; N is
+// `options.argument` + 1, its place among the paths, 1 by default).
+// Throws like readTranscript.
+export function recordsFromBytes(bytes, path, options = {}) {
   const { records, errors } = validateTranscript(bytes, options);
   if (errors.length) {
-    const e = new Error(errors.map((x) => `${path}:${x.line}: ${x.message}`).join('\n'));
+    const file = argumentLabel(path, options.argument ?? 0, options.secrets);
+    const e = new Error(errors.map((x) => `${file}:${x.line}: ${x.message}`).join('\n'));
     e.diagnostics = errors;
     throw e;
   }
@@ -712,21 +716,31 @@ export function recordsFromBytes(bytes, path, options) {
 // `A<U+001B>`) keep both values (addSecret: the later one under `#2`), so
 // no supplied value goes unchecked. Throws a usage error for an unset, empty
 // or too short variable: a check that silently checked nothing would read
-// as a pass. A usage error names the variable `--secret-env #N` (N its
-// 1-based place among the --secret-env options) when its name matches a
-// secret rule or a value collected before it.
+// as a pass. Every value is read before an error is raised: a usage error
+// names the variable `--secret-env #N` (N its 1-based place among the
+// --secret-env options) when its name matches a secret rule or any of the
+// values read, earlier or later ones.
 export function secretsFromEnv(names, env = process.env) {
+  const { secrets, problems } = envSecrets(names, env);
+  if (problems.length) throw problems[0](secrets);
+  return secrets;
+}
+
+// The --secret-env values (label -> value), and the usage error of each
+// unset, empty or short variable, deferred: a function that builds the
+// error from every secret configured by then, so its name is checked
+// against values configured after it too.
+function envSecrets(names, env) {
   const secrets = new Map();
+  const problems = [];
   for (const [i, name] of names.entries()) {
     const value = env[name];
-    const shown = () => (printedMatchesSecret(name, rulesFor(secrets)) ? `#${i + 1}` : printableName(name));
-    if (value === undefined || value === '') throw new UsageError(`--secret-env ${shown()}: the variable is unset or empty`);
-    if (value.length < MIN_SECRET_LENGTH) {
-      throw new UsageError(`--secret-env ${shown()}: the value is shorter than ${MIN_SECRET_LENGTH} characters and would match ordinary text`);
-    }
-    addSecret(secrets, printableName(name), value);
+    const fail = (message) => (all) => new UsageError(`--secret-env ${printedMatchesSecret(name, rulesFor(all)) ? `#${i + 1}` : printableName(name)}: ${message}`);
+    if (value === undefined || value === '') problems.push(fail('the variable is unset or empty'));
+    else if (value.length < MIN_SECRET_LENGTH) problems.push(fail(`the value is shorter than ${MIN_SECRET_LENGTH} characters and would match ordinary text`));
+    else addSecret(secrets, printableName(name), value);
   }
-  return secrets;
+  return { secrets, problems };
 }
 
 // Secret keys of a --secret-file: every string value, at any depth of the
@@ -829,6 +843,20 @@ export function secretsFromFile(path, { known = new Map(), index = 0 } = {}) {
     throw e;
   }
   if (secrets.size === 0) throw usage(`no string under a key named ${[...SECRET_KEYS].join(', ')}`);
+  return secrets;
+}
+
+// Every configured secret, as main and render.mjs collect them: the
+// --secret-env values first (all read, none raised yet), then each
+// --secret-file in order (secretsFromFile, `known` the secrets before it),
+// then the first --secret-env error, if any, raised: a --secret-env name
+// is checked against every value configured, so its error never prints a
+// value configured after it. A --secret-file error is raised as its file
+// loads, against the values configured before it.
+export function configuredSecrets(names, secretFiles, env = process.env) {
+  const { secrets, problems } = envSecrets(names, env);
+  for (const [i, f] of secretFiles.entries()) mergeSecrets(secrets, secretsFromFile(f, { known: secrets, index: i }));
+  if (problems.length) throw problems[0](secrets);
   return secrets;
 }
 
@@ -1308,8 +1336,7 @@ export function main(argv, { env = process.env, out = console.log, error = conso
           : 'no milestone directory given (an empty list is refused, so a glob that matched nothing fails)',
       );
     }
-    const secrets = secretsFromEnv(names, env);
-    for (const [i, f] of secretFiles.entries()) mergeSecrets(secrets, secretsFromFile(f, { known: secrets, index: i }));
+    const secrets = configuredSecrets(names, secretFiles, env);
     // A path as messages name it (argumentLabel): printable, and never
     // shown when it matches a secret rule or value (then by its place
     // among the paths).

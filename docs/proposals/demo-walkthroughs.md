@@ -467,14 +467,18 @@ when it is `milestone.json` or a journey file name and matches no secret
 rule or value (else `<entry N>`), a journey id only when neither it nor its
 file name matches one (else its place, `journeys[2]`), a path argument that
 matches one is `<argument N>` (also from `checkMilestone()` called
-directly), a secret's label (a `--secret-env` name, a `--secret-file` base
-name and key path) that matches one is `<secret N>`, a printed path is
+directly, and for the transcript of `render.mjs`), a secret's label (a
+`--secret-env` name, a `--secret-file` base name and key path) that
+matches one is `<secret N>`, a printed path is
 joined as text and never normalized, and every printed name has its
 control and bidirectional characters escaped (`<U+001B>`). Two
 `--secret-env` names that print the same keep both values (`#2`). A usage
-error about the options names a `--secret-env` or `--secret-file` that
-matches a value configured before it, or a secret rule, by its place
-(`--secret-file #2`), and such a key path as `field #3`.
+error about the options names a `--secret-env` that matches any configured
+value (every value is read, and every `--secret-file` loaded, before a
+`--secret-env` error is raised), or a `--secret-file` that matches a value
+configured before it, or a secret rule, by its place (`--secret-file #2`),
+and such a key path as `field #3`; `render.mjs` configures its secrets the
+same way.
 
 **Accepted limit (the directory race):** the directory and its entries are
 checked for links once, with `lstat`, and the entries are then read
@@ -497,6 +501,17 @@ leak: nothing of the records is printed.
 - incremental validation of the joined stream, or a per-milestone cap, so
   that a large milestone fails alone instead of aborting the later
   directories' checks.
+- the placeholders printed in place of a name (`<secret N>`, `#N`,
+  `field #N`, `<argument N>`) are not themselves checked against the secret
+  rules and values. They are fixed text and a number, so they repeat no
+  configured text, but a configured value that spells one out (8
+  characters or more, such as `<secret 1>`) is not detected in a message
+  that prints it.
+- journey files are not byte-capped: only the manifest is
+  (`MAX_MANIFEST_BYTES`, with a bounded read). A journey file is read whole
+  (`readNoFollow` without a cap) and then checked line by line
+  (`MAX_RECORD_BYTES` per record), so a very large journey file is in
+  memory before any check rejects it.
 
 **6.4 Timing and the opening commit caption.** The milestone video plays
 the joined stream: every time comes from `timing.buildTimeline(joined

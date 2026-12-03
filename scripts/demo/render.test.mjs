@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { LEAD_IN_FILTER, LEAD_IN_LATE_SLACK_MS, RECORDING_FRAME_MS, RenderError, detectLeadIn, keepRawRecording, leadInLine, outputName, parseBlackIntervals, publishFiles, refuseChapters } from './render.mjs';
+import { LEAD_IN_FILTER, LEAD_IN_LATE_SLACK_MS, RECORDING_FRAME_MS, RenderError, detectLeadIn, keepRawRecording, leadInLine, outputName, parseBlackIntervals, publishFiles, refuseChapters, render } from './render.mjs';
 import { recordsFromBytes } from './transcript.mjs';
 import { toVtt } from './vtt.mjs';
 
@@ -50,7 +50,7 @@ describe('the transcript snapshot', () => {
     const source = readFileSync(join(HERE, 'render.mjs'), 'utf8');
     const body = source.slice(source.indexOf('export async function render('), source.indexOf('const USAGE'));
     assert.equal(body.match(/readFileSync\(/g)?.length, 1, 'one read in render()');
-    assert.match(body, /const bytes = readFileSync\(transcriptPath\);/);
+    assert.match(body, /\n    bytes = readFileSync\(transcriptPath\);\n/);
     assert.match(body, /recordsFromBytes\(bytes, transcriptPath/);
     assert.match(body, /publishFiles\(\{ outDir, name, bytes, records \}\)/);
     assert.doesNotMatch(source, /copyFileSync|readTranscript\(|createReadStream/);
@@ -294,5 +294,51 @@ describe('chapters are refused until the milestone render exists', () => {
     const guard = body.indexOf('refuseChapters(records);');
     const tools = body.indexOf('requireTools(env)');
     assert.ok(read > 0 && read < guard && guard < tools, 'refuseChapters(records) must sit between recordsFromBytes and requireTools');
+  });
+});
+
+describe('render() configuration and path errors never print a configured value (follow-up to #225)', () => {
+  const SECRET = 'render-secret-not-real-77';
+  const keyFile = (dir, seed) => {
+    const f = join(dir, `k-${Math.random().toString(36).slice(2)}.json`);
+    writeFileSync(f, JSON.stringify({ seed }));
+    return f;
+  };
+  // render() fails before it needs a browser or ffmpeg in every case here.
+  const failure = async (args) => {
+    try {
+      await render(...args);
+    } catch (e) {
+      return e.message;
+    }
+    assert.fail('render() did not fail');
+  };
+
+  it('a --secret-file path that holds an earlier --secret-file value is `--secret-file #N`', async () => {
+    const dir = mkdtempSync(join(TMP, 'cfg-'));
+    const m = await failure([SAMPLE, join(dir, 'out'), { secretFiles: [keyFile(dir, SECRET), join(dir, `${SECRET}.json`)], env: {} }]);
+    assert.equal(m, '--secret-file #2: cannot read: ENOENT');
+  });
+
+  it('a --secret-env error is raised after every value is loaded', async () => {
+    const dir = mkdtempSync(join(TMP, 'cfg-'));
+    const m = await failure([SAMPLE, join(dir, 'out'), { secretEnv: [SECRET], secretFiles: [keyFile(dir, SECRET)], env: {} }]);
+    assert.equal(m, '--secret-env #1: the variable is unset or empty');
+  });
+
+  it('a transcript path that holds a configured value is `<argument 1>`', async () => {
+    const dir = mkdtempSync(join(TMP, `t-${SECRET}-`));
+    const bad = join(dir, 'bad.transcript.jsonl');
+    writeFileSync(bad, '{"step":0,"type":"output","text":"Bearer abc123"}\n');
+    const env = { S: SECRET };
+    const m = await failure([bad, join(dir, 'out'), { secretEnv: ['S'], env }]);
+    assert.match(m, /^<argument 1>:1: /);
+    assert.ok(!m.includes(SECRET), m);
+    const missing = await failure([join(dir, 'missing.jsonl'), join(dir, 'out'), { secretEnv: ['S'], env }]);
+    assert.equal(missing, '<argument 1>: cannot read: ENOENT');
+    // Without the secret: the readable path, as before.
+    const plain = mkdtempSync(join(TMP, 'plain-'));
+    writeFileSync(join(plain, 'bad.jsonl'), readFileSync(bad));
+    assert.match(await failure([join(plain, 'bad.jsonl'), join(plain, 'out'), { env: {} }]), new RegExp(`^${join(plain, 'bad.jsonl').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:1: `));
   });
 });
