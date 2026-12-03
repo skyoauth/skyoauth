@@ -419,8 +419,16 @@ fn migrate_url_errors_name_the_migrate_variable_and_print_none_of_the_url() {
 /// `SKYOAUTH_DATABASE_URL`, and collects its log lines. The R7 WARN comes
 /// before the server reads its database configuration, so the server logs
 /// it and then exits 1 on the missing runtime URL (T10.1 PR 5); starting
-/// it with a database is `serve_start.rs`'s.
+/// it with a database is `serve_start.rs`'s. A server still running after
+/// 60 seconds (one that started serving after all) is killed and the test
+/// fails, rather than hanging.
 fn server_start_lines(env: &[(&str, &str)]) -> String {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    const DEADLINE: Duration = Duration::from_secs(60);
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
         .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
@@ -428,11 +436,26 @@ fn server_start_lines(env: &[(&str, &str)]) -> String {
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_ADDR", "127.0.0.1:0")
         .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1");
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command.output().unwrap();
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > DEADLINE {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the server did not exit within {DEADLINE:?}: {}",
+                all_output(&output)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
     let lines = all_output(&output);
     assert_eq!(output.status.code(), Some(1), "{lines}");
     assert!(

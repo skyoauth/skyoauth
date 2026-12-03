@@ -1047,6 +1047,56 @@ async fn a_gated_toggle_is_a_pending_operation() {
     db.drop([pool]).await;
 }
 
+/// The toggle's writes apply as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. A pending toggle (the operation row), its approval
+/// (the approve operation, `widening_second_approver`, the consumed
+/// operation), a reject and a cancel (the revoked operation), and under
+/// `single_actor_mode` a toggle applied at once. Each locks the policy row
+/// `FOR NO KEY UPDATE` and the operator rows `FOR SHARE`, so a grants file
+/// entry that lost `widening_second_approver` or `revision` of
+/// `instance_security_policy`, an `UPDATE` column of
+/// `administrative_operation` that a write sets, or the column a lock
+/// needs fails it with SQLSTATE 42501. The chain then verifies as the
+/// runtime role too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_toggles_writes_apply_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let on = pending(&runtime, "key_req", "op_rt_on", 1, true).await;
+    let prepared = prepare(&runtime, "key_sec1", "op_rt_on").await.unwrap();
+    let clock = TestClock::new(at(10));
+    approve(
+        &runtime,
+        "key_sec1",
+        INSTANCE,
+        &prepared,
+        &echo(&on),
+        &*clock,
+    )
+    .await
+    .unwrap();
+    let after = policy(&pool).await;
+    assert_eq!((after.revision, after.widening_second_approver), (2, true));
+    pending(&runtime, "key_req", "op_rt_reject", 2, false).await;
+    reject(&runtime, "key_sec2", INSTANCE, "op_rt_reject")
+        .await
+        .unwrap();
+    pending(&runtime, "key_req", "op_rt_cancel", 2, false).await;
+    cancel(&runtime, "key_req", INSTANCE, "op_rt_cancel")
+        .await
+        .unwrap();
+    assert_eq!(operation(&pool, "op_rt_reject").await.outcome, "rejected");
+    assert_eq!(operation(&pool, "op_rt_cancel").await.outcome, "cancelled");
+    single_actor_mode(&pool).await;
+    let row = gated_applied(submit(&runtime, "key_req", "op_rt_single", 3, false, true).await);
+    assert_eq!((row.revision, row.widening_second_approver), (4, false));
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
 /// An approval by another `security_admin` writes, in order, its
 /// `approve` event, the `approve` operation, the policy row with its
 /// `instance_security_policy.update` event by the requester, and the

@@ -96,8 +96,8 @@ pub const QUERY_KEYS: [&str; 18] = [
 /// `PGPASSWORD`, `PGDATABASE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
 /// `PGOPTIONS`, `PGAPPNAME`, `PGHOSTADDR`) for settings the URL does not
 /// carry. Set what matters in the URL. They apply to every URL of the
-/// process alike, which is why [`MigrateConfig`] and the server's
-/// [`DatabaseConfig::from_env`] refuse `PGHOSTADDR` when both URLs are set.
+/// process alike, which is why [`MigrateConfig`] refuses `PGHOSTADDR` when
+/// both URLs are set.
 ///
 /// # Two URLs
 ///
@@ -329,38 +329,14 @@ impl DatabaseConfig {
 
     /// Reads the runtime configuration ([`DATABASE_URL_VAR`], purpose
     /// [`Purpose::Runtime`]) from the process environment: the server's.
-    /// `migrate` reads [`MigrateConfig::from_env`] instead.
-    ///
-    /// As in [`MigrateConfig`], a `PGHOSTADDR` in the process environment is
-    /// refused ([`ConfigError::AmbientHostaddrWithTwoUrls`]) when
-    /// [`MIGRATE_URL_VAR`] is set as well: the server does not read the
-    /// migrate URL, but an environment that carries both would let one
-    /// `PGHOSTADDR` redirect both connections.
+    /// `migrate` reads [`MigrateConfig::from_env`] instead. Unlike
+    /// [`MigrateConfig`], this does not refuse `PGHOSTADDR` when the
+    /// migrate URL is set too: the server never reads the migrate URL, so
+    /// the one `PGHOSTADDR` can redirect only the runtime connection.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::runtime_from_lookup_with_ambient_hostaddr(
-            |var| std::env::var(var).ok(),
-            std::env::var("PGHOSTADDR").ok(),
-        )
-    }
-
-    /// [`DatabaseConfig::from_env`] through `lookup`, with the raw
-    /// `PGHOSTADDR` value passed in, so tests do not depend on the
-    /// environment.
-    fn runtime_from_lookup_with_ambient_hostaddr(
-        lookup: impl Fn(&str) -> Option<String>,
-        ambient_hostaddr: Option<String>,
-    ) -> Result<Self, ConfigError> {
-        if ambient_hostaddr_with_two_urls(&lookup, ambient_hostaddr.as_deref()) {
-            return Err(ConfigError::AmbientHostaddrWithTwoUrls);
-        }
-        // Parsed as sqlx parses it: an unparsable value is ignored.
-        let ambient_address = ambient_hostaddr.and_then(|value| value.parse().ok());
-        Self::from_lookup_with_ambient_hostaddr(
-            DATABASE_URL_VAR,
-            Purpose::Runtime,
-            lookup,
-            ambient_address,
-        )
+        Self::from_lookup(DATABASE_URL_VAR, Purpose::Runtime, |var| {
+            std::env::var(var).ok()
+        })
     }
 
     /// Reads the configuration through `lookup`, which maps a variable name
@@ -526,7 +502,9 @@ impl MigrateConfig {
             });
         }
         let runtime_role = get(RUNTIME_ROLE_VAR).ok_or(ConfigError::RuntimeRoleMissing)?;
-        if ambient_hostaddr_with_two_urls(&lookup, ambient_hostaddr.as_deref()) {
+        if ambient_hostaddr.is_some_and(|value| !value.is_empty())
+            && get(DATABASE_URL_VAR).is_some()
+        {
             return Err(ConfigError::AmbientHostaddrWithTwoUrls);
         }
         let database = DatabaseConfig::from_lookup_with_ambient_hostaddr(
@@ -552,20 +530,6 @@ impl MigrateConfig {
     pub fn runtime_role(&self) -> Option<&str> {
         self.runtime_role.as_deref()
     }
-}
-
-/// R4a: whether `PGHOSTADDR` (`ambient_hostaddr`, raw) is set and nonempty,
-/// whatever its value, while both [`MIGRATE_URL_VAR`] and
-/// [`DATABASE_URL_VAR`] are set and nonempty. [`MigrateConfig`] and the
-/// server's [`DatabaseConfig::from_env`] refuse it alike.
-fn ambient_hostaddr_with_two_urls(
-    lookup: impl Fn(&str) -> Option<String>,
-    ambient_hostaddr: Option<&str>,
-) -> bool {
-    let set = |var| lookup(var).is_some_and(|value| !value.is_empty());
-    ambient_hostaddr.is_some_and(|value| !value.is_empty())
-        && set(MIGRATE_URL_VAR)
-        && set(DATABASE_URL_VAR)
 }
 
 /// Whether the raw URL has a reserved character that was not
@@ -1574,61 +1538,6 @@ mod tests {
                 config.database().connect_options().get_ssl_mode(),
                 PgSslMode::VerifyFull
             ));
-        }
-    }
-
-    fn runtime_config(
-        vars: &[(&str, &str)],
-        ambient_hostaddr: Option<&str>,
-    ) -> Result<DatabaseConfig, ConfigError> {
-        DatabaseConfig::runtime_from_lookup_with_ambient_hostaddr(
-            |var| {
-                vars.iter()
-                    .find(|(k, _)| *k == var)
-                    .map(|(_, v)| v.to_string())
-            },
-            ambient_hostaddr.map(String::from),
-        )
-    }
-
-    /// The server's configuration refuses `PGHOSTADDR` as `migrate` does:
-    /// only when the migrate URL is set too, and after a missing runtime URL.
-    #[test]
-    fn the_runtime_configuration_refuses_pghostaddr_when_both_urls_are_set() {
-        let (migrate, runtime) = (migrate_url(), runtime_url());
-        let (migrate, runtime) = (migrate.as_str(), runtime.as_str());
-        let both = [(MIGRATE_URL_VAR, migrate), (DATABASE_URL_VAR, runtime)];
-        for ambient in ["10.0.0.5", "127.0.0.1", "not-an-address"] {
-            let err = runtime_config(&both, Some(ambient)).unwrap_err();
-            assert_eq!(err, ConfigError::AmbientHostaddrWithTwoUrls, "{ambient}");
-        }
-        // An empty PGHOSTADDR is not set; the runtime URL is the one read.
-        let config = runtime_config(&both, Some("")).unwrap();
-        assert_eq!(config.purpose, Purpose::Runtime);
-        assert_eq!(config.connect_options().get_username(), "runtime");
-        assert_eq!(config.hostaddr, None);
-        // An empty migrate URL is not set: PGHOSTADDR keeps its documented
-        // effect on the runtime URL.
-        for vars in [
-            &[(DATABASE_URL_VAR, "postgres://u@localhost/skyoauth")][..],
-            &[
-                (DATABASE_URL_VAR, "postgres://u@localhost/skyoauth"),
-                (MIGRATE_URL_VAR, ""),
-            ][..],
-        ] {
-            let config = runtime_config(vars, Some("10.0.0.5")).unwrap();
-            assert_eq!(config.hostaddr, Some(REMOTE), "{vars:?}");
-            assert!(matches!(
-                config.connect_options().get_ssl_mode(),
-                PgSslMode::VerifyFull
-            ));
-        }
-        // A missing runtime URL is reported as missing, PGHOSTADDR or not.
-        for ambient in [None, Some("10.0.0.5")] {
-            for vars in [&[][..], &[(MIGRATE_URL_VAR, migrate)][..]] {
-                let err = runtime_config(vars, ambient).unwrap_err();
-                assert_eq!(err, ConfigError::Missing(DATABASE_URL_VAR), "{vars:?}");
-            }
         }
     }
 

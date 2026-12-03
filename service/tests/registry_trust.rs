@@ -3434,3 +3434,103 @@ async fn a_grant_update_repairs_a_valid_until_outside_a_not_valid_range_check() 
     assert_eq!(grant_of(&pool, "grt_1").await, before);
     db.drop([pool]).await;
 }
+
+/// The binding and grant list writers apply as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login that
+/// inherits the test database's own runtime role, which holds only the
+/// grants file's privileges. A binding update sets every mutable column; each list
+/// writer bumps the grant's revision; the binding removal and the grant
+/// insert run inside `REPEATABLE READ` transactions, where the deferred
+/// `skyoauth_service_grant_has_binding` check also locks the grant's
+/// binding rows `FOR KEY SHARE`, which needs `UPDATE` on a column of
+/// `service_grant_binding`. A grants file entry that lost any of these
+/// fails a step with SQLSTATE 42501.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn binding_and_grant_list_writers_run_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+
+    let created = registry::test_support::create_principal_binding(
+        &runtime,
+        &new_binding("ten_a", "bnd_rt", "src_gh", "wld_1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.revision, 1);
+    let changes = PrincipalBindingChanges {
+        name: "rt-binding".into(),
+        profile: BindingProfile::GithubProduction,
+        claim_match_policy: created.claim_match_policy.clone(),
+        status: Status::Enabled,
+    };
+    let updated =
+        registry::test_support::update_principal_binding(&runtime, "ten_a", "bnd_rt", 1, &changes)
+            .await
+            .unwrap();
+    assert_eq!((&updated.name[..], updated.revision), ("rt-binding", 2));
+
+    let start = grant_of(&pool, "grt_1").await.revision;
+    let added = registry::test_support::add_service_grant_binding(
+        &runtime, "ten_a", "grt_1", start, "bnd_rt",
+    )
+    .await
+    .unwrap();
+    assert_eq!(added, start + 1);
+
+    let mut tx = runtime.begin().await.unwrap();
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let removed = registry::test_support::remove_service_grant_binding(
+        &mut *tx, "ten_a", "grt_1", added, "bnd_2",
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed, added + 1);
+    tx.commit()
+        .await
+        .unwrap_or_else(|err| panic!("REPEATABLE READ removal as the runtime role: {err:?}"));
+
+    let with_audience = registry::test_support::add_service_grant_resource_server(
+        &runtime, "ten_a", "grt_1", removed, "rs_3",
+    )
+    .await
+    .unwrap();
+    let without_audience = registry::test_support::remove_service_grant_resource_server(
+        &runtime,
+        "ten_a",
+        "grt_1",
+        with_audience,
+        "rs_3",
+    )
+    .await
+    .unwrap();
+    assert_eq!(without_audience, removed + 2);
+
+    let mut tx = runtime.begin().await.unwrap();
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    registry::test_support::create_service_grant(
+        &mut *tx,
+        &direct_grant("ten_a", "grt_rt", "wld_1", &["bnd_rt"]),
+    )
+    .await
+    .unwrap();
+    tx.commit()
+        .await
+        .unwrap_or_else(|err| panic!("REPEATABLE READ grant insert as the runtime role: {err:?}"));
+
+    let grant = grant_of(&pool, "grt_1").await;
+    assert_eq!(grant.revision, without_audience);
+    assert_eq!(grant.allowed_binding_ids, strings(&["bnd_1", "bnd_rt"]));
+    assert_eq!(grant.resource_server_ids, strings(&["rs_1"]));
+    assert_eq!(
+        grant_of(&pool, "grt_rt").await.allowed_binding_ids,
+        strings(&["bnd_rt"])
+    );
+    db.drop([pool, runtime]).await;
+}

@@ -32,6 +32,8 @@
 //! its tests cover.
 //! `harness::pg_teardown`
 //! tests the harness's own database teardown (`src/pg.rs`),
+//! `harness::pg_runtime_role` its runtime role (one per test database,
+//! reaching no other database, and the runtime pool's inheriting login),
 //! `harness::wire_errors` the wire error catalogue
 //! `tests/conformance/fixtures/_wire/errors.v1.json` against the service's
 //! `admin_http::ErrorCode` (no server needed),
@@ -132,6 +134,8 @@ mod harness {
     #[cfg(unix)]
     #[path = "local_transport_wire.rs"]
     mod local_transport_wire;
+    #[path = "pg_runtime_role.rs"]
+    mod pg_runtime_role;
     #[path = "pg_teardown.rs"]
     mod pg_teardown;
     #[path = "public_identity_fixture.rs"]

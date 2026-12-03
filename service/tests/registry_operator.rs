@@ -600,6 +600,61 @@ async fn operator_rows_are_created_read_and_keyed() {
     db.drop([pool]).await;
 }
 
+/// The operator writers run as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. The enrolment inserts that bootstrap and recovery
+/// use, the role binding update of the tests (R9), the locked lookup that
+/// takes the three rows `FOR SHARE`, a credential revocation and an
+/// identity disable. A grants file entry that lost `status`, `revoked_at`
+/// or `revision` where a writer sets it, or the column a lock needs, fails
+/// it with SQLSTATE 42501.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_operator_writers_run_as_the_runtime_role() {
+    let (mut db, pool) = migrated().await;
+    tenants(&pool).await;
+    let runtime = db.runtime_pool().await;
+    operator(
+        &runtime,
+        "adm_1",
+        E,
+        "key_1",
+        E,
+        AdminRole::TrustAdmin,
+        Some("ten_a"),
+        E,
+    )
+    .await;
+    for (revision, status) in [(1, D), (2, E)] {
+        let updated = registry::test_support::update_admin_role_binding(
+            &runtime,
+            "rb_adm_1",
+            revision,
+            &AdminRoleBindingChanges { status },
+        )
+        .await
+        .unwrap();
+        assert_eq!((updated.status, updated.revision), (status, revision + 1));
+    }
+    let mut tx = runtime.begin().await.unwrap();
+    let locked =
+        authorize_operator_locked(&mut tx, &request("key_1", AdminRole::TrustAdmin, TEN_A))
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(locked, Some(hit("adm_1", AdminRole::TrustAdmin)));
+    let revoked = registry::revoke_admin_credential(&runtime, "crd_adm_1", at(T0 + 1))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status, D);
+    let disabled = registry::disable_admin_identity(&runtime, "adm_1")
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, D);
+    db.drop([pool, runtime]).await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn role_binding_updates_are_revision_checked() {

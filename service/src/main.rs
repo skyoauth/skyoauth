@@ -6,13 +6,21 @@ use tracing_subscriber::EnvFilter;
 
 /// Installs the signal handlers and returns a future that resolves on Ctrl-C
 /// (SIGINT) or, on Unix, SIGTERM, the normal stop signal for containers and
-/// process supervisors. The handlers are registered before this returns, so
-/// no signal sent afterwards takes the default action.
+/// process supervisors. On Unix both handlers are registered before this
+/// returns, so no signal sent afterwards takes the default action or is
+/// lost, even before the future is first polled.
 fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())?;
 
     Ok(async move {
+        #[cfg(unix)]
+        let ctrl_c = async {
+            sigint.recv().await;
+        };
+        #[cfg(not(unix))]
         let ctrl_c = async {
             let _ = signal::ctrl_c().await;
         };
@@ -73,7 +81,14 @@ async fn main() -> ExitCode {
 /// Runs the start checks on the runtime URL, then serves until a stop
 /// signal. A refusal is an error, so the process exits 1, before the
 /// listener is bound.
+///
+/// The signal handlers are installed first, so a stop signal that arrives
+/// while the server connects or runs the checks (which can wait on a lock,
+/// up to the acquire timeout) is not lost, also when the server runs as
+/// PID 1, which has no default action for SIGTERM: the server then closes
+/// its pool and exits 0 without binding.
 async fn serve() -> Result<(), String> {
+    let mut shutdown = Box::pin(shutdown_signal().map_err(|err| err.to_string())?);
     // Only `migrate` reads the migrate URL; the server should not carry the
     // owner's credential (runtime-role proposal, R7).
     if std::env::var_os(MIGRATE_URL_VAR).is_some_and(|url| !url.is_empty()) {
@@ -84,21 +99,42 @@ async fn serve() -> Result<(), String> {
     }
     let config = DatabaseConfig::from_env().map_err(|err| err.to_string())?;
     tracing::info!(database = ?config, "connecting");
-    let (pool, start) = persistence::connect_runtime(&config)
-        .await
-        .map_err(|err| format!("the server refuses to start: {err}"))?;
+    let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
+    let runtime = tokio::select! {
+        runtime = persistence::open_runtime(&config) => runtime.map_err(refused)?,
+        () = &mut shutdown => {
+            tracing::info!("stop signal received while connecting; not serving");
+            return Ok(());
+        }
+    };
+    let checked = tokio::select! {
+        checked = runtime.check() => Some(checked),
+        () = &mut shutdown => None,
+    };
+    let start = match checked {
+        Some(Ok(start)) => start,
+        Some(Err(err)) => {
+            runtime.pool().close().await;
+            return Err(refused(err));
+        }
+        None => {
+            tracing::info!("stop signal received during the start checks; not serving");
+            runtime.pool().close().await;
+            return Ok(());
+        }
+    };
     for notice in &start.notices {
         tracing::warn!("{notice}");
     }
     tracing::info!(schema = %start.schema, "start checks passed");
+    let pool = runtime.into_pool();
     // The pool stays open while serving; the app takes no state yet.
-    let result = listen().await.map_err(|err| err.to_string());
+    let result = listen(shutdown).await.map_err(|err| err.to_string());
     pool.close().await;
     result
 }
 
-async fn listen() -> std::io::Result<()> {
-    let shutdown = shutdown_signal()?;
+async fn listen(shutdown: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
     let addr = std::env::var("SKYOAUTH_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");

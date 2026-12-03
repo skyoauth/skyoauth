@@ -44,8 +44,8 @@ use skyoauth_service::{
             self, AdminRole, AdminRoleBindingChanges, AdministrativeOperation, AuditActor,
             BootstrapRequest, ChainVerdict, JsonObject, NewAdminCredential, NewAdminIdentity,
             NewAdminRoleBinding, NewAdministrativeOperation, NewAuditEvent, NewTenant,
-            NewTrustKeyset, NewTrustKeysetVersion, Status, TrustKeysetVersion, bootstrap_instance,
-            lock_administrative_operation,
+            NewTrustKeyset, NewTrustKeysetVersion, Status, TrustKeysetChanges, TrustKeysetVersion,
+            bootstrap_instance, lock_administrative_operation,
             test_support::{append_audit_event, insert_administrative_operation},
             verify_audit_chain,
         },
@@ -1017,6 +1017,127 @@ async fn a_gated_create_is_pending_until_a_second_approver_applies_it() {
     );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
+}
+
+/// Every keyset write applies as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. The bare keyset create and update of the tests
+/// (R9); with the gate off, a version create and enable at once, and the
+/// ungated create, enable and disable; with it on, a create and an enable
+/// pending until approved. Each locks the keyset `FOR NO KEY UPDATE`, so a
+/// grants file entry that lost the `UPDATE` columns of `trust_keyset` or
+/// `trust_keyset_version` that a write sets, or the column the lock needs,
+/// fails it with SQLSTATE 42501. The chain then verifies as the runtime
+/// role too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn every_keyset_write_applies_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let keyset = registry::test_support::create_trust_keyset(
+        &runtime,
+        &NewTrustKeyset {
+            id: "ks_rt".into(),
+            tenant_id: "ten_a".into(),
+            name: "keyset-rt".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let keyset = registry::test_support::update_trust_keyset(
+        &runtime,
+        "ten_a",
+        &keyset.id,
+        keyset.revision,
+        &TrustKeysetChanges {
+            name: "keyset-rt-renamed".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(keyset.revision, 2);
+    let keys: Vec<ValidatedKeyset> = vec![
+        upload(key_a("rt1")).await,
+        upload(key_b("rt2")).await,
+        upload(key_a("rt3")).await,
+        upload(key_b("rt4")).await,
+    ];
+    let created = applied(
+        submit_create(
+            &runtime,
+            "key_trust",
+            "op_rt_1",
+            true,
+            &slot("ver_rt_1", "ks_rt", &keys[0], Status::Disabled, 1),
+            ALLOWED,
+        )
+        .await,
+    );
+    let enabled = applied(
+        submit_enable(
+            &runtime,
+            "key_trust",
+            "op_rt_2",
+            true,
+            "ver_rt_1",
+            created.revision,
+        )
+        .await,
+    );
+    direct_disable(&runtime, "ver_rt_1", enabled.revision).await;
+    let direct = direct_create(
+        &runtime,
+        &slot("ver_rt_2", "ks_rt", &keys[1], Status::Disabled, 2),
+    )
+    .await;
+    let mut transaction = runtime.begin().await.unwrap();
+    let direct = enable_version(
+        &mut transaction,
+        "key_trust",
+        "ten_a",
+        &direct.id,
+        direct.revision,
+        &audit("evt_enable_ver_rt_2"),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!((direct.status, direct.revision), (Status::Enabled, 2));
+
+    set_policy(&pool, true, false).await;
+    let clock = TestClock::new(at(10));
+    let op = pending(
+        submit_create(
+            &runtime,
+            "key_trust",
+            "op_rt_3",
+            true,
+            &slot("ver_rt_3", "ks_rt", &keys[2], Status::Disabled, 3),
+            ALLOWED,
+        )
+        .await,
+    );
+    let prepared = prepare(&runtime, "key_sec1", "op_rt_3").await.unwrap();
+    let row = applied_version(approve(&runtime, "key_sec1", &prepared, &echo(&op), &*clock).await);
+    let op = pending(
+        submit_enable(
+            &runtime,
+            "key_trust",
+            "op_rt_4",
+            true,
+            &row.id,
+            row.revision,
+        )
+        .await,
+    );
+    let prepared = prepare(&runtime, "key_sec2", "op_rt_4").await.unwrap();
+    let row = applied_version(approve(&runtime, "key_sec2", &prepared, &echo(&op), &*clock).await);
+    assert_eq!((row.id.as_str(), row.status), ("ver_rt_3", Status::Enabled));
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
 }
 
 /// A gated enable, a re-enable of an enabled version included, is pending

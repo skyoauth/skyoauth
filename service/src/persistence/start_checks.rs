@@ -4,9 +4,10 @@
 //! The grants step of `migrate` runs [`check_role`] on the runtime role in
 //! its own transaction before it commits
 //! ([`apply_runtime_privileges`](super::apply_runtime_privileges), R2 step
-//! 4), and the server runs both checks once before serving, on one
-//! connection of its runtime pool ([`connect_runtime`], PR 5 of the
-//! proposal), which then keeps every connection on the checked schema.
+//! 4), and the server runs both checks once before serving, in one
+//! transaction on one connection of its runtime pool ([`open_runtime`] and
+//! [`RuntimePool::check`], PR 5 of the proposal), which then keeps every
+//! connection on the checked schema and role.
 //!
 //! Every message names the problem and the step to run or the privilege to
 //! remove, with identifiers only (role, schema, table, column, database
@@ -23,13 +24,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
-use std::sync::{Arc, OnceLock};
+use sqlx::{
+    Connection, PgConnection, PgPool, Postgres, pool::PoolConnection, postgres::PgPoolOptions,
+};
 
-use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
-
-use super::{DatabaseConfig, MIGRATOR, runtime_privileges::expected_privileges_json};
+use super::{
+    ACQUIRE_TIMEOUT_VAR, DATABASE_URL_VAR, DatabaseConfig, MIGRATOR,
+    runtime_privileges::expected_privileges_json,
+};
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -1193,76 +1199,147 @@ fn classify(rows: Vec<CheckRow>) -> Result<(Vec<RoleViolation>, Vec<RoleWarning>
 // The server's start
 // ---------------------------------------------------------------------------
 
-/// What the server's start checks accepted ([`connect_runtime`]).
+/// What the server's start checks accepted ([`RuntimePool::check`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartReport {
     /// The checked schema, `current_schema()` of the checked connection,
-    /// quoted as an SQL identifier where needed. Every connection of the
-    /// runtime pool has it as its current schema.
+    /// quoted as an SQL identifier where needed (for display only: the pool
+    /// compares the unquoted name). Every connection of the runtime pool
+    /// has it as its current schema.
     pub schema: String,
     /// The role check's warnings ([`RoleReport::notices`]), sorted.
     pub notices: Vec<RoleWarning>,
 }
 
-/// A connection whose current schema differs from the runtime pool's.
+/// A connection of the runtime pool whose session differs from the one the
+/// start checks checked. Names are quoted as SQL identifiers where needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaMoved {
-    /// The pool's schema: the checked one, or `None` when the first
-    /// connection had no current schema (the role check then refuses).
-    pub expected: Option<String>,
-    /// `current_schema()` of the refused connection, quoted.
-    pub found: Option<String>,
+pub enum SessionMoved {
+    /// Its current schema differs: `expected` is the checked one, `None`
+    /// when the checked connection had none (the role check then refuses).
+    Schema {
+        expected: Option<String>,
+        found: Option<String>,
+    },
+    /// Its queries run as another role (`current_user`), for example after
+    /// an `ALTER ROLE … SET role` made after the checks.
+    User { expected: String, found: String },
+    /// Its `session_replication_role` is not `origin`.
+    ReplicationRole { found: String },
 }
 
-impl fmt::Display for SchemaMoved {
+impl fmt::Display for SessionMoved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = |schema: &Option<String>| match schema {
-            Some(schema) => format!("schema {schema}"),
-            None => "no schema".to_owned(),
-        };
-        write!(
-            f,
-            "a database connection selects {}, not {}, the schema the start checks \
-             checked; give every session of the runtime role the same search_path, \
-             then restart the server",
-            name(&self.found),
-            name(&self.expected)
-        )
+        match self {
+            Self::Schema { expected, found } => {
+                let name = |schema: &Option<String>| match schema {
+                    Some(schema) => format!("schema {schema}"),
+                    None => "no schema".to_owned(),
+                };
+                write!(
+                    f,
+                    "a database connection selects {}, not {}, the schema the start checks \
+                     checked; give every session of the runtime role the same search_path, \
+                     then restart the server",
+                    name(found),
+                    name(expected)
+                )
+            }
+            Self::User { expected, found } => write!(
+                f,
+                "a database connection runs as role {found}, not role {expected}, the role the \
+                 start checks checked; remove the stored setting that changed it (ALTER ROLE … \
+                 RESET role), then restart the server"
+            ),
+            Self::ReplicationRole { found } => write!(
+                f,
+                "a database connection runs with session_replication_role = {found}, which \
+                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE … \
+                 RESET session_replication_role, or the database's or the server's), then \
+                 restart the server"
+            ),
+        }
     }
 }
 
-impl std::error::Error for SchemaMoved {}
+impl std::error::Error for SessionMoved {}
 
-/// Why [`connect_runtime`] refuses to give the server a pool.
+/// Why the server's start checks refuse ([`open_runtime`],
+/// [`RuntimePool::check`], [`connect_runtime`]).
 #[derive(Debug)]
 pub enum StartError {
     /// No connection could be established.
     Connect(sqlx::Error),
-    /// The schema check refused, or failed.
-    Schema(SchemaCheckError),
-    /// The role check refused, or failed.
-    Role(RoleCheckError),
-    /// The current schema could not be read after the checks.
+    /// The schema check refused, or failed, in `schema`
+    /// (`current_schema()`, quoted; `None` when there is none).
+    Schema {
+        schema: Option<String>,
+        error: SchemaCheckError,
+    },
+    /// The role check refused, or failed, in `schema`.
+    Role {
+        schema: Option<String>,
+        error: RoleCheckError,
+    },
+    /// The check transaction, or the session read after the checks, failed.
     Database(sqlx::Error),
-    /// The checked connection's current schema changed during the checks.
-    SchemaMoved(SchemaMoved),
+    /// The checked connection's session changed during the checks.
+    SessionMoved(SessionMoved),
     /// The checked connection selects no schema after the checks (the role
     /// check refuses one that selects none when it runs).
     NoSchema,
+    /// The checks did not finish within this time, the configured acquire
+    /// timeout ([`DatabaseConfig::acquire_timeout`]).
+    Timeout(Duration),
+}
+
+/// Writes which schema the checks compared, so that a refusal caused by a
+/// `search_path` that selects another schema than `migrate` ran on is not
+/// mistaken for one that `migrate` fixes.
+fn write_checked_schema(f: &mut fmt::Formatter<'_>, schema: Option<&str>) -> fmt::Result {
+    match schema {
+        Some(schema) => write!(
+            f,
+            " (checked in schema {schema}, the current schema of the sessions of \
+             {DATABASE_URL_VAR}; if migrate ran on another schema, fix the login's \
+             search_path instead)"
+        ),
+        None => write!(
+            f,
+            " (the sessions of {DATABASE_URL_VAR} select no schema; fix the login's \
+             search_path)"
+        ),
+    }
 }
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Connect(err) => write!(f, "cannot connect to the database: {err}"),
-            Self::Schema(err) => write!(f, "{err}"),
-            Self::Role(err) => write!(f, "{err}"),
-            Self::Database(err) => write!(f, "cannot read the current schema: {err}"),
-            Self::SchemaMoved(err) => write!(f, "{err}"),
+            Self::Connect(err) => write!(
+                f,
+                "cannot connect to the database of {DATABASE_URL_VAR}: {err}"
+            ),
+            Self::Schema { schema, error } => {
+                write!(f, "{error}")?;
+                write_checked_schema(f, schema.as_deref())
+            }
+            Self::Role { schema, error } => {
+                write!(f, "{error}")?;
+                write_checked_schema(f, schema.as_deref())
+            }
+            Self::Database(err) => write!(f, "cannot run the start checks: {err}"),
+            Self::SessionMoved(err) => write!(f, "{err}"),
             Self::NoSchema => write!(
                 f,
                 "the database connection selects no schema; grant the runtime role USAGE \
                  on the application schema"
+            ),
+            Self::Timeout(limit) => write!(
+                f,
+                "the start checks did not finish within {} s ({ACQUIRE_TIMEOUT_VAR}); a \
+                 lock on a table they read, such as one that a running migrate holds, makes \
+                 them wait: start the server again once it is released",
+                limit.as_secs()
             ),
         }
     }
@@ -1272,60 +1349,115 @@ impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connect(err) | Self::Database(err) => Some(err),
-            Self::Schema(err) => Some(err),
-            Self::Role(err) => Some(err),
-            Self::SchemaMoved(err) => Some(err),
-            Self::NoSchema => None,
+            Self::Schema { error, .. } => Some(error),
+            Self::Role { error, .. } => Some(error),
+            Self::SessionMoved(err) => Some(err),
+            Self::NoSchema | Self::Timeout(_) => None,
         }
     }
 }
 
-/// `current_schema()`, quoted as an SQL identifier where needed; null when
-/// no schema of the `search_path` exists or is usable.
-const CURRENT_SCHEMA: &str = "SELECT pg_catalog.quote_ident(pg_catalog.current_schema())";
-
-async fn current_schema(conn: &mut PgConnection) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(CURRENT_SCHEMA).fetch_one(conn).await
+/// The session state every connection of the runtime pool must share with
+/// the checked one. The comparison is on the unquoted names: `quote_ident`
+/// depends on `quote_all_identifiers`, which a role or database setting can
+/// change per session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Session {
+    /// `current_schema()`; `None` when no schema of the `search_path`
+    /// exists or is usable.
+    schema: Option<String>,
+    /// `schema` quoted as an identifier where needed, for messages.
+    schema_shown: Option<String>,
+    /// `current_user`, the role the queries run as.
+    user: String,
+    /// `user` quoted, for messages.
+    user_shown: String,
+    /// `current_setting('session_replication_role')`.
+    replication_role: String,
 }
 
-/// The schema a runtime pool's connections must select: set by the first
-/// connection the pool opens.
-type PinnedSchema = Arc<OnceLock<Option<String>>>;
+const SESSION: &str = "SELECT pg_catalog.current_schema()::text, \
+    pg_catalog.quote_ident(pg_catalog.current_schema()), current_user::text, \
+    pg_catalog.quote_ident(current_user), \
+    pg_catalog.current_setting('session_replication_role')";
 
-/// Accepts `found` when it is the pinned schema, pinning it when nothing is
-/// pinned yet.
-fn pin_schema(pinned: &OnceLock<Option<String>>, found: Option<String>) -> Result<(), SchemaMoved> {
-    let expected = pinned.get_or_init(|| found.clone());
-    if *expected == found {
-        Ok(())
-    } else {
-        Err(SchemaMoved {
-            expected: expected.clone(),
-            found,
+async fn read_session(conn: &mut PgConnection) -> Result<Session, sqlx::Error> {
+    let (schema, schema_shown, user, user_shown, replication_role) =
+        sqlx::query_as(SESSION).fetch_one(conn).await?;
+    Ok(Session {
+        schema,
+        schema_shown,
+        user,
+        user_shown,
+        replication_role,
+    })
+}
+
+/// The session a runtime pool's connections must have: set by the first
+/// connection the pool opens, which the start checks then check.
+type PinnedSession = Arc<OnceLock<Session>>;
+
+/// Pins `found` when nothing is pinned yet: the first connection's session
+/// is what the start checks check, and the role check refuses a
+/// `session_replication_role` other than `origin` with its own message.
+/// Otherwise accepts `found` only when its schema and its role equal the
+/// pinned ones and its `session_replication_role` is `origin`. Returns the
+/// pinned session.
+fn pin_session(pinned: &OnceLock<Session>, found: Session) -> Result<&Session, SessionMoved> {
+    let mut first = false;
+    let expected = pinned.get_or_init(|| {
+        first = true;
+        found.clone()
+    });
+    if first {
+        Ok(expected)
+    } else if found.schema != expected.schema {
+        Err(SessionMoved::Schema {
+            expected: expected.schema_shown.clone(),
+            found: found.schema_shown,
         })
+    } else if found.user != expected.user {
+        Err(SessionMoved::User {
+            expected: expected.user_shown.clone(),
+            found: found.user_shown,
+        })
+    } else if found.replication_role != "origin" {
+        Err(SessionMoved::ReplicationRole {
+            found: found.replication_role,
+        })
+    } else {
+        Ok(expected)
     }
 }
 
-/// Opens the server's runtime pool and runs R8's start checks before it is
-/// used: on one connection, [`check_schema`], then [`check_role`] with
-/// [`RoleSubject::CurrentUser`]. Returns the pool and what the checks
-/// accepted; on a refusal the pool is closed.
+/// The server's runtime pool, opened by [`open_runtime`]; R8's start checks
+/// run on it with [`RuntimePool::check`].
 ///
-/// The checks compare `current_schema()` of the connection they run on, so
-/// the pool keeps every connection on that schema: an after-connect hook
-/// reads `current_schema()` of each new connection, the first one included,
-/// and refuses (closes) one that differs from the first connection's. The
-/// checks then run on a connection of the pool, and the schema is read
-/// again after them and must still be the pool's. The `search_path` is not
-/// set by the hook: through a pooler in transaction mode a `SET` would
-/// apply to whichever server connection ran it. A refused connection is
-/// logged by sqlx (`error returned from after_connect`, with
-/// [`SchemaMoved`]'s message) and the acquire that needed it times out.
-///
-/// Unlike [`connect`](super::connect), which `migrate` uses, this pool is
-/// for the runtime role only.
-pub async fn connect_runtime(config: &DatabaseConfig) -> Result<(PgPool, StartReport), StartError> {
-    let pinned = PinnedSchema::default();
+/// An after-connect hook reads the session of each new connection, the
+/// first one included: its `current_schema()`, `current_user` and
+/// `session_replication_role`. The first connection's session is pinned (it
+/// is the one [`RuntimePool::check`] checks), and a later connection is
+/// refused (closed) when its schema or its role differs from the pinned
+/// one, compared unquoted, or its `session_replication_role` is not
+/// `origin`. The hook sets nothing: through a pooler in transaction mode a
+/// `SET` would apply to whichever server connection ran it. A refused
+/// connection is logged by sqlx (`error returned from after_connect`, with
+/// [`SessionMoved`]'s message) and the acquire that needed it times out.
+/// The session is checked once per connection: a stored setting changed
+/// later (`ALTER ROLE`, `ALTER DATABASE`, `ALTER SYSTEM`), a grant changed
+/// after the checks, or a failover to another server reaches a connection
+/// opened afterwards only through what the hook compares.
+#[derive(Debug)]
+pub struct RuntimePool {
+    pool: PgPool,
+    pinned: PinnedSession,
+    deadline: Duration,
+}
+
+/// Opens the server's runtime pool ([`RuntimePool`]), unchecked. The
+/// pool's first connection is opened here, and its session pinned.
+pub async fn open_runtime(config: &DatabaseConfig) -> Result<RuntimePool, StartError> {
+    let pinned = PinnedSession::default();
     let hook = Arc::clone(&pinned);
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections())
@@ -1333,41 +1465,126 @@ pub async fn connect_runtime(config: &DatabaseConfig) -> Result<(PgPool, StartRe
         .after_connect(move |conn, _| {
             let pinned = Arc::clone(&hook);
             Box::pin(async move {
-                let found = current_schema(conn).await?;
-                pin_schema(&pinned, found).map_err(|err| sqlx::Error::Configuration(err.into()))
+                let found = read_session(conn).await?;
+                pin_session(&pinned, found)
+                    .map(|_| ())
+                    .map_err(|err| sqlx::Error::Configuration(err.into()))
             })
         })
         .connect_with(config.connect_options().clone())
         .await
         .map_err(StartError::Connect)?;
-    match check_start(&pool, &pinned).await {
-        Ok(report) => Ok((pool, report)),
-        Err(err) => {
-            pool.close().await;
-            Err(err)
+    Ok(RuntimePool {
+        pool,
+        pinned,
+        deadline: config.acquire_timeout(),
+    })
+}
+
+impl RuntimePool {
+    /// The pool, checked or not.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// The pool, for a caller that ran [`RuntimePool::check`].
+    pub fn into_pool(self) -> PgPool {
+        self.pool
+    }
+
+    /// Runs R8's start checks on one connection of the pool, in one
+    /// transaction that is rolled back (the role check's own transaction is
+    /// a savepoint in it), so that a pooler in transaction mode keeps them
+    /// on one server connection: [`check_schema`], then [`check_role`] with
+    /// [`RoleSubject::CurrentUser`], then the connection's session is read
+    /// again and must still be the pinned one. The whole check must finish
+    /// within the configured acquire timeout ([`StartError::Timeout`]),
+    /// since a query waiting on a lock (`migrate` holding one on
+    /// `_sqlx_migrations`, say) has no deadline of its own.
+    ///
+    /// Cancel-safe: when this future is dropped, or the checks fail or time
+    /// out, the checked connection is closed instead of returned to the
+    /// pool, so closing the pool does not wait for a query still running.
+    /// The pool is not closed on a refusal; [`connect_runtime`] closes it.
+    pub async fn check(&self) -> Result<StartReport, StartError> {
+        tokio::time::timeout(self.deadline, self.check_once())
+            .await
+            .map_err(|_| StartError::Timeout(self.deadline))?
+    }
+
+    async fn check_once(&self) -> Result<StartReport, StartError> {
+        let mut guard = CloseUnlessKept {
+            conn: self.pool.acquire().await.map_err(StartError::Connect)?,
+            kept: false,
+        };
+        let report = check_session(&mut guard.conn, &self.pinned).await?;
+        guard.kept = true;
+        Ok(report)
+    }
+}
+
+/// A pool connection that is closed when dropped, unless `kept` is set: a
+/// connection dropped in the middle of a query would otherwise be returned
+/// to the pool, which pings it and so waits for that query to end.
+struct CloseUnlessKept {
+    conn: PoolConnection<Postgres>,
+    kept: bool,
+}
+
+impl Drop for CloseUnlessKept {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.conn.close_on_drop();
         }
     }
 }
 
-/// The start checks on one connection of `pool`, whose schema is `pinned`.
-async fn check_start(
-    pool: &PgPool,
-    pinned: &OnceLock<Option<String>>,
+/// The start checks on `conn`, a connection of the pool whose session is
+/// `pinned`, in one transaction that is rolled back.
+async fn check_session(
+    conn: &mut PgConnection,
+    pinned: &OnceLock<Session>,
 ) -> Result<StartReport, StartError> {
-    let mut conn = pool.acquire().await.map_err(StartError::Connect)?;
-    check_schema(&mut conn).await.map_err(StartError::Schema)?;
-    let report = check_role(&mut conn, RoleSubject::CurrentUser)
-        .await
-        .map_err(StartError::Role)?;
-    let found = current_schema(&mut conn)
-        .await
-        .map_err(StartError::Database)?;
-    pin_schema(pinned, found.clone()).map_err(StartError::SchemaMoved)?;
-    let schema = found.ok_or(StartError::NoSchema)?;
+    // Set by the hook when it opened `conn` or an earlier connection.
+    let schema = pinned
+        .get()
+        .and_then(|session| session.schema_shown.clone());
+    let mut tx = conn.begin().await.map_err(StartError::Database)?;
+    if let Err(error) = check_schema(&mut tx).await {
+        return Err(StartError::Schema { schema, error });
+    }
+    let report = match check_role(&mut tx, RoleSubject::CurrentUser).await {
+        Ok(report) => report,
+        Err(error) => return Err(StartError::Role { schema, error }),
+    };
+    let found = read_session(&mut tx).await.map_err(StartError::Database)?;
+    let checked = pin_session(pinned, found)
+        .map_err(StartError::SessionMoved)?
+        .schema_shown
+        .clone();
+    tx.rollback().await.map_err(StartError::Database)?;
     Ok(StartReport {
-        schema,
+        schema: checked.ok_or(StartError::NoSchema)?,
         notices: report.notices,
     })
+}
+
+/// Opens the server's runtime pool and runs R8's start checks before it is
+/// used ([`open_runtime`], then [`RuntimePool::check`]). Returns the pool
+/// and what the checks accepted; on a refusal the pool is closed.
+///
+/// Unlike [`connect`](super::connect), which `migrate` uses, this pool is
+/// for the runtime role only. The server runs the two steps itself, so
+/// that a stop signal can interrupt either.
+pub async fn connect_runtime(config: &DatabaseConfig) -> Result<(PgPool, StartReport), StartError> {
+    let runtime = open_runtime(config).await?;
+    match runtime.check().await {
+        Ok(report) => Ok((runtime.into_pool(), report)),
+        Err(err) => {
+            runtime.pool.close().await;
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1737,17 +1954,36 @@ mod tests {
         }
     }
 
-    /// The first schema seen is pinned; a later one must equal it, `None`
-    /// (no schema) included.
+    fn session(schema: Option<&str>, user: &str, replication_role: &str) -> Session {
+        let quote = |name: &str| {
+            if name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                name.to_owned()
+            } else {
+                format!("\"{name}\"")
+            }
+        };
+        Session {
+            schema: schema.map(str::to_owned),
+            schema_shown: schema.map(quote),
+            user: user.to_owned(),
+            user_shown: quote(user),
+            replication_role: replication_role.to_owned(),
+        }
+    }
+
+    /// The first session seen is pinned, whatever its replication role (the
+    /// role check refuses that one); a later one must have the same schema
+    /// (`None`, no schema, included) and role, and `origin`.
     #[test]
-    fn the_first_schema_is_pinned_and_a_different_one_refused() {
+    fn the_first_session_is_pinned_and_a_different_one_refused() {
         let pinned = OnceLock::new();
-        assert_eq!(pin_schema(&pinned, Some("public".into())), Ok(()));
-        assert_eq!(pin_schema(&pinned, Some("public".into())), Ok(()));
-        let moved = pin_schema(&pinned, Some("\"Other\"".into())).unwrap_err();
+        let public = session(Some("public"), "login", "origin");
+        assert_eq!(pin_session(&pinned, public.clone()), Ok(&public));
+        assert_eq!(pin_session(&pinned, public.clone()), Ok(&public));
+        let moved = pin_session(&pinned, session(Some("Other"), "login", "origin")).unwrap_err();
         assert_eq!(
             moved,
-            SchemaMoved {
+            SessionMoved::Schema {
                 expected: Some("public".into()),
                 found: Some("\"Other\"".into()),
             }
@@ -1759,16 +1995,53 @@ mod tests {
              search_path, then restart the server"
         );
         assert_eq!(
-            pin_schema(&pinned, None),
-            Err(SchemaMoved {
+            pin_session(&pinned, session(None, "login", "origin")),
+            Err(SessionMoved::Schema {
                 expected: Some("public".into()),
                 found: None,
             })
         );
-        assert_eq!(pinned.get(), Some(&Some("public".to_owned())));
+        let moved = pin_session(&pinned, session(Some("public"), "Other", "origin")).unwrap_err();
+        assert_eq!(
+            moved,
+            SessionMoved::User {
+                expected: "login".into(),
+                found: "\"Other\"".into(),
+            }
+        );
+        assert!(
+            moved.to_string().starts_with(
+                "a database connection runs as role \"Other\", not role login, the role the \
+                 start checks checked;"
+            ),
+            "{moved}"
+        );
+        let moved = pin_session(&pinned, session(Some("public"), "login", "replica")).unwrap_err();
+        assert_eq!(
+            moved,
+            SessionMoved::ReplicationRole {
+                found: "replica".into()
+            }
+        );
+        assert!(
+            moved
+                .to_string()
+                .starts_with("a database connection runs with session_replication_role = replica,"),
+            "{moved}"
+        );
+        assert_eq!(pinned.get(), Some(&public));
+
+        // Only the unquoted names are compared: the same schema and role
+        // quoted otherwise (`quote_all_identifiers`) are accepted.
+        let mut quoted = public.clone();
+        quoted.schema_shown = Some("\"public\"".into());
+        quoted.user_shown = "\"login\"".into();
+        assert_eq!(pin_session(&pinned, quoted), Ok(&public));
+
         let none = OnceLock::new();
-        assert_eq!(pin_schema(&none, None), Ok(()));
-        let moved = pin_schema(&none, Some("public".into())).unwrap_err();
+        let unset = session(None, "login", "replica");
+        assert_eq!(pin_session(&none, unset.clone()), Ok(&unset));
+        let moved = pin_session(&none, public).unwrap_err();
         assert!(
             moved
                 .to_string()
@@ -1778,24 +2051,44 @@ mod tests {
     }
 
     #[test]
-    fn start_errors_carry_the_check_messages() {
-        let schema =
-            StartError::Schema(SchemaCheckError::Mismatch(vec![SchemaProblem::NotApplied(
-                1,
-            )]));
+    fn start_errors_carry_the_check_messages_and_the_checked_schema() {
+        let schema = StartError::Schema {
+            schema: Some("elsewhere".into()),
+            error: SchemaCheckError::Mismatch(vec![SchemaProblem::NotApplied(1)]),
+        };
         assert_eq!(
             schema.to_string(),
             "the database schema does not match this binary: migration 1 is not applied: \
-             run `skyoauth-service migrate`"
+             run `skyoauth-service migrate` (checked in schema elsewhere, the current schema \
+             of the sessions of SKYOAUTH_DATABASE_URL; if migrate ran on another schema, fix \
+             the login's search_path instead)"
         );
-        let role = StartError::Role(RoleCheckError::Violations(vec![RoleViolation::Superuser {
-            role: "r".into(),
-            through: "r".into(),
-        }]));
+        let role = StartError::Role {
+            schema: None,
+            error: RoleCheckError::Violations(vec![RoleViolation::Superuser {
+                role: "r".into(),
+                through: "r".into(),
+            }]),
+        };
         assert_eq!(
             role.to_string(),
             "the role check refuses the role: role r is a superuser; use a role that is not \
-             one and is not a member of one"
+             one and is not a member of one (the sessions of SKYOAUTH_DATABASE_URL select no \
+             schema; fix the login's search_path)"
+        );
+        let connect = StartError::Connect(sqlx::Error::PoolTimedOut);
+        assert!(
+            connect
+                .to_string()
+                .starts_with("cannot connect to the database of SKYOAUTH_DATABASE_URL: "),
+            "{connect}"
+        );
+        assert_eq!(
+            StartError::Timeout(Duration::from_secs(7)).to_string(),
+            "the start checks did not finish within 7 s \
+             (SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS); a lock on a table they read, such as \
+             one that a running migrate holds, makes them wait: start the server again once \
+             it is released"
         );
     }
 }

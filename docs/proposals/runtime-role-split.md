@@ -1,13 +1,13 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 3 and 5
-of the rollout (section 6) are implemented; PRs 2b and 4 are not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b, 3 and
+5 of the rollout (section 6) are implemented; PR 4 is not.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
-differs from the plan, is under "PR 1 as implemented", "PR 3 as
-implemented" and "PR 5 as implemented" in section 6. Each choice is labelled
+differs from the plan, is under "PR 1 as implemented", "PR 2b as built",
+"PR 3 as implemented" and "PR 5 as implemented" in section 6. Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -152,6 +152,10 @@ ruled them together, as recommended (2026-11-27, relayed by the lead).
   Lead pick: T10.1's "documented as still read" covers the two-URL case in
   the root README. Ruled by the user, 2026-11-27, as recommended (it amends
   T10.1's accepted behaviour): refuse `PGHOSTADDR` when both URLs are set.
+  `migrate` refuses it (PR 1). The server does not (PR 5, after review):
+  it reads only the runtime URL, so in the server's process one
+  `PGHOSTADDR` can redirect only that connection, and the refusal would
+  protect nothing.
 - **R5 (lead pick): same-role detection is by privilege, not by URL.** Two
   URLs can name different login roles that share ownership through
   membership, and one role can be reached through two URLs, so comparing
@@ -434,14 +438,18 @@ root and migrations READMEs; the test session owns `service/tests/*`,
   `create_login_role` (`service/tests/common/mod.rs:128`,
   `tests/src/pg.rs:187`).
 - **The harness.** Both harnesses (kept in step, as `tests/src/pg.rs:53-58`
-  requires) apply the grants file when they build the template, to a
-  cluster-wide `NOLOGIN` group role of the harness's own name, created if
-  absent under the template advisory lock (`TEMPLATE_LOCK_KEY`,
-  `tests/src/pg.rs`; the review saw 2 of 30 concurrent unlocked creates
-  fail with `23505`); the template digest covers the grants file.
-  `TestDb::runtime_pool()` returns a pool of a fresh, inheriting login role
-  that is a member of it. That needs `CREATEROLE` for every database test,
-  which CI's superuser has; the root `README.md` test-role table says so.
+  requires) give each test database its own runtime role,
+  `<database>_runtime`, `NOLOGIN`: `TestDb::runtime_role()` creates it on
+  first use, runs `check_runtime_role` and `apply_runtime_privileges` (as
+  `migrate` does) on that database, and the role is dropped after the
+  database. The template holds no runtime grants. (The first plan, one
+  cluster-wide group role granted in the template, with the template
+  digest covering the grants file, fails R8: the role holds privileges in
+  every copy, so `check_role` refuses it with `OtherDatabase`; "PR 2b as
+  built".) `TestDb::runtime_pool()` returns a pool of a fresh, inheriting
+  login role that is a member of it. That needs `CREATEROLE` for the tests
+  that use it, which CI's superuser has; the root `README.md` test-role
+  table says so.
 - **Tests the PRs commit to:**
   - completeness: every table of the schema is classified in the grants
     file (a table a later migration adds without an entry fails);
@@ -485,19 +493,21 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        (#235) run as the runtime role, with the guards, not a missing
        privilege, refusing an enabled and an impersonation grant.
      - **PR 2b**, right after PR 2a and before PR 4: the harness change
-       above (both harnesses apply the grants file to the cluster-wide
-       `NOLOGIN` role under `TEMPLATE_LOCK_KEY`, and the template digest
-       covers the grants file); `TestDb::runtime_pool()`; the root README
-       test-role table for it; each writer of section 4 run once as the
-       runtime role, which catches an entry of the grants file that loses
-       an `UPDATE` column a writer needs (PR 2a's tests take their
-       expectation from the same table, so such an entry passes them: the
-       review's J01 and J06); the temporary-table shadow tests rerun as
-       the runtime role; and a catalog check that no function of the
-       schema is `SECURITY DEFINER`.
+       above (both harnesses give each test database its own `NOLOGIN`
+       runtime role, `<database>_runtime`, with the grants file applied to
+       it in that database only; the template holds no runtime grants);
+       `TestDb::runtime_pool()`; the root README test-role table for it;
+       each writer of section 4 run once as the runtime role, which
+       catches an entry of the grants file that loses an `UPDATE` column a
+       writer needs (PR 2a's tests take their expectation from the same
+       table, so such an entry passes them: the review's J01 and J06); the
+       temporary-table shadow tests rerun as the runtime role; and a
+       catalog check that no function of the current schema is
+       `SECURITY DEFINER`.
        Tracked from the review of PR 2a: J04, an entry that gains an
        `UPDATE` column no writer needs (`actor_principal_kind` on
-       `service_grant`), passes PR 2a's tests for the same reason.
+       `service_grant`), passes PR 2a's tests for the same reason; PR 2b
+       adds a test that kills it (see "PR 2b as built").
   3. **coding (implemented; see "PR 3 as implemented"):** R8's checks as a
      library function, not wired to the server, with unit and database
      tests. The grants file's verify block (step 4) is removed: R2 step 4
@@ -563,6 +573,114 @@ The tests of PR 2 that need a runtime role are not part of it; it adds the
 completeness test (an ignored database unit test that needs only
 `CREATEDB`), the config unit tests, and the `cli.rs` and `redaction.rs`
 tests without a database.
+
+**PR 2b as built.** Test and harness code only; no production code,
+migration or grants file change (the one change under `service/src` is a
+unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
+
+- *The harnesses* (`tests/src/pg.rs`, `service/tests/common/mod.rs`,
+  kept in step) differ from the plan above: the runtime role is one per
+  test database, not one cluster-wide group role. `TestDb::runtime_role()`
+  creates `<database>_runtime`, `NOLOGIN`, on first use, applies the grants
+  file to it in that database with `check_runtime_role` and
+  `apply_runtime_privileges` (as `migrate` does), and the role is dropped
+  after the database; `TestDb::runtime_pool()` returns a pool of a fresh
+  login that inherits it. The template holds no runtime grants and its
+  name does not cover the grants file. A shared group role failed R8
+  (#247): granted in the template, it holds privileges in every copy, so
+  `check_role` refuses it, and every login that inherits it, with
+  `OtherDatabase` in the copies, their sibling databases and a rebuilt
+  template. With one role per database, R8's `check_role` (#247's
+  `start_checks.rs`, run on a scratch checkout of #247 with these
+  harnesses) accepts each copy's role by name and each runtime login as
+  `CurrentUser`, in two sibling copies and after the template was dropped
+  and rebuilt, and still refuses a control role that holds a privilege in
+  a sibling (`OtherDatabase`); the runtime-role tests pass there with
+  #247's role check inside the grants transaction. The root `README.md`
+  test-role table lists the tests that need `CREATEROLE` for it.
+- *Each writer of section 4 once as the runtime role*, one test per
+  writer family, named `*_runtime_role`: `admin_workload.rs` (its 20
+  writes), `admin_service_grant.rs` (its 15), `admin_egress.rs`,
+  `source_approval.rs` (direct, gated, approve, cancel, reject, and a
+  restoration), `keyset_approval.rs` (the keyset and version writers, gated
+  and not), `operation_approval.rs` (the toggle: approve, reject, cancel,
+  single-actor), `registry_bootstrap.rs`, `registry_operator.rs` (role
+  binding updates, credential revocation, identity disable, the operator
+  lookup's locks), `registry_assertion.rs` (consumption, and `SELECT` on
+  `consumed_assertion` refused) and `registry_trust.rs` (the tests-only
+  binding writers and the grant list writers, the binding removal and a
+  grant insert inside `REPEATABLE READ`, so that F5's lock-only
+  `UPDATE (grant_id)` is needed).
+- *The temporary-table shadow tests rerun as the runtime role*:
+  `audit_chain_guards_ignore_the_runtime_roles_search_path` and
+  `update_guards_ignore_a_temporary_jsonb_type_of_the_runtime_role`
+  (`schema_foundation.rs`) and
+  `grant_binding_check_ignores_the_runtime_roles_search_path`
+  (`schema_trust_binding_grant.rs`), sharing the bodies of the ad-hoc
+  role tests. The `jsonb` rerun differs: the runtime role holds no
+  `UPDATE` on `secret_namespace`, so that update fails with `42501` before
+  any guard; the permitted updates apply and an update without a revision
+  bump is refused by the guards (`SK001`).
+- *Catalog checks* (`runtime_privileges.rs`):
+  `no_function_of_the_schema_is_security_definer`, and
+  `the_harness_runtime_login_holds_exactly_the_grants_file` (also: the
+  role is the database's own and reaches no other database); in the
+  scenarios, `harness::pg_runtime_role` (each sibling copy's role reaches
+  only its own database and no template, a fresh copy has no ACL entry
+  that names a role but the owner, a second grants step changes nothing,
+  the role is dropped with its database, and the runtime login inherits
+  it and is named by no ACL entry anywhere in the cluster). "Names a
+  role" covers the application schema (`current_schema()`: the schema, its
+  tables, columns, sequences, functions and types, and default privileges)
+  and the current database's own `CONNECT` and `TEMP`. It is read from
+  `pg_shdepend` (`deptype` `a`, one row for each object and role an ACL
+  names) joined with the ACL columns of the catalogs that hold one, read
+  for that schema and that database, so a predefined role, which is pinned
+  and has no `pg_shdepend` row, is found there too; a test creates a
+  login and a predefined grantee of each kind and, with the old scan,
+  misses four of eight. The ACL of the template the test's database was
+  copied from is read directly, because PostgreSQL does not copy it into a
+  clone and its dependency row has no database; the templates the cluster
+  retains for other roles and migration sets are not read. Known limit: the `SECURITY DEFINER` check reads the functions of
+  the current schema only; a function in another schema is not seen (R5
+  covers the schema the migrations create).
+- *J04*: `the_runtime_role_updates_only_columns_a_writer_sets`
+  (`admin_service_grant.rs`) revokes each granted `UPDATE` column of
+  `service_identity` and `service_grant` from the group in turn, runs that
+  table's update writer as the runtime role, and requires `42501`; and
+  requires the granted list to be the writer's. It kills J04. The other
+  tables are covered by a pin: the grants file's privilege table is the
+  only source that R8's role check (step 4) and the runtime-role tests
+  compare the database with, so an entry that gained a column passed them all (the
+  review of PR 2b reproduced this with `recovery_state.bootstrap_closed`
+  and `admin_role_binding.role`, among other tables).
+  `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
+  in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
+  columns for all 28 tables, written out in the test, and compares each
+  entry with them; widening an entry now takes a second edit. The two
+  gains above and a column on an `UPDATE`-less table fail it.
+- *Mutants*, each applied alone to the grants file and run against the
+  PR 2b tests (as a superuser, PostgreSQL 16.15): of 145 one-step
+  narrowings (each `UPDATE` column removed, each `SELECT`, `INSERT` and
+  `DELETE` turned off), 141 fail a test, among them every `UPDATE` column
+  of the J01 and J06 kind and F5's lock-only `grant_id` (failed only by
+  the `REPEATABLE READ` steps of `registry_trust.rs`). Four survive, as
+  expected: `UPDATE` on `single_actor_mode`, `audit_sink_config_digest` and
+  `audit_sink_validated_at` of `instance_security_policy`, granted for
+  F2's mirror, which has no writer yet; and `SELECT` on
+  `_sqlx_migrations`, granted for R8, which nothing reads yet. J04 and the
+  same mutant on `service_identity` fail the knockout test; a function of
+  a migration switched to `SECURITY DEFINER` fails the catalog check; the
+  service harness without its grants step fails each runtime-role test
+  run against it. The sweep ran with the first, cluster-wide group role;
+  the switch to one role per database changes the role's name, not what it
+  holds in the test's database, and the J04 mutant, the harness mutant and
+  a sample of the sweep were rerun with it, with the same results.
+- *Remaining.* PR 3 (R8's checks as a library function) and PR 4 (R8's
+  negatives, and R13) can use `runtime_pool` for their runtime role. The
+  writers that do not exist yet (F2's mirror, `principal_binding` and
+  `consumed_assertion` deletes) add their runtime-role test with their
+  grant.
 
 **PR 3 as implemented.** R8's checks are
 `service/src/persistence/start_checks.rs`: `check_schema(conn)` and
@@ -660,72 +778,123 @@ Residual risks, and conditions for PR 5:
   a role per database, or a harness that runs the role check only where
   the role is used alone.
 
-**PR 5 as implemented.** `serve()` (`service/src/main.rs`) logs the R7
-WARN first, then reads `DatabaseConfig::from_env()` (`SKYOAUTH_DATABASE_URL`,
-purpose `runtime`, R4's errors, `Debug` and strict TLS) and opens the
-runtime pool with `persistence::connect_runtime`
+**PR 5 as implemented.** `serve()` (`service/src/main.rs`) installs its
+signal handlers first (SIGTERM and SIGINT, both registered before
+anything else runs), logs the R7 WARN, reads `DatabaseConfig::from_env()`
+(`SKYOAUTH_DATABASE_URL`, purpose `runtime`, R4's errors, `Debug` and
+strict TLS) and opens the runtime pool with `persistence::open_runtime`
 (`service/src/persistence/start_checks.rs`), a constructor of its own:
-`persistence::connect`, which `migrate` uses, is unchanged. On one
-connection of the pool `connect_runtime` runs `check_schema`, then
-`check_role` with `RoleSubject::CurrentUser`, and returns the pool with a
-`StartReport`: the checked schema (`current_schema()` of the checked
-connection, quoted as an identifier where needed) and the role check's
-`notices`. The server logs each notice as a WARN line and the schema in
-its `start checks passed` line, then installs its signal handlers, binds,
-serves with the pool open (the app takes no state yet) and closes the pool
-after the graceful shutdown. A missing or invalid runtime URL, a failed
-connection and either check's refusal are errors: `serve` returns `Err`,
-`main` logs it (`the server refuses to start: …` for the connection and
-the checks, with the checks' messages, which carry identifiers only) and
-exits 1, before the listener is bound. R4a: `DatabaseConfig::from_env`
-refuses `PGHOSTADDR` with `AmbientHostaddrWithTwoUrls` when
-`SKYOAUTH_DATABASE_MIGRATE_URL` is set and nonempty as well, the condition
-`MigrateConfig` refuses (one shared helper); a missing runtime URL is
-reported first. The usage text and the root README say that the server
-needs the runtime URL and refuses to start on a failed check.
+`persistence::connect`, which `migrate` uses, is unchanged. It then runs
+`RuntimePool::check`: on one connection of the pool, in one transaction
+that is rolled back (the role check's own transaction becomes a savepoint
+in it, so a pooler in transaction mode cannot split the checks across
+server connections), `check_schema`, then `check_role` with
+`RoleSubject::CurrentUser`. It returns a `StartReport`: the checked
+schema (`current_schema()`, quoted as an identifier where needed, for
+display) and the role check's `notices`. The server logs each notice as
+a WARN line and the schema in its `start checks passed` line, then binds,
+serves with the pool open (the app takes no state yet) and closes the
+pool after the graceful shutdown. A missing or invalid runtime URL, a
+failed connection (`cannot connect to the database of
+SKYOAUTH_DATABASE_URL: …`) and either check's refusal are errors: `serve`
+returns `Err`, `main` logs it (`the server refuses to start: …` for the
+connection and the checks, with the checks' messages, which carry
+identifiers only, and for a check the schema it checked, since a
+`search_path` that selects another schema than `migrate` ran on is not
+fixed by running `migrate`) and exits 1, before the listener is bound.
+`persistence::connect_runtime` runs both steps for callers that need no
+signal handling (the tests).
 
-The checked schema is kept by an after-connect hook of the runtime pool,
-not by pinning `search_path`: the hook reads `current_schema()` of every
-new connection; the first connection's value (the one `connect` opens to
-verify the pool) is pinned, and a later connection that selects another
-schema, or none, is refused (sqlx closes it and logs `error returned from
-after_connect` with a message naming both schemas; the acquire that needed
-it times out). The checks run on a connection of the pool, so on the
-pinned schema, and `connect_runtime` reads `current_schema()` again after
-them and refuses to start when it moved. The hook sets nothing: through a
-pooler in transaction mode, which R7 allows for the runtime URL, a
-session-level `SET search_path` would apply to whichever server
+Both start steps race the stop signal: a SIGTERM or SIGINT while the
+server connects or runs the checks makes it close its pool and exit 0
+without binding. Before review the handlers were installed after the
+checks, so a signal during the start was fatal, or lost when the server
+runs as PID 1 (which has no default action for SIGTERM), and the checks
+had no deadline: a check waiting on a lock (a `migrate` holding
+`_sqlx_migrations`) waited for it. The whole check must now finish
+within the configured acquire timeout
+(`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`), else the start is refused
+(`the start checks did not finish within N s …`). The checked connection
+is closed, not returned to the pool, when the check fails, times out or
+is interrupted, so closing the pool does not wait for a query still
+running.
+
+The checked session is kept by an after-connect hook of the runtime pool,
+not by pinning `search_path`: the hook reads `current_schema()`,
+`current_user` and `session_replication_role` of every new connection.
+The first connection's values (those of the connection `open_runtime`
+opens to verify the pool, which the checks then check) are pinned, and a
+later connection is refused when its schema or its role differs, compared
+on the unquoted names (`quote_ident` depends on `quote_all_identifiers`,
+which a role setting can change per session), or when its
+`session_replication_role` is not `origin` (sqlx closes it and logs
+`error returned from after_connect` with a message naming the
+difference; the acquire that needed it times out). The first connection
+is not refused for its `session_replication_role`: the role check refuses
+it with a message that names the setting. At the end of the check
+transaction the session is read again and must still be the pinned one
+(kept after review: the hook reads it at connect time, before the checks,
+so only this read catches a change during them, such as a schema created
+ahead of the checked one in the `search_path`). The hook sets nothing:
+through a pooler in transaction mode, which R7 allows for the runtime
+URL, a session-level `SET search_path` would apply to whichever server
 connection ran it and could leak to the pooler's other clients, while the
-assertion only reads. What it does not cover: a connection already open
-whose `search_path` resolves differently later (a schema created ahead of
-the checked one in the role's `search_path`, such as one named after the
-login), since `current_schema()` is checked once per connection; and,
-behind a transaction-mode pooler, the server connection a later
-transaction lands on (all of them share the role's and the database's
-stored settings).
+assertion only reads.
+
+What it does not cover: the checks run once, at start, and the hook once
+per new connection. A connection already open whose `search_path`
+resolves differently later (a schema created ahead of the checked one,
+such as one named after the login) keeps its schema; behind a
+transaction-mode pooler, the server connection a later transaction lands
+on is not the one the hook read (all of them share the role's and the
+database's stored settings). A later `ALTER ROLE`, `ALTER DATABASE` or
+`ALTER SYSTEM`, a grant or revoke after the checks, or a failover to
+another server reaches the pool's recycled and new connections unchecked,
+except for what the hook compares (schema, role, `session_replication_role`):
+the server is not re-checked until it restarts.
+
+After a hook refusal the server keeps running: the refused connection is
+logged, the acquire that needed it times out, and `/healthz` still answers
+200. That is acceptable while the app takes no state and no route uses
+the pool; the slice that gives the app state from the pool must fail
+closed on such a refusal or reflect it in its readiness.
 
 Tests (`service/tests/serve_start.rs`, with helpers in
-`service/tests/runtime_server/mod.rs`): the happy start (a database
-migrated by `migrate` with the migrate URL and a runtime role of its own,
-the server logged in as an inheriting member: no WARN, `schema=public`,
-`/healthz` answers, a session of the login is open while serving, SIGTERM
-exits 0); a login whose sessions start as the runtime role (`ALTER ROLE
-login NOINHERIT … SET role`), which starts only because the check is of
-the session (`CurrentUser`), not of the login by name; the refusals, each
-exit code 1 with no `listening` line (an unmigrated schema, with the
-schema check's message; the owner of the tables, migrated with
-`SKYOAUTH_DATABASE_URL` alone, refused by the role check as an owner with
-`CREATE` on the schema; a missing or empty `SKYOAUTH_DATABASE_URL`; an
-invalid one, printing none of it; `PGHOSTADDR` with both URLs; a refused
-connection); and the hook (a connection opened after `ALTER ROLE … SET
-search_path` puts another schema first is refused while the open one
-keeps working, and a new pool refuses to start on that schema). Each
-test creates a runtime role of its own database, as the last residual
-risk above requires. The server tests of `cli.rs` and `shutdown.rs` were adapted: the R7 WARN test
-now runs the server without a database and expects the WARN, then exit
-1 on the missing runtime URL; the SIGTERM test starts the server on a
-migrated database as a runtime login, so it is a database test
-(`#[ignore]`, `CREATEROLE`).
+`service/tests/runtime_server/mod.rs`, which use the test harness's
+`TestDb::runtime_role`, `runtime_login` and `create_login_role` of PR 2b):
+the happy start (a migrated database whose runtime role holds the grants
+file's privileges, the server logged in as an inheriting member: no WARN,
+`schema=public`, `/healthz` answers, a session of the login is open while
+serving, SIGTERM exits 0); a login whose sessions start as the runtime
+role (`ALTER ROLE login NOINHERIT … SET role`), which starts only because
+the check is of the session (`CurrentUser`), not of the login by name;
+a WARN line for a role-check notice (an extra `SELECT` granted to the
+runtime role); the refusals, each exit code 1 with no `listening` line
+(an unmigrated schema, with the schema check's message and the checked
+schema; the owner of the tables, migrated with `SKYOAUTH_DATABASE_URL`
+alone, refused by the role check as an owner with `CREATE` on the schema;
+a missing or empty `SKYOAUTH_DATABASE_URL`; an invalid one, printing none
+of it; a refused connection, naming the variable and printing neither the
+URL nor its password); `PGHOSTADDR` with both URLs, which the server does
+not refuse; a SIGTERM while the server connects to a listener that never
+answers (no database needed: exit 0, no `listening` line); with an
+`ACCESS EXCLUSIVE` lock held on `_sqlx_migrations`, a SIGTERM during the
+checks (exit 0 within seconds, no `listening` line,
+and the waiting query inside the check transaction, read from
+`pg_locks`) and the checks' timeout; and the hook (a connection opened
+after `ALTER ROLE … SET search_path` puts another schema first is refused
+while the open one keeps working, and a new pool refuses to start on that
+schema, naming it; one after `SET quote_all_identifiers = on` is
+accepted; one after `SET role` to the runtime role, or `SET
+session_replication_role = replica`, is refused). Each test creates a
+runtime role of its own database, as the last residual risk above
+requires. The server tests of `cli.rs` and `shutdown.rs` were adapted:
+the R7 WARN test now runs the server without a database, with a
+deadline, and expects the WARN, then exit 1 on the missing runtime URL;
+the SIGTERM test starts the server on a migrated database as a runtime
+login, so it is a database test (`#[ignore]`, `CREATEROLE`). No test
+starts the server as PID 1: the signal test shows that a signal during
+the checks is handled, not that it would otherwise be lost.
 
 ## Neighbouring note: S6 trust-anchor enforcement
 
@@ -820,6 +989,8 @@ migrates (R7), does not add row-level security, does not move the S8 mirror
   variable, `Debug` gains `purpose`.
 - **R4a:** the two-URL case documented (lead pick); refuse `PGHOSTADDR`
   when both URLs are set (ruled by the user, 2026-11-27, as recommended).
+  `migrate` refuses it; the server, which reads only the runtime URL, does
+  not (PR 5; see R4a in section 2).
 - **R5 (lead pick):** same-role detection by privilege in the database.
 - **R6 (ruled by the user, 2026-11-27, as recommended):** recommended: no development opt-out; if
   one is wanted, owner only, never superuser or `CREATEROLE`, an
