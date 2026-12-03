@@ -245,8 +245,8 @@ T00.8–T00.17 and Gate M0):
   `instance_id` (IR-057), actor the reserved `deployment_operator` and
   `new_revision` the new `RecoveryState` revision, 1. The event also
   records the `InstanceSecurityPolicy` row when bootstrap inserts it, so
-  bootstrap does not write `instance_security_policy.create`, which stays
-  in the action table for a later startup path (IR-059). A distinct
+  bootstrap does not write `instance_security_policy.create`, which the
+  startup policy mirror writes when it creates the row (IR-059). A distinct
   bootstrap action name may replace `recovery_state.create` later
   without changing the hash of any stored event. Bootstrap writes no
   `AdministrativeOperation` row (inferred).
@@ -654,8 +654,8 @@ The instance security policy is one `InstanceSecurityPolicy` row per instance
   `recovery_state.create` with the `instance_id` as `object_id`, also when
   it inserts the `InstanceSecurityPolicy` row (the section 5.2 pick, which
   supersedes the earlier pair of a policy and a recovery state event), and
-  `instance_security_policy.create` stays in the table for a later startup
-  path; a recovery
+  `instance_security_policy.create` is written by the startup policy mirror
+  when it creates the row; a recovery
   key rotation is `recovery_state.rotate_key`, the break-glass operator
   restoration writes `admin_identity.restore` and then
   `recovery_state.rotate_key` (section 5.2), and the issue of its
