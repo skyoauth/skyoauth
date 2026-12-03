@@ -1,0 +1,1264 @@
+//! Redaction at the source for the demo journeys
+//! (docs/proposals/demo-walkthroughs.md §2, part 2): a helper module of the
+//! `pg` target, not a scenario (no name matching `a\d\d_`).
+//!
+//! The runner ([`super::runner`]) never writes a transcript before
+//! [`check`] passes it, and a journey shows a token or a cookie only
+//! through [`token`], as its type, audience and scope with the value
+//! replaced. Private keys and signatures are never passed to the
+//! transcript at all; a journey that handles one registers it here
+//! ([`Secrets::add`]) so that a slip is caught.
+//!
+//! # The vocabulary: the checker's own rules, mirrored once
+//!
+//! The rules are those of `scripts/demo/transcript.mjs`, the checker CI
+//! runs over every committed transcript (`demo-transcripts` in `ci.yml`).
+//! The `pg` target cannot run them there: the `scenarios-pg` job sets up
+//! no Node before its tests, and a test that needed Node would either fail
+//! without it or skip, and a skip is ruled out (layout §1.2). So they are
+//! written here a second time, in Rust, with no regex engine (the package
+//! adds no dependency), and [`the_mirror_pins_the_checker_rules`] pins the
+//! JavaScript declarations they were written from (FNV-1a digests of
+//! their source text, read from the checker at test time): a change to
+//! one fails the test until this mirror is reviewed and its pin updated.
+//! What is mirrored, by the checker's names:
+//!
+//! - `SECRET_RULES` ([`secret_shapes`]): `PEM block`, `JWT-shaped
+//!   string`, `Bearer credential` (`hasBearerCredential`: an
+//!   `Authorization` field whose Bearer value is not exactly `<redacted>`,
+//!   and a Bearer token elsewhere), `hex run of 96 or more digits
+//!   (signature-sized)` and `base64url run of 86 or more characters
+//!   (signature-sized)` (`hasLongBase64url`);
+//! - `TIMESTAMP_RULES` ([`timestamp_shapes`], per line): a date with a
+//!   time, an HTTP date, a time of day with seconds, a Unix time
+//!   (`hasUnixTime`);
+//! - the joined forms of `validateTranscript` ([`check`]): each record,
+//!   each multi-line record with its line feeds removed and replaced by
+//!   spaces, each pair of adjacent records and each run of three or more
+//!   `output` and `note` records, joined directly and with spaces;
+//! - the secret values (`secretVariants`, `pemVariants`, `SECRET_KEYS`,
+//!   `MIN_SECRET_LENGTH`): each value as given and JSON-escaped, a hex
+//!   value also in upper and lower case, base64 and base64url, and each
+//!   PEM block's body lines, joined body and DER bytes (hex in either case
+//!   and base64url); the values are every string under a `seed`,
+//!   `private_key`, `secret` or `password` key of every committed
+//!   `*.test-key.json` (what CI passes as `--secret-file`), plus the
+//!   values a journey registers.
+//!
+//! Not mirrored, because a transcript of this runner cannot hold what they
+//! are about: the character class (the emitter allows printable ASCII and
+//! line feeds only, so the Unicode blanks of `BLANK_CHARS` cannot occur
+//! either and are left out), the allow marker (the emitter never writes
+//! one) and the printed form of a value (`printableName`: a value with a
+//! control character). Each journey also passes the checker itself in CI,
+//! through its golden file.
+//!
+//! # Machine-specific values
+//!
+//! On top of the checker's rules, [`Secrets::for_database`] refuses what
+//! would tie a transcript to the machine or the run: the value of
+//! `SKYOAUTH_IT_DATABASE_URL` (it holds a password), its user and password
+//! and its host and port, the test database's and its template's names,
+//! the package and workspace directories, the test binary's path, the
+//! current and temporary directories, the home directory, the host name,
+//! `SKYOAUTH_OPERATOR_BIN` and `SKYOAUTH_DEMO_OUT`. Like the checker's
+//! `--secret-env`, a value shorter than [`MIN_SECRET_LENGTH`] characters is
+//! not checked (it would match ordinary text): a process ID, a port alone,
+//! `/tmp` or `/root`. The two-run comparison and the golden comparison
+//! catch a value that changes between runs whatever its length.
+
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+use skyoauth_scenarios::pg::{IT_DATABASE_URL_VAR, TestDb};
+
+use super::runner::{Kind, Record};
+
+/// The shortest value checked (the checker's `MIN_SECRET_LENGTH`).
+pub(super) const MIN_SECRET_LENGTH: usize = 8;
+
+/// The one value a token, a cookie or an `Authorization` Bearer field may
+/// show (the checker's `REDACTED`).
+pub(super) const REDACTED: &str = "<redacted>";
+
+/// The keys whose string values are secrets in a `*.test-key.json` (the
+/// checker's `SECRET_KEYS`).
+const SECRET_KEYS: [&str; 4] = ["seed", "private_key", "secret", "password"];
+
+/// The checker's rule names, as its messages give them.
+pub(super) const PEM_BLOCK: &str = "PEM block";
+pub(super) const JWT: &str = "JWT-shaped string";
+pub(super) const BEARER: &str = "Bearer credential";
+pub(super) const HEX_RUN: &str = "hex run of 96 or more digits (signature-sized)";
+pub(super) const BASE64URL_RUN: &str = "base64url run of 86 or more characters (signature-sized)";
+pub(super) const DATE_TIME: &str = "timestamp-like value (date and time)";
+pub(super) const HTTP_DATE: &str = "timestamp-like value (HTTP date)";
+pub(super) const TIME_OF_DAY: &str = "timestamp-like value (time of day)";
+pub(super) const UNIX_TIME: &str = "timestamp-like value (Unix time)";
+
+/// A token or a cookie as a transcript shows it: its type, audience and
+/// scope, and [`REDACTED`] for its value. The value is registered in
+/// `secrets`, so it is refused anywhere else in the transcript.
+pub(super) fn token(
+    secrets: &mut Secrets,
+    kind: &str,
+    audience: &str,
+    scope: &str,
+    value: &str,
+) -> String {
+    secrets.add(kind, value);
+    format!("{kind}: audience {audience}, scope {scope}, value {REDACTED}")
+}
+
+/// The values a transcript must never hold, each with every form the
+/// checker looks for, under a label that never holds the value.
+pub(super) struct Secrets {
+    entries: Vec<(String, Vec<String>)>,
+}
+
+impl Secrets {
+    /// No value.
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// The values of every committed test key and the machine-specific
+    /// values of this run on `db` (the module docs).
+    pub(super) fn for_database(db: &TestDb) -> Self {
+        let mut secrets = Self::new();
+        secrets.add_test_keys();
+        let url = env::var(IT_DATABASE_URL_VAR).unwrap_or_default();
+        secrets.add_machine(IT_DATABASE_URL_VAR, &url);
+        if let Some((_, rest)) = url.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let (userinfo, host) = match authority.rsplit_once('@') {
+                Some((userinfo, host)) => (userinfo, host),
+                None => ("", authority),
+            };
+            secrets.add_machine("the database URL's user and password", userinfo);
+            secrets.add_machine("the database URL's host and port", host);
+            let hostname = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            secrets.add_machine("the database URL's host", hostname);
+        }
+        let runtime_role = db.runtime_role_name();
+        let database = runtime_role.strip_suffix("_runtime").unwrap_or_default();
+        secrets.add_machine("the test database's name", database);
+        secrets.add_machine("the template database's name", db.template());
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        secrets.add_path("the package directory", manifest);
+        if let Some(root) = manifest.parent() {
+            secrets.add_path("the workspace directory", root);
+        }
+        if let Ok(exe) = env::current_exe() {
+            secrets.add_path("the test binary's path", &exe);
+            if let Some(dir) = exe.parent() {
+                secrets.add_path("the test binary's directory", dir);
+            }
+        }
+        if let Ok(dir) = env::current_dir() {
+            secrets.add_path("the current directory", &dir);
+        }
+        secrets.add_path("the temporary directory", &env::temp_dir());
+        for name in [
+            "HOME",
+            "HOSTNAME",
+            "SKYOAUTH_OPERATOR_BIN",
+            super::runner::OUT_VAR,
+        ] {
+            if let Ok(value) = env::var(name) {
+                secrets.add_machine(name, &value);
+            }
+        }
+        if let Ok(hostname) = fs::read_to_string("/proc/sys/kernel/hostname") {
+            secrets.add_machine("the host name", hostname.trim());
+        }
+        secrets
+    }
+
+    /// `value` under `label`, with its variants; panics when it is shorter
+    /// than [`MIN_SECRET_LENGTH`], as the checker refuses one.
+    pub(super) fn add(&mut self, label: &str, value: &str) {
+        assert!(
+            value.len() >= MIN_SECRET_LENGTH,
+            "{label}: a secret value is at least {MIN_SECRET_LENGTH} characters"
+        );
+        self.entries.push((label.to_owned(), variants(value)));
+    }
+
+    /// A machine-specific `value`: checked only when it has at least
+    /// [`MIN_SECRET_LENGTH`] characters (the module docs).
+    fn add_machine(&mut self, label: &str, value: &str) {
+        if value.len() >= MIN_SECRET_LENGTH {
+            self.entries
+                .push((label.to_owned(), vec![value.to_owned()]));
+        }
+    }
+
+    fn add_path(&mut self, label: &str, path: &Path) {
+        if let Some(path) = path.to_str() {
+            self.add_machine(label, path.trim_end_matches('/'));
+        }
+    }
+
+    /// Every string under a [`SECRET_KEYS`] key of every committed
+    /// `*.test-key.json` under `tests/conformance/fixtures`, labelled as
+    /// the checker labels a `--secret-file` value (`<file> <key path>`).
+    /// Panics when there is no such file or value: CI fails the same way.
+    pub(super) fn add_test_keys(&mut self) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/fixtures");
+        let mut files = Vec::new();
+        collect_test_keys(&root, &mut files);
+        assert!(
+            !files.is_empty(),
+            "no *.test-key.json under tests/conformance/fixtures"
+        );
+        let before = self.entries.len();
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text)
+                .unwrap_or_else(|_| panic!("a test-key file is not JSON"));
+            let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+            self.walk_test_key(&name, "", &json);
+        }
+        assert!(self.entries.len() > before, "no test-key value found");
+    }
+
+    fn walk_test_key(&mut self, file: &str, at: &str, node: &serde_json::Value) {
+        match node {
+            serde_json::Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    self.walk_test_key(file, &format!("{at}[{index}]"), item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    let here = if at.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{at}.{key}")
+                    };
+                    match value {
+                        serde_json::Value::String(secret)
+                            if SECRET_KEYS.contains(&key.as_str()) =>
+                        {
+                            self.add(&format!("{file} {here}"), secret);
+                        }
+                        other => self.walk_test_key(file, &here, other),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hit(&self, text: &str) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|(_, forms)| forms.iter().any(|form| text.contains(form.as_str())))
+            .map(|(label, _)| label.as_str())
+            .collect()
+    }
+}
+
+fn collect_test_keys(dir: &Path, files: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_test_keys(&path, files);
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".test-key.json"))
+        {
+            files.push(path);
+        }
+    }
+}
+
+/// Every problem of `records` (and their serialized lines `raw`, for the
+/// values), as `step N: <rule>` or `steps N to M: <rule> across the
+/// records`: never the text or the value, only the rule or the value's
+/// label. A rule a record already broke is not reported again for a
+/// window that holds the record (as the checker does). Empty when the
+/// transcript may be written.
+pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut fired: Vec<BTreeSet<String>> = vec![BTreeSet::new(); records.len()];
+    for (index, record) in records.iter().enumerate() {
+        let at = format!("step {}", super::runner::decimal(record.step));
+        let mut found = BTreeSet::new();
+        for line in record.text.split('\n') {
+            found.extend(timestamp_shapes(line).into_iter().map(str::to_owned));
+        }
+        let mut forms = vec![(record.text.clone(), false)];
+        if record.text.contains('\n') {
+            forms.push((record.text.replace('\n', ""), true));
+            forms.push((record.text.replace('\n', " "), true));
+        }
+        for (form, joined) in &forms {
+            found.extend(secret_shapes(form, *joined).into_iter().map(str::to_owned));
+            found.extend(
+                secrets
+                    .hit(form)
+                    .into_iter()
+                    .map(|label| format!("the value of {label}")),
+            );
+        }
+        if let Some(line) = raw.get(index) {
+            found.extend(
+                secrets
+                    .hit(line)
+                    .into_iter()
+                    .map(|label| format!("the value of {label}")),
+            );
+        }
+        for rule in &found {
+            problems.push(format!("{at}: {rule}"));
+        }
+        fired[index] = found;
+    }
+    for (start, end) in windows(records) {
+        let group = &records[start..end];
+        let direct: String = group.iter().map(|r| r.text.replace('\n', "")).collect();
+        let spaced = group
+            .iter()
+            .map(|r| r.text.replace('\n', " "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut found = BTreeSet::new();
+        for form in [&direct, &spaced] {
+            found.extend(secret_shapes(form, true).into_iter().map(str::to_owned));
+            found.extend(
+                secrets
+                    .hit(form)
+                    .into_iter()
+                    .map(|label| format!("the value of {label}")),
+            );
+        }
+        found.retain(|rule| fired[start..end].iter().all(|done| !done.contains(rule)));
+        for rule in found {
+            problems.push(format!(
+                "steps {} to {}: {rule} across the records",
+                super::runner::decimal(group[0].step),
+                super::runner::decimal(group[group.len() - 1].step)
+            ));
+            for done in &mut fired[start..end] {
+                done.insert(rule.clone());
+            }
+        }
+    }
+    problems
+}
+
+/// The windows of [`check`] as index ranges: the pairs of adjacent
+/// records, then the runs of three or more `output` and `note` records
+/// (the checker's `recordWindows`, without the allow marker's stretches:
+/// the emitter writes no marker).
+fn windows(records: &[Record]) -> Vec<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = (1..records.len()).map(|i| (i - 1, i + 1)).collect();
+    let mut start = 0;
+    while start < records.len() {
+        let mut end = start;
+        while end < records.len() && records[end].kind.multiline() {
+            end += 1;
+        }
+        if end - start >= 3 {
+            groups.push((start, end));
+        }
+        start = end.max(start + 1);
+    }
+    groups
+}
+
+/// The checker's `SECRET_RULES` that `text` breaks, by name. `joined`:
+/// `text` is a joined form, where an `Authorization` Bearer value need only
+/// start with [`REDACTED`].
+pub(super) fn secret_shapes(text: &str, joined: bool) -> Vec<&'static str> {
+    let t = text.as_bytes();
+    let mut names = Vec::new();
+    if has_pem(t) {
+        names.push(PEM_BLOCK);
+    }
+    if has_jwt(t) {
+        names.push(JWT);
+    }
+    if has_bearer_credential(t, joined) {
+        names.push(BEARER);
+    }
+    if longest_run(t, |b| b.is_ascii_hexdigit()).0 >= 96 {
+        names.push(HEX_RUN);
+    }
+    if has_long_base64url(t) {
+        names.push(BASE64URL_RUN);
+    }
+    names
+}
+
+/// The checker's `TIMESTAMP_RULES` that `line` breaks, by name.
+pub(super) fn timestamp_shapes(line: &str) -> Vec<&'static str> {
+    let t = line.as_bytes();
+    let mut names = Vec::new();
+    if (0..t.len()).any(|i| date_time_at(t, i)) {
+        names.push(DATE_TIME);
+    }
+    if (0..t.len()).any(|i| http_date_at(t, i)) {
+        names.push(HTTP_DATE);
+    }
+    if (0..t.len()).any(|i| time_of_day_at(t, i)) {
+        names.push(TIME_OF_DAY);
+    }
+    if has_unix_time(t) {
+        names.push(UNIX_TIME);
+    }
+    names
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// A blank of `BLANK_CHARS` that ASCII text can hold: a space or a tab.
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+fn is_base64url(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// JavaScript's `\b` before a word character at `i`.
+fn boundary_before(t: &[u8], i: usize) -> bool {
+    i == 0 || !is_word(t[i - 1])
+}
+
+/// JavaScript's `\b` after a word character ending before `i`.
+fn boundary_after(t: &[u8], i: usize) -> bool {
+    i >= t.len() || !is_word(t[i])
+}
+
+fn at_ignore_case(t: &[u8], i: usize, word: &[u8]) -> bool {
+    t.len() >= i + word.len() && t[i..i + word.len()].eq_ignore_ascii_case(word)
+}
+
+fn digits_at(t: &[u8], i: usize, n: usize) -> bool {
+    t.len() >= i + n && t[i..i + n].iter().all(u8::is_ascii_digit)
+}
+
+/// The end of the run of `class` bytes from `i`.
+fn run_end(t: &[u8], mut i: usize, class: impl Fn(u8) -> bool) -> usize {
+    while i < t.len() && class(t[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// The length and start of the longest run of `class` bytes.
+fn longest_run(t: &[u8], class: impl Fn(u8) -> bool) -> (usize, usize) {
+    let (mut best, mut best_at, mut i) = (0, 0, 0);
+    while i < t.len() {
+        let end = run_end(t, i, &class);
+        if end - i > best {
+            (best, best_at) = (end - i, i);
+        }
+        i = end.max(i + 1);
+    }
+    (best, best_at)
+}
+
+/// `-----BEGIN [A-Z0-9 ]*-----`.
+fn has_pem(t: &[u8]) -> bool {
+    let begin = b"-----BEGIN ";
+    (0..t.len()).any(|i| {
+        t[i..].starts_with(begin) && {
+            let end = run_end(t, i + begin.len(), |b| {
+                b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
+            });
+            t[end..].starts_with(b"-----")
+        }
+    })
+}
+
+/// `\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*`.
+fn has_jwt(t: &[u8]) -> bool {
+    (0..t.len()).any(|i| {
+        if !(t[i..].starts_with(b"eyJ") && boundary_before(t, i)) {
+            return false;
+        }
+        let first = run_end(t, i + 3, is_base64url);
+        if first - (i + 3) < 4 || t.get(first) != Some(&b'.') {
+            return false;
+        }
+        let second = run_end(t, first + 1, is_base64url);
+        t.get(second) == Some(&b'.')
+    })
+}
+
+/// `hasLongBase64url`: a run of 86 or more `[A-Za-z0-9_-]` holding an
+/// upper-case letter, a lower-case letter and a digit.
+fn has_long_base64url(t: &[u8]) -> bool {
+    let mut i = 0;
+    while i < t.len() {
+        let end = run_end(t, i, is_base64url);
+        let run = &t[i..end];
+        if run.len() >= 86
+            && run.iter().any(u8::is_ascii_uppercase)
+            && run.iter().any(u8::is_ascii_lowercase)
+            && run.iter().any(u8::is_ascii_digit)
+        {
+            return true;
+        }
+        i = end.max(i + 1);
+    }
+    false
+}
+
+/// The checker's `BEARER_AUTH_PARAMS`.
+const BEARER_AUTH_PARAMS: [&str; 6] = [
+    "realm",
+    "scope",
+    "error",
+    "error_description",
+    "error_uri",
+    "resource_metadata",
+];
+
+/// `hasBearerCredential` (see the checker): an `Authorization` field whose
+/// Bearer value is not exactly [`REDACTED`] (in a joined form: does not
+/// start with it), or a quoted one continued by an escape; or a Bearer
+/// token elsewhere.
+fn has_bearer_credential(t: &[u8], joined: bool) -> bool {
+    let mut from = 0;
+    while let Some(found) = (from..t.len()).find_map(|i| authorization_at(t, i)) {
+        let value = &t[found.value.0..found.value.1];
+        let bad = if joined {
+            !value.starts_with(REDACTED.as_bytes())
+        } else {
+            value != REDACTED.as_bytes()
+        };
+        if bad {
+            return true;
+        }
+        let rest = &t[found.end..];
+        if let Some(quote) = found.quote
+            && rest.first() == Some(&b'\\')
+            && !rest.starts_with(&t[quote.0..quote.1])
+        {
+            return true;
+        }
+        from = found.end.max(found.start + 1);
+    }
+    let mut last = 0;
+    while let Some((at, token, equals, end)) = (last..t.len()).find_map(|i| bearer_token_at(t, i)) {
+        last = at + "bearer".len();
+        let name = &t[token.0..token.1];
+        let padding = equals.1 - equals.0;
+        let rest = &t[end..];
+        let auth_param = BEARER_AUTH_PARAMS
+            .iter()
+            .any(|param| name.eq_ignore_ascii_case(param.as_bytes()))
+            && ((padding == 0 && t[run_end(t, end, is_blank)..].first() == Some(&b'='))
+                || (padding == 1
+                    && (rest.starts_with(b"\"")
+                        || rest.starts_with(b"\\\"")
+                        || rest.first().is_some_and(|&b| {
+                            b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b)
+                        }))));
+        if auth_param {
+            continue;
+        }
+        let mut value = &t[token.0..equals.1];
+        while let [rest @ .., b'.' | b'-'] = value {
+            value = rest;
+        }
+        if value
+            .iter()
+            .any(|b| b.is_ascii_digit() || b"_~+/=".contains(b))
+            || value.len() >= 16
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// One match of the checker's `AUTHORIZATION_BEARER`.
+struct Authorization {
+    start: usize,
+    /// The captured quote (`"`, `'`, `\"` or `\'`) before `Bearer`.
+    quote: Option<(usize, usize)>,
+    value: (usize, usize),
+    end: usize,
+}
+
+/// `AUTHORIZATION_BEARER` matched at `i`: `\b`, `Proxy-` (optional) and
+/// `Authorization` in any case, `\`?, a quote?, blanks, `:` or `=`, blanks,
+/// `\`? and a quote (optional, captured), `Bearer` in any case and `\b`,
+/// blanks, then the value: bytes other than a blank, a line feed, `"`,
+/// `'`, `,`, `;` and `\`, or a `\` not followed by `n`, `r`, `t`, `"` or
+/// `'`. The optional parts are tried greedily first, as the regex does.
+fn authorization_at(t: &[u8], i: usize) -> Option<Authorization> {
+    if !boundary_before(t, i) {
+        return None;
+    }
+    let name_end = if at_ignore_case(t, i, b"proxy-authorization") {
+        i + "proxy-authorization".len()
+    } else if at_ignore_case(t, i, b"authorization") {
+        i + "authorization".len()
+    } else {
+        return None;
+    };
+    let is_quote = |b: u8| b == b'"' || b == b'\'';
+    for backslash in [true, false] {
+        for quoted in [true, false] {
+            let mut k = name_end;
+            if backslash {
+                if t.get(k) != Some(&b'\\') {
+                    continue;
+                }
+                k += 1;
+            }
+            if quoted {
+                if !t.get(k).copied().is_some_and(is_quote) {
+                    continue;
+                }
+                k += 1;
+            }
+            k = run_end(t, k, is_blank);
+            if !matches!(t.get(k), Some(b':' | b'=')) {
+                continue;
+            }
+            k = run_end(t, k + 1, is_blank);
+            let mut groups = Vec::new();
+            if t.get(k) == Some(&b'\\') && t.get(k + 1).copied().is_some_and(is_quote) {
+                groups.push(Some((k, k + 2)));
+            }
+            if t.get(k).copied().is_some_and(is_quote) {
+                groups.push(Some((k, k + 1)));
+            }
+            groups.push(None);
+            for quote in groups {
+                let at = quote.map_or(k, |(_, end)| end);
+                if !at_ignore_case(t, at, b"bearer") || !boundary_after(t, at + "bearer".len()) {
+                    continue;
+                }
+                let value_start = run_end(t, at + "bearer".len(), is_blank);
+                let mut end = value_start;
+                while end < t.len() {
+                    let byte = t[end];
+                    let plain = !is_blank(byte) && !b"\n\"',;\\".contains(&byte);
+                    let escape = byte == b'\\'
+                        && !t.get(end + 1).is_some_and(|next| b"nrt\"'".contains(next));
+                    if !(plain || escape) {
+                        break;
+                    }
+                    end += 1;
+                }
+                return Some(Authorization {
+                    start: i,
+                    quote,
+                    value: (value_start, end),
+                    end,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// `BEARER_TOKEN` (`\bbearer`, blanks, `[A-Za-z0-9._~+/-]+`, `=*`, any
+/// case) matched at `i`: the match's start, the token and the padding,
+/// and its end.
+#[allow(clippy::type_complexity)]
+fn bearer_token_at(t: &[u8], i: usize) -> Option<(usize, (usize, usize), (usize, usize), usize)> {
+    if !(at_ignore_case(t, i, b"bearer") && boundary_before(t, i)) {
+        return None;
+    }
+    let blanks_end = run_end(t, i + "bearer".len(), is_blank);
+    if blanks_end == i + "bearer".len() {
+        return None;
+    }
+    let token_end = run_end(t, blanks_end, |b| {
+        b.is_ascii_alphanumeric() || b"._~+/-".contains(&b)
+    });
+    if token_end == blanks_end {
+        return None;
+    }
+    let equals_end = run_end(t, token_end, |b| b == b'=');
+    Some((
+        i,
+        (blanks_end, token_end),
+        (token_end, equals_end),
+        equals_end,
+    ))
+}
+
+/// `\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}` at `i`.
+fn date_time_at(t: &[u8], i: usize) -> bool {
+    boundary_before(t, i)
+        && digits_at(t, i, 4)
+        && t.get(i + 4) == Some(&b'-')
+        && digits_at(t, i + 5, 2)
+        && t.get(i + 7) == Some(&b'-')
+        && digits_at(t, i + 8, 2)
+        && matches!(t.get(i + 10), Some(b'T' | b' '))
+        && digits_at(t, i + 11, 2)
+        && t.get(i + 13) == Some(&b':')
+        && digits_at(t, i + 14, 2)
+}
+
+/// `\b(?:Mon|...|Sun), \d{1,2} (?:Jan|...|Dec) \d{4}\b` at `i`.
+fn http_date_at(t: &[u8], i: usize) -> bool {
+    const DAYS: [&[u8]; 7] = [b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat", b"Sun"];
+    const MONTHS: [&[u8]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    if !boundary_before(t, i) || !DAYS.iter().any(|day| t[i..].starts_with(day)) {
+        return false;
+    }
+    if !t[i + 3..].starts_with(b", ") {
+        return false;
+    }
+    let day = i + 5;
+    [2, 1].into_iter().any(|n| {
+        let k = day + n;
+        digits_at(t, day, n)
+            && t.get(k) == Some(&b' ')
+            && MONTHS.iter().any(|month| t[k + 1..].starts_with(month))
+            && t.get(k + 4) == Some(&b' ')
+            && digits_at(t, k + 5, 4)
+            && boundary_after(t, k + 9)
+    })
+}
+
+/// `\b\d{1,2}:\d{2}:\d{2}\b` at `i`.
+fn time_of_day_at(t: &[u8], i: usize) -> bool {
+    if !boundary_before(t, i) {
+        return false;
+    }
+    let hours = if digits_at(t, i, 2) && t.get(i + 2) == Some(&b':') {
+        2
+    } else if digits_at(t, i, 1) && t.get(i + 1) == Some(&b':') {
+        1
+    } else {
+        return false;
+    };
+    let k = i + hours;
+    t.get(k) == Some(&b':')
+        && digits_at(t, k + 1, 2)
+        && t.get(k + 3) == Some(&b':')
+        && digits_at(t, k + 4, 2)
+        && boundary_after(t, k + 6)
+}
+
+/// `hasUnixTime`: a number of exactly 13 or 10 digits, not after `[\w.-]`
+/// and not before `[\w-]` or `.` and a digit, whose value in seconds is
+/// from 1000000000 (13 digits: milliseconds) to 9999999999.999.
+fn has_unix_time(t: &[u8]) -> bool {
+    let clear_after = |k: usize| match t.get(k) {
+        None => true,
+        Some(&b) if is_word(b) || b == b'-' => false,
+        Some(b'.') => !t.get(k + 1).is_some_and(u8::is_ascii_digit),
+        Some(_) => true,
+    };
+    let mut i = 0;
+    while i < t.len() {
+        let clear_before = i == 0 || !(is_word(t[i - 1]) || t[i - 1] == b'.' || t[i - 1] == b'-');
+        if clear_before {
+            for n in [13, 10] {
+                if digits_at(t, i, n) && clear_after(i + n) {
+                    let value: u64 = std::str::from_utf8(&t[i..i + n]).unwrap().parse().unwrap();
+                    let floor = if n == 13 {
+                        1_000_000_000_000
+                    } else {
+                        1_000_000_000
+                    };
+                    if value >= floor {
+                        return true;
+                    }
+                    i += n - 1;
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `secretVariants`: the value, JSON-escaped, and for an even-length hex
+/// value its bytes in either case, base64 (padded and not) and base64url;
+/// and `pemVariants` for each PEM block.
+fn variants(value: &str) -> Vec<String> {
+    let mut forms = BTreeSet::from([value.to_owned(), json_escaped(value)]);
+    if !value.is_empty()
+        && value.len().is_multiple_of(2)
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let bytes = unhex(value);
+        let b64 = base64(&bytes, STANDARD, true);
+        forms.extend([
+            value.to_ascii_lowercase(),
+            value.to_ascii_uppercase(),
+            b64.trim_end_matches('=').to_owned(),
+            b64,
+            base64(&bytes, URL_SAFE, false),
+        ]);
+    }
+    forms.extend(pem_variants(value));
+    forms.into_iter().collect()
+}
+
+fn json_escaped(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `pemVariants`: for each PEM block's body (from a BEGIN line to the next
+/// END line), each body line, the lines joined and, when that is strict
+/// base64, its DER bytes in hex of either case and base64url; forms
+/// shorter than [`MIN_SECRET_LENGTH`] left out.
+fn pem_variants(value: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    let mut add = |form: String| {
+        if form.len() >= MIN_SECRET_LENGTH {
+            forms.push(form);
+        }
+    };
+    let mut rest = value;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let after = &rest[begin + "-----BEGIN ".len()..];
+        let Some(label_end) = after.find(['\r', '\n', '-']) else {
+            break;
+        };
+        if !after[label_end..].starts_with("-----") {
+            rest = &rest[begin + 1..];
+            continue;
+        }
+        let body_and_rest = &after[label_end + "-----".len()..];
+        let Some(end) = body_and_rest.find("-----END ") else {
+            break;
+        };
+        let body = &body_and_rest[..end];
+        let lines: Vec<&str> = body
+            .split("\\r\\n")
+            .flat_map(|part| part.split("\\n"))
+            .flat_map(|part| part.split('\n'))
+            .map(str::trim)
+            .filter(|line| is_pem_body_line(line))
+            .collect();
+        for line in &lines {
+            add((*line).to_owned());
+        }
+        let joined = lines.concat();
+        if let Some(der) = strict_base64_decode(&joined) {
+            let hex = hex_lower(&der);
+            add(hex.to_ascii_uppercase());
+            add(hex);
+            add(base64(&der, URL_SAFE, false));
+        }
+        add(joined);
+        let after_end = &body_and_rest[end + "-----END ".len()..];
+        rest = match after_end.find("-----") {
+            Some(close) => &after_end[close + "-----".len()..],
+            None => "",
+        };
+    }
+    forms
+}
+
+/// `PEM_BODY_LINE`: `^[A-Za-z0-9+/]+={0,2}$`.
+fn is_pem_body_line(line: &str) -> bool {
+    let body = line.trim_end_matches('=');
+    line.len() - body.len() <= 2
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (k, &b)| acc | (u32::from(b) << (16 - 8 * k)));
+        for k in 0..=chunk.len() {
+            out.push(char::from(alphabet[((n >> (18 - 6 * k)) & 0x3f) as usize]));
+        }
+        if pad {
+            for _ in chunk.len()..3 {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `STRICT_BASE64` and its bytes, or `None`.
+fn strict_base64_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let body = text.trim_end_matches('=');
+    let padding = text.len() - body.len();
+    if padding > 2 {
+        return None;
+    }
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for byte in body.bytes() {
+        let value = u32::try_from(STANDARD.iter().position(|&b| b == byte)?).unwrap();
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xff).unwrap());
+        }
+    }
+    Some(out)
+}
+
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0xf)]));
+    }
+    out
+}
+
+/// The checker's declarations this mirror was written from, each with the
+/// FNV-1a (64-bit) digest of its source text: from its first line to its
+/// closing line (`}`, `];` or `);` at the start of a line), or that line
+/// alone when it ends in `;`, joined with line feeds.
+const PINNED: [(&str, u64); 27] = [
+    ("MIN_SECRET_LENGTH", 0xdb3b_3839_bf6d_f616),
+    ("MULTILINE_TYPES", 0x872c_564d_3d8d_a1c1),
+    ("SECRET_RULES", 0xaede_86de_bb35_f50b),
+    ("TIMESTAMP_RULES", 0x68ce_f2b6_8fe3_b915),
+    ("UNIX_MIN_S", 0xadae_095e_e822_e8f1),
+    ("UNIX_MAX_S", 0x448b_8563_dff7_e2a4),
+    ("hasUnixTime", 0x3b32_81e9_bc69_0fd9),
+    ("REDACTED", 0x8263_9a81_03d2_1542),
+    ("BEARER_AUTH_PARAMS", 0xce7f_d43f_6d56_8c22),
+    ("BLANK_CHARS", 0x7bba_a85d_7f43_1c3a),
+    ("BLANK", 0xab3e_a591_1d8a_09c6),
+    ("AUTHORIZATION_BEARER", 0x9815_419e_3f4b_943e),
+    ("BEARER_TOKEN", 0x9386_1b43_c780_c838),
+    ("AUTH_PARAM_EQUALS", 0x7f22_5af0_f6f2_e8cb),
+    ("hasBearerCredential", 0xf9df_b8c2_63b8_7b01),
+    ("hasLongBase64url", 0xd682_7ab7_abbe_6584),
+    ("secretVariants", 0xe36f_2236_c785_b642),
+    ("PEM_BEGIN", 0xb375_18c2_cfee_da01),
+    ("PEM_END", 0x8ea7_70ba_7a93_b5c9),
+    ("PEM_BODY_LINE", 0xf961_ce46_f8fd_054e),
+    ("STRICT_BASE64", 0x8f12_ef20_fa20_a808),
+    ("pemBodies", 0x4ac0_a89c_bd17_a326),
+    ("pemVariants", 0x71aa_2089_c338_b9c6),
+    ("SECRET_KEYS", 0xab51_2606_29e2_5909),
+    ("recordWindows", 0x28e5_d72c_feb3_1811),
+    ("checkRecordForms", 0x38ce_c447_0ba1_aa5b),
+    ("checkGroups", 0x97fd_0b71_39cc_28fa),
+];
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The source text of the top-level declaration `name` in `source`.
+fn declaration<'a>(source: &'a str, name: &str) -> Option<Vec<&'a str>> {
+    let starts = [
+        format!("export const {name} "),
+        format!("const {name} "),
+        format!("export function {name}("),
+        format!("function {name}("),
+    ];
+    let mut lines = source.lines();
+    let first = lines.find(|line| starts.iter().any(|start| line.starts_with(start.as_str())))?;
+    let mut text = vec![first];
+    if first.ends_with(';') {
+        return Some(text);
+    }
+    for line in lines {
+        text.push(line);
+        if matches!(line, "}" | "];" | ");") {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// The mirror's pin (the module docs): the declarations of
+/// `scripts/demo/transcript.mjs` it was written from are unchanged.
+#[test]
+fn the_mirror_pins_the_checker_rules() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/demo/transcript.mjs");
+    let source = fs::read_to_string(path).unwrap();
+    let mut changed = Vec::new();
+    for (name, digest) in PINNED {
+        let Some(text) = declaration(&source, name) else {
+            changed.push(format!("{name}: not found"));
+            continue;
+        };
+        let found = fnv1a(text.join("\n").as_bytes());
+        if found != digest {
+            changed.push(format!(
+                "{name}: digest {found:#018x}, pinned {digest:#018x}"
+            ));
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "scripts/demo/transcript.mjs changed a rule that tests/demo/redaction.rs mirrors: \
+         update the mirror to match, then its pin (PINNED):\n{}",
+        changed.join("\n")
+    );
+}
+
+#[cfg(test)]
+fn record(step: u64, kind: Kind, text: &str) -> Record {
+    Record {
+        step,
+        kind,
+        text: text.to_owned(),
+    }
+}
+
+/// Each secret rule, on text built here (no shape is spelled out whole in
+/// this file): what it refuses and what it lets through, as the checker's
+/// README describes them.
+#[test]
+fn each_secret_rule_refuses_its_shape() {
+    let jwt = format!("{}J{}.{}.{}", "ey", "hbGciOi", "eyJzdWIiOiJ4In0", "c2ln");
+    let hex96 = "ab".repeat(48);
+    let b64url86 = format!("{}{}", "Ab9_".repeat(21), "Zz");
+    let cases: [(String, Option<&str>); 22] = [
+        (
+            format!("-----{} PRIVATE KEY-----", "BEGIN"),
+            Some(PEM_BLOCK),
+        ),
+        ("-----BEGIN lowercase-----".into(), None),
+        (format!("token {jwt}"), Some(JWT)),
+        (format!("x{jwt}"), None),
+        (format!("Authorization: Bearer {REDACTED}"), None),
+        ("Authorization: Bearer abc".into(), Some(BEARER)),
+        (format!("authorization: bearer {REDACTED}x"), Some(BEARER)),
+        ("Authorization: Bearer ".into(), Some(BEARER)),
+        (
+            format!("{{\\\"Authorization\\\": \\\"Bearer {REDACTED}\\\"}}"),
+            None,
+        ),
+        (
+            format!("\"Authorization\": \"Bearer {REDACTED}\\nabc\""),
+            Some(BEARER),
+        ),
+        (
+            format!("Proxy-Authorization: Bearer {REDACTED}\\\\abc"),
+            Some(BEARER),
+        ),
+        ("Bearer tokens are shown as their type".into(), None),
+        ("WWW-Authenticate: Bearer realm=\"skyoauth\"".into(), None),
+        ("Bearer error_description = \"expired\"".into(), None),
+        ("Bearer a1b2c3d4=e5f6".into(), Some(BEARER)),
+        ("Bearer abcdefghijklmnopq".into(), Some(BEARER)),
+        ("Bearer abc123".into(), Some(BEARER)),
+        (hex96.clone(), Some(HEX_RUN)),
+        (hex96[..95].to_owned(), None),
+        (b64url86.clone(), Some(BASE64URL_RUN)),
+        (b64url86[..85].to_owned(), None),
+        ("-".repeat(90), None),
+    ];
+    for (text, expected) in cases {
+        let found = secret_shapes(&text, false);
+        assert_eq!(
+            found,
+            expected.into_iter().collect::<Vec<_>>(),
+            "case {:?}",
+            text.get(..40).unwrap_or(&text)
+        );
+    }
+}
+
+#[test]
+fn each_timestamp_rule_refuses_its_shape() {
+    let cases: [(&str, Option<&str>); 11] = [
+        ("at 2026-11-27T10:00", Some(DATE_TIME)),
+        ("on 2026-11-27", None),
+        ("Fri, 27 Nov 2026 10", Some(HTTP_DATE)),
+        ("Fri, 7 Nov 2026", Some(HTTP_DATE)),
+        ("at 9:05:01 sharp", Some(TIME_OF_DAY)),
+        ("ratio 123:45:67", None),
+        ("unix 1790000000", Some(UNIX_TIME)),
+        ("ms 1790000000000.", Some(UNIX_TIME)),
+        ("small 0999999999", None),
+        ("id ten_1790000000", None),
+        ("version 1790000000.1", None),
+    ];
+    for (line, expected) in cases {
+        assert_eq!(
+            timestamp_shapes(line),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{line}"
+        );
+    }
+}
+
+/// A registered value is refused as given and in its variants, alone, with
+/// its line feeds removed and split over two records; the label is
+/// reported, never the value.
+#[test]
+fn a_registered_value_is_refused_in_every_form() {
+    let mut secrets = Secrets::new();
+    let seed = "0123456789abcdef0123456789abcdef";
+    secrets.add("a test seed", seed);
+    let variants = variants(seed);
+    for form in [
+        seed.to_owned(),
+        seed.to_ascii_uppercase(),
+        base64(&unhex(seed), STANDARD, true),
+        base64(&unhex(seed), URL_SAFE, false),
+    ] {
+        assert!(variants.contains(&form));
+        let records = [
+            record(0, Kind::Chapter, "M1a-99: a test"),
+            record(1, Kind::Output, &format!("seed: {form}")),
+        ];
+        let problems = check(&records, &[], &secrets);
+        assert_eq!(problems, ["step 1: the value of a test seed"]);
+        assert!(problems.iter().all(|problem| !problem.contains(&form)));
+    }
+    let (head, tail) = seed.split_at(10);
+    let split = [
+        record(0, Kind::Chapter, "M1a-99: a test"),
+        record(1, Kind::Output, &format!("seed: {head}\n{tail}")),
+        record(2, Kind::Note, head),
+        record(3, Kind::Output, tail),
+    ];
+    assert_eq!(
+        check(&split, &[], &secrets),
+        [
+            "step 1: the value of a test seed",
+            "steps 2 to 3: the value of a test seed across the records",
+        ]
+    );
+}
+
+/// Every committed test key's secret values are loaded, the recovery
+/// seeds and the TLS private keys among them, and a TLS key's body line or
+/// DER hex is refused like its whole PEM text.
+#[test]
+fn the_committed_test_keys_are_refused() {
+    let mut secrets = Secrets::new();
+    secrets.add_test_keys();
+    let labels: Vec<&str> = secrets
+        .entries
+        .iter()
+        .map(|(label, _)| label.as_str())
+        .collect();
+    assert!(labels.contains(&"recovery.test-key.json keys[0].seed"));
+    assert!(labels.contains(&"tls.test-key.json certificates[3].private_key"));
+    let (_, tls) = secrets
+        .entries
+        .iter()
+        .find(|(label, _)| label == "tls.test-key.json certificates[3].private_key")
+        .unwrap();
+    let body_line = tls
+        .iter()
+        .find(|form| form.len() == 64 && is_pem_body_line(form))
+        .expect("a 64-character body line");
+    let der_hex = tls
+        .iter()
+        .find(|form| form.len() > 64 && form.bytes().all(|b| b.is_ascii_hexdigit()))
+        .expect("the DER bytes in hex");
+    for form in [body_line, der_hex] {
+        let records = [
+            record(0, Kind::Chapter, "M1a-99: a test"),
+            record(1, Kind::Output, form),
+        ];
+        let problems = check(&records, &[], &secrets);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("tls.test-key.json certificates[3].private_key")),
+            "{problems:?}"
+        );
+    }
+}
+
+/// A token is shown as its type, audience and scope: the value never
+/// appears, the line passes the check, and the value itself is refused
+/// anywhere else in the transcript.
+#[test]
+fn a_token_is_shown_without_its_value() {
+    let mut secrets = Secrets::new();
+    let value = format!(
+        "{}J{}.{}.{}",
+        "ey", "hbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ3bGQifQ", "c2lnbmF0dXJl"
+    );
+    let shown = token(
+        &mut secrets,
+        "access token",
+        "https://api.example",
+        "read",
+        &value,
+    );
+    assert_eq!(
+        shown,
+        "access token: audience https://api.example, scope read, value <redacted>"
+    );
+    let clean = [
+        record(0, Kind::Chapter, "M1a-99: a test"),
+        record(1, Kind::Output, &shown),
+    ];
+    assert_eq!(check(&clean, &[], &secrets), Vec::<String>::new());
+    let leaked = [
+        record(0, Kind::Chapter, "M1a-99: a test"),
+        record(1, Kind::Output, &shown),
+        record(2, Kind::Note, &format!("raw: {value}")),
+    ];
+    assert_eq!(
+        check(&leaked, &[], &secrets),
+        [
+            "step 2: JWT-shaped string",
+            "step 2: the value of access token",
+        ]
+    );
+}

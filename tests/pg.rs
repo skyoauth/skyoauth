@@ -66,6 +66,18 @@
 //! reconcile, the page walk over more than a page with a tie, and every
 //! operation state. Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
 //! (`tests/conformance/scenarios.toml`) does not list them.
+//!
+//! The `demo` layer (`tests/demo/`) holds the demo walk-through journeys
+//! (docs/proposals/demo-walkthroughs.md §2): `demo::runner`, the journey
+//! runner (the typed transcript, its format check, the copy to
+//! `SKYOAUTH_DEMO_OUT`, the golden comparison under `tests/demo/golden/` and
+//! its `SKYOAUTH_DEMO_BLESS=1` rewrite), `demo::redaction`, the redaction
+//! check every transcript passes before it is written (the rules of
+//! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
+//! journey, today `demo::m1a_9` (M1a-9, `single_use` refused). A journey's
+//! tests run it on fresh databases and compare its transcript with its
+//! golden and across two runs. They are not scenario tests either: no name
+//! matches `a\d\d_`, and the registry does not list them.
 
 mod security {
     #[path = "a02.rs"]
@@ -153,4 +165,13 @@ mod harness {
     mod wire_errors;
     #[path = "wire_fixture_keys.rs"]
     mod wire_fixture_keys;
+}
+
+mod demo {
+    #[path = "m1a_9.rs"]
+    mod m1a_9;
+    #[path = "redaction.rs"]
+    mod redaction;
+    #[path = "runner.rs"]
+    mod runner;
 }

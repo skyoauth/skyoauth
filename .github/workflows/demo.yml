@@ -45,7 +45,7 @@ jobs:
     # rounded up. No golden milestone yet, so 15; the PR that adds a
     # golden directory raises it (workflows.test.mjs computes the value
     # from the committed goldens and fails until it matches).
-    timeout-minutes: 15
+    timeout-minutes: 21
     permissions:
       contents: read
     steps:
