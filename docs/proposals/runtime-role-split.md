@@ -626,11 +626,14 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   the role is dropped with its database, and the runtime login inherits
   it and is named by no ACL entry anywhere in the cluster). "Names a
   role" is read from `pg_shdepend` (`deptype` `a`, one row for each object
-  and role an ACL names), not by walking the ACL columns of the schema, its
-  tables and their columns, so a sequence, function, type, default
-  privilege or the database's own `CONNECT` and `TEMP` is found too; a test
-  creates a grantee of each kind and, with the old scan, misses four of
-  eight. Known limit: the `SECURITY DEFINER` check reads the functions of
+  and role an ACL names) joined with the ACL columns of the catalogs that
+  hold one, so a sequence, function, type, default privilege or the
+  database's own `CONNECT` and `TEMP` is found too, and so is a predefined
+  role, which is pinned and has no `pg_shdepend` row; a test creates a
+  login and a predefined grantee of each kind and, with the old scan,
+  misses four of eight. A template database's own ACL is read directly,
+  because PostgreSQL does not copy it into a clone and its dependency row
+  has no database. Known limit: the `SECURITY DEFINER` check reads the functions of
   the current schema only; a function in another schema is not seen (R5
   covers the schema the migrations create).
 - *J04*: `the_runtime_role_updates_only_columns_a_writer_sets`

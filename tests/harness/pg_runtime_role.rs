@@ -63,10 +63,14 @@ async fn databases_of(pool: &PgPool, role: &str) -> BTreeSet<String> {
 /// The roles, other than the current user, that an ACL of this database
 /// names, of whatever kind of object: the schema, a table, a column, a
 /// sequence, a function, a type, a default privilege, or the database itself
-/// (`CONNECT`, `TEMP`). `PUBLIC` is not a role and the owner's own entry is
-/// not recorded. It reads `pg_shdepend` (`deptype` `a`, one row for each
-/// object and role an ACL names) instead of walking each catalog's ACL
-/// column, so a kind of object that nobody thought of is still found.
+/// (`CONNECT`, `TEMP`). `PUBLIC` is not a role, the owner's own entry is
+/// left out, and so is the schema owner's.
+///
+/// Two scans, joined. `pg_shdepend` (`deptype` `a`, one row for each object
+/// and role an ACL names) finds a kind of object that nobody thought of, but
+/// PostgreSQL records no dependency on a pinned role, and every predefined
+/// role (`pg_monitor`, `pg_read_all_data`, ...) is pinned; so the ACL
+/// column of each catalog that holds one is read directly as well.
 async fn grantees(pool: &PgPool) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT r.rolname::text
@@ -78,7 +82,60 @@ async fn grantees(pool: &PgPool) -> BTreeSet<String> {
                 OR (sd.classid = 'pg_database'::regclass
                     AND sd.objid = (SELECT oid FROM pg_database
                                     WHERE datname = current_database())))
-           AND r.rolname <> current_user",
+           AND r.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE c.relnamespace = to_regnamespace(quote_ident(current_schema()))
+           AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_class c JOIN pg_attribute t ON t.attrelid = c.oid AND t.attnum > 0,
+              aclexplode(t.attacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE c.relnamespace = to_regnamespace(quote_ident(current_schema()))
+           AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_namespace n, aclexplode(n.nspacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE n.oid = to_regnamespace(quote_ident(current_schema()))
+           AND g.oid <> n.nspowner AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_proc p, aclexplode(p.proacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE p.pronamespace = to_regnamespace(quote_ident(current_schema()))
+           AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_type t, aclexplode(t.typacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE t.typnamespace = to_regnamespace(quote_ident(current_schema()))
+           AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_default_acl d, aclexplode(d.defaclacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE d.defaclnamespace IN (0, to_regnamespace(quote_ident(current_schema())))
+           AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_database d, aclexplode(d.datacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE d.datname = current_database()
+           AND g.oid <> d.datdba AND g.rolname <> current_user",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter().collect()
+}
+
+/// The roles, other than the owner, that the database-level ACL of a
+/// template database names, as `database role`. PostgreSQL does not copy
+/// that ACL when it clones a database, and the dependency a database-level
+/// grant records has no database of its own, so neither a fresh copy nor
+/// the per-database dependency check can see a stale grant on a template.
+async fn template_acl_grantees(pool: &PgPool) -> BTreeSet<String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT d.datname::text || ' ' || g.rolname::text
+         FROM pg_database d, aclexplode(d.datacl) a JOIN pg_roles g ON g.oid = a.grantee
+         WHERE starts_with(d.datname, 'skyoauth_scn_tpl_') AND g.oid <> d.datdba",
     )
     .fetch_all(pool)
     .await
@@ -102,8 +159,10 @@ async fn acl_entries_naming(pool: &PgPool, role: &str) -> i64 {
 
 /// `grantees` finds a role of every kind of ACL entry: on a table, a column
 /// of a table whose every column has an ACL, the schema, a sequence, a
-/// function, a type, a default privilege and the database; and
-/// `direct_privileges` reads the exact relation, column and schema entries.
+/// function, a type, a default privilege and the database; for a login role
+/// and for a predefined role, which `pg_shdepend` does not record (it is
+/// pinned); and `direct_privileges` reads the exact relation, column and
+/// schema entries.
 #[tokio::test]
 async fn the_grantees_scan_finds_a_role_of_every_kind_of_acl_entry() {
     let mut db = TestDb::create().await;
@@ -124,44 +183,82 @@ async fn the_grantees_scan_finds_a_role_of_every_kind_of_acl_entry() {
     ] {
         sqlx::raw_sql(statement).execute(&pool).await.unwrap();
     }
+    // One predefined role for each kind, so that a missing scan names it.
     let kinds = [
-        ("table", "GRANT SELECT ON grantee_probe TO {role}"),
-        ("column", "GRANT UPDATE (a, b) ON grantee_probe TO {role}"),
-        ("schema", "GRANT USAGE ON SCHEMA {schema} TO {role}"),
+        (
+            "table",
+            "GRANT SELECT ON grantee_probe TO {role}",
+            "pg_monitor",
+        ),
+        (
+            "column",
+            "GRANT UPDATE (a, b) ON grantee_probe TO {role}",
+            "pg_read_all_data",
+        ),
+        (
+            "schema",
+            "GRANT USAGE ON SCHEMA {schema} TO {role}",
+            "pg_write_all_data",
+        ),
         (
             "sequence",
             "GRANT USAGE ON SEQUENCE grantee_sequence TO {role}",
+            "pg_read_all_settings",
         ),
         (
             "function",
             "GRANT EXECUTE ON FUNCTION grantee_function() TO {role}",
+            "pg_read_all_stats",
         ),
-        ("type", "GRANT USAGE ON TYPE grantee_type TO {role}"),
+        (
+            "type",
+            "GRANT USAGE ON TYPE grantee_type TO {role}",
+            "pg_stat_scan_tables",
+        ),
         (
             "default",
             "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO {role}",
+            "pg_signal_backend",
         ),
-        ("database", "GRANT CONNECT ON DATABASE {database} TO {role}"),
+        (
+            "database",
+            "GRANT CONNECT ON DATABASE {database} TO {role}",
+            "pg_read_server_files",
+        ),
     ];
     let mut roles = std::collections::BTreeMap::new();
+    let mut predefined = BTreeSet::new();
     let mut pools = vec![pool.clone()];
-    for (kind, statement) in kinds {
+    for (kind, statement, predefined_role) in kinds {
         let (role, role_pool) = db.create_login_role(&[], 1).await;
-        let statement = statement
-            .replace("{role}", &role)
-            .replace("{schema}", &schema)
-            .replace("{database}", &database);
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&pool)
-            .await
-            .unwrap();
+        for grantee in [role.as_str(), predefined_role] {
+            let statement = statement
+                .replace("{role}", grantee)
+                .replace("{schema}", &schema)
+                .replace("{database}", &database);
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         assert!(acl_entries_naming(&pool, &role).await > 0, "{kind}");
+        // Pinned: the dependency scan cannot see this one.
+        assert_eq!(
+            acl_entries_naming(&pool, predefined_role).await,
+            0,
+            "{predefined_role} is no longer pinned"
+        );
         roles.insert(kind, role);
+        predefined.insert(predefined_role.to_string());
         pools.push(role_pool);
     }
     assert_eq!(
         grantees(&pool).await,
-        roles.values().cloned().collect::<BTreeSet<_>>()
+        roles
+            .values()
+            .cloned()
+            .chain(predefined)
+            .collect::<BTreeSet<_>>()
     );
     for (kind, expected) in [
         ("table", vec!["grantee_probe SELECT"]),
@@ -241,6 +338,7 @@ async fn each_database_has_its_own_runtime_role_and_reaches_no_other() {
     .await
     .unwrap();
     assert!(!templates.is_empty());
+    assert_eq!(template_acl_grantees(&third_pool).await, BTreeSet::new());
     for role in [&first_role, &second_role] {
         let reached = databases_of(&third_pool, role).await;
         assert!(
