@@ -203,8 +203,8 @@ jobs:
           fi
           node --test "${tests[@]}"
 
-      # The golden transcripts under tests/demo (none yet: the directory
-      # holds only .gitkeep) and the sample, against the values of every
+      # The golden transcripts under tests/demo (today one, m1a/m1a-9.jsonl)
+      # and the sample, against the values of every
       # committed test key (--secret-file: the recovery seeds, the TLS keys'
       # PEM texts, body lines and DER in hex and base64url, and the encrypted
       # key's password). The checker refuses an empty
@@ -229,7 +229,7 @@ jobs:
 
       # The milestone directories (docs/proposals/demo-walkthroughs.md §6.3,
       # §6.7): the sample milestone, always passed so the list is never
-      # empty, and every tests/demo/golden/*/ directory (none yet), against
+      # empty, and every tests/demo/golden/*/ directory (today m1a), against
       # the values of every committed test key. nullglob: with no golden
       # directory the glob passes nothing, not itself; dotglob: a hidden
       # directory is passed too, and refused for its name. A .jsonl under

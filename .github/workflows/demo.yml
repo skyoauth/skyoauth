@@ -3,7 +3,7 @@ name: Demo
 # Renders the demo walk-through videos (docs/proposals/demo-walkthroughs.md
 # §2, §5 and §6, scripts/demo/README.md): after the renderer's end-to-end
 # test, the sample transcript and every golden milestone directory
-# (tests/demo/golden/*/; none yet), each opening with a caption that names
+# (tests/demo/golden/*/; today m1a), each opening with a caption that names
 # the rendered commit (§6.4). The sample milestone (scripts/demo/sample/m1a)
 # is never rendered here: it is invented, but its id is M1a (§6.7).
 #
@@ -42,10 +42,10 @@ jobs:
     runs-on: ubuntu-24.04
     # §6.5: 15 minutes (setup, the e2e test and the sample render) plus,
     # for each golden milestone, twice its video length in minutes plus 2,
-    # rounded up. No golden milestone yet, so 15; the PR that adds a
-    # golden directory raises it (workflows.test.mjs computes the value
-    # from the committed goldens and fails until it matches).
-    timeout-minutes: 15
+    # rounded up: 21 with the golden milestone m1a; the PR that adds or
+    # lengthens a golden milestone raises it (workflows.test.mjs computes
+    # the value from the committed goldens and fails until it matches).
+    timeout-minutes: 21
     permissions:
       contents: read
     steps:
