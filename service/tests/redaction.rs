@@ -1107,3 +1107,76 @@ async fn recovery_errors_omit_the_responses_values() {
     .await;
     db.drop([pool]).await;
 }
+
+// ---------------------------------------------------------------------------
+// Runtime-role split, PR 1 (`docs/proposals/runtime-role-split.md`, R3 and
+// R4): the migrate URL, `SKYOAUTH_DATABASE_MIGRATE_URL`. Added by the coding
+// session; everything below this line belongs to that change. No database
+// is needed: the connection goes to port 1 on loopback, which refuses it.
+// ---------------------------------------------------------------------------
+
+/// A migrate configuration read as `migrate` reads it, from `migrate_url`
+/// and a runtime role. No runtime URL is set, so an ambient `PGHOSTADDR`
+/// cannot make it a refusal.
+fn split_migrate_config(
+    migrate_url: &str,
+) -> Result<persistence::MigrateConfig, persistence::ConfigError> {
+    persistence::MigrateConfig::from_lookup(|var| match var {
+        "SKYOAUTH_DATABASE_MIGRATE_URL" => Some(migrate_url.to_string()),
+        "SKYOAUTH_DATABASE_RUNTIME_ROLE" => Some("skyoauth_runtime".to_string()),
+        "SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS" => Some("2".to_string()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_migrate_url_connection_failure_omits_the_password() {
+    let url = format!("postgres://migrator:{SECRET}@127.0.0.1:1/skyoauth");
+    let config = split_migrate_config(&url).unwrap();
+    let debug = format!("{config:?}");
+    assert!(debug.contains("purpose: migrate"), "{debug}");
+    for fragment in [SECRET, "postgres://"] {
+        assert!(!debug.contains(fragment), "{fragment} in {debug}");
+    }
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::TRACE)
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    tracing::info!(database = ?config.database(), "connecting");
+    let err = persistence::connect(config.database())
+        .await
+        .expect_err("the connection was expected to fail");
+    drop(guard);
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("connecting"), "log capture is not working");
+    for (what, text) in [
+        ("Display", err.to_string()),
+        ("Debug", format!("{err:?}")),
+        ("logs", logs),
+    ] {
+        assert!(!text.contains(SECRET), "password in {what}: {text}");
+    }
+}
+
+#[test]
+fn migrate_url_errors_omit_the_password() {
+    for url in [
+        format!("mysql://migrator:{SECRET}@127.0.0.1:1/skyoauth"),
+        format!("postgres://migrator:40417?{SECRET}@127.0.0.1:1/skyoauth"),
+        format!("postgres://migrator@127.0.0.1:1/skyoauth#{SECRET}"),
+        format!("postgres://migrator@127.0.0.1:1/skyoauth?sslpassword={SECRET}"),
+        format!("postgres://migrator@127.0.0.1:1/skyoauth?user=x%3F{SECRET}"),
+    ] {
+        let err = split_migrate_config(&url).unwrap_err();
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(
+                text.contains("SKYOAUTH_DATABASE_MIGRATE_URL"),
+                "{url}: {text}"
+            );
+            assert!(!text.contains(SECRET), "{url}: {text}");
+        }
+    }
+}

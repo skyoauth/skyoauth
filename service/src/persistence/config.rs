@@ -4,8 +4,17 @@ use std::{fmt, net::IpAddr, ops::RangeInclusive, str::FromStr, time::Duration};
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 
-/// Environment variable holding the PostgreSQL connection URL.
+/// Environment variable holding the PostgreSQL connection URL of the runtime
+/// role, which the server will use. `migrate` falls back to it, as the one
+/// role of the deployment, when [`MIGRATE_URL_VAR`] is unset or empty.
 pub const DATABASE_URL_VAR: &str = "SKYOAUTH_DATABASE_URL";
+/// Environment variable holding the PostgreSQL connection URL of the migrate
+/// role, the owner of the schema. Read by `migrate` only.
+pub const MIGRATE_URL_VAR: &str = "SKYOAUTH_DATABASE_MIGRATE_URL";
+/// Environment variable naming the runtime group role that `migrate` grants
+/// the runtime privileges to. Read by `migrate` only, and required, with no
+/// default, whenever [`MIGRATE_URL_VAR`] is set.
+pub const RUNTIME_ROLE_VAR: &str = "SKYOAUTH_DATABASE_RUNTIME_ROLE";
 /// Environment variable holding the maximum pool size (default 10).
 pub const MAX_CONNECTIONS_VAR: &str = "SKYOAUTH_DATABASE_MAX_CONNECTIONS";
 /// Environment variable holding the connection acquire timeout in seconds
@@ -86,14 +95,27 @@ pub const QUERY_KEYS: [&str; 18] = [
 /// sqlx still reads the other `PG*` variables (`PGHOST`, `PGPORT`, `PGUSER`,
 /// `PGPASSWORD`, `PGDATABASE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
 /// `PGOPTIONS`, `PGAPPNAME`, `PGHOSTADDR`) for settings the URL does not
-/// carry. Set what matters in the URL.
+/// carry. Set what matters in the URL. They apply to every URL of the
+/// process alike, which is why [`MigrateConfig`] refuses `PGHOSTADDR` when
+/// both URLs are set.
 ///
-/// `Debug` prints host, `hostaddr`, port, database, username, the SSL mode
-/// and the pool limits, never the password or the URL. The parsed sqlx
-/// connect options are not exposed outside the `persistence` module, because
-/// their `Debug` includes the password.
+/// # Two URLs
+///
+/// The migrate URL ([`MIGRATE_URL_VAR`]) and the runtime URL
+/// ([`DATABASE_URL_VAR`]) are each read by [`DatabaseConfig::from_lookup`],
+/// which is given the variable to read: each gets the TLS default above on
+/// its own, nothing written in one is inherited by the other, and a
+/// [`ConfigError`] names the variable that was read.
+///
+/// `Debug` prints the purpose (`migrate` or `runtime`), host, `hostaddr`,
+/// port, database, username, the SSL mode and the pool limits, never the
+/// password or the URL. The parsed sqlx connect options are not exposed
+/// outside the `persistence` module, because their `Debug` includes the
+/// password.
 #[derive(Clone)]
 pub struct DatabaseConfig {
+    /// What the connection is for; only `Debug` shows it.
+    purpose: Purpose,
     connect: PgConnectOptions,
     /// The address sqlx dials instead of resolving the host name. Kept here
     /// because [`PgConnectOptions`] has no getter for it.
@@ -102,62 +124,103 @@ pub struct DatabaseConfig {
     acquire_timeout: Duration,
 }
 
-/// A configuration error. Messages never include the connection URL, since
-/// it may carry a password.
+/// What a [`DatabaseConfig`] connects for, shown by its `Debug`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The `migrate` command: the migrate role, from [`MIGRATE_URL_VAR`], or
+    /// the one role of a deployment that sets only [`DATABASE_URL_VAR`].
+    Migrate,
+    /// The server and the other commands: the runtime URL,
+    /// [`DATABASE_URL_VAR`].
+    Runtime,
+}
+
+impl Purpose {
+    /// `migrate` or `runtime`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Migrate => "migrate",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
+/// A configuration error. Messages name the variable that was read and
+/// never include anything from a connection URL, since it may carry a
+/// password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     /// A required variable is unset or empty.
     Missing(&'static str),
-    /// The connection URL is not a valid `postgres://` or `postgresql://` URL.
-    InvalidUrl,
-    /// The connection URL has a reserved character that must be
-    /// percent-encoded, such as an `@`, `/`, `?` or `#` in the password.
-    UnencodedUrlCharacter,
-    /// The connection URL has a `#` fragment.
-    UrlFragment,
-    /// The connection URL has a query key that is not in [`QUERY_KEYS`] and
-    /// not of the form `options[NAME]`.
-    UnsupportedQueryParameter,
-    /// The connection URL sets a user or database name containing `?`.
-    QuestionMarkInName,
+    /// The connection URL in the named variable is not a valid `postgres://`
+    /// or `postgresql://` URL.
+    InvalidUrl(&'static str),
+    /// The connection URL in the named variable has a reserved character
+    /// that must be percent-encoded, such as an `@`, `/`, `?` or `#` in the
+    /// password.
+    UnencodedUrlCharacter(&'static str),
+    /// The connection URL in the named variable has a `#` fragment.
+    UrlFragment(&'static str),
+    /// The connection URL in the named variable has a query key that is not
+    /// in [`QUERY_KEYS`] and not of the form `options[NAME]`.
+    UnsupportedQueryParameter(&'static str),
+    /// The connection URL in the named variable sets a user or database name
+    /// containing `?`.
+    QuestionMarkInName(&'static str),
     /// A numeric setting is not an integer within its bounds.
     OutOfRange {
         var: &'static str,
         bounds: RangeInclusive<u32>,
     },
+    /// [`MIGRATE_URL_VAR`] is set but [`RUNTIME_ROLE_VAR`] is unset or empty.
+    RuntimeRoleMissing,
+    /// `PGHOSTADDR` is set while both [`MIGRATE_URL_VAR`] and
+    /// [`DATABASE_URL_VAR`] are: it would redirect both connections.
+    AmbientHostaddrWithTwoUrls,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(var) => write!(f, "{var} is not set"),
-            Self::InvalidUrl => write!(
+            Self::InvalidUrl(var) => {
+                write!(f, "{var} is not a valid postgres:// or postgresql:// URL")
+            }
+            Self::UnencodedUrlCharacter(var) => write!(
                 f,
-                "{DATABASE_URL_VAR} is not a valid postgres:// or postgresql:// URL"
-            ),
-            Self::UnencodedUrlCharacter => write!(
-                f,
-                "{DATABASE_URL_VAR} has a character that must be percent-encoded: \
+                "{var} has a character that must be percent-encoded: \
                  '@', '/', '?' or '#' in the user name or password, '@' or '/' in \
                  the database name, or '@' or '?' in the query or fragment (for \
                  example '@' as %40, '/' as %2F and '?' as %3F)"
             ),
-            Self::UrlFragment => write!(
+            Self::UrlFragment(var) => write!(
                 f,
-                "{DATABASE_URL_VAR} has a '#' fragment, which would drop the query \
+                "{var} has a '#' fragment, which would drop the query \
                  parameters after it; percent-encode '#' as %23"
             ),
-            Self::UnsupportedQueryParameter => write!(
+            Self::UnsupportedQueryParameter(var) => write!(
                 f,
-                "{DATABASE_URL_VAR} has a query parameter that is not supported; the \
+                "{var} has a query parameter that is not supported; the \
                  supported keys are {} and options[NAME] (percent-encode '&' and '#' \
                  in values as %26 and %23)",
                 QUERY_KEYS.join(", ")
             ),
-            Self::QuestionMarkInName => write!(
+            Self::QuestionMarkInName(var) => write!(
                 f,
-                "{DATABASE_URL_VAR} sets a user or database name containing '?', which \
+                "{var} sets a user or database name containing '?', which \
                  is not supported (separate query parameters with '&')"
+            ),
+            Self::RuntimeRoleMissing => write!(
+                f,
+                "{RUNTIME_ROLE_VAR} is not set; it is required, with no default, \
+                 when {MIGRATE_URL_VAR} is set: it names the runtime group role \
+                 that migrate grants the runtime privileges to"
+            ),
+            Self::AmbientHostaddrWithTwoUrls => write!(
+                f,
+                "PGHOSTADDR is set while both {MIGRATE_URL_VAR} and \
+                 {DATABASE_URL_VAR} are set; it would redirect both connections, \
+                 so unset it and put hostaddr in each URL that needs one"
             ),
             Self::OutOfRange { var, bounds } => write!(
                 f,
@@ -173,7 +236,8 @@ impl std::error::Error for ConfigError {}
 
 impl DatabaseConfig {
     /// Builds a configuration from parsed connect options, enforcing the
-    /// same bounds as [`DatabaseConfig::from_env`].
+    /// same bounds as [`DatabaseConfig::from_env`]. Its purpose is
+    /// [`Purpose::Runtime`].
     ///
     /// `hostaddr` is the address to dial instead of resolving the host name.
     /// `Some` is applied to `connect`, replacing any address set there, and
@@ -219,6 +283,7 @@ impl DatabaseConfig {
             None => connect,
         };
         Self::build(
+            Purpose::Runtime,
             connect,
             hostaddr.or(ambient_hostaddr),
             max_connections,
@@ -230,6 +295,7 @@ impl DatabaseConfig {
     /// already applied it to `connect` (or sqlx did), so it is not applied
     /// here.
     fn build(
+        purpose: Purpose,
         connect: PgConnectOptions,
         hostaddr: Option<IpAddr>,
         max_connections: u32,
@@ -253,6 +319,7 @@ impl DatabaseConfig {
             );
         }
         Ok(Self {
+            purpose,
             connect: connect.application_name("skyoauth-service"),
             hostaddr,
             max_connections,
@@ -260,50 +327,62 @@ impl DatabaseConfig {
         })
     }
 
-    /// Reads the configuration from the process environment.
+    /// Reads the runtime configuration ([`DATABASE_URL_VAR`], purpose
+    /// [`Purpose::Runtime`]) from the process environment. `migrate` reads
+    /// [`MigrateConfig::from_env`] instead.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|var| std::env::var(var).ok())
+        Self::from_lookup(DATABASE_URL_VAR, Purpose::Runtime, |var| {
+            std::env::var(var).ok()
+        })
     }
 
     /// Reads the configuration through `lookup`, which maps a variable name
-    /// to its value. Unset or empty numeric settings take their defaults.
+    /// to its value: the URL from `url_var`, and the pool settings. Unset or
+    /// empty numeric settings take their defaults. Errors name `url_var`.
     ///
     /// `PGHOSTADDR` is read from the process environment, not through
     /// `lookup`, because that is where sqlx reads it.
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        Self::from_lookup_with_ambient_hostaddr(lookup, env_hostaddr())
+    pub fn from_lookup(
+        url_var: &'static str,
+        purpose: Purpose,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        Self::from_lookup_with_ambient_hostaddr(url_var, purpose, lookup, env_hostaddr())
     }
 
     /// [`DatabaseConfig::from_lookup`] with the `PGHOSTADDR` value passed in,
     /// so tests do not depend on the environment.
     fn from_lookup_with_ambient_hostaddr(
+        url_var: &'static str,
+        purpose: Purpose,
         lookup: impl Fn(&str) -> Option<String>,
         ambient_hostaddr: Option<IpAddr>,
     ) -> Result<Self, ConfigError> {
         let get = |var| lookup(var).filter(|value| !value.is_empty());
-        let url = get(DATABASE_URL_VAR).ok_or(ConfigError::Missing(DATABASE_URL_VAR))?;
+        let url = get(url_var).ok_or(ConfigError::Missing(url_var))?;
         let scheme = url.split_once("://").map(|(scheme, _)| scheme);
         if !matches!(scheme, Some("postgres" | "postgresql")) {
-            return Err(ConfigError::InvalidUrl);
+            return Err(ConfigError::InvalidUrl(url_var));
         }
         // Checked before sqlx sees the URL: sqlx logs unrecognized query
         // parameters, with their values, while parsing.
         if has_unencoded_url_character(&url) {
-            return Err(ConfigError::UnencodedUrlCharacter);
+            return Err(ConfigError::UnencodedUrlCharacter(url_var));
         }
         // Parse errors are dropped: their messages may echo part of the URL.
-        let parsed = url::Url::parse(&url).map_err(|_| ConfigError::InvalidUrl)?;
+        let parsed = url::Url::parse(&url).map_err(|_| ConfigError::InvalidUrl(url_var))?;
         if parsed.fragment().is_some() {
-            return Err(ConfigError::UrlFragment);
+            return Err(ConfigError::UrlFragment(url_var));
         }
         let pairs = query_pairs(&parsed);
         if !pairs.iter().all(|(key, _)| is_supported_query_key(key)) {
-            return Err(ConfigError::UnsupportedQueryParameter);
+            return Err(ConfigError::UnsupportedQueryParameter(url_var));
         }
         if has_question_mark_in_name(&parsed, &pairs) {
-            return Err(ConfigError::QuestionMarkInName);
+            return Err(ConfigError::QuestionMarkInName(url_var));
         }
-        let connect = PgConnectOptions::from_str(&url).map_err(|_| ConfigError::InvalidUrl)?;
+        let connect =
+            PgConnectOptions::from_str(&url).map_err(|_| ConfigError::InvalidUrl(url_var))?;
         let hostaddr = url_hostaddr(&pairs).or(ambient_hostaddr);
         let mode = effective_ssl_mode(
             url_sets_ssl_mode(&pairs),
@@ -318,6 +397,7 @@ impl DatabaseConfig {
         let max_connections = number(MAX_CONNECTIONS_VAR, 10, MAX_CONNECTIONS)?;
         let acquire_timeout = number(ACQUIRE_TIMEOUT_VAR, 10, ACQUIRE_TIMEOUT_SECS)?;
         Self::build(
+            purpose,
             connect,
             hostaddr,
             max_connections,
@@ -345,6 +425,7 @@ impl DatabaseConfig {
 impl fmt::Debug for DatabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DatabaseConfig")
+            .field("purpose", &format_args!("{}", self.purpose.as_str()))
             .field("host", &self.connect.get_host())
             .field("hostaddr", &self.hostaddr)
             .field("port", &self.connect.get_port())
@@ -354,6 +435,97 @@ impl fmt::Debug for DatabaseConfig {
             .field("max_connections", &self.max_connections)
             .field("acquire_timeout", &self.acquire_timeout)
             .finish_non_exhaustive()
+    }
+}
+
+/// The configuration of `migrate`: its connection, and the runtime group
+/// role it grants the runtime privileges to, if any.
+///
+/// - With [`MIGRATE_URL_VAR`] set and nonempty, `migrate` connects with that
+///   URL, and [`RUNTIME_ROLE_VAR`] is required (no default: with a default
+///   name, two instances in one cluster would share a runtime role).
+///   [`DATABASE_URL_VAR`], the runtime URL, is not parsed: `migrate` does not
+///   connect with it.
+/// - Otherwise `migrate` falls back to [`DATABASE_URL_VAR`], as the one role
+///   of the deployment, and grants nothing; [`RUNTIME_ROLE_VAR`] is not read.
+///   The caller logs that the guard triggers are then a tripwire only.
+///
+/// Either way the URL is read by [`DatabaseConfig::from_lookup`] with
+/// [`Purpose::Migrate`], so errors name the variable that was read. When
+/// both URLs are set, a `PGHOSTADDR` in the process environment is refused
+/// ([`ConfigError::AmbientHostaddrWithTwoUrls`]): sqlx would apply it to
+/// whichever URL has no `hostaddr`, so one value would redirect both.
+#[derive(Debug, Clone)]
+pub struct MigrateConfig {
+    database: DatabaseConfig,
+    runtime_role: Option<String>,
+}
+
+impl MigrateConfig {
+    /// Reads the configuration from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|var| std::env::var(var).ok())
+    }
+
+    /// Reads the configuration through `lookup`, as
+    /// [`DatabaseConfig::from_lookup`] does. `PGHOSTADDR` is read from the
+    /// process environment, not through `lookup`, because that is where
+    /// sqlx reads it.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::from_lookup_with_ambient_hostaddr(lookup, std::env::var("PGHOSTADDR").ok())
+    }
+
+    /// [`MigrateConfig::from_lookup`] with the raw `PGHOSTADDR` value passed
+    /// in, so tests do not depend on the environment.
+    fn from_lookup_with_ambient_hostaddr(
+        lookup: impl Fn(&str) -> Option<String>,
+        ambient_hostaddr: Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let get = |var| lookup(var).filter(|value: &String| !value.is_empty());
+        // Parsed as sqlx parses it: an unparsable value is ignored.
+        let ambient_address = ambient_hostaddr
+            .as_deref()
+            .and_then(|value| value.parse().ok());
+        if get(MIGRATE_URL_VAR).is_none() {
+            let database = DatabaseConfig::from_lookup_with_ambient_hostaddr(
+                DATABASE_URL_VAR,
+                Purpose::Migrate,
+                &lookup,
+                ambient_address,
+            )?;
+            return Ok(Self {
+                database,
+                runtime_role: None,
+            });
+        }
+        let runtime_role = get(RUNTIME_ROLE_VAR).ok_or(ConfigError::RuntimeRoleMissing)?;
+        if ambient_hostaddr.is_some_and(|value| !value.is_empty())
+            && get(DATABASE_URL_VAR).is_some()
+        {
+            return Err(ConfigError::AmbientHostaddrWithTwoUrls);
+        }
+        let database = DatabaseConfig::from_lookup_with_ambient_hostaddr(
+            MIGRATE_URL_VAR,
+            Purpose::Migrate,
+            &lookup,
+            ambient_address,
+        )?;
+        Ok(Self {
+            database,
+            runtime_role: Some(runtime_role),
+        })
+    }
+
+    /// The connection `migrate` uses.
+    pub fn database(&self) -> &DatabaseConfig {
+        &self.database
+    }
+
+    /// The runtime group role to grant the runtime privileges to:
+    /// [`RUNTIME_ROLE_VAR`] when [`MIGRATE_URL_VAR`] is set, `None` in the
+    /// single-role fallback, which grants nothing.
+    pub fn runtime_role(&self) -> Option<&str> {
+        self.runtime_role.as_deref()
     }
 }
 
@@ -512,6 +684,8 @@ mod tests {
         ambient_hostaddr: Option<IpAddr>,
     ) -> Result<DatabaseConfig, ConfigError> {
         DatabaseConfig::from_lookup_with_ambient_hostaddr(
+            DATABASE_URL_VAR,
+            Purpose::Runtime,
             |var| {
                 vars.iter()
                     .find(|(k, _)| *k == var)
@@ -562,7 +736,7 @@ mod tests {
             SECRET.to_string(),
         ] {
             let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-            assert_eq!(err, ConfigError::InvalidUrl, "{url}");
+            assert_eq!(err, ConfigError::InvalidUrl(DATABASE_URL_VAR), "{url}");
             assert!(!err.to_string().contains(SECRET));
         }
     }
@@ -839,7 +1013,11 @@ mod tests {
         for separator in ["?", "/", "#", "@"] {
             let url = format!("postgres://u:40417{separator}{SECRET}@db.example/skyoauth");
             let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-            assert_eq!(err, ConfigError::UnencodedUrlCharacter, "{url}");
+            assert_eq!(
+                err,
+                ConfigError::UnencodedUrlCharacter(DATABASE_URL_VAR),
+                "{url}"
+            );
             let message = err.to_string();
             assert!(message.contains("percent-encoded"), "{message}");
             assert!(
@@ -932,7 +1110,7 @@ mod tests {
 
     #[test]
     fn an_unsupported_query_key_is_rejected_without_echoing_any_of_the_url() {
-        let canonical = ConfigError::UnsupportedQueryParameter.to_string();
+        let canonical = ConfigError::UnsupportedQueryParameter(DATABASE_URL_VAR).to_string();
         for key in REJECTED_KEYS {
             for query in [
                 format!("{key}={SECRET}"),
@@ -940,7 +1118,11 @@ mod tests {
             ] {
                 let url = format!("postgres://u@db.example/skyoauth?{query}");
                 let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-                assert_eq!(err, ConfigError::UnsupportedQueryParameter, "{url}");
+                assert_eq!(
+                    err,
+                    ConfigError::UnsupportedQueryParameter(DATABASE_URL_VAR),
+                    "{url}"
+                );
                 let message = err.to_string();
                 assert_eq!(message, canonical);
                 assert!(!message.contains(SECRET), "{message}");
@@ -956,7 +1138,11 @@ mod tests {
             format!("postgres://u@db.example/skyoauth?password=pw-head&{SECRET}"),
         ] {
             let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-            assert_eq!(err, ConfigError::UnsupportedQueryParameter, "{url}");
+            assert_eq!(
+                err,
+                ConfigError::UnsupportedQueryParameter(DATABASE_URL_VAR),
+                "{url}"
+            );
         }
         assert!(canonical.contains(
             "sslmode, ssl-mode, sslrootcert, ssl-root-cert, ssl-ca, sslcert, ssl-cert, \
@@ -976,7 +1162,7 @@ mod tests {
             format!("postgres://u@db.example#{SECRET}"),
         ] {
             let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-            assert_eq!(err, ConfigError::UrlFragment, "{url}");
+            assert_eq!(err, ConfigError::UrlFragment(DATABASE_URL_VAR), "{url}");
             let message = err.to_string();
             assert!(message.contains("'#' fragment"), "{message}");
             assert!(!message.contains(SECRET), "{message}");
@@ -993,7 +1179,11 @@ mod tests {
         ] {
             let url = format!("postgres://u@db.example/skyoauth?{query}");
             let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-            assert_eq!(err, ConfigError::UnencodedUrlCharacter, "{url}");
+            assert_eq!(
+                err,
+                ConfigError::UnencodedUrlCharacter(DATABASE_URL_VAR),
+                "{url}"
+            );
             assert!(!err.to_string().contains(SECRET));
         }
     }
@@ -1008,7 +1198,11 @@ mod tests {
         ] {
             assert!(!has_unencoded_url_character(&url), "{url}");
             let err = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
-            assert_eq!(err, ConfigError::QuestionMarkInName, "{url}");
+            assert_eq!(
+                err,
+                ConfigError::QuestionMarkInName(DATABASE_URL_VAR),
+                "{url}"
+            );
             assert!(!err.to_string().contains(SECRET));
         }
         // A `?` elsewhere, percent-encoded, is fine.
@@ -1145,7 +1339,7 @@ mod tests {
             .unwrap();
             assert_eq!(config.hostaddr, Some(LOOPBACK));
             assert!(!flagged(&config));
-            let config = DatabaseConfig::from_lookup(|var| {
+            let config = DatabaseConfig::from_lookup(DATABASE_URL_VAR, Purpose::Runtime, |var| {
                 (var == DATABASE_URL_VAR).then(|| "postgres://u@localhost/db".to_string())
             })
             .unwrap();
@@ -1185,5 +1379,325 @@ mod tests {
         let (mode, hostaddr) = ambient("postgres://u@localhost/db?hostaddr=127.0.0.1");
         assert!(matches!(mode, PgSslMode::Prefer), "{mode:?}");
         assert_eq!(hostaddr, Some(LOOPBACK));
+    }
+
+    // The migrate configuration (runtime-role proposal, R3, R4 and R4a).
+
+    const MIGRATE_SECRET: &str = "m1gr4te-pw";
+
+    fn migrate_config(
+        vars: &[(&str, &str)],
+        ambient_hostaddr: Option<&str>,
+    ) -> Result<MigrateConfig, ConfigError> {
+        MigrateConfig::from_lookup_with_ambient_hostaddr(
+            |var| {
+                vars.iter()
+                    .find(|(k, _)| *k == var)
+                    .map(|(_, v)| v.to_string())
+            },
+            ambient_hostaddr.map(String::from),
+        )
+    }
+
+    fn migrate_url() -> String {
+        format!("postgres://migrator:{MIGRATE_SECRET}@migrate-db.example:5433/skyoauth")
+    }
+
+    fn runtime_url() -> String {
+        format!("postgres://runtime:{SECRET}@runtime-db.example:5434/skyoauth")
+    }
+
+    #[test]
+    fn the_migrate_url_takes_precedence_over_the_runtime_url() {
+        let (migrate, runtime) = (migrate_url(), runtime_url());
+        let (migrate, runtime) = (migrate.as_str(), runtime.as_str());
+        let config = migrate_config(
+            &[
+                (DATABASE_URL_VAR, runtime),
+                (MIGRATE_URL_VAR, migrate),
+                (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.runtime_role(), Some("skyoauth_runtime"));
+        let connect = config.database().connect_options();
+        assert_eq!(connect.get_host(), "migrate-db.example");
+        assert_eq!(connect.get_port(), 5433);
+        assert_eq!(connect.get_username(), "migrator");
+        assert_eq!(config.database().purpose, Purpose::Migrate);
+        // The runtime URL is not parsed by `migrate`.
+        let config = migrate_config(
+            &[
+                (DATABASE_URL_VAR, "mysql://not-a-postgres-url"),
+                (MIGRATE_URL_VAR, migrate),
+                (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.database().connect_options().get_port(), 5433);
+    }
+
+    #[test]
+    fn without_a_migrate_url_migrate_falls_back_to_the_runtime_url_with_no_role() {
+        let runtime = runtime_url();
+        let runtime = runtime.as_str();
+        for vars in [
+            &[(DATABASE_URL_VAR, runtime)][..],
+            &[(DATABASE_URL_VAR, runtime), (MIGRATE_URL_VAR, "")][..],
+            // The role variable is not read without the migrate URL.
+            &[
+                (DATABASE_URL_VAR, runtime),
+                (MIGRATE_URL_VAR, ""),
+                (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+            ][..],
+        ] {
+            let config = migrate_config(vars, None).unwrap();
+            assert_eq!(config.runtime_role(), None, "{vars:?}");
+            let connect = config.database().connect_options();
+            assert_eq!(connect.get_host(), "runtime-db.example");
+            assert_eq!(connect.get_username(), "runtime");
+            assert_eq!(config.database().purpose, Purpose::Migrate);
+        }
+        for vars in [
+            &[][..],
+            &[(MIGRATE_URL_VAR, ""), (DATABASE_URL_VAR, "")][..],
+        ] {
+            let err = migrate_config(vars, None).unwrap_err();
+            assert_eq!(err, ConfigError::Missing(DATABASE_URL_VAR));
+            assert_eq!(err.to_string(), "SKYOAUTH_DATABASE_URL is not set");
+        }
+    }
+
+    #[test]
+    fn the_runtime_role_is_required_with_the_migrate_url() {
+        let (migrate, runtime) = (migrate_url(), runtime_url());
+        let (migrate, runtime) = (migrate.as_str(), runtime.as_str());
+        for vars in [
+            &[(MIGRATE_URL_VAR, migrate)][..],
+            &[(MIGRATE_URL_VAR, migrate), (RUNTIME_ROLE_VAR, "")][..],
+            &[(MIGRATE_URL_VAR, migrate), (DATABASE_URL_VAR, runtime)][..],
+        ] {
+            let err = migrate_config(vars, None).unwrap_err();
+            assert_eq!(err, ConfigError::RuntimeRoleMissing);
+            let message = err.to_string();
+            assert!(
+                message.starts_with("SKYOAUTH_DATABASE_RUNTIME_ROLE is not set;"),
+                "{message}"
+            );
+            assert!(
+                message.contains("SKYOAUTH_DATABASE_MIGRATE_URL"),
+                "{message}"
+            );
+            for fragment in [MIGRATE_SECRET, SECRET, "migrator", "example", "postgres://"] {
+                assert!(!message.contains(fragment), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn pghostaddr_is_refused_when_both_urls_are_set() {
+        let (migrate, runtime) = (migrate_url(), runtime_url());
+        let (migrate, runtime) = (migrate.as_str(), runtime.as_str());
+        let both = [
+            (MIGRATE_URL_VAR, migrate),
+            (DATABASE_URL_VAR, runtime),
+            (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+        ];
+        // An unparsable value is refused too: the check is on the variable.
+        for ambient in ["10.0.0.5", "127.0.0.1", "not-an-address"] {
+            let err = migrate_config(&both, Some(ambient)).unwrap_err();
+            assert_eq!(err, ConfigError::AmbientHostaddrWithTwoUrls, "{ambient}");
+            let message = err.to_string();
+            assert!(
+                message.starts_with("PGHOSTADDR is set while both"),
+                "{message}"
+            );
+            for fragment in [MIGRATE_SECRET, SECRET, "migrator", "example", ambient] {
+                assert!(!message.contains(fragment), "{message}");
+            }
+        }
+        // An empty PGHOSTADDR is not set.
+        assert!(migrate_config(&both, Some("")).is_ok());
+        // With one URL, PGHOSTADDR keeps its documented effect: it decides
+        // the remote judgement of that URL.
+        for vars in [
+            &[
+                (MIGRATE_URL_VAR, "postgres://u@localhost/skyoauth"),
+                (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+            ][..],
+            &[(DATABASE_URL_VAR, "postgres://u@localhost/skyoauth")][..],
+        ] {
+            let config = migrate_config(vars, Some("10.0.0.5")).unwrap();
+            assert_eq!(config.database().hostaddr, Some(REMOTE), "{vars:?}");
+            assert!(matches!(
+                config.database().connect_options().get_ssl_mode(),
+                PgSslMode::VerifyFull
+            ));
+        }
+    }
+
+    #[test]
+    fn url_errors_name_the_variable_that_was_read() {
+        type Variant = fn(&'static str) -> ConfigError;
+        let cases: [(String, Variant); 5] = [
+            (format!("mysql://u:{SECRET}@h/db"), ConfigError::InvalidUrl),
+            (
+                format!("postgres://u:40417?{SECRET}@h/db"),
+                ConfigError::UnencodedUrlCharacter,
+            ),
+            (
+                format!("postgres://u@h/db#{SECRET}"),
+                ConfigError::UrlFragment,
+            ),
+            (
+                format!("postgres://u@h/db?sslpassword={SECRET}"),
+                ConfigError::UnsupportedQueryParameter,
+            ),
+            (
+                format!("postgres://u@h/db?user=bob%3F{SECRET}"),
+                ConfigError::QuestionMarkInName,
+            ),
+        ];
+        for (url, expected) in cases {
+            // With the migrate URL set, its errors name it.
+            let err = migrate_config(
+                &[
+                    (MIGRATE_URL_VAR, &url),
+                    (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+                    (DATABASE_URL_VAR, "postgres://u@localhost/db"),
+                ],
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err, expected(MIGRATE_URL_VAR), "{url}");
+            let message = err.to_string();
+            assert!(
+                message.starts_with("SKYOAUTH_DATABASE_MIGRATE_URL "),
+                "{message}"
+            );
+            assert!(!message.contains(DATABASE_URL_VAR), "{message}");
+            assert!(!message.contains(SECRET), "{message}");
+            // In the fallback, and for the runtime URL, they name that one.
+            let fallback = migrate_config(&[(DATABASE_URL_VAR, &url)], None).unwrap_err();
+            let runtime = config(&[(DATABASE_URL_VAR, &url)]).unwrap_err();
+            for err in [fallback, runtime] {
+                assert_eq!(err, expected(DATABASE_URL_VAR), "{url}");
+                let message = err.to_string();
+                assert!(message.starts_with("SKYOAUTH_DATABASE_URL "), "{message}");
+                assert!(!message.contains(MIGRATE_URL_VAR), "{message}");
+                assert!(!message.contains(SECRET), "{message}");
+            }
+        }
+        let err = DatabaseConfig::from_lookup_with_ambient_hostaddr(
+            MIGRATE_URL_VAR,
+            Purpose::Migrate,
+            |_| None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "SKYOAUTH_DATABASE_MIGRATE_URL is not set");
+    }
+
+    #[test]
+    fn each_url_gets_the_strict_tls_default_on_its_own() {
+        let mode = |var, purpose, vars: &[(&str, &str)]| {
+            let lookup = |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            };
+            DatabaseConfig::from_lookup_with_ambient_hostaddr(var, purpose, lookup, None)
+                .unwrap()
+                .connect_options()
+                .get_ssl_mode()
+        };
+        // A weak explicit mode in one URL does not weaken the other's default.
+        let vars = [
+            (MIGRATE_URL_VAR, "postgres://u@migrate-db.example/db"),
+            (
+                DATABASE_URL_VAR,
+                "postgres://u@runtime-db.example/db?sslmode=disable",
+            ),
+        ];
+        let migrate = mode(MIGRATE_URL_VAR, Purpose::Migrate, &vars);
+        assert!(matches!(migrate, PgSslMode::VerifyFull), "{migrate:?}");
+        let runtime = mode(DATABASE_URL_VAR, Purpose::Runtime, &vars);
+        assert!(matches!(runtime, PgSslMode::Disable), "{runtime:?}");
+        let vars = [
+            (MIGRATE_URL_VAR, "postgres://u@localhost/db"),
+            (DATABASE_URL_VAR, "postgres://u@runtime-db.example/db"),
+        ];
+        let migrate = mode(MIGRATE_URL_VAR, Purpose::Migrate, &vars);
+        assert!(matches!(migrate, PgSslMode::Prefer), "{migrate:?}");
+        let runtime = mode(DATABASE_URL_VAR, Purpose::Runtime, &vars);
+        assert!(matches!(runtime, PgSslMode::VerifyFull), "{runtime:?}");
+        // And through `MigrateConfig`.
+        let config = migrate_config(
+            &[
+                (MIGRATE_URL_VAR, "postgres://u@migrate-db.example/db"),
+                (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+                (
+                    DATABASE_URL_VAR,
+                    "postgres://u@runtime-db.example/db?sslmode=disable",
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+        let migrate = config.database().connect_options().get_ssl_mode();
+        assert!(matches!(migrate, PgSslMode::VerifyFull), "{migrate:?}");
+    }
+
+    #[test]
+    fn debug_shows_the_purpose_and_omits_the_password_and_the_url() {
+        let (migrate, runtime) = (migrate_url(), runtime_url());
+        let (migrate, runtime) = (migrate.as_str(), runtime.as_str());
+        let two_urls = migrate_config(
+            &[
+                (MIGRATE_URL_VAR, migrate),
+                (DATABASE_URL_VAR, runtime),
+                (RUNTIME_ROLE_VAR, "skyoauth_runtime"),
+            ],
+            None,
+        )
+        .unwrap();
+        let fallback = migrate_config(&[(DATABASE_URL_VAR, runtime)], None).unwrap();
+        let runtime_config = config(&[(DATABASE_URL_VAR, runtime)]).unwrap();
+        let new = new_config("localhost", None, None);
+        for (debug, purpose, host) in [
+            (
+                format!("{:?}", two_urls.database()),
+                "purpose: migrate,",
+                "migrate-db.example",
+            ),
+            (
+                format!("{two_urls:?}"),
+                "purpose: migrate,",
+                "migrate-db.example",
+            ),
+            (
+                format!("{:?}", fallback.database()),
+                "purpose: migrate,",
+                "runtime-db.example",
+            ),
+            (
+                format!("{runtime_config:?}"),
+                "purpose: runtime,",
+                "runtime-db.example",
+            ),
+            (format!("{new:?}"), "purpose: runtime,", "localhost"),
+        ] {
+            assert!(debug.contains(purpose), "{debug}");
+            assert!(debug.contains(host), "{debug}");
+            for fragment in [MIGRATE_SECRET, SECRET, "postgres://", "postgresql://"] {
+                assert!(!debug.contains(fragment), "{fragment} in {debug}");
+            }
+        }
+        // `migrate` also reads only the migrate URL's host.
+        assert!(!format!("{two_urls:?}").contains("runtime-db.example"));
+        assert_eq!(Purpose::Migrate.as_str(), "migrate");
+        assert_eq!(Purpose::Runtime.as_str(), "runtime");
     }
 }

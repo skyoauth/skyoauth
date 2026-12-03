@@ -1147,11 +1147,15 @@ below. A database created from an earlier `0005` is recreated.
     `approve` also on its `actor_id` (no other kind reads it); otherwise
     `42501`. The second-approver flow also takes
     the `instance_security_policy` row `FOR SHARE`, which needs `SELECT`
-    on it and `UPDATE` on one of its columns: grant `UPDATE (instance_id)`,
-    a column `instance_security_policy_immutable` keeps unchangeable, as
-    `0010` and `0011` prescribe for their tables. Like theirs, these grants
-    take effect once the migrate and runtime roles split (a T10.1
-    follow-up); `0005` issues no `GRANT`.
+    on it and `UPDATE` on one of its columns. This text prescribed
+    `UPDATE (instance_id)`, a column `instance_security_policy_immutable`
+    keeps unchangeable, so that a policy-row locker could lock the row but
+    not change it. With one runtime role that closes nothing: the same role
+    runs the toggle and holds `UPDATE (widening_second_approver)` anyway,
+    and the grants file gives it that and the mirror's columns, not
+    `UPDATE (instance_id)` (runtime-role proposal, section 4 and F1). Only
+    a role per admin writer would close it, which is not proposed; `0005`
+    issues no `GRANT`.
   - **Index.** `administrative_operation_open_by_tenant` on
     `(tenant_id, id)`, partial: unconsumed, unrevoked rows with an
     `expires_at`. It serves the approver's read path (OQ-API-14; D22); rows
@@ -2295,10 +2299,12 @@ Choices marked "(inferred)" are its own.
   privilege still lets the role lock assignment rows `FOR UPDATE`, which
   blocks other writers until it ends its transaction but changes nothing.
   The `UPDATE (id)` grant closes the re-enable path only for a role that
-  writes list rows and nothing else: the runtime role that calls
-  `update_audience_tenant_assignment` needs `UPDATE` on `status` anyway, so
-  the closure takes effect once the migrate and runtime roles are split
-  (T10.1 follow-up); today one URL serves both.
+  writes list rows and nothing else. Splitting the migrate and runtime
+  roles does not provide one: the one runtime role also calls
+  `update_audience_tenant_assignment` and `admin::workload`'s disable, so
+  it holds `UPDATE` on `status` anyway, and the grants file gives it that,
+  not `UPDATE (id)` (runtime-role proposal, section 4 and F1). Only a role
+  per admin writer would close the path, which is not proposed.
   The test `list_row_writers_need_select_and_update_on_the_assignment`
   checks each case. A `SECURITY DEFINER` function would need no privilege
   of the writer, but every guard of this schema is `SECURITY INVOKER`
@@ -2368,7 +2374,11 @@ Choices marked "(inferred)" are its own.
 - **Frozen comments.** The `0003` and `0004` comments that the composite
   key proves an audience is assigned to the owner's tenant still hold; the
   enabled half is this migration's. `0006` and `0009` say nothing about
-  assignment status.
+  assignment status. Erratum: the `0010` comment (lines 66–72) gives
+  `UPDATE (id)` as the prescribed grant for the `FOR SHARE` lock; the
+  runtime role holds `UPDATE` on `status` and the other mutable columns
+  instead (see "Privileges" above and the runtime-role proposal, F1), so
+  `UPDATE (id)` is not granted and closes nothing.
 
 ## What 0011 adds
 
@@ -2480,9 +2490,11 @@ validates no existing row. Choices marked "(inferred)" are its own.
   while a destination writer with table-level `UPDATE` could enable a
   disabled entry and write a source on it, or disable one, which is the
   egress entry writer's job. That is why the grant must be column-level.
-  As in `0010`, the `UPDATE (id)` closure takes effect only once the
-  migrate and runtime roles are split (T10.1 follow-up); today one URL
-  serves both, so the runtime role holds table-level privileges anyway.
+  As in `0010`, the `UPDATE (id)` closure holds only for a role that
+  writes destinations and nothing else. The one runtime role of the role
+  split also runs `admin::egress`'s enable and disable, so it holds
+  `UPDATE (status)` on the entries anyway, and the grants file gives it
+  that, not `UPDATE (id)` (runtime-role proposal, section 4 and F1).
   The tests `destination_writers_need_select_and_update_on_the_entries`
   and `a_table_level_update_lets_a_destination_writer_flip_an_entry`
   check both.
@@ -2544,6 +2556,11 @@ validates no existing row. Choices marked "(inferred)" are its own.
 - **Frozen comments.** The `0004` comment on the destination columns ("a
   write that leaves them unchanged must not be rejected for a missing or
   disabled entry") still holds: the guard checks only a changed member.
+  Erratum: the `0011` comment (lines 86–91) says the `UPDATE` is granted
+  "on an immutable column such as id only, never on status"; the one
+  runtime role holds `UPDATE (status, revision)` on the entries for the
+  egress allowlist writer, so that is not how it is granted (see "Function
+  and privileges" above and the runtime-role proposal, F1).
 
 ## Limits
 
@@ -2553,9 +2570,17 @@ validates no existing row. Choices marked "(inferred)" are its own.
   The real control is a runtime role that does not own the tables, together
   with the pinned `search_path` of the guard functions: a non-owner role
   alone is not enough, because without the pin a temporary table shadows the
-  chain head for it. Today one `SKYOAUTH_DATABASE_URL`
-  serves both `migrate` and the server, and separating the roles is a
-  follow-up.
+  chain head for it. `migrate` grants that role its privileges when
+  `SKYOAUTH_DATABASE_MIGRATE_URL` and `SKYOAUTH_DATABASE_RUNTIME_ROLE` are
+  set (root `README.md`, "Database migrations";
+  `service/src/persistence/runtime_privileges.sql`). A deployment that sets
+  only `SKYOAUTH_DATABASE_URL` still has one role, and its guards stay a
+  tripwire. The server does not use the database yet; the later slice that
+  gives it a pool connects as the runtime role and checks its privileges
+  at start. Even then, the one runtime role can still rewrite policy, role
+  bindings, operator credentials and consumed state; what it cannot do is
+  rewrite or delete history, disable guards, shadow the chain head or
+  change the schema (runtime-role proposal, F3).
 - Under `session_replication_role = replica` (logical-replication apply,
   some restores), foreign keys are not enforced: their internal triggers
   fire only in origin mode. The `ENABLE ALWAYS` guards and the `CHECK`,
@@ -2665,7 +2690,15 @@ Open for all registry tables:
   constraint, never by the name conflict: treating a `23505` on the name
   key as "already created" could attach a subject to another subject's
   principal (lead decision, 2026-11-24).
-- Runtime-role privileges (the T10.1 runtime-role follow-up). The deferred
+- Runtime-role privileges (the T10.1 runtime-role follow-up). The grants
+  are in `service/src/persistence/runtime_privileges.sql`, which `migrate`
+  applies with the migrate URL set (the runtime-role proposal, section 4,
+  has the table and the code behind each grant); it gives the runtime role
+  every privilege listed below, `UPDATE (grant_id)` on
+  `service_grant_binding` for the `REPEATABLE READ` lock (F5), and, instead
+  of the lock-only `UPDATE (id)` grants, the `status` columns its admin
+  writers need (F1). What remains open is the tests that run the writers as
+  that role, and the server's start check. The deferred
   binding-set check runs with the caller's privileges: creating a grant
   needs, besides `INSERT`, `UPDATE` and `SELECT` on `service_grant` (the
   grant lock) and `SELECT` on `service_grant_binding`; with only `INSERT`
@@ -2683,9 +2716,10 @@ Open for all registry tables:
   `service_grant_resource_server` also needs `SELECT` on
   `audience_tenant_assignment` (at least `tenant_id`, `resource_server_id`
   and `status`) and `UPDATE` on at least one of its columns, which a
-  `FOR SHARE` lock requires, or the insert fails with `42501`; the
-  prescribed grant is `UPDATE (id)`, a column that cannot change ("What
-  0010 adds", "Privileges"); the test
+  `FOR SHARE` lock requires, or the insert fails with `42501`; for a role
+  that writes list rows only, the grant would be `UPDATE (id)`, a column
+  that cannot change ("What 0010 adds", "Privileges"; the one runtime role
+  holds `UPDATE (status)` anyway, F1); the test
   `list_row_writers_need_select_and_update_on_the_assignment` checks it.
   Since `0011`, writing a trust source `discovery_url` or
   `token_review_endpoint` also needs `SELECT` on `egress_allowlist_entry`
@@ -2693,9 +2727,11 @@ Open for all registry tables:
   locks `FOR SHARE` with the caller's privileges, or the write fails with
   `42501`; the test
   `destination_writers_need_select_and_update_on_the_entries` checks it.
-  Grant that `UPDATE` on `id` only (`GRANT UPDATE (id)`), never on the
-  table or on `status`: a table-level `UPDATE` would let a destination
-  writer enable or disable an entry ("What 0011 adds").
+  A role that writes destinations and nothing else would get that `UPDATE`
+  on `id` only (`GRANT UPDATE (id)`), never on the table or on `status`: a
+  table-level `UPDATE` would let a destination writer enable or disable an
+  entry ("What 0011 adds"). The one runtime role holds `UPDATE (status)`
+  for the egress allowlist writer anyway (F1).
 - A stored creation marker for impersonation grants, a possible later
   migration (lead ruling, 2026-11-21: no schema change in `0009`; a
   separate migration from the `0010` assignment guard, lead ruling of the
