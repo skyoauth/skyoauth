@@ -2,8 +2,8 @@
 //! `docs/proposals/audit-sink-forwarder.md`).
 //!
 //! `serve()` reads the sink configuration after the start checks and, when
-//! one is set, starts a [`SinkTask`] on the runtime pool before it binds
-//! the listener: the task validates the sink and then forwards, off the
+//! one is set, starts a [`SinkTask`] on the runtime pool before the
+//! listener serves: the task validates the sink and then forwards, off the
 //! startup critical path (a validation can take about 20 seconds). It
 //! ends when its shutdown future completes, the server's stop signal, and
 //! the server waits for it, within [`SinkTask::STOP_BOUND`], before it
@@ -120,7 +120,8 @@ impl SinkTask {
     /// startup mirror has written first (`mirrored`, what it did with the
     /// digest): a pass writes the validation time where none is stored;
     /// the first failure clears a stored time when the digest was
-    /// [`MirroredDigest::Unchanged`].
+    /// [`MirroredDigest::Unchanged`]. A result whose write fails is kept
+    /// and written again after a backoff until the write ends.
     ///
     /// # Errors
     ///

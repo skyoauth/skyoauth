@@ -1,4 +1,4 @@
-use std::{process::ExitCode, time::SystemTime};
+use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
 
 use skyoauth_service::{
     audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
@@ -94,21 +94,28 @@ async fn main() -> ExitCode {
 
 /// Runs the start checks on the runtime URL, then serves until a stop
 /// signal. A refusal is an error, so the process exits 1, before the
-/// listener is bound.
+/// listener is bound. `SKYOAUTH_ADDR` is read with the rest of the
+/// configuration, before the server connects, so an address that does not
+/// parse refuses the start then.
 ///
-/// After the checks it reads the audit sink's configuration once and
+/// After the checks it binds the listener, so an address it cannot listen
+/// on (one in use, say) refuses the start (exit 1) before anything is
+/// written; it then reads the audit sink's configuration once and
 /// mirrors the deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE` and
 /// the sink's digest (none for a partial or invalid configuration), into
 /// the instance security policy row ([`mirror::sync`], one transaction as
-/// the runtime role, inserting the row if there is none), before the
-/// listener binds. A mirror that fails refuses the start (exit 1, fail
+/// the runtime role, inserting the row if there is none), and only after
+/// the mirror committed does it accept connections. A bound listener
+/// serves nothing: connections wait in its backlog until then, and are
+/// closed with it if the start is refused. A mirror that fails refuses the
+/// start (exit 1, fail
 /// closed: the row would not reflect the deployment); a changed row is a
 /// WARN naming the columns, never a digest. A sink configuration with no
 /// sink variable is an INFO line. A partial or invalid one never stops the
 /// server (IR-053; A19): a [`SinkTask::config_error`] task forwards nothing and raises
 /// `audit_sink.config_invalid`, naming the variable, at once and every 60
 /// seconds. A configured sink gets a [`SinkTask`] on a handle of the
-/// runtime pool, spawned before the listener binds: it validates the sink
+/// runtime pool, spawned before the listener serves: it validates the sink
 /// in the background (a failure alerts and is retried; it never stops the
 /// server) and then forwards. The stop signal ends the task and the
 /// listener together; the server waits for the task, within its bound, so
@@ -118,7 +125,7 @@ async fn main() -> ExitCode {
 /// while the server connects or runs the checks (which can wait on a lock,
 /// up to the acquire timeout) is not lost, also when the server runs as
 /// PID 1, which has no default action for SIGTERM: the server then closes
-/// its pool and exits 0 without binding.
+/// its pool and exits 0 without serving.
 async fn serve() -> Result<(), String> {
     let mut shutdown = Box::pin(shutdown_signal().map_err(|err| err.to_string())?);
     // Only `migrate` reads the migrate URL; the server should not carry the
@@ -132,6 +139,7 @@ async fn serve() -> Result<(), String> {
     let config = DatabaseConfig::from_env().map_err(|err| err.to_string())?;
     let single_actor_mode =
         persistence::single_actor_mode_from_env().map_err(|err| err.to_string())?;
+    let addr = listen_addr().await?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -162,6 +170,17 @@ async fn serve() -> Result<(), String> {
     }
     tracing::info!(schema = %start.schema, "start checks passed");
     let pool = runtime.into_pool();
+    // Bound before the mirror, served only after it: a start that cannot
+    // listen writes nothing to the policy row.
+    let listener = match TcpListener::bind(&addr[..]).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            pool.close().await;
+            return Err(format!(
+                "the server refuses to start: it cannot listen on {ADDR_VAR}: {err}"
+            ));
+        }
+    };
     // Read once: the mirror and the sink task see the same configuration.
     let sink_config = SinkConfig::from_env();
     let deployment = Deployment {
@@ -247,7 +266,9 @@ async fn serve() -> Result<(), String> {
         },
     };
     // The pool stays open while serving; the app takes no state yet.
-    let result = listen(signal).await.map_err(|err| err.to_string());
+    let result = listen(listener, signal)
+        .await
+        .map_err(|err| err.to_string());
     if let Some(task) = sink_task {
         task.wait().await;
     }
@@ -301,9 +322,32 @@ fn log_mirror(outcome: &MirrorOutcome, deployment: &Deployment) {
     }
 }
 
-async fn listen(shutdown: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
-    let addr = std::env::var("SKYOAUTH_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let listener = TcpListener::bind(&addr).await?;
+/// The variable of the address the server listens on.
+const ADDR_VAR: &str = "SKYOAUTH_ADDR";
+
+/// The addresses `SKYOAUTH_ADDR` names (default `127.0.0.1:8080`), resolved
+/// as the listener's bind resolves them, so an address that does not parse
+/// refuses the start before the server connects.
+async fn listen_addr() -> Result<Vec<SocketAddr>, String> {
+    let addr = std::env::var(ADDR_VAR).unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let invalid = |reason: &dyn std::fmt::Display| {
+        format!("{ADDR_VAR} is not an address to listen on: {reason}")
+    };
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr.as_str())
+        .await
+        .map_err(|err| invalid(&err))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(invalid(&"it resolves to no address"));
+    }
+    Ok(addrs)
+}
+
+/// Serves on `listener`, bound before the mirror, until `shutdown`.
+async fn listen(
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, "listening");
     axum::serve(listener, skyoauth_service::app())
         .with_graceful_shutdown(shutdown)

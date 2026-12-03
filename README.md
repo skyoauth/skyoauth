@@ -278,10 +278,13 @@ tests that need a superuser themselves (the last row):
 only online (IR-053). The policy row mirrors them, and a change takes effect
 at the next start:
 
-- After its start checks and before it binds, the server writes them into
-  the instance security policy row, as the runtime role, in one
-  transaction. If there is no row yet, it creates one at revision 1, with
-  a new `instance_id`, and bootstrap later adopts that row. If the row
+- After its start checks and its listener's bind, and before it serves,
+  the server writes them into the instance security policy row, as the
+  runtime role, in one transaction. A `SKYOAUTH_ADDR` that is not an
+  address, or one the server cannot listen on (in use, say), stops the
+  start with exit 1 before anything is written. If there is no row yet,
+  it creates one at revision 1, with a new `instance_id`, and bootstrap
+  later adopts that row. If the row
   differs, the server updates only the differing columns:
   `single_actor_mode`, the sink digest, and the sink's validation time,
   which a changed digest clears. It keeps the row's revision, so a pending
@@ -289,7 +292,11 @@ at the next start:
   `change_sink` or `mirror` (`instance_security_policy.*`, actor
   `system`). The server never writes `widening_second_approver`.
 - A sink configuration that is absent, partial or invalid is written as
-  no sink: no digest and no validation time.
+  no sink: no digest and no validation time. So one start with no sink,
+  or with a sink configuration it cannot build (an unreadable CA file
+  included), stops off-host forwarding for every replica: each replica
+  that still runs with a sink logs `audit_sink.not_mirrored` and forwards
+  nothing until a start writes its sink again.
 - Each start logs one line about the row. INFO when the server created it
   or it matched. WARN `policy_mirror.changed` when the server changed it;
   the line names the changed columns, never a value of the sink. With
@@ -302,8 +309,8 @@ at the next start:
 - Any value of `SKYOAUTH_SINGLE_ACTOR_MODE` but `true`, `false` or empty
   (`TRUE` and `1` included) stops the start: exit 1, an error naming the
   variable, never its value.
-- A write that fails also stops the start, with exit 1 and no listener,
-  and so does one that waits longer than
+- A write that fails also stops the start, with exit 1 and nothing
+  served, and so does one that waits longer than
   `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` for a statement or twice that
   in all. Such a wait comes from a lock on the policy row, held for
   example by a toggle in flight, or from a lock on the audit chain head.

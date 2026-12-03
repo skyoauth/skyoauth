@@ -128,13 +128,16 @@ requires revision 1 on insert and exactly +1 on every update. The
   `instance_id` and any column added later unless it is named as mirrored.
   The function diffs the old and new rows as `jsonb`, as
   `skyoauth_reject_immutable_change(…)` does, so no such column can slip
-  through unversioned, with one exception. In `to_jsonb` a SQL `NULL` and
-  a JSON `null` serialise alike, so for a `json` or `jsonb` column that
-  allows `NULL`, a change between the two is not seen. A `json` or `jsonb`
-  column on `instance_security_policy` must therefore be `NOT NULL` or
-  named as mirrored; the foundation catalog test
-  (`service/tests/schema_foundation.rs`) checks that the table has no
-  nullable one. An
+  through unversioned, with two exceptions. In `to_jsonb` a SQL `NULL` and
+  a JSON `null` serialise alike, so for a `jsonb` column that allows
+  `NULL`, a change between the two is not seen; and `to_jsonb` normalises
+  a `json` value, so for a `json` column, `NOT NULL` or not, a change of
+  key order, duplicate keys or white space only is not seen. So
+  `instance_security_policy` has no `json` column, and a `jsonb` column on
+  it must be `NOT NULL` or named as mirrored; the foundation catalog test
+  (`service/tests/schema_foundation.rs`) checks that the table has neither
+  a `json` column nor a nullable `jsonb` one, resolving a domain to its
+  base type through any number of domains. An
   argument that names no column is a plain `P0001` error on the first
   insert or update. An insert must be at revision 1. An update:
 
@@ -2696,8 +2699,10 @@ proposal's picks are listed there under "D6b as implemented".
   `idle_in_transaction_session_timeout`, and every acquire and advance
   compares the forwarder's configuration digest with the policy row's
   `audit_sink_config_digest` and the cursor's `config_digest` in its
-  `WHERE` (`skyoauth_service::audit_sink`, "Digest gating"). Until S8's
-  mirror writes the policy row's digest, nothing is acquired or forwarded.
+  `WHERE` (`skyoauth_service::audit_sink`, "Digest gating"). S8's mirror
+  writes the policy row's digest at every start; while it is `NULL` (no
+  row yet, or the last start mirrored no sink), nothing is acquired or
+  forwarded.
 - **Locks on existing tables.** None. Checked with `pg_locks` in a
   transaction that applies `0012` to a `0011` database (PostgreSQL 16.15):
   the only relations locked are `audit_sink_cursor` and its primary key

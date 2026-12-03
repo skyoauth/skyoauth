@@ -16,9 +16,10 @@
 //!
 //! # The write at start: [`sync`]
 //!
-//! One `READ COMMITTED` transaction on the runtime pool, committed before
-//! the server binds its listener, with `lock_timeout` and
-//! `statement_timeout` set to the caller's bound:
+//! One transaction on the runtime pool, begun `READ COMMITTED` whatever
+//! the connection's default, committed after the server bound its listener
+//! and before it serves (a start that cannot listen writes nothing), with
+//! `lock_timeout` and `statement_timeout` set to the caller's bound:
 //!
 //! 1. Lock the row `FOR NO KEY UPDATE` (the lock the toggle and its approve
 //!    take; a trust write's `FOR SHARE` waits for it, as it waits for any
@@ -73,8 +74,12 @@
 //!
 //! The last startup wins (O7(b)); there is no fencing. Every change is
 //! audited, and the server logs one line naming the changed columns, never
-//! a digest. A replica that runs with another sink configuration sees
-//! `audit_sink.digest_mismatch` from its forwarder.
+//! a digest. The events say which column changed, not which way (no event
+//! carries the values), so the log line and the row are the record of the
+//! direction. A replica that runs with another sink configuration sees
+//! `audit_sink.digest_mismatch` from its forwarder, and one still
+//! configured with a sink after a start that mirrored none sees
+//! `audit_sink.not_mirrored`.
 
 use std::{fmt, time::Duration, time::SystemTime};
 
@@ -140,6 +145,13 @@ const RECORD_FAILED: &str = concat!(
      AND audit_sink_validated_at IS NOT NULL RETURNING ",
     policy_columns!()
 );
+
+/// Every transaction of [`sync`] and `record_validation`, explicitly: under
+/// a `REPEATABLE READ` default (`default_transaction_isolation` set on the
+/// role or the database), a mirror whose insert lost to another inserter
+/// would fail with `40001` instead of locking the committed row, and a
+/// record that waited for the row's lock would fail the same way.
+const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// The transaction's `lock_timeout` and `statement_timeout`, both `$1`.
 const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
@@ -266,13 +278,19 @@ impl From<IdError> for MirrorError {
 /// commits (see the module docs). Event IDs come from `ids`; `now` is the
 /// events' timestamp and the clock of a new `instance_id`.
 ///
-/// Cancel-safe: dropped before the commit, it closes its connection rather
-/// than return it to the pool mid-statement, and nothing commits.
+/// Cancel-safe: dropped before the `COMMIT` is sent, it closes its
+/// connection rather than return it to the pool mid-statement, and nothing
+/// commits.
 ///
 /// # Errors
 ///
-/// [`MirrorError`]; nothing is written. The server then refuses to start
-/// (fail closed: the row would not reflect the deployment).
+/// [`MirrorError`]. The server then refuses to start (fail closed: the row
+/// would not reflect the deployment). Nothing is written, with one
+/// exception: when the `COMMIT` was sent and its answer is lost (the
+/// connection breaks, or the caller's bound or a stop signal drops the
+/// future while it waits), the transaction may have committed. Then the
+/// write is in the row with its events, so it is audited, and the next
+/// start finds the row matching and writes nothing: it converges.
 pub async fn sync(
     pool: &PgPool,
     deployment: &Deployment,
@@ -392,11 +410,14 @@ pub enum Recorded {
 /// Records the result of a validation of the sink whose configuration
 /// digest is `digest`, in one transaction of its own on `pool` (bounded as
 /// [`sync`]), with its `change_sink` event when it writes (see the module
-/// docs). Event IDs come from `ids`; `now` is the event's timestamp.
+/// docs). Event IDs come from `ids`; `now` is the event's timestamp. Begun
+/// `READ COMMITTED` whatever the connection's default, as [`sync`].
 ///
 /// # Errors
 ///
-/// [`MirrorError`]; nothing is written.
+/// [`MirrorError`]; nothing is written, except as for [`sync`] when the
+/// `COMMIT`'s answer is lost: the forwarder then writes the result again,
+/// which finds the row already saying so ([`Recorded::Unchanged`]).
 pub(crate) async fn record_validation(
     pool: &PgPool,
     digest: &[u8; 32],
@@ -465,13 +486,13 @@ pub(crate) async fn record_validation_in(
     Ok(done)
 }
 
-/// Begins the mirror's transaction on `connection` with its timeouts at
-/// `bound`.
+/// Begins the mirror's transaction on `connection`, `READ COMMITTED`
+/// whatever the connection's default, with its timeouts at `bound`.
 async fn begin(
     connection: &mut PgConnection,
     bound: Duration,
 ) -> Result<Transaction<'_, Postgres>, MirrorError> {
-    let mut transaction = connection.begin().await?;
+    let mut transaction = connection.begin_with(BEGIN).await?;
     let millis = bound.as_millis().max(1);
     sqlx::query(SET_TIMEOUTS)
         .bind(format!("{millis}ms"))
@@ -571,6 +592,7 @@ mod tests {
             "INSERT INTO instance_security_policy \
              (instance_id, single_actor_mode, audit_sink_config_digest) VALUES"
         ));
+        assert_eq!(BEGIN, "BEGIN ISOLATION LEVEL READ COMMITTED");
     }
 
     #[test]

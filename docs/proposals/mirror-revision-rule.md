@@ -188,8 +188,9 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
   nothing different it writes nothing and appends no event. Its lock
   serializes with a trust write's `FOR SHARE` and with a toggle or approve,
   as any write of the row does.
-- **Sink validation (O4).** The sink is validated at every startup. The
-  mirror writes `audit_sink_validated_at` only when:
+- **Sink validation (O4).** The sink is validated at every startup. As
+  O4 was decided, one step at the start would write
+  `audit_sink_validated_at` only when:
   - the digest changed: the validation time on success, `NULL` on failure;
   - the digest is unchanged and the stored time is `NULL`, and validation
     now passes: the validation time;
@@ -198,10 +199,18 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
     as not configured (IR-053).
 
   An unchanged digest that validates again is not written: no refresh, no
-  event. If the clock has gone back, a changed digest with a time not
-  later than the stored one is refused by the sink-validation trigger
-  (`0002`:166-193) and startup fails closed (inferred). O4 depends on D6
-  (see O5).
+  event. O4 depends on D6 (see O5).
+
+  S8 builds it in two steps instead ("S8 implemented", "The validation
+  time is written in two steps"): the startup mirror writes a changed
+  digest with a `NULL` time and never writes a time, and the forwarder
+  later records the validation's result in a transaction of its own,
+  writing a time only where the row holds the validated digest and no
+  time. So no UPDATE changes the digest and sets a time together, and the
+  one-step design's refusal when the clock has gone back (a changed
+  digest with a time not later than the stored one, refused by the
+  sink-validation trigger, `0002`:243-269, failing the start closed)
+  cannot be reached. The trigger stays as a guard against other writers.
 
 - **Order.** The mirror appends its events after the row write, taking the
   audit head last, in the order the migrations README sets
@@ -214,7 +223,13 @@ For the S8 PR (O4 and O7 are lead decisions; the rest inferred):
   on for the whole instance, until a startup with the intended
   configuration turns it off again. That follows from IR-053 trusting
   deployment configuration; the audit event and the mismatch metric are
-  the detection.
+  the detection. As S8 builds it, the chain shows that a start changed
+  the row but not in which direction: a `mirror` event does not say
+  whether `single_actor_mode` went on or off, a `create` event does not
+  record the initial mode, and a `change_sink` event does not say whether
+  the sink was set, cleared or validated. Only the WARN line of the start
+  (or of the forwarder) and the row itself show that ("S8 implemented",
+  "Logs and the metric").
 - IR-053 places the mirror at startup. A periodic reconcile while running
   is not found in the sources; if S8 adds one, the same rule applies.
 
@@ -605,14 +620,28 @@ all inferred unless a decision is named:
   every other variable. Any other value, `TRUE` and `1` included, refuses
   the start before the server connects; the error names the variable,
   never the value. The variable is a security-posture switch (README).
-- **When (O7(a)).** After the start checks, before the sink task is
-  spawned and before the listener binds, in one transaction on one
-  connection of the runtime pool, as the runtime role. Each statement is
-  bounded by `lock_timeout` and `statement_timeout` set to the acquire
-  timeout, and the whole by twice the acquire timeout. An error or a
-  timeout refuses the start (exit 1, no secret in the message), and the
-  connection is closed, not returned to the pool. A stop signal during
-  the mirror exits 0 without listening.
+- **When (O7(a)).** After the start checks and the listener's bind,
+  before the sink task is spawned and before the listener serves, in one
+  transaction on one connection of the runtime pool, as the runtime role,
+  begun `READ COMMITTED` whatever the connection's default isolation (a
+  `REPEATABLE READ` default would turn the waits on the row and the head
+  into serialization failures). `SKYOAUTH_ADDR` is resolved before the
+  server connects, so an address that is not one refuses the start then;
+  the bind follows the checks, so an address that cannot be listened on
+  (in use, say) refuses the start (exit 1) before the mirror writes. Each
+  statement is bounded by `lock_timeout` and `statement_timeout` set to
+  the acquire timeout (at equal values the statement timeout fires
+  first, SQLSTATE 57014), and the whole by twice the acquire timeout. An
+  error or a timeout refuses the start (exit 1, no secret in the
+  message), and the connection is closed, not returned to the pool. An
+  error means nothing was written, except when the `COMMIT` was sent and
+  its answer lost: the write may then have committed, with its events,
+  and the next start finds the row matching. A stop signal during the
+  mirror exits 0 without serving.
+- **What the stop signal does not cut short.** The sink's certificate and
+  key files are read synchronously, before the mirror, and a stop signal
+  does not interrupt that read. The pool's `close()` at exit has no
+  deadline of its own: it waits for the connections in use to come back.
 - **No row.** `INSERT ... ON CONFLICT DO NOTHING` at revision 1, with an
   `instance_id` that is a lowercase hyphenated UUIDv7 of the clock and the
   operating system's random source (`new_instance_id` in `bootstrap.rs`;
@@ -647,7 +676,12 @@ all inferred unless a decision is named:
     a changed one has no time to clear;
   - each write appends one `change_sink` event;
   - a result for a digest the row no longer holds writes nothing, for
-    example when another replica's start changed the digest meanwhile.
+    example when another replica's start changed the digest meanwhile;
+  - a result whose write fails (a lock wait past the acquire timeout, a
+    lost connection) is kept and written again after the forwarder's
+    backoff, between validations and between forwarding cycles, until it
+    is written or the row holds another digest; forwarding does not wait
+    for it. Like the mirror, the record is begun `READ COMMITTED`.
 
   So O4's "the validation time on success, `NULL` on failure" for a
   changed digest is two commits: `NULL` at the mirror, then the time at
@@ -660,7 +694,13 @@ all inferred unless a decision is named:
   validation logs INFO for a written time and WARN
   `audit_sink.validation_cleared` for a cleared one. The metric is not
   built: the service exports no metrics yet. Its inferred name, kept for
-  when it does, is `skyoauth_policy_mirror_changed_total`.
+  when it does, is `skyoauth_policy_mirror_changed_total`. The events do
+  not carry the direction of a change: `mirror` does not say on or off,
+  `create` does not record the initial `single_actor_mode`, and
+  `change_sink` does not say set, cleared or validated. Only these WARN
+  and INFO lines and the row do, so a review of the chain alone cannot
+  tell a stray start that turned single-actor mode on from the start
+  that turned it off again.
 - **Startup latency.** Normally one short transaction: a lock, a compare
   and, only after a configuration change, an UPDATE and one or two
   appends. That is a few milliseconds on a local database. In the worst
@@ -696,11 +736,16 @@ time. Neither step is gated, and neither is a widening:
   `policy_mirror.changed` (or `audit_sink.validation_cleared`) of the
   start that cleared it, the `audit_sink.config_invalid` alert of a
   partial configuration, and, on every other replica still configured
-  with the sink, `audit_sink.digest_mismatch` at its next cycle.
+  with the sink, `audit_sink.not_mirrored` at its next cycle (the row
+  holds no digest, so its lease reads `Lease::PolicyUnset`; a row that
+  holds another sink's digest is `audit_sink.digest_mismatch` instead).
+  The `change_sink` event does not say that the sink was cleared rather
+  than set or validated; the WARN line and the row do.
 - Turning `single_actor_mode` from `false` to `true` weakens the second
   approver gate. It stays as O7 records it: the deployment is trusted
-  (IR-053), the `mirror` event and the WARN are the detection, and there
-  is no fencing.
+  (IR-053), and there is no fencing. The `mirror` event shows that a
+  start changed the mode, not that it turned it on; the WARN
+  `policy_mirror.changed` of that start and the row show the direction.
 
 ### Not done in this PR
 
@@ -709,6 +754,8 @@ time. Neither step is gated, and neither is a widening:
   `conformance-layout.md` is not edited here.
 - IR-053's sentence that a mirror write keeps the revision is still for a
   later contract PR (see "Reconciliation").
+- No egress-allowlist mirror: the startup mirror writes only
+  `single_actor_mode` and the sink columns.
 
 ## Reconciliation
 
@@ -736,4 +783,9 @@ IR-053 and `conformance-layout.md` remain.
   landed in #193 without it), with one sentence that a mirror write keeps
   the row's revision;
 - `docs/testing/conformance-layout.md:96`, when the mirror replaces
-  `seed_policy`.
+  `seed_policy`;
+- `docs/contracts/identity-registry.md`, section 5.2, "Adopting the policy
+  row" (:263-269), which says "The startup path does not exist yet" and
+  that a row bootstrap inserts takes the column defaults "until the IR-053
+  startup mirror exists": S8 built that path, so the sentences are stale.
+  They are for the Q7 slice's contract PR, not edited here.

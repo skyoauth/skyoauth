@@ -335,62 +335,91 @@ async fn foundation_catalog_pins_collation_triggers_indexes_and_search_path() {
     assert_eq!(default, None);
 
     // The policy revision guard diffs rows with to_jsonb(), which writes SQL
-    // NULL and JSON null alike, so a json or jsonb column of the policy row
-    // must be NOT NULL or named as mirrored. None allows NULL.
+    // NULL and JSON null alike and normalises a json value (key order,
+    // duplicate keys, white space), so the policy row has no json column,
+    // and a jsonb column must be NOT NULL or named as mirrored. There is
+    // neither.
     assert!(
-        nullable_json_policy_columns(&pool).await.is_empty(),
-        "a nullable json or jsonb column on instance_security_policy"
+        unversioned_json_policy_columns(&pool).await.is_empty(),
+        "a json, or a nullable jsonb, column on instance_security_policy"
     );
 
     assert_functions_pin_search_path(&pool).await;
     db.drop([pool]).await;
 }
 
-/// The columns of `instance_security_policy` of type `json` or `jsonb`, or
-/// of a domain over either, that allow `NULL`.
-async fn nullable_json_policy_columns<'c>(
+/// The columns of `instance_security_policy` whose change the policy
+/// revision guard's `to_jsonb()` diff can miss: every column of type
+/// `json`, and every column of type `jsonb` that allows `NULL`, a domain
+/// resolved to its base type through any number of domains (a `NOT NULL`
+/// on the column or on any domain of the chain counts).
+async fn unversioned_json_policy_columns<'c>(
     executor: impl Executor<'c, Database = Postgres>,
 ) -> Vec<String> {
     sqlx::query_scalar(
-        "SELECT a.attname::text FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-         WHERE a.attrelid = to_regclass(quote_ident(current_schema()) || '.instance_security_policy')
-           AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attnotnull
-           AND (CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END)
-               IN ('json'::regtype, 'jsonb'::regtype)
-           AND NOT (t.typtype = 'd' AND t.typnotnull)
-         ORDER BY a.attnum",
+        "WITH RECURSIVE chain (attnum, attname, not_null, typ) AS (
+             SELECT a.attnum, a.attname::text, a.attnotnull, a.atttypid
+             FROM pg_attribute a
+             WHERE a.attrelid = to_regclass(
+                       quote_ident(current_schema()) || '.instance_security_policy')
+               AND a.attnum > 0 AND NOT a.attisdropped
+             UNION ALL
+             SELECT c.attnum, c.attname, c.not_null OR t.typnotnull, t.typbasetype
+             FROM chain c JOIN pg_type t ON t.oid = c.typ
+             WHERE t.typtype = 'd'
+         )
+         SELECT c.attname FROM chain c JOIN pg_type t ON t.oid = c.typ
+         WHERE t.typtype <> 'd'
+           AND (c.typ = 'json'::regtype OR (c.typ = 'jsonb'::regtype AND NOT c.not_null))
+         ORDER BY c.attnum",
     )
     .fetch_all(executor)
     .await
     .unwrap()
 }
 
-/// The catalog check above finds a nullable `json` or `jsonb` column of
-/// the policy row, and such a column is the gap it guards: in one UPDATE
-/// with a mirrored column, a change of it from SQL `NULL` to JSON `null`
-/// is not seen, so the operator-owned change keeps the revision. All in a
+/// The catalog check above finds every `json` column of the policy row
+/// and every nullable `jsonb` one, through domains over domains too, and
+/// such columns are the gaps it guards: in one UPDATE with a mirrored
+/// column, a change of a nullable `jsonb` column from SQL `NULL` to JSON
+/// `null`, or of a `NOT NULL` `json` column in key order only, is not
+/// seen, so the operator-owned change keeps the revision. All in a
 /// transaction that is rolled back.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_nullable_json_policy_column_is_found_by_the_catalog_check() {
+async fn a_json_or_nullable_jsonb_policy_column_is_found_by_the_catalog_check() {
     let (db, pool) = migrated().await;
     run(&pool, POLICY).await;
     let mut transaction = pool.begin().await.unwrap();
     run(
         &mut *transaction,
-        "CREATE DOMAIN maybe_json AS json;
+        "CREATE DOMAIN maybe_jsonb AS jsonb;
+         CREATE DOMAIN some_jsonb AS jsonb NOT NULL;
+         CREATE DOMAIN over_maybe_jsonb AS maybe_jsonb;
+         CREATE DOMAIN over_some_jsonb AS some_jsonb;
          CREATE DOMAIN some_json AS json NOT NULL;
+         CREATE DOMAIN over_some_json AS some_json;
          ALTER TABLE instance_security_policy
              ADD COLUMN extra jsonb,
              ADD COLUMN required jsonb NOT NULL DEFAULT '{}',
-             ADD COLUMN via_domain maybe_json,
-             ADD COLUMN via_strict_domain some_json DEFAULT '{}',
+             ADD COLUMN via_domain maybe_jsonb,
+             ADD COLUMN via_strict_domain some_jsonb DEFAULT '{}',
+             ADD COLUMN via_two_domains over_maybe_jsonb,
+             ADD COLUMN via_strict_inner_domain over_some_jsonb DEFAULT '{}',
+             ADD COLUMN plain_json json NOT NULL DEFAULT '{\"a\": 1, \"b\": 2}',
+             ADD COLUMN json_via_domains over_some_json DEFAULT '{}',
              ADD COLUMN note text",
     )
     .await;
     assert_eq!(
-        nullable_json_policy_columns(&mut *transaction).await,
-        ["extra", "via_domain"]
+        unversioned_json_policy_columns(&mut *transaction).await,
+        [
+            "extra",
+            "via_domain",
+            "via_two_domains",
+            "plain_json",
+            "json_via_domains"
+        ]
     );
     run(
         &mut *transaction,
@@ -403,8 +432,24 @@ async fn a_nullable_json_policy_column_is_found_by_the_catalog_check() {
             .await
             .unwrap();
     assert_eq!(row, (true, 1), "the change of extra went unversioned");
+    run(
+        &mut *transaction,
+        "UPDATE instance_security_policy \
+         SET plain_json = '{\"b\": 2, \"a\": 1}', single_actor_mode = false",
+    )
+    .await;
+    let row: (String, i64) =
+        sqlx::query_as("SELECT plain_json::text, revision FROM instance_security_policy")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+    assert_eq!(
+        row,
+        (r#"{"b": 2, "a": 1}"#.to_owned(), 1),
+        "the change of plain_json went unversioned"
+    );
     transaction.rollback().await.unwrap();
-    assert!(nullable_json_policy_columns(&pool).await.is_empty());
+    assert!(unversioned_json_policy_columns(&pool).await.is_empty());
     db.drop([pool]).await;
 }
 

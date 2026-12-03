@@ -41,7 +41,7 @@ use skyoauth_service::{
         },
     },
 };
-use sqlx::{Connection, PgConnection, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 use tokio::task::JoinHandle;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
@@ -391,6 +391,29 @@ async fn wait_until_blocked<T>(pool: &PgPool, blocked: i32, holder: i32, task: &
     .expect("never waited for the lock");
 }
 
+/// Waits until some backend waits for a lock `holder` holds.
+async fn wait_until_any_blocked<T>(pool: &PgPool, holder: i32, task: &JoinHandle<T>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            assert!(!task.is_finished(), "finished without waiting for the lock");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("never waited for the lock");
+}
+
 async fn finished<T>(task: JoinHandle<T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), task)
         .await
@@ -672,6 +695,99 @@ async fn the_validation_time_is_written_only_under_its_digest() {
     db.drop([pool, runtime]).await;
 }
 
+/// The mirror and the validation record run `READ COMMITTED` whatever the
+/// connection's default: here the database's `default_transaction_isolation`
+/// is `repeatable read`. A mirror whose insert waits for another
+/// transaction's insert of the row, which then commits, locks that row and
+/// mirrors into it (under `REPEATABLE READ` the insert would fail with
+/// `40001` and the start would fail closed for no reason); a record that
+/// waits for the row's lock behind a committed mirrored change still
+/// writes its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_mirror_and_the_record_are_read_committed_under_a_repeatable_read_default() {
+    let mut db = TestDb::create().await;
+    let pool = db.pool().await;
+    persistence::migrate(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE format(\
+         'ALTER DATABASE %I SET default_transaction_isolation = %L', \
+         current_database(), 'repeatable read'); END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime = db.runtime_pool().await;
+    let default: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+        .fetch_one(&runtime)
+        .await
+        .unwrap();
+    assert_eq!(default, "repeatable read");
+
+    // Another inserter (bootstrap's insert, say) holds the row's key.
+    let (mut holder, holder_pid) = connection(&pool).await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "BEGIN; INSERT INTO instance_security_policy (instance_id) VALUES ('{INSTANCE_ID}')"
+    )))
+    .execute(&mut holder)
+    .await
+    .unwrap();
+    let mirror_pool = runtime.clone();
+    let task = tokio::spawn(async move {
+        mirror::sync(
+            &mirror_pool,
+            &deployment(true, Some(D1)),
+            &SequentialIds::with_seed(1),
+            at(5),
+            BOUND,
+        )
+        .await
+    });
+    wait_until_any_blocked(&pool, holder_pid, &task).await;
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    let outcome = finished(task).await.unwrap();
+    assert_eq!(
+        (outcome.instance_id.as_str(), outcome.created),
+        (INSTANCE_ID, false)
+    );
+    assert_eq!(
+        outcome.changed_columns(),
+        ["single_actor_mode", "audit_sink_config_digest"]
+    );
+
+    // A mirrored change in flight; the record waits for it, then writes.
+    sqlx::raw_sql("BEGIN; UPDATE instance_security_policy SET single_actor_mode = false")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let record_pool = runtime.clone();
+    let task = tokio::spawn(async move {
+        record_validation(
+            &record_pool,
+            &D1,
+            Validation::Passed(at(6)),
+            &SequentialIds::with_seed(2),
+            at(50),
+        )
+        .await
+    });
+    wait_until_any_blocked(&pool, holder_pid, &task).await;
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    assert_eq!(finished(task).await.unwrap(), Recorded::Written);
+    let row = policy(&pool).await;
+    assert_eq!(
+        (
+            row.single_actor_mode,
+            row.audit_sink_validated_at,
+            row.revision
+        ),
+        (false, Some(at(6)), 1)
+    );
+    holder.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
 /// The events of section 6: the system actor, no tenant, the
 /// `instance_id`, previous and new revision both the row's; `change_sink`
 /// for the sink columns first, then `mirror`, only for `single_actor_mode`.
@@ -887,6 +1003,266 @@ async fn a_mirror_write_and_an_approve_serialize_on_the_row_lock() {
         (3, false, true)
     );
     holder.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// The mirror takes the policy row's lock before the audit head's, the
+/// order every writer of the row takes them (the migrations README,
+/// "Order"): a holder that took the row, and then takes the audit head
+/// while the mirror waits for the row, gets it, and the mirror writes once
+/// the holder commits. A mirror that took the audit head first would
+/// deadlock with the holder here (`40P01`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_mirror_locks_the_policy_row_before_the_audit_head() {
+    let (db, pool, runtime) = seeded().await;
+    let (mut holder, holder_pid) = connection(&pool).await;
+    sqlx::raw_sql("BEGIN; SELECT FROM instance_security_policy FOR UPDATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let (mut mirror_connection, mirror_pid) = connection(&runtime).await;
+    let task = tokio::spawn(async move {
+        let mut transaction = mirror_connection.begin().await.unwrap();
+        let outcome = mirror_sync_in(
+            &mut transaction,
+            &deployment(true, Some(D1)),
+            &SequentialIds::with_seed(1),
+            at(5),
+            "unused",
+        )
+        .await;
+        if outcome.is_ok() {
+            transaction.commit().await.unwrap();
+        }
+        outcome
+    });
+    wait_until_blocked(&pool, mirror_pid, holder_pid, &task).await;
+    // The holder's next lock, the audit head, is free: the mirror holds
+    // nothing yet.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sqlx::raw_sql("SELECT FROM audit_chain_head FOR UPDATE").execute(&mut holder),
+    )
+    .await
+    .expect("the holder waited for the audit head")
+    .unwrap();
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    let outcome = finished(task).await.unwrap();
+    assert_eq!(
+        outcome.changed_columns(),
+        ["single_actor_mode", "audit_sink_config_digest"]
+    );
+    holder.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// Two starts at once with no row: the second one's insert waits for the
+/// first one's, finds the row the first committed, locks it and mirrors its
+/// own configuration into it, keeping the first one's `instance_id` and the
+/// revision; the events are the first one's `create`, then the second
+/// one's `change_sink` and `mirror`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn two_starts_at_once_create_one_row_and_the_second_mirrors_into_it() {
+    let (db, pool, runtime) = migrated().await;
+    let (mut first, first_pid) = connection(&runtime).await;
+    let mut held = first.begin().await.unwrap();
+    let created = mirror_sync_in(
+        &mut held,
+        &deployment(false, None),
+        &SequentialIds::with_seed(1),
+        at(5),
+        INSTANCE_ID,
+    )
+    .await
+    .unwrap();
+    assert!(created.created);
+    let (mut second, second_pid) = connection(&runtime).await;
+    let task = tokio::spawn(async move {
+        let mut transaction = second.begin().await.unwrap();
+        let outcome = mirror_sync_in(
+            &mut transaction,
+            &deployment(true, Some(D1)),
+            &SequentialIds::with_seed(2),
+            at(6),
+            "019a9f3c-5b2e-7c41-9d8e-ffffffffffff",
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        second.close().await.unwrap();
+        outcome
+    });
+    wait_until_blocked(&runtime, second_pid, first_pid, &task).await;
+    held.commit().await.unwrap();
+    let outcome = finished(task).await.unwrap();
+    assert_eq!(
+        outcome,
+        MirrorOutcome {
+            instance_id: INSTANCE_ID.into(),
+            revision: 1,
+            created: false,
+            single_actor_mode_changed: true,
+            digest_changed: true,
+            validated_at_cleared: false,
+        }
+    );
+    let row = policy(&pool).await;
+    assert_eq!(
+        (
+            row.instance_id.as_str(),
+            row.single_actor_mode,
+            row.audit_sink_config_digest,
+            row.revision
+        ),
+        (INSTANCE_ID, true, Some(D1.to_vec()), 1)
+    );
+    assert_eq!(
+        mirror_events(&pool).await,
+        [
+            event("instance_security_policy.create", INSTANCE_ID, None, 1, 5),
+            event(
+                "instance_security_policy.change_sink",
+                INSTANCE_ID,
+                Some(1),
+                1,
+                6
+            ),
+            event(
+                "instance_security_policy.mirror",
+                INSTANCE_ID,
+                Some(1),
+                1,
+                6
+            ),
+        ]
+    );
+    first.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A start racing a bootstrap, bootstrap first: the mirror's insert waits
+/// for bootstrap's, then the mirror locks the row bootstrap committed and
+/// mirrors the configuration into it at the same revision, keeping
+/// bootstrap's `instance_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_start_behind_a_bootstrap_mirrors_into_the_bootstrapped_row() {
+    let (db, pool, runtime) = migrated().await;
+    let (mut bootstrapper, bootstrap_pid) = connection(&pool).await;
+    let mut held = bootstrapper.begin().await.unwrap();
+    bootstrap_instance(&mut held, &bootstrap_request(INSTANCE_ID))
+        .await
+        .unwrap();
+    let mirror_pool = runtime.clone();
+    let task = tokio::spawn(async move {
+        mirror::sync(
+            &mirror_pool,
+            &deployment(true, Some(D1)),
+            &SequentialIds::with_seed(1),
+            at(5),
+            BOUND,
+        )
+        .await
+    });
+    wait_until_any_blocked(&pool, bootstrap_pid, &task).await;
+    held.commit().await.unwrap();
+    let outcome = finished(task).await.unwrap();
+    assert_eq!(
+        (
+            outcome.instance_id.as_str(),
+            outcome.created,
+            outcome.revision
+        ),
+        (INSTANCE_ID, false, 1)
+    );
+    assert_eq!(
+        outcome.changed_columns(),
+        ["single_actor_mode", "audit_sink_config_digest"]
+    );
+    let row = policy(&pool).await;
+    assert_eq!(
+        (
+            row.single_actor_mode,
+            row.audit_sink_config_digest,
+            row.revision
+        ),
+        (true, Some(D1.to_vec()), 1)
+    );
+    let actions: Vec<String> = mirror_events(&pool)
+        .await
+        .into_iter()
+        .map(|event| event.2)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "instance_security_policy.change_sink",
+            "instance_security_policy.mirror"
+        ]
+    );
+    bootstrapper.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A start racing a bootstrap, the start first: bootstrap's insert waits
+/// for the mirror's, then bootstrap adopts the row the mirror committed
+/// (the same `instance_id`), which keeps the mirrored configuration at
+/// revision 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_bootstrap_behind_a_start_adopts_the_mirrored_row() {
+    let (db, pool, runtime) = migrated().await;
+    let (mut starter, start_pid) = connection(&runtime).await;
+    let mut held = starter.begin().await.unwrap();
+    let created = mirror_sync_in(
+        &mut held,
+        &deployment(true, Some(D1)),
+        &SequentialIds::with_seed(1),
+        at(5),
+        INSTANCE_ID,
+    )
+    .await
+    .unwrap();
+    assert!(created.created);
+    let (mut bootstrapper, bootstrap_pid) = connection(&pool).await;
+    let task = tokio::spawn(async move {
+        let mut transaction = bootstrapper.begin().await.unwrap();
+        let result = bootstrap_instance(&mut transaction, &bootstrap_request(INSTANCE_ID)).await;
+        if result.is_ok() {
+            transaction.commit().await.unwrap();
+        }
+        result.map(|_| ())
+    });
+    wait_until_blocked(&pool, bootstrap_pid, start_pid, &task).await;
+    held.commit().await.unwrap();
+    finished(task).await.unwrap();
+    assert_eq!(
+        policy(&pool).await,
+        InstanceSecurityPolicy {
+            instance_id: INSTANCE_ID.into(),
+            widening_second_approver: false,
+            single_actor_mode: true,
+            audit_sink_config_digest: Some(D1.to_vec()),
+            audit_sink_validated_at: None,
+            revision: 1,
+        }
+    );
+    assert_eq!(
+        mirror_events(&pool).await,
+        [event(
+            "instance_security_policy.create",
+            INSTANCE_ID,
+            None,
+            1,
+            5
+        )]
+    );
+    starter.close().await.unwrap();
     assert_chain_intact(&runtime).await;
     db.drop([pool, runtime]).await;
 }

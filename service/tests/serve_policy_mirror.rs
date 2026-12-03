@@ -1,13 +1,15 @@
 //! The server's startup mirror (S8 of
 //! `docs/proposals/mirror-revision-rule.md`, sections 3 and 4): after the
-//! start checks and before the listener binds, the server writes
-//! `SKYOAUTH_SINGLE_ACTOR_MODE` and the audit sink's digest into the
-//! instance security policy row, as the runtime role, creating the row when
-//! there is none. A mirror that fails or cannot finish refuses the start
-//! (exit 1, no listening line, no secret in the output); a stop signal
-//! while it waits exits 0 without listening. An invalid
-//! `SKYOAUTH_SINGLE_ACTOR_MODE` refuses the start before the server
-//! connects, naming the variable and not its value.
+//! start checks and the listener's bind, and before the listener serves,
+//! the server writes `SKYOAUTH_SINGLE_ACTOR_MODE` and the audit sink's
+//! digest into the instance security policy row, as the runtime role,
+//! creating the row when there is none. A mirror that fails or cannot
+//! finish refuses the start (exit 1, no listening line, no secret in the
+//! output); a stop signal while it waits exits 0 without listening. An
+//! invalid `SKYOAUTH_SINGLE_ACTOR_MODE` or `SKYOAUTH_ADDR` refuses the
+//! start before the server connects, naming the variable and not its
+//! value; an address that cannot be listened on refuses it before the
+//! mirror writes.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE`
 //! (see `common/mod.rs`); each creates and drops its own database and
@@ -63,6 +65,14 @@ async fn policy_events(pool: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
+/// The whole audit history: the number of events and the last sequence.
+async fn history(pool: &PgPool) -> (i64, Option<i64>) {
+    sqlx::query_as("SELECT count(*), max(sequence) FROM audit_event")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Stops a server that listens and returns its whole output.
 fn stop(mut server: Server, lines: &str) -> String {
     sigterm(server.id());
@@ -82,7 +92,7 @@ fn run_to_exit(mut command: Command) -> (Option<i32>, String) {
     (output.status.code(), all_output(&output))
 }
 
-/// The mirror commits before the listener binds: the row is there when the
+/// The mirror commits before the listener serves: the row is there when the
 /// `listening` line is. A restart with `SKYOAUTH_SINGLE_ACTOR_MODE=true`
 /// changes it at the same revision, with one `mirror` event and one WARN
 /// naming the column; a restart with the same configuration writes nothing
@@ -164,6 +174,77 @@ async fn an_invalid_single_actor_mode_refuses_the_start_without_echoing_it() {
     runtime.drop().await;
 }
 
+/// A start that cannot listen writes nothing: the server binds its
+/// listener after the start checks and before the mirror, so an address
+/// another socket holds refuses the start (exit 1, no `listening` line, no
+/// line of the mirror) although the configuration differs from the row
+/// (`SKYOAUTH_SINGLE_ACTOR_MODE=true` against a row that holds `false`):
+/// the row and the audit history are as they were. A crash-looping
+/// replica so never re-applies its configuration.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_start_on_an_occupied_address_refuses_before_the_mirror_writes() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    let before = (row(&runtime.pool).await, history(&runtime.pool).await);
+    assert_eq!(before.0, Some((false, None, 1)));
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_ADDR", occupied.local_addr().unwrap().to_string())
+        .env("SKYOAUTH_SINGLE_ACTOR_MODE", "true");
+    let (code, text) = run_to_exit(command);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("start checks passed"), "{text}");
+    assert!(
+        text.contains("the server refuses to start: it cannot listen on SKYOAUTH_ADDR"),
+        "{text}"
+    );
+    assert!(!text.contains("listening"), "{text}");
+    assert!(!text.contains("instance security policy row"), "{text}");
+    assert!(!text.contains("policy_mirror.changed"), "{text}");
+    assert_eq!(
+        (row(&runtime.pool).await, history(&runtime.pool).await),
+        before
+    );
+    drop(occupied);
+    runtime.drop().await;
+}
+
+/// `SKYOAUTH_ADDR` is read with the rest of the configuration, before the
+/// server connects: an address that does not parse refuses the start with
+/// exit 1, naming the variable, and the row and the audit history are as
+/// they were although the configuration differs from the row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_invalid_listen_address_refuses_the_start_before_it_connects() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    let before = (row(&runtime.pool).await, history(&runtime.pool).await);
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_ADDR", "not-an-address")
+        .env("SKYOAUTH_SINGLE_ACTOR_MODE", "true");
+    let (code, text) = run_to_exit(command);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("SKYOAUTH_ADDR is not an address to listen on"),
+        "{text}"
+    );
+    assert!(!text.contains("connecting"), "{text}");
+    assert!(!text.contains("listening"), "{text}");
+    assert!(!text.contains("instance security policy row"), "{text}");
+    assert_eq!(
+        (row(&runtime.pool).await, history(&runtime.pool).await),
+        before
+    );
+    runtime.drop().await;
+}
+
 /// A mirror that cannot take the policy row's lock within its bound (here
 /// a transaction of this test holds the row `FOR UPDATE`, and the acquire
 /// timeout, which bounds each of the mirror's statements, is one second)
@@ -197,6 +278,14 @@ async fn a_mirror_that_cannot_lock_the_row_refuses_the_start() {
         ),
         "{text}"
     );
+    // The statement's own bound ended the wait: `statement_timeout`
+    // (SQLSTATE 57014), not the bound on the whole mirror ("did not finish
+    // within twice ..."). `lock_timeout` is set to the same value, but its
+    // clock starts when the wait does, after the statement's, so at equal
+    // values the statement's fires first (55P03 is not seen).
+    assert!(text.contains("(SQLSTATE 57014)"), "{text}");
+    assert!(!text.contains("55P03"), "{text}");
+    assert!(!text.contains("did not finish"), "{text}");
     assert!(!text.contains("listening"), "{text}");
     assert!(!text.contains(&runtime.password), "{text}");
     assert!(!text.contains(&runtime.url), "{text}");

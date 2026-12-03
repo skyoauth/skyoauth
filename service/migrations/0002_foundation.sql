@@ -166,11 +166,14 @@ ALTER TABLE instance_security_policy ENABLE ALWAYS TRIGGER instance_security_pol
 -- section 5; lead decisions O1 and O2, 2026-11-25). The trigger arguments
 -- name the mirrored columns; every other column but revision is
 -- operator-owned, one added later included, so it cannot slip through
--- unversioned, with one exception: a json or jsonb column that allows
--- NULL. to_jsonb() writes SQL NULL and JSON null alike, so a change
--- between them is not seen. Such a column on this table must be NOT NULL
--- or named as mirrored (service/tests/schema_foundation.rs checks that
--- there is none). A row is inserted at revision 1. An UPDATE that changes an
+-- unversioned, with two exceptions. to_jsonb() writes SQL NULL and JSON
+-- null alike, so in a jsonb column that allows NULL a change between them
+-- is not seen; and it normalises a json value, so in a json column a
+-- change of key order, duplicate keys or white space only is not seen,
+-- NOT NULL or not. This table therefore has no json column, and a jsonb
+-- column on it must be NOT NULL or named as mirrored (a domain counts as
+-- its base type; service/tests/schema_foundation.rs checks that there is
+-- none). A row is inserted at revision 1. An UPDATE that changes an
 -- operator-owned column and no mirrored one, or changes nothing, advances
 -- revision by exactly 1; one that changes a mirrored column and no
 -- operator-owned one keeps it; one that changes both kinds is refused.

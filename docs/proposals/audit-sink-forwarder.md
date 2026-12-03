@@ -249,10 +249,11 @@ with `set_config(..., true)` as `service/src/local_transport/ops.rs` does:
    or from the digest the cursor was advanced under, never takes or renews
    the lease and cannot starve one that matches; it raises an alert and does
    not forward. No row returned for another reason: a matching replica holds
-   the lease; sleep. The forwarder forwards **nothing until S8's mirror has
-   written `audit_sink_config_digest`** (the policy row's column is `NULL`
-   until then and `$own = NULL` is never true); D6b's tests seed the digest
-   by SQL.
+   the lease; sleep. The forwarder forwards **nothing while the policy
+   row's `audit_sink_config_digest` is `NULL`** (no row yet, or the last
+   start mirrored no sink: S8's mirror writes the column at every start)
+   and `$own = NULL` is never true; D6b's unit tests seed the digest by
+   SQL, and the server's tests get it from the mirror.
 2. **Read and send.** A plain read of the batch (no lock; MVCC), outside any
    locking transaction, then the network steps above.
 3. **Advance (compare and set).** `UPDATE ... SET acked_sequence = $new,
@@ -408,8 +409,10 @@ client (the operator remote client proposal, #238, "Tests"). No
    comment "No code uses it yet" and tasks section 13's TLS dependency note
    are updated in this PR). No table. Needs slice 1.
 3. **D6b (coding, implemented): framing, `audit_sink_cursor` (migration
-   `0012`), grants entries, the lease, the forwarding loop.** It forwards **nothing until S8
-   writes `audit_sink_config_digest`**; its tests seed the digest by SQL. Unit
+   `0012`), grants entries, the lease, the forwarding loop.** It forwards
+   **nothing while the policy row's `audit_sink_config_digest` is not its
+   own**, which S8's mirror (since implemented) writes at every start; its
+   tests seed the digest by SQL. Unit
    tests for its own code; the conformance tests of crash and resend, two
    forwarders, digest mismatch and the receiver rules belong to the test
    session; the monotonic trigger's is
@@ -825,7 +828,8 @@ because the validation runs in the background beside the listener (D6c)
 and the startup transaction does not wait for it.
 
 1. **At start, the mirror** (`mirror::sync`, in `serve()` after the start
-   checks, before the task is spawned and before the listener binds)
+   checks and the listener's bind, before the task is spawned and before
+   the listener serves)
    writes the digest of the configuration `serve()` read, or `NULL` for
    no sink or one that cannot be built. A changed digest goes in with
    `audit_sink_validated_at` `NULL`, in the same UPDATE. An unchanged
@@ -849,17 +853,25 @@ and the startup transaction does not wait for it.
      audit_sink_validated_at IS NOT NULL`. A sink "present but failed
      validation" then reads as not configured (IR-053). The clear is
      logged as WARN `audit_sink.validation_cleared`. Only the first
-     failure of a run is recorded, and only when the start left the
-     digest unchanged; a changed digest went in without a time. The
+     failure of a run is recorded (and written again while its write
+     fails, as below), and only when the start left the digest
+     unchanged; a changed digest went in without a time. The validation
      retries go on as in D6c.
    - **The compare on the digest** stops one replica from writing its
      result over another's configuration. When a second start has
      changed the digest meanwhile, the result names a digest the row no
      longer holds, and nothing is written. That replica then raises
-     `audit_sink.digest_mismatch` at its next cycle, as in D6b.
+     `audit_sink.digest_mismatch` at its next cycle, as in D6b, or
+     `audit_sink.not_mirrored` when that start mirrored no sink (the row
+     holds no digest).
    - A failed record is `audit_sink.store_failed` (step
      `record_validation`). It stops nothing: a pass still forwards,
-     because the lease checks the digest, not the time.
+     because the lease checks the digest, not the time. The forwarder
+     keeps the result and writes it again after its backoff (for that
+     many failed writes in a row), between the validations or the
+     forwarding cycles that follow, until a write ends: written, already
+     so, or another digest (or none) in the row. A later result replaces
+     a kept one; a stop signal drops it.
 
 ## Reconciliation
 

@@ -4,7 +4,7 @@
 //! nothing else. A partial or invalid configuration never stops the
 //! server: it serves, alerts with `audit_sink.config_invalid` naming the
 //! variable, and forwards nothing. A configured sink: a background task,
-//! spawned before the listener binds, validates the sink (a failure
+//! spawned before the listener serves, validates the sink (a failure
 //! alerts with
 //! `audit_sink.validate_failed`, forwards nothing and is retried; the
 //! server serves all along) and then forwards the audit events on the
@@ -18,9 +18,10 @@
 //! runs with the real clock, at which every good certificate of the set
 //! is valid (2026-01-01 to 2126-01-01). The server's startup mirror (S8 of
 //! `docs/proposals/mirror-revision-rule.md`) writes the policy row's sink
-//! digest before the listener binds, and the forwarder records its
-//! validation result in the row; a test that needs another row seeds it by
-//! SQL before the start.
+//! digest before the listener serves, and the forwarder records its
+//! validation result in the row (a result whose write fails is kept and
+//! written again after a backoff); a test that needs another row seeds it
+//! by SQL before the start.
 //!
 //! The tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE` (see
 //! `common/mod.rs`); each creates and drops its own database and roles.
@@ -642,6 +643,59 @@ async fn a_sink_that_fails_validation_alerts_forwards_nothing_and_the_server_ser
     assert!(cleared[0].contains(" WARN "), "{logs}");
     assert!(!logs.contains("audit sink validated"), "{logs}");
     assert!(!logs.contains(&sink.address.to_string()), "{logs}");
+    runtime.drop().await;
+}
+
+/// A failed validation of a digest the start changed writes nothing: with
+/// no row before the start, the mirror creates it with the sink's digest
+/// and no validation time, and the failures that follow (the CA file does
+/// not sign the sink's certificate) leave the time `NULL`, with no event
+/// after the `create`, no `audit_sink.validation_cleared` alert and no
+/// recorded time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_failed_validation_of_a_changed_digest_leaves_the_time_null() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let sink = Sink::start(&fixture).await;
+    let ca = CaFile::new(&fixture.certificate("unrelated_ca"));
+    let vars = sink_vars(&sink.address.to_string(), &ca);
+
+    let mut command = server_command(Some(&runtime.url));
+    command.envs(vars.iter().cloned());
+    let mut server = Running::spawn(command);
+    server.address();
+    let logs = server.logs();
+    assert!(
+        logs.contains("instance security policy row created from the deployment configuration"),
+        "{logs}"
+    );
+    server.wait_for(
+        "alert=\"audit_sink.validate_failed\" step=\"certificate_untrusted\" \
+         consecutive_failures=2",
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        policy_sink(&runtime.pool).await,
+        (Some(digest(&vars).to_vec()), false)
+    );
+    assert_eq!(
+        policy_events(&runtime.pool).await,
+        ["instance_security_policy.create"]
+    );
+    assert!(sink.sequences().is_empty());
+
+    server.sigterm();
+    let (code, _) = server.exit_within(Duration::from_secs(30));
+    let logs = server.logs();
+    assert_eq!(code, Some(0), "{logs}");
+    assert!(!logs.contains("audit_sink.validation_cleared"), "{logs}");
+    assert!(!logs.contains("recorded in the policy row"), "{logs}");
+    assert!(!logs.contains("audit_sink.store_failed"), "{logs}");
+    assert_eq!(
+        policy_sink(&runtime.pool).await,
+        (Some(digest(&vars).to_vec()), false)
+    );
     runtime.drop().await;
 }
 
