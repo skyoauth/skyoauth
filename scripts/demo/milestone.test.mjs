@@ -104,6 +104,13 @@ describe('the chapter record (§6.1)', () => {
     }
   });
 
+  it('does not end in a backslash (ffmpeg 6.1.1 joins the next line of its chapter metadata to it, escaped or not)', () => {
+    for (const ok of ['M1a-1: a \\ b', 'M1a-1: a \\ ', 'M1a-1: a \\#']) assert.deepEqual(errorsOf(journey(ok)), [], ok);
+    for (const bad of ['M1a-1: ends \\', 'M1a-1: two \\\\']) {
+      assert.deepEqual(errorsOf(journey(bad)), [{ line: 1, message: 'a chapter does not end in a backslash (the mp4 chapter metadata would join the next line to it)' }], bad);
+    }
+  });
+
   it('takes no allow marker', () => {
     assert.deepEqual(errorsOf(transcript(['chapter', 'M1a-1: t', 'hex-across-lines'])), [{ line: 1, message: 'a chapter takes no "allow" marker' }]);
   });
@@ -153,6 +160,15 @@ describe('the sample milestone', () => {
     assert.equal(r.files, 2);
     assert.ok(r.joined.filter((x) => x.type === 'caption').every((x) => /\bSAMPLE\b/.test(x.text)));
     assert.ok(r.joined.filter((x) => x.type === 'chapter').every((x) => /\bSAMPLE\b/.test(x.text)));
+  });
+
+  it('returns the manifest bytes it checked (render.mjs publishes them), and null when anything failed', () => {
+    const r = checkMilestone(SAMPLE_M1A);
+    assert.ok(Buffer.isBuffer(r.manifestBytes));
+    assert.deepEqual(r.manifestBytes, readFileSync(join(SAMPLE_M1A, 'milestone.json')));
+    const dir = milestone({ 'notes.txt': 'x' });
+    assert.equal(checkMilestone(dir).manifestBytes, null);
+    assert.equal(checkMilestone(milestone({ 'milestone.json': '{}' })).manifestBytes, null);
   });
 
   it('has two journeys whose titles hold each of \\ = ; # (for the mp4 chapter escaping, §6.6)', () => {

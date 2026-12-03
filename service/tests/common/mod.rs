@@ -4,11 +4,16 @@
 //! create databases (`CREATEDB`); each test creates and drops its own
 //! database. Tests that create roles also need `CREATEROLE`, and the
 //! replica-role tests `GRANT SET ON PARAMETER session_replication_role`
-//! (PostgreSQL 15 or later); no test needs a superuser. They are
-//! `#[ignore]`d, so runs without a database report them as ignored; run them
-//! with `cargo nextest run --run-ignored all` (as the `service-nextest` CI
-//! job does) or `cargo test -- --include-ignored`. An ignored test that is
-//! run without the variable fails loudly instead of passing vacuously.
+//! (PostgreSQL 15 or later). One test needs a superuser, to create a
+//! superuser role (`runtime_privileges.rs`,
+//! `the_runtime_role_check_refuses_members_of_a_superuser_role`); without
+//! one it prints a notice and passes, unless
+//! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (CI sets it). No other test needs
+//! a superuser. The tests are `#[ignore]`d, so runs without a database
+//! report them as ignored; run them with `cargo nextest run --run-ignored
+//! all` (as the `service-nextest` CI job does) or `cargo test --
+//! --include-ignored`. An ignored test that is run without the variable
+//! fails loudly instead of passing vacuously.
 
 use std::{
     collections::hash_map::RandomState,

@@ -281,6 +281,9 @@ jobs:
       # Keep in sync with the `coverage` alias in .cargo/config.toml.
       COVERAGE_IGNORE_REGEX: 'main\.rs'
       SKYOAUTH_IT_DATABASE_URL: postgres://skyoauth:skyoauth@localhost:5432/skyoauth
+      # The one test that needs a superuser (it creates a superuser role)
+      # fails instead of skipping with a notice: the image's user is one.
+      SKYOAUTH_IT_REQUIRE_SUPERUSER: "1"
     services:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The
@@ -448,6 +451,9 @@ jobs:
       contents: read
     env:
       SKYOAUTH_IT_DATABASE_URL: postgres://skyoauth:skyoauth@localhost:5432/skyoauth
+      # The one test that needs a superuser (it creates a superuser role)
+      # fails instead of skipping with a notice: the image's user is one.
+      SKYOAUTH_IT_REQUIRE_SUPERUSER: "1"
     services:
       postgres:
         # postgres:17 (17.12) pinned by its multi-arch index digest. The

@@ -193,8 +193,8 @@ says the same):
   instead be killed by `SIGXFSZ`, whose default action ends it with no
   exit code of its own; the file is then partial or empty too, and must be
   removed. The binary handles no signal (no `unsafe` call, no dependency);
-  exit 3 for a write over the limit holds only where `SIGXFSZ` is ignored,
-  as the test that pins it arranges (`trap "" XFSZ`).
+  exit 3 for a write over the limit holds where `SIGXFSZ` is ignored or
+  blocked, as the test that pins it arranges (`trap "" XFSZ`).
 - When only the summary on standard output cannot be written (exit 3,
   `the output cannot be written (<kind>)`), the response was written and
   synchronized first, so `--out` is complete: check it with

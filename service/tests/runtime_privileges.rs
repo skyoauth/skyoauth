@@ -1,19 +1,34 @@
 //! The runtime role's grants step and the refusals of `migrate` against a
 //! real PostgreSQL server (`docs/proposals/runtime-role-split.md`, R2, R3
-//! and section 4; T10.1 PR 2): `apply_runtime_privileges` and
+//! and section 4; T10.1 PR 2a): `apply_runtime_privileges` and
 //! `check_runtime_role`, and the `migrate` command with
 //! `SKYOAUTH_DATABASE_MIGRATE_URL` set.
 //!
 //! The expected privileges are read from the grants file itself
 //! (`service/src/persistence/runtime_privileges.sql`, its `$expected$`
 //! table), so these tests check that the database ends up with what the
-//! file says; that the file says what section 4 says is checked by the unit
-//! tests next to it.
+//! file says, not that the file says what section 4 says. The unit tests
+//! next to the file check only part of that: the set of 28 tables; that
+//! `audit_event` gets no `UPDATE` or `DELETE`, `audit_chain_head` no
+//! `INSERT` or `DELETE` and `UPDATE` of `sequence` and `head_hash` only,
+//! `consumed_assertion` `INSERT` only, `schema_info` nothing and
+//! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly the four
+//! list tables; that every other table gets `SELECT` and `INSERT`; and that
+//! `service_grant_binding`'s `UPDATE` is `grant_id` only. The `UPDATE`
+//! lists of the other tables are checked only for naming existing columns
+//! and for listing `revision` where the table has one (the ignored unit
+//! test): a list that drops a column a writer updates passes here, and is
+//! caught only by running the writers as the runtime role (PR 2b of the
+//! proposal).
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`), with
 //! `CREATEROLE`: each creates and drops its own database and its own
-//! roles. None needs a superuser: the superuser refusal names the
-//! cluster's bootstrap superuser, which always exists.
+//! roles. One needs a superuser, to create a superuser role:
+//! `the_runtime_role_check_refuses_members_of_a_superuser_role`, which
+//! without one prints a notice and passes, or fails when
+//! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (as CI sets it). The others need
+//! none: the refusal of a superuser names the cluster's bootstrap
+//! superuser, which always exists.
 //!
 //! No test name here may match the scenario pattern
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
@@ -495,6 +510,77 @@ async fn the_grants_step_refuses_a_migrate_role_that_owns_nothing() {
     db.drop([pool, other_pool]).await;
 }
 
+/// The ownership check covers the schema's functions and sequences, not
+/// only its tables: a migrate role that owns every table but not
+/// `skyoauth_reject_mutation()`, nor a sequence of the schema, is refused,
+/// with both named. The migrations create no sequence (no `serial` or
+/// identity column), so the test creates one. Once the migrate role has the
+/// privileges of their owner the step succeeds.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_grants_step_refuses_a_migrate_role_that_does_not_own_a_function_or_sequence() {
+    let mut db = TestDb::create().await;
+    let pool = db.pool().await;
+    let runtime_role = db.create_role("NOLOGIN").await;
+    let other = db.create_role("NOLOGIN").await;
+    // The migrate role is not a superuser (a superuser has the privileges
+    // of every owner) and owns the tables but not the schema.
+    let (migrator, connect) = db.create_login_role().await;
+    run(
+        &pool,
+        &format!(
+            "GRANT CREATE, USAGE ON SCHEMA public TO {migrator}; \
+             GRANT CREATE ON SCHEMA public TO {other}"
+        ),
+    )
+    .await;
+    let migrate_pool = pool_for(connect, 2).await;
+    persistence::migrate(&migrate_pool).await.unwrap();
+    apply_runtime_privileges(&migrate_pool, &runtime_role)
+        .await
+        .unwrap();
+    // Giving an object away needs the privileges of the new owner, held
+    // only while the migrate role does so.
+    run(&pool, &format!("GRANT {other} TO {migrator}")).await;
+    run(
+        &migrate_pool,
+        &format!(
+            "ALTER FUNCTION skyoauth_reject_mutation() OWNER TO {other}; \
+             CREATE SEQUENCE foreign_sequence; \
+             ALTER SEQUENCE foreign_sequence OWNER TO {other}"
+        ),
+    )
+    .await;
+    run(&pool, &format!("REVOKE {other} FROM {migrator}")).await;
+    // A stale grant that a successful step would revoke.
+    run(
+        &migrate_pool,
+        &format!("GRANT DELETE ON tenant TO {runtime_role}"),
+    )
+    .await;
+    let err = apply_runtime_privileges(&migrate_pool, &runtime_role)
+        .await
+        .expect_err("a migrate role that does not own a function or a sequence must be refused");
+    let message = err.to_string();
+    assert_eq!(sqlstate(&err), "P0001", "{message}");
+    assert!(
+        message.contains(&format!(
+            "the migrate role {migrator} does not own (and has no privileges of the owner of) \
+             foreign_sequence, skyoauth_reject_mutation() in schema public"
+        )),
+        "{message}"
+    );
+    // Nothing changed: the stale grant is still there.
+    let held = effective_privileges(&pool, &runtime_role).await;
+    assert!(held.contains("DELETE on tenant"), "{held:?}");
+    run(&pool, &format!("GRANT {other} TO {migrator}")).await;
+    apply_runtime_privileges(&migrate_pool, &runtime_role)
+        .await
+        .unwrap();
+    assert_privileges_are_the_grants_file(&pool, &runtime_role).await;
+    db.drop([pool, migrate_pool]).await;
+}
+
 /// The verify step rolls back the whole step when a membership gives the
 /// runtime role a privilege the grants file does not list, which the
 /// revoke cannot reach (it revokes only the role's and `PUBLIC`'s own
@@ -559,10 +645,8 @@ async fn the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_sch
         .expect_err("a runtime role without USAGE on the schema must fail the step");
     let message = err.to_string();
     assert_eq!(sqlstate(&err), "P0001", "{message}");
-    assert!(
-        message.contains("USAGE on schema public is not held"),
-        "{message}"
-    );
+    // Only loosely: PR 3 of the proposal rewrites the verify step's message.
+    assert!(message.contains("USAGE"), "{message}");
     // A migrate role with the schema owner's privileges grants it: the role
     // of the test URL, which created the database, once it also has the
     // privileges of the tables' owner.
@@ -791,6 +875,28 @@ async fn migrate_with_the_migrate_url_applies_the_grants_on_every_run() {
     db.drop([pool]).await;
 }
 
+/// `migrate` with the migrate URL exits non-zero, with the grants step's
+/// error, when the step fails after migrating: here for a table the grants
+/// file does not classify.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn migrate_exits_non_zero_when_the_grants_step_fails() {
+    let (db, pool, runtime_role) = migrated_with_runtime_role().await;
+    run(&pool, "CREATE TABLE unlisted (id text)").await;
+    let output = migrate_command(&db.database_url(), &runtime_role)
+        .output()
+        .unwrap();
+    let text = all_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("granting the runtime role its privileges failed"),
+        "{text}"
+    );
+    assert!(text.contains("classifies no privileges"), "{text}");
+    assert!(!text.contains("runtime role privileges applied"), "{text}");
+    db.drop([pool]).await;
+}
+
 /// `migrate` refuses a runtime role that is missing, is the migrate role or
 /// has `CREATEROLE` before it migrates anything (R3), and says so.
 #[tokio::test]
@@ -899,6 +1005,61 @@ async fn the_runtime_role_check_refuses_a_superuser() {
         matches!(result, Err(RuntimeRoleError::Superuser)),
         "{result:?}"
     );
+    db.drop([pool, migrate_pool]).await;
+}
+
+/// Set (non-empty) to make
+/// `the_runtime_role_check_refuses_members_of_a_superuser_role` fail rather
+/// than skip when the role of `SKYOAUTH_IT_DATABASE_URL` is not a
+/// superuser. CI sets it in `service-nextest` and `rust-coverage`, whose
+/// role is the image's superuser.
+const REQUIRE_SUPERUSER_VAR: &str = "SKYOAUTH_IT_REQUIRE_SUPERUSER";
+
+/// A superuser role other than the bootstrap superuser, and members of it
+/// with and without `INHERIT`: a member is refused as a superuser too.
+/// Creating a superuser role needs a superuser, the one test here that
+/// does; run by another role it prints a notice and passes, unless
+/// `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_runtime_role_check_refuses_members_of_a_superuser_role() {
+    let (mut db, pool, migrate_pool, _) = with_migrate_login().await;
+    let can_create_superusers: bool =
+        sqlx::query_scalar("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    if !can_create_superusers {
+        db.drop([pool, migrate_pool]).await;
+        let required = std::env::var_os(REQUIRE_SUPERUSER_VAR).is_some_and(|v| !v.is_empty());
+        assert!(
+            !required,
+            "{REQUIRE_SUPERUSER_VAR} is set, but the role of SKYOAUTH_IT_DATABASE_URL is not a \
+             superuser and cannot create the superuser role this test needs"
+        );
+        eprintln!(
+            "NOTICE: the role of SKYOAUTH_IT_DATABASE_URL is not a superuser: the refusal of members of a superuser role was NOT tested (set SKYOAUTH_IT_REQUIRE_SUPERUSER to fail instead)"
+        );
+        return;
+    }
+    let superuser = db.create_role("NOLOGIN SUPERUSER").await;
+    let inheriting = db.create_role("NOLOGIN").await;
+    let not_inheriting = db.create_role("NOLOGIN NOINHERIT").await;
+    run(
+        &pool,
+        &format!(
+            "GRANT {superuser} TO {inheriting}; \
+             GRANT {superuser} TO {not_inheriting}"
+        ),
+    )
+    .await;
+    for role in [&superuser, &inheriting, &not_inheriting] {
+        let result = check_runtime_role(&migrate_pool, role).await;
+        assert!(
+            matches!(result, Err(RuntimeRoleError::Superuser)),
+            "{role}: {result:?}"
+        );
+    }
     db.drop([pool, migrate_pool]).await;
 }
 

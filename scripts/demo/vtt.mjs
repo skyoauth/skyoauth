@@ -23,10 +23,14 @@ export function escapeCueText(text) {
 }
 
 // The whole file, LF line endings and a final LF: [{id, startMs, endMs,
-// text}] in order.
+// text}] in order. A cue's text is one non-empty line: a line feed or a CR
+// would end the cue or start another, and an empty text ends the cue at
+// once (transcript.mjs never lets such a caption or title through; this
+// refuses it rather than writing a different file).
 function writeVtt(cues) {
   const lines = ['WEBVTT', ''];
   for (const cue of cues) {
+    if (typeof cue.text !== 'string' || cue.text === '' || /[\r\n]/.test(cue.text)) throw new Error(`vtt: cue ${cue.id} has an empty text or a line break`);
     lines.push(cue.id);
     lines.push(`${formatVttTime(cue.startMs)} --> ${formatVttTime(cue.endMs)}`);
     lines.push(escapeCueText(cue.text));

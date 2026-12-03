@@ -182,14 +182,16 @@ cargo test -p skyoauth-scenarios --test pg
 
 Some tests need more than `CREATEDB`. A superuser has every privilege below,
 and CI connects as the service container's superuser; a role that is not one
-needs each privilege its tests need (PostgreSQL 15 or later):
+needs each privilege its tests need (PostgreSQL 15 or later), and skips the
+one test that needs a superuser itself (the last row):
 
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
-| `CREATEROLE`                                                | the tests that create login roles: in `service/tests`, the search-path tests among them; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`) and the harness's teardown test |
+| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests and `runtime_privileges.rs` among them (login roles, and in `runtime_privileges.rs` also `NOLOGIN` roles and a `CREATEROLE` role); in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`) and the harness's teardown test |
 | `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it; the `pg` scenarios do not need it |
-| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test |
+| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, 12 of the 22 tests of `runtime_privileges.rs` among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind |
+| superuser                                                   | one test: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role; as a role that is not a superuser it prints a notice and passes, or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
 ## Operator
 
