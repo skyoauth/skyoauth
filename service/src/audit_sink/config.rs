@@ -1,6 +1,7 @@
 //! The audit sink's deployment configuration and its digest.
 
 use std::{
+    ffi::{OsStr, OsString},
     fmt,
     io::Read as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -15,6 +16,7 @@ use tokio_rustls::rustls::{
         CertificateDer, DnsName, PrivateKeyDer, ServerName,
         pem::{PemObject, SectionKind},
     },
+    server::ParsedCertificate,
 };
 
 use crate::persistence::registry::push_string;
@@ -123,9 +125,11 @@ pub enum SinkConfigError {
     Missing(&'static str),
     /// [`ENDPOINT_VAR`] is not `host:port` with a DNS name, an IPv4 literal
     /// or a bracketed IPv6 literal and a port from 1 to 65535, or its host
-    /// is an unspecified address (`0.0.0.0`, `[::]`, `[::ffff:0.0.0.0]`).
+    /// is an unspecified address (`0.0.0.0`, `[::]`, `[::ffff:0.0.0.0]`), or
+    /// is not Unicode.
     InvalidEndpoint,
-    /// [`SERVER_NAME_VAR`] is not a DNS name or an IP literal.
+    /// [`SERVER_NAME_VAR`] is not a DNS name or an IP literal, or is not
+    /// Unicode.
     InvalidServerName,
     /// The file the named variable points to cannot be read, or is not a
     /// regular file (a FIFO, a device or a directory).
@@ -146,7 +150,8 @@ pub enum SinkConfigError {
     /// certificate.
     NoCertificate(&'static str),
     /// A certificate in the file the named variable points to cannot be
-    /// parsed.
+    /// parsed: for the client certificate file, any certificate of the
+    /// chain, not only the leaf.
     InvalidCertificate(&'static str),
     /// The private key in [`CLIENT_KEY_FILE_VAR`]'s file is of an
     /// unsupported kind or cannot be parsed.
@@ -215,12 +220,15 @@ impl SinkConfig {
     /// Reads the configuration from the process environment and the files
     /// it names. `Ok(None)` means no sink is configured.
     pub fn from_env() -> Result<Option<Self>, SinkConfigError> {
-        Self::from_lookup(|var| std::env::var(var).ok())
+        Self::from_lookup(|var| std::env::var_os(var))
     }
 
     /// Reads the configuration through `lookup`, which maps a variable name
-    /// to its value; an empty value counts as unset. The files it names are
-    /// read from the file system, once each.
+    /// to its value; an empty value counts as unset. A value need not be
+    /// Unicode to count as set: the file variables are native paths, and an
+    /// endpoint or server name that is not Unicode is invalid (never taken
+    /// as unset). The files it names are read from the file system, once
+    /// each.
     ///
     /// `Ok(None)` means no audit sink variable is set: no sink is
     /// configured, which is not an error here. A partial configuration is
@@ -228,7 +236,7 @@ impl SinkConfig {
     /// empty, unparsable or not regular file, or one larger than 1 MiB.
     /// There is no plaintext fallback.
     pub fn from_lookup(
-        lookup: impl Fn(&str) -> Option<String>,
+        lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Option<Self>, SinkConfigError> {
         Self::from_lookup_with_files(lookup, read_regular_file)
     }
@@ -237,10 +245,12 @@ impl SinkConfig {
     /// from `read` means the file cannot be read. A reader returns at most
     /// one byte more than [`MAX_FILE_SIZE`]; more is refused as too large.
     pub(super) fn from_lookup_with_files(
-        lookup: impl Fn(&str) -> Option<String>,
+        lookup: impl Fn(&str) -> Option<OsString>,
         read: impl Fn(&Path) -> Option<Vec<u8>>,
     ) -> Result<Option<Self>, SinkConfigError> {
-        let get = |var| lookup(var).filter(|value: &String| !value.is_empty());
+        // A value that is not Unicode is set: an invalid endpoint or server
+        // name, or a native file path.
+        let get = |var| lookup(var).filter(|value: &OsString| !value.is_empty());
         let endpoint = get(ENDPOINT_VAR);
         let ca_file = get(CA_FILE_VAR);
         let server_name = get(SERVER_NAME_VAR);
@@ -265,13 +275,19 @@ impl SinkConfig {
             (None, Some(_)) => return Err(SinkConfigError::Missing(CLIENT_CERT_FILE_VAR)),
         };
 
-        let (host, port) = parse_endpoint(&endpoint).ok_or(SinkConfigError::InvalidEndpoint)?;
+        let (host, port) = endpoint
+            .to_str()
+            .and_then(parse_endpoint)
+            .ok_or(SinkConfigError::InvalidEndpoint)?;
         let server_name = match server_name {
-            Some(name) => parse_name(&name).ok_or(SinkConfigError::InvalidServerName)?,
+            Some(name) => name
+                .to_str()
+                .and_then(parse_name)
+                .ok_or(SinkConfigError::InvalidServerName)?,
             None => host.clone(),
         };
 
-        let read_file = |var: &'static str, path: &str| {
+        let read_file = |var: &'static str, path: &OsStr| {
             let bytes = read(Path::new(path)).ok_or(SinkConfigError::Unreadable(var))?;
             if bytes.len() as u64 > MAX_FILE_SIZE {
                 return Err(SinkConfigError::TooLarge(var));
@@ -306,6 +322,13 @@ impl SinkConfig {
                     CLIENT_CERT_FILE_VAR,
                     &read_file(CLIENT_CERT_FILE_VAR, &cert_file)?,
                 )?;
+                // The TLS configuration checks only the leaf against the
+                // key: parse every certificate of the chain, as webpki
+                // parses a certificate of a path, before it is hashed.
+                for certificate in &chain {
+                    ParsedCertificate::try_from(certificate)
+                        .map_err(|_| SinkConfigError::InvalidCertificate(CLIENT_CERT_FILE_VAR))?;
+                }
                 let key = private_key(&read_file(CLIENT_KEY_FILE_VAR, &key_file)?)?;
                 let hashes = chain.iter().map(|c| sha256_hex(c)).collect();
                 let config =
@@ -575,7 +598,7 @@ mod tests {
             |var| {
                 vars.iter()
                     .find(|(name, _)| *name == var)
-                    .map(|(_, value)| value.to_string())
+                    .map(|(_, value)| OsString::from(value))
             },
             |path| files.get(path.to_str().unwrap()).cloned(),
         )
@@ -1084,6 +1107,102 @@ mod tests {
     }
 
     #[test]
+    fn a_begin_line_with_trailing_text_is_refused() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let cert = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let trusted = relabel(&ca, "TRUSTED CERTIFICATE");
+        let begin = |pem: &str, label: &str, tail: &str| {
+            let line = format!("-----BEGIN {label}-----");
+            pem.replacen(&line, &format!("{line}{tail}"), 1)
+        };
+        use SinkConfigError::*;
+        let cases: Vec<(String, String, String, SinkConfigError)> = vec![
+            (
+                begin(&ca, "CERTIFICATE", " extra"),
+                cert.clone(),
+                key.clone(),
+                InvalidPem(CA_FILE_VAR),
+            ),
+            (
+                begin(&ca, "CERTIFICATE", "junk"),
+                cert.clone(),
+                key.clone(),
+                InvalidPem(CA_FILE_VAR),
+            ),
+            (
+                ca.clone() + &begin(&trusted, "TRUSTED CERTIFICATE", " extra"),
+                cert.clone(),
+                key.clone(),
+                InvalidPem(CA_FILE_VAR),
+            ),
+            (
+                ca.clone(),
+                begin(&cert, "CERTIFICATE", "junk"),
+                key.clone(),
+                InvalidPem(CLIENT_CERT_FILE_VAR),
+            ),
+            (
+                ca.clone(),
+                cert.clone(),
+                begin(&key, "PRIVATE KEY", " extra"),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+        ];
+        for (index, (ca, cert, key, expected)) in cases.into_iter().enumerate() {
+            assert!(
+                [&ca, &cert, &key]
+                    .iter()
+                    .any(|pem| pem.contains("----- extra") || pem.contains("-----junk")),
+                "case {index} has the trailing text"
+            );
+            let error = with_files(
+                Some(ca.as_bytes()),
+                Some(cert.as_bytes()),
+                Some(key.as_bytes()),
+            )
+            .unwrap_err();
+            assert_eq!(error, expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn every_certificate_of_the_client_chain_is_parsed() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let leaf = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let intermediate = fixture.certificate("client_ca");
+        // A DER length that overruns the certificate (valid base64).
+        let bad_length = intermediate.replacen("\nMII", "\nMIJ", 1);
+        assert_ne!(bad_length, intermediate);
+        // One base64 line (48 bytes) cut out of the middle.
+        let mut lines: Vec<&str> = intermediate.lines().collect();
+        lines.remove(3);
+        let truncated = lines.join("\n") + "\n";
+        let not_der = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for (index, bad) in [bad_length.as_str(), &truncated, not_der]
+            .iter()
+            .enumerate()
+        {
+            for chain in [leaf.clone() + bad, leaf.clone() + &intermediate + bad] {
+                let error = with_files(
+                    Some(ca.as_bytes()),
+                    Some(chain.as_bytes()),
+                    Some(key.as_bytes()),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error,
+                    SinkConfigError::InvalidCertificate(CLIENT_CERT_FILE_VAR),
+                    "case {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn line_ends_and_trailing_white_space_the_parser_reads_are_accepted() {
         let fixture = Fixture::load();
         let ca = fixture.certificate("server_ca");
@@ -1120,8 +1239,8 @@ mod tests {
     fn from_file_system(ca: &Path) -> Result<Option<SinkConfig>, SinkConfigError> {
         let ca = ca.to_str().unwrap().to_owned();
         SinkConfig::from_lookup(move |var: &str| match var {
-            ENDPOINT_VAR => Some(ENDPOINT.to_owned()),
-            CA_FILE_VAR => Some(ca.clone()),
+            ENDPOINT_VAR => Some(ENDPOINT.into()),
+            CA_FILE_VAR => Some(ca.clone().into()),
             _ => None,
         })
     }
@@ -1183,6 +1302,99 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// Reads a configuration from `vars`, raw OS strings, with the files of
+    /// `files`, keyed by the bytes of their paths.
+    #[cfg(unix)]
+    fn read_os(
+        vars: &[(&str, OsString)],
+        files: &HashMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<Option<SinkConfig>, SinkConfigError> {
+        use std::os::unix::ffi::OsStrExt as _;
+        SinkConfig::from_lookup_with_files(
+            |var| {
+                vars.iter()
+                    .find(|(name, _)| *name == var)
+                    .map(|(_, value)| value.clone())
+            },
+            |path| files.get(path.as_os_str().as_bytes()).cloned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn values_that_are_not_unicode_are_never_taken_as_unset() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let fixture = Fixture::load();
+        let raw = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let text = |text: &str| OsString::from(text);
+        // File paths are native paths: they need not be Unicode.
+        let (ca, cert, key) = (
+            b"/etc/sink/ca-\xff.pem".to_vec(),
+            b"/etc/sink/cert-\xfe.pem".to_vec(),
+            b"/etc/sink/key-\xfd.pem".to_vec(),
+        );
+        let files = HashMap::from([
+            (ca.clone(), fixture.certificate("server_ca").into_bytes()),
+            (
+                cert.clone(),
+                fixture.certificate("client_p256").into_bytes(),
+            ),
+            (key.clone(), fixture.private_key("client_p256").into_bytes()),
+        ]);
+        let config = read_os(
+            &[
+                (ENDPOINT_VAR, text(ENDPOINT)),
+                (CA_FILE_VAR, raw(&ca)),
+                (CLIENT_CERT_FILE_VAR, raw(&cert)),
+                (CLIENT_KEY_FILE_VAR, raw(&key)),
+            ],
+            &files,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.ca_sha256.len(), 1);
+        assert!(config.client_cert_sha256.is_some(), "client auth is kept");
+
+        // Text values that are not Unicode are invalid, not unset.
+        let bad = raw(b"sink\xff.example");
+        let bad_endpoint = raw(b"sink\xff.example:6514");
+        use SinkConfigError::*;
+        let cases: Vec<(Vec<(&str, OsString)>, SinkConfigError)> = vec![
+            (
+                vec![
+                    (ENDPOINT_VAR, text(ENDPOINT)),
+                    (CA_FILE_VAR, raw(&ca)),
+                    (SERVER_NAME_VAR, bad.clone()),
+                ],
+                InvalidServerName,
+            ),
+            (
+                vec![
+                    (ENDPOINT_VAR, bad_endpoint.clone()),
+                    (CA_FILE_VAR, raw(&ca)),
+                ],
+                InvalidEndpoint,
+            ),
+            (vec![(CA_FILE_VAR, raw(&ca))], Missing(ENDPOINT_VAR)),
+            (vec![(SERVER_NAME_VAR, bad.clone())], Missing(ENDPOINT_VAR)),
+            (
+                vec![
+                    (ENDPOINT_VAR, text(ENDPOINT)),
+                    (CA_FILE_VAR, raw(&ca)),
+                    (CLIENT_CERT_FILE_VAR, raw(&cert)),
+                ],
+                Missing(CLIENT_KEY_FILE_VAR),
+            ),
+        ];
+        for (index, (vars, expected)) in cases.iter().enumerate() {
+            let error = read_os(vars, &files).unwrap_err();
+            assert_eq!(&error, expected, "case {index}");
+            let message = error.to_string();
+            assert!(!message.contains(".example"), "{message}");
+            assert!(!message.contains('\u{fffd}'), "{message}");
+        }
+    }
+
     #[test]
     fn from_lookup_reads_the_files_from_the_file_system() {
         let fixture = Fixture::load();
@@ -1196,8 +1408,8 @@ mod tests {
         let lookup = |ca: &str| {
             let ca = ca.to_owned();
             move |var: &str| match var {
-                ENDPOINT_VAR => Some(ENDPOINT.to_owned()),
-                CA_FILE_VAR => Some(ca.clone()),
+                ENDPOINT_VAR => Some(ENDPOINT.into()),
+                CA_FILE_VAR => Some(ca.clone().into()),
                 _ => None,
             }
         };

@@ -8,12 +8,12 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll, ready},
     time::{Duration, SystemTime},
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     net::TcpStream,
     time::{Instant, timeout_at},
 };
@@ -29,6 +29,9 @@ use super::config::{Name, SinkConfig};
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// The deadline of the `close_notify` exchange.
 const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
+/// The length of a TLS record header: the content type, the version and
+/// the body length.
+const RECORD_HEADER_LEN: usize = 5;
 
 /// The step of a connection to the sink that failed. This is all a failure
 /// reports: never the text of the underlying `rustls` or I/O error, which
@@ -54,14 +57,18 @@ pub enum StepKind {
     /// The sink sent a TLS alert, for example because it refused the
     /// client certificate.
     PeerAlert,
-    /// Sending to the sink failed, our `close_notify` included.
+    /// Sending to the sink failed, our `close_notify` or our half-close
+    /// included.
     Write,
     /// The closing exchange did not complete cleanly: the sink closed or
     /// sent data before our `close_notify`, sent data after it, closed the
-    /// connection without its own `close_notify`, reset it, or did not
-    /// close it after its `close_notify` in time.
+    /// connection without its own `close_notify`, sent anything after its
+    /// `close_notify` (even in the same segment), reset the connection, or
+    /// did not close it with a FIN in time after our half-close.
     Drain,
-    /// The sink did not answer our `close_notify` with its own in time.
+    /// The sink did not answer our `close_notify` with its own in time; a
+    /// sink that waits for our FIN before it answers is one, as we
+    /// half-close only after its `close_notify`.
     PeerSilent,
     /// DNS resolution, connect and handshake did not finish in time, or
     /// sending our `close_notify` and the half-close stalled past the
@@ -131,10 +138,12 @@ impl From<StepKind> for ValidateError {
 /// `close_notify` exchange within a second deadline of 10 seconds:
 ///
 /// 1. the sink must not have closed or sent data before our `close_notify`;
-/// 2. we send our `close_notify` and half-close the TCP connection (write
-///    side);
+/// 2. we send our `close_notify` and flush it, keeping the TCP connection
+///    open for writing;
 /// 3. the sink answers with its own `close_notify`;
-/// 4. the TCP connection then ends with a FIN, not a reset and not data.
+/// 4. only then we half-close the TCP connection (write side), and it must
+///    end with the sink's FIN: not a reset, and no byte after the sink's
+///    `close_notify`, even one that came in the same segment.
 ///
 /// A sink that cannot complete the exchange fails here, at startup, rather
 /// than on its first batch. On success, returns the time of the
@@ -172,7 +181,7 @@ async fn connect(
     config: &SinkConfig,
     client_config: Arc<ClientConfig>,
     limit: Duration,
-) -> Result<TlsStream<TcpStream>, StepKind> {
+) -> Result<TlsStream<RecordStream>, StepKind> {
     let steps = async {
         let addresses: Vec<SocketAddr> = match config.host() {
             Name::Ip(ip) => vec![SocketAddr::new(*ip, config.port())],
@@ -186,7 +195,7 @@ async fn connect(
         }
         let tcp = connect_first(addresses).await.ok_or(StepKind::Connect)?;
         TlsConnector::from(client_config)
-            .connect(config.server_name(), tcp)
+            .connect(config.server_name(), RecordStream::new(tcp))
             .await
             .map_err(|error| handshake_step(&error))
     };
@@ -207,8 +216,93 @@ async fn connect_first(addresses: impl IntoIterator<Item = SocketAddr>) -> Optio
     None
 }
 
+/// A TCP stream whose reads never cross a TLS record boundary, so that
+/// `rustls` never holds a byte past the record it is processing. `rustls`
+/// drops whatever it has buffered past the sink's `close_notify`; read
+/// through this, anything the sink sent after its `close_notify` is still
+/// in the socket when the closing exchange reads it to the FIN.
+struct RecordStream {
+    tcp: TcpStream,
+    /// The bytes of the current record's header read so far.
+    header: [u8; RECORD_HEADER_LEN],
+    header_len: usize,
+    /// The bytes of the current record's body still to read.
+    body_left: usize,
+}
+
+impl RecordStream {
+    fn new(tcp: TcpStream) -> Self {
+        Self {
+            tcp,
+            header: [0; RECORD_HEADER_LEN],
+            header_len: 0,
+            body_left: 0,
+        }
+    }
+
+    /// The most the next read may take: the rest of the current record's
+    /// header, or of its body.
+    fn limit(&self) -> usize {
+        match self.body_left {
+            0 => RECORD_HEADER_LEN - self.header_len,
+            left => left,
+        }
+    }
+
+    /// Accounts for `bytes`, just read: at most [`RecordStream::limit`].
+    fn consumed(&mut self, bytes: &[u8]) {
+        if self.body_left > 0 {
+            self.body_left -= bytes.len();
+            return;
+        }
+        self.header[self.header_len..self.header_len + bytes.len()].copy_from_slice(bytes);
+        self.header_len += bytes.len();
+        if self.header_len == RECORD_HEADER_LEN {
+            self.header_len = 0;
+            self.body_left = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+        }
+    }
+}
+
+impl AsyncRead for RecordStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let limit = this.limit().min(buf.remaining());
+        let read = {
+            let mut limited = ReadBuf::new(buf.initialize_unfilled_to(limit));
+            ready!(Pin::new(&mut this.tcp).poll_read(cx, &mut limited))?;
+            this.consumed(limited.filled());
+            limited.filled().len()
+        };
+        buf.advance(read);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for RecordStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_shutdown(cx)
+    }
+}
+
 /// The `close_notify` exchange (see [`validate()`]), within `limit`.
-async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), StepKind> {
+async fn close(mut tls: TlsStream<RecordStream>, limit: Duration) -> Result<(), StepKind> {
     // 1. Anything the sink already sent (data, its close_notify, an alert)
     //    before ours means it is closing or misbehaving.
     if let Some(early) = poll_read_once(&mut tls).await {
@@ -218,9 +312,10 @@ async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), Ste
         });
     }
     let deadline = Instant::now() + limit;
-    // 2. Our close_notify, then the TCP half-close, held until the sink's
-    //    close_notify arrives.
-    shutdown_step(timeout_at(deadline, tls.shutdown()).await.ok())?;
+    // 2. Our close_notify, flushed; the TCP half-close waits for the sink's
+    //    close_notify.
+    tls.get_mut().1.send_close_notify();
+    shutdown_step(timeout_at(deadline, tls.flush()).await.ok())?;
     // 3. The sink's close_notify: a clean TLS end of stream.
     let mut buffer = [0u8; 512];
     match timeout_at(deadline, tls.read(&mut buffer)).await {
@@ -229,16 +324,19 @@ async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), Ste
         Ok(Err(error)) => return Err(read_step(&error)),
         Err(_) => return Err(StepKind::PeerSilent),
     }
-    // 4. The TCP connection ends with a FIN: a reset or more data is not a
-    //    clean close.
-    let (mut tcp, _) = tls.into_inner();
+    // 4. Only now the half-close. The TCP connection then ends with a FIN:
+    //    a reset or more data is not a clean close. `RecordStream` left
+    //    any byte after the sink's close_notify in the socket.
+    let (stream, _) = tls.into_inner();
+    let mut tcp = stream.tcp;
+    shutdown_step(timeout_at(deadline, tcp.shutdown()).await.ok())?;
     match timeout_at(deadline, tcp.read(&mut buffer)).await {
         Ok(Ok(0)) => Ok(()),
         _ => Err(StepKind::Drain),
     }
 }
 
-/// The outcome of sending our `close_notify` and the half-close, `None`
+/// The outcome of sending our `close_notify`, or of the half-close, `None`
 /// when the deadline passed: an I/O error is a failed write, the deadline a
 /// timeout.
 fn shutdown_step(outcome: Option<io::Result<()>>) -> Result<(), StepKind> {
@@ -250,7 +348,7 @@ fn shutdown_step(outcome: Option<io::Result<()>>) -> Result<(), StepKind> {
 }
 
 /// Polls one read without waiting: `None` when nothing has arrived.
-async fn poll_read_once(tls: &mut TlsStream<TcpStream>) -> Option<io::Result<usize>> {
+async fn poll_read_once(tls: &mut TlsStream<RecordStream>) -> Option<io::Result<usize>> {
     let mut byte = [0u8; 1];
     poll_fn(|cx| {
         let mut buffer = ReadBuf::new(&mut byte);
@@ -342,7 +440,7 @@ mod tests {
             |var| {
                 vars.iter()
                     .find(|(name, _)| *name == var)
-                    .map(|(_, value)| value.clone())
+                    .map(|(_, value)| value.into())
             },
             |path| {
                 files
@@ -404,6 +502,7 @@ mod tests {
         let report = acceptor.report().await;
         assert!(report.handshake);
         assert!(report.client_close_notify);
+        assert!(report.client_fin);
         assert!(!report.client_certificate);
     }
 
@@ -626,6 +725,34 @@ mod tests {
             .await
             .expect("the wait for the FIN has a deadline");
         assert_eq!(step(result), StepKind::Drain);
+    }
+
+    #[tokio::test]
+    async fn data_after_the_sinks_close_notify_is_a_drain_failure() {
+        // The bytes come in the same write as the sink's close_notify, so
+        // they arrive with it, not as a later read.
+        let (result, acceptor) =
+            against("server_localhost", Behaviour::DataAfterCloseNotify, None).await;
+        assert_eq!(step(result), StepKind::Drain);
+        assert!(acceptor.report().await.client_close_notify);
+    }
+
+    #[tokio::test]
+    async fn a_sink_that_waits_for_our_fin_before_its_close_notify_is_silent() {
+        // We half-close only after the sink's close_notify, so a sink that
+        // waits for our FIN first never answers.
+        let fixture = Fixture::load();
+        let acceptor =
+            Acceptor::start(&fixture, "server_localhost", None, Behaviour::WaitForFin).await;
+        let config = config(
+            &fixture,
+            &acceptor.address.to_string(),
+            "server_ca",
+            None,
+            None,
+        );
+        let result = run(&fixture, &config, LONG, SHORT).await;
+        assert_eq!(step(result), StepKind::PeerSilent);
     }
 
     #[tokio::test]

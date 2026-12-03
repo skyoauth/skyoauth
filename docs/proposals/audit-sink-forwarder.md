@@ -423,7 +423,17 @@ server yet. Where it settles what the text above leaves open (each a
   reads `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` not at all (that set belongs to the
   handover, D6d, pending its ruling). It builds the `rustls` client
   configuration once, so a key of an unsupported kind or one that does not
-  match the client certificate is a configuration error.
+  match the client certificate is a configuration error. The lookup
+  returns OS strings (`std::env::var_os`): a file variable is a native
+  path that need not be UTF-8, and an endpoint or server name that is not
+  UTF-8 is invalid (`InvalidEndpoint`, `InvalidServerName`), never taken
+  as unset, so it cannot silently select the endpoint's host as the
+  server name or drop mutual TLS.
+- Every certificate of the client certificate file is parsed with
+  `rustls::server::ParsedCertificate` (webpki's certificate parser) before
+  it is hashed: the TLS configuration checks only the leaf against the
+  key, so a malformed intermediate is refused here
+  (`InvalidCertificate`, naming the variable only).
 - A DNS name or server name with a trailing dot is refused (one spelling
   per name in the digest); a U-label (non-ASCII) name and an IPv6 zone are
   refused; the port is decimal digits only. The endpoint's host may not be
@@ -456,14 +466,24 @@ server yet. Where it settles what the text above leaves open (each a
   stays held until `getaddrinfo` returns. The resolved addresses are tried
   in order, one at a time. It returns the validation time (`SystemTime`)
   and logs nothing; the caller (D6c) raises the alert.
+- The closing exchange runs in the order of "Reading and forwarding": our
+  `close_notify` is flushed with the TCP connection still open for
+  writing; the half-close follows only once the sink's `close_notify` has
+  arrived, and the raw socket is then read to the FIN. A sink that waits
+  for our FIN before it answers is `peer_silent`. Reads go through a
+  stream that never crosses a TLS record boundary, so `rustls` (which
+  drops whatever it buffered past a `close_notify`) never holds a byte
+  after the sink's `close_notify`: such a byte, even one in the same
+  segment, stays in the socket and fails the FIN check as `drain`.
 - Step kinds: the twelve of "Redaction", `peer_silent` among them
   ("Reading and forwarding"). An early `close_notify` or data from the sink, data
-  after our `close_notify`, a close without the sink's `close_notify`, a
-  reset, or no FIN in time after the sink's `close_notify` are `drain`; a
+  after our `close_notify`, a close without the sink's `close_notify`, any
+  byte after the sink's `close_notify`, a reset, or no FIN in time after
+  our half-close are `drain`; a
   not-yet-valid certificate is `certificate_expired`; an alert after the
   handshake (a refused client certificate in TLS 1.3) is `peer_alert`; a
   stall of our own `close_notify` (or of the half-close) is `timeout`, and
-  an error while sending it is `write`.
+  an error while sending either is `write`.
 - The tests use an acceptor of their own (`audit_sink::test_acceptor`, unit
   tests only), as the test session's acceptor (slice 1) is not on main;
   they read the committed fixture set at run time and fix both clocks at

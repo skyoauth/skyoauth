@@ -230,7 +230,9 @@ server are later slices, so the server does not read these variables yet.
   configured. A partial configuration (the endpoint without the CA file, a
   CA file, server name or client file without the endpoint, one client file
   without the other) is an error. There is no plaintext fallback. Errors
-  name the variable, never its value.
+  name the variable, never its value. The file variables are native paths
+  and need not be UTF-8; an endpoint or server name that is not valid
+  UTF-8 is an error, never taken as unset.
 - Each file must be a regular file (a symbolic link to one is followed) of
   at most 1 MiB: a FIFO, a device, a directory, an unreadable, empty or
   larger file is an error.
@@ -240,7 +242,10 @@ server are later slices, so the server does not read these variables yet.
   them (the PEM parser would skip such a section silently; the
   configuration refuses it). The key file holds exactly one section, a
   `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY`
-  (PKCS#1) one; an encrypted key is refused.
+  (PKCS#1) one; an encrypted key is refused. Every certificate of the
+  client certificate file, the leaf and each intermediate, must parse as
+  an X.509 certificate (as `rustls`'s certificate checks parse one), so a
+  malformed intermediate is refused before the digest is computed.
 - The client key may be RSA of 2048 to 4096 bits (PKCS#8 or PKCS#1), ECDSA
   on P-256 or P-384 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds the
   `ring` provider signs with. Any other kind (ECDSA on P-521, Ed448, RSA
@@ -256,8 +261,12 @@ server are later slices, so the server does not read these variables yet.
   standby promotion are never refused.
 - Validation connects with TLS 1.2 or 1.3, checks the certificate against
   the CA file and the server name, sends no event, and runs the
-  `close_notify` exchange: the sink must answer our `close_notify` with its
-  own and then close the TCP connection cleanly. Resolve, connect and
+  `close_notify` exchange: we send our `close_notify` and keep the TCP
+  connection open for writing; the sink must answer with its own
+  `close_notify` before it sees our FIN (a sink that waits for our FIN
+  first fails as `peer_silent`); only then do we half-close, and the sink
+  must end the connection with a FIN, sending nothing after its
+  `close_notify`, not even in the same segment (`drain`). Resolve, connect and
   handshake have 10 seconds together, the exchange another 10, so a
   validation can take up to 20 seconds. The resolved addresses are tried in
   order, one at a time. A failure reports only its step (`resolve`,

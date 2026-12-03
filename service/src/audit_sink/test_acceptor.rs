@@ -96,8 +96,9 @@ impl TimeProvider for FixedClock {
 /// What the acceptor does with its one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Behaviour {
-    /// Completes the handshake, waits for the client's `close_notify` and
-    /// FIN, answers with its own `close_notify` and closes with a FIN.
+    /// Completes the handshake, waits for the client's `close_notify`,
+    /// answers it with its own at once (before the client's FIN), then waits
+    /// for the client's FIN and closes with its own.
     Clean,
     /// As [`Behaviour::Clean`], offering TLS 1.2 only.
     CleanTls12,
@@ -124,6 +125,13 @@ pub(super) enum Behaviour {
     /// Answers the client's `close_notify` with its own and then holds the
     /// connection open, never sending its FIN.
     HalfOpen,
+    /// Answers the client's `close_notify` with its own followed, in the
+    /// same write, by bytes that are not a TLS record, then closes
+    /// cleanly.
+    DataAfterCloseNotify,
+    /// Waits for the client's FIN before it answers the client's
+    /// `close_notify`, then answers and closes cleanly.
+    WaitForFin,
 }
 
 /// What the acceptor saw.
@@ -135,6 +143,9 @@ pub(super) struct Report {
     pub(super) client_certificate: bool,
     /// The client's `close_notify` arrived.
     pub(super) client_close_notify: bool,
+    /// The client's FIN arrived after the acceptor's `close_notify`
+    /// (clean behaviours only).
+    pub(super) client_fin: bool,
     /// The negotiated protocol version, once the handshake completed.
     pub(super) version: Option<ProtocolVersion>,
 }
@@ -257,35 +268,50 @@ async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, behaviour: Behavio
         return report;
     }
     report.client_close_notify = true;
-    read_to_end(&mut tcp).await;
     match behaviour {
         Behaviour::NeverReplyToClose => {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
         Behaviour::NoCloseNotify => {
             let _ = tcp.shutdown().await;
+            read_to_end(&mut tcp).await;
         }
         Behaviour::ResetAfterClose => {
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
-            // Let the close_notify reach the client before the reset.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The client reads to the FIN once it has the close_notify.
+            read_to_end(&mut tcp).await;
             tcp.set_zero_linger().unwrap();
         }
         Behaviour::DataAfterClose => {
             let _ = rustls_write(&mut conn, b"unexpected");
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
+            read_to_end(&mut tcp).await;
             let _ = tcp.shutdown().await;
         }
         Behaviour::HalfOpen => {
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
+            read_to_end(&mut tcp).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        Behaviour::DataAfterCloseNotify => {
+            conn.send_close_notify();
+            let _ = flush_with(&mut conn, &mut tcp, b"unexpected").await;
+            read_to_end(&mut tcp).await;
+            let _ = tcp.shutdown().await;
+        }
+        Behaviour::WaitForFin => {
+            report.client_fin = read_to_end(&mut tcp).await;
+            conn.send_close_notify();
+            let _ = flush(&mut conn, &mut tcp).await;
+            let _ = tcp.shutdown().await;
         }
         _ => {
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
+            report.client_fin = read_to_end(&mut tcp).await;
             let _ = tcp.shutdown().await;
         }
     }
@@ -299,10 +325,20 @@ fn rustls_write(conn: &mut ServerConnection, data: &[u8]) -> io::Result<()> {
 
 /// Writes everything `rustls` has queued, in one write.
 async fn flush(conn: &mut ServerConnection, tcp: &mut TcpStream) -> io::Result<()> {
+    flush_with(conn, tcp, &[]).await
+}
+
+/// Writes everything `rustls` has queued and then `extra`, in one write.
+async fn flush_with(
+    conn: &mut ServerConnection,
+    tcp: &mut TcpStream,
+    extra: &[u8],
+) -> io::Result<()> {
     let mut out = Vec::new();
     while conn.wants_write() {
         conn.write_tls(&mut out)?;
     }
+    out.extend_from_slice(extra);
     tcp.write_all(&out).await
 }
 
@@ -367,15 +403,18 @@ async fn wait_for_close_notify(conn: &mut ServerConnection, tcp: &mut TcpStream)
 }
 
 /// Reads and discards until the client's FIN, so that closing sends a FIN
-/// and not a reset.
-async fn read_to_end(tcp: &mut TcpStream) {
+/// and not a reset: `true` when the FIN arrived within 10 seconds.
+async fn read_to_end(tcp: &mut TcpStream) -> bool {
     let mut buffer = [0u8; 4096];
     let drain = async {
         while let Ok(n) = tcp.read(&mut buffer).await {
             if n == 0 {
-                break;
+                return true;
             }
         }
+        false
     };
-    let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
+    tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .unwrap_or(false)
 }
