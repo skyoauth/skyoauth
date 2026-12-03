@@ -781,11 +781,13 @@ Residual risks, and conditions for PR 5:
   the role is used alone.
 
 **PR 4 as built.** Test code only; no production code, migration or grants
-file change. Ten tests in `service/tests/start_checks.rs` and one in
+file change. Twelve tests in `service/tests/start_checks.rs` and one in
 `service/tests/runtime_privileges.rs`, each asserting the exact violations
 (and, for one of each class, the whole message). "Through a membership"
 is a role the runtime role is a member of without `INHERIT`
-(`non_inheriting_member`): an inheriting one shows in the runtime role's
+(`non_inheriting_member`, which asserts that `pg_has_role` gives `MEMBER`
+but not `USAGE` and, from PostgreSQL 16 on, that the membership's
+`inherit_option` is false): an inheriting one shows in the runtime role's
 own `has_*_privilege`, so only a non-inheriting one shows that the check
 looks at every role in _R_. Each route the grants step does not revoke is
 also run through `apply_runtime_privileges`, which is refused.
@@ -808,11 +810,19 @@ also run through `apply_runtime_privileges`, which is refused.
 - `create_on_the_schema_through_a_membership_is_refused` (`via` names the
   member).
 - `privileges_in_another_database_through_a_membership_are_refused`
-  (through `non_inheriting_member`): `CONNECT`, `TEMPORARY` and `CREATE` on another database (its ACL), a
-  table privilege there (`pg_shdepend`), and ownership of a database whose
-  ACL was never set (`datdba` only: `ALTER DATABASE … OWNER` on a database
-  with an ACL writes the new owner into it, which hid the ownership route
-  in the first version of the test).
+  (through `non_inheriting_member`): `CONNECT`, `TEMPORARY` and `CREATE`
+  on another database (its ACL), each alone, a table privilege there
+  (`pg_shdepend`), and ownership of a database whose ACL was never set
+  (`datdba` only: `ALTER DATABASE … OWNER` on a database with an ACL
+  writes the new owner into it, which hid the ownership route in the
+  first version of the test); each is refused by the check and by the
+  grants step, which revokes nothing in another database.
+- `the_role_check_refuses_a_role_that_does_not_exist`: exactly
+  `NotFound`, with its message.
+- `a_login_with_usage_on_no_schema_is_refused_as_no_schema`: `USAGE` on
+  the migrations' schema revoked from `PUBLIC` and the runtime role in the
+  test's database; the login's `current_schema()` is null and it is
+  refused with exactly `NoSchema`, with its message.
 - `column_level_public_grants_are_refused`: `UPDATE` of a listed column
   (only `PublicGrant`), of unlisted columns, and `REFERENCES`.
 - `maintain_is_asked_only_from_postgresql_17_on`: before 17 it shows that
@@ -824,17 +834,21 @@ also run through `apply_runtime_privileges`, which is refused.
   `ALTER ROLE ALL IN DATABASE <test database> SET` (the same
   `pg_db_role_setting` row as `ALTER DATABASE … SET`, scoped to the test's
   database and dropped with it), refused as `CurrentUser` through the
-  session's value and by name as `DATABASE <database>`.
+  session's value and by name as `DATABASE <database>`, each with its
+  whole message (role, value and the `RESET` that removes it).
 - `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name`
   (a superuser test): the bare `ALTER ROLE ALL SET` is cluster-wide, and
-  committed it would put every new session of every concurrent test in
-  replica mode, so it is made in a transaction that is never committed,
-  and `check_role` (`Named`) runs inside it, where the row is visible.
-  A second session reads the cluster-wide `session_replication_role`
-  entries before, during and after it, and they must be equal: a cluster
-  that already stores `origin` passes, and one that already stores another
-  value fails before the test changes anything, with a message naming the
-  `RESET` (every grants step is refused on it). Its `CurrentUser` refusal,
+  committed it would be the default of every new session of every
+  concurrent test and the role check would refuse every role by name, so
+  it is made in a transaction that is never committed, and `check_role`
+  (`Named`) runs inside it, where the row is visible; the whole message
+  is asserted. A second session reads the cluster-wide
+  `session_replication_role` entries before, during and after it, and
+  they must be equal: a cluster that already stores `origin` passes, and
+  one that already stores another value (which the role check refuses,
+  `local` too, so every grants step is refused there) fails before the
+  test changes anything, reporting the stored value and naming the
+  `RESET`. Its `CurrentUser` refusal,
   which needs a committed setting and a new session, is the session-value
   row the other stored-setting tests cover; it is not run in a shared
   cluster. The preset cases were run only in a throwaway cluster.
@@ -848,7 +862,7 @@ also run through `apply_runtime_privileges`, which is refused.
 
 *Mutants*, each applied alone to `start_checks.rs`, `runtime_privileges.rs`
 or the grants file and run against the lib unit tests and both files (as a
-superuser, PostgreSQL 16.15): of 34, 33 fail a test. Killed only by the
+superuser, PostgreSQL 16.15): of 39, 38 fail a test. Killed only by the
 new tests: `TRUNCATE`, `TRIGGER` or `REFERENCES` dropped from the
 table-level comparison or from the `PUBLIC` table grants (the
 `REFERENCES` one also by the unit pin of the `MAINTAIN` list),
@@ -861,10 +875,20 @@ sequences never asked, narrowed to `USAGE`, or not counted as owned,
 ownership of another database dropped, the `UPDATE` and `REFERENCES`
 column `PUBLIC` grants ignored, the bare `ROLE ALL` setting ignored or
 mislabelled, and R13's `set_config(…, false)`, a `RESET` of the setting
-after the commit and an empty session value set before the transaction. Controls, already killed by
-PR 3's tests too: a missing `INSERT` ignored, the other database's ACL
-route dropped, the session value ignored, and `MAINTAIN` always asked
-(every check fails on 16). The one survivor, as expected on 16:
+after the commit and an empty session value set before the transaction,
+the `not_found` and the `no_schema` rows dropped (each survived the whole
+suite before), and the stored-setting message without its role or its
+value (each survived before). Controls, already killed by PR 3's tests
+too: a missing `INSERT` ignored, the other database's ACL route dropped,
+the session value ignored, `MAINTAIN` always asked (every check fails on
+16), and the grants step accepting a refusal made only of
+`OtherDatabase` violations (PR 3's
+`the_grants_step_refuses_a_role_with_privileges_in_another_database`);
+with only one of its grants-step assertions kept, the other-database
+test kills it through each route alone (`CONNECT`, `TEMPORARY`,
+`CREATE`, the table privilege and the ownership), and with none it
+passes. A fixture mutant that grants `non_inheriting_member`'s membership
+`WITH INHERIT TRUE`, or without `NOINHERIT`, fails its assertion. The one survivor, as expected on 16:
 `MAINTAIN` never asked, killed on 17 only by the `MAINTAIN` tests. The two
 bare `ROLE ALL` mutants survive without a superuser, where that test
 returns with a notice. The PR 2b survivor that dropped `GRANT USAGE ON
