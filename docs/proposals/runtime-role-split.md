@@ -829,13 +829,20 @@ on the unquoted names (`quote_ident` depends on `quote_all_identifiers`,
 which a role setting can change per session), or when its
 `session_replication_role` is not `origin` (sqlx closes it and logs
 `error returned from after_connect` with a message naming the
-difference; the acquire that needed it times out). The first connection
-is not refused for its `session_replication_role`: the role check refuses
-it with a message that names the setting. At the end of the check
-transaction the session is read again and must still be the pinned one
-(kept after review: the hook reads it at connect time, before the checks,
-so only this read catches a change during them, such as a schema created
-ahead of the checked one in the `search_path`). The hook sets nothing:
+difference; the acquire that needed it times out). The hook does not
+refuse the first connection for its `session_replication_role`, so that
+the pool opens and the checks can say why: the check transaction reads
+the session right after `BEGIN`, refuses it unless it is the pinned one
+with `session_replication_role` `origin` (the same `SessionMoved`
+message, before the schema and role checks run), and names the schema
+it read in a refusal. At the end of the check transaction the session is
+read again, after a refusal of the checks too, and must still be the
+pinned one, else `SessionMoved` replaces the checks' result (kept after
+review: the hook reads it at connect time, before the checks, so only
+this read catches a change during them, such as a schema created ahead
+of the checked one in the `search_path`, which the role check would
+otherwise report as a schema missing the grants file's tables). The
+hook sets nothing:
 through a pooler in transaction mode, which R7 allows for the runtime
 URL, a session-level `SET search_path` would apply to whichever server
 connection ran it and could leak to the pooler's other clients, while the
@@ -852,6 +859,24 @@ database's stored settings). A later `ALTER ROLE`, `ALTER DATABASE` or
 another server reaches the pool's recycled and new connections unchecked,
 except for what the hook compares (schema, role, `session_replication_role`):
 the server is not re-checked until it restarts.
+
+Behind a pooler in transaction mode, the server needs the pooler to
+support protocol-level prepared statements (PgBouncer 1.21 or later with
+`max_prepared_statements` above 0) or `statement-cache-capacity=0` in
+`SKYOAUTH_DATABASE_URL`: sqlx prepares every query it sends with
+parameters, the start checks' and the hook's included. With its default
+statement cache, sqlx (0.9, `sqlx-postgres` `connection/executor.rs`)
+names each statement `sqlx_s_<n>`, numbered per client connection, and
+binds it again in later transactions without a new `Parse`; a pooler
+that does not track the names sends such a transaction to a server
+connection that never prepared it (`prepared statement "sqlx_s_1" does
+not exist`, SQLSTATE 26000) or prepares a name another client connection
+already prepared there (`… already exists`, 42P05), so queries fail
+depending on the server connection the pooler picks. With
+`statement-cache-capacity=0` sqlx uses the unnamed statement, prepared
+for each query in a round trip ended by its own `Sync` before the `Bind`;
+whether a pooler keeps both on one server connection outside a
+transaction is not verified (inside the check transaction it does).
 
 After a hook refusal the server keeps running: the refused connection is
 logged, the acquire that needed it times out, and `/healthz` still answers
@@ -886,7 +911,17 @@ after `ALTER ROLE … SET search_path` puts another schema first is refused
 while the open one keeps working, and a new pool refuses to start on that
 schema, naming it; one after `SET quote_all_identifiers = on` is
 accepted; one after `SET role` to the runtime role, or `SET
-session_replication_role = replica`, is refused). Each test creates a
+session_replication_role = replica`, is refused); and the check
+transaction's own reads (a login whose sessions start with a stored
+`session_replication_role = replica` is refused with `SessionMoved`
+before the schema check, which would wait on a held lock on
+`_sqlx_migrations`; a schema named after the login, created while the
+schema check waits on that lock, is refused with `SessionMoved` by the
+read at the end, not reported by the role check; a check that fails in
+the database, aborting the transaction, keeps its own error). Unit tests
+of the helper that builds a login's URL cover a base URL whose query
+carries `user` and `password`, and one without a host (a socket
+directory in `?host=`). Each test creates a
 runtime role of its own database, as the last residual risk above
 requires. The server tests of `cli.rs` and `shutdown.rs` were adapted:
 the R7 WARN test now runs the server without a database, with a

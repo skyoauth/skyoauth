@@ -1283,10 +1283,12 @@ pub enum StartError {
     },
     /// The check transaction, or the session read after the checks, failed.
     Database(sqlx::Error),
-    /// The checked connection's session changed during the checks.
+    /// The checked connection's session is not the pinned one, as the check
+    /// transaction begins or at its end (it changed during the checks), or
+    /// its `session_replication_role` is not `origin`.
     SessionMoved(SessionMoved),
-    /// The checked connection selects no schema after the checks (the role
-    /// check refuses one that selects none when it runs).
+    /// The checked connection selects no schema (the role check refuses one
+    /// that selects none first).
     NoSchema,
     /// The checks did not finish within this time, the configured acquire
     /// timeout ([`DatabaseConfig::acquire_timeout`]).
@@ -1397,10 +1399,11 @@ async fn read_session(conn: &mut PgConnection) -> Result<Session, sqlx::Error> {
 /// connection the pool opens, which the start checks then check.
 type PinnedSession = Arc<OnceLock<Session>>;
 
-/// Pins `found` when nothing is pinned yet: the first connection's session
-/// is what the start checks check, and the role check refuses a
-/// `session_replication_role` other than `origin` with its own message.
-/// Otherwise accepts `found` only when its schema and its role equal the
+/// Pins `found` when nothing is pinned yet, whatever its
+/// `session_replication_role`: the first connection's session is what the
+/// start checks check, and they refuse one that is not `origin`
+/// ([`checked_session`]), so that the pool's first connection is not refused
+/// before they can say why. Otherwise accepts `found` only when its schema and its role equal the
 /// pinned ones and its `session_replication_role` is `origin`. Returns the
 /// pinned session.
 fn pin_session(pinned: &OnceLock<Session>, found: Session) -> Result<&Session, SessionMoved> {
@@ -1495,9 +1498,14 @@ impl RuntimePool {
     /// Runs R8's start checks on one connection of the pool, in one
     /// transaction that is rolled back (the role check's own transaction is
     /// a savepoint in it), so that a pooler in transaction mode keeps them
-    /// on one server connection: [`check_schema`], then [`check_role`] with
-    /// [`RoleSubject::CurrentUser`], then the connection's session is read
-    /// again and must still be the pinned one. The whole check must finish
+    /// on one server connection. The connection's session is read as the
+    /// transaction begins and must be the pinned one, with
+    /// `session_replication_role` `origin`; then [`check_schema`], then
+    /// [`check_role`] with [`RoleSubject::CurrentUser`], both in the schema
+    /// that read found, which a refusal names; then the session is read
+    /// again, after a refusal too, and must still be the pinned one, else
+    /// [`StartError::SessionMoved`] replaces the checks' result. The whole
+    /// check must finish
     /// within the configured acquire timeout ([`StartError::Timeout`]),
     /// since a query waiting on a lock (`migrate` holding one on
     /// `_sqlx_migrations`, say) has no deadline of its own.
@@ -1539,32 +1547,76 @@ impl Drop for CloseUnlessKept {
     }
 }
 
+/// The session the start checks run in, `found`, read as their transaction
+/// begins: it must be the pinned one ([`pin_session`], which pins it when
+/// nothing is pinned yet), and the pinned session's
+/// `session_replication_role` must be `origin`, which [`pin_session`] does
+/// not ask of the session it pins. Returns the pinned session.
+fn checked_session(pinned: &OnceLock<Session>, found: Session) -> Result<&Session, SessionMoved> {
+    let session = pin_session(pinned, found)?;
+    if session.replication_role != "origin" {
+        return Err(SessionMoved::ReplicationRole {
+            found: session.replication_role.clone(),
+        });
+    }
+    Ok(session)
+}
+
 /// The start checks on `conn`, a connection of the pool whose session is
-/// `pinned`, in one transaction that is rolled back.
+/// `pinned`, in one transaction that is rolled back. The session is read
+/// as the transaction begins ([`checked_session`]); its schema is the one
+/// a refusal names. It is read again at the end, after a refusal too, and
+/// must still be the pinned one: a session that changed during the checks
+/// (a schema created ahead of the checked one in the `search_path`, say)
+/// is refused as [`StartError::SessionMoved`], in place of what the checks
+/// found in it.
 async fn check_session(
     conn: &mut PgConnection,
     pinned: &OnceLock<Session>,
 ) -> Result<StartReport, StartError> {
-    // Set by the hook when it opened `conn` or an earlier connection.
-    let schema = pinned
-        .get()
-        .and_then(|session| session.schema_shown.clone());
     let mut tx = conn.begin().await.map_err(StartError::Database)?;
-    if let Err(error) = check_schema(&mut tx).await {
-        return Err(StartError::Schema { schema, error });
-    }
-    let report = match check_role(&mut tx, RoleSubject::CurrentUser).await {
-        Ok(report) => report,
-        Err(error) => return Err(StartError::Role { schema, error }),
-    };
     let found = read_session(&mut tx).await.map_err(StartError::Database)?;
-    let checked = pin_session(pinned, found)
+    let schema = checked_session(pinned, found)
         .map_err(StartError::SessionMoved)?
         .schema_shown
         .clone();
+    let checked = run_checks(&mut tx, &schema).await;
+    let found = match read_session(&mut tx).await {
+        Ok(found) => found,
+        // A check that failed in the database aborted the transaction, so
+        // the session cannot be read again: its error is the refusal.
+        Err(_) if checked.is_err() => return checked,
+        Err(err) => return Err(StartError::Database(err)),
+    };
+    pin_session(pinned, found).map_err(StartError::SessionMoved)?;
+    let report = checked?;
     tx.rollback().await.map_err(StartError::Database)?;
+    Ok(report)
+}
+
+/// [`check_schema`], then [`check_role`] with [`RoleSubject::CurrentUser`],
+/// on `conn`, whose current schema is `schema` (quoted).
+async fn run_checks(
+    conn: &mut PgConnection,
+    schema: &Option<String>,
+) -> Result<StartReport, StartError> {
+    if let Err(error) = check_schema(&mut *conn).await {
+        return Err(StartError::Schema {
+            schema: schema.clone(),
+            error,
+        });
+    }
+    let report = match check_role(&mut *conn, RoleSubject::CurrentUser).await {
+        Ok(report) => report,
+        Err(error) => {
+            return Err(StartError::Role {
+                schema: schema.clone(),
+                error,
+            });
+        }
+    };
     Ok(StartReport {
-        schema: checked.ok_or(StartError::NoSchema)?,
+        schema: schema.clone().ok_or(StartError::NoSchema)?,
         notices: report.notices,
     })
 }
@@ -2047,6 +2099,36 @@ mod tests {
                 .to_string()
                 .starts_with("a database connection selects schema public, not no schema,"),
             "{moved}"
+        );
+    }
+
+    /// The start checks refuse a pinned session whose
+    /// `session_replication_role` is not `origin`, the one this read pins
+    /// included, and a session that is not the pinned one.
+    #[test]
+    fn the_checked_session_is_the_pinned_one_with_the_origin_replication_role() {
+        let replica = OnceLock::new();
+        let refused = Err(SessionMoved::ReplicationRole {
+            found: "replica".into(),
+        });
+        assert_eq!(
+            checked_session(&replica, session(Some("public"), "login", "replica")),
+            refused
+        );
+        assert_eq!(
+            checked_session(&replica, session(Some("public"), "login", "origin")),
+            refused
+        );
+        let pinned = OnceLock::new();
+        let public = session(Some("public"), "login", "origin");
+        assert_eq!(checked_session(&pinned, public.clone()), Ok(&public));
+        assert_eq!(checked_session(&pinned, public.clone()), Ok(&public));
+        assert_eq!(
+            checked_session(&pinned, session(Some("other"), "login", "origin")),
+            Err(SessionMoved::Schema {
+                expected: Some("public".into()),
+                found: Some("other".into()),
+            })
         );
     }
 

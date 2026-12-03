@@ -156,10 +156,43 @@ pub async fn login_url(db: &TestDb, pool: &PgPool, login: &str) -> (String, Stri
     );
     // The role name is digits and underscores, the password hex digits.
     run(pool, &format!("ALTER ROLE {login} PASSWORD '{password}'")).await;
-    let mut url = url::Url::parse(&db.database_url()).unwrap();
-    url.set_username(login).unwrap();
-    url.set_password(Some(&password)).unwrap();
-    (password, url.into())
+    let url = url_with_login(&db.database_url(), login, &password);
+    (password, url)
+}
+
+/// `database_url` with `login` and `password` as its credentials. Every
+/// `user` and `password` query pair is removed, matched as sqlx matches
+/// them, on the decoded key and case-sensitively, because sqlx applies such
+/// a pair after the user information; the other pairs are kept as written,
+/// in their order. The credentials go in the user information, or, for a
+/// URL without a host (`postgres:///db?host=/socket/dir`), which cannot
+/// carry any, in `user` and `password` pairs appended to the query.
+///
+/// # Panics
+///
+/// When `database_url` does not parse as a URL.
+pub fn url_with_login(database_url: &str, login: &str, password: &str) -> String {
+    let mut url = url::Url::parse(database_url).unwrap();
+    if let Some(query) = url.query() {
+        // Split as `form_urlencoded::parse`, which sqlx uses, splits.
+        let kept = query
+            .split('&')
+            .filter(|pair| {
+                !url::form_urlencoded::parse(pair.as_bytes())
+                    .any(|(key, _)| key == "user" || key == "password")
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    }
+    if url.set_username(login).is_ok() {
+        url.set_password(Some(password)).unwrap();
+    } else {
+        url.query_pairs_mut()
+            .append_pair("user", login)
+            .append_pair("password", password);
+    }
+    url.into()
 }
 
 /// A deployment's database: a fresh database, migrated, with its runtime
