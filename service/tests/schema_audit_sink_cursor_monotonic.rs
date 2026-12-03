@@ -503,6 +503,13 @@ async fn lease_updates(conn: &mut PgConnection, at: i64) {
         run(&mut *conn, &update(&set)).await;
     }
     assert_eq!(state(conn).await, expected(at, Some(B)));
+    // The release matches the held lease, which the three writes above
+    // left alone: without this, a write that cleared it would leave the
+    // release matching no row and the final assertion true all the same.
+    assert_eq!(
+        lease(conn).await,
+        (Some("fwd_1".to_string()), Some(LEASE_EXPIRY + 60))
+    );
     run(
         &mut *conn,
         &format!(
