@@ -23,7 +23,8 @@
 //! the writers' own files, through `TestDb::runtime_pool`). Two catalog
 //! tests here belong to PR 2b too: no function of the schema is
 //! `SECURITY DEFINER`, and the harness's runtime login holds exactly the
-//! grants file.
+//! grants file. One belongs to PR 4 (R13): the grants step leaves no
+//! `skyoauth.runtime_role` setting on its pooled connection.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`), with
 //! `CREATEROLE`: each creates and drops its own database and its own
@@ -868,6 +869,70 @@ async fn the_grants_step_refuses_a_schema_the_grants_file_does_not_classify() {
         "{err}"
     );
     db.drop([pool]).await;
+}
+
+/// The backend and the value of `skyoauth.runtime_role` of the one
+/// connection of `pool` (null when the session never set it, empty after a
+/// transaction-local value ended).
+async fn runtime_role_setting(pool: &PgPool) -> (i32, Option<String>) {
+    sqlx::query_as(
+        "SELECT pg_catalog.pg_backend_pid(), \
+         pg_catalog.current_setting('skyoauth.runtime_role', true)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// R13 (`docs/proposals/runtime-role-split.md`, rollout item 4): the grants
+/// step passes the runtime role to the grants file in the
+/// transaction-local `skyoauth.runtime_role`, which ends with the
+/// transaction, so a pooled connection that ran the step carries no runtime
+/// role name into its next use: after a committed step, after one the role
+/// check refused (rolled back) and after one the grants file's own check
+/// failed (`P0001`). The pool has one connection, so each read is on the
+/// connection that ran the step (its backend is compared too). A
+/// session-level value (`set_config(…, false)`) survives the commit.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_grants_step_leaves_no_runtime_role_setting_on_its_connection() {
+    let (mut db, pool, runtime_role) = migrated_with_runtime_role().await;
+    let one = pool_for(db.connect_options(), 1).await;
+    let (backend, before) = runtime_role_setting(&one).await;
+    assert_eq!(before, None);
+    let unset = |setting: &Option<String>| setting.as_deref().is_none_or(str::is_empty);
+
+    apply_runtime_privileges(&one, &runtime_role).await.unwrap();
+    let (after, setting) = runtime_role_setting(&one).await;
+    assert_eq!(after, backend, "the pool replaced its connection");
+    assert!(unset(&setting), "after a committed step: {setting:?}");
+
+    let writer = db.create_role("NOLOGIN").await;
+    run(
+        &pool,
+        &format!(
+            "GRANT DELETE ON tenant TO {writer}; \
+             GRANT {writer} TO {runtime_role}"
+        ),
+    )
+    .await;
+    let err = apply_runtime_privileges(&one, &runtime_role)
+        .await
+        .expect_err("an inherited DELETE on tenant must refuse the step");
+    assert!(matches!(err, GrantsStepError::Refused(_)), "{err}");
+    let (after, setting) = runtime_role_setting(&one).await;
+    assert_eq!(after, backend, "the pool replaced its connection");
+    assert!(unset(&setting), "after a refused step: {setting:?}");
+
+    run(&pool, "CREATE TABLE unlisted (id text)").await;
+    let err = apply_runtime_privileges(&one, &runtime_role)
+        .await
+        .expect_err("a table without an entry must fail the step");
+    assert_eq!(sqlstate(err.database_error().unwrap()), "P0001", "{err}");
+    let (after, setting) = runtime_role_setting(&one).await;
+    assert_eq!(after, backend, "the pool replaced its connection");
+    assert!(unset(&setting), "after a failed step: {setting:?}");
+    db.drop([pool, one]).await;
 }
 
 // ---------------------------------------------------------------------------

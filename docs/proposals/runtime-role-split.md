@@ -1,13 +1,13 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b and 3 of
-the rollout (section 6) are implemented; PRs 4 and 5 are not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b, 3 and 4
+of the rollout (section 6) are implemented; PR 5 is not.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
-differs from the plan, is under "PR 1 as implemented", "PR 2b as built"
-and "PR 3 as implemented" in section 6. Each choice is labelled
+differs from the plan, is under "PR 1 as implemented", "PR 2b as built",
+"PR 3 as implemented" and "PR 4 as built" in section 6. Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -513,8 +513,9 @@ root and migrations READMEs; the test session owns `service/tests/*`,
      `USAGE`, is exact again: the refusal is `GrantsStepError::Refused`
      and the test asserts its whole message, which names only the missing
      `USAGE` and its fix.
-  4. **test:** R8's negatives. Refusal paths PR 3's tests do not reach,
-     where a mutant that drops or narrows the path survives them:
+  4. **test (built; see "PR 4 as built"):** R8's negatives. Refusal
+     paths PR 3's tests do not reach, where a mutant that drops or narrows
+     the path survives them:
      `TRUNCATE`, `TRIGGER` and `REFERENCES` by any route (no test grants
      them, directly, through `PUBLIC` or through a membership); a missing
      `DELETE` on a table the grants file lists it for; sequence privileges
@@ -773,6 +774,90 @@ Residual risks, and conditions for PR 5:
   a role per database, or a harness that runs the role check only where
   the role is used alone.
 
+**PR 4 as built.** Test code only; no production code, migration or grants
+file change. Ten tests in `service/tests/start_checks.rs` and one in
+`service/tests/runtime_privileges.rs`, each asserting the exact violations
+(and, for one of each class, the whole message). "Through a membership"
+is a role the runtime role is a member of without `INHERIT`
+(`non_inheriting_member`): an inheriting one shows in the runtime role's
+own `has_*_privilege`, so only a non-inheriting one shows that the check
+looks at every role in _R_. Each route the grants step does not revoke is
+also run through `apply_runtime_privileges`, which is refused.
+
+- `truncate_trigger_and_references_are_refused_by_every_route`: on
+  tables the grants file gives other privileges to and on `schema_info`,
+  granted directly (`REFERENCES` also on one column only), to `PUBLIC`
+  (also refused as `PublicGrant`) and through a membership.
+- `a_delete_held_through_a_membership_is_refused`: an extra `DELETE`
+  through a membership, and a listed `DELETE` held only by the member,
+  which is `Missing` (the role the queries run as must hold it).
+- `a_missing_delete_update_or_insert_is_refused_with_its_columns`: `DELETE`
+  revoked on the five tables that list it, two `UPDATE` columns of `tenant`
+  (reported in table order), and `INSERT` on `principal`.
+- `sequence_privileges_and_ownership_are_refused`: a sequence the table
+  owner creates, with `USAGE`, `SELECT` and `UPDATE` each alone, to the
+  runtime role and to `PUBLIC`, and through a membership; and the sequence
+  given to the runtime role (`OwnsObjects` and the owner's privileges).
+- `create_on_the_schema_through_a_membership_is_refused` (`via` names the
+  member).
+- `privileges_in_another_database_through_a_membership_are_refused`:
+  `CONNECT`, `TEMPORARY` and `CREATE` on another database (its ACL), a
+  table privilege there (`pg_shdepend`), and ownership of a database whose
+  ACL was never set (`datdba` only: `ALTER DATABASE … OWNER` on a database
+  with an ACL writes the new owner into it, which hid the ownership route
+  in the first version of the test).
+- `column_level_public_grants_are_refused`: `UPDATE` of a listed column
+  (only `PublicGrant`), of unlisted columns, and `REFERENCES`.
+- `maintain_is_asked_only_from_postgresql_17_on`: before 17 it shows that
+  `has_table_privilege(…, 'MAINTAIN')` is an error (`22023`) and that both
+  checks pass, so the check never evaluates it; from 17 on (CI's 17.12
+  only; not run locally) a `MAINTAIN` through a membership is refused.
+- `a_stored_replica_setting_for_every_role_in_the_database_is_refused`:
+  `ALTER ROLE ALL IN DATABASE <test database> SET` (the same
+  `pg_db_role_setting` row as `ALTER DATABASE … SET`, scoped to the test's
+  database and dropped with it), refused as `CurrentUser` through the
+  session's value and by name as `DATABASE <database>`.
+- `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name`
+  (a superuser test): the bare `ALTER ROLE ALL SET` is cluster-wide, and
+  committed it would put every new session of every concurrent test in
+  replica mode, so it is made in a transaction that is never committed,
+  and `check_role` (`Named`) runs inside it, where the row is visible; a
+  second session checks it sees nothing. Its `CurrentUser` refusal, which
+  needs a committed setting and a new session, is the session-value row
+  the other stored-setting tests cover; it is not run in a shared cluster.
+- R13, `the_grants_step_leaves_no_runtime_role_setting_on_its_connection`:
+  on a pool of one connection (the backend is compared), the setting is
+  null or empty after a committed, a refused and a failed (`P0001`)
+  grants step. `apply_runtime_privileges` sets it with
+  `set_config(…, true)`, transaction-local, so the test passes; with
+  `false` it fails.
+
+*Mutants*, each applied alone to `start_checks.rs`, `runtime_privileges.rs`
+or the grants file and run against the lib unit tests and both files (as a
+superuser, PostgreSQL 16.15): of 32, 31 fail a test. Killed only by the
+new tests: `TRUNCATE`, `TRIGGER` or `REFERENCES` dropped from the
+table-level comparison or from the `PUBLIC` table grants (the
+`REFERENCES` one also by the unit pin of the `MAINTAIN` list),
+`REFERENCES` asked with `has_table_privilege` (a column-only grant
+missed), the table-level and the sequence comparison and `CREATE` on the
+schema and other databases limited to the checked role, `CREATE`'s `via`
+list ignoring members, the table-level `Missing` dropped, a listed
+privilege accepted from any role in _R_, missing `UPDATE` columns ignored,
+sequences never asked, narrowed to `USAGE`, or not counted as owned,
+ownership of another database dropped, the `UPDATE` and `REFERENCES`
+column `PUBLIC` grants ignored, the bare `ROLE ALL` setting ignored or
+mislabelled, and R13's `set_config(…, false)`. Controls, already killed by
+PR 3's tests too: a missing `INSERT` ignored, the other database's ACL
+route dropped, the session value ignored, and `MAINTAIN` always asked
+(every check fails on 16). The one survivor, as expected on 16:
+`MAINTAIN` never asked, killed on 17 only by the `MAINTAIN` tests. The two
+bare `ROLE ALL` mutants survive without a superuser, where that test
+returns with a notice. The PR 2b survivor that dropped `GRANT USAGE ON
+SCHEMA` from the grants file (with or without its guard) is killed by
+PR 3's `a_migrate_role_with_the_grant_option_grants_usage_on_the_schema`
+and `the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_schema`
+(no lib unit test reads it), so PR 4 adds no test for it.
+
 ## Neighbouring note: S6 trust-anchor enforcement
 
 Not part of the role split; recorded here at the lead's request. The
@@ -838,8 +923,9 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
   the `MEMBER` lookup on 15 and on 16 or later) were designs for PR 3 when
   this text was written; PR 3's tests ran them on 16.15 locally. CI's
   17.12 executes the version-gated `MAINTAIN` call, and the `MAINTAIN` and
-  `pg_maintain` refusal tests, added with the review of PR 3, run on 17 or
-  later only.
+  `pg_maintain` refusal tests, added with the review of PR 3, and the
+  refusal half of PR 4's `maintain_is_asked_only_from_postgresql_17_on`,
+  run on 17 or later only (PR 4's runs were on 16.15).
 
 ## What this does not do
 
