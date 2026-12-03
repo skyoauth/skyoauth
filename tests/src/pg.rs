@@ -177,6 +177,13 @@ impl TestDb {
         }
     }
 
+    /// The name of this database's runtime role, `<database>_runtime`
+    /// (digits and underscores, as the database's name), without creating
+    /// or changing anything: [`TestDb::runtime_role`] reapplies the grants.
+    pub fn runtime_role_name(&self) -> String {
+        format!("{}_runtime", self.name)
+    }
+
     /// The runtime role of this test's database, `<database>_runtime`:
     /// created `NOLOGIN` with no other attribute on the first call and
     /// dropped after the database, with the grants file applied to it in
@@ -190,8 +197,7 @@ impl TestDb {
     /// When the role of `SKYOAUTH_IT_DATABASE_URL` may not create roles
     /// (`CREATEROLE`), or the check or the grants step fails.
     pub async fn runtime_role(&mut self) -> String {
-        // Digits and underscores, as the database's name.
-        let role = format!("{}_runtime", self.name);
+        let role = self.runtime_role_name();
         if !self.roles.contains(&role) {
             let mut admin = PgConnection::connect(&self.admin_url).await.unwrap();
             execute(&mut admin, format!("CREATE ROLE {role} NOLOGIN")).await;
