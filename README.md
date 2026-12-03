@@ -246,9 +246,10 @@ tests that need a superuser themselves (the last row):
 
 The external audit sink is a syslog-over-TLS receiver, set in deployment
 configuration ([audit sink proposal](docs/proposals/audit-sink-forwarder.md)).
-The configuration, its digest and its startup validation are implemented
-(`skyoauth_service::audit_sink`); the forwarder and its wiring into the
-server are later slices, so the server does not read these variables yet.
+The configuration, its digest, its startup validation and the forwarder
+are implemented (`skyoauth_service::audit_sink`); the forwarder's wiring
+into the server is a later slice, so the server does not read these
+variables yet.
 
 | Variable                               | Meaning                                                                                                                                       |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -301,10 +302,12 @@ server are later slices, so the server does not read these variables yet.
   `close_notify`, not even in the same segment (`drain`). Resolve, connect and
   handshake have 10 seconds together, the exchange another 10, so a
   validation can take up to 20 seconds. The resolved addresses are tried in
-  order, one at a time. A failure reports only its step (`resolve`,
-  `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
-  `certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`,
-  `peer_silent`, `timeout`).
+  order, one at a time, each within its share of what remains of the 10
+  seconds (the remaining time divided by the addresses left), so an address
+  that never answers cannot use it all. A failure reports only its step
+  (`resolve`, `connect`, `handshake`, `certificate_untrusted`,
+  `certificate_name`, `certificate_expired`, `protocol`, `peer_alert`,
+  `write`, `drain`, `peer_silent`, `timeout`).
 - The sink's certificate must use a key the `ring` provider verifies (RSA,
   ECDSA on P-256 or P-384, Ed25519): we do not offer the P-521 signature
   schemes, so a sink certificate with a P-521 key fails validation, as
@@ -313,6 +316,18 @@ server are later slices, so the server does not read these variables yet.
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.
+- The forwarder sends each audit event as one RFC 5424 message,
+  `<110>1 TIMESTAMP - skyoauth - audit - MSG`, in RFC 5425 octet-counted
+  framing, at most 8 KiB per frame. MSG is the event's IR-056 envelope as
+  JSON with its `hash` and `prev_hash` (lowercase hex) added. It sends a
+  batch per TLS connection and counts the batch delivered only after the
+  sink answered our `close_notify` with its own and closed cleanly, so a
+  sink may receive an event more than once: it deduplicates by
+  `(sequence, hash)` and alerts on a gap, a fork or a broken link (the
+  proposal's "Receiver rules"). Its position is the table
+  `audit_sink_cursor` (migration `0012`), and it forwards nothing until the
+  instance policy row holds this configuration's digest, which the startup
+  mirror (S8) will write.
 
 ## Operator
 

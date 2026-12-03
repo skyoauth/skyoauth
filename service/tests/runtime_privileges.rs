@@ -8,7 +8,7 @@
 //! (`service/src/persistence/runtime_privileges.sql`, its `$expected$`
 //! table), so these tests check that the database ends up with what the
 //! file says, not that the file says what section 4 says. The unit tests
-//! next to the file check only part of that: the set of 28 tables; that
+//! next to the file check only part of that: the set of 29 tables; that
 //! `audit_event` gets no `UPDATE` or `DELETE`, `audit_chain_head` no
 //! `INSERT` or `DELETE` and `UPDATE` of `sequence` and `head_hash` only,
 //! `consumed_assertion` `INSERT` only, `schema_info` nothing and

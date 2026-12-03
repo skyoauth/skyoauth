@@ -3,7 +3,7 @@
 
 use std::{
     fmt,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io,
     net::SocketAddr,
     pin::Pin,
@@ -26,9 +26,9 @@ use tokio_rustls::{
 use super::config::{Name, SinkConfig};
 
 /// The deadline of DNS resolution, connect and handshake together.
-const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// The deadline of the `close_notify` exchange.
-const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 /// The length of a TLS record header: the content type, the version and
 /// the body length.
 const RECORD_HEADER_LEN: usize = 5;
@@ -177,11 +177,14 @@ async fn validate_with(
 }
 
 /// Resolves, connects and completes the handshake, all within `limit`.
-async fn connect(
+/// Each resolved address gets a share of what remains of `limit` (see
+/// [`connect_first`]).
+pub(super) async fn connect(
     config: &SinkConfig,
     client_config: Arc<ClientConfig>,
     limit: Duration,
 ) -> Result<TlsStream<RecordStream>, StepKind> {
+    let deadline = Instant::now() + limit;
     let steps = async {
         let addresses: Vec<SocketAddr> = match config.host() {
             Name::Ip(ip) => vec![SocketAddr::new(*ip, config.port())],
@@ -193,27 +196,54 @@ async fn connect(
         if addresses.is_empty() {
             return Err(StepKind::Resolve);
         }
-        let tcp = connect_first(addresses).await.ok_or(StepKind::Connect)?;
+        let tcp = connect_first(addresses, deadline, TcpStream::connect)
+            .await
+            .ok_or(StepKind::Connect)?;
         TlsConnector::from(client_config)
             .connect(config.server_name(), RecordStream::new(tcp))
             .await
             .map_err(|error| handshake_step(&error))
     };
-    timeout_at(Instant::now() + limit, steps)
+    timeout_at(deadline, steps)
         .await
         .unwrap_or(Err(StepKind::Timeout))
 }
 
 /// Connects to the first of `addresses` that accepts, trying them in
-/// order, one at a time; `None` when none does. A failed address moves on
-/// to the next.
-async fn connect_first(addresses: impl IntoIterator<Item = SocketAddr>) -> Option<TcpStream> {
-    for address in addresses {
-        if let Ok(stream) = TcpStream::connect(address).await {
+/// order, one at a time, with `connect`; `None` when none does. A failed
+/// address moves on to the next.
+///
+/// Each attempt has a budget: what remains until `deadline` divided by the
+/// number of addresses not yet tried, so the last address gets all that
+/// remains and an address that never answers (a blackholed route) cannot
+/// eat the whole deadline. An attempt over its budget counts as a failed
+/// address.
+async fn connect_first<T, F, C>(
+    addresses: Vec<SocketAddr>,
+    deadline: Instant,
+    mut connect: C,
+) -> Option<T>
+where
+    C: FnMut(SocketAddr) -> F,
+    F: Future<Output = io::Result<T>>,
+{
+    let count = addresses.len();
+    for (tried, address) in addresses.into_iter().enumerate() {
+        let budget = attempt_budget(
+            deadline.saturating_duration_since(Instant::now()),
+            count - tried,
+        );
+        if let Ok(Ok(stream)) = timeout_at(Instant::now() + budget, connect(address)).await {
             return Some(stream);
         }
     }
     None
+}
+
+/// The budget of one connect attempt: `remaining` divided by the number of
+/// addresses `left` to try, this one included.
+fn attempt_budget(remaining: Duration, left: usize) -> Duration {
+    remaining / u32::try_from(left.max(1)).unwrap_or(u32::MAX)
 }
 
 /// A TCP stream whose reads never cross a TLS record boundary, so that
@@ -221,7 +251,7 @@ async fn connect_first(addresses: impl IntoIterator<Item = SocketAddr>) -> Optio
 /// drops whatever it has buffered past the sink's `close_notify`; read
 /// through this, anything the sink sent after its `close_notify` is still
 /// in the socket when the closing exchange reads it to the FIN.
-struct RecordStream {
+pub(super) struct RecordStream {
     tcp: TcpStream,
     /// The bytes of the current record's header read so far.
     header: [u8; RECORD_HEADER_LEN],
@@ -302,7 +332,10 @@ impl AsyncWrite for RecordStream {
 }
 
 /// The `close_notify` exchange (see [`validate()`]), within `limit`.
-async fn close(mut tls: TlsStream<RecordStream>, limit: Duration) -> Result<(), StepKind> {
+pub(super) async fn close(
+    mut tls: TlsStream<RecordStream>,
+    limit: Duration,
+) -> Result<(), StepKind> {
     // 1. Anything the sink already sent (data, its close_notify, an alert)
     //    before ours means it is closing or misbehaving.
     if let Some(early) = poll_read_once(&mut tls).await {
@@ -348,7 +381,7 @@ fn shutdown_step(outcome: Option<io::Result<()>>) -> Result<(), StepKind> {
 }
 
 /// Polls one read without waiting: `None` when nothing has arrived.
-async fn poll_read_once(tls: &mut TlsStream<RecordStream>) -> Option<io::Result<usize>> {
+pub(super) async fn poll_read_once(tls: &mut TlsStream<RecordStream>) -> Option<io::Result<usize>> {
     let mut byte = [0u8; 1];
     poll_fn(|cx| {
         let mut buffer = ReadBuf::new(&mut byte);
@@ -385,7 +418,7 @@ fn handshake_step(error: &io::Error) -> StepKind {
 }
 
 /// The step kind of a failed read after the handshake.
-fn read_step(error: &io::Error) -> StepKind {
+pub(super) fn read_step(error: &io::Error) -> StepKind {
     match rustls_error(error) {
         Some(rustls::Error::AlertReceived(_)) => StepKind::PeerAlert,
         Some(_) => StepKind::Protocol,
@@ -395,11 +428,7 @@ fn read_step(error: &io::Error) -> StepKind {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        io::Write,
-        sync::{Arc, Mutex},
-    };
+    use std::{collections::HashMap, sync::Arc};
 
     use tokio::net::TcpListener;
 
@@ -407,6 +436,7 @@ mod tests {
     use crate::audit_sink::{
         CA_FILE_VAR, CLIENT_CERT_FILE_VAR, CLIENT_KEY_FILE_VAR, ENDPOINT_VAR, SERVER_NAME_VAR,
         test_acceptor::{Acceptor, Behaviour, Fixture},
+        test_logs::Capture,
     };
 
     const SHORT: Duration = Duration::from_millis(500);
@@ -573,11 +603,77 @@ mod tests {
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (first, second) = (first.local_addr().unwrap(), second.local_addr().unwrap());
         let peer = |stream: Option<TcpStream>| stream.expect("a connection").peer_addr().unwrap();
-        assert_eq!(peer(connect_first([refused, second]).await), second);
-        assert_eq!(peer(connect_first([refused, refused, first]).await), first);
-        assert_eq!(peer(connect_first([first, second]).await), first);
-        assert!(connect_first([refused]).await.is_none());
-        assert!(connect_first([]).await.is_none());
+        let tcp = |addresses: Vec<SocketAddr>| {
+            connect_first(addresses, Instant::now() + LONG, TcpStream::connect)
+        };
+        assert_eq!(peer(tcp(vec![refused, second]).await), second);
+        assert_eq!(peer(tcp(vec![refused, refused, first]).await), first);
+        assert_eq!(peer(tcp(vec![first, second]).await), first);
+        assert!(tcp(vec![refused]).await.is_none());
+        assert!(tcp(vec![]).await.is_none());
+    }
+
+    /// An address that never answers (a blackholed route, here a connector
+    /// that never completes for it) uses its share of the deadline, not
+    /// all of it: the next address still connects in time.
+    #[tokio::test]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let working = listener.local_addr().unwrap();
+        let blackholed: SocketAddr = "192.0.2.1:6514".parse().unwrap();
+        let connect = |address: SocketAddr| async move {
+            if address == blackholed {
+                std::future::pending::<io::Result<TcpStream>>().await
+            } else {
+                TcpStream::connect(address).await
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = timeout_at(
+            deadline,
+            connect_first(vec![blackholed, working], deadline, connect),
+        )
+        .await
+        .expect("the blackholed address does not take the whole deadline")
+        .expect("the working address connects");
+        assert_eq!(stream.peer_addr().unwrap(), working);
+        // Two blackholed addresses first: each gets a third, then a half
+        // of what remains, and the third address still connects.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let started = Instant::now();
+        let stream = timeout_at(
+            deadline,
+            connect_first(vec![blackholed, blackholed, working], deadline, connect),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), working);
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "each blackholed address used its share"
+        );
+        // Only blackholed addresses: none, within the deadline.
+        let deadline = Instant::now() + SHORT;
+        assert!(
+            timeout_at(
+                deadline + SHORT,
+                connect_first(vec![blackholed; 3], deadline, connect)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn each_attempt_gets_its_share_of_what_remains() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(attempt_budget(ten, 1), ten);
+        assert_eq!(attempt_budget(ten, 2), Duration::from_secs(5));
+        assert_eq!(attempt_budget(ten, 4), Duration::from_millis(2500));
+        assert_eq!(attempt_budget(ten, 0), ten);
+        assert_eq!(attempt_budget(Duration::ZERO, 3), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -777,32 +873,11 @@ mod tests {
         assert!(acceptor.report().await.client_close_notify);
     }
 
-    /// A `tracing` writer that keeps every line.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn a_name_mismatch_reveals_no_name_of_the_certificate() {
         let fixture = Fixture::load();
         let sentinel = fixture.sentinel();
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let capture = Capture::start();
         tracing::trace!("capture check");
 
         let acceptor = Acceptor::start(&fixture, "server_sentinel", None, Behaviour::Clean).await;
@@ -816,7 +891,7 @@ mod tests {
         let error = run(&fixture, &config, LONG, LONG).await.unwrap_err();
         assert_eq!(error.step(), StepKind::CertificateName);
 
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let logs = capture.logs();
         assert!(logs.contains("capture check"), "the capture works");
         for output in [
             error.to_string(),
