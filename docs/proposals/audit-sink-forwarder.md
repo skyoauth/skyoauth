@@ -406,8 +406,9 @@ client (the operator remote client proposal, #238, "Tests"). No
    `0012`), grants entries, the lease, the forwarding loop.** It forwards **nothing until S8
    writes `audit_sink_config_digest`**; its tests seed the digest by SQL. Unit
    tests for its own code; the conformance tests of crash and resend, two
-   forwarders, digest mismatch, the monotonic trigger and the receiver rules
-   belong to the test session.
+   forwarders, digest mismatch and the receiver rules belong to the test
+   session; the monotonic trigger's is
+   `service/tests/schema_audit_sink_cursor_monotonic.rs`.
 4. **D6c (coding): wiring into `serve()`**, after T10.1 PR 5 (the server
    pool). Until then the forwarder is a library with a test entry point.
 5. **D6d: the sink-change handover: not scheduled, pending the ruling of
@@ -548,8 +549,9 @@ departs from it (each a **pick**):
   missing head row refuses the change. The head bound applies to a
   decrease too. The decrease rule (refused while `config_digest` is not
   distinct from its old value) is correct as written, per review; the
-  case of a decrease with the digest `NULL` before and after goes into the
-  test session's conformance test of the trigger.
+  case of a decrease with the digest `NULL` before and after is in the
+  test session's conformance test of the trigger,
+  `service/tests/schema_audit_sink_cursor_monotonic.rs`.
 - **The advance** adds `(config_digest IS NULL OR config_digest = $own)` to
   the `WHERE` of "Advance" above, as the acquire has it, so a cursor
   re-keyed under another digest between the acquire and the advance is not
