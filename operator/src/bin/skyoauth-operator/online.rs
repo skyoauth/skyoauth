@@ -14,8 +14,9 @@ use skyoauth_operator::{
     identity::MAX_SPKI_DER_BYTES,
     local::{
         AncestorTrust, CallError, CheckedSocketPath, LocalClient, MAX_REPLY_BYTES, NotSent, Op,
-        PathProblem, Retry, SocketExpectations, Timeouts,
+        PathProblem, ResponseRequest, Retry, SocketExpectations, Timeouts,
     },
+    recovery::VerifyError,
 };
 
 use crate::{
@@ -130,6 +131,22 @@ pub fn operation_id(artifact: &OperationArtifact) -> Result<String, Failure> {
             Ok(artifact::response(&bytes)?.operation_id)
         }
     }
+}
+
+/// The request of `preview` and `restore`, from the response artifact
+/// `--response` names: read and checked as D1 reads it (at most
+/// [`MAX_RESPONSE_BYTES`], the one-line form; exit 3 for the file, exit 1
+/// for its bytes), and a signature that is not 64 bytes refused here,
+/// before any connection (exit 1, `refused (Length)`), never padded or cut.
+pub fn response_request(path: &std::path::Path) -> Result<ResponseRequest, Failure> {
+    let bytes = input::read_file("--response", path, MAX_RESPONSE_BYTES)?;
+    let response = artifact::response(&bytes)?;
+    let signature = <[u8; 64]>::try_from(response.signature.as_slice())
+        .map_err(|_| Failure::Refused(format!("refused (Length): {}", VerifyError::Length)))?;
+    Ok(ResponseRequest {
+        operation_id: response.operation_id,
+        signature,
+    })
 }
 
 /// The DER `SubjectPublicKeyInfo` of the file `--credential-spki` names:
