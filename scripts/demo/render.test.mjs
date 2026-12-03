@@ -939,6 +939,13 @@ describe('the milestone render: checks and outputs (6.4, 6.5)', () => {
     assert.equal(c.status, 1);
     assert.ok(!(c.stdout + c.stderr).includes(secret), c.stderr);
     assert.ok(c.stderr.split('\n').includes('render: <argument 2>: the opening caption (--commit): timestamp-like value (Unix time) in "text"'), c.stderr);
+    // The bad directory second: checkMilestone names it by its own place.
+    const swapped = cliRun(['--milestone', good, dir, '--out', join(TMP, 'never-out'), '--secret-env', 'DEMO_X'], { DEMO_X: secret });
+    assert.equal(swapped.status, 1);
+    assert.ok(!(swapped.stdout + swapped.stderr).includes(secret), swapped.stderr);
+    const lines = swapped.stderr.split('\n');
+    assert.ok(lines.includes('render: <argument 2>/<entry 4>: not listed in milestone.json: a milestone directory holds only its manifest and the files of the journeys it lists'), swapped.stderr);
+    assert.equal(lines.at(-2), 'render: 2 of 2 milestone(s) failed: <argument 1>, <argument 2>');
   });
 
   it('renders every milestone, a failed one not stopping the next, and lists the failures', () => {
@@ -971,7 +978,13 @@ describe('the milestone render: checks and outputs (6.4, 6.5)', () => {
     const file = join(TMP, 'chaptered.transcript.jsonl');
     writeFileSync(file, '{"step":0,"type":"chapter","text":"M1a-1: A chapter"}\n{"step":1,"type":"caption","text":"x"}\n');
     assert.match((await rejection(render(file, join(TMP, 'never-out'), { env: NO_TOOLS }))).message, NOT_FOUND);
-    assert.deepEqual([...prepareTranscript(file).files.keys()], ['chaptered.vtt', 'chaptered.transcript.jsonl']);
+    // A stream with a chapter has a chapters VTT (6.6 compares it with the
+    // mp4's chapters), a single transcript too; one with none has none.
+    const p = prepareTranscript(file, { commit: 'abc1234' });
+    assert.deepEqual([...p.files.keys()], ['chaptered.vtt', 'chaptered.chapters.vtt', 'chaptered.transcript.jsonl']);
+    assert.equal(p.files.get('chaptered.chapters.vtt').toString(), toChaptersVtt(p.played));
+    assert.match(p.files.get('chaptered.chapters.vtt').toString(), /^WEBVTT\n\nchapter-1\n00:00:00\.000 --> /);
+    assert.deepEqual([...prepareTranscript(SAMPLE).files.keys()], ['sample.vtt', 'sample.transcript.jsonl']);
     assert.doesNotMatch(readFileSync(join(HERE, 'render.mjs'), 'utf8'), /refuseChapters/);
   });
 
@@ -999,6 +1012,16 @@ describe('the mp4 chapters (6.5)', () => {
     for (const bad of ['a\nb', 'a\rb']) assert.throws(() => R.escapeFfmetadata(bad), /a chapter title holds a line break/);
   });
 
+  it('refuses a title that ends in a backslash: ffmpeg 6.1.1 joins the next line to it, escaped or not', () => {
+    for (const bad of ['M1a-1: ends \\', 'M1a-1: two \\\\']) {
+      assert.throws(() => R.escapeFfmetadata(bad), (e) => e instanceof RenderError && e.message === 'a chapter title ends in a backslash, which ffmpeg would join to the next line');
+    }
+    // A backslash anywhere else is escaped as before.
+    assert.equal(R.escapeFfmetadata('a \\ b'), 'a \\\\ b');
+    assert.equal(R.escapeFfmetadata('a \\ '), 'a \\\\ ');
+    assert.equal(R.escapeFfmetadata('a \\#'), 'a \\\\\\#');
+  });
+
   it('writes one [CHAPTER] per chapter in ms, chapter 1 from 0, and no global tag', () => {
     const { played } = R.prepareMilestone(SAMPLE_M1A, { commit: 'abc1234' });
     const cues = timing.chapterCues(played);
@@ -1021,9 +1044,12 @@ describe('the mp4 chapters (6.5)', () => {
     // The seek is an output option, after the last input, as in the probes.
     assert.deepEqual(args.slice(lastInput + 2, lastInput + 6), ['-ss', '0.857', '-t', '12.340']);
     assert.equal(args.filter((x) => x === '-ss').length, 1);
-    assert.deepEqual(args.slice(at('-map_metadata'), at('-map_metadata') + 4), ['-map_metadata', '1', '-map_chapters', '1']);
+    // The global metadata and the chapters from the FFMETADATA1 file, and no
+    // stream metadata at all (the recording's would reach the mp4's track).
+    assert.deepEqual(args.slice(at('-map_metadata'), at('-map_metadata') + 6), ['-map_metadata', '1', '-map_metadata:s', '-1', '-map_chapters', '1']);
     assert.deepEqual(args.slice(at('-map'), at('-map') + 2), ['-map', '0:v:0']);
-    assert.ok(!args.includes('-1') && !args.includes('-y') && args.includes('-n'));
+    assert.equal(args.filter((x) => x === '-1').length, 1);
+    assert.ok(!args.includes('-y') && args.includes('-n'));
     assert.equal(args.at(-1), 'm1a.mp4');
     assert.deepEqual(args.slice(at('-movflags'), at('-movflags') + 2), ['-movflags', '+faststart']);
   });
@@ -1444,5 +1470,96 @@ describe('tool and browser failures are printed escaped (follow-up to #234)', ()
     assert.equal(r.status, 1);
     assert.equal(r.stderr, `render: ENOENT: no such file or directory, mkdtemp '${shownTmp}/skyoauth-demo-raw-XXXXXX'\nrender: 1 of 1 milestone(s) failed: ${dir}\n`);
     assert.ok(!raw(r.stdout + r.stderr));
+  });
+});
+
+describe('the mp4 chapters are checked after every encode (6.6)', () => {
+  const { played } = R.prepareMilestone(SAMPLE_M1A, { commit: 'abc1234' });
+  const cues = timing.chapterCues(played);
+  // A fake ffprobe that prints `probe` as JSON, whatever it is asked.
+  let fakes = 0;
+  const fakeProbe = (probe) => {
+    const dir = mkdtempSync(join(TMP, 'probe-'));
+    const json = join(dir, `chapters-${++fakes}.json`);
+    writeFileSync(json, typeof probe === 'string' ? probe : JSON.stringify(probe));
+    const bin = join(dir, 'ffprobe');
+    writeFileSync(bin, `#!/bin/sh\ncat '${json}'\n`, { mode: 0o755 });
+    return bin;
+  };
+  const asProbed = (list) => ({
+    chapters: list.map((c, i) => ({ id: i, time_base: '1/1000', start: c.startMs, start_time: (c.startMs / 1000).toFixed(6), end: c.endMs, end_time: (c.endMs / 1000).toFixed(6), tags: { title: c.text } })),
+  });
+  const check = (probe, stream = played) => () => R.checkMp4Chapters(fakeProbe(probe), 'm1a.mp4', stream);
+  const refused = (probe, detail, stream) =>
+    assert.throws(check(probe, stream), (e) => e instanceof RenderError && e.message === `the mp4 chapters differ from the timeline's: ${detail}`, detail);
+
+  it('passes when ffprobe reports exactly the chapter cues, in ms, titles included', () => {
+    assert.equal(cues.length, 2);
+    assert.doesNotThrow(check(asProbed(cues)));
+    // The same times in another time base.
+    const micro = asProbed(cues);
+    for (const c of micro.chapters) Object.assign(c, { time_base: '1/1000000', start: c.start * 1000, end: c.end * 1000 });
+    assert.doesNotThrow(check(micro));
+    // No chapter in the stream, none in the mp4.
+    assert.doesNotThrow(check({ chapters: [] }, recordsFromBytes(readFileSync(SAMPLE), SAMPLE)));
+  });
+
+  it('fails on a shifted, cut short, dropped, extra or retitled chapter, naming no title', () => {
+    const shifted = cues.map((c, i) => (i === 1 ? { ...c, startMs: c.startMs - 840 } : c));
+    refused(asProbed(shifted), `chapter 2 starts at ${cues[1].startMs - 840} ms, not ${cues[1].startMs} ms`);
+    const short = cues.map((c, i) => (i === 1 ? { ...c, endMs: c.endMs - 1 } : c));
+    refused(asProbed(short), `chapter 2 ends at ${cues[1].endMs - 1} ms, not ${cues[1].endMs} ms`);
+    refused(asProbed(cues.slice(1)), 'the mp4 has 1 chapter(s), the timeline 2');
+    refused(asProbed([...cues, cues[1]]), 'the mp4 has 3 chapter(s), the timeline 2');
+    refused({ chapters: [] }, 'the mp4 has 0 chapter(s), the timeline 2');
+    // ffmpeg's continuation quirk: the first title lost, the second with a
+    // line feed after it.
+    refused(asProbed(cues.map((c, i) => (i === 1 ? { ...c, text: `${c.text}\n` } : c))), 'chapter 2 has another title');
+    const untitled = asProbed(cues);
+    delete untitled.chapters[0].tags;
+    refused(untitled, 'chapter 1 has another title');
+    refused(asProbed(cues), 'the mp4 has 2 chapter(s), the timeline 0', recordsFromBytes(readFileSync(SAMPLE), SAMPLE));
+  });
+
+  it('fails on a time that is not a whole millisecond, or an unreadable report', () => {
+    const odd = asProbed(cues);
+    Object.assign(odd.chapters[1], { time_base: '1/1000000', start: cues[1].startMs * 1000 + 1, end: cues[1].endMs * 1000 });
+    refused(odd, `chapter 2 starts at ${cues[1].startMs + 0.001} ms, not ${cues[1].startMs} ms`);
+    const bad = asProbed(cues);
+    bad.chapters[0].time_base = 'x';
+    refused(bad, 'chapter 1 starts at an unreadable time, not 0 ms; chapter 1 ends at an unreadable time, not ' + cues[0].endMs + ' ms');
+    for (const text of ['not json', '{}', '{"chapters":{}}']) {
+      assert.throws(check(text), (e) => e instanceof RenderError && e.message === 'ffprobe gave no chapter list for the mp4', text);
+    }
+  });
+
+  it('runs ffprobe for the chapters only, with the media timeout, right after the encode', () => {
+    const source = readFileSync(join(HERE, 'render.mjs'), 'utf8');
+    const fn = source.slice(source.indexOf('export function checkMp4Chapters('), source.indexOf('export function', source.indexOf('export function checkMp4Chapters(') + 10));
+    assert.match(fn, /run\(ffprobe, \['-v', 'error', '-show_chapters', '-of', 'json', mp4\], 'ffprobe', \{ timeoutMs \}\)/);
+    assert.match(fn, /timing\.chapterCues\(played\)/);
+    const body = source.slice(source.indexOf('async function renderStream('), source.indexOf('function optionsOf('));
+    const encode = body.indexOf("'ffmpeg encode'");
+    const checked = body.indexOf('checkMp4Chapters(ffprobe, join(staging, mp4), played, mediaTimeoutMs);');
+    assert.ok(encode > 0 && checked > encode, 'checked after the encode');
+    assert.ok(checked < body.indexOf('return { lead, leadInEstimateMs, drift };'), 'checked before anything is published');
+  });
+});
+
+describe('a staging directory left by a killed render (signals are not handled)', () => {
+  it('is ignored by the pre-check and the publication, and left as it is', async () => {
+    const out = mkdtempSync(join(TMP, 'leftover-'));
+    const left = join(out, '.staging-AbC123');
+    mkdirSync(left);
+    for (const n of ['m1a.mp4', 'm1a.vtt', 'SHA256SUMS']) writeFileSync(join(left, n), 'partial');
+    const names = ['m1a.mp4', 'm1a.vtt'];
+    await publishStaged({ outDir: out, names, produce: (staging) => names.forEach((n) => writeFileSync(join(staging, n), n)) });
+    assert.deepEqual(readdirSync(out).sort(), ['.staging-AbC123', 'SHA256SUMS', 'm1a.mp4', 'm1a.vtt']);
+    assert.deepEqual(readdirSync(left).sort(), ['SHA256SUMS', 'm1a.mp4', 'm1a.vtt']);
+    assert.equal(readFileSync(join(out, 'SHA256SUMS'), 'utf8').split('\n').length, 3);
+  });
+
+  it('render.mjs installs no signal handler', () => {
+    assert.doesNotMatch(readFileSync(join(HERE, 'render.mjs'), 'utf8'), /process\.(on|once)\(\s*'SIG/);
   });
 });

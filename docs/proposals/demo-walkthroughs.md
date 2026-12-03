@@ -364,7 +364,9 @@ journey runner writes it (section 2, item 1). Rules, on top of every
 existing rule:
 
 - `text` is one line of 1 to 80 code points, `<journey id>: <title>`
-  (`M1a-2: Recover the operator`); no `allow` field. It is transcript text:
+  (`M1a-2: Recover the operator`), that does not end in a backslash (as
+  built, PR 3: ffmpeg's chapter metadata reader joins the next line to a
+  line that ends in one, 6.5); no `allow` field. It is transcript text:
   the character, timestamp and secret rules and the `--secret-file` and
   `--secret-env` values apply to it as to a caption. It is the only source of
   a chapter title (the chapters VTT and the mp4 chapters come from the
@@ -454,6 +456,19 @@ journey, the next chapter and the next journey's first record, or two
 records on one side and one on the other. Only pairs cross a boundary. The
 title card clears the terminal and the caption bar, so the pieces are never
 on screen together.
+
+**Known gap (the opening caption, as built in PR 3):** `render.mjs` checks
+the opening caption alone and in one pair window with the played stream's
+first record (`checkOpening(opening, records[0])`). When that record is a
+chapter at step 0 (every milestone, and a single transcript that starts
+with one), the pair is the opening and the chapter's title; the opening is
+never windowed with the record after the chapter (the first journey's step
+1), nor with both at once. So a value split over the opening (`<milestone
+id> at commit <sha>`: fixed text and 7 to 12 hex digits) and the first
+journey record is not found. As for the journey boundaries, the title card
+empties the caption bar and the terminal between them, so the two are never
+on screen together; and the opening is a caption, so no run window of
+`output` and `note` records includes it.
 
 Errors are reported at a file and line, never at a joined line
 (`m1a-2.jsonl:1: JWT-shaped string across the records on m1a-1.jsonl:14 -
@@ -623,8 +638,11 @@ lead-in is generated at render time from `--commit` and is not in it.
 `-map_chapters 1` and **`-map_metadata 1`, replacing today's
 `-map_metadata -1`**: with `-1` the chapter titles are dropped (checked
 locally with ffmpeg 6.1.1: empty titles and "Referenced QT chapter track not
-found"). The file holds no global tag, so no metadata other than the
-chapters reaches the mp4. In a title, `\`, `=`, `;` and `#` are escaped with
+found"). The file holds no global tag, and, as built, `-map_metadata:s -1`
+drops every stream's metadata (with `-map_metadata 1` alone, a stream
+title and handler name of the recording reached the mp4's track, checked
+with ffmpeg 6.1.1), so no metadata other than the chapters reaches the
+mp4. In a title, `\`, `=`, `;` and `#` are escaped with
 a backslash. Checked locally on a test clip: the titles come back
 unescaped, `moov` stays before `mdat`, and two encodes with the bitexact
 flags are byte-identical. The mp4 gains a data stream (the QuickTime chapter
@@ -666,16 +684,31 @@ plus 2, rounded up; the PR that adds a milestone raises it.
   output's start, so without a correction every chapter came out early by
   the cut. The metadata input carries `-itsoffset <cut>` (the same seconds
   as `-ss`), and the mp4 chapters then equal the chapters VTT to the
-  millisecond (e2e).
-- **One data stream only with chapters.** A single transcript with no
-  chapter record has no chapter, so its mp4 has no data stream (one video
-  stream, as before); a single transcript writes no chapters VTT. With a
-  chapter record at step 0 it has one chapter, as the e2e sample milestone
-  has two.
+  millisecond. **Only ffmpeg 6.1.1 was checked** (Ubuntu 24.04's, the local
+  build); another version, such as the one on the CI runner, may shift the
+  chapters differently or read the metadata file differently. The next
+  item makes such a difference fail the render instead of publishing it.
+- **The mp4 chapters are checked on every render** (6.6), not only in the
+  e2e test: after the encode, `ffprobe -show_chapters` must give exactly
+  `timing.chapterCues` of the played stream (as many chapters, each start
+  and end to the millisecond, each title), or the render fails and nothing
+  is published. A shifted chapter (the correction above wrong for the
+  ffmpeg in use), a dropped one or a changed title is caught.
+- **No title ends in a backslash.** ffmpeg 6.1.1's `FFMETADATA1` reader
+  joins the next line to a line that ends in `\`, even an escaped one
+  (`title=x\\`): the render exited 0 with the first title lost, or the last
+  title ending in a line feed. The checker refuses such a chapter (6.1), so
+  `check-milestone` catches it in CI, and `escapeFfmetadata` refuses it as a
+  backstop. A backslash anywhere else is escaped and comes back as written.
+- **The chapters VTT whenever there is a chapter.** A milestone always has
+  one; a single transcript with a chapter record at step 0 has one chapter
+  and writes `<name>.chapters.vtt` too, so the check of 6.6 applies to it.
+  A single transcript with no chapter has no chapter in its mp4, no data
+  stream (one video stream, as before) and no chapters VTT.
 - **Outputs are never replaced.** ffmpeg runs with `-n`, not `-y`, and the
   single-transcript render goes through the same staged publication, so
   rendering into a `--out` that already holds the outputs fails the
-  pre-check (the README's example uses a fresh directory). A single
+  pre-check (the README's example renders into `"$(mktemp -d)"`). A single
   transcript's output name must be plain (letters, digits, `.`, `_`, `-`,
   not first `.` or `-`, so `SHA256SUMS` can list it) and match no secret
   rule or value.
@@ -695,13 +728,26 @@ plus 2, rounded up; the PR that adds a milestone raises it.
   read the recording, and 120 s plus four times the timeline's length for
   one that does (the duration probe, blackdetect, the frame checks, the
   encode), each with `SIGKILL`.
+- **Signals are not handled.** `render.mjs` installs no signal handler, so a
+  render killed by a signal (a cancelled CI job, Ctrl-C) cleans nothing up:
+  its `<out>/.staging-XXXXXX` directory and its raw recording directory
+  (`$TMPDIR/skyoauth-demo-raw-XXXXXX`) are left behind (a file already
+  linked into `--out` stays too, without its `SHA256SUMS` line, if the
+  signal came during the publication). A leftover staging directory does no
+  harm to a later render: the pre-check looks only at its own output names
+  and `SHA256SUMS` (a pure test renders next to a leftover one), and
+  `demo.yml`'s upload globs (`$RUNNER_TEMP/demo/*.mp4`, `*.vtt`,
+  `*.transcript.jsonl` and `SHA256SUMS`) match only files directly in the
+  output directory, never inside `.staging-*/` (read in `demo.yml`, not run).
+  On a CI runner both directories go with the job.
 
 **6.6 Determinism.** Unchanged rule: the transcripts are compared, never the
 mp4. Compared byte for byte between two runs: each journey file (the harness
 against its golden) and the derived joined stream, captions VTT, chapters
 VTT and their `SHA256SUMS` lines. The mp4 chapters (`ffprobe -show_chapters`)
 must equal the chapters VTT to the millisecond, titles included; the e2e
-sample's titles contain each of `\ = ; #`.
+sample's titles contain each of `\ = ; #`. As built, every render checks it
+after the encode and fails otherwise (6.5, "As built").
 
 **6.7 CI.**
 

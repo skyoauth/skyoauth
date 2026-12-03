@@ -16,8 +16,9 @@
 //   output   what the command printed (may hold \n)
 //   note     a dim annotation, such as "library call: ..." (may hold \n)
 //   chapter  "<journey id>: <title>", the journey's title card (one line,
-//            1 to MAX_CHAPTER_CHARS code points, no allow marker): in a
-//            single file at most one, and only as step 0 (§6.1)
+//            1 to MAX_CHAPTER_CHARS code points, not ending in a
+//            backslash, no allow marker): in a single file at most one,
+//            and only as step 0 (§6.1)
 //
 // `step` counts from 0 with no gap. The checker refuses anything a
 // published video must never carry or that would make two runs differ:
@@ -616,6 +617,13 @@ function validateEntries(bytes, { secrets = new Map(), milestone = false, journe
       }
       if (!CHAPTER_TEXT.test(body)) {
         err(n, 'a chapter is "<journey id>: <title>": a journey id such as M1a-2, a colon, a space and a title');
+        ok = false;
+      }
+      // ffmpeg 6.1.1's FFMETADATA1 reader joins the next line to a line
+      // that ends in a backslash, even an escaped one, so render.mjs could
+      // not write such a title into the mp4 chapters.
+      if (body.endsWith('\\')) {
+        err(n, 'a chapter does not end in a backslash (the mp4 chapter metadata would join the next line to it)');
         ok = false;
       }
       if ('allow' in value) {

@@ -38,8 +38,11 @@ import {
   TERMINAL_MAX_GREY,
   TITLE_BAR_MIN_GREY,
   WIDTH,
+  chaptersMetadata,
+  checkMp4Chapters,
   checkPlayerFrame,
   detectLeadIn,
+  encodeArgs,
   ffmpegLeadInProbes,
   leadInLine,
   parseBlackIntervals,
@@ -180,6 +183,23 @@ function checkVideoStream(v) {
   assert.equal(v.avg_frame_rate, `${FPS}/1`);
 }
 
+// No stream metadata from the recording (-map_metadata:s -1): only the
+// tags the mp4 muxer writes itself, with its default handler names.
+function checkStreamTags(mp4) {
+  for (const st of probeJson(mp4, '-show_streams').streams) {
+    const tags = st.tags ?? {};
+    if (st.codec_type === 'video') {
+      assert.deepEqual(Object.keys(tags).sort(), ['encoder', 'handler_name', 'language', 'vendor_id'], `${mp4}: ${JSON.stringify(tags)}`);
+      assert.equal(tags.handler_name, 'VideoHandler');
+      assert.equal(tags.language, 'und');
+      assert.match(tags.encoder, /^Lavc libx264$/);
+    } else {
+      assert.equal(st.codec_type, 'data');
+      assert.deepEqual(tags, { language: 'eng', handler_name: 'SubtitleHandler' }, mp4);
+    }
+  }
+}
+
 const sumsOf = (dir) =>
   readFileSync(join(dir, 'SHA256SUMS'), 'utf8')
     .trimEnd()
@@ -258,9 +278,10 @@ describe('render.mjs end to end', () => {
     assert.equal(ms.totalMs, MILESTONE_MS);
     // No metadata but the chapters: the container's own brand tags only,
     // as without chapters.
-    for (const r of [first, ms]) {
+    for (const r of [first, second, ms]) {
       const tags = Object.keys(probeJson(r.mp4, '-show_format').format.tags ?? {}).sort();
       assert.deepEqual(tags, ['compatible_brands', 'major_brand', 'minor_version'], r.mp4);
+      checkStreamTags(r.mp4);
     }
   });
 
@@ -508,6 +529,68 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
     const seeks = [];
     assert.equal(leadIn(path, seeks).cutSeconds, 0.84);
     assert.deepEqual(seeks, [0.84, 0, 0.16]);
+  });
+});
+
+describe('the encode of generated recordings: chapters and stream metadata (ffmpeg only, no browser)', () => {
+  // A stream with two chapters, and a recording of it: 0.4 s of black,
+  // then a still frame, as a webm whose stream has a title and a handler
+  // name (as a recording could), cut at 0.4 s.
+  const played = [
+    { step: 0, type: 'chapter', text: 'M1a-1: first; a=b' },
+    { step: 1, type: 'caption', text: 'a caption' },
+    { step: 2, type: 'chapter', text: 'M1a-2: second #2 \\ x' },
+    { step: 3, type: 'caption', text: 'another caption' },
+  ];
+  const totalMs = timing.totalMs(timing.buildTimeline(played));
+  const CUT = 0.4;
+  const raw = join(TMP, 'tagged.webm');
+  before(() => {
+    const plain = join(TMP, 'plain.webm');
+    const size = `s=${WIDTH}x${HEIGHT}:r=${RECORDING_FPS}`;
+    let r = sh(FFMPEG, ['-v', 'error', '-y', '-f', 'lavfi', '-i', `color=c=black:${size}:d=${CUT}`, '-f', 'lavfi', '-i', `color=c=0x161b22:${size}:d=${totalMs / 1000 + 1}`, '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]', '-map', '[v]', '-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '200k', plain], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    r = sh(FFMPEG, ['-v', 'error', '-y', '-i', plain, '-c', 'copy', '-metadata:s:v:0', 'title=STREAMTITLE-not-wanted', '-metadata:s:v:0', 'handler_name=HANDLER-not-wanted', '-metadata', 'title=GLOBAL-not-wanted', raw], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(JSON.stringify(probeJson(raw, '-show_streams').streams[0].tags), /STREAMTITLE-not-wanted/);
+  });
+  // encodeArgs with the given metadata text, `change` applied to the args.
+  const encode = (name, metadataText, change = (a) => a) => {
+    const metadata = join(TMP, `${name}.ffmetadata`);
+    writeFileSync(metadata, metadataText);
+    const out = join(TMP, `${name}.mp4`);
+    const r = sh(FFMPEG, change(encodeArgs({ rawPath: raw, metadata, cutSeconds: CUT, totalMs, out })), { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return out;
+  };
+
+  it('keeps the chapters exactly (checkMp4Chapters passes) and no metadata of the recording', () => {
+    const out = encode('chaptered', chaptersMetadata(played));
+    assert.doesNotThrow(() => checkMp4Chapters(FFPROBE, out, played));
+    checkStreamTags(out);
+    assert.deepEqual(Object.keys(probeJson(out, '-show_format').format.tags ?? {}).sort(), ['compatible_brands', 'major_brand', 'minor_version']);
+    const bytes = readFileSync(out);
+    for (const leak of ['STREAMTITLE', 'HANDLER-not', 'GLOBAL-not']) assert.equal(bytes.includes(leak), false, leak);
+  });
+
+  it('without -map_metadata:s -1 the stream title and handler name would reach the mp4 (why it is there)', () => {
+    const out = encode('leaky', chaptersMetadata(played), (a) => a.filter((x, i) => !(x === '-map_metadata:s' || a[i - 1] === '-map_metadata:s')));
+    const bytes = readFileSync(out);
+    assert.ok(bytes.includes('STREAMTITLE-not-wanted') && bytes.includes('HANDLER-not-wanted'));
+  });
+
+  it('ffmpeg 6.1.1 corrupts a title that ends in an escaped backslash, and checkMp4Chapters fails it', () => {
+    // Written by hand: escapeFfmetadata and the checker refuse such a title.
+    const ending = [{ ...played[0], text: 'M1a-1: ends \\' }, ...played.slice(1)];
+    const text = chaptersMetadata(played).replace('title=M1a-1: first\\; a\\=b\n', 'title=M1a-1: ends \\\\\n');
+    assert.ok(text.includes('title=M1a-1: ends \\\\\n'), text);
+    const out = encode('backslash', text);
+    assert.throws(() => checkMp4Chapters(FFPROBE, out, ending), (e) => e.constructor.name === 'RenderError' && /^the mp4 chapters differ from the timeline's: /.test(e.message), 'the quirk did not show');
+  });
+
+  it('a chapter shifted by the cut (no -itsoffset) fails checkMp4Chapters', () => {
+    const out = encode('shifted', chaptersMetadata(played), (a) => a.filter((x, i) => !(x === '-itsoffset' || a[i - 1] === '-itsoffset')));
+    assert.throws(() => checkMp4Chapters(FFPROBE, out, played), (e) => e.constructor.name === 'RenderError' && /chapter 2 starts at \d+ ms, not \d+ ms/.test(e.message), 'no shift');
   });
 });
 

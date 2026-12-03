@@ -499,10 +499,58 @@ export function chaptersMetadata(played) {
 
 // A value in an FFMETADATA1 file: `\`, `=`, `;` and `#` escaped with a
 // backslash. A line break cannot be in a title (transcript.mjs refuses
-// it), and is refused here too rather than written.
+// it), and is refused here too rather than written. Nor can a final
+// backslash (transcript.mjs refuses it too): ffmpeg 6.1.1's reader joins
+// the next line to a line that ends in one, escaped or not, so the title
+// would swallow the next chapter's block (checked: the first title lost,
+// or the last one ending in a line feed).
 export function escapeFfmetadata(text) {
   if (/[\r\n]/.test(text)) throw new RenderError('a chapter title holds a line break');
+  if (text.endsWith('\\')) throw new RenderError('a chapter title ends in a backslash, which ffmpeg would join to the next line');
   return text.replace(/[\\=;#]/g, (c) => `\\${c}`);
+}
+
+// A chapter time of an ffprobe report in ms: `value` in `timeBase`
+// ("1/1000"), exactly, or NaN when it is not a whole millisecond or cannot
+// be read.
+function probedMs(value, timeBase) {
+  const m = /^([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(String(timeBase));
+  if (!m || !Number.isSafeInteger(value)) return NaN;
+  const scaled = BigInt(value) * 1000n * BigInt(m[1]);
+  const den = BigInt(m[2]);
+  return scaled % den === 0n ? Number(scaled / den) : Number(scaled) / Number(den);
+}
+
+// After the encode (§6.6 on every render, not only in the e2e test): the
+// mp4's chapters, as ffprobe reads them, must be timing.chapterCues of the
+// played stream exactly: as many, each start and end to the millisecond,
+// each title. A shifted chapter (the -itsoffset correction wrong for this
+// ffmpeg) or a lost or joined title fails the render. The messages name
+// chapters by number, never a title.
+export function checkMp4Chapters(ffprobe, mp4, played, timeoutMs = TOOL_TIMEOUT_MS) {
+  const r = run(ffprobe, ['-v', 'error', '-show_chapters', '-of', 'json', mp4], 'ffprobe', { timeoutMs });
+  let chapters;
+  try {
+    chapters = JSON.parse(r.stdout).chapters;
+  } catch {
+    chapters = undefined;
+  }
+  if (!Array.isArray(chapters)) throw new RenderError('ffprobe gave no chapter list for the mp4');
+  const expected = timing.chapterCues(played);
+  const problems = [];
+  if (chapters.length !== expected.length) problems.push(`the mp4 has ${chapters.length} chapter(s), the timeline ${expected.length}`);
+  else {
+    const at = (ms) => (Number.isNaN(ms) ? 'an unreadable time' : `${ms} ms`);
+    expected.forEach((cue, i) => {
+      const c = chapters[i] ?? {};
+      const start = probedMs(c.start, c.time_base);
+      const end = probedMs(c.end, c.time_base);
+      if (start !== cue.startMs) problems.push(`chapter ${i + 1} starts at ${at(start)}, not ${cue.startMs} ms`);
+      if (end !== cue.endMs) problems.push(`chapter ${i + 1} ends at ${at(end)}, not ${cue.endMs} ms`);
+      if (c.tags?.title !== cue.text) problems.push(`chapter ${i + 1} has another title`);
+    });
+  }
+  if (problems.length) throw new RenderError(`the mp4 chapters differ from the timeline's: ${problems.join('; ')}`);
 }
 
 // The encode: the raw recording from the cut, for the timeline's length,
@@ -511,7 +559,9 @@ export function escapeFfmetadata(text) {
 // the output's start (-ss) when it copies them, so the metadata input is
 // offset by the same time (-itsoffset): the chapters keep the timeline's
 // times. -map_metadata 1 takes the (empty) global metadata of the
-// FFMETADATA1 file instead of the recording's.
+// FFMETADATA1 file instead of the recording's, and -map_metadata:s -1
+// drops every stream's metadata (else the recording's stream title and
+// handler name reach the mp4's track; checked with ffmpeg 6.1.1).
 export function encodeArgs({ rawPath, metadata, cutSeconds, totalMs, out }) {
   return [
     '-hide_banner', '-nostats', '-n',
@@ -523,7 +573,7 @@ export function encodeArgs({ rawPath, metadata, cutSeconds, totalMs, out }) {
     '-vf', `fps=${FPS},scale=${WIDTH}:${HEIGHT}:flags=bicubic,format=yuv420p`,
     '-an',
     '-c:v', 'libx264', '-preset', 'medium', '-crf', '20', '-pix_fmt', 'yuv420p', '-g', String(FPS * 2),
-    '-map_metadata', '1', '-map_chapters', '1', '-fflags', '+bitexact', '-flags:v', '+bitexact',
+    '-map_metadata', '1', '-map_metadata:s', '-1', '-map_chapters', '1', '-fflags', '+bitexact', '-flags:v', '+bitexact',
     '-movflags', '+faststart',
     out,
   ];
@@ -531,12 +581,13 @@ export function encodeArgs({ rawPath, metadata, cutSeconds, totalMs, out }) {
 
 // The files of a render besides the mp4, as name -> bytes, from the
 // snapshot only (never from an input path): the captions VTT and the
-// transcript (the single transcript's bytes, or the joined stream), and
-// for a milestone (`manifestBytes` given) the chapters VTT and the
-// manifest's bytes.
+// transcript (the single transcript's bytes, or the joined stream); the
+// chapters VTT whenever the stream has a chapter (a milestone always, a
+// single transcript with one at step 0), as the mp4 then has chapters; and
+// for a milestone (`manifestBytes` given) the manifest's bytes.
 export function streamOutputs({ name, transcriptBytes, played, manifestBytes = null }) {
   const files = new Map([[`${name}.vtt`, Buffer.from(toVtt(played), 'utf8')]]);
-  if (manifestBytes !== null) files.set(`${name}.chapters.vtt`, Buffer.from(toChaptersVtt(played), 'utf8'));
+  if (played.some((r) => r.type === 'chapter')) files.set(`${name}.chapters.vtt`, Buffer.from(toChaptersVtt(played), 'utf8'));
   files.set(`${name}.transcript.jsonl`, Buffer.from(transcriptBytes));
   if (manifestBytes !== null) files.set(`${name}.milestone.json`, Buffer.from(manifestBytes));
   return files;
@@ -780,6 +831,7 @@ async function renderStream({ name, played, files, outDir, tools, env, log, warn
           const metadata = join(staging, 'chapters.ffmetadata');
           writeFileSync(metadata, chaptersMetadata(played));
           run(ffmpeg, encodeArgs({ rawPath, metadata, cutSeconds: leadIn, totalMs, out: join(staging, mp4) }), 'ffmpeg encode', { timeoutMs: mediaTimeoutMs });
+          checkMp4Chapters(ffprobe, join(staging, mp4), played, mediaTimeoutMs);
           unlinkSync(metadata);
           for (const [file, bytes] of files) writeFileSync(join(staging, file), bytes);
         } catch (e) {
