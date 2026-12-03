@@ -11,7 +11,8 @@
 // both needs it and requires its result to be `success`.
 // demo.yml: read-only (`permissions: contents: read` at the top and in
 // every job, no other permission), no `pull_request_target`, no secret, no
-// `defaults`, no `${{ }}` inside a script, `npm ci --ignore-scripts`; the
+// `defaults`, no `${{ }}` inside a script (comment lines included: GitHub
+// substitutes them too), `npm ci --ignore-scripts`; the
 // checkout of the pull request's head (6.4) and the commit the opening
 // caption names, from the approved expression only; the check and the
 // renders against the committed test keys, each render step in one approved
@@ -27,13 +28,14 @@
 // continue-on-error) and the video upload only after it passed, with the
 // approved globs; a raw-recording upload only on failure (its own
 // artifact name, 3 days, no error when empty); every action GitHub's own
-// at a major tag (`actions/<name>@v<N>`); the job's timeout-minutes from
-// the 6.5 rule over the committed golden milestones; and it is not wired
-// into ci.yml.
+// at a major tag (`uses: actions/<name>@v<N>`, no other spelling of the
+// key); the job's timeout-minutes from the 6.5 rule over the committed
+// golden milestones; and it is not wired into ci.yml.
 //
 // The workflows are read as text with strict line patterns (the layout
-// ci.yml uses: two-space indents, block lists), not with a YAML library;
-// each rule has a mutant below that it must catch.
+// ci.yml uses: two-space indents, block lists), not with a YAML library,
+// so a workflow holding another YAML line break (CR, NEL, LS, PS) is
+// refused whole; each rule has a mutant below that it must catch.
 
 import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -52,12 +54,26 @@ const GOLDEN = join(ROOT, 'tests', 'demo', 'golden');
 const CI = readFileSync(join(WORKFLOWS, 'ci.yml'), 'utf8');
 const DEMO = readFileSync(join(WORKFLOWS, 'demo.yml'), 'utf8');
 
-// Job id -> body (the lines indented four or more spaces after `  id:`).
+// The characters YAML also reads as a line break (checked with PyYAML: a
+// lone CR, NEL, LS and PS each split a `run: |` block and a mapping), and
+// the line patterns here do not: a `.` stops at a CR, and a NEL in a
+// comment would hide the next line from them. A workflow holding any is
+// refused whole, with this one finding.
+const NAMES = { '\r': 'a CR (U+000D)', '\u0085': 'a NEL (U+0085)', '\u2028': 'an LS (U+2028)', '\u2029': 'a PS (U+2029)' };
+export function lineBreakProblem(file, text) {
+  const i = text.search(/[\r\u0085\u2028\u2029]/);
+  if (i < 0) return '';
+  const line = text.slice(0, i).split('\n').length;
+  return `${file} has ${NAMES[text[i]]} on line ${line}, which YAML reads as a line break and these checks do not: end lines with \\n alone`;
+}
+
+// Job id -> body (the lines indented four or more spaces after `  id:`, and
+// blank ones, whatever blanks they hold: YAML does not end a job there).
 export function jobs(text) {
   const at = text.search(/^jobs:\n/m);
   if (at < 0) return new Map();
   const out = new Map();
-  for (const m of text.slice(at).matchAll(/^ {2}([A-Za-z0-9_-]+):\n((?:(?: {4}.*)?\n)*)/gm)) out.set(m[1], m[2]);
+  for (const m of text.slice(at).matchAll(/^ {2}([A-Za-z0-9_-]+):\n((?:(?: {4}.*|[ \t]*)\n)*)/gm)) out.set(m[1], m[2]);
   return out;
 }
 
@@ -119,7 +135,8 @@ export function runScript(step) {
 const words = (command) => command.trim().split(/\s+/).join(' ');
 
 // The whole commands of `script` (commands(): continuation lines joined, a
-// trailing comment dropped, blank ones skipped) that match `re`: there is at
+// trailing comment dropped, also one glued to an operator as in `&&#x`,
+// blank ones skipped) that match `re`: there is at
 // least one, and each is exactly `approved`, word for word. So no argument
 // can be added, dropped, moved or replaced, and nothing can be chained to it
 // (`|| true`, a trailing `&`, `; true`) to hide its failure or detach it.
@@ -129,7 +146,7 @@ const words = (command) => command.trim().split(/\s+/).join(' ');
 // join the two: `true ||` on the line before skips it).
 function onlyCommand(script, re, approved) {
   const all = commands(script.split('\n'))
-    .map((c) => c.replace(/(^|\s)#.*$/, ''))
+    .map((c) => c.replace(/(^|[\s;&|(<>])#.*$/, '$1'))
     .filter((c) => c.trim() !== '');
   const found = all.filter((c) => re.test(c));
   return (
@@ -147,7 +164,8 @@ const hereDocument = (script) => /<</.test(script);
 // A script as bash reads it, for the exact pins: its commands, each as
 // { line, text } (line: the run block line it starts on, from 1). A small
 // lexer, not a regex, so quoting is honoured: a comment (an unquoted `#` at
-// the start of a word, to the end of its line) is dropped, which ends the
+// the start of a word, after a blank, `;`, `&`, `|`, `(`, `<` or `>` but
+// not `)`, to the end of its line) is dropped, which ends the
 // line, so a backslash in a comment continues nothing; a backslash-newline
 // outside single quotes is removed (`a\` then `b` is `ab`); a newline inside
 // quotes stays in the text; a blank run outside quotes is one space, and
@@ -189,7 +207,8 @@ export function scriptLines(script) {
       } else if (c === '#' && wordStart) {
         break;
       } else {
-        add(c, /[;&|()<>]/.test(c));
+        // Not `)`: `$(a)#b`, `(a)#b` and `<(a)#b` are one word to bash.
+        add(c, /[;&|(<>]/.test(c));
         if (c === "'" || c === '"') quote = c;
       }
     }
@@ -222,8 +241,8 @@ export function unindent(block) {
 
 // The first difference between a step's run block (unindented, then read by
 // scriptLines) and the approved lines (each read by scriptLines too), as a
-// finding; '' when there is none.
-export function scriptDifference(block, approved) {
+// finding naming the constant that holds them; '' when there is none.
+export function scriptDifference(block, approved, constant) {
   const found = scriptLines(unindent(block));
   const expected = approved.flatMap((l) => scriptLines(l).map((c) => c.text));
   const end = 'the end of the script';
@@ -232,7 +251,7 @@ export function scriptDifference(block, approved) {
     const where = found[i] ? `line ${found[i].line} of its run block` : 'the end of its run block';
     const e = expected[i] === undefined ? end : JSON.stringify(expected[i]);
     const f = found[i] ? JSON.stringify(found[i].text) : end;
-    return `is not exactly the approved script (comments, blank lines and continuation lines aside): at ${where}, expected ${e}, found ${f}`;
+    return `is not exactly the approved script (comments, blank lines and continuation lines aside): at ${where}, expected ${e}, found ${f} (the approved script is ${constant} in scripts/demo/workflows.test.mjs)`;
   }
   return '';
 }
@@ -365,7 +384,7 @@ function checkMilestoneProblems(job) {
   // The whole script, read from the job as written (a YAML comment line
   // inside a run block is script text, so it is not filtered out here).
   const written = stepsOf(job).filter((st) => st.startsWith('      - name: Check the milestones\n'));
-  const exact = written.length === 1 ? scriptDifference(runScript(written[0]), CHECK_MILESTONE_SCRIPT) : 'is not one step';
+  const exact = written.length === 1 ? scriptDifference(runScript(written[0]), CHECK_MILESTONE_SCRIPT, 'CHECK_MILESTONE_SCRIPT') : 'is not one step';
   if (exact) out.push(at(exact));
   if (!oneLine(script, GOLDEN_TEST)) out.push(at('does not require tests/demo/golden'));
   const shopt = lines.indexOf(GLOB_OPTIONS);
@@ -395,6 +414,8 @@ function checkMilestoneProblems(job) {
 }
 
 export function ciProblems(ci) {
+  const breaks = lineBreakProblem('ci.yml', ci);
+  if (breaks) return [breaks];
   const out = [];
   if (/pull_request_target/.test(code(ci).join('\n'))) out.push('ci.yml uses pull_request_target');
   const all = jobs(ci);
@@ -417,7 +438,9 @@ export function ciProblems(ci) {
     out.push('demo-transcripts does not pass every *.test-key.json as --secret-file');
   }
   out.push(...checkMilestoneProblems(job));
-  for (const step of stepsOf(code(job).join('\n'))) {
+  // Read as written: GitHub substitutes ${{ }} in the whole run string,
+  // comment lines included, before bash starts.
+  for (const step of stepsOf(job)) {
     if (/\$\{\{/.test(runScript(step))) out.push(`demo-transcripts expands a \${{ }} expression inside a script: ${JSON.stringify(step.split('\n')[0].trim())}`);
   }
   const gate = all.get('ci-passed') ?? '';
@@ -467,6 +490,8 @@ export function expectedTimeoutMinutes(goldenRoot = GOLDEN) {
 }
 
 export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
+  const breaks = lineBreakProblem('demo.yml', demo);
+  if (breaks) return [breaks];
   const out = [];
   const lines = code(demo);
   const text = lines.join('\n');
@@ -482,8 +507,12 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   if (!/^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {4}paths:\n {6}- scripts\/demo\/\*\*\n {6}- tests\/demo\/\*\*\n {6}- \.github\/workflows\/demo\.yml\n {2}workflow_dispatch:\n(?!(?:[ \t]*\n)*[ \t])/m.test(`${text}\n`)) {
     out.push('demo.yml triggers are not push to main, pull_request on its paths and workflow_dispatch');
   }
-  for (const m of text.matchAll(/^ *(?:- )?uses:(.*)$/gm)) {
-    if (!ACTION.test(m[1].trim())) out.push(`demo.yml uses an action that is not actions/<name>@v<N>: ${JSON.stringify(m[1].trim())}`);
+  // Any line with `uses` as a key, however spelled (`-   uses:`, `uses :`,
+  // `"uses":`, `- { uses: ... }`), must be `uses: <action>` in block style.
+  for (const l of lines.filter((l) => /(^|[\s{,])["']?uses["']?\s*:/.test(l))) {
+    const m = /^ *(?:- )?uses: (\S*)$/.exec(l);
+    if (!m) out.push(`demo.yml has a uses key not written as "uses: <action>": ${JSON.stringify(l.trim())}`);
+    else if (!ACTION.test(m[1])) out.push(`demo.yml uses an action that is not actions/<name>@v<N>: ${JSON.stringify(m[1])}`);
   }
   const all = jobs(text);
   if (all.size === 0) out.push('demo.yml has no jobs');
@@ -516,8 +545,10 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   const steps = stepsOf(text);
   const step = (name) => stepNamed(steps, name);
   // No ${{ }} expression is spliced into a script (expression injection):
-  // values reach a script through env: or a file.
-  for (const st of steps) {
+  // values reach a script through env: or a file. The steps are read as
+  // written: GitHub substitutes ${{ }} in the whole run string, comment
+  // lines included, before bash starts (`# ${{ ... }}` can yield a line).
+  for (const st of stepsOf(demo)) {
     if (/\$\{\{/.test(runScript(st))) out.push(`demo.yml expands a \${{ }} expression inside a script: ${JSON.stringify(st.split('\n')[0].trim())}`);
   }
   const keys = / {10}mapfile -d '' secret_files < "\$RUNNER_TEMP\/demo-secret-files"\n/;
@@ -553,6 +584,7 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   // its one approved command, the keys and the commit read as approved, no
   // cd, and DEMO_KEEP_RAW.
   const renderSteps = { 'Render the sample': RENDER_SAMPLE_SCRIPT, 'Render the milestones': RENDER_MILESTONES_SCRIPT };
+  const constants = { 'Render the sample': 'RENDER_SAMPLE_SCRIPT', 'Render the milestones': 'RENDER_MILESTONES_SCRIPT' };
   for (const st of steps.filter((s) => /render\.mjs/.test(s))) {
     const name = /^ {6}- name: (.*)\n/.exec(st)?.[1];
     if (!Object.hasOwn(renderSteps, name ?? '')) out.push(`demo.yml runs render.mjs outside the steps "Render the sample" and "Render the milestones": ${JSON.stringify(st.split('\n')[0].trim())}`);
@@ -572,7 +604,7 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
     }
     // The whole script exactly, read from the workflow as written.
     const written = stepsOf(demo).filter((s) => s.startsWith(`      - name: ${name}\n`));
-    const exact = written.length === 1 ? scriptDifference(runScript(written[0]), approvedScript) : 'is not one step';
+    const exact = written.length === 1 ? scriptDifference(runScript(written[0]), approvedScript, constants[name]) : 'is not one step';
     if (exact) out.push(at(exact));
     if (!onlyCommand(script, /render\.mjs/, approved)) out.push(at(`does not run exactly, as its last command: ${approved}`));
     if (hereDocument(script)) out.push(at('has a here-document (<<), which could swallow the command'));
@@ -677,13 +709,16 @@ describe('workflow wiring of scripts/demo', () => {
 describe('the wiring checks catch their mutants', () => {
   // The finding of scriptDifference for `where`, exactly: the line of the
   // run block (undefined: its end), the expected and the found text
-  // (undefined: the end of the script).
+  // (undefined: the end of the script), and the constant to edit.
+  const constantOf = (where) => (/Check the milestones/.test(where) ? 'CHECK_MILESTONE_SCRIPT' : /Render the sample/.test(where) ? 'RENDER_SAMPLE_SCRIPT' : 'RENDER_MILESTONES_SCRIPT');
   const exactAt = (where, line, expected, found) => {
     const quote = (t) => (t === undefined ? 'the end of the script' : JSON.stringify(t));
     const at = line === undefined ? 'the end of its run block' : `line ${line} of its run block`;
-    const finding = `${where} is not exactly the approved script (comments, blank lines and continuation lines aside): at ${at}, expected ${quote(expected)}, found ${quote(found)}`;
+    const finding = `${where} is not exactly the approved script (comments, blank lines and continuation lines aside): at ${at}, expected ${quote(expected)}, found ${quote(found)} (the approved script is ${constantOf(where)} in scripts/demo/workflows.test.mjs)`;
     return { test: (p) => p === finding, toString: () => finding };
   };
+  // A comment line whose expression GitHub turns into a line `exit 0`.
+  const EXPRESSION_COMMENT = `          # \${{ fromJSON('"\\nexit 0"') }}\n`;
   // The "Check the milestones" step of ci.yml, for the mutants below.
   const ciMilestoneStep = (t) => /^ {6}- name: Check the milestones\n(?: {8}.*\n|\n)*/m.exec(t)[0];
   const inCiStep = (from, to) => (t) => t.replace(ciMilestoneStep(t), ciMilestoneStep(t).replace(from, to));
@@ -746,8 +781,14 @@ describe('the wiring checks catch their mutants', () => {
     ['milestone check without its command', inCiStep(/ {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n/, ''), exactAt('the "Check the milestones" step of demo-transcripts', undefined, CHECK_MILESTONE, undefined)],
     // Text that reads as a comment or a continuation but is not one to bash.
     ['milestone check after exit 0 behind a comment ending in a backslash', inCiStep('          node scripts/demo/transcript.mjs check-milestone', '          # the check \\\n          exit 0\n          node scripts/demo/transcript.mjs check-milestone'), exactAt('the "Check the milestones" step of demo-transcripts', 18, CHECK_MILESTONE, 'exit 0')],
-    ['milestone check with exit 0 glued to an echo by a continuation', inCiStep('; test-key files: ${#keys[@]}"\n', '; test-key files: ${#keys[@]}"\\\n          #; exit 0\n'), /"Check the milestones" step of demo-transcripts is not exactly the approved script .*: at line 6 of its run block, expected "echo .*\$\{#keys\[@\]\}\\"", found "echo .*\$\{#keys\[@\]\}\\"#; exit 0"$/],
+    ['milestone check with exit 0 glued to an echo by a continuation', inCiStep('; test-key files: ${#keys[@]}"\n', '; test-key files: ${#keys[@]}"\\\n          #; exit 0\n'), /"Check the milestones" step of demo-transcripts is not exactly the approved script .*: at line 6 of its run block, expected "echo .*\$\{#keys\[@\]\}\\"", found "echo .*\$\{#keys\[@\]\}\\"#; exit 0" \(the approved script is CHECK_MILESTONE_SCRIPT /],
     ['milestone check with a stray pattern split inside single quotes', inCiStep("-name '*.jsonl' !", "-name '*.\\\n          jsonl' !"), /"Check the milestones" step of demo-transcripts is not exactly the approved script .*: at line 4 of its run block, expected "mapfile -d '' strays/],
+    // GitHub substitutes ${{ }} in comment lines too (B1 of #245's review).
+    ['an expression in a comment of the milestone check', inCiStep('          node scripts/demo/transcript.mjs check-milestone', `${EXPRESSION_COMMENT}          node scripts/demo/transcript.mjs check-milestone`), /demo-transcripts expands a \$\{\{ \}\} expression inside a script: "- name: Check the milestones"/],
+    // YAML line breaks the line patterns do not see (B2).
+    ['a CR in a comment after the milestone check', inCiStep(/( {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n)/, '$1          # done\r          exit 0\n'), /^ci\.yml has a CR \(U\+000D\) on line [0-9]+, which YAML reads as a line break/],
+    // A blank line of fewer than four blanks does not end a job (jobs()).
+    ['a render after a two-blank line in another job', (t) => t.replace('      - name: Install stable Rust\n', '  \n      - name: Render\n        run: node scripts/demo/render.mjs x\n\n      - name: Install stable Rust\n'), /ci\.yml job rust renders the demo/],
     ['an expression in the milestone check', inCiStep('          test -d tests/demo/golden\n', '          test -d tests/demo/golden\n          echo "${{ github.head_ref }}"\n'), /demo-transcripts expands a \$\{\{ \}\} expression inside a script/],
   ];
   for (const [name, mutate, expected] of ciMutants) {
@@ -785,6 +826,8 @@ describe('the wiring checks catch their mutants', () => {
     ['a trigger after workflow_dispatch', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
     ['inputs after a blank line', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\n    inputs:\n      milestone:\n        type: string\n'), /triggers/],
     ['a trigger after blank lines', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\n  \n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
+    ['a trigger after two empty lines', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\n\n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
+    ['a trigger after a tab-only line', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\t\n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
     ['no test keys listed', (t) => t.replace("find tests/conformance/fixtures -type f -name '*.test-key.json'", "find tests/conformance/fixtures -type f -name '*.nothing'"), /every \*\.test-key\.json/],
     ['no keys is not a failure', (t) => t.replace(/(if \[ "\$\{#keys\[@\]\}" -eq 0 \]; then\n(?: {12}.*\n)*) {12}exit 1\n/, '$1            true\n'), /failing when there is none/],
     ['check without keys', (t) => t.replace('transcript.mjs check "${secret_files[@]}" ', 'transcript.mjs check '), /checks the transcripts without the test keys/],
@@ -845,6 +888,20 @@ describe('the wiring checks catch their mutants', () => {
     ['milestone render with its two reads swapped', inStep('Render the milestones', /( {10}mapfile -d '' secret_files.*\n)( {10}commit=.*\n)/, '$2$1'), exactAt('demo.yml step "Render the milestones"', 1, SECRET_FILES_READ, COMMIT_READ)],
     ['milestone render with a word of an echo changed', inStep('Render the milestones', 'nothing to render', 'nothing to do'), exactAt('demo.yml step "Render the milestones"', 7, 'echo "No golden milestone directory yet: nothing to render"', 'echo "No golden milestone directory yet: nothing to do"')],
     ['sample render with two words glued by a continuation', inStep('Render the sample', 'sample.transcript.jsonl --out', 'sample.transcript.jsonl\\\n          --out'), /"Render the sample" is not exactly the approved script .*: at line 3 of its run block, expected "node .*sample\.transcript\.jsonl --out .*", found "node .*sample\.transcript\.jsonl--out /],
+    ['milestone render with exit 0 glued to an echo by a continuation', inStep('Render the milestones', 'directories: ${#milestones[@]}"\n', 'directories: ${#milestones[@]}"\\\n          #; exit 0\n'), exactAt('demo.yml step "Render the milestones"', 5, 'echo "Golden milestone directories: ${#milestones[@]}"', 'echo "Golden milestone directories: ${#milestones[@]}"#; exit 0')],
+    // `)#` starts no comment to bash (N1): the text after it is compared.
+    ['sample render with exit 0 glued to a )', inStep('Render the sample', `${COMMIT_READ}\n`, `${COMMIT_READ}#; exit 0\n`), exactAt('demo.yml step "Render the sample"', 2, COMMIT_READ, `${COMMIT_READ}#; exit 0`)],
+    // A comment glued to an operator still leaves the operator (N3).
+    ['milestone render after false &&#x', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          false &&#x\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly, as its last command/],
+    // GitHub substitutes ${{ }} in comment lines too (B1).
+    ['an expression in a comment of the sample render', inStep('Render the sample', '          node scripts/demo/render.mjs', `${EXPRESSION_COMMENT}          node scripts/demo/render.mjs`), /demo\.yml expands a \$\{\{ \}\} expression inside a script: "- name: Render the sample"/],
+    ['an expression in a comment of the milestone render', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', `${EXPRESSION_COMMENT}          node scripts/demo/render.mjs --milestone`), /demo\.yml expands a \$\{\{ \}\} expression inside a script: "- name: Render the milestones"/],
+    // YAML line breaks the line patterns do not see (B2): refused whole.
+    ['a NEL in a comment before the milestone render', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          # render\u0085          exit 0\n          node scripts/demo/render.mjs --milestone'), /^demo\.yml has a NEL \(U\+0085\) on line [0-9]+, which YAML reads as a line break/],
+    ['a CR in a comment after the sample render', inStep('Render the sample', /( {10}node scripts\/demo\/render\.mjs .*\n)/, '$1          # done\r          rm -f "$RUNNER_TEMP/demo/SHA256SUMS"\n'), /^demo\.yml has a CR \(U\+000D\) on line [0-9]+, which YAML reads as a line break/],
+    ['a CR line before another trigger', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\r  schedule:\n    - cron: "0 3 * * *"\n'), /^demo\.yml has a CR \(U\+000D\) on line [0-9]+/],
+    ['an LS before another trigger', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\u2028  schedule:\n    - cron: "0 3 * * *"\n'), /^demo\.yml has an LS \(U\+2028\) on line [0-9]+/],
+    ['a PS before another trigger', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\u2029  schedule:\n    - cron: "0 3 * * *"\n'), /^demo\.yml has a PS \(U\+2029\) on line [0-9]+/],
     ['a second render command in the milestone step', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          node scripts/demo/render.mjs --milestone tests/demo/golden/m1a --out "$RUNNER_TEMP/demo"\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly/],
     ['milestone render in a third step', (t) => t.replace('      - name: Verify the checksums\n', '      - name: Render more\n        shell: bash\n        run: node scripts/demo/render.mjs --milestone tests/demo/golden/m1a/ --out "$RUNNER_TEMP/demo"\n\n      - name: Verify the checksums\n'), /runs render\.mjs outside the steps/],
     ['milestone render step renamed', (t) => t.replace('      - name: Render the milestones\n', '      - name: Render the golden milestones\n'), /has 0 "Render the milestones" steps|runs render\.mjs outside the steps/],
@@ -877,6 +934,13 @@ describe('the wiring checks catch their mutants', () => {
     ['setup-node of another owner', (t) => t.replace('actions/setup-node@v7', 'someone/setup-node@v7'), /uses an action that is not actions\/<name>@v<N>/],
     ['a local action', (t) => t.replace('actions/setup-node@v7', './.github/actions/setup'), /uses an action that is not actions\/<name>@v<N>/],
     ['a docker action', (t) => t.replace('actions/setup-node@v7', 'docker://node:24'), /uses an action that is not actions\/<name>@v<N>/],
+    // `uses` as a key in any other spelling (N2).
+    ...[
+      ['an indented uses', '      -   uses: actions/setup-node@main\n'],
+      ['a uses with a blank before its colon', '      - name: x\n        uses : actions/setup-node@main\n'],
+      ['a quoted uses', '      - name: x\n        "uses": actions/setup-node@main\n'],
+      ['a uses in a flow mapping', '      - { uses: actions/setup-node@main }\n'],
+    ].map(([name, step]) => [name, (t) => t.replace('      - name: Install demo dependencies\n', `${step}\n      - name: Install demo dependencies\n`), /demo\.yml has a uses key not written as "uses: <action>"/]),
     ['video upload from a branch', inStep('Upload the videos', 'actions/upload-artifact@v7', 'actions/upload-artifact@main'), /uses an action that is not actions\/<name>@v<N>: "actions\/upload-artifact@main"/],
     ['checkout with persisted credentials', (t) => t.replace('          persist-credentials: false\n', '          persist-credentials: true\n'), /does not check out exactly the commit it names/],
     ['a second checkout', (t) => t.replace('      - name: Name the rendered commit\n', '      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n\n      - name: Name the rendered commit\n'), /does not check out exactly the commit it names/],
@@ -1030,6 +1094,11 @@ describe('the wiring checks catch their mutants', () => {
     assert.deepEqual(ciProblems(ci), []);
   });
 
+  it('demo.yml and ci.yml with CRLF line ends: one finding each', () => {
+    assert.deepEqual(demoProblems(DEMO.replaceAll('\n', '\r\n')), ['demo.yml has a CR (U+000D) on line 1, which YAML reads as a line break and these checks do not: end lines with \\n alone']);
+    assert.deepEqual(ciProblems(CI.replaceAll('\n', '\r\n')), ['ci.yml has a CR (U+000D) on line 1, which YAML reads as a line break and these checks do not: end lines with \\n alone']);
+  });
+
   it('scriptLines reads a script as bash does: comments, continuations, quotes', () => {
     const texts = (s) => scriptLines(s).map((c) => c.text);
     assert.deepEqual(scriptLines('a \\\n  b # c\n\n# d \\\ne'), [
@@ -1050,6 +1119,14 @@ describe('the wiring checks catch their mutants', () => {
     assert.deepEqual(texts('echo  "a   b"\t c'), ['echo "a   b" c']);
     assert.deepEqual(texts("'a\\\nb'"), ["'a\\\nb'"]);
     assert.deepEqual(texts('"a\\\nb"'), ['"ab"']);
+    // `)` is no comment boundary: `$(a)#b` is one word (a subshell's `(a)#b`
+    // is a comment to bash; kept here, it can only make a finding).
+    assert.deepEqual(texts('x=$(a)#b'), ['x=$(a)#b']);
+    assert.deepEqual(texts('a=(x)#b c'), ['a=(x)#b c']);
+    // `(`, `|`, `&`, `<` and `>` are: `$(#b` starts a comment.
+    assert.deepEqual(texts('a|#b\nc&#d\ne(#f'), ['a|', 'c&', 'e(']);
+    // An escaped quote inside double quotes does not close them.
+    assert.deepEqual(texts('echo "a\\" #b" c'), ['echo "a\\" #b" c']);
     // unindent removes the block's indentation, which decides a comment.
     assert.equal(unindent('    a\\\n    #b\n\n      c\n'), 'a\\\n#b\n\n  c\n');
   });
