@@ -238,7 +238,8 @@ mod tests {
             }
         );
         // DELETE only on the list tables, whose rows the 0006 guards do not
-        // keep (F6: not on principal_binding, service_grant or
+        // keep, and on service_grant, whose writer (S3b) deletes a disabled,
+        // non-impersonation grant (F6: not on principal_binding or
         // consumed_assertion until a writer exists).
         let deletable: BTreeSet<&str> = entries
             .iter()
@@ -249,6 +250,7 @@ mod tests {
             deletable,
             BTreeSet::from([
                 "resource_server_checker_tenant",
+                "service_grant",
                 "service_grant_binding",
                 "service_grant_resource_server",
                 "service_identity_resource_server",

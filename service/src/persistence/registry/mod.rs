@@ -370,13 +370,17 @@
 //!   `update_egress_allowlist_entry` (the latter sets only `status`), also
 //!   `pub(crate)`: only the audited, authorized writes of
 //!   [`crate::admin::egress`] call them (inferred, as above);
-//! - the other writers of the principal binding, service identity, grant
-//!   and trust keyset tables: `create_principal_binding`,
-//!   `update_principal_binding`, `create_service_identity`,
-//!   `update_service_identity`, `add_service_identity_resource_server`,
-//!   `remove_service_identity_resource_server`, `create_service_grant`,
-//!   `update_service_grant`, `add_service_grant_binding`,
-//!   `remove_service_grant_binding`, `add_service_grant_resource_server`,
+//! - the service identity writers `create_service_identity`,
+//!   `update_service_identity`, `add_service_identity_resource_server` and
+//!   `remove_service_identity_resource_server`, and the grant writers
+//!   `create_service_grant`, `update_service_grant` and
+//!   `delete_service_grant`, also `pub(crate)`: only the audited,
+//!   authorized writes of [`crate::admin::workload`] call them, the grant
+//!   writes through the D3 gate (inferred, as above);
+//! - the other writers of the principal binding, grant and trust keyset
+//!   tables: `create_principal_binding`, `update_principal_binding`,
+//!   `add_service_grant_binding`, `remove_service_grant_binding`,
+//!   `add_service_grant_resource_server`,
 //!   `remove_service_grant_resource_server`, `create_trust_keyset` and
 //!   `update_trust_keyset`, `pub(super)` with no caller in the crate, so
 //!   each carries the same `expect(dead_code)` as
@@ -492,6 +496,13 @@ pub(crate) use events::{append_audit_event, push_string};
 pub use grant::{
     get_principal_binding, get_service_grant, get_service_identity, list_principal_bindings,
     list_service_grants, list_service_identities,
+};
+// Crate-private: `crate::admin` calls them from its audited, authorized
+// writes; tests reach them through `test_support`.
+pub(crate) use grant::{
+    add_service_identity_resource_server, create_service_grant, create_service_identity,
+    delete_service_grant, remove_service_identity_resource_server, update_service_grant,
+    update_service_identity,
 };
 pub use instance::{
     get_egress_allowlist_entry, get_instance_security_policy, list_egress_allowlist_entries,

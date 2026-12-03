@@ -1,8 +1,10 @@
 //! The audited, authorized writes of the workload provisioning objects:
-//! tenants, workload and service principals, resource servers, audience
-//! tenant assignments, checkers with their tenant sets, and resource
-//! actions. See the [module docs](super) for who may perform each write,
-//! the steps, the audit event, the lock order and the D3 seams.
+//! tenants, workload and service principals, service identities with their
+//! audiences, service grants, resource servers, audience tenant
+//! assignments, checkers with their tenant sets, and resource actions. See
+//! the [module docs](super) for who may perform each write, the steps, the
+//! audit event, the lock order and which writes D3 gates (the grant writes
+//! only).
 //!
 //! A create takes an input without an ID ([`TenantCreate`] and the other
 //! `*Create` types): the ID comes from the request's generator. An update
@@ -12,24 +14,27 @@
 //! the caller. A `disable_*` write sets only `status` to `disabled` at the
 //! expected revision and keeps every other column.
 
-use std::fmt;
+use std::{fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction, types::Json};
 
-use super::{AdminRequest, AdminWriteError, Audited};
+use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
 use crate::identity::canonical_public_identity;
 use crate::ids::IdKind;
 use crate::operation::{OUTCOME_SUCCESS, Requester};
 use crate::persistence::registry::{
-    self, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges, AuditActor,
-    AuditEvent, NewAudienceTenantAssignment, NewAuditEvent, NewPrincipal, NewResourceAction,
-    NewResourceServer, NewResourceServerChecker, NewTenant, OperatorRequest, OperatorScope,
-    Principal, PrincipalKind, PrincipalPatch, Profile, RegistryError, ResourceAction,
-    ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
-    ResourceServerCheckerChanges, Status, Tenant, TenantPatch, append_audit_event,
-    authorize_operator_locked,
+    self, ActivationState, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges,
+    AuditActor, AuditEvent, GrantMode, JsonObject, NewAudienceTenantAssignment, NewAuditEvent,
+    NewPrincipal, NewResourceAction, NewResourceServer, NewResourceServerChecker, NewServiceGrant,
+    NewServiceIdentity, NewTenant, OperatorRequest, OperatorScope, Principal, PrincipalKind,
+    PrincipalPatch, Profile, RegistryError, ResourceAction, ResourceActionChanges, ResourceServer,
+    ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges, ServiceGrant,
+    ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant, TenantPatch,
+    append_audit_event, authorize_operator_locked, floor_to_microsecond,
 };
-use crate::trust::write::{in_savepoint, require_read_committed};
+use crate::trust::write::{
+    GatedRequester, authorize_gated_identity, in_savepoint, require_read_committed,
+};
 
 /// The audit actions of one table (identity-registry IR-059; the names of
 /// [`AUDIT_ACTIONS`](crate::persistence::registry::AUDIT_ACTIONS)).
@@ -94,6 +99,23 @@ const ACTION: Actions = Actions {
     enable: "resource_action.enable",
     disable: "resource_action.disable",
 };
+
+const SERVICE_IDENTITY: Actions = Actions {
+    create: "service_identity.create",
+    update: "service_identity.update",
+    enable: "service_identity.enable",
+    disable: "service_identity.disable",
+};
+
+const GRANT: Actions = Actions {
+    create: "service_grant.create",
+    update: "service_grant.update",
+    enable: "service_grant.enable",
+    disable: "service_grant.disable",
+};
+
+/// The audit action of [`delete_service_grant`].
+const GRANT_DELETE: &str = "service_grant.delete";
 
 /// The input of [`create_tenant`]: a tenant without its ID and secret
 /// namespace.
@@ -185,6 +207,64 @@ impl fmt::Debug for CheckerChanges {
     }
 }
 
+/// The input of [`create_service_principal`]: a service principal and its
+/// service identity, without their one ID and their tenant. Both rows take
+/// the one `name` and `status` (inferred: the principal and its identity
+/// are one service, created together, identity-registry section 5.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceCreate {
+    /// Unique within the tenant among service principals (IR-021) and
+    /// among service identities.
+    pub name: String,
+    pub max_scopes: Vec<String>,
+    pub max_resource_constraints: JsonObject,
+    /// The identity's initial audiences, each assigned to the tenant by an
+    /// enabled assignment (the registry writer's rules).
+    pub resource_server_ids: Vec<String>,
+    pub status: Status,
+}
+
+/// What [`create_service_principal`] wrote: the service principal and its
+/// service identity, each with its event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceCreated {
+    pub principal: Audited<Principal>,
+    pub identity: Audited<ServiceIdentity>,
+}
+
+/// The input of [`create_service_grant`]: a grant without its ID and its
+/// tenant, with its initial bindings and audiences.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantCreate {
+    pub name: String,
+    pub actor_principal_id: String,
+    pub target_service_id: Option<String>,
+    pub mode: GrantMode,
+    pub scopes: Vec<String>,
+    pub default_scopes: Option<Vec<String>>,
+    pub resource_constraints: JsonObject,
+    pub max_ttl: i32,
+    pub valid_until: Option<SystemTime>,
+    pub status: Status,
+    pub activation_state: ActivationState,
+    /// Never empty (identity-registry section 10): an empty set is refused
+    /// before any ID is generated.
+    pub allowed_binding_ids: Vec<String>,
+    pub resource_server_ids: Vec<String>,
+}
+
+impl GrantCreate {
+    /// Whether this is a dormant impersonation grant, the one grant create
+    /// D3 applies directly: mode `impersonation`, `disabled` and
+    /// `requires_reapproval`, the only form `0004` stores one in. Any other
+    /// create, an enabled impersonation input included, is gated.
+    fn is_dormant(&self) -> bool {
+        self.mode == GrantMode::Impersonation
+            && self.status == Status::Disabled
+            && self.activation_state == ActivationState::RequiresReapproval
+    }
+}
+
 /// The input of [`create_resource_action`]: an action rule without its ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionCreate {
@@ -204,7 +284,18 @@ struct Change<'a> {
     action: &'static str,
     object_id: &'a str,
     previous_revision: Option<i64>,
-    new_revision: i64,
+    /// `None` only for a delete: the row has no revision after it.
+    new_revision: Option<i64>,
+    /// `success`, or for a gated grant write the gate's outcome
+    /// (`success_widening`, `success_single_actor`).
+    outcome: &'static str,
+}
+
+impl Change<'_> {
+    /// The same event with the outcome a gated write's mode gave.
+    fn with_outcome(self, outcome: &'static str) -> Self {
+        Self { outcome, ..self }
+    }
 }
 
 /// Steps 1 and 2 of an instance write: `READ COMMITTED`, then an instance
@@ -258,6 +349,21 @@ async fn authorize(
     }
 }
 
+/// Steps 1 and 2 of a grant write that may be gated: `READ COMMITTED`,
+/// then a `trust_admin` of exactly `tenant_id`, locked, with whether the
+/// same credential's operator also holds instance `security_admin`, which
+/// `single_actor_mode` asks for (Q4). Only the `trust_admin` authorizes; the
+/// lookup is the gated trust writes' ([`authorize_gated_identity`]).
+async fn gated_trust_admin(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+) -> Result<GatedRequester, AdminWriteError> {
+    require_read_committed::<AdminWriteError>(transaction).await?;
+    authorize_gated_identity::<AdminWriteError>(transaction, request.public_identity, tenant_id)
+        .await
+}
+
 /// Step 3 of an update: the stored row is at the expected revision.
 fn check_revision(stored: i64, expected: i64) -> Result<(), AdminWriteError> {
     if stored == expected {
@@ -294,15 +400,18 @@ async fn check_tenant(
 }
 
 /// The tables [`disable_status`] writes: a closed set, so that it runs one
-/// of two fixed statements and never one its caller passes.
+/// of four fixed statements and never one its caller passes.
 #[derive(Clone, Copy)]
 enum DisableTable {
     ResourceServer,
     Assignment,
+    ServiceIdentity,
+    ServiceGrant,
 }
 
-/// Step 5 of [`disable_resource_server`] and
-/// [`disable_audience_tenant_assignment`]: one statement that sets only
+/// Step 5 of [`disable_resource_server`],
+/// [`disable_audience_tenant_assignment`], [`disable_service_identity`] and
+/// [`disable_service_grant`]: one statement that sets only
 /// `status` to `disabled` and advances `revision` of the row `id` of
 /// `table`, as a compare-and-set at `expected_revision`, so the row's other
 /// columns are not read back through Rust and written again (a `jsonb`
@@ -326,6 +435,14 @@ async fn disable_status(
         }
         DisableTable::Assignment => {
             "UPDATE audience_tenant_assignment SET status = $3, revision = revision + 1 \
+             WHERE id = $1 AND revision = $2"
+        }
+        DisableTable::ServiceIdentity => {
+            "UPDATE service_identity SET status = $3, revision = revision + 1 \
+             WHERE id = $1 AND revision = $2"
+        }
+        DisableTable::ServiceGrant => {
+            "UPDATE service_grant SET status = $3, revision = revision + 1 \
              WHERE id = $1 AND revision = $2"
         }
     };
@@ -398,6 +515,65 @@ async fn same_assignment_ceiling(
     same.ok_or(RegistryError::StaleRevision.into())
 }
 
+/// Whether `changes` keeps every mutable column of the service identity
+/// `id` of `tenant_id` at `expected_revision` but `status`, compared in
+/// PostgreSQL as [`same_assignment_ceiling`] compares an assignment's: the
+/// `jsonb` columns with `jsonb` equality. The row is read without a lock (the
+/// compare-and-set after it holds the revision); a row no longer at
+/// `expected_revision` is [`RegistryError::StaleRevision`].
+async fn same_service_identity(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    changes: &ServiceIdentityChanges,
+) -> Result<bool, AdminWriteError> {
+    let same: Option<bool> = sqlx::query_scalar(
+        "SELECT name = $4 AND max_scopes = $5 AND max_resource_constraints = $6 \
+         FROM service_identity WHERE id = $1 AND revision = $2 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(expected_revision)
+    .bind(tenant_id)
+    .bind(&changes.name)
+    .bind(Json(&changes.max_scopes))
+    .bind(Json(&changes.max_resource_constraints))
+    .fetch_optional(&mut **transaction)
+    .await?;
+    same.ok_or(RegistryError::StaleRevision.into())
+}
+
+/// Whether `changes` keeps every mutable column of the grant `before` (the
+/// row `id` of `tenant_id` at `expected_revision`) but `status`: its `jsonb`
+/// columns compared in PostgreSQL with `jsonb` equality, as an assignment's
+/// are, the others in Rust (`valid_until` floored to a whole microsecond,
+/// as the registry writer stores it). The row is read without a lock; a row
+/// no longer at `expected_revision` is [`RegistryError::StaleRevision`].
+async fn same_service_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    before: &ServiceGrant,
+    changes: &ServiceGrantChanges,
+) -> Result<bool, AdminWriteError> {
+    let same: Option<bool> = sqlx::query_scalar(
+        "SELECT scopes = $4 AND default_scopes IS NOT DISTINCT FROM $5::jsonb \
+         AND resource_constraints = $6 \
+         FROM service_grant WHERE id = $1 AND revision = $2 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(expected_revision)
+    .bind(tenant_id)
+    .bind(Json(&changes.scopes))
+    .bind(changes.default_scopes.as_ref().map(Json))
+    .bind(Json(&changes.resource_constraints))
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let same_json = same.ok_or(AdminWriteError::from(RegistryError::StaleRevision))?;
+    Ok(same_json
+        && changes.name == before.name
+        && changes.max_ttl == before.max_ttl
+        && changes.valid_until.map(floor_to_microsecond) == before.valid_until
+        && changes.activation_state == before.activation_state)
+}
+
 /// Step 6: the write's event, last, with a generated ID.
 async fn append_event(
     transaction: &mut Transaction<'_, Postgres>,
@@ -413,8 +589,8 @@ async fn append_event(
         action: change.action.into(),
         object_id: change.object_id.into(),
         previous_revision: change.previous_revision,
-        new_revision: Some(change.new_revision),
-        outcome: OUTCOME_SUCCESS.into(),
+        new_revision: change.new_revision,
+        outcome: change.outcome.into(),
     };
     Ok(append_audit_event(transaction, &event).await?)
 }
@@ -431,7 +607,8 @@ fn created<'a>(
         action: actions.create,
         object_id,
         previous_revision: None,
-        new_revision: revision,
+        new_revision: Some(revision),
+        outcome: OUTCOME_SUCCESS,
     }
 }
 
@@ -448,7 +625,8 @@ fn changed<'a>(
         action,
         object_id,
         previous_revision: Some(expected),
-        new_revision: revision,
+        new_revision: Some(revision),
+        outcome: OUTCOME_SUCCESS,
     }
 }
 
@@ -1097,6 +1275,456 @@ pub async fn remove_resource_server_checker_tenant(
 }
 
 // ---------------------------------------------------------------------------
+// Service principals with their service identities: `trust_admin` of the
+// tenant. Never gated: service identity writes are in D3's open group (the
+// user, 2026-11-27; see the module docs, "D3 and the grant writes").
+
+/// Creates a service principal of `tenant_id` and its service identity in
+/// one savepoint (identity-registry section 5.1: "atomically with its
+/// `ServiceIdentity`"), both with one generated ID
+/// ([`IdKind::ServicePrincipal`]; tasks section 3 "Ownership": a service
+/// identity's ID is its principal's), and appends `principal.create`, then
+/// `service_identity.create`, both in the tenant. The tenant must exist
+/// ([`RegistryError::NotFound`] otherwise) and be enabled
+/// ([`AdminWriteError::TenantDisabled`] otherwise), checked under its lock
+/// before any ID is generated. A name another service principal or service
+/// identity of the tenant has is [`RegistryError::AlreadyExists`]; an
+/// audience not assigned to the tenant, or by a disabled assignment, is the
+/// registry writer's [`RegistryError::Invariant`]. A service identity
+/// carries no credential (IR-044), so nothing here derives a public
+/// identity.
+pub async fn create_service_principal(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    new: &ServiceCreate,
+) -> Result<ServiceCreated, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        let id = request.ids.new_id(IdKind::ServicePrincipal)?;
+        let principal = NewPrincipal {
+            id: id.clone(),
+            tenant_id: tenant_id.into(),
+            kind: PrincipalKind::Service,
+            name: new.name.clone(),
+            status: new.status,
+        };
+        let principal = registry::create_principal(&mut **transaction, &principal).await?;
+        let identity = NewServiceIdentity {
+            id,
+            tenant_id: tenant_id.into(),
+            name: new.name.clone(),
+            max_scopes: new.max_scopes.clone(),
+            max_resource_constraints: new.max_resource_constraints.clone(),
+            resource_server_ids: new.resource_server_ids.clone(),
+            status: new.status,
+        };
+        let identity = registry::create_service_identity(&mut **transaction, &identity).await?;
+        let change = created(
+            &PRINCIPAL,
+            Some(tenant_id),
+            &principal.id,
+            principal.revision,
+        );
+        let principal_event = append_event(transaction, request, &requester, change).await?;
+        let change = created(
+            &SERVICE_IDENTITY,
+            Some(tenant_id),
+            &identity.id,
+            identity.revision,
+        );
+        let identity_event = append_event(transaction, request, &requester, change).await?;
+        Ok(ServiceCreated {
+            principal: Audited {
+                row: principal,
+                event: principal_event,
+            },
+            identity: Audited {
+                row: identity,
+                event: identity_event,
+            },
+        })
+    })
+    .await
+}
+
+/// Replaces the mutable columns of the service identity `id` of `tenant_id`
+/// at `expected_revision` with `changes`, and appends
+/// `service_identity.update`, or `.enable` or `.disable` for a status-only
+/// change, in the tenant. Whether the other columns change is decided in
+/// PostgreSQL with `jsonb` equality, as for an assignment, for the tenant
+/// check and the event's action alike. Another tenant's identity is
+/// `NotFound`. Its audiences and its principal are unchanged.
+pub async fn update_service_identity(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+    changes: &ServiceIdentityChanges,
+) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_service_identity(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        let target = (tenant_id, id, expected_revision);
+        let status_only = same_service_identity(transaction, target, changes).await?;
+        let disable_only = status_only && changes.status == Status::Disabled;
+        check_tenant(transaction, tenant_id, disable_only).await?;
+        let row = registry::update_service_identity(
+            &mut **transaction,
+            tenant_id,
+            id,
+            expected_revision,
+            changes,
+        )
+        .await?;
+        let action = SERVICE_IDENTITY.of_update(status_only, before.status, row.status);
+        let change = changed(
+            action,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            row.revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Disables the service identity `id` of `tenant_id` at
+/// `expected_revision`, writing only its `status` and `revision`, and
+/// appends `service_identity.disable` in the tenant. Another tenant's
+/// identity is `NotFound`. Its principal is unchanged
+/// ([`disable_principal`] disables that).
+pub async fn disable_service_identity(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_service_identity(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        check_tenant(transaction, tenant_id, true).await?;
+        disable_status(
+            transaction,
+            DisableTable::ServiceIdentity,
+            id,
+            expected_revision,
+        )
+        .await?;
+        let row = registry::get_service_identity(&mut **transaction, tenant_id, id).await?;
+        let change = changed(
+            SERVICE_IDENTITY.disable,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            row.revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Adds `resource_server_id` to the audiences of the service identity
+/// `service_id` of `tenant_id` at `expected_revision` and appends
+/// `service_identity.update` in the tenant. The tenant must be enabled
+/// ([`AdminWriteError::TenantDisabled`] otherwise); the audience must be
+/// assigned to the tenant by an enabled assignment (the registry writer's
+/// rules). Another tenant's identity is `NotFound`.
+pub async fn add_service_identity_resource_server(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    service_id: &str,
+    expected_revision: i64,
+    resource_server_id: &str,
+) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        let revision = registry::add_service_identity_resource_server(
+            &mut **transaction,
+            tenant_id,
+            service_id,
+            expected_revision,
+            resource_server_id,
+        )
+        .await?;
+        let row = registry::get_service_identity(&mut **transaction, tenant_id, service_id).await?;
+        let change = changed(
+            SERVICE_IDENTITY.update,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Removes `resource_server_id` from the audiences of the service identity
+/// `service_id` of `tenant_id` at `expected_revision` and appends
+/// `service_identity.update` in the tenant. An audience not listed, or an
+/// identity of another tenant, is `NotFound`. The removal only narrows, so
+/// it applies whatever the tenant's status.
+pub async fn remove_service_identity_resource_server(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    service_id: &str,
+    expected_revision: i64,
+    resource_server_id: &str,
+) -> Result<Audited<ServiceIdentity>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        check_tenant(transaction, tenant_id, true).await?;
+        let revision = registry::remove_service_identity_resource_server(
+            &mut **transaction,
+            tenant_id,
+            service_id,
+            expected_revision,
+            resource_server_id,
+        )
+        .await?;
+        let row = registry::get_service_identity(&mut **transaction, tenant_id, service_id).await?;
+        let change = changed(
+            SERVICE_IDENTITY.update,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Service grants: `trust_admin` of the tenant, gated as D3 says (see the
+// module docs, "D3 and the grant writes").
+
+/// Creates a grant of `tenant_id` with a generated ID
+/// ([`IdKind::ServiceGrant`]), with its bindings and audiences, and appends
+/// `service_grant.create` in the tenant.
+///
+/// A widening write (D3: "grant create"), enabled or disabled, but for a
+/// dormant impersonation grant (mode `impersonation`, `disabled`,
+/// `requires_reapproval`), which D3 applies directly with outcome
+/// `success`. A widening create takes the gate's steps after the
+/// authorization: `acknowledge_widening`, then the policy row `FOR SHARE`
+/// and the mode, so it applies only with `widening_second_approver` off
+/// (outcome `success_widening`) or single-actor with a requester who also
+/// holds instance `security_admin` (`success_single_actor`), and is
+/// [`AdminWriteError::SecondApproverRequired`] otherwise. Then the tenant
+/// must exist and be enabled, a dormant impersonation create included, and
+/// an empty binding set is the registry's [`RegistryError::Guard`] (the
+/// commit-time check `service_grant_has_binding` would refuse it), before
+/// any ID is generated. The registry writer and the database check the
+/// rest (same-tenant actor, target and bindings, enabled assignments, the
+/// `0004` mode, activation and default-scope checks).
+pub async fn create_service_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    new: &GrantCreate,
+    acknowledge_widening: bool,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let outcome = if new.is_dormant() {
+            OUTCOME_SUCCESS
+        } else {
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?
+        };
+        check_tenant(transaction, tenant_id, false).await?;
+        if new.allowed_binding_ids.is_empty() {
+            return Err(RegistryError::Guard.into());
+        }
+        let new = NewServiceGrant {
+            id: request.ids.new_id(IdKind::ServiceGrant)?,
+            tenant_id: tenant_id.into(),
+            name: new.name.clone(),
+            actor_principal_id: new.actor_principal_id.clone(),
+            target_service_id: new.target_service_id.clone(),
+            mode: new.mode,
+            scopes: new.scopes.clone(),
+            default_scopes: new.default_scopes.clone(),
+            resource_constraints: new.resource_constraints.clone(),
+            max_ttl: new.max_ttl,
+            valid_until: new.valid_until,
+            status: new.status,
+            activation_state: new.activation_state,
+            allowed_binding_ids: new.allowed_binding_ids.clone(),
+            resource_server_ids: new.resource_server_ids.clone(),
+        };
+        let row = registry::create_service_grant(&mut **transaction, &new).await?;
+        let change = created(&GRANT, Some(tenant_id), &row.id, row.revision).with_outcome(outcome);
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Replaces the mutable columns of the grant `id` of `tenant_id` at
+/// `expected_revision` with `changes`, and appends `service_grant.update`,
+/// or `.enable` or `.disable` for a status-only change, in the tenant.
+/// Another tenant's grant is `NotFound`. Its actor, target, mode, bindings
+/// and audiences are unchanged.
+///
+/// A disable-only update (`status` disabled and every other mutable column
+/// as stored, the `jsonb` ones under `jsonb` equality) applies directly
+/// with outcome `success`, also in a disabled tenant (D3: "Applied
+/// directly: disable-only updates"). Every other update, an enable and a
+/// write that changes nothing included, is widening (D3: "any grant update
+/// that is not disable-only") and takes the gate's steps as
+/// [`create_service_grant`] does, after the stored row is read, and needs
+/// an enabled tenant. An impersonation grant is never updated (`0009`):
+/// the registry's [`RegistryError::Guard`], checked on the stored row
+/// before the gate, so it writes nothing whatever the mode.
+pub async fn update_service_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    changes: &ServiceGrantChanges,
+    acknowledge_widening: bool,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        if before.mode == GrantMode::Impersonation {
+            return Err(RegistryError::Guard.into());
+        }
+        let target = (tenant_id, id, expected_revision);
+        let status_only = same_service_grant(transaction, target, &before, changes).await?;
+        let disable_only = status_only && changes.status == Status::Disabled;
+        let outcome = if disable_only {
+            OUTCOME_SUCCESS
+        } else {
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?
+        };
+        check_tenant(transaction, tenant_id, disable_only).await?;
+        let row = registry::update_service_grant(
+            &mut **transaction,
+            tenant_id,
+            id,
+            expected_revision,
+            changes,
+        )
+        .await?;
+        let action = GRANT.of_update(status_only, before.status, row.status);
+        let change = changed(
+            action,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            row.revision,
+        );
+        let change = change.with_outcome(outcome);
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Disables the grant `id` of `tenant_id` at `expected_revision`, writing
+/// only its `status` and `revision`, and appends `service_grant.disable` in
+/// the tenant with outcome `success`: a soft disable is fail-safe and not
+/// widening (ADR-008 item 3; D3), so it is never gated and applies in a
+/// disabled tenant too. Another tenant's grant is `NotFound`; an
+/// impersonation grant, never updated (`0009`), is the registry's
+/// [`RegistryError::Guard`].
+pub async fn disable_service_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        check_tenant(transaction, tenant_id, true).await?;
+        disable_status(
+            transaction,
+            DisableTable::ServiceGrant,
+            id,
+            expected_revision,
+        )
+        .await?;
+        let row = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+        let change = changed(
+            GRANT.disable,
+            Some(tenant_id),
+            &row.id,
+            expected_revision,
+            row.revision,
+        );
+        let event = append_event(transaction, request, &requester, change).await?;
+        Ok(Audited { row, event })
+    })
+    .await
+}
+
+/// Hard-deletes the grant `id` of `tenant_id` at `expected_revision` with
+/// its binding and audience rows, and appends `service_grant.delete` in the
+/// tenant, with the expected revision as the previous one and no new
+/// revision; the returned row is the grant as it was. Another tenant's
+/// grant is `NotFound`.
+///
+/// Only a disabled grant that is not an impersonation grant (ADR-008 item 3
+/// and its errata; the `0006` guard): another is the registry's
+/// [`RegistryError::Guard`], checked on the stored row before the gate, so
+/// it writes nothing whatever the mode. Nothing in the schema references a
+/// grant but its own list rows, so such a grant is unreferenced (inferred:
+/// no approval or audit-required record names a grant in M1a). A widening
+/// write (D3: "DELETE of a disabled, unreferenced binding or grant"), gated
+/// as [`create_service_grant`] is, and refused in a disabled tenant, as
+/// every write that is not disable-only.
+pub async fn delete_service_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    acknowledge_widening: bool,
+) -> Result<Audited<ServiceGrant>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let gated = gated_trust_admin(transaction, request, tenant_id).await?;
+        let before = registry::get_service_grant(&mut **transaction, tenant_id, id).await?;
+        check_revision(before.revision, expected_revision)?;
+        if before.status != Status::Disabled || before.mode == GrantMode::Impersonation {
+            return Err(RegistryError::Guard.into());
+        }
+        let outcome =
+            widening_outcome(transaction, acknowledge_widening, gated.security_admin()).await?;
+        check_tenant(transaction, tenant_id, false).await?;
+        registry::delete_service_grant(&mut **transaction, tenant_id, id, expected_revision)
+            .await?;
+        let change = Change {
+            tenant_id: Some(tenant_id),
+            action: GRANT_DELETE,
+            object_id: &before.id,
+            previous_revision: Some(expected_revision),
+            new_revision: None,
+            outcome,
+        };
+        let event = append_event(transaction, request, &gated.requester, change).await?;
+        Ok(Audited { row: before, event })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
 // Resource actions: instance `security_admin`.
 
 /// Creates an action rule with a generated ID ([`IdKind::ResourceAction`])
@@ -1216,6 +1844,8 @@ mod tests {
             &ASSIGNMENT,
             &CHECKER,
             &ACTION,
+            &SERVICE_IDENTITY,
+            &GRANT,
         ] {
             for action in [
                 actions.create,
@@ -1226,6 +1856,7 @@ mod tests {
                 assert!(is_audit_action(action), "{action}");
             }
         }
+        assert!(is_audit_action(GRANT_DELETE));
     }
 
     #[test]
@@ -1237,6 +1868,45 @@ mod tests {
         assert_eq!(TENANT.of_update(true, Disabled, Disabled), "tenant.update");
         assert_eq!(TENANT.of_update(false, Enabled, Disabled), "tenant.update");
         assert_eq!(TENANT.of_update(false, Disabled, Enabled), "tenant.update");
+    }
+
+    /// Only the one form `0004` stores an impersonation grant in is dormant:
+    /// every other mode, status or activation state is a widening create.
+    #[test]
+    fn only_a_disabled_reapproval_impersonation_grant_is_dormant() {
+        let dormant = GrantCreate {
+            name: "g".into(),
+            actor_principal_id: "wld".into(),
+            target_service_id: Some("svc".into()),
+            mode: GrantMode::Impersonation,
+            scopes: vec![],
+            default_scopes: None,
+            resource_constraints: JsonObject::new(),
+            max_ttl: 60,
+            valid_until: None,
+            status: Status::Disabled,
+            activation_state: ActivationState::RequiresReapproval,
+            allowed_binding_ids: vec!["bnd".into()],
+            resource_server_ids: vec![],
+        };
+        assert!(dormant.is_dormant());
+        for mode in [GrantMode::Direct, GrantMode::Delegation] {
+            let other = GrantCreate {
+                mode,
+                ..dormant.clone()
+            };
+            assert!(!other.is_dormant(), "{mode:?}");
+        }
+        let enabled = GrantCreate {
+            status: Status::Enabled,
+            ..dormant.clone()
+        };
+        assert!(!enabled.is_dormant());
+        let not_required = GrantCreate {
+            activation_state: ActivationState::NotRequired,
+            ..dormant
+        };
+        assert!(!not_required.is_dormant());
     }
 
     #[test]

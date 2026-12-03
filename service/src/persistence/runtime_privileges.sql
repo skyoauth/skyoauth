@@ -53,7 +53,7 @@ DECLARE
   "principal_binding":                {"select": true,  "insert": true,  "delete": false, "update": ["name", "profile", "claim_match_policy", "status", "revision"]},
   "service_identity":                 {"select": true,  "insert": true,  "delete": false, "update": ["name", "max_scopes", "max_resource_constraints", "status", "revision"]},
   "service_identity_resource_server": {"select": true,  "insert": true,  "delete": true,  "update": []},
-  "service_grant":                    {"select": true,  "insert": true,  "delete": false, "update": ["name", "scopes", "default_scopes", "resource_constraints", "max_ttl", "valid_until", "status", "activation_state", "revision"]},
+  "service_grant":                    {"select": true,  "insert": true,  "delete": true,  "update": ["name", "scopes", "default_scopes", "resource_constraints", "max_ttl", "valid_until", "status", "activation_state", "revision"]},
   "service_grant_binding":            {"select": true,  "insert": true,  "delete": true,  "update": ["grant_id"]},
   "service_grant_resource_server":    {"select": true,  "insert": true,  "delete": true,  "update": []},
   "admin_identity":                   {"select": true,  "insert": true,  "delete": false, "update": ["status"]},
