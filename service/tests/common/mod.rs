@@ -2,7 +2,7 @@
 //!
 //! The tests need `SKYOAUTH_IT_DATABASE_URL`, a URL for a role that may
 //! create databases (`CREATEDB`); each test creates and drops its own
-//! database. Tests that create login roles also need `CREATEROLE`, and the
+//! database. Tests that create roles also need `CREATEROLE`, and the
 //! replica-role tests `GRANT SET ON PARAMETER session_replication_role`
 //! (PostgreSQL 15 or later); no test needs a superuser. They are
 //! `#[ignore]`d, so runs without a database report them as ignored; run them
@@ -27,7 +27,10 @@ pub struct TestDb {
     admin_url: String,
     name: String,
     config: DatabaseConfig,
-    /// Login roles created for this test; dropped after the database.
+    /// The options of `config`: this test's database, as the role of
+    /// `SKYOAUTH_IT_DATABASE_URL`.
+    connect: PgConnectOptions,
+    /// Roles created for this test; dropped after the database.
     roles: Vec<String>,
     /// Set by [`TestDb::drop`]; otherwise `Drop` cleans up.
     dropped: bool,
@@ -80,11 +83,13 @@ impl TestDb {
         let connect = PgConnectOptions::from_str(&admin_url)
             .unwrap()
             .database(&name);
-        let config = DatabaseConfig::new(connect, None, 4, Duration::from_secs(10)).unwrap();
+        let config =
+            DatabaseConfig::new(connect.clone(), None, 4, Duration::from_secs(10)).unwrap();
         Self {
             admin_url,
             name,
             config,
+            connect,
             roles: Vec::new(),
             dropped: false,
         }
@@ -143,6 +148,57 @@ impl TestDb {
             .username(&role)
             .password(&password);
         (role, connect)
+    }
+
+    /// The options to connect to this test's database as the role of
+    /// `SKYOAUTH_IT_DATABASE_URL`, for a pool of the size the test needs.
+    #[allow(dead_code, reason = "not every test binary builds its own pools")]
+    pub fn connect_options(&self) -> PgConnectOptions {
+        self.connect.clone()
+    }
+
+    /// `SKYOAUTH_IT_DATABASE_URL` with this test's database in place of its
+    /// own, for a subprocess such as `skyoauth-service migrate`. It carries
+    /// the URL's password, if any: pass it only to a process of this test.
+    ///
+    /// # Panics
+    ///
+    /// When `SKYOAUTH_IT_DATABASE_URL` does not parse as a URL.
+    #[allow(dead_code, reason = "not every test binary runs a subprocess")]
+    pub fn database_url(&self) -> String {
+        let mut url = url::Url::parse(&self.admin_url)
+            .unwrap_or_else(|err| panic!("{IT_DATABASE_URL_VAR} is not a URL: {err}"));
+        url.set_path(&format!("/{}", self.name));
+        url.into()
+    }
+
+    /// Creates a role with `attributes`, fixed SQL such as `NOLOGIN` or
+    /// `NOLOGIN CREATEROLE`, and returns its name. It owns nothing and gets
+    /// only what `PUBLIC` has; the test grants the rest. It is dropped with
+    /// the database.
+    ///
+    /// # Panics
+    ///
+    /// When the role of `SKYOAUTH_IT_DATABASE_URL` may not create such a
+    /// role.
+    #[allow(dead_code, reason = "not every test binary creates roles")]
+    pub async fn create_role(&mut self, attributes: &'static str) -> String {
+        // Roles are cluster-wide, so the name derives from the database's.
+        let role = format!("{}_role{}", self.name, self.roles.len());
+        let mut admin = PgConnection::connect(&self.admin_url).await.unwrap();
+        // The role name is digits and underscores; the attributes are a
+        // constant of the test.
+        sqlx::raw_sql(AssertSqlSafe(format!("CREATE ROLE {role} {attributes}")))
+            .execute(&mut admin)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "CREATE ROLE … {attributes} failed: {err}; this test needs the \
+                     role of {IT_DATABASE_URL_VAR} to have CREATEROLE (or be a superuser)"
+                )
+            });
+        self.roles.push(role.clone());
+        role
     }
 
     /// One statement each: `DROP DATABASE` cannot run in the implicit
