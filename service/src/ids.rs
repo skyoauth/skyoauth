@@ -736,6 +736,10 @@ mod tests {
             assert_eq!(code.matches("fill:").count(), 2, "{code}");
             assert_eq!(code.matches("getrandom::").count(), 2);
             assert_eq!(code.matches("getrandom::fill").count(), 1);
+            // The field is private and `Fill` is named only by the struct and
+            // its type alias, so no other constructor can build one.
+            assert!(code.contains("pubstructRandomIds{fill:Fill,}"));
+            assert_eq!(code.matches("Fill").count(), 2, "{code}");
         }
 
         #[test]
