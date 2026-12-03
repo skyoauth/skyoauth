@@ -33,6 +33,8 @@
 //!   with an oversized value is not sent (checked before its values are
 //!   copied, which no test observes);
 //! - every call connects once: the client never retries;
+//! - a bootstrap whose reply is lost on a service that holds only its
+//!   policy row reconciles: a repeat before it, a match after it;
 //! - the default timeouts are the server's default limits (the fixture's
 //!   `default_limits`), and `Debug` and `Display` show no value.
 //!
@@ -2463,4 +2465,91 @@ fn the_golden_exchange_through_the_client_reconciles() {
     );
     server.join().unwrap();
     assert_eq!(connects.load(Ordering::SeqCst), 1);
+}
+
+/// A bootstrap whose reply is lost, on a service that holds its policy
+/// row and no recovery state (Q7, `docs/proposals/local-socket-binding.md`
+/// section 6: `status` reports the row's instance ID before bootstrap),
+/// through the client's typed calls against the fixture's lines: the
+/// reconcile before it (the golden `status_policy_only`, of the golden
+/// bootstrap's instance ID) is a repeat, and for a bootstrap of another
+/// instance ID [`BootstrapVerdict::OtherInstance`]; the bootstrap is sent
+/// and its reply lost (an unknown outcome); the reconcile after it (the
+/// golden `status_bootstrapped`) matches, enabled. One connection a call:
+/// the client never retries on its own.
+#[test]
+fn a_lost_bootstrap_on_a_policy_only_row_reconciles() {
+    let fixture = wire_fixture();
+    let requests = list(&fixture, "golden_requests");
+    let replies = list(&fixture, "golden_replies");
+    let case = |cases: &[Value], name: &str| {
+        cases
+            .iter()
+            .find(|case| text(case, "case") == name)
+            .unwrap_or_else(|| panic!("no case {name}"))
+            .clone()
+    };
+    let line = |cases: &[Value], name: &str| text(&case(cases, name), "line").as_bytes().to_vec();
+    let Request::Bootstrap(bootstrap) = crate::local_wire::request_of(&case(requests, "bootstrap"))
+    else {
+        panic!("the golden bootstrap is no bootstrap");
+    };
+    let reconcile = StatusRequest::reconciling_bootstrap(&bootstrap);
+    assert_eq!(
+        Request::Status(reconcile.clone())
+            .encode()
+            .unwrap()
+            .as_bytes(),
+        line(requests, "status_credential")
+    );
+    let (_dir, path, server) = serve_in_order(vec![
+        (
+            line(requests, "status_credential"),
+            line(replies, "status_policy_only"),
+        ),
+        // Read, then closed without a reply.
+        (line(requests, "bootstrap"), Vec::new()),
+        (
+            line(requests, "status_credential"),
+            line(replies, "status_bootstrapped"),
+        ),
+    ]);
+    let (client, connects) = counted(&path, PATIENT);
+
+    let before = client.status(&reconcile).unwrap();
+    assert_eq!(before.instance_id.as_ref(), Some(&bootstrap.instance_id));
+    assert_eq!(
+        (
+            before.recovery_key_epoch,
+            before.recovery_public_key.as_ref()
+        ),
+        (None, None)
+    );
+    assert_eq!(
+        BootstrapVerdict::of(&bootstrap, &before),
+        BootstrapVerdict::RepeatBootstrap
+    );
+    let other = BootstrapRequest {
+        instance_id: "019a9f3c-5b2e-7c41-9d8e-0000000c1002".into(),
+        ..bootstrap.clone()
+    };
+    assert_eq!(
+        BootstrapVerdict::of(&other, &before),
+        BootstrapVerdict::OtherInstance
+    );
+
+    let lost = client.bootstrap(&bootstrap);
+    assert!(matches!(lost, Err(CallError::Unknown(_))), "{lost:?}");
+
+    let after = client.status(&reconcile).unwrap();
+    assert_eq!(
+        BootstrapVerdict::of(&bootstrap, &after),
+        BootstrapVerdict::Matches { enabled: true }
+    );
+    assert_eq!(
+        BootstrapVerdict::of(&other, &after),
+        BootstrapVerdict::DoesNotMatch
+    );
+    server.join().expect("the fake server's checks");
+    assert_eq!(connects.load(Ordering::SeqCst), 3);
 }

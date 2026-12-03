@@ -513,6 +513,7 @@ fn each_status_form_sends_its_golden_request() {
 fn the_status_lines_built_here_are_the_golden_ones() {
     for name in [
         "status_nothing",
+        "status_policy_only",
         "status_bootstrapped",
         "status_restored",
         "status_restored_after",
@@ -792,10 +793,15 @@ fn every_restore_verdict_and_its_next_step() {
 /// Every verdict of `status --reconcile bootstrap`, with its `next:` line;
 /// exit 0 whatever the verdict. The request is the golden
 /// `status_credential` (the key alone), from the four flags of the golden
-/// `bootstrap`.
+/// `bootstrap`, or with another `--instance-id`. Before the bootstrap
+/// commits, the golden `status_policy_only` (the service holds the policy
+/// row and no recovery state) is a repeat with its instance ID and
+/// `other_instance` with another.
 #[test]
 fn every_bootstrap_verdict_and_its_next_step() {
     let usable = "do not repeat; the credential is usable only when enabled";
+    let stop = "do not claim the bootstrap committed; stop";
+    let other_instance = "019a9f3c-5b2e-7c41-9d8e-0000000c1002";
     let mut disabled = golden_values("status_bootstrapped");
     disabled["enrolled_state"] = Value::from("disabled");
     let mut other_key = golden_values("status_bootstrapped");
@@ -804,34 +810,54 @@ fn every_bootstrap_verdict_and_its_next_step() {
     let cases = [
         (
             golden_values("status_bootstrapped"),
+            INSTANCE,
             ANCHOR,
             "matches (enabled: yes)",
             usable,
         ),
-        (disabled, ANCHOR, "matches (enabled: no)", usable),
+        (disabled, INSTANCE, ANCHOR, "matches (enabled: no)", usable),
         (
             golden_values("status_nothing"),
+            INSTANCE,
             ANCHOR,
             "repeat_bootstrap",
             "run the same bootstrap",
         ),
         (
-            golden_values("status_bootstrapped"),
-            "deployment/other-ca",
-            "does_not_match",
-            "do not claim the bootstrap committed; stop",
+            golden_values("status_policy_only"),
+            INSTANCE,
+            ANCHOR,
+            "repeat_bootstrap",
+            "run the same bootstrap",
         ),
         (
-            other_key,
+            golden_values("status_policy_only"),
+            other_instance,
+            ANCHOR,
+            "other_instance",
+            "bootstrap is still open on another instance ID: this bootstrap did not commit; \
+             check the instance ID status prints, then bootstrap with it",
+        ),
+        (
+            golden_values("status_bootstrapped"),
+            INSTANCE,
+            "deployment/other-ca",
+            "does_not_match",
+            stop,
+        ),
+        (other_key, INSTANCE, ANCHOR, "does_not_match", stop),
+        (
+            golden_values("status_bootstrapped"),
+            other_instance,
             ANCHOR,
             "does_not_match",
-            "do not claim the bootstrap committed; stop",
+            stop,
         ),
     ];
-    for (values, anchor, verdict, next) in cases {
+    for (values, instance, anchor, verdict, next) in cases {
         let fake = Fake::lines(&[status_line(&values)]);
         let spki = fake.dir.file("spki", &unhex(SPKI_HEX));
-        let mut rest: Vec<OsString> = ["--reconcile", "bootstrap", "--instance-id", INSTANCE]
+        let mut rest: Vec<OsString> = ["--reconcile", "bootstrap", "--instance-id", instance]
             .map(OsString::from)
             .to_vec();
         rest.extend(path_flag("--credential-spki", &spki));

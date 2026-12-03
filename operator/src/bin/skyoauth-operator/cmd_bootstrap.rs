@@ -5,12 +5,15 @@
 //!
 //! In this order: the key file (`--credential-spki`) is read (exit 3), and
 //! only then is the socket's path checked and the one request sent. The
-//! instance ID is the one given: no randomness or clock here, so a rerun
-//! with the same flags is the same request, which `status --reconcile
+//! instance ID is the one given, which is the one `status` prints before
+//! the bootstrap once the service holds its policy row (the service
+//! generates it at its first start; bootstrap adopts it and refuses
+//! another ID as `conflict`): no randomness or clock here, so a rerun with
+//! the same flags is the same request, which `status --reconcile
 //! bootstrap` compares. A bootstrap whose outcome is unknown is exit 5,
 //! with the command that reconciles it; it is never repeated here. A
-//! `conflict` may hide an earlier bootstrap that committed, so its message
-//! says how to find out.
+//! `conflict` may hide an earlier bootstrap that committed, or an instance
+//! ID that is not the service's, so its message says how to find out.
 
 use std::fmt::Write as _;
 

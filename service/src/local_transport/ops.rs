@@ -584,10 +584,14 @@ async fn status(shared: &Shared, wire: StatusWire, deadline: Instant) -> Result<
     Ok(Reply::Status(Box::new(status_reply(status?)?)))
 }
 
-/// The `status` reply of what [`read_recovery_status`] read.
+/// The `status` reply of what [`read_recovery_status`] read. The
+/// `instance_id` is the recovery state's, else the policy row's (before
+/// bootstrap: the ID a bootstrap must name), else `null`; the other three
+/// state members are the recovery state's only.
 fn status_reply(status: RecoveryStatus) -> Result<StatusReply, ErrorCode> {
     let mut reply = StatusReply {
         server_time: micros(status.server_time)?,
+        instance_id: status.policy_instance_id,
         ..StatusReply::default()
     };
     if let Some(state) = status.state {

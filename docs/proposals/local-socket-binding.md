@@ -540,8 +540,12 @@ operator together, never one without the other, ahead of slice 1.
 
 - `READ_STATUS` (`recovery.rs`:700-737) also reads the policy row's
   `instance_id`, in the same one statement and snapshot, with no lock (a
-  `LEFT JOIN instance_security_policy` on `true`: one row at most,
-  `instance_security_policy_single_row`, `0002_foundation.sql`:156);
+  uncorrelated scalar subselect `(SELECT p.instance_id FROM
+  instance_security_policy p)`: one row at most,
+  `instance_security_policy_single_row`, `0002_foundation.sql`:156; a
+  `LEFT JOIN ... ON true` made the planner estimate a cross product and
+  pushed the statement over the JIT threshold, which timed out the
+  held-lock test);
   `RecoveryStatus` (:1072-1085) gains it (pick: a separate member, say
   `policy_instance_id`, so `state` stays the recovery state row); the
   module docs' "Reading the state" (:428-487) say what it reads.

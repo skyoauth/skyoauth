@@ -142,7 +142,12 @@ SocketExpectations, Timeouts)` and checks the path before every connect
 Sends `BootstrapRequest` with the four values given. `--instance-id` is
 given, not generated (proposed: no randomness or clock in the binary, and
 a rerun with the same flags is the same request, which the reconcile
-needs). On success it prints `instance_id`, `admin_id`, `credential_id`,
+needs). Once the service runs S8, which creates the policy row with a
+generated `instance_id` at its first start, the `--instance-id` to give
+is the one `status` prints before the bootstrap: bootstrap adopts that
+row and refuses another ID as `conflict` (Q7 of
+[the binding slice](local-socket-binding.md), section 6, decided by the
+lead on 2026-12-03). On success it prints `instance_id`, `admin_id`, `credential_id`,
 `binding_id` and `recovery_key_epoch`. Keep this output: the instance ID
 and the epoch are what `verify-challenge --instance-id --epoch` must later
 be given from the operator's own records.
@@ -300,9 +305,17 @@ adds its sentence to every such refusal.
 
 `status --reconcile bootstrap` prints `BootstrapVerdict::of`: `matches
 (enabled: yes|no)` with `next: do not repeat; the credential is usable
-only when enabled`; `repeat_bootstrap` with `next: run the same
-bootstrap`; `does_not_match` with `next: do not claim the bootstrap
-committed; stop`. Both reconciles exit 0 whatever the verdict (Q3).
+only when enabled`; `repeat_bootstrap` (no recovery state, and the
+instance ID `null` or the one given) with `next: run the same
+bootstrap`; `other_instance` (no recovery state, and another instance
+ID: the service's policy row, which `status` reports before the
+bootstrap) with `next: bootstrap is still open on another instance ID:
+this bootstrap did not commit; check the instance ID status prints, then
+bootstrap with it`; `does_not_match` with `next: do not claim the
+bootstrap committed; stop`. Both reconciles exit 0 whatever the verdict
+(Q3). `other_instance` is Q7 of
+[the binding slice](local-socket-binding.md), section 6 (the lead,
+2026-12-03).
 
 ## Output and redaction
 
@@ -345,6 +358,10 @@ As D1 (proposed where D1 did not decide it):
 - `bootstrap`: a repeat after a commit is `conflict` (exit 1), which hides
   the first success; after exit 5, reconcile; `repeat_bootstrap` is the
   only verdict that repeats it (the database closes it once).
+  `other_instance` repeats nothing: a new bootstrap with the instance ID
+  `status` prints is another request, decided by the operator. A
+  `conflict` is also the answer to an instance ID that is not the
+  service's while bootstrap is open, which the reconcile tells apart.
 - `issue-challenge`: each run issues a new challenge; a repeat is harmless
   (a stray challenge expires unused and a restore retires the others) but
   writes a row and an audit event.

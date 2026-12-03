@@ -299,7 +299,8 @@
 //! | Member | Value |
 //! | ------ | ----- |
 //! | `server_time` | the [`Clock`]'s `now`, read after the barrier |
-//! | `instance_id`, `recovery_key_epoch`, `recovery_state_revision`, `recovery_public_key` | the recovery state row's, closed or not; `null` before bootstrap |
+//! | `instance_id` | the recovery state row's, closed or not; with no recovery state, the policy row's (the ID a bootstrap must name: bootstrap adopts the row and refuses another ID); `null` when there is neither |
+//! | `recovery_key_epoch`, `recovery_state_revision`, `recovery_public_key` | the recovery state row's, closed or not; `null` before bootstrap |
 //! | `operation_state` | `null` when no `operation_id` was asked; else `not_found`, `restored`, `revoked`, `retired`, `issued`, `expiring` or `expired` (the recovery module, "Reading the state") |
 //! | `expires_at` | the challenge's, unless `not_found` |
 //! | `settles_at` | when `expiring`: `expires_at` plus [`Settings::transaction_timeout`], after which a restore of this transport that took its `now` before the expiry has ended |
@@ -315,8 +316,11 @@
 //! state, from any process, and sees its outcome; then reads the clock;
 //! then runs one plain statement and takes no other lock. Only `not_found`,
 //! `restored`, `revoked` and `retired` are final, and a non-null
-//! `instance_id`: `expired` is not (a later call with an earlier `now` can
-//! still consume), and a request still in the listen queue is invisible.
+//! `instance_id` (the policy row's is immutable and bootstrap adopts it,
+//! so the recovery state's is the same ID): `expired` is not (a later call
+//! with an earlier `now` can still consume), a `null` `recovery_key_epoch`
+//! is not (bootstrap is still open, whatever instance is reported), and a
+//! request still in the listen queue is invisible.
 //!
 //! # Transactions
 //!

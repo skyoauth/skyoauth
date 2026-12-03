@@ -134,11 +134,19 @@
 //!   request won is not known, `status` shows neither the operator's
 //!   status nor its role, and the key may have been enrolled by a later
 //!   write: the credential is usable only when it is `enabled`. No
-//!   recovery state: repeat the same bootstrap, which the database closes
-//!   once. Anything else: the current state does not match; do not claim
-//!   the bootstrap committed, and stop (with an equal instance and another
-//!   recovery key, the recovery key the operator holds cannot restore this
-//!   instance).
+//!   recovery state (`recovery_key_epoch` and `recovery_public_key`
+//!   `null`) and the instance ID `null` or the one sent: repeat the same
+//!   bootstrap, which the database closes once. No recovery state and
+//!   another instance ID ([`BootstrapVerdict::OtherInstance`]): bootstrap
+//!   is still open, on the instance of the policy row the service holds
+//!   (`status` reports it before bootstrap, and bootstrap adopts it and
+//!   refuses another ID, as `conflict`); this bootstrap did not commit and
+//!   cannot: check the instance ID `status` prints, then bootstrap with it
+//!   (amended by the lead, 2026-12-03,
+//!   `docs/proposals/local-socket-binding.md` section 6). Anything else:
+//!   the current state does not match; do not claim the bootstrap
+//!   committed, and stop (with an equal instance and another recovery key,
+//!   the recovery key the operator holds cannot restore this instance).
 //! - **`issue_challenge`, outcome unknown:** no reconcile possible: issue
 //!   again. A stray challenge expires unused, and any restore retires the
 //!   others. [`Op::retry`] stays [`Retry::ReconcileFirst`] for it (lead
@@ -821,7 +829,9 @@ pub struct Status {
     /// The transport's time, read after it waited for any restore in
     /// progress.
     pub server_time: i64,
-    /// The recovery state's instance; `None` before the bootstrap.
+    /// The recovery state's instance, else, before the bootstrap, the
+    /// instance of the policy row the service holds (the ID a bootstrap
+    /// must name); `None` when the service holds no instance yet.
     pub instance_id: Option<String>,
     pub recovery_key_epoch: Option<i64>,
     pub recovery_state_revision: Option<i64>,

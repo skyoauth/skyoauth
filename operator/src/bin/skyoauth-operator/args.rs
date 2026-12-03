@@ -114,8 +114,10 @@ while they are read. A command may so wait a multiple of --total-wait.
 bootstrap sends the first operator's key (--credential-spki, a file of the
 DER SubjectPublicKeyInfo, 1 to 4096 bytes), its trust anchor and the
 recovery public key, for the instance --instance-id (given, never
-generated), and prints what the service wrote: keep it, verify-challenge
-needs the instance ID and the epoch. issue-challenge creates --out, a new
+generated here: give the instance_id that status prints before the
+bootstrap, which the service requires once it holds one), and prints what
+the service wrote: keep it, verify-challenge needs the instance ID and the
+epoch. issue-challenge creates --out, a new
 file (mode 0600 on Unix; an existing file is never overwritten), before it
 sends the replacement's key file, trust anchor and new recovery key; it
 writes the reply line to --out exactly as the service sent it, and prints
@@ -268,8 +270,9 @@ pub struct SocketFlags {
 }
 
 /// The flags of `bootstrap`: the four values of its request, each given
-/// (the instance ID too: never generated, so a rerun with the same flags
-/// is the same request, which `status --reconcile bootstrap` compares).
+/// (the instance ID too, the one `status` prints before the bootstrap:
+/// never generated, so a rerun with the same flags is the same request,
+/// which `status --reconcile bootstrap` compares).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct Bootstrap {
     pub socket: SocketFlags,
