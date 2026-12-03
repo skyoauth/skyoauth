@@ -522,24 +522,37 @@ const fileAttributes = cached((file) => {
 // word `test`, not under a `not(...)` (an odd number of them), and not a
 // string or a key's value (`feature = "test-support"`). Code under it is
 // test code; under `cfg(not(test))` it is not. The guard of a
-// `cfg_attr(P, Q)` (cfgOn) is read as negated: it is `any(not(P), Q)`.
+// `cfg_attr(P, Q)` (cfgOn) is read as negated: it is `any(not(P), Q)`; a
+// guard false on every build (constants only: `any()` is false, `all()`
+// true) discards the attribute, and nothing in it is read. A guard with a
+// name in it may hold, whatever names (`all(unix, windows)` too).
 function cfgNamesTest(expr) {
   const tokens = expr.match(/\w+|"(?:[^"\\]|\\.)*"|[(),=]/g) ?? [];
   let k = 0;
   let found = false;
+  // Each predicate's value where it is the same on every build, else null.
   const parse = (negated) => {
     const name = tokens[k++];
     if (['any', 'all', 'not', 'cfg_attr'].includes(name) && tokens[k] === '(') {
       k++;
-      let guard = name === 'cfg_attr';
+      const before = found;
+      const values = [];
       while (k < tokens.length && tokens[k] !== ')') {
-        parse(name === 'not' || guard ? !negated : negated);
-        guard = false;
+        values.push(parse(name === 'not' || (name === 'cfg_attr' && values.length === 0) ? !negated : negated));
         if (tokens[k] === ',') k++;
       }
       k++;
-    } else if (tokens[k] === '=') k += 2;
+      if (name === 'cfg_attr') {
+        if (values[0] === false) found = before;
+        return null;
+      }
+      if (name === 'not') return values[0] === null ? null : !values[0];
+      const [decides, otherwise] = name === 'any' ? [true, false] : [false, true];
+      return values.includes(decides) ? decides : values.every((v) => v === otherwise) ? otherwise : null;
+    }
+    if (tokens[k] === '=') k += 2;
     else if (name === 'test' && !negated) found = true;
+    return null;
   };
   while (k < tokens.length) {
     parse(false);
@@ -730,7 +743,8 @@ function moduleFiles(root) {
 // or { kind: 'trait', visibility, mods }.
 // Its inline modules: { path, start, end, from, cfgs }, their 0-based lines
 // (the `mod NAME {` and its closing `}`; `from`, its first attribute's).
-// Its types, by name: [{ visibility, mods }] (struct, enum, union, type).
+// Its types, by name: [{ visibility, mods, alias }] (struct, enum, union,
+// type; `alias`, a `type` alias).
 // Its statics and consts: { name, visibility, start, end, mods }. And the
 // extents of its items under attributes: { start, end, cfgs }, from the
 // first attribute to the item's last line, with the item's cfg predicates
@@ -827,10 +841,10 @@ const scopes = cached((file) => {
         end = itemEnd(k);
       }
     }
-    const type = /^\s*(?:pub(?:\([^)]*\))? )?(?:struct|enum|union|type) ([A-Za-z_]\w*)/.exec(text);
+    const type = /^\s*(?:pub(?:\([^)]*\))? )?(struct|enum|union|type) ([A-Za-z_]\w*)/.exec(text);
     if (type) {
-      if (!types.has(type[1])) types.set(type[1], []);
-      types.get(type[1]).push({ visibility: vis, mods: top.path });
+      if (!types.has(type[2])) types.set(type[2], []);
+      types.get(type[2]).push({ visibility: vis, mods: top.path, alias: type[1] === 'type' });
     }
     const constant = /^\s*(?:pub(?:\([^)]*\))? )?(?:static|const)\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:/.exec(text);
     if (constant) {
@@ -1027,14 +1041,14 @@ function unitInSelection(bin, path, file, unit) {
 // holds (a `Drop`, `PartialEq`, `Deref` or `Display` impl runs with no
 // call of it by name), or `Self` in a method of an impl of that type (a
 // constructor written `-> Self { Self }`; by name too, unless each impl
-// names, with no path, a type its own module declares, and the modules
-// differ: two types then, as of two sibling modules' `Guard`s; an imported
-// or a path-named type may be the other's). A private helper of a selection
-// that a `pub` function of it calls is reached so, as a test outside the
-// selections can call that function. A unit that code reaches without
-// naming it or its type (through a trait object, a generic bound or a
-// value made elsewhere) is not seen: a false negative, so this can miss a
-// reach as well as count one too many.
+// names, with no path, a type its own module declares (no `type` alias),
+// and the modules differ: two types then, as of two sibling modules'
+// `Guard`s; an imported, aliased or path-named type may be the other's). A
+// private helper of a selection that a `pub` function of it calls is
+// reached so, as a test outside the selections can call that function. A
+// unit that code reaches without naming it or its type (through a trait
+// object, a generic bound or a value made elsewhere) is not seen: a false
+// negative, so this can miss a reach as well as count one too many.
 function reachedFromOutside(bin, scope) {
   const units = [];
   for (const [file, entries] of workspaceFiles()) {
@@ -1046,9 +1060,11 @@ function reachedFromOutside(bin, scope) {
   const reached = new Set(units.filter(({ file, path, unit }) => !unitInSelection(bin, path, file, unit)));
   // The module that declares the type the impl of a unit's method names:
   // its own, when the impl names it with no path and the module declares a
-  // type of that name; else null (imported, or a path: any module's).
+  // type of that name (a struct, enum or union: a `type` alias names one
+  // that may be declared anywhere); else null (imported, aliased, or a
+  // path: any module's).
   const declaredIn = ({ file, path, unit }) =>
-    !unit.fn.owner.qualified && scopes(file).types.get(unit.fn.owner.type)?.some((t) => t.mods === unit.mods) ? `${path}${unit.mods}` : null;
+    !unit.fn.owner.qualified && scopes(file).types.get(unit.fn.owner.type)?.some((t) => t.mods === unit.mods && !t.alias) ? `${path}${unit.mods}` : null;
   for (let grew = true; grew; ) {
     grew = false;
     for (const u of units) {
@@ -2950,6 +2966,10 @@ describe('the workspace\'s Rust sources', () => {
       `mod a {\n${indented(`struct Guard;\n${armedIn()}${drop}`)}}\nmod b {\n    struct Guard;\n}\n`,
       `struct Guard;\n${drop}mod a {\n${indented(`use super::Guard;\n${armedIn()}`)}}\n`,
       `struct Guard;\n${drop}mod a {\n${indented(`struct Guard;\n${armedIn('super::Guard')}`)}}\n`,
+      // Third #251 review: a `type` alias declares no type; `Guard` in `b`
+      // is `a`'s, whichever side the constructor or the `Drop` is on.
+      `mod a {\n${indented(`pub(super) struct Guard;\n${drop}`)}}\nmod b {\n${indented(`type Guard = super::a::Guard;\n${armedIn()}`)}}\n`,
+      `mod a {\n${indented(`pub(super) struct Guard;\n${armedIn()}`)}}\nmod b {\n${indented(`type Guard = super::a::Guard;\n${drop}`)}}\n`,
     ]) {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn drop\)/, text));
     }
@@ -3003,12 +3023,27 @@ describe('the workspace\'s Rust sources', () => {
     for (const attr of ['#[cfg_attr(unix, cfg(target_env = "msvc"))]', '#[cfg_attr(unix, cfg_attr(unix, cfg(target_env = "msvc")))]']) {
       withSources({ [lp]: `${read(lp)}\n${attr}\n#[test]\nfn w() {}\n` }, () => assert.throws(count, /target_env = "msvc" is not classified/, attr));
     }
-    // Test code wherever the guard holds (cfgNamesTest reads the guard as
+    // Test code wherever the guard can hold (cfgNamesTest reads the guard as
     // negated): `cfg_attr(unix, cfg(test))` is, `cfg_attr(test, cfg(unix))`
-    // is not.
-    assert.ok(cfgNamesTest(attribute('cfg_attr(unix, cfg(test))', false, 0).cfg));
-    assert.ok(!cfgNamesTest(attribute('cfg_attr(test, cfg(unix))', false, 0).cfg));
-    assert.ok(cfgNamesTest(attribute('cfg_attr(windows, cfg_attr(unix, cfg(test)))', false, 0).cfg));
+    // is not, and neither is one under a guard false on every build (a list
+    // of constants that is false: `any()`), nested too. A guard with a name
+    // in it may hold.
+    for (const [text, want] of [
+      ['cfg_attr(unix, cfg(test))', true],
+      ['cfg_attr(test, cfg(unix))', false],
+      ['cfg_attr(feature = "x", cfg_attr(unix, cfg(test)))', true],
+      ['cfg_attr(any(), cfg(test))', false],
+      ['cfg_attr(not(all()), cfg(test))', false],
+      ['cfg_attr(all(unix, any()), cfg(test))', false],
+      ['cfg_attr(unix, cfg_attr(any(), cfg(test)))', false],
+      ['cfg_attr(any(), cfg(test), cfg(unix))', false],
+      ['cfg_attr(all(), cfg(test))', true],
+      ['cfg_attr(not(any()), cfg(test))', true],
+      ['cfg_attr(any(unix, any()), cfg(test))', true],
+      ['cfg_attr(not(any(unix)), cfg(test))', true],
+    ]) {
+      assert.equal(cfgNamesTest(attribute(text, false, 0).cfg), want, text);
+    }
     const root = 'operator/tests/operator.rs';
     withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg_attr(unix, cfg(windows))]\nmod local_path;') }, () => assert.equal(count(), 0));
     const helper = (attr) => `${attr}\nfn helper() -> bool {\n    rustix::process::geteuid().as_raw() == 0\n}\n`;
