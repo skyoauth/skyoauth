@@ -85,7 +85,7 @@ export function requireTools(env = process.env) {
   run(ffmpeg, ['-hide_banner', '-version'], 'ffmpeg');
   run(ffprobe, ['-hide_banner', '-version'], 'ffprobe');
   const encoders = run(ffmpeg, ['-hide_banner', '-encoders'], 'ffmpeg').stdout;
-  if (!/\blibx264\b/.test(encoders)) throw new RenderError(`ffmpeg (${ffmpeg}) has no libx264 encoder`);
+  if (!/\blibx264\b/.test(encoders)) throw new RenderError(`ffmpeg (${printableName(ffmpeg)}) has no libx264 encoder`);
   return { ffmpeg, ffprobe };
 }
 
@@ -318,13 +318,13 @@ async function launchBrowser() {
   try {
     playwright = await import('playwright');
   } catch (e) {
-    throw new RenderError(`cannot load playwright (${e.code ?? e.message}): run npm ci --ignore-scripts in scripts/demo`);
+    throw new RenderError(`cannot load playwright (${printableName(String(e.code ?? e.message))}): run npm ci --ignore-scripts in scripts/demo`);
   }
   try {
     return await playwright.chromium.launch({ args: ['--force-color-profile=srgb', '--font-render-hinting=none'] });
   } catch (e) {
     throw new RenderError(
-      `cannot launch Chromium for Playwright: ${String(e.message).split('\n')[0]}\n` +
+      `cannot launch Chromium for Playwright: ${printableName(String(e.message).split('\n')[0])}\n` +
         'install it with: npx playwright install --with-deps chromium (in scripts/demo)',
     );
   }
@@ -578,7 +578,7 @@ export async function main(argv) {
     await render(resolve(transcript), resolve(out), { secretEnv, secretFiles });
     return 0;
   } catch (e) {
-    console.error(`render: ${e.message}`);
+    console.error(`render: ${String(e.message).split('\n').map(printableName).join('\n')}`);
     return 1;
   }
 }

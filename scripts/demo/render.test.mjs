@@ -722,3 +722,15 @@ describe('--out and DEMO_KEEP_RAW paths in render messages are printable', () =>
     assert.doesNotMatch(body, /mkdirSync\(outDir/);
   });
 });
+
+describe('run() with a buffer encoding', () => {
+  it('reports a failing command with its stderr tail as text', () => {
+    const script = `process.stderr.write('boom line\\nlast line'); process.exit(3)`;
+    assert.throws(() => R.run(process.execPath, ['-e', script], 'tool', { encoding: 'buffer' }), (e) => {
+      assert.ok(e instanceof RenderError);
+      assert.ok(e.message.startsWith('tool failed (exit 3): '), e.message);
+      assert.ok(e.message.endsWith('\nboom line\nlast line'), JSON.stringify(e.message));
+      return true;
+    });
+  });
+});

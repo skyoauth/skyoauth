@@ -198,7 +198,12 @@ export function hasBearerCredential(text, { joined = false } = {}) {
     const rest = text.slice(m.index + m[0].length);
     if (quote && rest.startsWith('\\') && !rest.startsWith(quote)) return true;
   }
-  for (const m of text.matchAll(BEARER_TOKEN)) {
+  // Each search restarts just after the word `Bearer` of the previous match
+  // (not after its token), so the token of `Bearer Bearer abc123def456` is
+  // found from the second Bearer.
+  const tokens = new RegExp(BEARER_TOKEN.source, BEARER_TOKEN.flags);
+  for (let m; (m = tokens.exec(text)); ) {
+    tokens.lastIndex = m.index + 'Bearer'.length;
     const rest = text.slice(m.index + m[0].length);
     const authParam =
       BEARER_AUTH_PARAMS.includes(m[1].toLowerCase()) && ((m[2] === '' && AUTH_PARAM_EQUALS.test(rest)) || (m[2] === '=' && /^(?:\\?"|[A-Za-z0-9!#$%&'*+.^_`|~-])/.test(rest)));
@@ -234,7 +239,7 @@ export function hasLongBase64url(text) {
 // sequence and a subdivision flag (tag characters) are refused, and so are
 // ZWNJ, ZWJ, RLM and LRM in non-English text. The properties follow the
 // Unicode version of Node's ICU.
-const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u2800\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cs}]/u;
+const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u2800\uFFFC\u{1D159}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cs}]/u;
 
 // Control, bidirectional and invisible characters (CONTROL) and line feeds,
 // in a name.

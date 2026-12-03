@@ -73,7 +73,8 @@ Refused in each line of a record's text:
   U+3164 and U+FFA0, and unassigned ignorable code points); a lone
   surrogate (`Cs`, only reachable as a JSON escape such as `\ud800` with no
   partner); and by name the line and paragraph separators U+2028 and
-  U+2029 and U+2800 (Braille pattern blank). They show nothing, or make a
+  U+2029, U+2800 (Braille pattern blank), U+FFFC (object replacement) and
+  U+1D159 (musical symbol null notehead). They show nothing, or make a
   line read differently from its bytes, and could split a secret so that
   no rule below sees it whole. They are refused, never stripped. A record
   holding any of them gets one message, `control or bidirectional
@@ -82,7 +83,10 @@ Refused in each line of a record's text:
   surrogate). Accepted costs: an emoji with variation selector 16
   (U+FE0F), a zero width joiner sequence and a subdivision flag (tag
   characters) are refused, and so are ZWNJ, ZWJ, RLM and LRM in
-  non-English text. The properties follow the Unicode version of Node's
+  non-English text. Not found: a character a font draws with no ink
+  (U+A948 under Unifont, say), because the class is defined by Unicode
+  properties and the listed code points, not by rendering. The properties
+  follow the Unicode version of Node's
   ICU;
 - a line over 120 characters; a record over 16 KiB; a missing final line
   feed;

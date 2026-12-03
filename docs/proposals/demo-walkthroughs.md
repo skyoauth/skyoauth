@@ -315,12 +315,15 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
   characters, U+FEFF, the tag characters, ...); every
   `Default_Ignorable_Code_Point` (also the variation selectors and the
   Hangul fillers U+3164 and U+FFA0); a lone surrogate (`Cs`, as a JSON
-  escape); and U+2028, U+2029 and U+2800. They show nothing or reorder the
+  escape); and U+2028, U+2029, U+2800, U+FFFC and U+1D159. They show nothing or reorder the
   line, and can split a secret so that no rule sees it whole. A record
   holding any of them is refused with one message naming the first by its
   whole code point (`U+E0001`, `U+D800`). Accepted costs: emoji with
   variation selector 16, zero width joiner sequences and subdivision flags
-  are refused, and so are ZWNJ, ZWJ, RLM and LRM in non-English text. A
+  are refused, and so are ZWNJ, ZWJ, RLM and LRM in non-English text. Not
+  found: a character a font draws with no ink (U+A948 under Unifont), because
+  the class is defined by Unicode properties and the listed code points, not
+  by rendering. A
   printed name has the same characters escaped (`<U+200B>`,
   `<U+E0001>`). The Bearer
   rule's blanks are a fixed list, not a regular expression's `\s`: space,
