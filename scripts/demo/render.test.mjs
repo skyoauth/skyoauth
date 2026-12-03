@@ -405,29 +405,50 @@ describe('the frame at the lead-in cut must show the player', () => {
     `the frame at ${before.toFixed(3)} s, one recording frame before it, shows the player (title bar mean grey ${checkPlayerFrame(PLAYER).titleBar.toFixed(1)}, ` +
     `terminal ${checkPlayerFrame(PLAYER).terminal.toFixed(1)}): page-clock estimate 905 ms, late bound 985 ms (estimate + 80 ms, two 25 fps frames), ` +
     `delta ${deltaMs} ms; black interval ${interval[0].toFixed(3)}-${interval[1].toFixed(3)} s`;
+  // The message for a recording whose frame 0 shows the player.
+  const atStart = (interval, deltaMs) =>
+    `lead-in cut ${interval[1].toFixed(3)} s: the player was visible at the start of the recording (a blackout, not the lead-in): ` +
+    `the frame at 0.000 s shows the player (title bar mean grey ${checkPlayerFrame(PLAYER).titleBar.toFixed(1)}, ` +
+    `terminal ${checkPlayerFrame(PLAYER).terminal.toFixed(1)}): page-clock estimate 905 ms, late bound 985 ms (estimate + 80 ms, two 25 fps frames), ` +
+    `delta ${deltaMs} ms; black interval ${interval[0].toFixed(3)}-${interval[1].toFixed(3)} s`;
 
   it('a blackout after the player fails: player 0-0.16 s, then black 0.16-0.24 s', () => {
     // No lead-in in the recording: the player from its first frame, then
     // two black frames. Cut at 0.240 s, the second caption would show at
-    // 1.000 s for its 1.240 s cue.
+    // 1.000 s for its 1.240 s cue. Frame 0 already shows the player.
     const s = scripted(blackdetect([0.16, 0.24]), recording([0.16, PLAYER], [0.24, BLACK], [Infinity, PLAYER]));
-    assert.equal(failure(() => detectLeadIn({ estimateMs: 905, ...s })), blackout([0.16, 0.24], 0.12, -665));
-    assert.deepEqual(s.seeks, [0.24, 0.12], 'the frame at the cut, then the one a recording frame before the black');
+    assert.equal(failure(() => detectLeadIn({ estimateMs: 905, ...s })), atStart([0.16, 0.24], -665));
+    assert.deepEqual(s.seeks, [0.24, 0], 'the frame at the cut, then frame 0');
+  });
+
+  it('a blackout after the player fails on frame 0 when a blank frame comes between them', () => {
+    // The player from frame 0, a blank white frame, then black 0.16-0.24 s:
+    // the frame just before the black is blank, frame 0 is the player.
+    const s = scripted(blackdetect([0.16, 0.24]), recording([0.08, PLAYER], [0.16, BLANK_WHITE], [0.24, BLACK], [Infinity, PLAYER]));
+    assert.equal(failure(() => detectLeadIn({ estimateMs: 905, ...s })), atStart([0.16, 0.24], -665));
+    assert.deepEqual(s.seeks, [0.24, 0]);
   });
 
   it('a blackout after the player fails: white, the player at 0.40 s, black 0.64-0.96 s', () => {
     const s = scripted(blackdetect([0.64, 0.96]), recording([0.4, BLANK_WHITE], [0.64, PLAYER], [0.96, BLACK], [Infinity, PLAYER]));
     assert.equal(failure(() => detectLeadIn({ estimateMs: 905, ...s })), blackout([0.64, 0.96], 0.6, 55));
-    assert.deepEqual(s.seeks, [0.96, 0.6]);
+    assert.deepEqual(s.seeks, [0.96, 0, 0.6], 'the cut, frame 0 (blank), then the frame before the black');
   });
 
   it('a lead-in after a blank start-up page passes: white, then black 0.20-0.84 s, then the player', () => {
     const s = scripted(blackdetect([0.2, 0.84]), recording([0.2, BLANK_WHITE], [0.84, BLACK], [Infinity, PLAYER]));
     const lead = detectLeadIn({ estimateMs: 905, ...s });
     assert.equal(lead.cutSeconds, 0.84);
-    assert.deepEqual(s.seeks, [0.84, 0.16], 'the frame before the black was looked at');
+    assert.deepEqual(s.seeks, [0.84, 0, 0.16], 'frame 0 and the frame before the black were looked at');
     // A black start-up frame before the lead-in passes too.
     assert.equal(detectLeadIn({ estimateMs: 905, ...scripted(blackdetect([0.2, 0.84]), recording([0.2, BLACK], [0.84, BLACK], [Infinity, PLAYER])) }).cutSeconds, 0.84);
+  });
+
+  it('a lead-in one frame after the start looks at frame 0 once', () => {
+    // Black from 0.04 s: the frame before the black is frame 0 itself.
+    const s = scripted(blackdetect([0.04, 0.84]), recording([0.04, BLANK_WHITE], [0.84, BLACK], [Infinity, PLAYER]));
+    assert.equal(detectLeadIn({ estimateMs: 905, ...s }).cutSeconds, 0.84);
+    assert.deepEqual(s.seeks, [0.84, 0]);
   });
 
   it('a lead-in from the first frame looks at no frame before it', () => {
@@ -475,6 +496,15 @@ describe('the recording covers the timeline, to within one recording frame', () 
       failure(() => checkRecordingCovers({ rawSeconds: 3.28, cutSeconds: 0.8, totalMs: 2521 })),
       'the recording holds 2.480 s after t0, the timeline needs 2.521 s',
     );
+  });
+
+  it('rounds both times to whole milliseconds', () => {
+    // 8.04 * 1000 is 8039.999999999999: without Math.round on rawSeconds
+    // this recording, exactly one frame short, failed.
+    assert.doesNotThrow(() => checkRecordingCovers({ rawSeconds: 8.04, cutSeconds: 0.04, totalMs: 8040 }));
+    // 2.007 * 1000 is 2007.0000000000002 (a blackdetect time off the 25 fps
+    // grid): without Math.round on cutSeconds this one failed.
+    assert.doesNotThrow(() => checkRecordingCovers({ rawSeconds: 4.007, cutSeconds: 2.007, totalMs: 2040 }));
   });
 
   it('render() uses it, with no hardcoded frame length', () => {

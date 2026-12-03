@@ -107,8 +107,9 @@ export const RECORDING_FRAME_MS = 1000 / RECORDING_FPS;
 // load until t0. The exception is a recording that caught a black start-up
 // frame and none of the lead-in (for example one black frame, then a blank
 // white page until the player appears at 0.640 s, cut at 0.040 s): the
-// cut is early, and detectLeadIn fails it by checking the frame at the cut
-// (checkPlayerFrame), which is then not the player. The bound catches a
+// cut is early, and detectLeadIn fails it when the frame at the cut is not
+// the player (checkPlayerFrame), as there. A black start-up frame followed
+// directly by the player is not detected. The bound catches a
 // cut later than the start-up time plus 80 ms
 // (measured start-up 69-503 ms under 8 concurrent renders), for example a
 // recording whose frames froze for 4.4 s after t0 under load, black from
@@ -186,11 +187,14 @@ export function checkPlayerFrame(grey) {
 // light title bar over its dark terminal): a black start-up frame followed
 // by a blank page, with none of the lead-in, gives one black interval and
 // a cut that is early, which no clock bound catches; and when the black
-// interval starts after the first frame and the frame one recording frame
-// before it shows the player: the player is never shown before t0, so
-// that interval is a blackout after t0 (a recording that caught none of
-// the lead-in), and its end is late. Such a cut is never used: a failed
-// render is better than a misaligned video.
+// interval starts after the first frame and frame 0, or the frame one
+// recording frame before the black, shows the player: the player is never
+// shown before t0, so that interval is a blackout after t0 (a recording
+// that caught none of the lead-in), and its end is late. Not detected: a
+// black start-up frame followed directly by the player (one black interval
+// from 0, its end a player frame), and a blank frame between the player
+// and a blackout when frame 0 is not the player either. Such a cut is
+// never used: a failed render is better than a misaligned video.
 export function detectLeadIn({ estimateMs, detect, frameAt }) {
   if (typeof frameAt !== 'function') throw new TypeError('detectLeadIn: frameAt(seconds) is required: the frame at the cut is always checked');
   const boundMs = estimateMs + LEAD_IN_LATE_SLACK_MS;
@@ -222,8 +226,19 @@ export function detectLeadIn({ estimateMs, detect, frameAt }) {
     );
   }
   if (black.start > 0) {
+    // Frame 0 is the start-up page or black in a recording that caught the
+    // lead-in, never the player.
+    const first = checkPlayerFrame(frameAt(0));
+    if (first.problems.length === 0) {
+      throw new RenderError(
+        `lead-in cut ${black.end.toFixed(3)} s: the player was visible at the start of the recording (a blackout, not the lead-in): ` +
+          `the frame at 0.000 s shows the player ` +
+          `(title bar mean grey ${first.titleBar.toFixed(1)}, terminal ${first.terminal.toFixed(1)}): ${numbers}, delta ${deltaMs} ms; ` +
+          `black interval ${black.start.toFixed(3)}-${black.end.toFixed(3)} s`,
+      );
+    }
     const beforeSeconds = Math.max(0, Math.round(black.start * 1000 - RECORDING_FRAME_MS) / 1000);
-    const before = checkPlayerFrame(frameAt(beforeSeconds));
+    const before = beforeSeconds > 0 ? checkPlayerFrame(frameAt(beforeSeconds)) : first;
     if (before.problems.length === 0) {
       throw new RenderError(
         `lead-in cut ${black.end.toFixed(3)} s: the player was visible before the black interval (a blackout, not the lead-in): ` +
@@ -237,11 +252,15 @@ export function detectLeadIn({ estimateMs, detect, frameAt }) {
 }
 
 // The seek of the encode and of the frame check: one spelling, after -i
-// in both (decode and drop the frames before it). That both start from the
-// same frame relies on the recording's 25 fps grid (Playwright writes
-// -r 25): the cut is a frame time, blackdetect's black_end, which to the
-// millisecond of seekArg names that frame and no other. A recording off
-// such a grid could round the seek across a frame boundary.
+// in both. That the mp4 starts from the checked frame relies on the
+// recording's 25 fps grid (Playwright writes -r 25). The encode's fps=30
+// filter runs on the decoded stream before the output -ss trims it, puts
+// each raw frame in the nearest 1/30 s slot, and of two raw frames in one
+// slot keeps the later. Raw frames 40 ms apart never share a slot, so the
+// mp4's first frame is the frame at the cut (checked with cuts 0.040 to
+// 0.880 s). Frames closer than 1/30 s can: in a 50 fps clip cut at
+// 0.860 s, the 0.860 and 0.880 s frames share slot 26, and the mp4 started
+// from the 0.880 s frame, one raw frame after the checked one.
 const seekArg = (seconds) => seconds.toFixed(3);
 
 // detectLeadIn's detect() and frameAt() on the raw recording, with ffmpeg.
@@ -419,11 +438,12 @@ export async function render(transcriptPath, outDir, { secretEnv = [], secretFil
     // The player's frames are never black (its light title bar alone is
     // over 2 % of the picture), so when the recording started before t0,
     // however late within the lead-in, the end of its black interval is t0.
-    // When it started at or after t0 it holds none of the lead-in, and a
-    // black interval in it is a start-up frame or a blackout: detectLeadIn
-    // fails those by the frames (the frame at the cut must be the player,
-    // the frame before the black must not be), and a cut past the page
-    // clock's late bound by the clock. It fails rather than use such a cut.
+    // When it started at or after t0 it holds none of the lead-in.
+    // detectLeadIn fails a cut whose frame is not the player, or whose
+    // black follows a visible player (at frame 0 or just before the black),
+    // and a cut past the page clock's late bound. Not detected: a black
+    // start-up frame followed directly by the player, or a blank frame
+    // between the player and a blackout (with frame 0 not the player).
     const rawSeconds = probeDurationSeconds(ffprobe, rawPath);
     let lead;
     try {

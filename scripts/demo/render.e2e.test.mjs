@@ -316,9 +316,17 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
     const seeks = [];
     assert.match(
       fails(() => leadIn(path, seeks)),
-      /^lead-in cut 0\.240 s: the player was visible before the black interval \(a blackout, not the lead-in\): the frame at 0\.120 s, one recording frame before it, shows the player .*delta -665 ms; black interval 0\.160-0\.240 s$/,
+      /^lead-in cut 0\.240 s: the player was visible at the start of the recording \(a blackout, not the lead-in\): the frame at 0\.000 s shows the player .*delta -665 ms; black interval 0\.160-0\.240 s$/,
     );
-    assert.deepEqual(seeks, [0.24, 0.12]);
+    assert.deepEqual(seeks, [0.24, 0]);
+  });
+
+  it('refuses a blackout after the player with a blank frame between them, by frame 0', () => {
+    const path = clip('player-blank-blackout', ['player', 0.08], ['white', 0.08], ['black', 0.08], ['player', 2]);
+    assert.deepEqual(blackIn(path), [{ start: 0.16, end: 0.24 }]);
+    const seeks = [];
+    assert.match(fails(() => leadIn(path, seeks)), /^lead-in cut 0\.240 s: the player was visible at the start of the recording \(a blackout, not the lead-in\): /);
+    assert.deepEqual(seeks, [0.24, 0]);
   });
 
   it('refuses a blackout after the player: white, the player at 0.40 s, black 0.64-0.96 s', () => {
@@ -326,7 +334,7 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
     assert.deepEqual(blackIn(path), [{ start: 0.64, end: 0.96 }]);
     const seeks = [];
     assert.match(fails(() => leadIn(path, seeks)), /^lead-in cut 0\.960 s: the player was visible before the black interval \(a blackout, not the lead-in\): the frame at 0\.600 s, .*delta 55 ms; /);
-    assert.deepEqual(seeks, [0.96, 0.6]);
+    assert.deepEqual(seeks, [0.96, 0, 0.6]);
   });
 
   it('accepts a lead-in after a blank start-up page: white, black 0.20-0.84 s, then the player', () => {
@@ -334,7 +342,7 @@ describe('the lead-in cut of generated recordings (ffmpeg only, no browser)', ()
     assert.deepEqual(blackIn(path), [{ start: 0.2, end: 0.84 }]);
     const seeks = [];
     assert.equal(leadIn(path, seeks).cutSeconds, 0.84);
-    assert.deepEqual(seeks, [0.84, 0.16]);
+    assert.deepEqual(seeks, [0.84, 0, 0.16]);
   });
 });
 

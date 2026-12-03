@@ -141,8 +141,11 @@ first frame can come late, inside the lead-in, so it may hold less than
 ffmpeg's `blackdetect` on the raw recording once (any black frame counts; the
 player's own frames are never black) and starts the mp4 at the end of its
 one black interval: when the recording started before t0, time 0 of the mp4
-is t0. A recording that started at or after t0 holds none of the lead-in;
-the checks of the frames below fail it. In the measurements below the VTT cues lined up to about one frame of
+is t0. A recording that started at or after t0 holds none of the lead-in.
+The checks of the frames below fail a cut whose frame is not the player, or
+whose black follows a visible player. Not detected: a black start-up frame
+followed directly by the player, or a blank frame between the player and a
+blackout (when frame 0 is not the player either). In the measurements below the VTT cues lined up to about one frame of
 the 25 fps recording; that is what was measured, not a guarantee, and
 nothing in the render checks it to that precision.
 
@@ -162,9 +165,9 @@ after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. No
 clock check is needed on that side: the cut is the first non-black frame
 after the lead-in, and the player shows nothing but black from its load
 until t0, so the cut cannot be early, unless the recording caught a black
-start-up frame and none of the lead-in. That case is caught by the picture
-instead: the renderer checks the frame at the cut (the frame the mp4 starts
-from) and fails unless it shows the player, a light title bar (rows 0-35,
+start-up frame and none of the lead-in. The picture catches that case when
+the frame at the cut is not the player: the renderer checks the frame at the
+cut (the frame the mp4 starts from) and fails unless it shows the player, a light title bar (rows 0-35,
 mean grey at least 150) over its dark grey terminal (rows 36-607, mean grey
 from 10 to 100; a real recording measured about 210 and 26). A 25 fps
 recording with one black frame and then a blank white page until the player
@@ -172,18 +175,23 @@ appears at 0.640 s has one black interval, 0-0.040 s, inside the late bound;
 its frame at the 0.040 s cut is white, so the render fails with `does not
 show the player: the frame at the cut has no dark terminal`; a blank dark
 page fails on the title bar, and a light strip over black on the terminal's
-minimum (`no terminal background`).
+minimum (`no terminal background`). A black start-up frame followed directly
+by the player is not detected: its cut frame is the player.
 
-The frame before the black is checked too. The player is never shown before
+Frames before the black are checked too. The player is never shown before
 t0, so when the black interval starts after the recording's first frame,
-the frame one recording frame (40 ms) before it must not show the player.
-If it does, the interval is a blackout after t0 in a recording that caught
-none of the lead-in, its end is late, and the render fails with `the player
-was visible before the black interval (a blackout, not the lead-in)`: for
-example the player from 0 to 0.16 s and black to 0.24 s, cut at 0.24 s,
-would show the second caption at 1.000 s for its 1.240 s cue. A blank or
-black start-up page before the lead-in (white to 0.20 s, black to 0.84 s)
-passes, and a lead-in from the first frame needs no such check.
+neither frame 0 (the start-up page or black in a recording that caught the
+lead-in) nor the frame one recording frame (40 ms) before the black may
+show the player. If one does, the interval is a blackout after t0 in a
+recording that caught none of the lead-in, its end is late, and the render
+fails with `the player was visible at the start of the recording` or `the
+player was visible before the black interval` (each `(a blackout, not the
+lead-in)`): for example the player from 0 to 0.16 s and black to 0.24 s,
+cut at 0.24 s, would show the second caption at 1.000 s for its 1.240 s
+cue. A blank or black start-up page before the lead-in (white to 0.20 s,
+black to 0.84 s) passes, and a lead-in from the first frame needs neither
+check. Not detected: a blank frame between the player and a blackout when
+frame 0 is not the player (white, the player, a white frame, then black).
 
 Every render logs `lead-in cut X s, page-clock estimate Y
 ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
@@ -213,7 +221,7 @@ bound. That is deliberate: a failed render is better than a misaligned
 video. Rerun it on a quieter runner; `DEMO_KEEP_RAW` keeps the recording
 for a look.
 
-A mis-cut is caught only once it is later than the start-up time plus 80 ms
+By the clock, a mis-cut is caught only once it is later than the start-up time plus 80 ms
 (measured start-up 69-503 ms under 8 concurrent renders); a cut a frame or
 two late is not caught by the bound. The quiet lead-in
 below is what keeps the cut on its frame, and the e2e test checks the
