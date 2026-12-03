@@ -70,10 +70,10 @@ jobs:
           ffmpeg -hide_banner -version | head -n 1
 
       # The values of every committed test key (--secret-file: the recovery
-      # seeds, the TLS keys' whole PEM texts and the encrypted key's
-      # password), as in ci.yml's demo-transcripts job: the check and the
-      # render refuse a transcript that shows one. No test key at all fails
-      # the step.
+      # seeds, the TLS keys' PEM texts, body lines and DER hex, and the
+      # encrypted key's password), as in ci.yml's demo-transcripts job: the
+      # check and the render refuse a transcript that shows one. No test key
+      # at all fails the step.
       - name: List the test keys
         shell: bash
         run: |

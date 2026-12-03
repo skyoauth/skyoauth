@@ -129,20 +129,43 @@ describe('the committed fixtures', () => {
 });
 
 // What the demo transcript check (CI's --secret-file) finds of the TLS
-// keys: the whole PEM text (also by its PEM rule) and the password, never
-// a base64 body line alone. README.md, scripts/demo/README.md, the layout
-// doc and the ci.yml and demo.yml comments say exactly this; if the check
-// changes, change them with this test.
-test('the transcript check finds a TLS key as its whole PEM text and the password only', async () => {
+// keys: the whole PEM text (also by its PEM rule), each base64 body line of
+// 8 or more characters, the joined body, the DER bytes as lower-case hex,
+// and the password; and of a hex seed, its upper-case hex, base64 and
+// base64url forms. README.md, scripts/demo/README.md, the layout doc and
+// the ci.yml and demo.yml comments say exactly this; if the check changes,
+// change them with this test.
+test('the transcript check finds a TLS key in the forms the docs name, and a hex seed in its encodings', async () => {
   const { validateTranscript, secretsFromFile } = await import('../demo/transcript.mjs');
   const secrets = secretsFromFile(join(ROOT, TLS_DIR, TLS_FILE));
-  const found = (text) => validateTranscript(Buffer.from(`${JSON.stringify({ step: 0, type: 'output', text })}\n`), { secrets }).errors.map((e) => e.message);
+  const found = (text, withSecrets = secrets) => validateTranscript(Buffer.from(`${JSON.stringify({ step: 0, type: 'output', text })}\n`), { secrets: withSecrets }).errors.map((e) => e.message);
   const key = cert(COMMITTED, 'client_ed25519').private_key;
-  const body = key.split('\n')[1];
+  const lines = key.split('\n').filter((l) => l && !l.startsWith('-----'));
+  const body = lines.join('');
+  const der = Buffer.from(body, 'base64');
   assert.ok(found(key).some((m) => /PEM block/.test(m)) && found(key).some((m) => /the value of tls\.test-key\.json certificates\[\d+\]\.private_key/.test(m)), found(key).join('\n'));
   assert.ok(found(keyFile(COMMITTED, 'client_ed25519_encrypted').password).some((m) => /key_files\[\d+\]\.password/.test(m)));
-  assert.deepEqual(found(body), [], 'a base64 body line is found now: the docs say it is not');
-  assert.deepEqual(found(`error: ${JSON.stringify(body)}`), [], 'a PEM error quoting a body line is found now: the docs say it is not');
+  const valueRe = /the value of tls\.test-key\.json/;
+  assert.ok(lines.some((l) => l.length >= 8));
+  for (const l of lines.filter((x) => x.length >= 8)) assert.match(found(l).join('\n'), valueRe, `body line ${l.length} characters`);
+  assert.match(found(`error: ${JSON.stringify(lines[0])}`).join('\n'), valueRe, 'a PEM error quoting a body line');
+  assert.match(found(body).join('\n'), valueRe, 'the joined body');
+  assert.match(found(der.toString('hex')).join('\n'), valueRe, 'the DER bytes as lower-case hex');
+  // Not found as the key's value, and the docs say so: a piece shorter than
+  // a line, the DER in upper-case hex or base64url (a generic shape rule,
+  // hex runs of 96 digits or more, may still refuse a long one).
+  for (const [what, text] of [['a 7-character piece', lines[0].slice(0, 7)], ['upper-case DER hex', der.toString('hex').toUpperCase()], ['base64url DER', der.toString('base64url')]]) {
+    assert.doesNotMatch(found(text).join('\n'), valueRe, what);
+  }
+  // A hex seed (from another key file): its other encodings are found too.
+  const dir = mkdtempSync(join(TOP, 'seed-'));
+  const seed = '5b1f0c9e2a7d4638b0e1f2c3d4a59687';
+  writeFileSync(join(dir, 'seed.test-key.json'), JSON.stringify({ seed }));
+  const seedSecrets = secretsFromFile(join(dir, 'seed.test-key.json'));
+  const bytes = Buffer.from(seed, 'hex');
+  for (const form of [seed, seed.toUpperCase(), bytes.toString('base64'), bytes.toString('base64url')]) {
+    assert.match(found(form, seedSecrets).join('\n'), /the value of seed\.test-key\.json/, form);
+  }
 });
 
 describe('a fresh generation', () => {

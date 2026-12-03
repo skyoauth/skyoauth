@@ -632,5 +632,5 @@ and renders against the values of every committed `*.test-key.json`
 (`--secret-file`, failing when there is none), as the `demo-transcripts`
 job of `ci.yml` does for the committed transcripts on every change. Those
 values are the recovery seeds and, of the TLS keys, each key's whole PEM
-text only (which the PEM rule refuses anyway) and the encrypted key's
-password: a line of a TLS key's base64 body alone is not found.
+text, each base64 body line of 8 or more characters, the joined body and
+the DER bytes as lower-case hex, and the encrypted key's password.
