@@ -807,7 +807,7 @@ function envSecrets(names, env) {
 // Secret keys of a --secret-file: every string value, at any depth of the
 // JSON, under one of these key names. The committed test keys
 // (tests/conformance/fixtures/**/*.test-key.json) hold their private keys
-// as `keys[].seed`.
+// as `keys[].seed` (_recovery) and as `private_key` and `password` (_tls).
 export const SECRET_KEYS = new Set(['seed', 'private_key', 'secret', 'password']);
 
 // Adds one secret to `secrets` (label -> value) without ever replacing
