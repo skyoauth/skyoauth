@@ -55,21 +55,26 @@
 //! production caller yet**: the registry writers still take caller-supplied
 //! IDs (migrations README, "Rust registry surface"), and the audited
 //! workload and egress allowlist writes of [`crate::admin`], which take a
-//! `&dyn IdGenerator` for every ID they create, have no endpoint yet. The
-//! production generator, which fills the 16 bytes from the operating
-//! system's CSPRNG and calls [`encode_id`], is not here yet either: it
-//! needs a dependency that awaits approval. Tests use the deterministic
-//! generator `test_support::SequentialIds`, compiled only with the
-//! `test-support` feature.
+//! `&dyn IdGenerator` for every ID they create, have no endpoint yet, and
+//! the local transport, which takes one for the IDs of its bootstrap and
+//! recovery, is served nowhere (`crate::local_transport`, "Not done here").
+//!
+//! The production generator is [`RandomIds`]: each ID's 16 bytes come from
+//! the operating system's CSPRNG through `getrandom::fill` (`getrandom`
+//! 0.4.3, tasks §13, "ID randomness"), then [`encode_id`]. Nothing in the
+//! service constructs it yet, since no write path that takes a generator
+//! is served. Tests use the deterministic generator
+//! `test_support::SequentialIds`, compiled only with the `test-support`
+//! feature.
 //!
 //! Generating an ID is fallible: [`IdGenerator::new_id`] returns an
-//! [`IdError`] when it has no new ID to give. The production generator will
-//! map a failure of the CSPRNG to [`IdError::SourceFailed`]; it never falls
-//! back to a weaker source (a time-seeded or user-space generator, a
-//! counter) and never panics. A write path turns the error into a server
-//! error (5xx) and writes nothing (lead decision, 2026-11-24).
-//! `SequentialIds` returns [`IdError::Exhausted`] once a kind's counter is
-//! used up, rather than panic or repeat an ID.
+//! [`IdError`] when it has no new ID to give. [`RandomIds`] maps a failure
+//! of the CSPRNG to [`IdError::SourceFailed`], dropping the operating
+//! system's error; it never falls back to a weaker source (a time-seeded
+//! or user-space generator, a counter) and never panics. A write path
+//! turns the error into a server error (5xx) and writes nothing (lead
+//! decision, 2026-11-24). `SequentialIds` returns [`IdError::Exhausted`]
+//! once a kind's counter is used up, rather than panic or repeat an ID.
 
 use std::fmt;
 
@@ -213,9 +218,8 @@ pub trait IdGenerator: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IdError {
-    /// The source of randomness failed: for the production generator, the
-    /// operating system's CSPRNG. Never answered by falling back to a
-    /// weaker source.
+    /// The source of randomness failed: for [`RandomIds`], the operating
+    /// system's CSPRNG. Never answered by falling back to a weaker source.
     SourceFailed,
     /// The generator has no new ID left: a `test_support::SequentialIds`
     /// counter reached `u64::MAX`.
@@ -252,6 +256,58 @@ pub fn encode_id(kind: IdKind, random: &[u8; 16]) -> String {
         id.push(char::from(ALPHABET[index]));
     }
     id
+}
+
+/// Fills one ID's bytes: `getrandom::fill` in production, a stand-in in
+/// this module's unit tests.
+type Fill = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+
+/// The production [`IdGenerator`]: every ID encodes 16 fresh bytes from the
+/// operating system's CSPRNG (`getrandom::fill`), so it carries 128 random
+/// bits (see "Generators" in the module documentation).
+///
+/// It keeps no state between calls, holds no bytes and logs nothing; a
+/// copy is the same generator.
+#[derive(Clone, Copy)]
+pub struct RandomIds {
+    fill: Fill,
+}
+
+impl RandomIds {
+    /// The generator over the operating system's CSPRNG.
+    pub const fn new() -> Self {
+        Self {
+            fill: getrandom::fill,
+        }
+    }
+}
+
+impl Default for RandomIds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for RandomIds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RandomIds")
+    }
+}
+
+impl IdGenerator for RandomIds {
+    /// A new ID of `kind`: [`encode_id`] of 16 bytes filled by one call to
+    /// the CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// [`IdError::SourceFailed`] when the CSPRNG fails. The operating
+    /// system's error is dropped, not carried or logged, and no ID is made
+    /// from another source.
+    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
+        let mut random = [0u8; 16];
+        (self.fill)(&mut random).map_err(|_| IdError::SourceFailed)?;
+        Ok(encode_id(kind, &random))
+    }
 }
 
 /// The deterministic [`IdGenerator`] of tests, compiled only with the
@@ -485,6 +541,212 @@ mod tests {
                 assert!(!is_reserved_actor_id(&id), "{id}");
                 assert!(!id.contains(':'), "{id}");
             }
+        }
+    }
+
+    /// `RandomIds` with a stand-in for the CSPRNG. Each test runs on its
+    /// own thread, so the thread-local log is the test's own.
+    mod random {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+
+        use super::super::{ALPHABET, ID_BODY_LEN, IdError, IdGenerator, IdKind, RandomIds};
+        use super::is_body_char;
+        use crate::persistence::registry::is_reserved_actor_id;
+
+        thread_local! {
+            /// The buffer length of every call to a recording filler.
+            static CALLS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn record(len: usize) -> usize {
+            CALLS.with(|calls| {
+                calls.borrow_mut().push(len);
+                calls.borrow().len()
+            })
+        }
+
+        fn calls() -> Vec<usize> {
+            CALLS.with(|calls| calls.borrow().clone())
+        }
+
+        /// A CSPRNG that fails, after scribbling on the buffer, so that an
+        /// ID made from the buffer anyway would be visible.
+        fn failing(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+            record(bytes.len());
+            bytes.fill(0x5a);
+            Err(getrandom::Error::UNEXPECTED)
+        }
+
+        /// The bytes `0x00, 0x01, ..., 0x0f`.
+        fn ascending(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+            record(bytes.len());
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = i as u8;
+            }
+            Ok(())
+        }
+
+        /// The call's number, big-endian in the last 8 bytes, and `0xa5`
+        /// before them: every call gives other bytes.
+        fn numbered(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+            let call = record(bytes.len()) as u64;
+            let (high, low) = bytes.split_at_mut(8);
+            high.fill(0xa5);
+            low.copy_from_slice(&call.to_be_bytes());
+            Ok(())
+        }
+
+        /// A failure of the source is `SourceFailed`, every time, with no
+        /// ID from another source and no panic; the source was asked once
+        /// per call.
+        #[test]
+        fn a_failing_source_is_source_failed_and_no_id() {
+            let ids = RandomIds { fill: failing };
+            for kind in IdKind::ALL {
+                assert_eq!(ids.new_id(kind), Err(IdError::SourceFailed), "{kind:?}");
+            }
+            assert_eq!(calls(), vec![16; IdKind::ALL.len()]);
+            // The error says nothing of its cause.
+            assert_eq!(
+                IdError::SourceFailed.to_string(),
+                "the ID generator's source of randomness failed"
+            );
+            assert_eq!(format!("{:?}", IdError::SourceFailed), "SourceFailed");
+        }
+
+        /// The ID encodes the source's 16 bytes, big-endian, under the
+        /// requested kind's prefix.
+        #[test]
+        fn the_id_encodes_the_sources_bytes_for_the_requested_kind() {
+            let ids = RandomIds { fill: ascending };
+            // Known answers (`known_answers` above).
+            assert_eq!(
+                ids.new_id(IdKind::Tenant).unwrap(),
+                "ten_00041061050r3gg28a1c60t3gf"
+            );
+            assert_eq!(
+                ids.new_id(IdKind::AdministrativeOperation).unwrap(),
+                "oper_00041061050r3gg28a1c60t3gf"
+            );
+            for kind in IdKind::ALL {
+                assert_eq!(
+                    ids.new_id(kind).unwrap(),
+                    format!("{}_00041061050r3gg28a1c60t3gf", kind.prefix())
+                );
+            }
+            assert_eq!(calls(), vec![16; 2 + IdKind::ALL.len()]);
+        }
+
+        /// One call to the source per ID, with a 16-byte buffer, and fresh
+        /// bytes for every ID: other bytes, another ID.
+        #[test]
+        fn every_id_asks_the_source_once_for_fresh_bytes() {
+            let ids = RandomIds { fill: numbered };
+            let mut seen = HashSet::new();
+            for n in 1..=50u64 {
+                let id = ids.new_id(IdKind::AuditEvent).unwrap();
+                let mut bytes = [0xa5u8; 16];
+                bytes[8..].copy_from_slice(&n.to_be_bytes());
+                assert_eq!(id, super::super::encode_id(IdKind::AuditEvent, &bytes));
+                assert!(seen.insert(id));
+                assert_eq!(calls().len() as u64, n);
+            }
+            assert!(calls().iter().all(|len| *len == 16));
+            // A copy shares no state: it asks the source again.
+            let copy = ids;
+            assert_eq!(
+                copy.new_id(IdKind::AuditEvent).unwrap(),
+                super::super::encode_id(IdKind::AuditEvent, &{
+                    let mut bytes = [0xa5u8; 16];
+                    bytes[8..].copy_from_slice(&51u64.to_be_bytes());
+                    bytes
+                })
+            );
+        }
+
+        /// The value of one body character.
+        fn digit(c: u8) -> u32 {
+            ALPHABET.iter().position(|&a| a == c).unwrap() as u32
+        }
+
+        /// The real CSPRNG: every ID has the format, none is reserved, all
+        /// are distinct, and their bits are neither constant nor mostly
+        /// zero (a counter or an all-zero buffer would be). Nothing here
+        /// depends on which random bytes came: the bounds fail for real
+        /// randomness with a probability far below `2^-100`.
+        #[test]
+        fn the_production_generator_gives_well_formed_distinct_random_ids() {
+            let ids = RandomIds::default();
+            let mut seen = HashSet::new();
+            let mut ones = 0u32;
+            let mut bits = 0u32;
+            for _ in 0..20 {
+                for kind in IdKind::ALL {
+                    let id = ids.new_id(kind).unwrap();
+                    let body = id
+                        .strip_prefix(kind.prefix())
+                        .and_then(|rest| rest.strip_prefix('_'))
+                        .expect(&id);
+                    assert!((3..=4).contains(&kind.prefix().len()), "{id}");
+                    assert!(
+                        kind.prefix().bytes().all(|b| b.is_ascii_lowercase()),
+                        "{id}"
+                    );
+                    assert_eq!(body.len(), ID_BODY_LEN, "{id}");
+                    assert!(body.bytes().all(is_body_char), "{id}");
+                    assert!(matches!(body.as_bytes()[0], b'0'..=b'7'), "{id}");
+                    assert!(!is_reserved_actor_id(&id), "{id}");
+                    // The 125 bits below the first character.
+                    for &c in &body.as_bytes()[1..] {
+                        ones += digit(c).count_ones();
+                        bits += 5;
+                    }
+                    assert!(seen.insert(id.clone()), "{id}");
+                }
+            }
+            assert_eq!(seen.len(), 20 * IdKind::ALL.len());
+            // 47,500 bits: half are ones, give or take far fewer than the
+            // 2,375 (22 standard deviations) the bounds allow.
+            assert_eq!(bits, 20 * 19 * 125);
+            assert!(
+                (bits * 45 / 100..=bits * 55 / 100).contains(&ones),
+                "{ones} of {bits} bits are ones"
+            );
+        }
+
+        /// The production generator fills from `getrandom::fill` and from
+        /// nothing else, a property no output can show (a seeded
+        /// user-space generator would pass the test above): the
+        /// constructor names it, and so does `Default`.
+        #[test]
+        fn the_production_generator_is_getrandom_fill() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ids.rs");
+            let source = std::fs::read_to_string(path).unwrap();
+            let library = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+            let code: String = library
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::chars)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert!(code.contains("pubconstfnnew()->Self{Self{fill:getrandom::fill,}}"));
+            assert!(code.contains("implDefaultforRandomIds{fndefault()->Self{Self::new()}}"));
+            // The one place a `RandomIds` is built, and the one filler.
+            assert_eq!(code.matches("fill:").count(), 2, "{code}");
+            assert_eq!(code.matches("getrandom::").count(), 2);
+            assert_eq!(code.matches("getrandom::fill").count(), 1);
+            // The field is private and `Fill` is named only by the struct and
+            // its type alias, so no other constructor can build one.
+            assert!(code.contains("pubstructRandomIds{fill:Fill,}"));
+            assert_eq!(code.matches("Fill").count(), 2, "{code}");
+        }
+
+        #[test]
+        fn is_send_sync_and_debug_shows_no_state() {
+            fn generator(_: &dyn IdGenerator) {}
+            generator(&RandomIds::new());
+            assert_eq!(format!("{:?}", RandomIds::new()), "RandomIds");
         }
     }
 

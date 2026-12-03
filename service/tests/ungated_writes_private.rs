@@ -472,8 +472,9 @@ const REGISTRY_REMOVED: [&str; 1] = ["ChallengeBinding"];
 
 /// The ID items a normal build keeps public (`crate::ids`), compiled by the
 /// control probe, so that the probe of [`IDS_TEST_ONLY`] fails for the
-/// feature gate, not for a missing or renamed `ids` module.
-const IDS_PUBLIC: [&str; 4] = ["IdGenerator", "IdError", "IdKind", "encode_id"];
+/// feature gate, not for a missing or renamed `ids` module. `RandomIds`,
+/// the production generator, is among them.
+const IDS_PUBLIC: [&str; 5] = ["IdGenerator", "IdError", "IdKind", "encode_id", "RandomIds"];
 
 /// The deterministic ID generator of tests and its module, compiled only
 /// with the feature (`ids::test_support`): a normal build has no
