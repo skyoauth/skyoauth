@@ -109,6 +109,22 @@
 //!   admin reads every one of those routes, and `ten_a`'s `trust_admin` and
 //!   `ten_b`'s `auditor` still read their own paths, so their credentials
 //!   are usable and only the role or scope is missing.
+//! - **A refused read writes nothing**
+//!   (`a22_neg_a_refused_read_writes_nothing`): after each refused read the
+//!   database is as the fixture left it, read back with the shared
+//!   [`super::ledger`]: the audit chain's head (`registry::verify_audit_chain`)
+//!   and every table's row count and the MD5 of its rows as text, sorted
+//!   `COLLATE "C"`. The refused reads are the 401 without a peer and the 401
+//!   of a peer naming no usable credential (a never-registered key, a key
+//!   never enrolled, a credential created disabled, an ID token) on every
+//!   route; the 403 of a usable credential without the role or scope (an
+//!   instance `auditor`, `ten_a`'s `trust_admin`, `ten_b`'s `auditor`) on
+//!   the list route and the single-operation route of each path it lacks,
+//!   for an existing and a missing operation; and the 404 of a missing
+//!   operation read by a reader of its path. The control: an audit event
+//!   committed after them moves the chain's head by one and changes the
+//!   tables `audit_chain_head` and `audit_event` and no other, so the
+//!   ledger sees such a write.
 //!
 //! # Not covered here
 //!
@@ -141,12 +157,14 @@ use skyoauth_service::{
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, AdminRoleBindingChanges, BootstrapRequest, NewAdminCredential,
-            NewAdminIdentity, NewAdminRoleBinding, NewTenant, Status, bootstrap_instance,
+            self, AdminRole, AdminRoleBindingChanges, AuditActor, BootstrapRequest,
+            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, NewTenant,
+            Status, bootstrap_instance,
         },
     },
 };
 
+use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{
     Answer, FixedClock, SeededOperation, WireError, assert_wire_error, at, get_with, key,
     seed_operation, wire_error,
@@ -791,5 +809,138 @@ async fn a22_neg_a_usable_credential_without_the_role_is_one_403_and_no_header_u
             .assert_reads_all(&key(seed), &[path], "own path")
             .await;
     }
+    fixture.drop().await;
+}
+
+/// A refused read writes nothing: after each one, every table holds the
+/// same rows (count and MD5 of the rows' text, sorted) and the audit chain
+/// the same head as before the first. The refusals: the 401 without a peer
+/// and the 401 of a peer naming no usable credential, on every route; the
+/// 403 of a usable credential without the role or scope, on the list and
+/// the single-operation routes, for an existing and a missing operation;
+/// the 404 of a missing operation read by a reader of its path. The
+/// control: one audit event committed after them moves the head by one and
+/// changes the tables `audit_chain_head` and `audit_event` and no other.
+#[tokio::test]
+async fn a22_neg_a_refused_read_writes_nothing() {
+    let fixture = fixture().await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let a = Path::Tenant("ten_a");
+    let b = Path::Tenant("ten_b");
+
+    // (who, the verified peer, the target, the refusal)
+    let mut refusals: Vec<(&str, Option<String>, Target, &WireError)> = Vec::new();
+    for target in every_target() {
+        refusals.push(("no peer", None, target, &unauthenticated));
+    }
+    let no_peer = refusals.len();
+    let unusable = [
+        ("a never-registered key", key(UNKNOWN)),
+        ("a key never enrolled", key(UNENROLLED)),
+        ("a credential created disabled", key(CRED_OFF)),
+        ("an ID token naming the admin", ADMIN_JWT.to_owned()),
+    ];
+    for (who, peer) in &unusable {
+        for target in every_target() {
+            refusals.push((who, Some(peer.clone()), target, &unauthenticated));
+        }
+    }
+    let unauthenticated_end = refusals.len();
+    let lacking = [
+        ("an instance auditor", AUD_I, EVERY_PATH.to_vec()),
+        ("ten_a's trust_admin", TRUST_A, vec![Path::Instance, b]),
+        ("ten_b's auditor", AUD_B, vec![Path::Instance, a]),
+    ];
+    for (who, seed, paths) in &lacking {
+        for &path in paths {
+            for target in targets(path) {
+                refusals.push((who, Some(key(*seed)), target, &forbidden));
+            }
+        }
+    }
+    let forbidden_end = refusals.len();
+    let readers = [
+        ("the instance security_admin", ADMIN, EVERY_PATH.to_vec()),
+        ("ten_a's trust_admin", TRUST_A, vec![a]),
+        ("ten_b's auditor", AUD_B, vec![b]),
+    ];
+    for (who, seed, paths) in &readers {
+        for &path in paths {
+            for target in targets(path) {
+                if let Shows::Missing = target.shows {
+                    refusals.push((who, Some(key(*seed)), target, &fixture.not_found));
+                }
+            }
+        }
+    }
+    // Each class but the 404 reaches a list route, and each a single read
+    // of an existing and of a missing operation.
+    for (class, range, lists, exists) in [
+        ("no peer", 0..no_peer, true, true),
+        ("unusable", no_peer..unauthenticated_end, true, true),
+        ("403", unauthenticated_end..forbidden_end, true, true),
+        ("404", forbidden_end..refusals.len(), false, false),
+    ] {
+        let shows = |wanted: fn(Shows) -> bool| {
+            refusals[range.clone()]
+                .iter()
+                .any(|(_, _, target, _)| wanted(target.shows))
+        };
+        assert_eq!(shows(|s| matches!(s, Shows::Page)), lists, "{class}: lists");
+        assert_eq!(
+            shows(|s| matches!(s, Shows::Operation)),
+            exists,
+            "{class}: an existing operation"
+        );
+        assert!(
+            shows(|s| matches!(s, Shows::Missing)),
+            "{class}: a missing one"
+        );
+    }
+
+    let before = ledger(&fixture.pool).await;
+    for (who, peer, target, refusal) in &refusals {
+        let what = format!("{} as {who}", target.uri);
+        let answer = fixture.get(peer.as_deref(), &target.uri, &[]).await;
+        assert_wire_error(&answer, refusal, &what);
+        let after = ledger(&fixture.pool).await;
+        assert_unchanged(&what, &before, &after);
+    }
+
+    // The control: the ledger sees a committed audit event, the write a
+    // refusal must not leave.
+    let mut transaction = fixture.pool.begin().await.unwrap();
+    registry::test_support::append_audit_event(
+        &mut transaction,
+        &NewAuditEvent {
+            id: "evt_ledger_control".into(),
+            tenant_id: None,
+            timestamp: at(3),
+            actor: AuditActor::Operator("adm_first".into()),
+            action: "administrative_operation.create".into(),
+            object_id: "op_ledger_control".into(),
+            previous_revision: None,
+            new_revision: Some(1),
+            outcome: "success".into(),
+        },
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let after = ledger(&fixture.pool).await;
+    assert_eq!(after.head, before.head + 1, "the control: the head");
+    let changed: Vec<&str> = before
+        .tables
+        .iter()
+        .zip(&after.tables)
+        .filter(|(old, new)| old != new)
+        .map(|(_, new)| new.0.as_str())
+        .collect();
+    assert_eq!(
+        changed,
+        ["audit_chain_head", "audit_event"],
+        "the control: the tables"
+    );
     fixture.drop().await;
 }
