@@ -45,7 +45,10 @@ running anything. Line numbers refer to `main` at `7a582cb`; a line marked
   slice, ahead of slice 1, built service and operator together; both
   listeners are bound before anything is served; `serve()` refuses a
   socket directory with any group or other write bit; contract edits for
-  Q7 are authorised on the lead's recommendation.
+  Q7 are authorised on the lead's recommendation. Its delta review: the
+  root-only wrong-owner test moves to slice 1-root, so slice 1 has no
+  root-only branch; a slice that adds a test to a root selection raises
+  its `MIN_TESTS` line itself; slice 1 depends on slice 0 (section 9).
 - **Everything else is proposed here**, each choice marked.
 
 ## 1. What exists and what is missing
@@ -406,6 +409,22 @@ Consequences, all intended:
   fixed text, "the service needs the deployment-local Unix socket, which
   this platform does not have" (pick, following Q2), at step 2. No CI job
   runs the service there (`README.md`:435-437).
+- **Kubernetes `emptyDir` and `fsGroup`** (not verified): an `emptyDir`
+  volume mounted at `/run/skyoauth` is created owned by root with mode
+  0777, and a pod's `fsGroup` makes it group-owned by that group with the
+  setgid bit and group write; `serve()` refuses a socket directory with
+  any group or other write bit (section 3, "Bind failure"), and the client
+  does too. So an init step (an init container that may chown) must set
+  the directory's owner to the service UID and its mode to 0700 or 0755
+  before the service starts; the setgid bit alone is not refused (the
+  checks look at the write bits, inferred).
+- **An arbitrary UID** (not verified): a platform that runs the container
+  as a UID it picks (OpenShift's restricted policy gives a random UID with
+  group 0) changes who the service user is. The socket and its directory
+  are that UID's, so the operator's `--service-uid` must name it (as `id
+  -u` prints it in the pod), not a UID fixed in the image; a directory made
+  in the image for a fixed UID fails the owner check, and the usual "group
+  0 with group write" layout for such images is refused by both sides.
 
 ## 4. What the operations need
 
@@ -542,8 +561,11 @@ operator together, never one without the other, ahead of slice 1.
   4. anything else: `DoesNotMatch`, as today.
 - `Status::instance_id`'s docs (`operator/src/local/mod.rs`:824-825), the
   module's "Reconciling" (:126-141), `cmd_status.rs`'s verdict lines
-  (:150-166) and the `bootstrap` command's docs (an `--instance-id` taken
-  from `status`).
+  (:150-166) and the `bootstrap` command's docs, which gain an
+  `--instance-id` taken from `status`: `cmd_bootstrap.rs`'s module docs
+  (:8-10, "The instance ID is the one given: no randomness or clock here")
+  and the help's "for the instance --instance-id (given, never
+  generated)" (`args.rs`:116-117).
 
 ### Proposed text
 
@@ -561,7 +583,11 @@ edits authorised for Q7):
 - **IR-057** (:590-594), contradicted by S8, which generates the ID at
   the first start, before any bootstrap; #261 touches no contract, so
   this amendment, part of S8's reconciliation, is a follow-up carried by
-  the Q7 slice: "`instance_id` is a UUIDv7 in lowercase hyphenated form.
+  the Q7 slice. It describes the startup mirror that #261 adds, so it
+  lands with or after #261: slice 0's PR makes it **only if #261 has
+  merged** by then; otherwise the PR that follows #261's merge makes it
+  (slice 1, or a docs PR of its own), and until then IR-057 stays as it
+  is. The amended text: "`instance_id` is a UUIDv7 in lowercase hyphenated form.
   It is generated once, when the `InstanceSecurityPolicy` row is created,
   and stored immutably on that row: by the startup mirror (IR-053) at the
   first start that finds no row, or, where bootstrap finds no row, taken
@@ -572,7 +598,7 @@ edits authorised for Q7):
   M0). (lead decision, 2026-11-20, OQ-IR-14; amended 2026-12-03, the
   startup mirror)". The "Adopting the policy row" entry (:253-276) loses
   "The startup path does not exist yet" and the contradiction it states,
-  in the same edit.
+  in the same edit and on the same condition.
 - **Lead rulings F4 and (b)**, the bootstrap reconcile
   ([status proposal](local-read-operation.md), :277-300; reply table
   :122): "`instance_id` null: repeat the same bootstrap" becomes "no
@@ -594,7 +620,7 @@ edits authorised for Q7):
   state: repeat the same bootstrap" gains the instance condition and the
   new verdict) and :825 ("`None` before the bootstrap" becomes "`None`
   when the service holds no instance yet"); `operator-cli-online.md`
-  :138-144 (the `--instance-id` to give is the one `status` prints once
+  :142-145 (the `--instance-id` to give is the one `status` prints once
   the service runs S8), :297-301 (the new verdict's lines), :341-343
   (`repeat_bootstrap` stays the only verdict that repeats).
 
@@ -651,9 +677,15 @@ Coding side, service and operator in one PR:
   the reconcile before it is `repeat_bootstrap`, the bootstrap commits,
   the reconcile after it is `matches`.
 
-### Slice 1, the service (coding side unless marked)
+The new tests in `service/tests/local_transport.rs` are in a root
+selection's source, so the slice's PR raises that selection's `MIN_TESTS`
+number by as many (section 9).
 
-The style of `service/tests/serve_start.rs` and `shutdown.rs`: the built
+### Slice 1, the service (coding side)
+
+These tests assume slice 0: `status` returns the policy row's
+`instance_id` before bootstrap. The style of
+`service/tests/serve_start.rs` and `shutdown.rs`: the built
 binary (`CARGO_BIN_EXE_skyoauth-service`, `runtime_server/mod.rs`:30-47)
 on a migrated database with a runtime login, `#[ignore]`d without
 `SKYOAUTH_IT_DATABASE_URL`. A new `service/tests/serve_local_socket.rs`
@@ -697,9 +729,6 @@ on a migrated database with a runtime login, `#[ignore]`d without
   variable and not the path: missing directory, group-writable,
   world-writable, sticky and world-writable (as `/tmp`, which the
   transport alone would accept), a relative value, a path over 107 bytes;
-- **wrong owner** (root only, in the `ci-root` run, `README.md`:458-473):
-  a socket directory of another UID, or an ancestor of another UID, exits
-  1; its selection is slice 1-root's (section 9);
 - the reader as a unit test (no database): unset and empty give the
   default; a relative value and a non-Unicode absolute one;
 - the existing server tests set `SKYOAUTH_LOCAL_SOCKET` to a private
@@ -711,6 +740,21 @@ on a migrated database with a runtime login, `#[ignore]`d without
 No test makes the accept loop panic (pick: no fault hook in the
 transport); the early-end rule is reviewed by reading.
 
+Slice 1 has no root-only test: no branch on running as root (no
+`uid() == 0`) and no `NOTICE` text, so the root step's self-test
+(`ROOT_ALLOWLIST`, `scripts/ci/root-transport-run.test.mjs`) has nothing
+to find in it, and the slice passes CI without slice 1-root (lead
+ruling, 2026-12-03).
+
+### Slice 1-root, the wrong-owner test (test session)
+
+The **wrong-owner** test, root only, in the `ci-root` run
+(`README.md`:458-473): a socket directory of another UID, or an ancestor
+of another UID, exits 1 with the variable's message. It needs root and the
+root step's selection, so it goes in one PR with the fifth selection and
+any `ROOT_ALLOWLIST` entries the self-test asks for (section 9), after
+slice 1.
+
 ### Slice 2, the operator
 
 The `operator` target: a parse-level test, no command run, so no
@@ -718,7 +762,9 @@ connection is attempted to whatever listens at the default path on the
 machine that runs it: `--socket` absent parses to the fixture's
 `default_socket_path`, and an explicit `--socket` wins over it; the help
 states the default; the fixture member checked against both constants;
-Windows unchanged.
+Windows unchanged. A new test function in the operator's `local_path`
+module or in `harness::socket_path_fixture`, both root selections, means
+raising that selection's `MIN_TESTS` number in the same PR (section 9).
 
 ### Slice 3, the scenario (test session)
 
@@ -753,28 +799,37 @@ the policy row.
 
 | Slice | Files touched | Size (inferred) |
 | --- | --- | --- |
-| 0. The instance ID before bootstrap (Q7), service and operator in one PR, ahead of slice 1 | `service/src/persistence/registry/recovery.rs` (`READ_STATUS`, `RecoveryStatus`, "Reading the state"); `service/src/local_transport/ops.rs` (`status_reply`); `service/src/local_transport/mod.rs` (:302, :316-318); `service/tests/local_transport.rs`; `operator/src/local/reconcile.rs` and its tests; `operator/src/local/mod.rs` (:126-141, :825); `operator/src/bin/skyoauth-operator/cmd_status.rs`; `operator/tests/cli/online/unix.rs`; `tests/harness/local_client_round_trip.rs`; `tests/harness/local_transport_wire.rs`; `tests/conformance/fixtures/_wire/local_transport.v1.json`; `docs/contracts/identity-registry.md` (§5.2, IR-057, "Adopting the policy row"); `docs/proposals/local-read-operation.md`; `docs/proposals/operator-cli-online.md` | about 60 lines of code, 250 of tests |
+| 0. The instance ID before bootstrap (Q7), service and operator in one PR, ahead of slice 1 | `service/src/persistence/registry/recovery.rs` (`READ_STATUS`, `RecoveryStatus`, "Reading the state"); `service/src/local_transport/ops.rs` (`status_reply`); `service/src/local_transport/mod.rs` (:302, :316-318); `service/tests/local_transport.rs`; `scripts/ci/root-transport-run.sh` (its `MIN_TESTS` line for `skyoauth-service::local_transport` only); `operator/src/local/reconcile.rs` and its tests; `operator/src/local/mod.rs` (:126-141, :825); `operator/src/bin/skyoauth-operator/cmd_status.rs`; `operator/src/bin/skyoauth-operator/cmd_bootstrap.rs` (module docs, :8-10); `operator/src/bin/skyoauth-operator/args.rs` (the help's "(given, never generated)", :116-117); `operator/tests/cli/online/unix.rs`; `tests/harness/local_client_round_trip.rs`; `tests/harness/local_transport_wire.rs`; `tests/conformance/fixtures/_wire/local_transport.v1.json`; `docs/contracts/identity-registry.md` (§5.2; IR-057 and "Adopting the policy row" only if #261 has merged); `docs/proposals/local-read-operation.md`; `docs/proposals/operator-cli-online.md` | about 60 lines of code, 250 of tests |
 | 1. Setting, default, served in `serve()` | `service/src/main.rs`; `service/src/local_transport/mod.rs` (the constant, the reader, the module docs' "Not done here"); `service/tests/serve_local_socket.rs` (new); `service/tests/runtime_server/mod.rs`; `service/tests/local_transport_private.rs`; `README.md` (variable table, quick start, the start's refusals, CI paragraph) | about 150 lines of code, 400 to 600 of tests |
-| 1-root. The root run's selections (test session) | `scripts/ci/root-transport-run.sh` (`SELECTIONS` :79-82, `MIN_TESTS` :95-98, `REQUIRED` :107-116); its self-test `scripts/ci/root-transport-run.test.mjs`; `.github/workflows/ci.yml` (:662-667: the selection's packages, targets and filterset); `README.md` (:458-473, "four selections") | a few lines of CI, the self-test's cases |
-| 2. The operator default and docs | `operator/src/bin/skyoauth-operator/args.rs` (:769-799, help :101); `operator/tests/cli/online/`; `tests/conformance/fixtures/_wire/socket_path.v1.json` and its two readers; `docs/proposals/operator-cli-online.md`; `README.md` (operator paragraph) | about 30 lines of code, 100 of tests |
+| 1-root. The wrong-owner test and the fifth root selection (test session) | `service/tests/serve_local_socket.rs` (the wrong-owner test, section 8); `scripts/ci/root-transport-run.sh` (`SELECTIONS` :79-82, `MIN_TESTS` :95-98, `REQUIRED` :107-116); its self-test `scripts/ci/root-transport-run.test.mjs` (the fifth selection, any `ROOT_ALLOWLIST` entries, its cases); `.github/workflows/ci.yml` (:600-667: the selection's packages, targets and filterset, and the comment's "four selections"); `README.md` (:458-473, "four selections") | about 40 lines of tests, a few of CI, the self-test's cases |
+| 2. The operator default and docs | `operator/src/bin/skyoauth-operator/args.rs` (:769-799, help :101); `operator/tests/cli/online/`; `tests/conformance/fixtures/_wire/socket_path.v1.json` and its two readers; `scripts/ci/root-transport-run.sh` (the `MIN_TESTS` line of a root selection that gains a test function, if any); `docs/proposals/operator-cli-online.md`; `README.md` (operator paragraph) | about 30 lines of code, 100 of tests |
 | 3. The scenario | `tests/harness/` (a journey through the service binary); `.github/workflows/ci.yml` (`SKYOAUTH_SERVICE_BIN`) | about 300 lines of tests, a few of CI |
 
-**Slice 1-root** adds the `serve_local_socket` target's root-only tests
-as a fifth selection, and raises a `MIN_TESTS` number whenever a slice
-adds a test function to a source a selection reads: the self-test keeps
-each number equal to the source's test functions
-(`root-transport-run.sh`:83-94), so a new test in
-`service/tests/local_transport.rs` (slice 0), in the operator's
-`local_path` module or in `harness::socket_path_fixture` (slice 2) fails
-the self-test without its bump. Each bump goes into the PR of the slice
-that adds the test. It touches `scripts/ci/root-transport-run.test.mjs`,
-so this part goes to the **test session**, with the lead's explicit
-sign-off at that time.
+**Slice 1-root** is the test session's PR (lead ruling, 2026-12-03): it
+adds the wrong-owner test to `service/tests/serve_local_socket.rs`
+together with the fifth selection that runs it as root and the
+`ROOT_ALLOWLIST` entries the self-test asks for, with the lead's sign-off
+at that time. Only this fifth selection touches
+`scripts/ci/root-transport-run.test.mjs`.
 
-Slice 0 lands first; slice 1 does not depend on it, but slice 3 and a
-served bootstrap after S8 do. Slice 2 depends on slice 1's constant;
-slice 3 on all of them and on S8 in `serve()`. **No new dependency** in
-any slice: tokio's `sync` and `net` are on, and `RandomIds` and
+**`MIN_TESTS` bumps** (authorised by the lead, 2026-12-03): the self-test
+keeps each `MIN_TESTS` number equal to its selection's test functions in
+the sources (`root-transport-run.sh`:83-94), so a slice that adds a test
+function to a selection's source raises that number in its own PR, that
+one line of `scripts/ci/root-transport-run.sh` and nothing else of it:
+slice 0 for `service/tests/local_transport.rs`
+(`skyoauth-service::local_transport`, now 71), slice 2 for the operator's
+`local_path` module or `harness::socket_path_fixture` if it adds a test
+function there. The self-test reads the count from the sources, so
+neither slice touches `scripts/ci/root-transport-run.test.mjs` and
+neither needs the test session for the bump.
+
+**Order:** slice 0, then slice 1, then slice 2, then slice 3; slice
+1-root at any time after slice 1. Slice 1 depends on slice 0 (its tests
+read the policy row's `instance_id` from `status`); slice 1-root on slice
+1 (its test is in slice 1's target); slice 2 on slice 1's constant; slice
+3 on slices 0 to 2 and on S8 in `serve()`. **No new dependency** in any
+slice: tokio's `sync` and `net` are on, and `RandomIds` and
 `SystemClock` exist.
 
 ### Risks
@@ -786,9 +841,11 @@ any slice: tokio's `sync` and `net` are on, and `RandomIds` and
   together; neither half alone is shipped.
 - **A read-only root file system** (a common container hardening) needs
   a volume for `/run/skyoauth`; a Kubernetes `emptyDir` is created
-  writable by all without the sticky bit (not verified), which both
-  sides refuse, so an init step must set its owner and mode. A deployment
-  matter, tied to the open pod-access question.
+  writable by all without the sticky bit, and `fsGroup` adds group write
+  (not verified), which both sides refuse, so an init step must set its
+  owner and mode; an arbitrary UID must be the one `--service-uid` names
+  (section 3, "Platforms"). A deployment matter, tied to the open
+  pod-access question.
 - **Fail-closed start:** a misplaced directory stops every replica at
   deploy time (intended, Q2), and development runs need the variable.
 - **The bind-before-mirror gap for HTTP:** until the follow-up on #261's
@@ -855,7 +912,8 @@ it):
   row" (:253-276), as proposed in section 6, on the lead's
   recommendation; IR-057's amendment is S8's reconciliation, which #261
   does not make (it touches no contract), carried by slice 0 as a
-  follow-up.
+  follow-up if #261 has merged, else by the first PR after #261's merge
+  (it and "Adopting the policy row" land with or after #261).
 - `docs/proposals/local-read-operation.md` (slice 0): the reply table
   (:122) and the bootstrap reconcile, F4 and (b) (:277-300, :295).
 - `operator/src/local/reconcile.rs` (:94-149), `operator/src/local/mod.rs`
@@ -875,7 +933,7 @@ it):
   (:63-68: no longer "served nowhere"), "Not in D2" (:364-365), "The
   socket flags" (:108-115), the exit-2 row (:225) and ruling 5
   (:483-484), each to say what slice 2 changes (amended in this PR to
-  name it); with slice 0, :138-144, :297-301 and :341-343 (section 6).
+  name it); with slice 0, :142-145, :297-301 and :341-343 (section 6).
 - `docs/proposals/demo-walkthroughs.md`: M1a-1's "Needs" (:65, "the
   local-transport binding path") and its "Unblocked by" (:240, "the
   binding path"); M1a-5's "Needs" (:69) and its "Unblocked by" (:244);
@@ -894,8 +952,9 @@ it):
 - Nothing was built or run for this proposal but the docs check.
 - systemd's `RuntimeDirectory=` and `RuntimeDirectoryMode=` (owner,
   default mode, removal at stop), `tmpfiles.d`'s entry syntax, `/run`
-  being a tmpfs on every distribution, and Kubernetes' `emptyDir` mode:
-  from their documentation as remembered.
+  being a tmpfs on every distribution, Kubernetes' `emptyDir` owner and
+  mode, what `fsGroup` does to a volume, and OpenShift's arbitrary UID
+  with group 0: from their documentation as remembered.
 - That `issue_challenge`, `restore` and `status` run as the runtime role:
   the grants file reads so; no test was found that runs them that way.
 - That `/run` is root's with mode 0755 in the service's eventual image:
