@@ -263,10 +263,59 @@ tests that need a superuser themselves (the last row):
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
-| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `serve_start.rs`, `serve_audit_sink.rs` and `shutdown.rs` among them, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
+| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
 | `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
-| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
+| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
 | superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
+
+### Instance security policy at start
+
+| Variable                     | Meaning                                                                                                                                                                 |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_SINGLE_ACTOR_MODE` | A security-posture switch: `true` lets one `security_admin` make the gated writes alone, with no second approver. Exactly `true` or `false`; unset or empty is `false`. |
+
+`single_actor_mode` and the audit sink are deployment configuration, read
+only online (IR-053). The policy row mirrors them, and a change takes effect
+at the next start:
+
+- After its start checks and its listener's bind, and before it serves,
+  the server writes them into the instance security policy row, as the
+  runtime role, in one transaction. A `SKYOAUTH_ADDR` that is not an
+  address (a value that is not UTF-8 included, refused without repeating
+  it), or one the server cannot listen on (in use, say), stops the start
+  with exit 1 before anything is written. If there is no row yet,
+  it creates one at revision 1, with a new `instance_id`, and bootstrap
+  later adopts that row. If the row
+  differs, the server updates only the differing columns:
+  `single_actor_mode`, the sink digest, and the sink's validation time,
+  which a changed digest clears. It keeps the row's revision, so a pending
+  toggle stays approvable. Each change is an audit event: `create`,
+  `change_sink` or `mirror` (`instance_security_policy.*`, actor
+  `system`). The server never writes `widening_second_approver`.
+- A sink configuration that is absent, partial or invalid is written as
+  no sink: no digest and no validation time. So one start with no sink,
+  or with a sink configuration it cannot build (an unreadable CA file
+  included), stops off-host forwarding for every replica: each replica
+  that still runs with a sink logs `audit_sink.not_mirrored` and forwards
+  nothing until a start writes its sink again.
+- Each start logs one line about the row. INFO when the server created it
+  or it matched. WARN `policy_mirror.changed` when the server changed it;
+  the line names the changed columns, never a value of the sink. With
+  replicas, the last one to start wins, so start every replica with the
+  same configuration. A replica that runs with another sink logs
+  `audit_sink.digest_mismatch` and forwards nothing.
+- Turning `SKYOAUTH_SINGLE_ACTOR_MODE` on weakens the second approver
+  gate for the whole instance, for every replica, from that start on.
+  Keep it `false` unless the instance has one operator.
+- Any value of `SKYOAUTH_SINGLE_ACTOR_MODE` but `true`, `false` or empty
+  (`TRUE` and `1` included) stops the start: exit 1, an error naming the
+  variable, never its value.
+- A write that fails also stops the start, with exit 1 and nothing
+  served, and so does one that waits longer than
+  `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` for a statement or twice that
+  in all. Such a wait comes from a lock on the policy row, held for
+  example by a toggle in flight, or from a lock on the audit chain head.
+  The write is a few milliseconds otherwise.
 
 ### Audit sink
 
@@ -290,13 +339,24 @@ these variables after its start checks:
   doubled per failure up to 60, jittered), and never stops the server.
   Once a validation passes, the task forwards the audit events on the
   server's runtime pool. No periodic validation follows a pass.
-- The forwarder forwards nothing until the instance security policy row
-  holds this configuration's digest (`audit_sink_config_digest`), which
-  the mirror (S8, not implemented) will write; until then it logs
-  `audit_sink.not_mirrored` once a minute.
+- The forwarder forwards nothing unless the instance security policy row
+  holds this configuration's digest (`audit_sink_config_digest`). The
+  server's start writes that digest before the task starts (see "Instance
+  security policy at start"). A row without a digest logs
+  `audit_sink.not_mirrored` once a minute. A row with another digest,
+  written by a replica started with another configuration, logs
+  `audit_sink.digest_mismatch`.
+- The task records each validation result in the policy row, in its own
+  short transaction. A pass writes the validation time
+  (`audit_sink_validated_at`) if the row still holds this digest and no
+  time. A failure clears a stored time for an unchanged digest, which
+  logs `audit_sink.validation_cleared` (WARN); the sink then reads as not
+  configured until a validation passes. Each write appends an
+  `instance_security_policy.change_sink` audit event.
 - A stop signal (SIGTERM or Ctrl-C) ends the task with the listener: a
-  validation or a batch in progress is dropped (a batch is sent again
-  later), and the forwarder releases its cursor lease, within 10 seconds,
+  validation or a batch in progress is dropped (the cursor moves only
+  after a confirmed batch, so delivery stays at least once), and the
+  forwarder releases its cursor lease, within 10 seconds,
   before the server closes its database pool; the server waits at most
   15 seconds for the task.
 - The sink's status is not part of `/healthz` yet.
@@ -379,9 +439,9 @@ these variables after its start checks:
   sink may receive an event more than once: it deduplicates by
   `(sequence, hash)` and alerts on a gap, a fork or a broken link (the
   proposal's "Receiver rules"). Its position is the table
-  `audit_sink_cursor` (migration `0012`), and it forwards nothing until the
-  instance policy row holds this configuration's digest, which the startup
-  mirror (S8) will write.
+  `audit_sink_cursor` (migration `0012`), and it forwards nothing unless
+  the instance policy row holds this configuration's digest, which the
+  server's start writes.
 
 ## Operator
 

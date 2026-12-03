@@ -106,7 +106,8 @@ use super::{
     ResourceServer, ResourceServerChanges, ResourceServerChecker, ResourceServerCheckerChanges,
     ServiceGrant, ServiceGrantChanges, ServiceIdentity, ServiceIdentityChanges, Status, Tenant,
     TenantPatch, TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource,
-    TrustSourceChanges, audience, events, grant, instance, operation, operator, tenant, trust,
+    TrustSourceChanges, audience, events, grant, instance, mirror, operation, operator, tenant,
+    trust,
 };
 
 /// The `pub(crate)` registry `create_trust_keyset_version`: the unchecked
@@ -633,4 +634,51 @@ pub async fn update_egress_allowlist_entry<'e>(
     status: Status,
 ) -> Result<EgressAllowlistEntry, RegistryError> {
     instance::update_egress_allowlist_entry(executor, id, expected_revision, status).await
+}
+
+/// The policy mirror's steps (`mirror::sync_in`, `pub(crate)`) in the
+/// caller's transaction, with `instance_id` for a row it inserts, so a test
+/// can hold the transaction open or fix the ID. Tests only.
+pub async fn mirror_sync_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    deployment: &mirror::Deployment,
+    ids: &dyn crate::ids::IdGenerator,
+    now: SystemTime,
+    instance_id: &str,
+) -> Result<mirror::MirrorOutcome, mirror::MirrorError> {
+    let instance_id = instance_id.to_owned();
+    mirror::sync_in(transaction, deployment, ids, now, move || Ok(instance_id)).await
+}
+
+/// The policy mirror's `record_validation` (`pub(crate)`, called by the
+/// audit sink's task): a validation result written for a digest, with no
+/// validation behind it. Tests only.
+pub async fn record_validation(
+    pool: &sqlx::PgPool,
+    digest: &[u8; 32],
+    validation: mirror::Validation,
+    ids: &dyn crate::ids::IdGenerator,
+    now: SystemTime,
+) -> Result<mirror::Recorded, mirror::MirrorError> {
+    mirror::record_validation(
+        pool,
+        digest,
+        validation,
+        ids,
+        now,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+}
+
+/// [`record_validation`] in the caller's transaction (`pub(crate)`
+/// `mirror::record_validation_in`). Tests only.
+pub async fn record_validation_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    digest: &[u8; 32],
+    validation: mirror::Validation,
+    ids: &dyn crate::ids::IdGenerator,
+    now: SystemTime,
+) -> Result<mirror::Recorded, mirror::MirrorError> {
+    mirror::record_validation_in(transaction, digest, validation, ids, now).await
 }

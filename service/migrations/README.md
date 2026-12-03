@@ -125,9 +125,24 @@ requires revision 1 on insert and exactly +1 on every update. The
   arguments name the mirrored columns, `single_actor_mode`,
   `audit_sink_config_digest` and `audit_sink_validated_at`. Every other
   column but `revision` is operator-owned: `widening_second_approver`,
-  `instance_id` and any column added later unless it is named as mirrored,
-  so none can slip through unversioned; the function diffs the old and new
-  rows as `jsonb`, as `skyoauth_reject_immutable_change(…)` does. An
+  `instance_id` and any column added later unless it is named as mirrored.
+  The function diffs the old and new rows as `jsonb`, as
+  `skyoauth_reject_immutable_change(…)` does, so no such column can slip
+  through unversioned, within the known limits of that diff. In `to_jsonb`
+  a SQL `NULL` and a JSON `null` serialise alike, so a change between the
+  two in a `jsonb` value that can be `NULL` is not seen; `to_jsonb`
+  normalises a `json` value, so a change of key order, duplicate keys or
+  white space only in a `json` value, `NOT NULL` or not, is not seen; and
+  both hold inside an array or a composite value too. So the rule for
+  `instance_security_policy` refuses `json` columns, nullable `jsonb`
+  columns (a `jsonb` column must be `NOT NULL` or named as mirrored) and
+  any array or composite containing either, a domain counting as its base
+  type. The foundation catalog test (`service/tests/schema_foundation.rs`)
+  checks that the table has neither a `json` column nor a nullable `jsonb`
+  one, resolving a domain to its base type through any number of domains;
+  it does not look inside arrays or composites, a known gap. The diff also
+  compares numbers by value, so a `numeric` change of scale only (`1.0` to
+  `1.00`) is not seen; the table has no `numeric` column. An
   argument that names no column is a plain `P0001` error on the first
   insert or update. An insert must be at revision 1. An update:
 
@@ -149,7 +164,9 @@ requires revision 1 on insert and exactly +1 on every update. The
   `instance_id` guards apply to a mirror write as before. The amendment
   changes the checksum of `0002`, so `migrate` refuses a database created
   from the earlier text with `VersionMismatch(2)`; such a database is
-  recreated, not migrated.
+  recreated, not migrated. A later comment-only amendment of the same
+  trigger (the nullable `json` exception above, under the same pre-beta
+  rule) changes the checksum again, with the same effect.
 
 - **Principal names** (amended in place on 2026-11-24 under the pre-beta
   exception, "Conventions"). `principal_tenant_id_kind_name_key`,
@@ -245,14 +262,19 @@ The database does not enforce these rules; the service must:
 
 - generate every ID and `Tenant.secret_namespace` (T10.2), and resolve
   secret references only within the owning tenant's namespace (IR-034);
-- insert the single `instance_security_policy` row at bootstrap (the schema
-  allows at most one, not exactly one);
+- insert the single `instance_security_policy` row at bootstrap or at the
+  server's start, whichever comes first, and have bootstrap adopt a row the
+  start inserted (the schema allows at most one, not exactly one);
 - keep `single_actor_mode` and the audit sink fields read-only online, so
   only the startup mirror of deployment configuration writes them (IR-053),
   and set `audit_sink_validated_at` only from a validation of the current
   configuration; the mirror writes only those columns, only when one
   differs, and keeps the revision ("Policy revision"), and never writes
-  unchanged values with a bump;
+  unchanged values with a bump. The server's mirror
+  (`persistence::registry::mirror`) writes the digest, clearing the time
+  when the digest changes; the forwarder then records its validation
+  result with a compare-and-set on the digest, so a result for a digest
+  the row no longer holds writes nothing;
 - require the second approver for the `widening_second_approver` toggle and
   for adding or re-enabling egress entries (IR-052, IR-054);
 - check the expected revision of every write (compare and set), except a
@@ -2682,8 +2704,10 @@ proposal's picks are listed there under "D6b as implemented".
   `idle_in_transaction_session_timeout`, and every acquire and advance
   compares the forwarder's configuration digest with the policy row's
   `audit_sink_config_digest` and the cursor's `config_digest` in its
-  `WHERE` (`skyoauth_service::audit_sink`, "Digest gating"). Until S8's
-  mirror writes the policy row's digest, nothing is acquired or forwarded.
+  `WHERE` (`skyoauth_service::audit_sink`, "Digest gating"). S8's mirror
+  writes the policy row's digest at every start; while it is `NULL` (no
+  row yet, or the last start mirrored no sink), nothing is acquired or
+  forwarded.
 - **Locks on existing tables.** None. Checked with `pg_locks` in a
   transaction that applies `0012` to a `0011` database (PostgreSQL 16.15):
   the only relations locked are `audit_sink_cursor` and its primary key
@@ -3568,14 +3592,15 @@ surface. No migration is added.
 
 Follow-ups for the registry surface:
 
-- The startup path (IR-053) must write a lowercase hyphenated UUIDv7 as
-  the policy row's `instance_id`: the column checks only its length, and a
-  stored ID that no valid request can equal makes bootstrap impossible
-  (`InstanceIdMismatch` for good, failing closed). Until its mirror
-  exists, a policy row bootstrap inserts keeps the column defaults
-  (`single_actor_mode` false). A startup insert that races a bootstrap on
-  an empty database and commits first is now adopted by that bootstrap
-  (or is a mismatch), not a false `AlreadyClosed`.
+- Done (S8): the startup path (IR-053) writes a lowercase hyphenated
+  UUIDv7 as the policy row's `instance_id` (`mirror::sync`, with the
+  generator in `bootstrap.rs`): the column checks only its length, and a
+  stored ID that no valid request can equal would make bootstrap
+  impossible (`InstanceIdMismatch` for good, failing closed). Since the
+  server's start runs before any bootstrap can, the row bootstrap finds
+  is the start's, which it adopts; a row bootstrap inserts itself (no
+  server has started on the database) keeps the column defaults until the
+  next start mirrors the configuration.
 
 - Parent-scoped lookups and lists, needed by the admin API (T14.1, T14.2)
   and landing with its handlers: by `resource_server_id` for the

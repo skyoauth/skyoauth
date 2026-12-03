@@ -2223,6 +2223,12 @@ mod tests {
         .execute(&mut admin)
         .await
         .unwrap();
+        // Dropped by the end of the test, or, when an assertion fails
+        // before it, by the guard.
+        let mut guard = DropOnFailure {
+            admin_url: admin_url.clone(),
+            name: name.clone(),
+        };
         let options = PgConnectOptions::from_str(&admin_url)
             .unwrap()
             .database(&name);
@@ -2265,7 +2271,56 @@ mod tests {
             .execute(&mut admin)
             .await
             .unwrap();
+        guard.name.clear();
         admin.close().await.unwrap();
+    }
+
+    /// Drops the test database `name` when dropped with a name, as after a
+    /// failed assertion: on a thread of its own with a runtime of its own,
+    /// since `Drop` cannot wait, and printing a failure to standard error
+    /// instead of panicking, which would abort a test already unwinding
+    /// (as the audit sink forwarder's test databases do).
+    struct DropOnFailure {
+        admin_url: String,
+        name: String,
+    }
+
+    impl Drop for DropOnFailure {
+        fn drop(&mut self) {
+            use sqlx::AssertSqlSafe;
+
+            if self.name.is_empty() {
+                return;
+            }
+            let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+            let cleanup = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime.block_on(async {
+                    let mut admin = PgConnection::connect(&admin_url)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    // The name is digits, letters and underscores.
+                    sqlx::raw_sql(AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                    )))
+                    .execute(&mut admin)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    let _ = admin.close().await;
+                    Ok::<(), String>(())
+                })
+            });
+            match cleanup.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("test database {} was not dropped: {error}", self.name);
+                }
+                Err(_) => eprintln!("test database {} was not dropped", self.name),
+            }
+        }
     }
 
     #[test]

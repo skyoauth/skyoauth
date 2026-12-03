@@ -1,6 +1,8 @@
-//! Validated database configuration.
+//! Validated database configuration, and the deployment's
+//! `single_actor_mode` ([`SINGLE_ACTOR_MODE_VAR`]), which the server
+//! mirrors into the policy row at start.
 
-use std::{fmt, net::IpAddr, ops::RangeInclusive, str::FromStr, time::Duration};
+use std::{ffi::OsString, fmt, net::IpAddr, ops::RangeInclusive, str::FromStr, time::Duration};
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 
@@ -20,6 +22,14 @@ pub const MAX_CONNECTIONS_VAR: &str = "SKYOAUTH_DATABASE_MAX_CONNECTIONS";
 /// Environment variable holding the connection acquire timeout in seconds
 /// (default 10).
 pub const ACQUIRE_TIMEOUT_VAR: &str = "SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS";
+/// Environment variable holding the deployment's `single_actor_mode`
+/// (identity-registry IR-053): exactly `true` or `false`; unset or empty is
+/// `false`. A security-posture switch: `true` lets one actor who holds
+/// `security_admin` apply a gated write at once, with no second approver.
+/// The server reads it at start ([`single_actor_mode_from_env`]) and
+/// mirrors it into the instance security policy row; it is never written
+/// online (`docs/proposals/mirror-revision-rule.md`).
+pub const SINGLE_ACTOR_MODE_VAR: &str = "SKYOAUTH_SINGLE_ACTOR_MODE";
 
 const MAX_CONNECTIONS: RangeInclusive<u32> = 1..=100;
 const ACQUIRE_TIMEOUT_SECS: RangeInclusive<u32> = 1..=300;
@@ -172,6 +182,9 @@ pub enum ConfigError {
         var: &'static str,
         bounds: RangeInclusive<u32>,
     },
+    /// A boolean setting is neither `true` nor `false`. The value is not
+    /// kept.
+    NotBoolean(&'static str),
     /// [`MIGRATE_URL_VAR`] is set but [`RUNTIME_ROLE_VAR`] is unset or empty.
     RuntimeRoleMissing,
     /// `PGHOSTADDR` is set while both [`MIGRATE_URL_VAR`] and
@@ -210,6 +223,7 @@ impl fmt::Display for ConfigError {
                 "{var} sets a user or database name containing '?', which \
                  is not supported (separate query parameters with '&')"
             ),
+            Self::NotBoolean(var) => write!(f, "{var} must be true or false (lowercase)"),
             Self::RuntimeRoleMissing => write!(
                 f,
                 "{RUNTIME_ROLE_VAR} is not set; it is required, with no default, \
@@ -669,9 +683,96 @@ fn out_of_range(var: &'static str, bounds: RangeInclusive<u32>) -> ConfigError {
     ConfigError::OutOfRange { var, bounds }
 }
 
+/// Reads [`SINGLE_ACTOR_MODE_VAR`] from the process environment (see
+/// [`single_actor_mode_from_lookup`]).
+///
+/// # Errors
+///
+/// [`ConfigError::NotBoolean`] for any value but `true`, `false` or empty;
+/// the server then refuses to start.
+pub fn single_actor_mode_from_env() -> Result<bool, ConfigError> {
+    single_actor_mode_from_lookup(|var| std::env::var_os(var))
+}
+
+/// Reads [`SINGLE_ACTOR_MODE_VAR`] through `lookup`: `true` or `false`,
+/// exactly, in lowercase; unset or empty is `false`, as every other
+/// variable of the service treats an empty value as unset. Anything else,
+/// another spelling or a value that is not UTF-8 included, is an error
+/// that names the variable and never repeats the value.
+///
+/// # Errors
+///
+/// [`ConfigError::NotBoolean`].
+pub fn single_actor_mode_from_lookup(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<bool, ConfigError> {
+    match lookup(SINGLE_ACTOR_MODE_VAR) {
+        None => Ok(false),
+        Some(value) if value.is_empty() || value == "false" => Ok(false),
+        Some(value) if value == "true" => Ok(true),
+        Some(_) => Err(ConfigError::NotBoolean(SINGLE_ACTOR_MODE_VAR)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SKYOAUTH_SINGLE_ACTOR_MODE`: exactly `true` or `false`; unset or
+    /// empty is `false`; anything else is refused, naming the variable and
+    /// never the value.
+    #[test]
+    fn single_actor_mode_is_exactly_true_or_false() {
+        let read = |value: Option<&str>| {
+            single_actor_mode_from_lookup(|var| {
+                assert_eq!(var, SINGLE_ACTOR_MODE_VAR);
+                value.map(OsString::from)
+            })
+        };
+        assert_eq!(SINGLE_ACTOR_MODE_VAR, "SKYOAUTH_SINGLE_ACTOR_MODE");
+        assert_eq!(read(None), Ok(false));
+        assert_eq!(read(Some("")), Ok(false));
+        assert_eq!(read(Some("false")), Ok(false));
+        assert_eq!(read(Some("true")), Ok(true));
+        for value in [
+            "TRUE",
+            "True",
+            "FALSE",
+            "1",
+            "0",
+            "yes",
+            "on",
+            " true",
+            "true ",
+            "true\n",
+            "t",
+            "sam-value-5e1b",
+        ] {
+            let err = read(Some(value)).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NotBoolean(SINGLE_ACTOR_MODE_VAR),
+                "{value:?}"
+            );
+            let text = err.to_string();
+            assert_eq!(
+                text,
+                "SKYOAUTH_SINGLE_ACTOR_MODE must be true or false (lowercase)"
+            );
+            assert_eq!(
+                format!("{err:?}"),
+                "NotBoolean(\"SKYOAUTH_SINGLE_ACTOR_MODE\")"
+            );
+        }
+        // A value that is not UTF-8 is refused too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let err = single_actor_mode_from_lookup(|_| Some(OsString::from_vec(vec![0x74, 0xff])))
+                .unwrap_err();
+            assert_eq!(err, ConfigError::NotBoolean(SINGLE_ACTOR_MODE_VAR));
+        }
+    }
 
     const SECRET: &str = "s3cr3t-pw";
 

@@ -17,8 +17,8 @@
 //!   event, `recovery_state.create`, with the `instance_id` as `object_id`,
 //!   also when it inserts the policy row (provisional lead pick,
 //!   2026-11-21; identity-registry section 5.2).
-//!   `instance_security_policy.create` stays in the table for a later
-//!   startup path that creates the policy row. A recovery key rotation
+//!   `instance_security_policy.create` is the server's startup mirror's,
+//!   when it creates the policy row (S8). A recovery key rotation
 //!   (OQ-TM-8) is `recovery_state.rotate_key`. The break-glass operator
 //!   restoration (T13.5) writes two events in one savepoint (lead ruling,
 //!   2026-11-21, provisional): `admin_identity.restore`, which also records

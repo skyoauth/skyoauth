@@ -20,9 +20,9 @@
 //!
 //! # Digest gating
 //!
-//! The forwarder forwards nothing until S8's mirror writes the policy row's
-//! `audit_sink_config_digest`, and then only while that digest is its own
-//! and the cursor was never advanced under another one: the acquire's
+//! The forwarder forwards nothing unless the policy row's
+//! `audit_sink_config_digest`, which the server's start writes (S8), is its
+//! own, and the cursor was never advanced under another one: the acquire's
 //! `WHERE` holds both predicates, so a replica with another digest never
 //! takes the lease and cannot starve one that matches. A cursor advanced
 //! under another digest means the sink changed; the forwarder refuses and
@@ -87,9 +87,15 @@ use super::{
     config::{SinkConfig, SinkConfigError},
     cursor::{self, Acked, Bound, Holder, Lease, StoreError, Timeouts},
     frame::{self, FrameError, hex},
+    task::MirroredDigest,
     validate::{self, StepKind},
 };
-use crate::persistence::registry::{AuditEvent, first_oversized_event, read_events_after};
+use crate::ids::RandomIds;
+use crate::persistence::registry::{
+    AuditEvent, first_oversized_event,
+    mirror::{self, MirrorError, Recorded, Validation},
+    read_events_after,
+};
 
 /// How often a standing condition is logged again: the forwarder's
 /// standing alerts and the outage head, and the
@@ -265,8 +271,8 @@ pub enum Cycle {
     CaughtUp,
     /// Another forwarder with this digest holds the lease.
     Busy,
-    /// The policy row holds no sink digest: S8's mirror has not written
-    /// one. Nothing is forwarded.
+    /// The policy row holds no sink digest: the last start mirrored no
+    /// sink. Nothing is forwarded.
     NotMirrored,
     /// The policy row's digest is not this forwarder's: refused.
     DigestMismatch,
@@ -308,6 +314,15 @@ enum Standing {
     Stalled(i64, FrameError),
 }
 
+/// A validation result kept for the policy row: its failed writes in a
+/// row, and when it is next written.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    validation: Validation,
+    failures: u32,
+    due: Instant,
+}
+
 /// The audit sink forwarder (see the module docs).
 pub struct Forwarder {
     pool: PgPool,
@@ -321,6 +336,16 @@ pub struct Forwarder {
     /// When the outage's head line was last logged; `None` outside an
     /// outage.
     outage_logged: Option<Instant>,
+    /// Whether, and how, [`validate_then_run`](Self::validate_then_run)
+    /// records its validations in the policy row (S8): what the startup
+    /// mirror did with this sink's digest. `None` records nothing.
+    recording: Option<MirroredDigest>,
+    /// The validation result not yet written to the policy row, kept until
+    /// its write ends (see [`validate_then_run`](Self::validate_then_run)).
+    kept: Option<Kept>,
+    /// Test only: fails record writes on demand and counts them.
+    #[cfg(test)]
+    record_faults: tests::RecordFaults,
 }
 
 impl fmt::Debug for Forwarder {
@@ -389,7 +414,23 @@ impl Forwarder {
             status: watch::Sender::new(SinkStatus::configured(validated)),
             standing: None,
             outage_logged: None,
+            recording: None,
+            kept: None,
+            #[cfg(test)]
+            record_faults: tests::RecordFaults::default(),
         })
+    }
+
+    /// This forwarder, recording its validations in the policy row's
+    /// `audit_sink_validated_at` under its digest (O4 of
+    /// `docs/proposals/mirror-revision-rule.md`): a pass writes the
+    /// validation time where none is stored; the first failure clears a
+    /// stored time when `mirrored` is [`MirroredDigest::Unchanged`] (a
+    /// changed digest went in with no time). The server's
+    /// [`SinkTask`](super::SinkTask) sets it.
+    pub(super) fn recording(mut self, mirrored: MirroredDigest) -> Self {
+        self.recording = Some(mirrored);
+        self
     }
 
     /// A receiver of the forwarder's [`SinkStatus`], updated after every
@@ -408,11 +449,20 @@ impl Forwarder {
     /// idle forwarder sleeps 2 seconds between cycles; one that has more to
     /// send starts the next cycle at once; after a failure it backs off
     /// exponentially, 1 to 60 seconds, jittered. A cycle in progress when
-    /// `shutdown` completes is dropped: its connection closes, the cursor
-    /// does not move and the next holder sends the batch again.
+    /// `shutdown` completes is dropped: its connection closes and, unless
+    /// the cursor's advance had already committed, the cursor does not
+    /// move and the next holder sends the batch again. Before each cycle it
+    /// writes a kept validation result that is due: one whose record failed
+    /// after the startup validation, written again after a backoff until it
+    /// is written or the row holds another digest.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
+            // A validation result whose write failed, when due.
+            tokio::select! {
+                () = &mut shutdown => break,
+                () = self.record_kept() => {}
+            }
             let cycle = tokio::select! {
                 () = &mut shutdown => break,
                 cycle = self.run_once() => cycle,
@@ -453,7 +503,20 @@ impl Forwarder {
     /// [`SinkStatus::validated`], resets the failure count and starts
     /// forwarding. A shutdown during a validation drops it; no lease is
     /// held then.
-    pub(super) async fn validate_then_run(self, shutdown: impl Future<Output = ()>) {
+    ///
+    /// A forwarder set [`recording`](Self::recording) also writes the
+    /// result to the policy row: the time of a pass, and the first failure
+    /// of a digest the mirror found unchanged as a cleared time (see
+    /// `mirror::record_validation`). The result is kept until its write
+    /// commits or finds another digest (or none) in the row: a failed
+    /// write is logged (`audit_sink.store_failed`, step
+    /// `record_validation`), does not stop the forwarder, and is tried
+    /// again after the forwarder's backoff for that many failed writes in
+    /// a row, between the validations that follow and then between the
+    /// forwarding cycles. A later result replaces a kept one (a pass after
+    /// an unwritten clear writes nothing over the stored time, which is
+    /// then right again). A shutdown drops a kept result.
+    pub(super) async fn validate_then_run(mut self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
             let validated = tokio::select! {
@@ -461,7 +524,16 @@ impl Forwarder {
                 validated = self.validate() => validated,
             };
             match validated {
-                Ok(_) => break,
+                Ok(at) => {
+                    if self.recording.is_some() {
+                        self.keep(Validation::Passed(at));
+                        tokio::select! {
+                            () = &mut shutdown => return,
+                            () = self.record_kept() => {}
+                        }
+                    }
+                    break;
+                }
                 Err(error) => {
                     self.status.send_modify(SinkStatus::failed);
                     let failures = self.status.borrow().consecutive_failures;
@@ -471,6 +543,13 @@ impl Forwarder {
                         consecutive_failures = failures,
                         "audit sink validation failed; nothing is forwarded until it passes"
                     );
+                    if failures == 1 && self.recording == Some(MirroredDigest::Unchanged) {
+                        self.keep(Validation::Failed);
+                    }
+                    tokio::select! {
+                        () = &mut shutdown => return,
+                        () = self.record_kept() => {}
+                    }
                     let pause = self.backoff();
                     tokio::select! {
                         () = &mut shutdown => return,
@@ -485,6 +564,83 @@ impl Forwarder {
         });
         tracing::info!("audit sink validated; forwarding");
         self.run(shutdown).await;
+    }
+
+    /// Keeps `validation` for the policy row, due at once, in place of a
+    /// result kept before.
+    fn keep(&mut self, validation: Validation) {
+        self.kept = Some(Kept {
+            validation,
+            failures: 0,
+            due: Instant::now(),
+        });
+    }
+
+    /// Writes the kept result if it is due ([`record`](Self::record)): once
+    /// the write ends, whatever it found, nothing is kept; a failed write
+    /// keeps it, due after the backoff for its failed writes in a row.
+    async fn record_kept(&mut self) {
+        let Some(kept) = self.kept else { return };
+        if Instant::now() < kept.due {
+            return;
+        }
+        if self.record(kept.validation).await {
+            self.kept = None;
+        } else {
+            let failures = kept.failures.saturating_add(1);
+            self.kept = Some(Kept {
+                failures,
+                due: Instant::now() + self.backoff_after(failures),
+                ..kept
+            });
+        }
+    }
+
+    /// Writes `validation` to the policy row under this forwarder's digest,
+    /// within the forwarder's statement timeout, and logs what it did.
+    /// False when the write failed, so it is to be tried again; true when
+    /// it ended, written or not (the row already says so, or holds another
+    /// digest, or none).
+    async fn record(&self, validation: Validation) -> bool {
+        match self.write_record(validation).await {
+            Ok(Recorded::Written) => {
+                tracing::info!("audit sink: the validation time is recorded in the policy row");
+            }
+            Ok(Recorded::Cleared) => tracing::warn!(
+                alert = "audit_sink.validation_cleared",
+                "audit sink: the validation failed, so the policy row's validation time is \
+                 cleared; the sink reads as not configured until a validation passes"
+            ),
+            Ok(Recorded::Unchanged | Recorded::OtherDigest) => {}
+            Err(error) => {
+                tracing::error!(
+                    alert = "audit_sink.store_failed",
+                    step = "record_validation",
+                    "audit sink: a database step failed: {error}; the validation result is \
+                     written again after a backoff"
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The write of [`record`](Self::record): `mirror::record_validation`
+    /// under this forwarder's digest.
+    async fn write_record(&self, validation: Validation) -> Result<Recorded, MirrorError> {
+        #[cfg(test)]
+        if let Some(injected) = self.record_faults.next() {
+            return Err(injected);
+        }
+        mirror::record_validation(
+            &self.pool,
+            &self.holder.digest,
+            validation,
+            &RandomIds::new(),
+            SystemTime::now(),
+            self.settings.timeouts.statement,
+        )
+        .await
     }
 
     /// One validation of the sink with this forwarder's client and
@@ -510,13 +666,18 @@ impl Forwarder {
 
     /// The backoff after the failures in a row the status counts.
     fn backoff(&self) -> Duration {
+        self.backoff_after(self.status.borrow().consecutive_failures)
+    }
+
+    /// The backoff after `failures` failures in a row.
+    fn backoff_after(&self, failures: u32) -> Duration {
         let mut random = [0u8; 8];
         // Without the random source, no jitter.
         let random = getrandom::fill(&mut random)
             .map(|()| u64::from_le_bytes(random))
             .unwrap_or(u64::MAX);
         backoff(
-            self.status.borrow().consecutive_failures,
+            failures,
             self.settings.backoff_min,
             self.settings.backoff_max,
             random,
@@ -866,7 +1027,14 @@ async fn deliver(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, str::FromStr, sync::Arc};
+    use std::{
+        collections::HashMap,
+        str::FromStr,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+    };
 
     use sqlx::{
         AssertSqlSafe, Connection, PgConnection,
@@ -887,6 +1055,44 @@ mod tests {
     };
 
     const SHORT: Duration = Duration::from_millis(500);
+
+    /// The test hook of a forwarder's record writes: while `fail` counts
+    /// down, a write fails as a pool timeout would, without touching the
+    /// database; `attempts` counts every write tried, and `times` holds
+    /// when. Its clones share the counters, so a test keeps one after the
+    /// forwarder moved into its task.
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct RecordFaults {
+        fail: Arc<AtomicU32>,
+        attempts: Arc<AtomicU32>,
+        times: Arc<std::sync::Mutex<Vec<Instant>>>,
+    }
+
+    impl RecordFaults {
+        /// Counts a write; the injected error while `fail` counts down.
+        pub(super) fn next(&self) -> Option<MirrorError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.times.lock().unwrap().push(Instant::now());
+            self.fail
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .ok()
+                .map(|_| MirrorError::from(sqlx::Error::PoolTimedOut))
+        }
+
+        fn fail_next(&self, writes: u32) {
+            self.fail.store(writes, Ordering::SeqCst);
+        }
+
+        fn attempts(&self) -> u32 {
+            self.attempts.load(Ordering::SeqCst)
+        }
+
+        /// The time between each write tried and the next.
+        fn gaps(&self) -> Vec<Duration> {
+            let times = self.times.lock().unwrap();
+            times.windows(2).map(|pair| pair[1] - pair[0]).collect()
+        }
+    }
 
     /// A sink configuration for `address`, trusting the fixture's
     /// `server_ca`, the server name defaulting to the IP literal.
@@ -1112,7 +1318,7 @@ mod tests {
     }
 
     /// The instance policy row with `digest` as its sink digest, as S8's
-    /// mirror will write it (seeded by SQL; D6b's tests): a changed digest
+    /// mirror writes it (seeded by SQL in these unit tests): a changed digest
     /// keeps the revision, and an unchanged one writes nothing
     /// (`docs/proposals/mirror-revision-rule.md`).
     async fn policy(pool: &PgPool, digest: Option<[u8; 32]>) {
@@ -2303,6 +2509,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .clone();
+        let failed_at = Instant::now();
         assert!(failed.configured && !failed.validated, "{failed:?}");
         // Within the backoff: nothing acquired, nothing sent.
         let row = cursor_row(pool).await;
@@ -2313,6 +2520,23 @@ mod tests {
                 "alert=\"audit_sink.validate_failed\" step=\"handshake\" consecutive_failures=1"
             ),
             "{logs}"
+        );
+        // The next validation waits for the backoff after one failure,
+        // exactly 1 second (`backoff(1, ..)` is its minimum): the second
+        // validation, against a clean sink, passes within milliseconds of
+        // its start.
+        let validated = tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.validated),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        let waited = failed_at.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900) && waited < Duration::from_secs(5),
+            "{waited:?}: {validated:?}"
         );
         let forwarded = tokio::time::timeout(
             Duration::from_secs(10),
@@ -2343,6 +2567,190 @@ mod tests {
         db.drop().await;
     }
 
+    /// [`quick`], with the idle poll and the backoff in tenths of a second,
+    /// so a test sees many loops.
+    fn fast() -> Settings {
+        Settings {
+            poll: Duration::from_millis(100),
+            backoff_min: Duration::from_millis(100),
+            backoff_max: Duration::from_millis(400),
+            ..quick()
+        }
+    }
+
+    /// Whether the policy row holds a validation time.
+    async fn validated(pool: &PgPool) -> bool {
+        sqlx::query_scalar(
+            "SELECT audit_sink_validated_at IS NOT NULL FROM instance_security_policy",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Polls `check` until it holds, for at most 15 seconds.
+    async fn until<F: Future<Output = bool>>(mut check: impl FnMut() -> F) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !check().await {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("not within 15 seconds");
+    }
+
+    /// The `record_validation` failures in `logs`.
+    fn record_failures(logs: &str) -> usize {
+        logs.lines()
+            .filter(|line| {
+                line.contains("alert=\"audit_sink.store_failed\"")
+                    && line.contains("step=\"record_validation\"")
+            })
+            .count()
+    }
+
+    /// A pass whose record fails is kept and written again after a
+    /// backoff, until it is written: here the first two writes fail, the
+    /// third writes the time, and no write follows while the forwarder
+    /// runs on. Each failure alerts; forwarding is not held up.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_passed_validation_whose_record_fails_is_written_again() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let acceptors =
+            Acceptors::start(&fixture, "server_localhost", vec![Behaviour::Clean]).await;
+        let forwarder = unvalidated(pool, &fixture, acceptors.address, fast())
+            .recording(MirroredDigest::Changed);
+        let faults = forwarder.record_faults.clone();
+        faults.fail_next(2);
+        policy(pool, Some(forwarder.holder.digest)).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = SinkTask::start(forwarder, async {
+            let _ = stopped.await;
+        });
+        let mut status = task.status();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.validated),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        until(|| validated(pool)).await;
+        assert_eq!(faults.attempts(), 3);
+        // Each write again waits for the backoff (at least its minimum,
+        // 100 ms here), not for the next loop.
+        let gaps = faults.gaps();
+        assert!(
+            gaps.iter().all(|gap| *gap >= Duration::from_millis(100)),
+            "{gaps:?}"
+        );
+        // The forwarder runs on (polls every 100 ms); nothing is written
+        // again.
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(faults.attempts(), 3);
+        stop.send(()).unwrap();
+        task.wait().await;
+        let logs = capture.logs();
+        assert_eq!(record_failures(&logs), 2, "{logs}");
+        assert_eq!(
+            logs.matches("the validation time is recorded in the policy row")
+                .count(),
+            1,
+            "{logs}"
+        );
+        assert!(logs.contains("audit sink validated; forwarding"), "{logs}");
+        db.drop().await;
+    }
+
+    /// The clear of a stored time after the first failed validation of an
+    /// unchanged digest is kept and written again when its write fails,
+    /// while the validation keeps failing: the time is cleared once, and
+    /// the later failures write nothing.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_failed_validation_whose_clear_fails_is_cleared_again() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        // Nothing listens there: every validation fails at the connect.
+        let forwarder = unvalidated(pool, &fixture, "127.0.0.1:9".parse().unwrap(), fast())
+            .recording(MirroredDigest::Unchanged);
+        let faults = forwarder.record_faults.clone();
+        faults.fail_next(1);
+        policy(pool, Some(forwarder.holder.digest)).await;
+        run(
+            pool,
+            "UPDATE instance_security_policy \
+             SET audit_sink_validated_at = now() - interval '1 minute'",
+        )
+        .await;
+        assert!(validated(pool).await);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = SinkTask::start(forwarder, async {
+            let _ = stopped.await;
+        });
+        until(|| async { !validated(pool).await }).await;
+        assert_eq!(faults.attempts(), 2);
+        let mut status = task.status();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.consecutive_failures >= 4),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(faults.attempts(), 2);
+        stop.send(()).unwrap();
+        task.wait().await;
+        let logs = capture.logs();
+        assert_eq!(record_failures(&logs), 1, "{logs}");
+        assert_eq!(
+            logs.matches("alert=\"audit_sink.validation_cleared\"")
+                .count(),
+            1,
+            "{logs}"
+        );
+        db.drop().await;
+    }
+
+    /// A kept result stops being written again once the row holds another
+    /// digest: the write after the failed one finds another digest, writes
+    /// nothing, and no write follows.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_kept_result_is_dropped_when_the_row_holds_another_digest() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let acceptors =
+            Acceptors::start(&fixture, "server_localhost", vec![Behaviour::Clean]).await;
+        let forwarder = unvalidated(pool, &fixture, acceptors.address, fast())
+            .recording(MirroredDigest::Changed);
+        let faults = forwarder.record_faults.clone();
+        faults.fail_next(1);
+        policy(pool, Some([0x77; 32])).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = SinkTask::start(forwarder, async {
+            let _ = stopped.await;
+        });
+        until(|| async { faults.attempts() == 2 }).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(faults.attempts(), 2);
+        assert!(!validated(pool).await);
+        stop.send(()).unwrap();
+        task.wait().await;
+        let logs = capture.logs();
+        assert_eq!(record_failures(&logs), 1, "{logs}");
+        assert!(logs.contains("audit_sink.digest_mismatch"), "{logs}");
+        db.drop().await;
+    }
+
     /// A stop signal while a validation waits on a sink that never
     /// answers ends the task at once, well before the validation's own
     /// deadline, with no lease to release.
@@ -2370,6 +2778,54 @@ mod tests {
         let status = status.borrow().clone();
         assert!(status.configured && !status.validated, "{status:?}");
         assert_eq!(status.consecutive_failures, 0);
+    }
+
+    /// A stop signal while `run` writes a kept result again (a retry: one
+    /// write of it failed already) ends `run` at once, well before the
+    /// write's own bound, and no write follows. The database here accepts
+    /// connections and never answers, so the retry's write waits for the
+    /// pool's acquire timeout (60 seconds), and the forwarder's backoff is
+    /// as long; only the release at shutdown is bounded short.
+    #[tokio::test]
+    async fn a_stop_during_a_retried_record_write_ends_run_at_once() {
+        let fixture = Fixture::load();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!(
+                "postgres://skyoauth@{}/unused",
+                silent.local_addr().unwrap()
+            ))
+            .unwrap();
+        let settings = Settings {
+            backoff_min: Duration::from_secs(60),
+            release: Duration::from_millis(200),
+            ..quick()
+        };
+        let mut forwarder = forwarder(&pool, &fixture, "127.0.0.1:9".parse().unwrap(), settings)
+            .recording(MirroredDigest::Changed);
+        forwarder.kept = Some(Kept {
+            validation: Validation::Passed(SystemTime::now()),
+            failures: 1,
+            due: Instant::now(),
+        });
+        let faults = forwarder.record_faults.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(forwarder.run(async {
+            let _ = stopped.await;
+        }));
+        until(|| async { faults.attempts() == 1 }).await;
+        sleep(Duration::from_millis(200)).await;
+        assert!(!run.is_finished());
+        stop.send(()).unwrap();
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("run returns at once")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(faults.attempts(), 1);
+        drop(silent);
     }
 
     /// A task that does not end within the bound is aborted, with an
