@@ -1087,3 +1087,48 @@ async fn registry_consumption_needs_only_insert() {
     assert_eq!(rows(&pool).await, expected);
     db.drop([pool]).await;
 }
+
+/// The registry consumes as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges, `INSERT` alone on `consumed_assertion`. A single
+/// proof and a set are consumed and then replays, on a pool; the role
+/// cannot read the table back (no `SELECT`, section 4).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn registry_consumption_runs_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let one = proof("ten_a", "src_a", 1, "dk_1");
+    let set = [
+        proof("ten_a", "src_a", 3, "dk_1"),
+        proof("ten_a", "src_a", 2, "dk_2"),
+    ];
+    for expected in [Consumption::Consumed, Consumption::Replay] {
+        assert_eq!(
+            registry::consume_assertion(&runtime, &one).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            registry::consume_assertion_set(&runtime, &set)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let err = sqlx::query("SELECT count(*) FROM consumed_assertion")
+        .execute(&runtime)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error()
+            .and_then(|err| err.code())
+            .as_deref(),
+        Some("42501"),
+        "{err:?}"
+    );
+    let mut expected = vec![stored(&one), stored(&set[1]), stored(&set[0])];
+    expected.sort();
+    assert_eq!(rows(&pool).await, expected);
+    db.drop([pool, runtime]).await;
+}

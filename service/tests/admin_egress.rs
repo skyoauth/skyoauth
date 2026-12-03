@@ -547,6 +547,31 @@ async fn every_egress_write_refuses_every_other_operator() {
 /// bootstrapped one included): the row with a generated ID (a create) or
 /// the next revision and the new status, and its instance event, last; the
 /// chain verifies.
+/// Every egress write applies as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. A grants file entry that lost the `UPDATE` columns a
+/// status write sets, or the `UPDATE` column the policy row's lock needs,
+/// fails it with SQLSTATE 42501. The chain then verifies as the runtime
+/// role too.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn every_egress_write_applies_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let ids = SequentialIds::with_seed(43);
+    for write in WRITES {
+        let count = event_count(&pool).await;
+        let done = run(&runtime, &ids, write, KEY_SEC)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?} as the runtime role: {err:?}"));
+        assert_eq!(event_count(&pool).await, count + 1, "{write:?}");
+        assert_eq!(done.event.action, write.action(), "{write:?}");
+    }
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn every_egress_write_applies_with_its_event() {

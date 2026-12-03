@@ -1029,6 +1029,154 @@ async fn every_write_applies_with_its_event() {
     db.drop([pool]).await;
 }
 
+/// Every write of the list above applies as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. A grants file entry that lost an `UPDATE` column a
+/// write sets (the review of PR 2a's J01 and J06), the `INSERT` or
+/// `DELETE` of a list table, or the `SELECT` a `RETURNING` reads fails it
+/// with SQLSTATE 42501. The chain then verifies as the runtime role too.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn every_write_applies_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    for write in WRITES {
+        let ids = SequentialIds::with_seed(300 + write as u64);
+        let count = event_count(&pool).await;
+        run(&runtime, &ids, (write, KEY_TRUST_A, "rt"), ACK)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?} as the runtime role: {err:?}"));
+        assert!(event_count(&pool).await > count, "{write:?}");
+    }
+    assert_eq!(grant(&pool, "grt_1").await.status, Status::Disabled);
+    assert!(matches!(
+        registry::get_service_grant(&pool, "ten_a", "grt_off").await,
+        Err(RegistryError::NotFound)
+    ));
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// Whether `err` is a refusal for a missing privilege (SQLSTATE 42501).
+fn denied(err: &AdminWriteError) -> bool {
+    matches!(
+        err,
+        AdminWriteError::Registry(RegistryError::Other(error))
+            if error.as_database_error().and_then(|e| e.code()).is_some_and(|code| code == "42501")
+    )
+}
+
+/// The columns of `table` that `role` holds `UPDATE` on, inherited and
+/// `PUBLIC` grants included, in column order.
+async fn update_columns(pool: &PgPool, role: &str, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_catalog.pg_attribute AS a \
+         WHERE a.attrelid = to_regclass($2) AND a.attnum > 0 AND NOT a.attisdropped \
+           AND pg_catalog.has_column_privilege($1, a.attrelid, a.attnum, 'UPDATE') \
+         ORDER BY a.attnum",
+    )
+    .bind(role)
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Runs `sql`, fixed test SQL with catalog names spliced in, on `pool`.
+async fn owner_sql(pool: &PgPool, sql: String) {
+    sqlx::raw_sql(AssertSqlSafe(sql.clone()))
+        .execute(pool)
+        .await
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+}
+
+/// The runtime role holds `UPDATE` on exactly the columns of
+/// `service_identity` and `service_grant` that their update writes set:
+/// with any one of its `UPDATE` columns revoked, the update write fails
+/// with SQLSTATE 42501 (the write sets every mutable column, `revision`
+/// included, as one compare-and-set). A grants file entry that gains a
+/// column no writer sets, such as `actor_principal_kind` on
+/// `service_grant` (the review of PR 2a's J04, which PR 2a's tests pass
+/// since they take their expectation from the grants file), leaves the
+/// write applying with that column revoked, and fails here. The other
+/// direction, a column the write sets but the role lacks, fails
+/// [`every_write_applies_as_the_runtime_role`].
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_runtime_role_updates_only_columns_a_writer_sets() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let group = db.runtime_role().await;
+    let ids = SequentialIds::with_seed(500);
+    for (table, write, expected) in [
+        (
+            "service_identity",
+            Write::UpdateIdentity,
+            &[
+                "name",
+                "max_scopes",
+                "max_resource_constraints",
+                "status",
+                "revision",
+            ][..],
+        ),
+        (
+            "service_grant",
+            Write::UpdateGrant,
+            &[
+                "name",
+                "scopes",
+                "default_scopes",
+                "resource_constraints",
+                "max_ttl",
+                "valid_until",
+                "status",
+                "activation_state",
+                "revision",
+            ][..],
+        ),
+    ] {
+        let columns = update_columns(&pool, &group, table).await;
+        assert!(!columns.is_empty(), "{table}");
+        let mut unneeded = Vec::new();
+        for column in &columns {
+            owner_sql(
+                &pool,
+                format!("REVOKE UPDATE ({column}) ON {table} FROM {group}"),
+            )
+            .await;
+            let result = run(&runtime, &ids, (write, KEY_TRUST_A, "ko"), ACK).await;
+            owner_sql(
+                &pool,
+                format!("GRANT UPDATE ({column}) ON {table} TO {group}"),
+            )
+            .await;
+            match result {
+                Err(err) if denied(&err) => {}
+                Ok(_) => unneeded.push(column.as_str()),
+                Err(err) => panic!("{table}.{column} revoked: {write:?}: {err:?}"),
+            }
+        }
+        assert!(
+            unneeded.is_empty(),
+            "the runtime role holds UPDATE on {table}.{unneeded:?}, which {write:?} does not set"
+        );
+        // Section 4's list, so a column the write sets but the grants file
+        // leaves out is named here too, not only by the write's 42501.
+        let mut sorted = columns.clone();
+        sorted.sort();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(sorted, expected, "{table}");
+        // Each write still applies with every column back.
+        run(&runtime, &ids, (write, KEY_TRUST_A, "back"), ACK)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+    }
+    db.drop([pool, runtime]).await;
+}
+
 /// `ten_a`'s `trust_admin` naming one of `ten_b`'s objects under `ten_a`
 /// gets the same `NotFound` as for an object that does not exist, writing
 /// nothing; under `ten_b` it is `Unauthorized`. `ten_b`'s objects are

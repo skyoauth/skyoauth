@@ -408,6 +408,34 @@ async fn bootstrap_on_an_empty_database_enrolls_closes_and_audits() {
 /// same `AlreadyClosed` and changes nothing; so is one on a new pool and
 /// connection, which is what a restart sees: the database is the only
 /// input that says bootstrap is closed.
+/// Bootstrap runs as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. It locks the policy row `FOR UPDATE`, inserts the
+/// policy, recovery state, operator, credential, binding and the first
+/// event and advances the chain head; a second bootstrap is closed. A
+/// grants file entry that lost an `INSERT`, or every `UPDATE` column of
+/// `instance_security_policy` (which the lock needs), fails it with
+/// SQLSTATE 42501. The chain then verifies as the runtime role too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn bootstrap_runs_as_the_runtime_role() {
+    let (mut db, pool) = migrated().await;
+    let runtime = db.runtime_pool().await;
+    bootstrap_on(&runtime, &request(INSTANCE))
+        .await
+        .unwrap_or_else(|err| panic!("bootstrap as the runtime role: {err:?}"));
+    assert_closed(bootstrap_on(&runtime, &other_request()).await);
+    let mut connection = runtime.acquire().await.unwrap();
+    let verdict = verify_audit_chain(&mut connection).await.unwrap();
+    assert!(
+        matches!(verdict, ChainVerdict::Intact { .. }),
+        "{verdict:?}"
+    );
+    drop(connection);
+    db.drop([pool, runtime]).await;
+}
+
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_second_bootstrap_after_commit_is_already_closed_and_changes_nothing() {

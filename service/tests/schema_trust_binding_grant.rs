@@ -13,7 +13,9 @@ mod common;
 
 use common::TestDb;
 use skyoauth_service::persistence::{self, PgPool};
-use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
+use sqlx::{
+    AssertSqlSafe, Connection, Executor, PgConnection, Postgres, postgres::PgConnectOptions,
+};
 use std::time::Duration;
 
 /// Two tenants with workload, service and human principals; an audience
@@ -2252,8 +2254,28 @@ async fn grant_binding_check_ignores_the_callers_search_path() {
     .execute(&pool)
     .await
     .unwrap();
+    grant_binding_shadow(&pool, &connect).await;
+    db.drop([pool]).await;
+}
 
-    let mut writer = PgConnection::connect_with(&connect).await.unwrap();
+/// The same attempts as [`grant_binding_check_ignores_the_callers_search_path`],
+/// made by the runtime role of `docs/proposals/runtime-role-split.md`
+/// (PR 2b), which holds only the grants file's privileges: it may create
+/// temporary tables and holds `DELETE` on `service_grant_binding` and the
+/// `UPDATE` columns of `service_grant` that the check's row lock needs.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn grant_binding_check_ignores_the_runtime_roles_search_path() {
+    let (mut db, pool) = seeded().await;
+    let (_, connect) = db.runtime_login().await;
+    grant_binding_shadow(&pool, &connect).await;
+    db.drop([pool]).await;
+}
+
+/// Tries to satisfy the binding-set check with temporary tables as the
+/// login of `connect`, then deletes with an empty search_path.
+async fn grant_binding_shadow(pool: &PgPool, connect: &PgConnectOptions) {
+    let mut writer = PgConnection::connect_with(connect).await.unwrap();
     run(
         &mut writer,
         "CREATE TEMP TABLE service_grant_binding (grant_id text);
@@ -2268,7 +2290,7 @@ async fn grant_binding_check_ignores_the_callers_search_path() {
     .await;
     writer.close().await.unwrap();
 
-    let mut writer = PgConnection::connect_with(&connect).await.unwrap();
+    let mut writer = PgConnection::connect_with(connect).await.unwrap();
     run(
         &mut writer,
         "SET search_path = '';
@@ -2282,7 +2304,7 @@ async fn grant_binding_check_ignores_the_callers_search_path() {
     .await;
     writer.close().await.unwrap();
     let left = rows(
-        &pool,
+        pool,
         "SELECT grant_id, binding_id FROM service_grant_binding WHERE grant_id IN ('grt_1', 'grt_2') ORDER BY 1, 2",
     )
     .await;
@@ -2293,7 +2315,6 @@ async fn grant_binding_check_ignores_the_callers_search_path() {
             ("grt_2".to_string(), "bnd_1".to_string())
         ]
     );
-    db.drop([pool]).await;
 }
 
 /// A schema name with `$$`, upper case and a space must not break the

@@ -17,6 +17,18 @@
 //! `service-nextest` CI job does) or `cargo test -- --include-ignored`. An
 //! ignored test that is run without the variable fails loudly instead of
 //! passing vacuously.
+//!
+//! The runtime role (`docs/proposals/runtime-role-split.md`, R1 and
+//! section 4; PR 2b of its rollout) is one per test database:
+//! [`TestDb::runtime_role`] creates `<database>_runtime`, `NOLOGIN`, applies
+//! the grants file (`service/src/persistence/runtime_privileges.sql`) to it
+//! in the test's database with `persistence::check_runtime_role` and
+//! `persistence::apply_runtime_privileges`, as `migrate` does with the
+//! migrate URL set, and drops it after the database, so it never holds
+//! privileges in another database of the cluster, which R8 refuses.
+//! [`TestDb::runtime_pool`] connects as a fresh login role that inherits
+//! it. A test asks for it after migrating. Those tests need `CREATEROLE`
+//! (README.md). `tests/src/pg.rs` does the same in its copies.
 
 use std::{
     collections::hash_map::RandomState,
@@ -205,6 +217,91 @@ impl TestDb {
             });
         self.roles.push(role.clone());
         role
+    }
+
+    /// The runtime role of this test's database, `<database>_runtime`:
+    /// created `NOLOGIN` with no other attribute on the first call and
+    /// dropped after the database, with the grants file applied to it in
+    /// this database on every call (the grants step converges), by
+    /// `persistence::check_runtime_role` and
+    /// `persistence::apply_runtime_privileges` as `migrate` applies it with
+    /// the migrate URL set. It holds privileges in this database only.
+    ///
+    /// # Panics
+    ///
+    /// When the database is not fully migrated (the grants step refuses a
+    /// table it does not classify, or an entry naming no table), or the
+    /// role of `SKYOAUTH_IT_DATABASE_URL` may not create roles.
+    #[allow(dead_code, reason = "not every test binary uses the runtime role")]
+    pub async fn runtime_role(&mut self) -> String {
+        // Digits and underscores, as the database's name.
+        let role = format!("{}_runtime", self.name);
+        if !self.roles.contains(&role) {
+            let mut admin = PgConnection::connect(&self.admin_url).await.unwrap();
+            sqlx::raw_sql(AssertSqlSafe(format!("CREATE ROLE {role} NOLOGIN")))
+                .execute(&mut admin)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "CREATE ROLE {role} NOLOGIN failed: {err}; the runtime role needs \
+                         the role of {IT_DATABASE_URL_VAR} to have CREATEROLE (or be a superuser)"
+                    )
+                });
+            self.roles.push(role.clone());
+            let _ = admin.close().await;
+        }
+        let owner = self.pool().await;
+        persistence::check_runtime_role(&owner, &role)
+            .await
+            .unwrap_or_else(|err| panic!("the harness's runtime role {role}: {err}"));
+        persistence::apply_runtime_privileges(&owner, &role)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "the grants step for {role} failed: {err}; the runtime role \
+                     needs a fully migrated database"
+                )
+            });
+        owner.close().await;
+        role
+    }
+
+    /// Creates a login role (as [`TestDb::create_login_role`]) that is an
+    /// inheriting member of [`TestDb::runtime_role`], as the server's login
+    /// is (R1), and returns its name and options to connect to this test's
+    /// database as it. It is dropped with the database.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDb::runtime_role`] and [`TestDb::create_login_role`].
+    #[allow(dead_code, reason = "not every test binary uses the runtime role")]
+    pub async fn runtime_login(&mut self) -> (String, PgConnectOptions) {
+        let group = self.runtime_role().await;
+        let (login, connect) = self.create_login_role().await;
+        let mut admin = PgConnection::connect(&self.admin_url).await.unwrap();
+        // Both names are generated: digits, hex and underscores. Without
+        // WITH INHERIT, which PostgreSQL 15 lacks: the membership then
+        // follows the login's INHERIT attribute, which it has by default.
+        sqlx::raw_sql(AssertSqlSafe(format!("GRANT {group} TO {login}")))
+            .execute(&mut admin)
+            .await
+            .unwrap_or_else(|err| panic!("GRANT {group} TO {login} failed: {err}"));
+        let _ = admin.close().await;
+        (login, connect)
+    }
+
+    /// A pool of 4 connections for this test's database as a fresh
+    /// [`TestDb::runtime_login`]: the runtime role of section 4, as the
+    /// server will connect. Call it after migrating.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestDb::runtime_login`].
+    #[allow(dead_code, reason = "not every test binary uses the runtime role")]
+    pub async fn runtime_pool(&mut self) -> PgPool {
+        let (_, connect) = self.runtime_login().await;
+        let config = DatabaseConfig::new(connect, None, 4, Duration::from_secs(10)).unwrap();
+        persistence::connect(&config).await.unwrap()
     }
 
     /// One statement each: `DROP DATABASE` cannot run in the implicit
