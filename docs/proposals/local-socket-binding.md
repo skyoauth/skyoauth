@@ -1,17 +1,23 @@
 # Proposal: serving the deployment-local socket (the binding slice)
 
-Status: Proposal, for the lead's review. It changes no code and no
-contract. It is "the binding slice" that the
+Status: Proposal, reviewed by the lead on 2026-12-03: Q1 to Q7 are decided
+(see [Questions](#questions)) and the rulings of that review are applied
+here; pod access stays the user's open question. This PR changes no code
+and no contract: the contract text the slices need is proposed below, for
+their PRs, which may edit `docs/contracts/` on the lead's recommendation
+(Q7). It is "the binding slice" that the
 [online operator commands](operator-cli-online.md) leave out ("Not in D2",
 :364-365: "The binding subcommand and any service-side change: the
 service's socket path setting and its startup or subcommand path") and
-whose path their lead ruling 5 waits for (:483-484: "`--socket` required,
-no default, until the binding slice fixes a path"); the
+whose path their ruling 5 waits for (:483-484: "`--socket` required, no
+default, until the binding slice fixes a path"); the
 [demo walkthroughs](demo-walkthroughs.md) list "the binding subcommand" as
 what unblocks the served form of M1a-5 (:69, :244). Labels: **(pick)** a
 choice made here that a source does not fix; **(inferred)** a reading of
 the sources that no text states; **(not verified)** a claim not checked by
-running anything. Line numbers refer to `main` at `7a582cb`.
+running anything. Line numbers refer to `main` at `7a582cb`; a line marked
+**#261** refers to the unmerged S8 writer PR, read at its head
+`ea34b9e`, and no claim here depends on it unless so marked.
 
 ## Who decided what
 
@@ -28,11 +34,19 @@ running anything. Line numbers refer to `main` at `7a582cb`.
   `pods/exec` on the SkyOAuth namespace equals channel access); "Plan
   splits" (tasks :1030: `operator/` must not depend on
   `skyoauth-service`); D1 IDs (tasks :1022: the production generator
-  `RandomIds`, which "no served write path constructs yet"); the D2
-  rulings 4, 5, 7 and 8 ([online commands](operator-cli-online.md),
-  :481-497).
-- **Everything else is proposed here**, each choice marked; the ones that
-  most need a ruling are under [Open questions](#open-questions).
+  `RandomIds`, of which it says "no served write path constructs it yet",
+  true on `main`; section 1 says what #261 changes); the bootstrap
+  reconcile, lead rulings F4 and (b) of the
+  [status proposal](local-read-operation.md#rulings), which the Q7 slice
+  amends (section 6); and rulings 4, 5, 7 and 8 of the
+  [online commands](operator-cli-online.md#rulings) (:481-497).
+- **Lead decisions on this proposal** (2026-12-03): Q1 to Q7 (see
+  [Questions](#questions)), with the review's rulings: Q7 is its own
+  slice, ahead of slice 1, built service and operator together; both
+  listeners are bound before anything is served; `serve()` refuses a
+  socket directory with any group or other write bit; contract edits for
+  Q7 are authorised on the lead's recommendation.
+- **Everything else is proposed here**, each choice marked.
 
 ## 1. What exists and what is missing
 
@@ -81,20 +95,27 @@ running anything. Line numbers refer to `main` at `7a582cb`.
   `check_socket` (C3, `operator/src/local/path.rs`:333-405): the service's
   rules mirrored decision by decision, plus one stricter rule: the
   socket's own directory may have no group or other write bit at all,
-  sticky or not (`SharedDirectory`, :365-374). A deployment therefore
-  gives the socket a private directory, "owned by root or the service UID,
-  mode 0755 or narrower" (:371-372). The shared fixture
+  sticky or not (`SharedDirectory`, :365-374, :476-481). A deployment
+  therefore gives the socket a private directory, "owned by root or the
+  service UID, mode 0755 or narrower" (:371-372). The shared fixture
   `tests/conformance/fixtures/_wire/socket_path.v1.json` pins both sides
   (`path.rs`:17-21).
 - `AncestorTrust::ServiceOrRoot` and `RootOnly` (`path.rs`:72-93) and
-  `SocketExpectations::owner_uid` (:95-105).
+  `SocketExpectations::owner_uid` (:95-105); `RootOnly` trusts root alone
+  with every directory, the socket's own included (`trusts`, :110-114;
+  `check_directory`, :488-495).
 - The binary's socket flags (`operator/src/bin/skyoauth-operator/args.rs`
-  :769-799, help :98-106): `--socket PATH` required with no default,
-  `--service-uid UID` required, `--trust-ancestors
-  service-or-root|root-only` (default `service-or-root`), `--total-wait`
-  and `--idle-wait` (defaults 100 and 10, matching the transport's default
-  settings, `operator-cli-online.md`:123-134). `online.rs`:31-41 builds
-  the client from them.
+  :769-799, help :98-112): `--socket PATH` required with no default
+  (:771; the help says "(required, no default)", :101), `--service-uid
+  UID` required, `--trust-ancestors service-or-root|root-only` (default
+  `service-or-root`), `--total-wait` and `--idle-wait` (defaults 100 and
+  10, matching the transport's default settings,
+  `operator-cli-online.md`:123-134). `online.rs`:31-41 builds the client
+  from them.
+- **The bootstrap reconcile** (`operator/src/local/reconcile.rs`:94-149,
+  `BootstrapVerdict::of`): `RepeatBootstrap` only when `status` reports
+  `instance_id` `null` (:127-129); any reported instance without the
+  request's mTLS key enrolled is `DoesNotMatch`, "stop".
 
 ### What is missing
 
@@ -103,10 +124,25 @@ running anything. Line numbers refer to `main` at `7a582cb`.
   check, `service/tests/local_transport_private.rs`:1-11, keeps it so.
 - **No setting** for the socket path; `main.rs` reads only the database
   variables, `SKYOAUTH_ADDR` (:195) and the audit sink's (:160).
-- **No default** for `--socket` (`args.rs`:771, ruling 5).
-- **No served construction** of `RandomIds` (`service/src/ids.rs`:264-282;
-  tasks :1022) or of `SystemClock` for the transport
-  (`service/src/operation/mod.rs`:446 exists).
+- **No default** for `--socket` (`args.rs`:771, :101; ruling 5).
+- **No served construction** of `RandomIds` on `main`
+  (`service/src/ids.rs`:265-289; its module docs, :54-55: "It has no
+  production caller yet"; tasks :1022), nor of `SystemClock` for the
+  transport (`service/src/operation/mod.rs`:446 exists). **#261:**
+  `serve()` constructs `RandomIds` for the mirror's audit event IDs (its
+  `main.rs`:180) and the sink forwarder one for each validation record
+  (its `audit_sink/forward.rs`:542); the mirror's new `instance_id` is a
+  UUIDv7 drawn from `getrandom` directly (its
+  `persistence/registry/bootstrap.rs`:427-435, `new_instance_id`), not from
+  `RandomIds`; #261 rewrites the `ids.rs` sentence but leaves tasks :1022
+  as it is.
+- **`status` reads no policy row:** its `instance_id` is the recovery
+  state's, `null` before bootstrap (`mod.rs`:302; `READ_STATUS`,
+  `service/src/persistence/registry/recovery.rs`:700-737). Once S8 creates
+  the policy row, with its `instance_id`, at the first start (#261), the
+  operator has no way to learn the ID a bootstrap must name, and the
+  reconcile above reads a bootstrap that did not commit as
+  `does_not_match` (section 6, Q7).
 - **No test of the service process with its socket:** the round trips run
   `LocalTransport` in the test process (`tests/harness/
   local_client_round_trip.rs`:222-240), on the database owner's pool
@@ -116,12 +152,12 @@ running anything. Line numbers refer to `main` at `7a582cb`.
 
 ### Variable
 
-`SKYOAUTH_LOCAL_SOCKET` (pick), the absolute path of the socket. The
-name follows `SKYOAUTH_ADDR` (one variable for where the server listens)
-and the `SKYOAUTH_` prefix of the README table (`README.md`:69-75,
-:306-310).
+`SKYOAUTH_LOCAL_SOCKET` (Q4, decided by the lead), the absolute path of
+the socket. The name follows `SKYOAUTH_ADDR` (one variable for where the
+server listens) and the `SKYOAUTH_` prefix of the README table
+(`README.md`:69-75, :306-310).
 
-### Default: `/run/skyoauth/local.sock` (pick)
+### Default: `/run/skyoauth/local.sock` (Q3, decided by the lead)
 
 Scoped to the default path only: a deployment can name any other path,
 which is how whatever the user rules on pod access can be met without a
@@ -129,9 +165,9 @@ change here. The reasoning, option by option:
 
 | Location | Why or why not |
 | --- | --- |
-| `/run/skyoauth/` | `/run` is root's, 0755, on every current Linux (the FHS runtime directory), so the ancestors pass both sides' checks with either `--trust-ancestors`; a directory of the service's own under it can be the service UID's with mode 0700 or 0755, which the client accepts (`path.rs`:371-372). Under systemd, `RuntimeDirectory=skyoauth` creates it owned by the unit's user, mode 0755 by default (not verified); in an image, one layer creates it. Picked. |
+| `/run/skyoauth/` | `/run` is root's, 0755, on every current Linux (the FHS runtime directory), so it passes both sides' ancestor checks. A directory of the service's own under it, the service UID's with mode 0700 or 0755, passes the service and the client's default `--trust-ancestors service-or-root` (`path.rs`:371-372). It does **not** pass `--trust-ancestors root-only`, which refuses a socket directory the service UID owns (`path.rs`:110-114, :488-495): a service that is not root cannot bind in a directory only root may write, and one that others may write is refused by both sides, so `root-only` cannot reach the socket of a service that runs as a UID other than root (it fits a service that runs as root, UID 0). Picked. |
 | `$XDG_RUNTIME_DIR` | Per login session: a system service and a container usually have none, and the root shell that `pods/exec` gives has another one or none, so the client could not derive the same path. Rejected as the default; usable as a value for development. |
-| `/tmp` or another sticky directory | The service binds there but the client refuses it (`SharedDirectory`, `path.rs`:365-374), and any UID may create an entry at the name while it is vacant. Rejected. |
+| `/tmp` or another sticky directory | The transport alone would bind there, but the client refuses it (`SharedDirectory`, `path.rs`:365-374), and any UID may create an entry at the name while it is vacant. Rejected, and refused at start (section 3, "Bind failure"). |
 | A data directory | The service has none: its state is the database (no data directory variable in `README.md`:69-75). Rejected. |
 | `/var/run/...` | A link to `/run` on current distributions; the walk follows it (`mod.rs`:83-92), but the link adds a step for nothing. Rejected. |
 
@@ -143,9 +179,15 @@ change here. The reasoning, option by option:
 service never creates, chowns or chmods the socket's directory or one
 above it: making `/run/skyoauth` needs root, and a directory the service
 makes for itself would be a second rule beside the transport's. A missing
-directory refuses the start (below). Bare metal: the unit's
-`RuntimeDirectory=`, or `install -d -m 0700 -o <service user>
-/run/skyoauth`. Container: an image layer that creates it owned by the
+directory refuses the start (section 3). `/run` is a tmpfs, emptied at
+every boot (not verified for every distribution), so a directory made
+once by hand (`install -d -m 0700 -o <service user> /run/skyoauth`) is
+gone after a reboot. Bare metal under systemd: `RuntimeDirectory=skyoauth`
+with `RuntimeDirectoryMode=0700` creates it at each start of the unit,
+owned by the unit's `User=`, and removes it at the unit's stop (the
+default mode is 0755; not verified); without that, a `tmpfiles.d` entry
+such as `d /run/skyoauth 0700 skyoauth skyoauth -` recreates it at boot
+(not verified). Container: an image layer that creates it owned by the
 service UID, mode 0700 (see "Risks" for a read-only root file system).
 
 **Windows:** not supported, as for the whole transport (`lib.rs`:13-14);
@@ -153,21 +195,27 @@ see section 3, "Platforms".
 
 ### How it is read
 
-- Like the other variables, from the process environment, in `serve()`
-  only (`migrate` never reads it), after the start checks (section 3).
+- From the process environment, in `serve()` only (`migrate` never reads
+  it), **right after the signal handlers and before `open_runtime`**
+  (`main.rs`:109, :121-127; lead ruling), so a value refused by its form
+  stops the start before any database connection.
 - As a native path (`std::env::var_os`, as the audit sink reads its file
   variables, `service/src/audit_sink/config.rs`:242-243), so a path need
   not be Unicode (pick). Unset or empty is the default (pick, as the sink
   treats an empty value, `config.rs`:273).
-- **Refused at start**, naming the variable: a relative path (pick: the
-  client must give the same path from another working directory, the
-  `pods/exec` shell's, and the log line must name one place); a path the
-  transport refuses (`BindError`, its fixed text, which names no path).
+- **Refused before the database**, exit 1, naming the variable: a
+  relative path (pick: the client must give the same path from another
+  working directory, the `pods/exec` shell's, and the log line must name
+  one place); a path ending in `/` or `/.`, or over 107 bytes (the
+  transport's step 1, which the bind checks again).
+- **Refused at the bind** (section 3): a socket directory with a group or
+  other write bit, sticky or not; any `BindError` (its fixed text, which
+  names no path).
 - **No value echo of anything secret:** the path is not secret, so the
   INFO line before the bind names it (pick: as the `listening` line names
   the address, `main.rs`:197). Nothing else of the environment is logged.
-- **No "off" value** (pick): see section 3, "Bind failure".
-- **No other new setting** (pick): the transport keeps its default
+- **No "off" value** (Q2): see section 3, "Bind failure".
+- **No other new setting** (Q4): the transport keeps its default
   `Settings` (`mod.rs`:590-601) and the service UID is the process's
   effective UID (`LocalTransport::new(…, None)`). Making the timeouts
   configurable would let them drift from the client's defaults, which only
@@ -177,7 +225,7 @@ see section 3, "Platforms".
 
 ## 3. Where the socket is served
 
-### In `serve()`, not a subcommand (pick; Q1)
+### In `serve()`, not a subcommand (Q1, decided by the lead)
 
 | Option | Trust boundary and R8 | Cost |
 | --- | --- | --- |
@@ -185,41 +233,75 @@ see section 3, "Platforms".
 | (b) A subcommand, `skyoauth-service local-socket` | The same checks must run again in that process, and whoever starts it needs the runtime URL, a credential, in the `pods/exec` shell or the pod spec; a second process in the pod, with its own pool. | Two code paths to keep equal; a recovery that first has to start a server process. |
 | (c) Both | The union of the two. | Both costs, for no case that (a) does not cover. |
 
-Recommendation (a). The socket's exposure is the same either way: only
-the service UID and root reach it (`mod.rs`:499-518), and `pods/exec` is
+Decided: (a). The socket's exposure is the same either way: only the
+service UID and root reach it (`mod.rs`:499-518), and `pods/exec` is
 already channel access (OQ-TM-9). `USAGE` (`main.rs`:44-58) gains the
 variable; no subcommand is added.
 
-### Order in `serve()`
+### Order in `serve()` (Q1, as amended by the lead)
 
 Today: signal handlers (`main.rs`:109), the runtime URL, the pool and the
 start checks (:118-147), then the sink configuration and task (:160-184),
-then the HTTP listener (:186, :194-201). The S8 policy mirror is not in
-`serve()` yet: its proposal places it at startup, "before serving"
-([mirror proposal](mirror-revision-rule.md), O7), and the README says "the
-startup mirror (S8) will write" (`README.md`:383-384).
+then the HTTP listener, bound and served in one function (:186,
+:194-201). The S8 policy mirror is not in `serve()` on `main`; **#261**
+puts it after the checks and before the sink task (its `main.rs`:165-212),
+and binds the HTTP listener after it (its `main.rs`:250, :304-308).
 
-Proposed order (pick):
+Decided order: every listener is bound before anything is served, and
+nothing is served before the checks, the mirror and the sink task's start.
 
-1. signal handlers, pool, start checks (unchanged);
-2. **(S8, when it lands)** the policy mirror, committed;
-3. **read `SKYOAUTH_LOCAL_SOCKET` and bind the socket**
-   (`LocalTransport::new(pool.clone(), SystemClock, RandomIds, None)` then
-   `bind`), inside the same `select!` on the stop signal as the checks
-   (a stop signal while binding: drop the listener, which removes the
-   socket, close the pool, exit 0);
-4. the sink task (unchanged);
-5. spawn `LocalListener::serve` on the stop signal;
-6. the HTTP listener.
+1. signal handlers (unchanged);
+2. **read and validate `SKYOAUTH_LOCAL_SOCKET`** (section 2), before
+   `open_runtime`: a refusal exits 1 with no database connection; on a
+   platform without the transport, its refusal ("Platforms") comes here
+   too;
+3. the runtime URL, the pool and the start checks (unchanged);
+4. **bind the socket, not yet served:** the INFO line naming the path,
+   the socket directory's write bits (Q2), then
+   `LocalTransport::new(pool.clone(), Arc::new(SystemClock),
+   Arc::new(RandomIds::new()), None)` and `bind`, inside the same
+   `select!` on the stop signal as the checks (a stop while binding: drop
+   the listener, which removes the socket, close the pool, exit 0); a
+   refusal closes the pool and exits 1;
+5. **(S8, #261)** the policy mirror, committed; a refusal or a stop drops
+   the bound listener, which removes the socket, before the pool closes;
+6. the sink task (unchanged);
+7. **bind the HTTP listener** (`TcpListener::bind`, split out of `listen`);
+   a failure drops the stop sender (the sink task stops) and the bound
+   local listener (which removes the socket), waits for the sink task,
+   closes the pool and exits 1;
+8. **spawn `LocalListener::serve`** on the stop signal;
+9. `axum::serve` on the listener bound at step 7.
 
-So **the transport never serves before the checks**, and the S8 PR puts
-the mirror before step 3, with a test that a bootstrap through the socket
-sees the mirrored row. Binding before the HTTP listener keeps the start's
-rule that a refusal exits 1 "before the listener is bound" (`main.rs`
-:88-90). Until S8, a bootstrap inserts the policy row with its defaults
-and the mirror later writes the deployment's values: the case
-`bootstrap.rs` already describes (`service/src/persistence/registry/
-bootstrap.rs`:131-138).
+So the transport never serves before the checks or the mirror, and a
+socket refusal (`InUse`, an unsafe directory) stops the start before the
+mirror writes the row or its audit event: the reason the socket is bound
+before the mirror. The start's rule that a refusal exits 1 "before the
+listener is bound" (`main.rs`:88-90) then holds for every refusal up to
+step 6, and its text becomes "before anything is served". Whichever of
+#261 and slice 1 lands second puts the mirror at step 5.
+
+**Follow-up on #261's code, not in this slice:** the same
+bind-before-mirror order for the HTTP listener (step 7 moved to just
+after step 4), so that an address in use also refuses before the mirror
+writes. Until that follow-up lands, it refuses after.
+
+A request sent while the socket is bound but not served (steps 4 to 8;
+the mirror is bounded by twice the acquire timeout in #261, 20 seconds by
+default) waits in the listen queue and is served at step 8; the client's
+total wait (100 seconds by default) alone bounds its wait for the first
+byte (`operator/src/local/exchange.rs`:59-68), so it outlasts that bound
+(inferred). A start refused or stopped in that window drops the listener
+and the queued connection with it: for a write, the client sees an
+unknown outcome and reconciles (exit 5); nothing was read, so nothing
+committed.
+
+Until S8, a bootstrap inserts the policy row with its defaults and the
+mirror later writes the deployment's values: the case `bootstrap.rs`
+already describes (`service/src/persistence/registry/
+bootstrap.rs`:131-138). With S8, the mirror creates the row before any
+bootstrap and the bootstrap adopts it (:117-146), which is what Q7 is
+about (section 6).
 
 ### Shutdown
 
@@ -234,14 +316,22 @@ listener fails or ends without a signal, as the sink task does today
 - `LocalListener::serve` stops accepting, removes the socket (only while
   it is still this transport's) and keeps the lock file (`mod.rs`
   :187-195), then waits at most `SHUTDOWN_GRACE` (10 s) for open
-  connections and cuts the rest: no response, a commit in flight of
-  unknown outcome, which the client reconciles (exit 5,
-  `operator-cli-online.md`:228).
+  connections, requests queued on the transport's mutex included, and
+  cuts the rest: no response, a commit in flight of unknown outcome,
+  which the client reconciles (exit 5, `operator-cli-online.md`:228).
 - `serve()` awaits the local task, as it awaits the sink task (within
   `SinkTask::STOP_BOUND`, 15 s, `service/src/audit_sink/task.rs`:43),
   **before** `pool.close()` (`main.rs`:187-190), so no request's
-  connection is closed under it. The two waits run concurrently (pick),
-  so the stop is bounded by the longer one plus the HTTP drain.
+  connection is closed under it, the queued ones included. The two waits
+  run concurrently (pick), so the stop is bounded by the longer one plus
+  the HTTP drain.
+- **An early end of the socket task** (lead ruling): the local task ends
+  before the stop signal only by a panic of its accept loop (`serve`
+  returns only once its shutdown future resolves, :824-865). `serve()`
+  watches its handle beside the HTTP listener; an early end logs an error,
+  triggers the stop (the HTTP listener drains as on a signal, the sink
+  task stops), waits as above, closes the pool and exits 1. A service
+  without its socket does not keep serving (Q2's reason).
 
 ### Stale socket at start
 
@@ -252,18 +342,20 @@ added in `serve()`.
 
 ### Permissions
 
-Nothing new in `serve()` (pick): the transport makes the socket 0600 and
-the service UID's (steps 4 to 8) without the umask (`mod.rs`:59-63), and
-`serve()` must not set a umask either (no `unsafe`). The owner is the
-process's effective UID.
+Nothing new in `serve()` for the socket (pick): the transport makes it
+0600 and the service UID's (steps 4 to 8) without the umask (`mod.rs`
+:59-63), and `serve()` must not set a umask either (no `unsafe`). The
+owner is the process's effective UID. The socket's directory gets one
+check beyond the transport's, below.
 
-### Bind failure: the start is refused (pick; Q2)
+### Bind failure: the start is refused (Q2, decided by the lead)
 
 A `BindError` (a missing or unsafe directory, an unsafe ancestor, a path
-held by something else, another instance's socket or lock) logs an error
-that names the variable and the `BindError` text, closes the pool and
-exits 1 without listening, as a start-check refusal does (`README.md`
-:131-140).
+held by something else, another instance's socket or lock), and a socket
+directory with any group or other write bit, **sticky or not**, log an
+error that names the variable and the failure's fixed text, close the
+pool and exit 1 without serving, as a start-check refusal does
+(`README.md`:131-140).
 
 The reason: the socket is the only path to bootstrap and to recovery
 (design :666, "Bootstrap is a deployment-local command/Unix socket
@@ -275,6 +367,18 @@ whose absence is alerted every 60 seconds; a missing socket would have no
 such alert (the transport logs nothing, `mod.rs`:39-44), so it is not a
 precedent here (inferred).
 
+The same reason refuses a shared directory: the transport binds in a
+sticky directory such as `/tmp` (step 2 exempts it), but every client
+refuses it (`SharedDirectory`, `operator/src/local/path.rs`:476-481), so
+a service bound there could not be bootstrapped or recovered either.
+`serve()` checks the socket's directory, as `std::fs::symlink_metadata`
+reads it, just before the bind: a directory whose mode has a bit of
+`0o022` is refused; anything that is not a directory is left to the
+transport's own refusal (pick). The transport opens the directory again
+and checks it by the open descriptor; a directory loosened between the
+two checks is the deployment's own doing, since only its owner, root or
+the service UID, can change its mode (inferred).
+
 Consequences, all intended:
 
 - a second instance on one host with the same path exits 1 (`InUse`); one
@@ -283,20 +387,25 @@ Consequences, all intended:
 - an overlapping restart on one host (the new process before the old one
   stopped) exits 1 until the old one has removed its socket;
 - a development run must name a usable path (`SKYOAUTH_LOCAL_SOCKET=
-  $XDG_RUNTIME_DIR/skyoauth.sock`, say), since `/run/skyoauth` rarely
-  exists on a workstation: the README's quick start (:23-24) changes.
+  $XDG_RUNTIME_DIR/skyoauth.sock`, say, a directory of mode 0700), since
+  `/run/skyoauth` rarely exists on a workstation: the README's quick start
+  (:23-24) changes.
 
 ### Platforms
 
 - **Linux on x86_64, aarch64, riscv64:** served.
-- **Other Unix (macOS, the BSDs):** the bind refuses at the lock file
-  (`BindError::Io` of kind `Unsupported`, `mod.rs`:121-125), so the start
-  is refused there (follows from Q2). The service is a Linux server
+- **Linux on any other architecture:** the transport knows no
+  `O_NOFOLLOW` and `O_DIRECTORY` values there (`socket.rs`:120-128,
+  `OPEN_FLAGS` is `None`), so the bind refuses at the lock file
+  (`BindError::Io` of kind `Unsupported`, `mod.rs`:121-125) and the start
+  is refused (Q2).
+- **Other Unix (macOS, the BSDs):** the same refusal at the lock file, so
+  the start is refused there too. The service is a Linux server
   (`mod.rs`:520-523); the operator's macOS leg is a client only.
 - **Windows (no transport compiled):** `serve()` refuses to start with a
   fixed text, "the service needs the deployment-local Unix socket, which
-  this platform does not have" (pick, following Q2). No CI job runs the
-  service there (`README.md`:435-437).
+  this platform does not have" (pick, following Q2), at step 2. No CI job
+  runs the service there (`README.md`:435-437).
 
 ## 4. What the operations need
 
@@ -306,14 +415,14 @@ Consequences, all intended:
 | `issue_challenge` | `recovery_state` (read, then `FOR SHARE`), `admin_credential` (the identity lookup), `administrative_operation`, the audit chain | `get_recovery_state`, `issue_recovery_challenge` |
 | `preview` | the challenge row and the recovery state; always rolled back | `preview_recovery_response` |
 | `restore` | the challenge row, `recovery_state`, `admin_credential`, `admin_identity`, `admin_role_binding`, the audit chain | `restore_operator` |
-| `status` | `recovery_state`, the challenge row, `admin_credential`; always rolled back | `read_recovery_status` |
+| `status` | `recovery_state`, the challenge row, `admin_credential`, and, with the Q7 slice, the policy row's `instance_id`; always rolled back | `read_recovery_status` |
 
 - **Pool and role:** the runtime pool `serve()` already holds after the
   checks (`main.rs`:148), shared by `pool.clone()` as the sink task takes
   it (:171); no new role and no new pool (pick). The grants file gives
   the runtime role what the table above names
-  (`service/src/persistence/runtime_privileges.sql`:49-52, :68-72).
-  Bootstrap as the runtime role is tested
+  (`service/src/persistence/runtime_privileges.sql`:49-52, :68-72; the
+  policy row's `select` at :49). Bootstrap as the runtime role is tested
   (`service/tests/registry_bootstrap.rs`:418); `issue_challenge`,
   `restore` and `status` as the runtime role are not found in the tests
   (the transport's own tests and the harness use the owner's pool), so
@@ -323,26 +432,31 @@ Consequences, all intended:
   default (`README.md`:74); the acquire counts against the deadline
   (:379-383).
 - **Clock and IDs:** `SystemClock` (`operation/mod.rs`:446) and
-  `RandomIds::new()` (`ids.rs`:272-282), each in an `Arc`. This is the
-  first served path that constructs `RandomIds` (tasks :1022, D1).
+  `RandomIds::new()` (`ids.rs`:276-283), each in an `Arc`. On `main` this
+  is the first served construction of `RandomIds`; after #261 it is the
+  third (section 1).
 - **App state:** none. `app()` takes no state (`main.rs`:185) and stays
   unaware of the socket; the transport needs nothing from the HTTP side.
 
 What `main.rs` wires, in all: the variable's reader (a small function, in
 `local_transport` next to `MAX_SOCKET_PATH_BYTES` or in a
-`local_transport::config` module, pick), the bind in the `select!`, the
-spawned `serve`, the fanned-out stop signal, the wait before
-`pool.close()`, the `cfg(not(unix))` refusal, and `USAGE`.
+`local_transport::config` module, pick), the directory check, the bind in
+the `select!`, the HTTP bind split from its serve, the spawned `serve`,
+the fanned-out stop signal, the watch on the local task's early end, the
+wait before `pool.close()`, the `cfg(not(unix))` refusal, and `USAGE`.
 
 ## 5. The operator crate
 
-- **`--socket` gets the default `/run/skyoauth/local.sock`** (pick; Q5).
-  `args.rs`: `socket_flags` (:769-799) takes `--socket` as optional with
-  the default; the help (:98-106) says "default /run/skyoauth/local.sock,
-  the service's default"; `--service-uid` stays required (ruling 4,
-  `operator-cli-online.md`:481-482, unchanged). This amends lead ruling 5
-  (:483-484), which anticipated it ("until the binding slice fixes a
-  path").
+- **`--socket` gets the default `/run/skyoauth/local.sock`** (Q5, decided
+  by the lead) **once slice 2 lands**; until then it stays required with
+  no default. `args.rs`: `socket_flags` (:769-799) takes `--socket` as
+  optional with the default (:771); the help's "(required, no default)"
+  (:101) becomes "default /run/skyoauth/local.sock, the service's
+  default"; `--service-uid` stays required (ruling 4,
+  `operator-cli-online.md`:481-482, unchanged). This amends ruling 5
+  (:483-484), as that ruling foresaw ("until the binding slice fixes a
+  path"); its amendment is recorded in this PR, to take effect with
+  slice 2.
 - **The two constants agree by a test, not a dependency:** the operator
   keeps no dependency on `skyoauth-service` (tasks :1030;
   `operator/Cargo.toml`:14). Pick: a member `default_socket_path` in the
@@ -350,14 +464,141 @@ spawned `serve`, the fanned-out stop signal, the wait before
   constant by the `pg` target's `socket_path_fixture` harness and against
   the operator's by its `operator` target, as the fixture already pins
   `max_socket_path_bytes` for both.
+- **`--trust-ancestors root-only`** cannot reach the default socket of a
+  service that is not root (section 2's table); the help says so beside
+  the default (pick).
 - **Windows:** unchanged (ruling 7, :488): the online commands are parsed,
   then exit 2 with their fixed text, before any file is read; the default
   is never used there.
-- **Nothing new from the service:** no new operation, no wire change, no
-  new dependency; the client's checks already accept the default
-  directory (root's `/run`, a private `/run/skyoauth`).
+- **From the service:** no new operation and no new member or type on the
+  wire; slice 2 changes nothing on the wire. The Q7 slice changes the
+  **value** `status` reports for `instance_id` before bootstrap (the
+  policy row's in place of `null`), pinned by a new golden reply, and the
+  operator's bootstrap verdicts (section 6). The client's path checks
+  already accept the default directory (root's `/run`, a private
+  `/run/skyoauth` of the service UID, with `service-or-root`).
 
-## 6. Pod access (the user's open question)
+## 6. The instance ID before bootstrap (Q7, its own slice)
+
+### The problem
+
+Once S8 creates the policy row at start with a generated `instance_id`
+(#261; [mirror proposal](mirror-revision-rule.md), "No row yet"), a
+bootstrap must name that ID: bootstrap adopts a row it finds and refuses
+another ID as `InstanceIdMismatch` (`bootstrap.rs`:117-129), which the
+wire answers `conflict` (`service/src/local_transport/error.rs`:136). But
+`status` reports `instance_id` from the recovery state only, `null` before
+bootstrap (`mod.rs`:302; `READ_STATUS`, `recovery.rs`:700-737, "one plain
+statement", :446), so the socket gives the operator no way to learn it.
+And the operator's reconcile repeats a bootstrap only when `instance_id`
+is `null` (`reconcile.rs`:110-129; the module docs,
+`operator/src/local/mod.rs`:137; `docs/proposals/local-read-operation.md`
+:122, :295): reporting the stored ID before bootstrap would turn a
+lost-reply bootstrap that did not commit into `does_not_match`, "stop",
+where it should be repeated.
+
+### The decision (the lead, 2026-12-03)
+
+`status` returns the stored `instance_id` before bootstrap, read-only: the
+policy row's when there is no recovery state row. Bootstrap keeps its
+equality check; it does not tie the request to an instance the operator
+chose independently, since the operator now reads the ID from the same
+service, and only catches a policy row that changed between the
+operator's `status` and the bootstrap. The bootstrap reconcile keys
+`RepeatBootstrap` on "no recovery state" in place of "`instance_id`
+`null`", and gains a verdict for a stored instance that differs from the
+request while bootstrap is still open. The slice ships service and
+operator together, never one without the other, ahead of slice 1.
+
+### Service
+
+- `READ_STATUS` (`recovery.rs`:700-737) also reads the policy row's
+  `instance_id`, in the same one statement and snapshot, with no lock (a
+  `LEFT JOIN instance_security_policy` on `true`: one row at most,
+  `instance_security_policy_single_row`, `0002_foundation.sql`:156);
+  `RecoveryStatus` (:1072-1085) gains it (pick: a separate member, say
+  `policy_instance_id`, so `state` stays the recovery state row); the
+  module docs' "Reading the state" (:428-487) say what it reads.
+- `status_reply` (`ops.rs`:588-598) fills `instance_id` from the recovery
+  state, else from the policy row, else `null`; the other three state
+  members stay the recovery state's, `null` before bootstrap.
+- The transport's reply table (`mod.rs`:302) and its finality sentence
+  (:316-318) as proposed below.
+
+### Operator
+
+- `BootstrapVerdict::of` (`reconcile.rs`:121-149), in this order:
+  1. the four values equal the request's: `Matches`, as today;
+  2. no recovery state (`recovery_key_epoch` and `recovery_public_key`
+     `null`) and `instance_id` `null` or the request's: `RepeatBootstrap`
+     (the bootstrap inserts or adopts the row; the database closes it
+     once);
+  3. no recovery state and another `instance_id`: a new verdict, say
+     `OtherInstance` (pick): this bootstrap did not commit and cannot, as
+     its ID is not the stored one; the CLI prints `verdict: other_instance`
+     and `next: bootstrap is still open on another instance ID: this
+     bootstrap did not commit; check the instance ID status prints, then
+     bootstrap with it` (pick);
+  4. anything else: `DoesNotMatch`, as today.
+- `Status::instance_id`'s docs (`operator/src/local/mod.rs`:824-825), the
+  module's "Reconciling" (:126-141), `cmd_status.rs`'s verdict lines
+  (:150-166) and the `bootstrap` command's docs (an `--instance-id` taken
+  from `status`).
+
+### Proposed text
+
+The slice's PR makes these edits, on the lead's recommendation (contract
+edits authorised for Q7):
+
+- **`docs/contracts/identity-registry.md` §5.2, "Reading the recovery
+  state"** (:435-452): "It reports the `RecoveryState` (instance, key
+  epoch, revision, current recovery public key)" becomes "It reports the
+  `RecoveryState` (instance, key epoch, revision, current recovery public
+  key) and, while there is none, the `instance_id` of the
+  `InstanceSecurityPolicy` row if there is one (IR-057), with no key
+  epoch, revision or key: bootstrap is still open while there is no
+  recovery state, whatever instance is reported".
+- **IR-057** (:590-594), contradicted by S8, which generates the ID at
+  the first start, before any bootstrap; #261 touches no contract, so
+  this amendment, part of S8's reconciliation, is a follow-up carried by
+  the Q7 slice: "`instance_id` is a UUIDv7 in lowercase hyphenated form.
+  It is generated once, when the `InstanceSecurityPolicy` row is created,
+  and stored immutably on that row: by the startup mirror (IR-053) at the
+  first start that finds no row, or, where bootstrap finds no row, taken
+  from the bootstrap request. Bootstrap adopts a stored row's
+  `instance_id`, and the deployment-local `status` reports it before
+  bootstrap. Instance-scope audit events use it as `object_id`.
+  Provisional until the maintainer ratifies the ADRs (T00.8–T00.17, Gate
+  M0). (lead decision, 2026-11-20, OQ-IR-14; amended 2026-12-03, the
+  startup mirror)". The "Adopting the policy row" entry (:253-276) loses
+  "The startup path does not exist yet" and the contradiction it states,
+  in the same edit.
+- **Lead rulings F4 and (b)**, the bootstrap reconcile
+  ([status proposal](local-read-operation.md), :277-300; reply table
+  :122): "`instance_id` null: repeat the same bootstrap" becomes "no
+  recovery state (`recovery_key_epoch` and `recovery_public_key` null)
+  and `instance_id` null or the one sent: repeat the same bootstrap, which
+  the database closes once; no recovery state and another `instance_id`:
+  this bootstrap did not commit and cannot; bootstrap with the reported
+  ID" (amended by the lead, 2026-12-03); the `instance_id` row of its
+  reply table reads "the recovery state row's, closed or not; else the
+  policy row's; null when there is neither".
+- **The transport's `status` docs** (`service/src/local_transport/mod.rs`
+  :302): `instance_id` "the recovery state row's, closed or not; with no
+  recovery state, the policy row's; `null` when there is neither", the
+  other three "the recovery state row's, `null` before bootstrap";
+  finality (:316-318): a non-null `instance_id` stays final (the policy
+  row's is immutable and bootstrap adopts it), and a `null`
+  `recovery_key_epoch` is not.
+- **The operator's docs:** `operator/src/local/mod.rs`:137 ("No recovery
+  state: repeat the same bootstrap" gains the instance condition and the
+  new verdict) and :825 ("`None` before the bootstrap" becomes "`None`
+  when the service holds no instance yet"); `operator-cli-online.md`
+  :138-144 (the `--instance-id` to give is the one `status` prints once
+  the service runs S8), :297-301 (the new verdict's lines), :341-343
+  (`repeat_bootstrap` stays the only verdict that repeats).
+
+## 7. Pod access (the user's open question)
 
 The user's ruling "Pod access to the local socket" (tasks :1045) keeps the
 question open: how a client reaches a socket inside a pod.
@@ -379,7 +620,36 @@ must still pass both sides' checks); an ephemeral debug container in the
 pod; a relay of the socket over another channel (the library's
 `Connector` allows one later, D2 :367-368); access on the node.
 
-## 7. Tests
+## 8. Tests
+
+### Slice 0, the instance ID before bootstrap (Q7)
+
+Coding side, service and operator in one PR:
+
+- **Service** (`service/tests/local_transport.rs`, beside
+  `status_reconciles_a_bootstrap`, :5278): `status` on an empty database
+  (every state member `null`); on a policy-only row, with a matching and
+  with a mismatched ID (`instance_id` the row's, the other three `null`;
+  a bootstrap with the row's ID commits, one with another is `conflict`
+  and leaves bootstrap open); after a committed bootstrap (the recovery
+  state's, as today).
+- **Operator** (`reconcile.rs` tests, :336 on): `BootstrapVerdict::of` on
+  an empty reply (`RepeatBootstrap`), a policy-only reply with the
+  request's ID (`RepeatBootstrap`) and with another (`OtherInstance`), a
+  committed bootstrap (`Matches`, or `DoesNotMatch` for another key or
+  anchor, as today); the CLI's verdict lines (`operator/tests/cli/
+  online/unix.rs`:805-830) and the binary journey's copy of them
+  (`tests/harness/local_client_round_trip.rs`:1118-1132).
+- **A new golden reply** in `tests/conformance/fixtures/_wire/
+  local_transport.v1.json` (`golden_replies`, :368; say
+  `status_policy_only`): a `status` on a database that holds only a policy
+  row, checked against the real transport by the `pg` target's wire
+  harness (`tests/harness/local_transport_wire.rs`) and parsed by the
+  operator's wire tests; the fixture version stays (same members and
+  types, pick).
+- **A lost-reply bootstrap on a policy-only row**, library round trip:
+  the reconcile before it is `repeat_bootstrap`, the bootstrap commits,
+  the reconcile after it is `matches`.
 
 ### Slice 1, the service (coding side unless marked)
 
@@ -391,14 +661,28 @@ on a migrated database with a runtime login, `#[ignore]`d without
 (the service package has no dependency on the operator crate):
 
 - positive: the server binds the path given, a socket of its UID, mode
-  0600, and the INFO line names it; `status` answers before bootstrap
-  (all `null`); a bootstrap, an issue, a test-key signature, a preview and
+  0600, and the INFO line names it; `status` answers before bootstrap,
+  every state member `null` but `instance_id`, which is the policy row's
+  once S8 is in `serve()` (the mirror's, read with SQL) and `null`
+  without S8; a bootstrap, an issue, a test-key signature, a preview and
   a restore through the served socket, **as the runtime role**;
+- **the instance ID before bootstrap (Q7), once S8 is in `serve()`:** a
+  bootstrap that names the ID `status` reported commits and adopts the
+  mirror's row (its mirrored columns unchanged); whichever of #261 and
+  slice 1 lands second adds this test;
 - **bootstrap closed across a restart:** a second server process on the
   same database answers a second bootstrap `conflict` (T13.4);
 - **shutdown removes the socket:** after `SIGTERM` the path holds nothing,
-  the lock file stays, exit 0; a request in flight at the signal ends
-  within the grace;
+  the lock file stays, exit 0. A first request holds its database
+  connection at the signal (a `status` waiting at its barrier on the
+  `recovery_state` row the test locks, released after the signal), and a
+  second is queued behind it on the transport's mutex, not yet holding a
+  connection: both get their normal reply within the grace, the second
+  not `auth_unavailable`, so the pool closes only after the local task
+  ended;
+- **HTTP bind failure:** `SKYOAUTH_ADDR` on an address the test holds:
+  exit 1, the stop sender dropped and the socket listener stopped, the
+  path holding nothing (the lock file stays), within the stop bound;
 - **stale socket:** a socket file of the test's UID with no listener is
   replaced at start;
 - **second instance:** a second server with the same path exits 1
@@ -406,13 +690,16 @@ on a migrated database with a runtime login, `#[ignore]`d without
 - **bind before checks:** an unmigrated schema, the owner role and a stop
   signal during the checks each leave nothing at the path (and no lock
   file), so no socket existed before the checks passed;
+- **validated before the database:** with a database URL that cannot be
+  reached, a relative value exits 1 with the variable's message and no
+  connection error;
 - **directory refusals**, each exit 1 with a message that names the
   variable and not the path: missing directory, group-writable,
-  world-writable, a relative value, a path over 107 bytes;
+  world-writable, sticky and world-writable (as `/tmp`, which the
+  transport alone would accept), a relative value, a path over 107 bytes;
 - **wrong owner** (root only, in the `ci-root` run, `README.md`:458-473):
   a socket directory of another UID, or an ancestor of another UID, exits
-  1; this adds a selection to `scripts/ci/root-transport-run.sh`, a CI
-  change (the test session's);
+  1; its selection is slice 1-root's (section 9);
 - the reader as a unit test (no database): unset and empty give the
   default; a relative value and a non-Unicode absolute one;
 - the existing server tests set `SKYOAUTH_LOCAL_SOCKET` to a private
@@ -421,60 +708,82 @@ on a migrated database with a runtime login, `#[ignore]`d without
 - the source check `local_transport_private.rs` is inverted: `main.rs`
   names the transport, `app()` still does not.
 
+No test makes the accept loop panic (pick: no fault hook in the
+transport); the early-end rule is reviewed by reading.
+
 ### Slice 2, the operator
 
-The `operator` target: `--socket` absent uses the default (a fake server
-cannot bind at `/run/skyoauth`, so the test checks the refusal names
-`--socket` and the path problem, exit 6, and that the help states the
-default); the fixture member checked against both constants; Windows
-unchanged.
+The `operator` target: a parse-level test, no command run, so no
+connection is attempted to whatever listens at the default path on the
+machine that runs it: `--socket` absent parses to the fixture's
+`default_socket_path`, and an explicit `--socket` wins over it; the help
+states the default; the fixture member checked against both constants;
+Windows unchanged.
 
 ### Slice 3, the scenario (test session)
 
 A D2 journey in the `pg` target running **both built binaries**: the
 service process with `SKYOAUTH_LOCAL_SOCKET` in a private directory, and
-the operator binary against it (bootstrap, issue, `verify-challenge` and
-`sign` offline, preview, restore, the reconciles), as the existing binary
-journey does against an in-process transport
-(`operator-cli-online.md`:417-455). The scenarios cannot use
-`CARGO_BIN_EXE_skyoauth-service` (another package's binary, as for the
-operator, :405-408), so the job passes `SKYOAUTH_SERVICE_BIN` as it passes
-`SKYOAUTH_OPERATOR_BIN` (`.github/workflows/ci.yml`:973-986), failing
-loudly when missing (Q6). Negative: the server stopped mid-journey leaves
-no socket and the binary exits 6; a restart answers the bootstrap's
-reconcile `matches`.
+the operator binary against it, as the existing binary journey does
+against an in-process transport (`operator-cli-online.md`:417-455). Its
+first step, once S8 is in `serve()`: `status` without a selector, which
+prints the mirror's `instance_id` before bootstrap; then `status
+--reconcile bootstrap` with that ID (`repeat_bootstrap`) and with another
+(`other_instance`); then the bootstrap with the printed ID, issue,
+`verify-challenge` and `sign` offline, preview, restore, and the
+reconciles. The scenarios cannot use `CARGO_BIN_EXE_skyoauth-service`
+(another package's binary, as for the operator, :405-408), so the job
+passes `SKYOAUTH_SERVICE_BIN` as it passes `SKYOAUTH_OPERATOR_BIN`
+(`.github/workflows/ci.yml`:973-986), failing loudly when missing (Q6).
+Negative: the server stopped mid-journey leaves no socket and the binary
+exits 6; a restart answers the bootstrap's reconcile `matches`.
 
 ### Mutants (each must turn a test red)
 
-The bind moved before the checks; a bind failure that only logs; the
-stop signal not reaching the local listener; `pool.close()` before the
-local task ends; the default changed on one side only; a relative value
-accepted.
+The bind moved before the checks; the variable validated after
+`open_runtime`; a bind failure that only logs; a sticky directory
+accepted; an HTTP bind failure that leaves the socket; the stop signal
+not reaching the local listener; `pool.close()` before the local task
+ends; the default changed on one side only; a relative value accepted;
+`RepeatBootstrap` keyed on `instance_id` `null` again; `OtherInstance`
+folded into `DoesNotMatch` or `RepeatBootstrap`; `READ_STATUS` without
+the policy row.
 
-## 8. Slices, size and risks
+## 9. Slices, size and risks
 
 | Slice | Files touched | Size (inferred) |
 | --- | --- | --- |
-| 1. Setting, default, served in `serve()`, and `status` returning the stored `instance_id` before bootstrap (Q7) | `service/src/main.rs`; `service/src/local_transport/mod.rs` (the constant, the reader, the module docs' "Not done here"); `service/src/local_transport/ops.rs` (`status`); the contract text of the local `status` reply (public-api, on the lead's recommendation); `service/tests/serve_local_socket.rs` (new); `service/tests/runtime_server/mod.rs`; `service/tests/local_transport_private.rs`; `README.md` (variable table, quick start, CI paragraph) | about 150 lines of code, 400 to 600 of tests |
-| 2. The operator default and docs | `operator/src/bin/skyoauth-operator/args.rs`; `operator/tests/cli/online/`; `tests/conformance/fixtures/_wire/socket_path.v1.json` and its two readers; `docs/proposals/operator-cli-online.md`; `README.md` (operator paragraph) | about 30 lines of code, 100 of tests |
+| 0. The instance ID before bootstrap (Q7), service and operator in one PR, ahead of slice 1 | `service/src/persistence/registry/recovery.rs` (`READ_STATUS`, `RecoveryStatus`, "Reading the state"); `service/src/local_transport/ops.rs` (`status_reply`); `service/src/local_transport/mod.rs` (:302, :316-318); `service/tests/local_transport.rs`; `operator/src/local/reconcile.rs` and its tests; `operator/src/local/mod.rs` (:126-141, :825); `operator/src/bin/skyoauth-operator/cmd_status.rs`; `operator/tests/cli/online/unix.rs`; `tests/harness/local_client_round_trip.rs`; `tests/harness/local_transport_wire.rs`; `tests/conformance/fixtures/_wire/local_transport.v1.json`; `docs/contracts/identity-registry.md` (§5.2, IR-057, "Adopting the policy row"); `docs/proposals/local-read-operation.md`; `docs/proposals/operator-cli-online.md` | about 60 lines of code, 250 of tests |
+| 1. Setting, default, served in `serve()` | `service/src/main.rs`; `service/src/local_transport/mod.rs` (the constant, the reader, the module docs' "Not done here"); `service/tests/serve_local_socket.rs` (new); `service/tests/runtime_server/mod.rs`; `service/tests/local_transport_private.rs`; `README.md` (variable table, quick start, the start's refusals, CI paragraph) | about 150 lines of code, 400 to 600 of tests |
+| 1-root. The root run's selections (test session) | `scripts/ci/root-transport-run.sh` (`SELECTIONS` :79-82, `MIN_TESTS` :95-98, `REQUIRED` :107-116); its self-test `scripts/ci/root-transport-run.test.mjs`; `.github/workflows/ci.yml` (:662-667: the selection's packages, targets and filterset); `README.md` (:458-473, "four selections") | a few lines of CI, the self-test's cases |
+| 2. The operator default and docs | `operator/src/bin/skyoauth-operator/args.rs` (:769-799, help :101); `operator/tests/cli/online/`; `tests/conformance/fixtures/_wire/socket_path.v1.json` and its two readers; `docs/proposals/operator-cli-online.md`; `README.md` (operator paragraph) | about 30 lines of code, 100 of tests |
 | 3. The scenario | `tests/harness/` (a journey through the service binary); `.github/workflows/ci.yml` (`SKYOAUTH_SERVICE_BIN`) | about 300 lines of tests, a few of CI |
 
-Slice 2 depends on slice 1's constant; slice 3 on both. **No new
-dependency** in any slice: tokio's `sync` and `net` are on, and
-`RandomIds` and `SystemClock` exist.
+**Slice 1-root** adds the `serve_local_socket` target's root-only tests
+as a fifth selection, and raises a `MIN_TESTS` number whenever a slice
+adds a test function to a source a selection reads: the self-test keeps
+each number equal to the source's test functions
+(`root-transport-run.sh`:83-94), so a new test in
+`service/tests/local_transport.rs` (slice 0), in the operator's
+`local_path` module or in `harness::socket_path_fixture` (slice 2) fails
+the self-test without its bump. Each bump goes into the PR of the slice
+that adds the test. It touches `scripts/ci/root-transport-run.test.mjs`,
+so this part goes to the **test session**, with the lead's explicit
+sign-off at that time.
+
+Slice 0 lands first; slice 1 does not depend on it, but slice 3 and a
+served bootstrap after S8 do. Slice 2 depends on slice 1's constant;
+slice 3 on all of them and on S8 in `serve()`. **No new dependency** in
+any slice: tokio's `sync` and `net` are on, and `RandomIds` and
+`SystemClock` exist.
 
 ### Risks
 
-- **S8 and the instance ID (decided, Q7).** Once the mirror creates the
-  policy row with a generated UUIDv7 `instance_id` before bootstrap
-  (mirror proposal, "No row yet"), the bootstrap request must name that
-  ID (`bootstrap.rs`:117-146), but `status` reports `instance_id` from the
-  recovery state, `null` before bootstrap (`mod.rs`:302), so the socket
-  would give the operator no way to learn it. Decided by the lead
-  (2026-12-03): `status` returns the stored `instance_id` before
-  bootstrap, read-only; bootstrap keeps its equality check, which binds
-  the request to the instance. This is part of slice 1, with the small
-  local-transport and contract amendment it needs.
+- **S8 and the instance ID (decided, Q7; section 6).** Without the Q7
+  slice, a served S8 leaves the operator no way to learn the ID a
+  bootstrap must name, and turns a lost-reply bootstrap that did not
+  commit into "stop". Slice 0 builds the service and the operator
+  together; neither half alone is shipped.
 - **A read-only root file system** (a common container hardening) needs
   a volume for `/run/skyoauth`; a Kubernetes `emptyDir` is created
   writable by all without the sticky bit (not verified), which both
@@ -482,83 +791,117 @@ dependency** in any slice: tokio's `sync` and `net` are on, and
   matter, tied to the open pod-access question.
 - **Fail-closed start:** a misplaced directory stops every replica at
   deploy time (intended, Q2), and development runs need the variable.
-- **A sticky directory given by value** binds on the service and is
-  refused by every client (`SharedDirectory`); the start does not refuse
-  it (pick: one rule set, the transport's, pinned by the fixture), so the
-  README states the client's rule beside the variable.
+- **The bind-before-mirror gap for HTTP:** until the follow-up on #261's
+  code, an address in use refuses the start after the mirror has written
+  (section 3).
 - **The 10-second grace** cuts a restore whose commit is in flight at
   shutdown; the client sees an unknown outcome and reconciles (designed,
   `mod.rs`:421-426).
 
-## Open questions
+## Questions
 
-For the lead unless marked; each with a recommendation.
+For the lead unless marked. Q1 to Q7 are decided (2026-12-03).
 
-1. **Q1. Where the socket is served.** Recommendation: in `serve()` only,
-   no subcommand (section 3).
-2. **Q2. Bind failure.** Recommendation: refuse the start (exit 1, before
-   the HTTP listener), with no variable to turn the socket off; on a
-   platform without the transport, refuse too.
-3. **Q3. The default path.** Recommendation: `/run/skyoauth/local.sock`;
-   the deployment creates `/run/skyoauth`, owned by the service UID, mode
-   0700 (0755 accepted); the service creates no directory.
-4. **Q4. The variable.** Recommendation: `SKYOAUTH_LOCAL_SOCKET`, an
+1. **Q1. Where the socket is served.** Decided by the lead: in `serve()`
+   only, no subcommand (section 3), and, amended in review: the
+   variable validated before `open_runtime`; the socket bound, not
+   served, before the mirror; the HTTP listener bound before anything is
+   served; the socket served after the mirror and the sink task start,
+   then `axum::serve`. The same reordering for the HTTP listener on
+   #261's code is a follow-up.
+2. **Q2. Bind failure.** Decided by the lead: refuse the start (exit 1,
+   before anything is served), with no variable to turn the socket off;
+   on a platform without the transport, refuse too; a socket directory
+   with any group or other write bit, sticky or not, refused by `serve()`;
+   an early end of the socket task stops the service, exit 1.
+3. **Q3. The default path.** Decided by the lead:
+   `/run/skyoauth/local.sock`; the deployment creates `/run/skyoauth`,
+   owned by the service UID, mode 0700 (0755 accepted), at every boot;
+   the service creates no directory.
+4. **Q4. The variable.** Decided by the lead: `SKYOAUTH_LOCAL_SOCKET`, an
    absolute native path, empty as unset, logged at INFO; no other new
    setting (timeouts, TTL, service UID).
-5. **Q5. The operator's default.** Confirmed by the lead (2026-12-03):
-   `--socket` defaults to the same path, pinned by the shared fixture;
-   this amends lead ruling 5 of D2 as that ruling foresaw (pick 5 of
-   [operator-cli-online.md](operator-cli-online.md) is amended in this PR);
+5. **Q5. The operator's default.** Decided by the lead: `--socket`
+   defaults to the same path once slice 2 lands, pinned by the shared
+   fixture; this amends ruling 5 of the
+   [online commands](operator-cli-online.md#rulings) as that ruling
+   foresaw (the amendment is recorded there in this PR);
    `--service-uid` stays required.
-6. **Q6. CI for the two-binary scenario.** Recommendation: the job that
-   runs the `pg` target builds the service binary and passes
-   `SKYOAUTH_SERVICE_BIN`, failing loudly when it is missing (as D2's
-   ruling 8 did for the operator binary).
-7. **Q7. The instance ID after S8** (see "Risks"). Decided by the lead
-   (2026-12-03): option A. `status` returns the stored `instance_id`
-   before bootstrap (read-only); bootstrap's equality check stays. It is
-   built in slice 1, with the contract amendment (the lead's
-   recommendation authorises contract edits for it; the implementation PR
-   says so).
+6. **Q6. CI for the two-binary scenario.** Decided by the lead: the job
+   that runs the `pg` target builds the service binary and passes
+   `SKYOAUTH_SERVICE_BIN`, failing loudly when it is missing (as ruling 8
+   of the online commands did for the operator binary).
+7. **Q7. The instance ID after S8** (section 6). Decided by the lead:
+   `status` returns the stored `instance_id` before bootstrap, read-only;
+   bootstrap's equality check stays; `RepeatBootstrap` keys on "no
+   recovery state", and a separate verdict covers another stored instance
+   while bootstrap is open. Its own slice, slice 0, ahead of slice 1,
+   service and operator together, with the contract amendments (the
+   lead's recommendation authorises contract edits for it; the
+   implementation PR says so).
 8. **Pod access (the user's open question, tasks :1045).** Not decided
-   and not recommended on: the options in section 6 are context only. This
+   and not recommended on: the options in section 7 are context only. This
    slice does not wait on it, and the path variable leaves any answer
    open.
 
 ## Reconciliation
 
-Docs and contracts the implementation PRs would change (not edited here):
+Docs and contracts the implementation PRs would change (not edited here,
+except `operator-cli-online.md`'s ruling 5 and the lines that follow from
+it):
 
+- `docs/contracts/identity-registry.md` (slice 0): §5.2 "Reading the
+  recovery state" (:435-452), IR-057 (:590-594) and "Adopting the policy
+  row" (:253-276), as proposed in section 6, on the lead's
+  recommendation; IR-057's amendment is S8's reconciliation, which #261
+  does not make (it touches no contract), carried by slice 0 as a
+  follow-up.
+- `docs/proposals/local-read-operation.md` (slice 0): the reply table
+  (:122) and the bootstrap reconcile, F4 and (b) (:277-300, :295).
+- `operator/src/local/reconcile.rs` (:94-149), `operator/src/local/mod.rs`
+  (:137, :825), `service/src/local_transport/mod.rs` (:302, :316-318)
+  (slice 0): as proposed in section 6.
 - `service/src/local_transport/mod.rs`, "Not done here" (:25-29), and the
   source check's docs (`local_transport_private.rs`:1-11): served by
-  `serve()`.
+  `serve()` (slice 1).
+- `service/src/main.rs`, `serve()`'s docs (:88-107): the new order and
+  "before anything is served" (slice 1).
 - `README.md`: the variable table (:69-75) gains `SKYOAUTH_LOCAL_SOCKET`;
   the quick start (:23-24); the start's refusals (:131-147); the
-  operator paragraph (:396-404: the default path); the CI paragraph
-  (:477-481: the server tests that start serving).
+  operator paragraph (:396-404: the default path, slice 2); the CI
+  paragraph (:458-473: a fifth root selection, slice 1-root; :477-481:
+  the server tests that start serving).
 - `docs/proposals/operator-cli-online.md`: "Where the commands run"
   (:63-68: no longer "served nowhere"), "Not in D2" (:364-365), "The
-  socket flags" (:108-115) and ruling 5 (:483-484).
-- `docs/proposals/demo-walkthroughs.md`: M1a-5's "Needs" (:69) and its
-  "Unblocked by" (:244); "What is demoable now" (:233).
+  socket flags" (:108-115), the exit-2 row (:225) and ruling 5
+  (:483-484), each to say what slice 2 changes (amended in this PR to
+  name it); with slice 0, :138-144, :297-301 and :341-343 (section 6).
+- `docs/proposals/demo-walkthroughs.md`: M1a-1's "Needs" (:65, "the
+  local-transport binding path") and its "Unblocked by" (:240, "the
+  binding path"); M1a-5's "Needs" (:69) and its "Unblocked by" (:244);
+  "What is demoable now" (:233).
 - `docs/skyoauth-tasks.md` §13, D1 (:1022: "no served write path
-  constructs it yet"); no T13 box is ticked by this slice.
+  constructs it yet", stale once #261 or slice 1 lands); no T13 box is
+  ticked by this slice.
 - `docs/testing/conformance-layout.md`: A32's bootstrap row (:219), whose
   "deployment-local bootstrap command and its Unix socket" gains a served
   test; A64 (:198) unchanged.
-- The local `status` reply's contract text (Q7: the stored `instance_id`
-  before bootstrap), by the lead's recommendation.
 - `docs/skyoauth-design.md` §7.2 (:666) and `docs/contracts/public-api.md`
   (:40, :492): unchanged in substance; a pointer to the variable at most.
-- `docs/contracts/identity-registry.md` (:435): unchanged (the operations
-  do not change).
 
 ## Not verified
 
 - Nothing was built or run for this proposal but the docs check.
-- systemd's `RuntimeDirectory=` owner and default mode, and Kubernetes'
-  `emptyDir` mode: from their documentation as remembered.
+- systemd's `RuntimeDirectory=` and `RuntimeDirectoryMode=` (owner,
+  default mode, removal at stop), `tmpfiles.d`'s entry syntax, `/run`
+  being a tmpfs on every distribution, and Kubernetes' `emptyDir` mode:
+  from their documentation as remembered.
 - That `issue_challenge`, `restore` and `status` run as the runtime role:
   the grants file reads so; no test was found that runs them that way.
 - That `/run` is root's with mode 0755 in the service's eventual image:
   no image exists in the repository.
+- #261's lines: read on its branch at `ea34b9e`, unmerged; they may move
+  before it merges.
+- That a request queued while the socket is bound but not served
+  outlasts the mirror within the client's default total wait: from the
+  bounds, not tried.
