@@ -70,8 +70,16 @@
 //!   revision: the caller passes the expected revision, and the statement
 //!   sets `revision = revision + 1` where `revision = expected`, so the row
 //!   moves to `expected + 1` as the `0002` guard `skyoauth_check_revision()`
-//!   requires. The expected revision is only compared, never computed with,
-//!   so any `i64`, `i64::MAX` included, is a valid argument. A row at
+//!   requires. The instance security policy row has its own `0002` guard,
+//!   `skyoauth_check_policy_revision()`: its operator write (the
+//!   `widening_second_approver` toggle) advances it the same way, but a
+//!   write of only its mirrored columns (`single_actor_mode` and the audit
+//!   sink fields), which only the startup mirror of deployment
+//!   configuration makes (IR-053; not written yet, S8), is not a
+//!   compare-and-set and keeps the revision
+//!   (`docs/proposals/mirror-revision-rule.md`). The expected revision is
+//!   only compared, never computed with, so any `i64`, `i64::MAX` included,
+//!   is a valid argument. A row at
 //!   another revision gives [`RegistryError::StaleRevision`] and changes
 //!   nothing; a missing row gives [`RegistryError::NotFound`]. Only a row
 //!   already at revision `i64::MAX` cannot advance: an update or list-set

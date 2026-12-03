@@ -45,6 +45,8 @@ $$;
 
 -- A revisioned row is inserted at revision 1 and every UPDATE advances it by
 -- exactly 1. The expected-revision compare-and-set is the service's job.
+-- The instance_security_policy row has its own rule,
+-- skyoauth_check_policy_revision() below.
 CREATE FUNCTION skyoauth_check_revision() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
@@ -128,10 +130,12 @@ ALTER TABLE principal ENABLE ALWAYS TRIGGER principal_immutable;
 
 -- InstanceSecurityPolicy: one row per instance (IR-052, IR-053; ADR-008
 -- item 12; tasks section 3 "Instance security policy"). The service inserts
--- it at bootstrap; the database allows at most one. That single_actor_mode
--- and the sink fields are read-only online is a service rule: one database
--- role serves both the online API and the startup mirror of deployment
--- configuration.
+-- it at bootstrap; the database allows at most one. single_actor_mode and
+-- the sink fields are mirrored from deployment configuration at startup;
+-- that they are read-only online is a service rule: one database role
+-- serves both the online API and the startup mirror. The revision versions
+-- the operator-owned columns only (skyoauth_check_policy_revision() below),
+-- so a mirror write does not make a pending policy toggle stale.
 CREATE TABLE instance_security_policy (
     -- No format or source is given for the instance ID; it is not a foreign
     -- key (inferred; identity-registry OQ-IR-14).
@@ -158,9 +162,75 @@ CREATE TRIGGER instance_security_policy_immutable
     FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_immutable_change('instance_id');
 ALTER TABLE instance_security_policy ENABLE ALWAYS TRIGGER instance_security_policy_immutable;
 
+-- The policy row's revision (docs/proposals/mirror-revision-rule.md,
+-- section 5; lead decisions O1 and O2, 2026-11-25). The trigger arguments
+-- name the mirrored columns; every other column but revision is
+-- operator-owned, one added later included, so it cannot slip through
+-- unversioned. A row is inserted at revision 1. An UPDATE that changes an
+-- operator-owned column and no mirrored one, or changes nothing, advances
+-- revision by exactly 1; one that changes a mirrored column and no
+-- operator-owned one keeps it; one that changes both kinds is refused.
+-- Like the other guards this is a tripwire on the column split, not on who
+-- writes: the role is shared, so keeping the mirrored columns out of the
+-- online API stays a service rule (IR-053). An argument that names no
+-- column is an error, as in skyoauth_reject_immutable_change(), so a typo
+-- fails the first write.
+CREATE FUNCTION skyoauth_check_policy_revision() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+    AS $$
+DECLARE
+    old_row jsonb;
+    new_row jsonb := to_jsonb(NEW);
+    col text;
+    mirrored_changed boolean := false;
+    operator_changed boolean;
+BEGIN
+    FOREACH col IN ARRAY TG_ARGV LOOP
+        IF NOT new_row ? col THEN
+            RAISE EXCEPTION 'policy revision guard on % names unknown column %',
+                TG_TABLE_NAME, col;
+        END IF;
+    END LOOP;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.revision <> 1 THEN
+            RAISE EXCEPTION '% rows start at revision 1, not %', TG_TABLE_NAME, NEW.revision
+                USING ERRCODE = 'SK001';
+        END IF;
+        RETURN NEW;
+    END IF;
+    old_row := to_jsonb(OLD);
+    FOREACH col IN ARRAY TG_ARGV LOOP
+        IF old_row -> col IS DISTINCT FROM new_row -> col THEN
+            mirrored_changed := true;
+        END IF;
+        old_row := old_row - col;
+        new_row := new_row - col;
+    END LOOP;
+    operator_changed := (old_row - 'revision') IS DISTINCT FROM (new_row - 'revision');
+    IF operator_changed AND mirrored_changed THEN
+        RAISE EXCEPTION 'an update of % cannot change an operator-owned and a mirrored column together',
+            TG_TABLE_NAME
+            USING ERRCODE = 'SK001';
+    ELSIF mirrored_changed THEN
+        IF NEW.revision IS DISTINCT FROM OLD.revision THEN
+            RAISE EXCEPTION 'an update of % that changes only mirrored columns must keep revision %, not set it to %',
+                TG_TABLE_NAME, OLD.revision, NEW.revision
+                USING ERRCODE = 'SK001';
+        END IF;
+    ELSIF NEW.revision IS DISTINCT FROM OLD.revision + 1 THEN
+        RAISE EXCEPTION 'an update of % must advance revision % by 1, not to %',
+            TG_TABLE_NAME, OLD.revision, NEW.revision
+            USING ERRCODE = 'SK001';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 CREATE TRIGGER instance_security_policy_revision
     BEFORE INSERT OR UPDATE ON instance_security_policy
-    FOR EACH ROW EXECUTE FUNCTION skyoauth_check_revision();
+    FOR EACH ROW EXECUTE FUNCTION skyoauth_check_policy_revision(
+        'single_actor_mode', 'audit_sink_config_digest', 'audit_sink_validated_at');
 ALTER TABLE instance_security_policy ENABLE ALWAYS TRIGGER instance_security_policy_revision;
 
 -- audit_sink_validated_at must correspond to the current digest (IR-053).

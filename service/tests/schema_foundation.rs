@@ -189,7 +189,8 @@ const TABLE_READING_FUNCTIONS: [&str; 3] = [
     "skyoauth_audit_event_head_reached",
 ];
 
-const BUILTIN_ONLY_FUNCTIONS: [&str; 3] = [
+const BUILTIN_ONLY_FUNCTIONS: [&str; 4] = [
+    "skyoauth_check_policy_revision",
     "skyoauth_check_revision",
     "skyoauth_check_sink_validation",
     "skyoauth_reject_immutable_change",
@@ -719,7 +720,7 @@ async fn audit_sink_validation_belongs_to_the_current_digest() {
     rejects(
         &pool,
         "
-        23514 UPDATE instance_security_policy SET audit_sink_validated_at = now(), revision = revision + 1
+        23514 UPDATE instance_security_policy SET audit_sink_validated_at = now()
     ",
     )
     .await;
@@ -727,7 +728,7 @@ async fn audit_sink_validation_belongs_to_the_current_digest() {
     run(
         &pool,
         r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x01',
-              audit_sink_validated_at = '2026-01-01T00:00:00Z', revision = revision + 1",
+              audit_sink_validated_at = '2026-01-01T00:00:00Z'",
     )
     .await;
     // Without a digest change the validation time may stay as it is.
@@ -738,21 +739,20 @@ async fn audit_sink_validation_belongs_to_the_current_digest() {
     )
     .await;
     rejects(&pool, r"
-        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', revision = revision + 1
-        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', audit_sink_validated_at = '2026-01-01T00:00:00Z', revision = revision + 1
-        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', audit_sink_validated_at = '2025-12-31T00:00:00Z', revision = revision + 1
-        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = NULL, revision = revision + 1
-        23514 UPDATE instance_security_policy SET audit_sink_config_digest = NULL, audit_sink_validated_at = '2026-01-02T00:00:00Z', revision = revision + 1
-        23514 UPDATE instance_security_policy SET audit_sink_config_digest = '\x', audit_sink_validated_at = NULL, revision = revision + 1
+        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02'
+        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', audit_sink_validated_at = '2026-01-01T00:00:00Z'
+        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', audit_sink_validated_at = '2025-12-31T00:00:00Z'
+        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = NULL
+        23514 UPDATE instance_security_policy SET audit_sink_config_digest = NULL, audit_sink_validated_at = '2026-01-02T00:00:00Z'
+        23514 UPDATE instance_security_policy SET audit_sink_config_digest = '\x', audit_sink_validated_at = NULL
     ").await;
     run(
         &pool,
         r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x02',
-              audit_sink_validated_at = '2026-01-02T00:00:00Z', revision = revision + 1;
+              audit_sink_validated_at = '2026-01-02T00:00:00Z';
           UPDATE instance_security_policy SET audit_sink_config_digest = '\x03',
-              audit_sink_validated_at = NULL, revision = revision + 1;
-          UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-03T00:00:00Z',
-              revision = revision + 1",
+              audit_sink_validated_at = NULL;
+          UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-03T00:00:00Z'",
     )
     .await;
     let row: (Option<Vec<u8>>, bool, i64) = sqlx::query_as(
@@ -762,14 +762,200 @@ async fn audit_sink_validation_belongs_to_the_current_digest() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(row, (Some(vec![3]), true, 6));
+    // Only the widening toggle moved the revision: the sink columns are
+    // mirrored, and their updates keep it.
+    assert_eq!(row, (Some(vec![3]), true, 2));
     // Removing the sink clears the validation with it.
     run(
         &pool,
         "UPDATE instance_security_policy SET audit_sink_config_digest = NULL,
-             audit_sink_validated_at = NULL, revision = revision + 1",
+             audit_sink_validated_at = NULL",
     )
     .await;
+    db.drop([pool]).await;
+}
+
+/// One step of [`assert_policy_revision_rule`]: the statement and either
+/// the row's revision after it or the SQLSTATE and a fragment of the
+/// message it fails with.
+type PolicyStep = (&'static str, Result<i64, (&'static str, &'static str)>);
+
+/// The refusals of `skyoauth_check_policy_revision()` and of the
+/// sink-validation guard, by message fragment, so a case shows which rule
+/// refused it.
+const COMBINED: (&str, &str) = (
+    "SK001",
+    "cannot change an operator-owned and a mirrored column",
+);
+const MIRROR_BUMP: (&str, &str) = ("SK001", "changes only mirrored columns must keep revision");
+const NO_BUMP: (&str, &str) = ("SK001", "must advance revision");
+const SINK_TIME: (&str, &str) = (
+    "SK001",
+    "a changed audit sink digest cannot keep validation time",
+);
+
+/// Runs `steps` in order on one connection, each on its own, and checks
+/// its outcome and the revision it leaves.
+async fn assert_policy_steps(conn: &mut PgConnection, steps: &[PolicyStep]) {
+    for (sql, expected) in steps {
+        let result = sqlx::raw_sql(*sql).execute(&mut *conn).await;
+        match (expected, result) {
+            (Ok(revision), Ok(_)) => {
+                let now: i64 = sqlx::query_scalar("SELECT revision FROM instance_security_policy")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                assert_eq!(now, *revision, "{sql}");
+            }
+            (Err((code, message)), Err(err)) => {
+                assert_eq!(sqlstate(&err), *code, "{sql}: {err}");
+                assert!(err.to_string().contains(message), "{sql}: {err}");
+            }
+            (expected, result) => panic!("{sql}: expected {expected:?}, got {result:?}"),
+        }
+    }
+}
+
+/// The policy row's `revision` versions its operator-owned columns only
+/// (`docs/proposals/mirror-revision-rule.md`, section 5): an UPDATE of
+/// mirrored columns only (`single_actor_mode`, `audit_sink_config_digest`,
+/// `audit_sink_validated_at`) keeps it, one of operator-owned columns only
+/// advances it by exactly 1, one of both kinds is refused, and one that
+/// changes nothing advances it by 1. Every other column, one added later
+/// included, is operator-owned. The sink-validation guard still applies to
+/// a mirrored write. Runs on one connection after `setup`.
+async fn assert_policy_revision_rule(pool: &PgPool, setup: &'static str) {
+    run(pool, POLICY).await;
+    let mut conn = pool.acquire().await.unwrap();
+    run(&mut *conn, setup).await;
+    assert_policy_steps(&mut conn, &[
+        // single_actor_mode alone.
+        ("UPDATE instance_security_policy SET single_actor_mode = true", Ok(1)),
+        ("UPDATE instance_security_policy SET single_actor_mode = false, revision = revision + 1", Err(MIRROR_BUMP)),
+        ("UPDATE instance_security_policy SET single_actor_mode = false, revision = 7", Err(MIRROR_BUMP)),
+        ("UPDATE instance_security_policy SET single_actor_mode = false, revision = revision - 1", Err(MIRROR_BUMP)),
+        // audit_sink_validated_at alone.
+        ("UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-01T00:00:00Z'", Ok(1)),
+        ("UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-02T00:00:00Z', revision = revision + 1", Err(MIRROR_BUMP)),
+        // The digest with a later validation time.
+        (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', audit_sink_validated_at = '2026-01-03T00:00:00Z'", Ok(1)),
+        (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x03', audit_sink_validated_at = '2026-01-04T00:00:00Z', revision = revision + 1", Err(MIRROR_BUMP)),
+        // The digest with a NULL validation time.
+        (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x03', audit_sink_validated_at = NULL", Ok(1)),
+        (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x04', revision = revision + 1", Err(MIRROR_BUMP)),
+        // The sink-validation guard still refuses a changed digest that
+        // keeps the old validation time, or moves it back.
+        ("UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-05T00:00:00Z'", Ok(1)),
+        (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x04'", Err(SINK_TIME)),
+        (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x04', audit_sink_validated_at = '2026-01-04T00:00:00Z'", Err(SINK_TIME)),
+        // widening_second_approver still needs exactly OLD.revision + 1.
+        ("UPDATE instance_security_policy SET widening_second_approver = true", Err(NO_BUMP)),
+        ("UPDATE instance_security_policy SET widening_second_approver = true, revision = revision + 2", Err(NO_BUMP)),
+        ("UPDATE instance_security_policy SET widening_second_approver = true, revision = revision + 1", Ok(2)),
+        // Both kinds in one UPDATE, with or without a bump.
+        ("UPDATE instance_security_policy SET widening_second_approver = false, single_actor_mode = false", Err(COMBINED)),
+        ("UPDATE instance_security_policy SET widening_second_approver = false, single_actor_mode = false, revision = revision + 1", Err(COMBINED)),
+        ("UPDATE instance_security_policy SET widening_second_approver = false, audit_sink_validated_at = NULL, revision = revision + 1", Err(COMBINED)),
+        (r"UPDATE instance_security_policy SET widening_second_approver = false, audit_sink_config_digest = '\x05', audit_sink_validated_at = NULL", Err(COMBINED)),
+        // An UPDATE that changes nothing: refused without a bump, accepted
+        // with one, a same-value write of a mirrored column included.
+        ("UPDATE instance_security_policy SET widening_second_approver = widening_second_approver", Err(NO_BUMP)),
+        ("UPDATE instance_security_policy SET single_actor_mode = true", Err(NO_BUMP)),
+        ("UPDATE instance_security_policy SET revision = revision", Err(NO_BUMP)),
+        ("UPDATE instance_security_policy SET revision = revision + 1", Ok(3)),
+        ("UPDATE instance_security_policy SET single_actor_mode = true, revision = revision + 1", Ok(4)),
+    ]).await;
+    // A column added later and not named as mirrored is operator-owned.
+    run(
+        &mut *conn,
+        "ALTER TABLE instance_security_policy ADD COLUMN note text",
+    )
+    .await;
+    assert_policy_steps(&mut conn, &[
+        ("UPDATE instance_security_policy SET note = 'x'", Err(NO_BUMP)),
+        ("UPDATE instance_security_policy SET note = 'x', single_actor_mode = false", Err(COMBINED)),
+        ("UPDATE instance_security_policy SET note = 'x', single_actor_mode = false, revision = revision + 1", Err(COMBINED)),
+        ("UPDATE instance_security_policy SET note = 'x', revision = revision + 1", Ok(5)),
+        ("UPDATE instance_security_policy SET single_actor_mode = false", Ok(5)),
+    ]).await;
+    conn.close().await.unwrap();
+    let row: (bool, bool, Option<Vec<u8>>, bool, i64, String) = sqlx::query_as(
+        "SELECT widening_second_approver, single_actor_mode, audit_sink_config_digest,
+                audit_sink_validated_at = '2026-01-05T00:00:00Z', revision, note
+         FROM instance_security_policy",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (true, false, Some(vec![3]), true, 5, "x".into()));
+}
+
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn policy_revision_versions_operator_owned_columns_only() {
+    let (db, pool) = migrated().await;
+    // No session setup: the default replication mode.
+    assert_policy_revision_rule(&pool, "SELECT 1").await;
+    db.drop([pool]).await;
+}
+
+/// `instance_security_policy_revision` is `ENABLE ALWAYS`, so the rule
+/// holds in replica mode too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn policy_revision_versions_operator_owned_columns_only_under_replica_role() {
+    let (db, pool) = migrated().await;
+    assert_policy_revision_rule(&pool, "SET session_replication_role = replica").await;
+    db.drop([pool]).await;
+}
+
+/// A mirrored-column argument that names no column is a plain error, not
+/// SK001, on the first write, as for the immutable-column guard: a typo
+/// cannot silently make a column operator-owned.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn policy_revision_guard_with_an_unknown_column_is_an_error() {
+    let (db, pool) = migrated().await;
+    run(
+        &pool,
+        "CREATE TABLE typo (id text PRIMARY KEY, flag boolean, revision bigint NOT NULL);
+         INSERT INTO typo VALUES ('x', false, 1);
+         CREATE TRIGGER typo_revision BEFORE INSERT OR UPDATE ON typo
+             FOR EACH ROW EXECUTE FUNCTION skyoauth_check_policy_revision('flag', 'flg')",
+    )
+    .await;
+    for sql in [
+        "INSERT INTO typo VALUES ('y', false, 1)",
+        "UPDATE typo SET flag = true",
+        "UPDATE typo SET id = 'z', revision = revision + 1",
+    ] {
+        let err = sqlx::raw_sql(sql).execute(&pool).await.unwrap_err();
+        // P0001 is raise_exception, PL/pgSQL's default.
+        assert_eq!(sqlstate(&err), "P0001", "{sql}: {err}");
+        assert!(
+            err.to_string().contains("names unknown column flg"),
+            "{sql}: {err}"
+        );
+    }
+    // With the typo fixed the same writes apply.
+    run(
+        &pool,
+        "DROP TRIGGER typo_revision ON typo;
+         CREATE TRIGGER typo_revision BEFORE INSERT OR UPDATE ON typo
+             FOR EACH ROW EXECUTE FUNCTION skyoauth_check_policy_revision('flag');
+         INSERT INTO typo VALUES ('y', false, 1);
+         UPDATE typo SET flag = true WHERE id = 'x';
+         UPDATE typo SET id = 'z', revision = revision + 1 WHERE id = 'y'",
+    )
+    .await;
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM typo WHERE (id, flag, revision) IN (('x', true, 1), ('z', false, 2))"
+        )
+        .await,
+        2
+    );
     db.drop([pool]).await;
 }
 
@@ -1357,8 +1543,7 @@ async fn update_guards_ignore_operators_on_the_callers_search_path() {
     let mut writer = update_guard_writer(&mut db, &pool).await;
     run(
         &pool,
-        r"UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-01T00:00:00Z',
-              revision = revision + 1",
+        "UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-01T00:00:00Z'",
     )
     .await;
     let role: String = sqlx::query_scalar("SELECT current_user::text")
@@ -1393,8 +1578,12 @@ async fn update_guards_ignore_operators_on_the_callers_search_path() {
         SK001 UPDATE tenant SET secret_namespace = 'ns_z', revision = revision + 1 WHERE id = 'ten_a'
         SK001 UPDATE egress_allowlist_entry SET purpose = 'token_review', revision = revision + 1
         SK001 UPDATE instance_security_policy SET widening_second_approver = true, revision = 7
+        SK001 UPDATE instance_security_policy SET widening_second_approver = true
+        SK001 UPDATE instance_security_policy SET revision = revision
+        SK001 UPDATE instance_security_policy SET single_actor_mode = true, revision = revision + 1
+        SK001 UPDATE instance_security_policy SET widening_second_approver = true, single_actor_mode = true, revision = revision + 1
         SK001 UPDATE egress_allowlist_entry SET status = 'disabled', revision = 7
-        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', revision = revision + 1
+        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02'
     ").await;
     run(
         &mut writer,
@@ -1409,7 +1598,7 @@ async fn update_guards_ignore_operators_on_the_callers_search_path() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(row, (Some(vec![1]), false, 2));
+    assert_eq!(row, (Some(vec![1]), false, 1));
     db.drop([pool]).await;
 }
 
@@ -1588,8 +1777,8 @@ async fn assert_guards_hold(pool: &PgPool, setup: &'static str) {
         SK001 UPDATE audit_chain_head SET sequence = 5, head_hash = '\x05'
         SK001 DELETE FROM audit_chain_head
         SK001 UPDATE tenant SET secret_namespace = 'ns_z', revision = revision + 1 WHERE id = 'ten_a'
-        SK001 UPDATE instance_security_policy SET single_actor_mode = true
-        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02', revision = revision + 1
+        SK001 UPDATE instance_security_policy SET single_actor_mode = true, revision = revision + 1
+        SK001 UPDATE instance_security_policy SET audit_sink_config_digest = '\x02'
         SK001 DELETE FROM instance_security_policy
         SK001 UPDATE egress_allowlist_entry SET purpose = 'token_review', revision = 2
         SK001 DELETE FROM egress_allowlist_entry

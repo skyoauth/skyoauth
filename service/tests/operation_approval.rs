@@ -808,14 +808,14 @@ async fn spawn_request(
     (pid, task)
 }
 
-/// Turns `single_actor_mode` on (policy revision 2).
+/// Turns `single_actor_mode` on as the startup mirror would: a mirrored
+/// column only, so the policy revision stays as it is (revision 1 on a
+/// fresh row; `docs/proposals/mirror-revision-rule.md`).
 async fn single_actor_mode(pool: &PgPool) {
-    sqlx::query(
-        "UPDATE instance_security_policy SET single_actor_mode = true, revision = revision + 1",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE instance_security_policy SET single_actor_mode = true")
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// `tgenabled` of `administrative_operation_immutable`: `A` (fires
@@ -1091,8 +1091,8 @@ async fn the_toggles_writes_apply_as_the_runtime_role() {
     assert_eq!(operation(&pool, "op_rt_reject").await.outcome, "rejected");
     assert_eq!(operation(&pool, "op_rt_cancel").await.outcome, "cancelled");
     single_actor_mode(&pool).await;
-    let row = gated_applied(submit(&runtime, "key_req", "op_rt_single", 3, false, true).await);
-    assert_eq!((row.revision, row.widening_second_approver), (4, false));
+    let row = gated_applied(submit(&runtime, "key_req", "op_rt_single", 2, false, true).await);
+    assert_eq!((row.revision, row.widening_second_approver), (3, false));
     assert_chain_intact(&runtime).await;
     db.drop([pool, runtime]).await;
 }
@@ -2260,7 +2260,7 @@ async fn cancel_is_the_requesters_and_reject_another_approvers() {
 async fn single_actor_mode_applies_the_toggle_at_once() {
     let (db, pool) = seeded().await;
     single_actor_mode(&pool).await;
-    for (n, value) in [(2, true), (3, false)] {
+    for (n, value) in [(1, true), (2, false)] {
         let op = format!("op_{n}");
         let Gated::Applied(row) = request(&pool, "key_req", &op, n, value).await.unwrap() else {
             panic!("not applied")
@@ -2273,22 +2273,22 @@ async fn single_actor_mode_applies_the_toggle_at_once() {
         events(&pool).await,
         [
             event(
+                "evt_op_1",
+                "adm_req",
+                "instance_security_policy.update",
+                INSTANCE_ID,
+                Some(1),
+                Some(2),
+                "success_single_actor",
+                0
+            ),
+            event(
                 "evt_op_2",
                 "adm_req",
                 "instance_security_policy.update",
                 INSTANCE_ID,
                 Some(2),
                 Some(3),
-                "success_single_actor",
-                0
-            ),
-            event(
-                "evt_op_3",
-                "adm_req",
-                "instance_security_policy.update",
-                INSTANCE_ID,
-                Some(3),
-                Some(4),
                 "success_single_actor",
                 0
             ),
@@ -2301,19 +2301,19 @@ async fn single_actor_mode_applies_the_toggle_at_once() {
     assert_eq!(operations, 0);
     let before = snapshot(&pool).await;
     refused(
-        request(&pool, "key_req", "op_x", 3, true).await,
+        request(&pool, "key_req", "op_x", 2, true).await,
         "StaleRevision",
     );
     refused(
-        request(&pool, "key_req", "op_x", 5, true).await,
+        request(&pool, "key_req", "op_x", 4, true).await,
         "StaleRevision",
     );
     refused(
-        request(&pool, "key_trust", "op_x", 4, true).await,
+        request(&pool, "key_trust", "op_x", 3, true).await,
         "Unauthorized",
     );
     refused(
-        request(&pool, "spki-sha256:unknown", "op_x", 4, true).await,
+        request(&pool, "spki-sha256:unknown", "op_x", 3, true).await,
         "Unauthorized",
     );
     assert_eq!(snapshot(&pool).await, before);
@@ -2554,25 +2554,25 @@ async fn under_single_actor_mode_turning_the_toggle_off_needs_the_acknowledgemen
     single_actor_mode(&pool).await;
     let before = snapshot(&pool).await;
     refused(
-        submit(&pool, "key_req", "op_x", 2, false, false).await,
+        submit(&pool, "key_req", "op_x", 1, false, false).await,
         "WideningNotAcknowledged",
     );
-    assert_eq!(written(&pool).await, (0, 1, 2, false));
+    assert_eq!(written(&pool).await, (0, 1, 1, false));
     assert_eq!(snapshot(&pool).await, before);
-    let row = gated_applied(submit(&pool, "key_req", "op_1", 2, false, true).await);
-    assert_eq!((row.revision, row.widening_second_approver), (3, false));
-    let row = gated_applied(submit(&pool, "key_req", "op_2", 3, true, false).await);
-    assert_eq!((row.revision, row.widening_second_approver), (4, true));
+    let row = gated_applied(submit(&pool, "key_req", "op_1", 1, false, true).await);
+    assert_eq!((row.revision, row.widening_second_approver), (2, false));
+    let row = gated_applied(submit(&pool, "key_req", "op_2", 2, true, false).await);
+    assert_eq!((row.revision, row.widening_second_approver), (3, true));
     let before = snapshot(&pool).await;
     refused(
-        submit(&pool, "key_req", "op_x", 4, false, false).await,
+        submit(&pool, "key_req", "op_x", 3, false, false).await,
         "WideningNotAcknowledged",
     );
-    assert_eq!(written(&pool).await, (0, 3, 4, true));
+    assert_eq!(written(&pool).await, (0, 3, 3, true));
     assert_eq!(snapshot(&pool).await, before);
-    let row = gated_applied(submit(&pool, "key_req", "op_3", 4, false, true).await);
+    let row = gated_applied(submit(&pool, "key_req", "op_3", 3, false, true).await);
     assert_eq!(row, policy(&pool).await);
-    assert_eq!((row.revision, row.widening_second_approver), (5, false));
+    assert_eq!((row.revision, row.widening_second_approver), (4, false));
     assert!(row.single_actor_mode);
     let update = |id, previous| {
         event(
@@ -2589,12 +2589,12 @@ async fn under_single_actor_mode_turning_the_toggle_off_needs_the_acknowledgemen
     assert_eq!(
         events(&pool).await,
         [
-            update("evt_op_1", 2),
-            update("evt_op_2", 3),
-            update("evt_op_3", 4)
+            update("evt_op_1", 1),
+            update("evt_op_2", 2),
+            update("evt_op_3", 3)
         ]
     );
-    assert_eq!(written(&pool).await, (0, 4, 5, false));
+    assert_eq!(written(&pool).await, (0, 4, 4, false));
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
