@@ -1,0 +1,408 @@
+// Self-test for check-tls-fixtures.mjs and gen-tls-fixtures.mjs:
+//   node --test scripts/ci/check-tls-fixtures.test.mjs
+//
+// Needs Node and the openssl command line tool (OpenSSL 3); no network.
+// The committed fixture file must pass the full check. Each mutant is a
+// copy of the committed envelope (or of the _tls directory) with one
+// documented property broken, either in what the envelope states or in the
+// PEM it holds (a certificate or key swapped for another entry's, or one
+// issued here by a look-alike CA), and the check must report that
+// property. A fresh generation must pass the same check and equal the
+// committed envelope once the PEM values and openssl_version are masked.
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { CLOCK, EXPECTED_CERTIFICATES, EXPECTED_KEY_FILES, SENTINEL_SAN, TLS_DIR, TLS_FILE, canonicalIp, checkDirectory, checkEnvelope, checkRoot, opensslVersion, pemSections } from './check-tls-fixtures.mjs';
+import { generate } from './gen-tls-fixtures.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, '..', '..');
+const SCRIPT = join(HERE, 'check-tls-fixtures.mjs');
+const COMMITTED = JSON.parse(readFileSync(join(ROOT, TLS_DIR, TLS_FILE), 'utf8'));
+const TOP = mkdtempSync(join(tmpdir(), 'check-tls-fixtures-test-'));
+after(() => rmSync(TOP, { recursive: true, force: true }));
+
+const copy = () => structuredClone(COMMITTED);
+const cert = (env, name) => env.certificates.find((c) => c.name === name);
+const keyFile = (env, name) => env.key_files.find((k) => k.name === name);
+
+// Applies `mutate` to a copy and checks the entries named in `only`.
+function mutant(only, mutate) {
+  const env = copy();
+  mutate(env);
+  return checkEnvelope(env, { only: new Set(only) });
+}
+
+function assertReports(errors, ...patterns) {
+  assert.ok(errors.length > 0, 'the mutant passed the check');
+  for (const p of patterns) assert.ok(errors.some((e) => p.test(e)), `no error matches ${p}:\n${errors.join('\n')}`);
+}
+
+test('openssl 3 is on PATH (the check needs it)', () => {
+  const v = opensslVersion();
+  assert.ok(v, 'the openssl command line tool is not on PATH');
+  assert.match(v, /^OpenSSL 3\./);
+});
+
+describe('the committed fixtures', () => {
+  test('hold every documented property', () => {
+    assert.deepEqual(checkRoot(ROOT), []);
+  });
+
+  test('the CLI exits 0 on them', () => {
+    const r = spawnSync(process.execPath, [SCRIPT, '--root', ROOT], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /16 certificates and 6 key files hold their documented properties/);
+  });
+
+  test('the documented set is the one the proposals ask for', () => {
+    assert.deepEqual(
+      EXPECTED_CERTIFICATES.map((c) => c.name),
+      ['server_ca', 'client_ca', 'unrelated_ca', 'server_localhost', 'server_localhost_ed25519', 'server_sentinel', 'server_wrong_name', 'server_unrelated_ca', 'server_cn_only', 'server_expired', 'server_not_yet_valid', 'client_ed25519', 'client_p256', 'client_p384', 'client_rsa2048', 'client_ed25519_mismatched_key'],
+    );
+    assert.deepEqual(
+      EXPECTED_KEY_FILES.map((k) => k.name),
+      ['client_p256_sec1', 'client_rsa2048_pkcs1', 'client_ed25519_encrypted', 'client_ed25519_two_sections', 'client_ed25519_text_before', 'client_ed25519_text_after'],
+    );
+    assert.equal(CLOCK, '2026-06-01T00:00:00Z');
+    const window = (n) => {
+      const c = EXPECTED_CERTIFICATES.find((e) => e.name === n);
+      return c.window.join(' ');
+    };
+    assert.equal(window('server_localhost'), '2026-01-01T00:00:00Z 2126-01-01T00:00:00Z');
+    assert.equal(window('server_ca'), '2026-01-01T00:00:00Z 2126-01-01T00:00:00Z');
+    assert.equal(window('server_expired'), '2026-01-01T00:00:00Z 2026-02-01T00:00:00Z');
+    assert.equal(window('server_not_yet_valid'), '2125-01-01T00:00:00Z 2126-01-01T00:00:00Z');
+    assert.ok(SENTINEL_SAN.endsWith('.invalid'));
+  });
+
+  test('every private key is registered as a secret of the transcript check', async () => {
+    const { secretsFromFile } = await import('../demo/transcript.mjs');
+    const secrets = secretsFromFile(join(ROOT, TLS_DIR, TLS_FILE));
+    const values = new Set(secrets.values());
+    for (const c of COMMITTED.certificates) if (c.private_key) assert.ok(values.has(c.private_key), c.name);
+    for (const k of COMMITTED.key_files) assert.ok(values.has(k.private_key), k.name);
+  });
+});
+
+describe('a fresh generation', () => {
+  const fresh = generate();
+  test('holds every documented property', () => {
+    assert.deepEqual(checkEnvelope(fresh), []);
+  });
+  test('equals the committed envelope but for the PEM values and openssl_version', () => {
+    const mask = (env) =>
+      JSON.parse(JSON.stringify(env), (k, v) => (k === 'certificate' || k === 'private_key' ? '<pem>' : k === 'openssl_version' ? '<version>' : v));
+    assert.deepEqual(mask(fresh), mask(COMMITTED));
+  });
+  test('makes new keys (nothing is byte-reproducible but the masked text)', () => {
+    assert.notEqual(cert(fresh, 'server_localhost').private_key, cert(COMMITTED, 'server_localhost').private_key);
+  });
+});
+
+describe('the directory listing', () => {
+  const dirWith = (files) => {
+    const d = mkdtempSync(join(TOP, 'dir-'));
+    for (const [f, text] of Object.entries(files)) writeFileSync(join(d, f), text);
+    return d;
+  };
+  test('the documented file alone passes', () => {
+    assert.deepEqual(checkDirectory(dirWith({ [TLS_FILE]: '{}' })), []);
+  });
+  test('an extra file is refused', () => {
+    assert.match(checkDirectory(dirWith({ [TLS_FILE]: '{}', 'server.pem': 'x' })).join('\n'), /must hold exactly tls\.test-key\.json; holds server\.pem, tls\.test-key\.json/);
+  });
+  test('an extra test key file is refused', () => {
+    assert.match(checkDirectory(dirWith({ [TLS_FILE]: '{}', 'other.test-key.json': '{}' })).join('\n'), /must hold exactly/);
+  });
+  test('a missing file is refused', () => {
+    assert.match(checkDirectory(dirWith({ 'tls.json': '{}' })).join('\n'), /must hold exactly tls\.test-key\.json; holds tls\.json/);
+  });
+  test('the CLI exits 1 on a root whose _tls holds an extra file', () => {
+    const root = mkdtempSync(join(TOP, 'root-'));
+    mkdirSync(join(root, TLS_DIR), { recursive: true });
+    cpSync(join(ROOT, TLS_DIR, TLS_FILE), join(root, TLS_DIR, TLS_FILE));
+    writeFileSync(join(root, TLS_DIR, 'README'), 'x');
+    const r = spawnSync(process.execPath, [SCRIPT, '--root', root], { encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /must hold exactly/);
+  });
+});
+
+describe('mutants of what the envelope states', () => {
+  test('an extra certificate entry', () => {
+    assertReports(mutant([], (e) => e.certificates.push({ ...cert(e, 'server_localhost'), name: 'server_extra' })), /certificates: names must be exactly/);
+  });
+  test('a missing certificate entry', () => {
+    assertReports(mutant([], (e) => e.certificates.splice(e.certificates.indexOf(cert(e, 'server_cn_only')), 1)), /certificates: names must be exactly/);
+  });
+  test('two entries swapped in order', () => {
+    assertReports(mutant([], (e) => ([e.certificates[3], e.certificates[4]] = [e.certificates[4], e.certificates[3]])), /in that order/);
+  });
+  test('an extra key file', () => {
+    assertReports(mutant([], (e) => e.key_files.push({ ...keyFile(e, 'client_p256_sec1'), name: 'client_extra' })), /key_files: names must be exactly/);
+  });
+  test('an unknown member', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').note = 'x')), /certificates\.server_localhost: unknown member note/);
+  });
+  test('an unknown top-level member', () => {
+    assertReports(mutant([], (e) => (e.private_keys = [])), /envelope: unknown member private_keys/);
+  });
+  test('a missing private key on a leaf', () => {
+    assertReports(mutant(['client_p256'], (e) => delete cert(e, 'client_p256').private_key), /client_p256: missing member private_key/);
+  });
+  test('the description without TEST-ONLY', () => {
+    assertReports(mutant([], (e) => (e.description = e.description.replace('TEST-ONLY ', ''))), /must start with TEST-ONLY/);
+  });
+  test('the clock moved', () => {
+    assertReports(mutant([], (e) => (e.clock = '2027-06-01T00:00:00Z')), /clock must be 2026-06-01T00:00:00Z/);
+  });
+  test('the sentinel changed', () => {
+    assertReports(mutant([], (e) => (e.sentinel_san = 'localhost')), /sentinel_san must be/);
+  });
+  test('a wrong SAN stated', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').san = ['DNS:localhost'])), /server_localhost: san is \["DNS:localhost"\], documented/);
+  });
+  test('a SAN stated for the CN-only leaf', () => {
+    assertReports(mutant(['server_cn_only'], (e) => (cert(e, 'server_cn_only').san = ['DNS:localhost'])), /server_cn_only: san is/);
+  });
+  test('the expired window shifted', () => {
+    assertReports(mutant(['server_expired'], (e) => (cert(e, 'server_expired').not_after = '2026-07-01T00:00:00Z')), /server_expired: window is/);
+  });
+  test('the not-yet-valid window shifted', () => {
+    assertReports(mutant(['server_not_yet_valid'], (e) => (cert(e, 'server_not_yet_valid').not_before = '2026-01-01T00:00:00Z')), /server_not_yet_valid: window is/);
+  });
+  test('the good window stated as 9999-12-31', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').not_after = '9999-12-31T23:59:59Z')), /server_localhost: window is/);
+  });
+  test('the EKU swapped', () => {
+    assertReports(mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').eku = ['serverAuth'])), /client_ed25519: eku is \["serverAuth"\]/);
+  });
+  test('a verify result changed', () => {
+    assertReports(mutant(['server_expired'], (e) => (cert(e, 'server_expired').verify[0].result = 'ok')), /server_expired: verify is/);
+  });
+  test('the serial changed', () => {
+    assertReports(mutant(['client_p256'], (e) => (cert(e, 'client_p256').serial = '3003')), /client_p256: serial is "3003"/);
+  });
+  test('the issuer changed', () => {
+    assertReports(mutant(['server_unrelated_ca'], (e) => (cert(e, 'server_unrelated_ca').issuer = 'server_ca')), /server_unrelated_ca: issuer is "server_ca"/);
+  });
+  test('the mismatched pair stated as matching', () => {
+    assertReports(mutant(['client_ed25519_mismatched_key'], (e) => (cert(e, 'client_ed25519_mismatched_key').key_matches_certificate = true)), /mismatched_key: key_matches_certificate is true/);
+  });
+  test('a key file derived from another entry', () => {
+    assertReports(mutant(['client_p256_sec1'], (e) => (keyFile(e, 'client_p256_sec1').derived_from = 'client_p384')), /client_p256_sec1: derived_from is "client_p384"/);
+  });
+});
+
+describe('mutants of the PEM the envelope holds', () => {
+  const swapCert = (to, from) => (e) => (cert(e, to).certificate = cert(e, from).certificate);
+  test('a wrong SAN: the wrong-name certificate as server_localhost', () => {
+    assertReports(mutant(['server_localhost'], swapCert('server_localhost', 'server_wrong_name')), /server_localhost: openssl reads subjectAltName DNS:wrong-name\.skyoauth\.invalid, documented DNS:localhost, IP:127\.0\.0\.1, IP:::1/);
+  });
+  test('the CN-only leaf with a SAN', () => {
+    assertReports(mutant(['server_cn_only'], swapCert('server_cn_only', 'server_localhost')), /server_cn_only: openssl reads subjectAltName DNS:localhost, IP:127\.0\.0\.1, IP:::1, documented \(none\)/);
+  });
+  test('the sentinel leaf without the sentinel', () => {
+    assertReports(mutant(['server_sentinel'], swapCert('server_sentinel', 'server_wrong_name')), /server_sentinel: openssl reads subjectAltName/);
+  });
+  test('the window shifted: an expired certificate as server_localhost', () => {
+    assertReports(
+      mutant(['server_localhost'], swapCert('server_localhost', 'server_expired')),
+      /server_localhost: openssl reads validity 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z/,
+      /server_localhost: openssl verify at 2026-06-01T00:00:00Z against server_ca \(sslserver\) gives expired, documented ok/,
+    );
+  });
+  test('the window shifted: a good certificate as server_not_yet_valid', () => {
+    assertReports(
+      mutant(['server_not_yet_valid'], swapCert('server_not_yet_valid', 'server_localhost')),
+      /server_not_yet_valid: openssl reads validity 2026-01-01T00:00:00Z to 2126-01-01T00:00:00Z/,
+      /gives ok, documented not_yet_valid/,
+    );
+  });
+  test('the window shifted: a good certificate as server_expired', () => {
+    assertReports(mutant(['server_expired'], swapCert('server_expired', 'server_localhost')), /server_expired: openssl reads validity/, /gives ok, documented expired/);
+  });
+  test('the EKU swapped: a serverAuth Ed25519 certificate as client_ed25519', () => {
+    assertReports(
+      mutant(['client_ed25519'], swapCert('client_ed25519', 'server_localhost_ed25519')),
+      /client_ed25519: openssl reads extended key usage serverAuth, documented clientAuth/,
+      /client_ed25519: openssl verify at .* against client_ca \(sslclient\) gives untrusted, documented ok/,
+    );
+  });
+  test('the wrong CA: a server_ca leaf as server_unrelated_ca', () => {
+    assertReports(mutant(['server_unrelated_ca'], swapCert('server_unrelated_ca', 'server_localhost')), /against server_ca \(sslserver\) gives ok, documented untrusted/, /openssl reads issuer/);
+  });
+  test('the CA swapped', () => {
+    assertReports(mutant(['server_ca'], swapCert('server_ca', 'client_ca')), /server_ca: openssl reads subject "CN=skyoauth TEST-ONLY client CA"/);
+  });
+  test('the key algorithm: client_p256 certificate and key as client_p384', () => {
+    assertReports(
+      mutant(['client_p384'], (e) => {
+        cert(e, 'client_p384').certificate = cert(e, 'client_p256').certificate;
+        cert(e, 'client_p384').private_key = cert(e, 'client_p256').private_key;
+      }),
+      /client_p384: openssl reads key algorithm P-256, documented P-384/,
+    );
+  });
+  test('the key swapped: client_p256 key as client_ed25519', () => {
+    assertReports(mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').private_key = cert(e, 'client_p256').private_key)), /client_ed25519: the private key does not match the certificate, documented matching/);
+  });
+  test('the key swapped: the matching key in the mismatched pair', () => {
+    assertReports(mutant(['client_ed25519_mismatched_key'], (e) => (cert(e, 'client_ed25519_mismatched_key').private_key = cert(e, 'client_ed25519').private_key)), /the private key matches the certificate, documented not matching/);
+  });
+  test('a leaf key in SEC 1 form', () => {
+    assertReports(mutant(['client_p256'], (e) => (cert(e, 'client_p256').private_key = keyFile(e, 'client_p256_sec1').private_key)), /client_p256: private_key must be exactly one PKCS#8 PRIVATE KEY section/);
+  });
+  test('text after a certificate', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').certificate += 'trailing\n')), /server_localhost: certificate must be exactly one CERTIFICATE PEM section/);
+  });
+  test('two certificates in one entry', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').certificate += cert(e, 'server_ca').certificate)), /certificate must be exactly one CERTIFICATE PEM section/);
+  });
+  test('a CA certificate as a leaf', () => {
+    assertReports(
+      mutant(['server_localhost'], swapCert('server_localhost', 'server_ca')),
+      /server_localhost: openssl reads serial 1001, documented 2001/,
+      /server_localhost: basic constraints must be critical with CA:FALSE/,
+      /server_localhost: key usage must be critical Digital Signature/,
+    );
+  });
+  test('a version 1 certificate (no extensions)', () => {
+    const d = mkdtempSync(join(TOP, 'v1-'));
+    writeFileSync(join(d, 'leaf.key'), cert(COMMITTED, 'client_ed25519').private_key);
+    const ossl = (...args) => {
+      const r = spawnSync('openssl', args, { cwd: d, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
+    ossl('req', '-x509', '-new', '-key', 'ca.key', '-subj', '/CN=skyoauth TEST-ONLY client CA', '-days', '36500', '-out', 'ca.crt');
+    ossl('req', '-new', '-key', 'leaf.key', '-subj', '/CN=skyoauth TEST-ONLY operator client Ed25519', '-out', 'leaf.csr');
+    ossl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-set_serial', '0x3001', '-days', '36500', '-out', 'leaf.crt');
+    const v1 = readFileSync(join(d, 'leaf.crt'), 'utf8');
+    assertReports(
+      mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = v1)),
+      /client_ed25519: not an X\.509 version 3 certificate/,
+      /client_ed25519: basic constraints must be critical with CA:FALSE/,
+      /client_ed25519: key usage must be critical Digital Signature/,
+      /client_ed25519: openssl reads extended key usage \(none\), documented clientAuth/,
+    );
+  });
+  test('a notBefore of 2026 encoded as GeneralizedTime (RFC 5280 wants UTCTime)', () => {
+    // openssl always encodes RFC 5280's way, so the mutant is made by hand:
+    // the DER of server_localhost with its UTCTime notBefore rewritten as
+    // the same instant in GeneralizedTime (its signature no longer holds).
+    const der = Buffer.from(cert(COMMITTED, 'server_localhost').certificate.replace(/-----[A-Z ]+-----|\s/g, ''), 'base64');
+    const long = (buf, off) => {
+      assert.equal(buf[off], 0x30);
+      assert.equal(buf[off + 1], 0x82, 'a two-byte long-form length');
+      return buf.readUInt16BE(off + 2);
+    };
+    const tlv = (buf, off) => ({ tag: buf[off], len: buf[off + 1], next: off + 2 + buf[off + 1] });
+    const certLen = long(der, 0);
+    const tbsLen = long(der, 4);
+    let off = 8;
+    for (let i = 0; i < 4; i++) {
+      assert.ok(der[off + 1] < 0x80, 'short-form lengths before the validity');
+      off = tlv(der, off).next; // version, serial, signature algorithm, issuer
+    }
+    assert.equal(der[off], 0x30);
+    const validityLen = der[off + 1];
+    assert.equal(der[off + 2], 0x17, 'notBefore is a UTCTime');
+    assert.equal(der.subarray(off + 4, off + 17).toString('latin1'), '260101000000Z');
+    const generalized = Buffer.concat([Buffer.from([0x18, 15]), Buffer.from('20260101000000Z', 'latin1')]);
+    const out = Buffer.concat([
+      Buffer.from([0x30, 0x82, (certLen + 2) >> 8, (certLen + 2) & 0xff, 0x30, 0x82, (tbsLen + 2) >> 8, (tbsLen + 2) & 0xff]),
+      der.subarray(8, off),
+      Buffer.from([0x30, validityLen + 2]),
+      generalized,
+      der.subarray(off + 17),
+    ]);
+    const pem = `-----BEGIN CERTIFICATE-----\n${out.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+    const errors = mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').certificate = pem));
+    assertReports(errors, /server_localhost: validity encoded as GENERALIZEDTIME, GENERALIZEDTIME, RFC 5280 wants UTCTIME, GENERALIZEDTIME/);
+    assert.ok(!errors.some((e) => /openssl reads validity/.test(e)), `the instant is unchanged:\n${errors.join('\n')}`);
+  });
+  test('a certificate from another generation (a look-alike client CA)', () => {
+    const d = mkdtempSync(join(TOP, 'lookalike-'));
+    const key = join(d, 'leaf.key');
+    writeFileSync(key, cert(COMMITTED, 'client_ed25519').private_key);
+    const ossl = (...args) => {
+      const r = spawnSync('openssl', args, { cwd: d, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
+    ossl('req', '-x509', '-new', '-key', 'ca.key', '-subj', '/CN=skyoauth TEST-ONLY client CA', '-days', '36500', '-out', 'ca.crt');
+    ossl('req', '-new', '-key', 'leaf.key', '-subj', '/CN=skyoauth TEST-ONLY operator client Ed25519', '-out', 'leaf.csr');
+    writeFileSync(join(d, 'ext'), 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n');
+    ossl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-set_serial', '0x3001', '-days', '36500', '-extfile', 'ext', '-out', 'leaf.crt');
+    const forged = readFileSync(join(d, 'leaf.crt'), 'utf8');
+    assertReports(mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = forged)), /client_ed25519: openssl reads validity/, /client_ed25519: openssl verify at .* against client_ca \(sslclient\) gives (untrusted|openssl error \d+), documented ok/);
+  });
+});
+
+describe('mutants of the hand-made key files', () => {
+  test('two sections reduced to one', () => {
+    assertReports(
+      mutant(['client_ed25519_two_sections'], (e) => (keyFile(e, 'client_ed25519_two_sections').private_key = cert(e, 'client_ed25519').private_key)),
+      /client_ed25519_two_sections: PEM labels are PRIVATE KEY, documented PRIVATE KEY, PRIVATE KEY/,
+    );
+  });
+  test('a second section that holds another key', () => {
+    assertReports(
+      mutant(['client_ed25519_two_sections'], (e) => (keyFile(e, 'client_ed25519_two_sections').private_key = cert(e, 'client_ed25519').private_key + cert(e, 'client_ed25519_mismatched_key').private_key)),
+      /section 2 does not hold the private key of client_ed25519/,
+    );
+  });
+  test('the text outside the section removed', () => {
+    assertReports(mutant(['client_ed25519_text_after'], (e) => (keyFile(e, 'client_ed25519_text_after').private_key = cert(e, 'client_ed25519').private_key)), /client_ed25519_text_after: needs text after the last section/);
+    assertReports(mutant(['client_ed25519_text_before'], (e) => (keyFile(e, 'client_ed25519_text_before').private_key = cert(e, 'client_ed25519').private_key)), /client_ed25519_text_before: needs text before the first section/);
+  });
+  test('the text on the wrong side', () => {
+    assertReports(mutant(['client_ed25519_text_before'], (e) => (keyFile(e, 'client_ed25519_text_before').private_key = keyFile(e, 'client_ed25519_text_after').private_key)), /needs text before/, /has text after/);
+  });
+  test('the wrong label: PKCS#8 instead of SEC 1', () => {
+    assertReports(mutant(['client_p256_sec1'], (e) => (keyFile(e, 'client_p256_sec1').private_key = cert(e, 'client_p256').private_key)), /client_p256_sec1: PEM labels are PRIVATE KEY, documented EC PRIVATE KEY/);
+  });
+  test('the key of another entry', () => {
+    assertReports(mutant(['client_ed25519_text_before'], (e) => (keyFile(e, 'client_ed25519_text_before').private_key = `x\n${cert(e, 'client_ed25519_mismatched_key').private_key}`)), /section 1 does not hold the private key of client_ed25519/);
+  });
+  test('the wrong password of the encrypted key', () => {
+    assertReports(mutant(['client_ed25519_encrypted'], (e) => (keyFile(e, 'client_ed25519_encrypted').password = 'not-the-password')), /client_ed25519_encrypted: section 1 does not hold/);
+  });
+  test('the encrypted key file without its password', () => {
+    assertReports(mutant(['client_ed25519_encrypted'], (e) => delete keyFile(e, 'client_ed25519_encrypted').password), /missing member password/);
+  });
+});
+
+describe('helpers', () => {
+  test('canonicalIp', () => {
+    assert.equal(canonicalIp('0:0:0:0:0:0:0:1'), '::1');
+    assert.equal(canonicalIp('::1'), '::1');
+    assert.equal(canonicalIp('2001:DB8:0:0:1:0:0:1'), '2001:db8::1:0:0:1');
+    assert.equal(canonicalIp('2001:db8:0:1:1:1:1:1'), '2001:db8:0:1:1:1:1:1');
+    assert.equal(canonicalIp('127.0.0.1'), '127.0.0.1');
+  });
+  test('pemSections', () => {
+    const one = '-----BEGIN A-----\nQQ==\n-----END A-----\n';
+    assert.deepEqual(pemSections(`x\n${one}${one}`).map((s) => [s.label, s.start]), [['A', 2], ['A', 2 + one.length]]);
+    assert.deepEqual(pemSections('-----BEGIN A-----\nQQ==\n-----END B-----\n'), []);
+  });
+});
+
+describe('the verification time', () => {
+  // Removing -attime would verify at the wall clock, which gives the
+  // documented results too until 2125: only a moved clock tells them apart.
+  test('is the clock: at 2026-01-15 the expired leaf verifies', () => {
+    assertReports(checkEnvelope(copy(), { only: new Set(['server_expired']), at: '2026-01-15T00:00:00Z' }), /server_expired: openssl verify at 2026-01-15T00:00:00Z against server_ca \(sslserver\) gives ok, documented expired/);
+  });
+  test('is the clock: at 2125-06-01 the not-yet-valid leaf verifies', () => {
+    assertReports(checkEnvelope(copy(), { only: new Set(['server_not_yet_valid']), at: '2125-06-01T00:00:00Z' }), /server_not_yet_valid: openssl verify at 2125-06-01T00:00:00Z .* gives ok, documented not_yet_valid/);
+  });
+});

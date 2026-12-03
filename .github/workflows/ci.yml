@@ -144,6 +144,14 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/root-transport-run.test.mjs
 
+      # TLS test fixtures (docs/testing/conformance-layout.md 1.3): the
+      # committed _tls set against its documented properties with openssl
+      # (preinstalled on the runner), the checker's mutants and a fresh
+      # generation.
+      - name: Check and self-test the TLS fixtures
+        if: success() || failure()
+        run: node --test scripts/ci/check-tls-fixtures.test.mjs
+
   # Demo walk-through transcripts (docs/proposals/demo-walkthroughs.md §2
   # and §5, scripts/demo/README.md): the pure self-tests of scripts/demo
   # (every *.test.mjs but *.e2e.test.mjs: no browser, no ffmpeg) and the

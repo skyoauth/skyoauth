@@ -325,8 +325,8 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   committed transcript under `tests/demo`. The check refuses known shapes and
   known values, also across line breaks and adjacent records: PEM headers,
   JWT-shaped strings, Bearer credentials, hex runs of 96 digits or more,
-  base64url runs of 86 characters or more, and the seeds of the committed
-  `*.test-key.json` fixtures; and, per line, wall-clock values and control
+  base64url runs of 86 characters or more, and the seeds and private keys of
+  the committed `*.test-key.json` fixtures; and, per line, wall-clock values and control
   characters. It does not find a credential of another shape (a 64-digit
   hex key or seed that is not a fixture's, a short opaque token without the
   Bearer scheme, a password), so golden transcripts still need review. The
