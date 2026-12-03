@@ -14,8 +14,9 @@ use std::collections::BTreeSet;
 use skyoauth_scenarios::pg::{INSUFFICIENT_PRIVILEGE, TestDb};
 use skyoauth_service::persistence::{self, PgPool};
 
-/// Every table and column privilege `grantee` holds directly in the schema
-/// of `pool`, as `table privilege` or `table.column privilege`.
+/// Every privilege `grantee` holds directly on the schema of `pool`, its
+/// tables and their columns, as `schema privilege`, `table privilege` or
+/// `table.column privilege`.
 async fn direct_privileges(pool: &PgPool, grantee: &str) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname || ' ' || a.privilege_type
@@ -27,6 +28,11 @@ async fn direct_privileges(pool: &PgPool, grantee: &str) -> BTreeSet<String> {
          FROM pg_class c
          JOIN pg_attribute t ON t.attrelid = c.oid, aclexplode(t.attacl) a
          WHERE c.relnamespace = to_regnamespace(quote_ident(current_schema()))
+           AND a.grantee = to_regrole(quote_ident($1))
+         UNION ALL
+         SELECT 'schema ' || a.privilege_type
+         FROM pg_namespace n, aclexplode(n.nspacl) a
+         WHERE n.oid = to_regnamespace(quote_ident(current_schema()))
            AND a.grantee = to_regrole(quote_ident($1))",
     )
     .bind(grantee)
@@ -86,9 +92,9 @@ async fn grantees(pool: &PgPool) -> BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-/// `grantees` sees a table-level grantee of a table whose every column has
-/// an ACL of its own, a column-level grantee of the same table, and a role
-/// that holds only `USAGE` on the schema.
+/// `grantees` and `direct_privileges` see a table-level grantee of a table
+/// whose every column has an ACL of its own, a column-level grantee of the
+/// same table, and a role that holds only `USAGE` on the schema.
 #[tokio::test]
 async fn the_grantees_scan_reads_schema_table_and_column_acls_independently() {
     let mut db = TestDb::create().await;
@@ -110,6 +116,20 @@ async fn the_grantees_scan_reads_schema_table_and_column_acls_independently() {
             .execute(&pool)
             .await
             .unwrap();
+    }
+    for (role, expected) in [
+        (&table_role, vec!["grantee_probe SELECT"]),
+        (
+            &column_role,
+            vec!["grantee_probe.a UPDATE", "grantee_probe.b UPDATE"],
+        ),
+        (&schema_role, vec!["schema USAGE"]),
+    ] {
+        assert_eq!(
+            direct_privileges(&pool, role).await,
+            expected.into_iter().map(String::from).collect(),
+            "{role}"
+        );
     }
     assert_eq!(
         grantees(&pool).await,
