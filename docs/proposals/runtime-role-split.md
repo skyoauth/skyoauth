@@ -241,7 +241,7 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `principal_binding`                | yes    | `name`, `profile`, `claim_match_policy`, `status`                                                                                   | no     | tests only (`grant.rs:172`, `:243-245`); no hard delete in code (F6)                                                               |
 | `service_identity`                 | yes    | `name`, `max_scopes`, `max_resource_constraints`, `status`                                                                          | no     | tests only (`grant.rs:282`, `:353-355`; list bumps `:76-125`)                                                                      |
 | `service_identity_resource_server` | yes    | none                                                                                                                                | yes    | tests only (`grant.rs:286`, `list_add!`/`list_remove!`)                                                                            |
-| `service_grant`                    | yes    | `name`, `scopes`, `default_scopes`, `resource_constraints`, `max_ttl`, `valid_until`, `status`, `activation_state`                  | no     | tests only (`grant.rs:479`, `:568-571`); the `0004` check locks it, the `0009` guard reads `id`, `mode`, `xmin`                    |
+| `service_grant`                    | yes    | `name`, `scopes`, `default_scopes`, `resource_constraints`, `max_ttl`, `valid_until`, `status`, `activation_state`                  | yes    | `admin::workload` (S3b: create, update, disable and delete; the `0006` guard allows a delete of a disabled, non-impersonation grant only); the `0004` check locks it, the `0009` guard reads `id`, `mode`, `xmin`                    |
 | `service_grant_binding`            | yes    | lock-only `grant_id` (F5)                                                                                                           | yes    | tests only (`grant.rs:485`, list macros)                                                                                           |
 | `service_grant_resource_server`    | yes    | none                                                                                                                                | yes    | tests only (`grant.rs:489`, list macros)                                                                                           |
 | `admin_identity`                   | yes    | `status`                                                                                                                            | no     | bootstrap, recovery (`operator.rs:633`); `disable_admin_identity` (`:670`)                                                         |
@@ -255,8 +255,9 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 `INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head`; `UPDATE` on
 `consumed_assertion`; `DELETE` on any table that the `0001`, `0002` and
 `0006` guards keep undeletable (every table above marked "no" except
-`_sqlx_migrations`, `consumed_assertion`, `principal_binding` and
-`service_grant`, whose `0006` guards allow a delete under a condition;
+`_sqlx_migrations`, `consumed_assertion` and `principal_binding`, and
+`service_grant` before S3b, whose `0006` guards allow a delete under a
+condition;
 F6); `UPDATE` on any column the `0002` to `0004` immutability guards
 protect, except the lock-only grant of F5. The guards refuse most of these
 anyway (`SK001`); the privileges make the refusal a `42501` that does not
@@ -323,7 +324,8 @@ depend on the triggers being enabled.
   it (the retired-version check, README :1283-1285). `DELETE` on
   `principal_binding` and `service_grant`, whose `0006` guards allow it for
   a disabled row (never for an impersonation grant) under ADR-008 item 3.
-  Each is added to the grants file by the PR that adds its writer.
+  Each is added to the grants file by the PR that adds its writer:
+  `service_grant` by S3b, `principal_binding` still waits.
 - **R9 (lead pick): grant the registry surface, tests-only writers
   included.** Least privilege would leave out the binding, service
   identity, grant and keyset writers that no production code calls yet.
