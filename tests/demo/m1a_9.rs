@@ -104,7 +104,7 @@ fn new_id(ids: &SequentialIds, kind: IdKind) -> String {
 /// (`tests/conformance/fixtures/_recovery/recovery.test-key.json`). Its
 /// seed is read by no code here; `Secrets::for_database` refuses it in the
 /// transcript with every other test-key value.
-fn test_recovery_public_key() -> Vec<u8> {
+pub(super) fn test_recovery_public_key() -> Vec<u8> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/conformance/fixtures/_recovery/recovery.test-key.json"
@@ -159,7 +159,7 @@ fn token_review_source(tenant: &str, id: String, name: &str, cluster: &str) -> N
 }
 
 /// The control: a `single_use` `on_demand_jwt` source on `oidc_discovery`.
-fn on_demand_source(tenant: &str, id: String) -> NewTrustSource {
+pub(super) fn on_demand_source(tenant: &str, id: String) -> NewTrustSource {
     NewTrustSource {
         id,
         tenant_id: tenant.into(),

@@ -24,8 +24,9 @@
 //! bootstraps the instance, or adopts one the test bootstrapped, and writes
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
-//! and A49 wire tests: the wire error catalogue reader, requests through
-//! the admin router, the keys and the operation seeding. None of them is a
+//! and A49 wire tests and of `demo::m1a_6`: the wire error catalogue
+//! reader, requests through the admin router, the keys and the operation
+//! seeding. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
@@ -79,7 +80,10 @@
 //! its `SKYOAUTH_DEMO_BLESS=1` rewrite), `demo::redaction`, the redaction
 //! check every transcript passes before it is written (the rules of
 //! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
-//! journey, today `demo::m1a_9` (M1a-9, `single_use` refused). A journey's
+//! journey, today `demo::m1a_6` (M1a-6, fail closed: a missing role, a
+//! token or claim in place of a registered credential, a closed bootstrap)
+//! and `demo::m1a_9` (M1a-9, `single_use` refused; its test recovery key
+//! and control source are shared with `demo::m1a_6`). A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
 //! matches `a\d\d_`, and the registry does not list them.
@@ -175,6 +179,8 @@ mod harness {
 }
 
 mod demo {
+    #[path = "m1a_6.rs"]
+    mod m1a_6;
     #[path = "m1a_9.rs"]
     mod m1a_9;
     #[path = "redaction.rs"]

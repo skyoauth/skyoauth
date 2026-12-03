@@ -1,6 +1,7 @@
 //! The wire side shared by the A22 and A49 wire tests
-//! (`security::a22_wire`, `security::a49_wire`); a helper module of the
-//! `pg` target, not a scenario (no test, no name matching `a\d\d_`).
+//! (`security::a22_wire`, `security::a49_wire`) and the demo journey
+//! `demo::m1a_6`; a helper module of the `pg` target, not a scenario (no
+//! test, no name matching `a\d\d_`).
 //!
 //! Both drive the admin read router of slice S4
 //! (`skyoauth_service::admin_http::admin_router`) with
@@ -69,7 +70,7 @@ fn catalogue() -> Value {
 
 /// What a client sees for one error code, as the catalogue gives it.
 #[derive(Debug)]
-pub(super) struct WireError {
+pub(crate) struct WireError {
     code: &'static str,
     status: StatusCode,
     content_type: String,
@@ -85,7 +86,7 @@ pub(super) struct WireError {
 /// The catalogue's entry for `code`. Panics for a code the catalogue does
 /// not list, or one that may carry `Retry-After` (the checks here assert
 /// its absence, which the catalogue promises only for `never`).
-pub(super) fn wire_error(code: &'static str) -> WireError {
+pub(crate) fn wire_error(code: &'static str) -> WireError {
     let catalogue = catalogue();
     let entry = &catalogue["errors"][code];
     assert!(entry.is_object(), "{code} is not in the catalogue");
@@ -128,7 +129,7 @@ pub(super) fn wire_error(code: &'static str) -> WireError {
 /// `Cache-Control`, no `Retry-After`, the body bytes, and a body whose
 /// members are the shape's and no other.
 #[track_caller]
-pub(super) fn assert_wire_error(answer: &Answer, expected: &WireError, what: &str) {
+pub(crate) fn assert_wire_error(answer: &Answer, expected: &WireError, what: &str) {
     let code = expected.code;
     assert_eq!(
         answer.status, expected.status,
@@ -163,20 +164,20 @@ pub(super) fn assert_wire_error(answer: &Answer, expected: &WireError, what: &st
 /// A response: status, headers and body bytes. Two answers are equal when
 /// all three are.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Answer {
-    pub(super) status: StatusCode,
-    pub(super) headers: HeaderMap,
-    pub(super) body: Bytes,
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Bytes,
 }
 
 impl Answer {
-    pub(super) fn header(&self, name: header::HeaderName) -> Option<String> {
+    pub(crate) fn header(&self, name: header::HeaderName) -> Option<String> {
         self.headers
             .get(name)
             .map(|value| value.to_str().unwrap().to_owned())
     }
 
-    pub(super) fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap()
     }
 }
@@ -188,7 +189,7 @@ impl Answer {
 /// which is what the A22 tests show, so a request that lost one would pass
 /// them unseen: the request is checked to carry every header given, name
 /// and value, before it is sent.
-pub(super) async fn get_with(
+pub(crate) async fn get_with(
     router: &Router,
     peer: Option<&str>,
     uri: &str,
@@ -251,13 +252,13 @@ const HOUR: u64 = 3_600;
 const DAY: u64 = 86_400;
 
 /// `seconds` after the tests' bootstrap time.
-pub(super) fn at(seconds: u64) -> SystemTime {
+pub(crate) fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(T0 + seconds)
 }
 
 /// The server's clock for a list's "open at now": an hour after bootstrap,
 /// before every seeded pending operation expires.
-pub(super) struct FixedClock;
+pub(crate) struct FixedClock;
 
 impl Clock for FixedClock {
     fn now(&self) -> SystemTime {
