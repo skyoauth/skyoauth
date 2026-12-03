@@ -415,36 +415,30 @@ fn migrate_url_errors_name_the_migrate_variable_and_print_none_of_the_url() {
     }
 }
 
-/// Starts the server on an ephemeral port with `env`, collects its log
-/// lines up to the `listening` line, and stops it.
+/// Starts the server on an ephemeral port with `env` and no
+/// `SKYOAUTH_DATABASE_URL`, and collects its log lines. The R7 WARN comes
+/// before the server reads its database configuration, so the server logs
+/// it and then exits 1 on the missing runtime URL (T10.1 PR 5); starting
+/// it with a database is `serve_start.rs`'s.
 fn server_start_lines(env: &[(&str, &str)]) -> String {
-    use std::{
-        io::{BufRead, BufReader},
-        process::Stdio,
-    };
-
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
         .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
+        .env_remove("SKYOAUTH_DATABASE_URL")
+        .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_ADDR", "127.0.0.1:0")
         .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped());
+        .env("NO_COLOR", "1");
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut lines = String::new();
-    while !lines.contains("listening") {
-        let read = stdout.read_line(&mut lines);
-        if !matches!(read, Ok(n) if n > 0) {
-            let _ = child.kill();
-            panic!("the server exited early: {lines}");
-        }
-    }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let output = command.output().unwrap();
+    let lines = all_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{lines}");
+    assert!(
+        lines.contains("SKYOAUTH_DATABASE_URL is not set"),
+        "{lines}"
+    );
     lines
 }
 

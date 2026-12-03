@@ -2697,8 +2697,9 @@ Open for all registry tables:
   every privilege listed below, `UPDATE (grant_id)` on
   `service_grant_binding` for the `REPEATABLE READ` lock (F5), and, instead
   of the lock-only `UPDATE (id)` grants, the `status` columns its admin
-  writers need (F1). What remains open is the tests that run the writers as
-  that role, and the server's start check. The deferred
+  writers need (F1). The server's start check runs R8 on its login before
+  it serves (PR 5); what remains open is the tests that run the writers as
+  that role. The deferred
   binding-set check runs with the caller's privileges: creating a grant
   needs, besides `INSERT`, `UPDATE` and `SELECT` on `service_grant` (the
   grant lock) and `SELECT` on `service_grant_binding`; with only `INSERT`

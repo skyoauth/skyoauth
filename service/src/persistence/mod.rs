@@ -4,7 +4,8 @@
 //! PostgreSQL is the authoritative store. The schema is defined by the
 //! versioned SQL files in `service/migrations/` (no down migrations),
 //! embedded into the binary at build time. Migrations are an explicit deploy
-//! step (`skyoauth-service migrate`); the server never runs them on start.
+//! step (`skyoauth-service migrate`); the server never runs them on start,
+//! and refuses to start until they are applied ([`connect_runtime`]).
 //!
 //! [`migrate`] refuses to proceed when:
 //!
@@ -46,11 +47,13 @@
 //! `migrate` falls back to `SKYOAUTH_DATABASE_URL` as the deployment's one
 //! role and grants nothing; the guard triggers are then a tripwire only.
 //!
-//! R8's start checks are a library for now: [`check_schema`] compares the
-//! applied migrations with the embedded ones, and [`check_role`] refuses a
-//! role that owns or can become an owner, or whose privileges differ from
-//! the grants file. The server does not run them yet; the slice that gives
-//! it a pool runs both before serving.
+//! R8's start checks: [`check_schema`] compares the applied migrations with
+//! the embedded ones, and [`check_role`] refuses a role that owns or can
+//! become an owner, or whose privileges differ from the grants file. The
+//! server opens its pool with [`connect_runtime`], which runs both on one
+//! connection of the runtime URL (`SKYOAUTH_DATABASE_URL`) before the
+//! server binds its listener, and keeps every connection of the pool on the
+//! schema that was checked.
 //!
 //! TLS to the database is strict by default, for each URL on its own: without
 //! `sslmode` in the URL, a remote host gets `verify-full` and a loopback or
@@ -95,7 +98,7 @@ pub use runtime_privileges::{
 pub use sqlx::{PgPool, migrate::MigrateError};
 pub use start_checks::{
     RoleCheckError, RoleReport, RoleSubject, RoleViolation, RoleWarning, SchemaCheckError,
-    SchemaProblem, check_role, check_schema,
+    SchemaMoved, SchemaProblem, StartError, StartReport, check_role, check_schema, connect_runtime,
 };
 
 use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
@@ -107,6 +110,7 @@ use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// Opens a connection pool and verifies it by establishing one connection.
+/// `migrate` and the tests use it; the server uses [`connect_runtime`].
 pub async fn connect(config: &DatabaseConfig) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
         .max_connections(config.max_connections())

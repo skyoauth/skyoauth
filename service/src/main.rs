@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use skyoauth_service::persistence::{self, MIGRATE_URL_VAR, MigrateConfig};
+use skyoauth_service::persistence::{self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -32,7 +32,11 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
 
 const USAGE: &str = "usage: skyoauth-service [migrate]
 
-  (no command)  serve HTTP on $SKYOAUTH_ADDR (default 127.0.0.1:8080)
+  (no command)  serve HTTP on $SKYOAUTH_ADDR (default 127.0.0.1:8080), as
+                the runtime role of $SKYOAUTH_DATABASE_URL; refuses to start
+                unless the schema is migrated and the role passes the start
+                checks (it owns nothing and holds the grants file's
+                privileges)
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -46,7 +50,7 @@ async fn main() -> ExitCode {
 
     let mut args = std::env::args().skip(1);
     let result = match (args.next().as_deref(), args.next()) {
-        (None, _) => serve().await.map_err(|err| err.to_string()),
+        (None, _) => serve().await,
         (Some("migrate"), None) => migrate().await,
         (Some("-h" | "--help" | "help"), None) => {
             println!("{USAGE}");
@@ -66,7 +70,10 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn serve() -> std::io::Result<()> {
+/// Runs the start checks on the runtime URL, then serves until a stop
+/// signal. A refusal is an error, so the process exits 1, before the
+/// listener is bound.
+async fn serve() -> Result<(), String> {
     // Only `migrate` reads the migrate URL; the server should not carry the
     // owner's credential (runtime-role proposal, R7).
     if std::env::var_os(MIGRATE_URL_VAR).is_some_and(|url| !url.is_empty()) {
@@ -75,6 +82,22 @@ async fn serve() -> std::io::Result<()> {
              so remove the migrate role's credential from the server's environment"
         );
     }
+    let config = DatabaseConfig::from_env().map_err(|err| err.to_string())?;
+    tracing::info!(database = ?config, "connecting");
+    let (pool, start) = persistence::connect_runtime(&config)
+        .await
+        .map_err(|err| format!("the server refuses to start: {err}"))?;
+    for notice in &start.notices {
+        tracing::warn!("{notice}");
+    }
+    tracing::info!(schema = %start.schema, "start checks passed");
+    // The pool stays open while serving; the app takes no state yet.
+    let result = listen().await.map_err(|err| err.to_string());
+    pool.close().await;
+    result
+}
+
+async fn listen() -> std::io::Result<()> {
     let shutdown = shutdown_signal()?;
     let addr = std::env::var("SKYOAUTH_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(&addr).await?;
