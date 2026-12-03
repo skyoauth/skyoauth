@@ -344,13 +344,23 @@ async fn seeded() -> (TestDb, PgPool) {
     seeded_with(true).await
 }
 
-/// Sets both flags of the policy row (its revision advances).
+/// Sets both flags of the policy row: `widening_second_approver` as an
+/// operator write, whose revision advances by 1 even when the value stays,
+/// then `single_actor_mode` as the startup mirror would, only when it
+/// differs and without a bump (`docs/proposals/mirror-revision-rule.md`).
 async fn set_policy(pool: &PgPool, widening_second_approver: bool, single_actor_mode: bool) {
     sqlx::query(
         "UPDATE instance_security_policy SET widening_second_approver = $1, \
-         single_actor_mode = $2, revision = revision + 1",
+         revision = revision + 1",
     )
     .bind(widening_second_approver)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE instance_security_policy SET single_actor_mode = $1 \
+         WHERE single_actor_mode IS DISTINCT FROM $1",
+    )
     .bind(single_actor_mode)
     .execute(pool)
     .await

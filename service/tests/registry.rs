@@ -1876,7 +1876,7 @@ async fn instance_policy_and_egress_entries_are_read() {
     run(
         &pool,
         "UPDATE instance_security_policy SET audit_sink_config_digest = '\\x0102',
-             audit_sink_validated_at = '2026-01-02T03:04:05.678901Z', revision = 2",
+             audit_sink_validated_at = '2026-01-02T03:04:05.678901Z'",
     )
     .await;
     let policy = registry::get_instance_security_policy(&pool).await.unwrap();
@@ -1890,7 +1890,8 @@ async fn instance_policy_and_egress_entries_are_read() {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
     assert_eq!(validated, Duration::from_micros(1_767_323_045_678_901));
-    assert_eq!(policy.revision, 2);
+    // The sink columns are mirrored: their update keeps the revision.
+    assert_eq!(policy.revision, 1);
 
     assert_not_found(registry::get_egress_allowlist_entry(&pool, "egr_1").await);
     run(

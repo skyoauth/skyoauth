@@ -110,8 +110,46 @@ adds two shared guard functions, both failing with `SK001`:
 `skyoauth_reject_immutable_change(column, ...)` rejects an `UPDATE` that
 changes a named column (an argument naming no column is a plain `P0001`
 error, so a typo fails the first update), and `skyoauth_check_revision()`
-requires revision 1 on insert and exactly +1 on every update. Policy and
-egress rows are never deleted.
+requires revision 1 on insert and exactly +1 on every update. The
+`instance_security_policy` row has its own revision rule instead (see
+"Policy revision" below). Policy and egress rows are never deleted.
+
+- **Policy revision** (amended in place under the pre-beta exception,
+  "Conventions"; `docs/proposals/mirror-revision-rule.md` section 5, lead
+  decisions O1 and O2, 2026-11-25). The row's `revision` versions its
+  operator-owned columns only, so a startup mirror write of deployment
+  configuration (IR-053) does not make a pending policy toggle stale. The
+  trigger `instance_security_policy_revision` (`BEFORE INSERT OR UPDATE`,
+  `ENABLE ALWAYS`) runs `skyoauth_check_policy_revision(column, ...)`,
+  which reads no table and pins `search_path` to `pg_catalog, pg_temp`. Its
+  arguments name the mirrored columns, `single_actor_mode`,
+  `audit_sink_config_digest` and `audit_sink_validated_at`. Every other
+  column but `revision` is operator-owned: `widening_second_approver`,
+  `instance_id` and any column added later unless it is named as mirrored,
+  so none can slip through unversioned; the function diffs the old and new
+  rows as `jsonb`, as `skyoauth_reject_immutable_change(…)` does. An
+  argument that names no column is a plain `P0001` error on the first
+  insert or update. An insert must be at revision 1. An update:
+
+  | The `UPDATE` changes                                | `revision` must           |
+  | --------------------------------------------------- | ------------------------- |
+  | one or more operator-owned columns, no mirrored one | become `OLD.revision + 1` |
+  | one or more mirrored columns, no operator-owned one | stay `OLD.revision`       |
+  | both kinds                                          | refused (`SK001`)         |
+  | nothing                                             | become `OLD.revision + 1` |
+
+  Anything else is `SK001`. The last row keeps a same-value toggle
+  working and makes a mirror that writes unchanged values without a bump
+  fail; one that writes unchanged values with a bump cannot be told from a
+  same-value toggle and is left to the service. The trigger is a tripwire
+  on the column split, not on who writes: one role serves both the online
+  API and the mirror, so an `UPDATE` of `single_actor_mode` alone passes
+  as a mirror write whoever issues it, and keeping the mirrored columns
+  read-only online stays a service rule (below). The sink-validation and
+  `instance_id` guards apply to a mirror write as before. The amendment
+  changes the checksum of `0002`, so `migrate` refuses a database created
+  from the earlier text with `VersionMismatch(2)`; such a database is
+  recreated, not migrated.
 
 - **Principal names** (amended in place on 2026-11-24 under the pre-beta
   exception, "Conventions"). `principal_tenant_id_kind_name_key`,
@@ -188,8 +226,12 @@ egress rows are never deleted.
   the `single_actor_mode` mirror (IR-053) and the sink-change event have
   `tenant_id` `NULL`, the policy row's `instance_id` as `object_id`, and the
   row's real revisions before and after the write in `previous_revision`
-  and `new_revision`. `instance_id` is a lowercase hyphenated UUIDv7,
-  generated once at first bootstrap and immutable (IR-057). Events the
+  and `new_revision`. A mirror write keeps the row's revision ("Policy
+  revision"), so both carry the same revision, N and N (lead decision O3,
+  2026-11-25, `docs/proposals/mirror-revision-rule.md` section 6); the
+  database relates neither to the other. `instance_id` is a lowercase
+  hyphenated UUIDv7, generated once at first bootstrap and immutable
+  (IR-057). Events the
   service writes on its own record the reserved actor
   `{"type": "system", "id": "system"}`, never a principal or an operator
   identity (IR-058). `action` is a dotted lowercase `<resource>.<verb>` name
@@ -208,10 +250,14 @@ The database does not enforce these rules; the service must:
 - keep `single_actor_mode` and the audit sink fields read-only online, so
   only the startup mirror of deployment configuration writes them (IR-053),
   and set `audit_sink_validated_at` only from a validation of the current
-  configuration;
+  configuration; the mirror writes only those columns, only when one
+  differs, and keeps the revision ("Policy revision"), and never writes
+  unchanged values with a bump;
 - require the second approver for the `widening_second_approver` toggle and
   for adding or re-enabling egress entries (IR-052, IR-054);
-- check the expected revision of every write (compare and set);
+- check the expected revision of every write (compare and set), except a
+  mirror write of the policy row, which is not revision-checked and keeps
+  the revision ("Policy revision");
 - disable tenants and principals through `status` instead of deleting them
   (`0006` rejects a `DELETE` of either);
 - validate `exact_destination` as an exact URL (IR-152);
@@ -1522,9 +1568,11 @@ changes no existing column, constraint, trigger or index. Choices marked
   `revision bigint NOT NULL DEFAULT 1` with a named
   `<table>_revision_check` (`revision >= 1`) and a `<table>_revision`
   trigger on `skyoauth_check_revision()`, `ENABLE ALWAYS`, as on every other
-  revisioned table: a row is inserted at revision 1 and every `UPDATE`
-  advances it by exactly 1, or fails with `SK001` (tasks §3 "IDs/names":
-  updates require ID, tenant and revision). Existing rows get
+  revisioned table except `instance_security_policy`, which has its own
+  rule since `0002` was amended ("What 0002 adds", "Policy revision"): a
+  row is inserted at revision 1 and every `UPDATE` advances it by exactly
+  1, or fails with `SK001` (tasks §3 "IDs/names": updates require ID,
+  tenant and revision). Existing rows get
   revision 1. The immutable-column guards are unchanged: an `UPDATE` of an
   immutable column still fails on that guard first, since `<table>_immutable`
   fires before `<table>_revision`. A version's `status` stays its one

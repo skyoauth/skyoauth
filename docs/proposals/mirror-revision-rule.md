@@ -5,8 +5,11 @@ review; the review of the same day accepted the rule and took the picks
 recorded under "Decisions" (O1 to O4, O6 and O7: lead decisions,
 2026-11-25, changeable through ordinary review; none touches a user
 ruling). O5 is ruled by the user (2026-11-27, relayed by the lead; tasks
-section 13, D6). Nothing is implemented: this text
-changes no code, no migration and no contract. The rule itself was
+section 13, D6). The database change of section 5 is implemented by the
+first S8 PR (database only): `0002` is amended in place, the existing tests
+listed under "Tests" are repaired and the database tests of "New tests"
+are added. The mirror writer (sections 3, 4 and 6) and its service tests
+are the next S8 PR. This text changes no contract. The rule itself was
 already a lead decision: "a mirror write must not bump the revision"
 (tasks section 13, "Plan splits", `docs/skyoauth-tasks.md:1025`; lead
 decision, 2026-11-24, changeable through ordinary review). This text works
@@ -233,6 +236,14 @@ outcome tells the requester which mode applied. A test must pin this
 
 ### 5. The database change
 
+Implemented in the first S8 PR: `skyoauth_check_policy_revision()` in
+`service/migrations/0002_foundation.sql`, with the tests in
+`service/tests/schema_foundation.rs`
+(`policy_revision_versions_operator_owned_columns_only`, its replica-mode
+twin and `policy_revision_guard_with_an_unknown_column_is_an_error`). On
+the insert path the argument check runs against the new row, so a typo
+fails the first insert as well as the first update (inferred).
+
 **The trigger (O1, O2).** Replace the function of the trigger
 `instance_security_policy_revision` with a table-specific
 `skyoauth_check_policy_revision()` (name inferred), keeping the trigger
@@ -410,6 +421,17 @@ through it break until then:
 17. source `a_source_request_and_a_policy_toggle_serialize_on_the_policy_row`
     (:3166, calls :3170 and :3215).
 
+Found while implementing (not in the list above, repaired the same way in
+the first S8 PR): the `set_policy` helpers of
+`service/tests/admin_egress.rs` and `service/tests/admin_service_grant.rs`
+(each called once with `single_actor_mode` true), split as in keyset and
+source; the call of `single_actor_mode` in
+`the_toggles_writes_apply_as_the_runtime_role` of `operation_approval.rs`,
+whose hard-coded revisions shift down by one; and the `policy` helper of
+the tests in `service/src/audit_sink/forward.rs`, an upsert of the digest
+with a bump, which now keeps the revision and writes only a changed
+digest.
+
 Not affected: `instance_security_policy_revision_advances_by_one_and_row_is_kept`
 (:668-704; its refused UPDATE of `widening_second_approver` without a bump,
 :680, is still refused); `schema_operation_approval_guard.rs:1466-1479`
@@ -567,7 +589,10 @@ ordinary review; none touches a user ruling.
 
 ## Reconciliation
 
-When accepted, the S8 PR (or a docs PR before it) updates:
+When accepted, the S8 PR (or a docs PR before it) updates the items
+below. The first S8 PR (database only) did the second-approver proposal,
+the migrations README, the `0002` comments and the registry module docs;
+IR-053 and `conformance-layout.md` remain.
 
 - `docs/proposals/second-approver-gated-writes.md`, "Open", "Not decided
   here" (:1583-1587): the mirror point is answered here;
