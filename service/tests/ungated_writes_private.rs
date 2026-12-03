@@ -32,13 +32,14 @@
 //! well. The registry's resource server, assignment, checker and action
 //! writers and its tenant and principal writers are `pub(crate)` too: the
 //! audited, authorized writes of `crate::admin` call them, and nothing else
-//! in the crate does, and so are its egress allowlist writers
+//! in the crate does, and so are its service identity writers (with the
+//! identity's audience changes) and its grant create, update and delete,
+//! which `crate::admin::workload` calls, and its egress allowlist writers
 //! `create_egress_allowlist_entry` and `update_egress_allowlist_entry`,
 //! which only `crate::admin::egress` calls. Its other writers of those
-//! tables (the principal
-//! binding, service identity and grant writers with their list-set changes,
-//! and the trust keyset writers) have no caller in the crate, so they take
-//! `update_admin_role_binding`'s form ([`REGISTRY_DEAD`]).
+//! tables (the principal binding writers, the grant's binding and audience
+//! set changes, and the trust keyset writers) have no caller in the crate,
+//! so they take `update_admin_role_binding`'s form ([`REGISTRY_DEAD`]).
 //! Only the `#[doc(hidden)]` modules `trust::test_support` and
 //! `persistence::registry::test_support`, compiled with the feature, expose
 //! them to tests. The same feature gates `ids::test_support`, whose
@@ -157,13 +158,14 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// nothing in the crate), the audit append and the operation-row writers
 /// (`pub(crate)`: `crate::operation`, `crate::trust` and `crate::admin` call
 /// the append, the first the operation-row writers), the resource server,
-/// assignment, checker, action, tenant and principal writers (`pub(crate)`:
-/// the audited, authorized writes of `crate::admin` call them), the egress
+/// assignment, checker, action, tenant and principal writers and the service
+/// identity writers and grant create, update and delete (`pub(crate)`: the
+/// audited, authorized writes of `crate::admin` call them), the egress
 /// allowlist writers (`pub(crate)`: `crate::admin::egress` calls them), and
-/// the principal binding, service identity, grant and trust keyset writers that
+/// the principal binding, grant list-set and trust keyset writers that
 /// nothing in the crate calls (`pub(super)`, each with the update's
 /// `expect(dead_code)`).
-const REGISTRY_PRIVATE: [(&str, &str); 38] = [
+const REGISTRY_PRIVATE: [(&str, &str); 39] = [
     ("operator", "create_admin_identity"),
     ("operator", "create_admin_credential"),
     ("operator", "create_admin_role_binding"),
@@ -192,6 +194,7 @@ const REGISTRY_PRIVATE: [(&str, &str); 38] = [
     ("grant", "remove_service_identity_resource_server"),
     ("grant", "create_service_grant"),
     ("grant", "update_service_grant"),
+    ("grant", "delete_service_grant"),
     ("grant", "add_service_grant_binding"),
     ("grant", "remove_service_grant_binding"),
     ("grant", "add_service_grant_resource_server"),
@@ -207,26 +210,15 @@ const REGISTRY_PRIVATE: [(&str, &str); 38] = [
 /// The registry writers of [`REGISTRY_PRIVATE`] that nothing in the crate
 /// calls, so that each carries the `expect(dead_code)` guard, by their
 /// file under `src`. The resource server, assignment, checker, action,
-/// tenant and principal writers are not here: `crate::admin` calls them.
-const REGISTRY_DEAD: [(&str, &str); 15] = [
+/// tenant, principal, service identity and grant create, update and delete
+/// writers are not here: `crate::admin` calls them.
+const REGISTRY_DEAD: [(&str, &str); 9] = [
     (
         "persistence/registry/operator.rs",
         "update_admin_role_binding",
     ),
     ("persistence/registry/grant.rs", "create_principal_binding"),
     ("persistence/registry/grant.rs", "update_principal_binding"),
-    ("persistence/registry/grant.rs", "create_service_identity"),
-    ("persistence/registry/grant.rs", "update_service_identity"),
-    (
-        "persistence/registry/grant.rs",
-        "add_service_identity_resource_server",
-    ),
-    (
-        "persistence/registry/grant.rs",
-        "remove_service_identity_resource_server",
-    ),
-    ("persistence/registry/grant.rs", "create_service_grant"),
-    ("persistence/registry/grant.rs", "update_service_grant"),
     ("persistence/registry/grant.rs", "add_service_grant_binding"),
     (
         "persistence/registry/grant.rs",
@@ -274,7 +266,7 @@ const STEPS: [(&str, &str); 6] = [
 /// its updates, whose public writes authorize first, and
 /// `crate::admin::egress`'s `append_egress_event` and `write_egress_status`,
 /// likewise), and `crate::admin`'s
-/// `disable_status`, which names no writer but runs one of two fixed status
+/// `disable_status`, which names no writer but runs one of four fixed status
 /// updates itself, with no authorization or event of its own, for the
 /// public disables that authorize first and append their event, so a
 /// public forwarder of one of them, under another name, would reach an
@@ -501,7 +493,8 @@ const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"]
 /// module's private `append_stamped`) and of `crate::operation` (the approval's
 /// `approve_steps` and `revoke_steps`, the toggle's `toggle_steps`, and
 /// `insert_pending`, which the gated `submit_*` writes call). The resource
-/// server, assignment, checker, action, tenant and principal writers are
+/// server, assignment, checker, action, tenant and principal writers, the
+/// service identity writers and the grant create, update and delete are
 /// defined and re-exported `pub(crate)`, named by their wrapper, and called
 /// only by `crate::admin`: by its private `write_checker` and `write_action`
 /// and by its public writes, which authorize first and then append their event
@@ -524,7 +517,8 @@ const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"]
 /// `approve_operation`, `cancel_operation`, `reject_operation`,
 /// `submit_widening_toggle`, the gated `submit_*` of `crate::trust`, the
 /// narrowing `disable_version` and the public writes of `crate::admin`,
-/// `disable_resource_server` and `disable_audience_tenant_assignment` for
+/// `disable_resource_server`, `disable_audience_tenant_assignment`,
+/// `disable_service_identity` and `disable_service_grant` for
 /// `disable_status`), and the ungated `pub(super)` writers of `crate::trust`,
 /// which their `expect(dead_code)` guards.
 const MENTIONS: &str = "
@@ -664,6 +658,13 @@ persistence/registry/mod.rs | pub(crate) use tenant::{create_principal, create_t
 persistence/registry/mod.rs | pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant}; | create_tenant | 1
 persistence/registry/mod.rs | pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant}; | update_principal | 1
 persistence/registry/mod.rs | pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant}; | update_tenant | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | add_service_identity_resource_server | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | create_service_grant | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | create_service_identity | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | delete_service_grant | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | remove_service_identity_resource_server | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | update_service_grant | 1
+persistence/registry/mod.rs | pub(crate) use grant::{ | update_service_identity | 1
 admin/mod.rs | pub use workload::{ | add_resource_server_checker_tenant | 1
 admin/mod.rs | pub use workload::{ | create_audience_tenant_assignment | 1
 admin/mod.rs | pub use workload::{ | create_resource_action | 1
@@ -677,6 +678,12 @@ admin/mod.rs | pub use workload::{ | update_resource_action | 1
 admin/mod.rs | pub use workload::{ | update_resource_server | 1
 admin/mod.rs | pub use workload::{ | update_resource_server_checker | 1
 admin/mod.rs | pub use workload::{ | update_tenant | 1
+admin/mod.rs | pub use workload::{ | add_service_identity_resource_server | 1
+admin/mod.rs | pub use workload::{ | create_service_grant | 1
+admin/mod.rs | pub use workload::{ | delete_service_grant | 1
+admin/mod.rs | pub use workload::{ | remove_service_identity_resource_server | 1
+admin/mod.rs | pub use workload::{ | update_service_grant | 1
+admin/mod.rs | pub use workload::{ | update_service_identity | 1
 admin/workload.rs | async fn append_event( | append_audit_event | 1
 admin/workload.rs | async fn append_event( | append_event | 1
 admin/workload.rs | async fn disable_status( | disable_status | 1
@@ -730,6 +737,25 @@ admin/workload.rs | pub async fn update_resource_server_checker( | update_resour
 admin/workload.rs | pub async fn update_resource_server_checker( | write_checker | 1
 admin/workload.rs | pub async fn update_tenant( | append_event | 1
 admin/workload.rs | pub async fn update_tenant( | update_tenant | 2
+admin/workload.rs | pub async fn add_service_identity_resource_server( | add_service_identity_resource_server | 2
+admin/workload.rs | pub async fn add_service_identity_resource_server( | append_event | 1
+admin/workload.rs | pub async fn create_service_grant( | append_event | 1
+admin/workload.rs | pub async fn create_service_grant( | create_service_grant | 2
+admin/workload.rs | pub async fn create_service_principal( | append_event | 2
+admin/workload.rs | pub async fn create_service_principal( | create_principal | 1
+admin/workload.rs | pub async fn create_service_principal( | create_service_identity | 1
+admin/workload.rs | pub async fn delete_service_grant( | append_event | 1
+admin/workload.rs | pub async fn delete_service_grant( | delete_service_grant | 2
+admin/workload.rs | pub async fn disable_service_grant( | append_event | 1
+admin/workload.rs | pub async fn disable_service_grant( | disable_status | 1
+admin/workload.rs | pub async fn disable_service_identity( | append_event | 1
+admin/workload.rs | pub async fn disable_service_identity( | disable_status | 1
+admin/workload.rs | pub async fn remove_service_identity_resource_server( | append_event | 1
+admin/workload.rs | pub async fn remove_service_identity_resource_server( | remove_service_identity_resource_server | 2
+admin/workload.rs | pub async fn update_service_grant( | append_event | 1
+admin/workload.rs | pub async fn update_service_grant( | update_service_grant | 2
+admin/workload.rs | pub async fn update_service_identity( | append_event | 1
+admin/workload.rs | pub async fn update_service_identity( | update_service_identity | 2
 admin/workload.rs | use crate::persistence::registry::{ | append_audit_event | 1
 admin/egress.rs | async fn append_egress_event( | append_audit_event | 1
 admin/egress.rs | async fn append_egress_event( | append_egress_event | 1
@@ -753,12 +779,13 @@ persistence/registry/audience.rs | pub(crate) async fn create_audience_tenant_as
 persistence/registry/audience.rs | pub(crate) async fn update_audience_tenant_assignment<'e>( | update_audience_tenant_assignment | 1
 persistence/registry/grant.rs | pub(super) async fn create_principal_binding<'e>( | create_principal_binding | 1
 persistence/registry/grant.rs | pub(super) async fn update_principal_binding<'e>( | update_principal_binding | 1
-persistence/registry/grant.rs | pub(super) async fn create_service_identity<'e>( | create_service_identity | 1
-persistence/registry/grant.rs | pub(super) async fn update_service_identity<'e>( | update_service_identity | 1
-persistence/registry/grant.rs | pub(super) async fn add_service_identity_resource_server<'e>( | add_service_identity_resource_server | 1
-persistence/registry/grant.rs | pub(super) async fn remove_service_identity_resource_server<'e>( | remove_service_identity_resource_server | 1
-persistence/registry/grant.rs | pub(super) async fn create_service_grant<'e>( | create_service_grant | 1
-persistence/registry/grant.rs | pub(super) async fn update_service_grant<'e>( | update_service_grant | 1
+persistence/registry/grant.rs | pub(crate) async fn add_service_identity_resource_server<'e>( | add_service_identity_resource_server | 1
+persistence/registry/grant.rs | pub(crate) async fn create_service_grant<'e>( | create_service_grant | 1
+persistence/registry/grant.rs | pub(crate) async fn create_service_identity<'e>( | create_service_identity | 1
+persistence/registry/grant.rs | pub(crate) async fn delete_service_grant<'e>( | delete_service_grant | 1
+persistence/registry/grant.rs | pub(crate) async fn remove_service_identity_resource_server<'e>( | remove_service_identity_resource_server | 1
+persistence/registry/grant.rs | pub(crate) async fn update_service_grant<'e>( | update_service_grant | 1
+persistence/registry/grant.rs | pub(crate) async fn update_service_identity<'e>( | update_service_identity | 1
 persistence/registry/grant.rs | pub(super) async fn add_service_grant_binding<'e>( | add_service_grant_binding | 1
 persistence/registry/grant.rs | pub(super) async fn remove_service_grant_binding<'e>( | remove_service_grant_binding | 1
 persistence/registry/grant.rs | pub(super) async fn add_service_grant_resource_server<'e>( | add_service_grant_resource_server | 1
@@ -779,6 +806,7 @@ persistence/registry/test_support.rs | pub async fn add_service_identity_resourc
 persistence/registry/test_support.rs | pub async fn remove_service_identity_resource_server<'e>( | remove_service_identity_resource_server | 2
 persistence/registry/test_support.rs | pub async fn create_service_grant<'e>( | create_service_grant | 2
 persistence/registry/test_support.rs | pub async fn update_service_grant<'e>( | update_service_grant | 2
+persistence/registry/test_support.rs | pub async fn delete_service_grant<'e>( | delete_service_grant | 2
 persistence/registry/test_support.rs | pub async fn add_service_grant_binding<'e>( | add_service_grant_binding | 2
 persistence/registry/test_support.rs | pub async fn remove_service_grant_binding<'e>( | remove_service_grant_binding | 2
 persistence/registry/test_support.rs | pub async fn add_service_grant_resource_server<'e>( | add_service_grant_resource_server | 2
