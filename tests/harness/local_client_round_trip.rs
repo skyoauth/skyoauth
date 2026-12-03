@@ -50,17 +50,29 @@
 //! binary and sets the variable, and these tests fail when it is unset,
 //! empty, not absolute or names no file. The workstation's files are in a
 //! private directory of their own; the issue goes through a relay that
-//! keeps the bytes the service sent, which `--out` must equal. Every exit
-//! code must be within 0 to 6 and every output printable ASCII, and no
-//! run may print a seed, a signature, an operator key's bytes, `M` or a
-//! path (nor a recovery public key, but in `status` and `verify-challenge`,
-//! which print them by design):
+//! keeps the bytes the service sent, which `--out` must equal; its accept
+//! blocks until the binary connects or the test, after the run, wakes it
+//! (nothing sleeps). Each run goes through coreutils `timeout` (120 s,
+//! then `SIGKILL` 10 s later), so a hung binary fails the test instead of
+//! hanging it. Every exit code must be within 0 to 6 and every output
+//! printable ASCII. No output of any run may hold, raw, in lowercase or
+//! uppercase hexadecimal (whole or its first 8 bytes) or as the start of
+//! the `Debug` of its bytes (decimal or hexadecimal): the seed `sign`
+//! reads, the signature (also in base64), an operator key's DER or public
+//! key, `M`, `C` (`M` after its prefix), or the hashes of `C` the service
+//! stored with the challenge (`request_digest`, `challenge_hash`); nor the
+//! recovery public keys raw or as `Debug`, nor a path. The recovery
+//! public keys in hexadecimal are allowed in `status` and
+//! `verify-challenge`, which print them by design, and in no other
+//! command's output:
 //!
 //! - the binary's journey: `status --reconcile bootstrap` before and after
 //!   the bootstrap (`repeat_bootstrap`, then `matches (enabled: yes)`, the
 //!   library's verdict of the same state), the bootstrap and its refused
 //!   repeat (`conflict`, exit 1), `issue-challenge --out`,
-//!   `verify-challenge` and `sign` offline, `preview`, `restore`
+//!   `verify-challenge` (its whole output built from the challenge's plan)
+//!   and `sign` (its whole output, the clock line included) offline,
+//!   `preview`, `restore`
 //!   (`revoked_credential_ids_complete: yes`), its refused repeat
 //!   (`not_restorable`, exit 1), `status --reconcile restore` (`committed`,
 //!   every revoked ID), and the bootstrap's reconcile then
@@ -83,10 +95,10 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ed25519_dalek::SigningKey;
@@ -98,8 +110,8 @@ use skyoauth_operator::{
         RestoreVerdict, SocketExpectations, Status, StatusRequest, Timeouts, parse_reply,
     },
     recovery::{
-        Challenge, Expectations, RecoveryPublicKey, RecoverySigner as _, SoftwareSigner,
-        check_challenge, parse_challenge, sign_challenge,
+        CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey, RecoverySigner as _,
+        SoftwareSigner, check_challenge, parse_challenge, sign_challenge,
     },
 };
 use skyoauth_scenarios::pg::TestDb;
@@ -747,6 +759,17 @@ async fn each_operation_state_reaches_the_client_through_the_transport() {
 /// binary (`cargo build -p skyoauth-operator --locked`) and sets this.
 const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
 
+/// The coreutils `timeout` every run of the binary goes through (this
+/// module is compiled on Linux only).
+const TIMEOUT: &str = "/usr/bin/timeout";
+/// How long a run may take before `timeout` stops it with `SIGTERM`, and
+/// then how long until it sends `SIGKILL`: a hung binary ends the run
+/// with exit 124, outside 0 to 6, or, if it ignores `SIGTERM`, with
+/// `timeout` itself killed by `SIGKILL` (no exit code), so the test fails
+/// instead of hanging.
+const RUN_LIMIT: &str = "120s";
+const KILL_AFTER: &str = "10s";
+
 /// The end of every `status` that succeeded.
 const STATUS_OK: &str = "result: ok; the service answered; status changes nothing\n";
 
@@ -888,18 +911,36 @@ impl Workstation {
     }
 
     /// Runs the binary with `arguments` (the command first), with an
-    /// empty environment; checks that it exited with a code from 0 to 6
-    /// and printed printable ASCII only, and keeps the run.
+    /// empty environment, under [`TIMEOUT`] (its output is the binary's);
+    /// checks that it exited with a code from 0 to 6 and printed printable
+    /// ASCII only, and keeps the run.
     fn run(&mut self, arguments: Vec<OsString>) -> Run {
         let command = arguments[0].to_string_lossy().into_owned();
         let bin = &self.bin;
-        let output = call(|| Command::new(bin).args(&arguments).env_clear().output())
-            .unwrap_or_else(|err| panic!("{command}: the binary could not be run: {err}"));
-        let code = output
-            .status
-            .code()
-            .unwrap_or_else(|| panic!("{command}: ended without an exit code: {}", output.status));
-        assert!((0..=6).contains(&code), "{command}: exit code {code}");
+        let output = call(|| {
+            Command::new(TIMEOUT)
+                .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
+                .arg(bin)
+                .args(&arguments)
+                .env_clear()
+                .output()
+        })
+        .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
+        let code = output.status.code().unwrap_or_else(|| {
+            panic!(
+                "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
+                     and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
+                output.status
+            )
+        });
+        assert!(
+            (0..=6).contains(&code),
+            "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
+             it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
+             {:?}, stderr {:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let run = Run {
             code,
             stdout: printable(output.stdout, "standard output", &command),
@@ -949,51 +990,100 @@ impl Workstation {
     }
 }
 
-/// What no run may print, in each form a leak would take: the test seeds
-/// of the recovery keys and of the operator keys (raw, and in lowercase
-/// and uppercase hexadecimal), the operator keys' DER and their raw public
-/// keys (hexadecimal), the signature (raw, in hexadecimal of either case,
-/// its first eight bytes, base64 standard and URL-safe), `M` (in
-/// hexadecimal, whole and its first 16 bytes) and the paths of the
-/// sockets and of the workstation's files.
-fn secrets(signature: &[u8; 64], message: &[u8], paths: &[&Path]) -> Vec<Vec<u8>> {
+/// The hexadecimal forms of `bytes`, lowercase and uppercase, whole and
+/// its first 8 bytes (as `needles_of` in `operator/tests/redaction/mod.rs`
+/// lists them).
+fn hex_forms(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let whole = hex(bytes);
+    vec![
+        whole.as_bytes()[..16].to_vec(),
+        whole[..16].to_ascii_uppercase().into_bytes(),
+        whole.to_ascii_uppercase().into_bytes(),
+        whole.into_bytes(),
+    ]
+}
+
+/// The starts of the `Debug` of `bytes` as a byte slice, decimal and
+/// hexadecimal, without the closing bracket (`[81, 81, 81, 81` and
+/// `[51, 51, 51, 51` for bytes 0x51), as `needles_of` in
+/// `operator/tests/redaction/mod.rs` lists them: an array, a slice and a
+/// type that wraps one (`Zeroizing([81, …])`) all print it.
+fn debug_forms(bytes: &[u8]) -> Vec<Vec<u8>> {
+    [format!("{:?}", &bytes[..4]), format!("{:x?}", &bytes[..4])]
+        .map(|shown| shown.trim_end_matches(']').as_bytes().to_vec())
+        .to_vec()
+}
+
+/// What no run may print, each raw, in [`hex_forms`] and in
+/// [`debug_forms`]: the seed of the recovery key the bootstrap enrolled,
+/// [`SEED`] (`sign` reads it from its file; the binary is never given the
+/// other test seeds, only their public keys, so it could print none of
+/// them); the operator keys' DER and their raw public keys; the signature
+/// (also in base64, standard and URL-safe); `M`, whole, and `C`, `M` after
+/// [`CHALLENGE_PREFIX`]; `hashes`, the hashes of `C` the service stored
+/// with the challenge (its `request_digest` and `challenge_hash`); the
+/// recovery public keys raw and in their `Debug` forms (their hexadecimal
+/// is [`recovery_keys`]); and the paths of the sockets and of the
+/// workstation's files.
+fn secrets(
+    signature: &[u8; 64],
+    message: &[u8],
+    hashes: &[Vec<u8>],
+    paths: &[&Path],
+) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut add = |bytes: &[u8]| {
         out.push(bytes.to_vec());
-        out.push(hex(bytes).into_bytes());
-        out.push(hex(bytes).to_ascii_uppercase().into_bytes());
+        out.extend(hex_forms(bytes));
+        out.extend(debug_forms(bytes));
     };
-    for seed in [SEED, NEW_SEED, [1; 32], [2; 32]] {
-        add(&seed);
-    }
+    add(&SEED);
     for n in [1, 2] {
         let der = spki(n);
         add(&der);
         add(&der[ED25519_SPKI_PREFIX.len()..]);
     }
     add(signature);
-    let signature_hex = hex(signature);
-    out.push(signature_hex.as_bytes()[..16].to_vec());
+    add(message);
+    assert!(message.starts_with(CHALLENGE_PREFIX));
+    add(&message[CHALLENGE_PREFIX.len()..]);
+    assert_eq!(hashes.len(), 2);
+    for hash in hashes {
+        add(hash);
+    }
+    for seed in [SEED, NEW_SEED] {
+        let key = recovery_key(seed);
+        out.push(key.as_bytes().to_vec());
+        out.extend(debug_forms(key.as_bytes()));
+    }
     out.push(base64(signature, BASE64).into_bytes());
     out.push(base64(signature, BASE64_URL).into_bytes());
-    let message_hex = hex(message);
-    out.push(message_hex.as_bytes()[..32].to_vec());
-    out.push(message_hex.into_bytes());
     for path in paths {
         out.push(path.as_os_str().as_encoded_bytes().to_vec());
     }
     out
 }
 
-/// The recovery public keys of the tests (raw, and in hexadecimal of
-/// either case): given on the command line, printed only by `status` and
-/// `verify-challenge`.
+/// The hashes of `C` the service stored with the challenge of the
+/// operation `id`: its `request_digest` and its `challenge_hash`.
+async fn challenge_hashes(pool: &PgPool, id: &str) -> Vec<Vec<u8>> {
+    let (request_digest, challenge_hash): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT request_digest, challenge_hash FROM administrative_operation WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    vec![request_digest, challenge_hash]
+}
+
+/// The recovery public keys of the tests in [`hex_forms`]: given on the
+/// command line, printed only by `status` and `verify-challenge`, by
+/// design.
 fn recovery_keys() -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for seed in [SEED, NEW_SEED] {
-        let key = recovery_key(seed).to_hex();
-        out.push(key.clone().into_bytes());
-        out.push(key.to_ascii_uppercase().into_bytes());
+        out.extend(hex_forms(recovery_key(seed).as_bytes()));
     }
     out
 }
@@ -1092,9 +1182,12 @@ fn restore_output(challenge: &Challenge, count: usize, listed: &[String], revisi
 /// A relay between the binary and the transport, at a socket of its own
 /// (mode 0600, this process's UID, the transport's) in a private
 /// directory: it passes the bytes of one connection both ways, unchanged,
-/// and keeps the bytes the service sent.
+/// and keeps the bytes the service sent. Its accept blocks, without a
+/// deadline: once the run is over, [`Tap::finish`] wakes an accept still
+/// waiting with a connection of its own.
 struct Tap {
     path: PathBuf,
+    stopped: Arc<AtomicBool>,
     relay: thread::JoinHandle<Vec<u8>>,
     dir: TempDir,
 }
@@ -1105,22 +1198,18 @@ impl Tap {
         let path = dir.0.join("tap.sock");
         let listener = UnixListener::bind(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
         let service = server.path.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
         let relay = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let client = loop {
-                match listener.accept() {
-                    Ok((client, _)) => break client,
-                    Err(err)
-                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(err) => panic!("the tap accepted no connection: {err}"),
-                }
-            };
-            client.set_nonblocking(false).unwrap();
+            let (client, _) = listener.accept().expect("the tap's accept");
+            drop(listener);
+            // Set before `finish`'s own connection: this one is not the
+            // binary's, which never came.
+            assert!(
+                !stop.load(Ordering::SeqCst),
+                "the tap accepted no connection from the binary"
+            );
             let upstream = UnixStream::connect(&service).unwrap();
             let (mut from_client, mut to_service) =
                 (client.try_clone().unwrap(), upstream.try_clone().unwrap());
@@ -1143,11 +1232,22 @@ impl Tap {
             forward.join().unwrap();
             served
         });
-        Self { path, relay, dir }
+        Self {
+            path,
+            stopped,
+            relay,
+            dir,
+        }
     }
 
-    /// The bytes the service sent, once the connection is over.
+    /// The bytes the service sent, once the run is over. A relay still in
+    /// its accept is woken by a connection of this test's, after the stop
+    /// flag is set, and fails: the binary never connected. Once the relay
+    /// has accepted the binary's connection, that connection is refused
+    /// (the listener is closed) and ignored.
     fn finish(self) -> Vec<u8> {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
         self.relay.join().expect("the tap's relay")
     }
 }
@@ -1166,10 +1266,11 @@ impl Tap {
 /// (`revoked_credential_ids_complete: yes`); a repeat is `not_restorable`
 /// (exit 1, with the hint); the restore's reconcile is `committed` and
 /// lists every revoked ID through the walk; the bootstrap's then
-/// `does_not_match`. Every exit code is within 0 to 6, every output
-/// printable ASCII, and no run prints a seed, a signature, a key's bytes
-/// (the recovery keys aside, which `status` and `verify-challenge` print
-/// by design), `M` or a path.
+/// `does_not_match`. Every `status` prints the transport's clock as
+/// `server_time`. Every exit code is within 0 to 6, every output
+/// printable ASCII, and no output holds what [`secrets`] lists, in the
+/// forms it lists (the recovery public keys in hexadecimal aside, which
+/// `status` and `verify-challenge` print by design).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_transport() {
     let bin = operator_bin();
@@ -1200,6 +1301,7 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
 
     // Before the bootstrap: the binary's verdict is the library's.
     let run = ws.online("status", &socket, reconcile_bootstrap.clone());
+    assert_server_time(&run, &clock);
     let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
     let verdict = BootstrapVerdict::of(&bootstrap, &state);
     assert_eq!(verdict, BootstrapVerdict::RepeatBootstrap);
@@ -1245,6 +1347,7 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
 
     // Its reconcile with the same flags: the library's verdict, matches.
     let run = ws.online("status", &socket, reconcile_bootstrap.clone());
+    assert_server_time(&run, &clock);
     let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
     let verdict = BootstrapVerdict::of(&bootstrap, &state);
     assert_eq!(verdict, BootstrapVerdict::Matches { enabled: true });
@@ -1343,16 +1446,28 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     ];
     arguments.extend(expectations.iter().cloned());
     let run = ws.run(arguments);
-    assert_eq!(run.code, 0, "{run:?}");
-    assert!(
-        run.stdout.ends_with(
-            "replacement_confirmed: yes\nresult: ok; every check passed, the replacement is \
-             confirmed\n"
-        ),
-        "{run:?}"
+    let plan = challenge.plan();
+    let printed = format!(
+        "clock: --now {now}\noperation_id: \"{}\"\nexpected_revision: {}\nexpires_at: {}\n\
+         instance_id: \"{}\"\nrecovery_key_epoch: {}\nadmin_id: \"{}\"\ncredential_id: \"{}\"\n\
+         binding_id: \"{}\"\npublic_identity: \"{}\"\ntrust_anchor_ref: \"{}\"\n\
+         new_recovery_public_key: {}\ngiven: instance_id, expires_at, recovery_key_epoch, \
+         public_identity, trust_anchor_ref, new_recovery_public_key\nnot checked (generated by \
+         the service): admin_id, credential_id, binding_id\nreplacement_confirmed: yes\nresult: \
+         ok; every check passed, the replacement is confirmed\n",
+        issued.operation_id,
+        issued.expected_revision,
+        issued.expires_at,
+        plan.instance_id,
+        plan.recovery_key_epoch,
+        plan.admin_id,
+        plan.credential_id,
+        plan.binding_id,
+        plan.public_identity,
+        plan.trust_anchor_ref,
+        plan.new_recovery_public_key.to_hex(),
     );
-    assert_eq!(value(&run.stdout, "operation_id"), issued.operation_id);
-    assert_eq!(run.stderr, "");
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
 
     let seed_file = ws.seed_file(SEED);
     let response_file = ws.path("response");
@@ -1367,16 +1482,12 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     ];
     arguments.extend(expectations);
     let run = ws.run(arguments);
-    assert_eq!(run.code, 0, "{run:?}");
-    assert!(
-        run.stdout.ends_with(&format!(
-            "operation_id: \"{}\"\nreplacement_confirmed: yes\nresult: ok; the challenge is \
-             signed, the response artifact is written to --out\n",
-            issued.operation_id
-        )),
-        "{run:?}"
+    let printed = format!(
+        "clock: --now {now}\noperation_id: \"{}\"\nreplacement_confirmed: yes\nresult: ok; the \
+         challenge is signed, the response artifact is written to --out\n",
+        issued.operation_id
     );
-    assert_eq!(run.stderr, "");
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
     let response = signed(&challenge, 2, clock.now());
     assert_eq!(
         fs::read(&response_file).unwrap(),
@@ -1385,7 +1496,6 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     let response_flag: Vec<OsString> = vec!["--response".into(), response_file.into()];
 
     // The preview and the restore: the plan's replacement.
-    let plan = challenge.plan();
     let run = ws.online("preview", &socket, response_flag.clone());
     let printed = format!(
         "admin_id: \"{}\"\ncredential_id: \"{}\"\nbinding_id: \"{}\"\nnew_recovery_key_epoch: \
@@ -1423,11 +1533,13 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     let mut rest: Vec<OsString> = vec!["--reconcile".into(), "restore".into()];
     rest.extend(response_flag);
     let run = ws.online("status", &socket, rest);
+    assert_server_time(&run, &clock);
     assert_eq!(RestoreVerdict::of(&status), RestoreVerdict::Committed);
     assert_reconciled_restore(&run, &status, &revoked);
 
     // The bootstrap no longer matches: the recovery key was rotated.
     let run = ws.online("status", &socket, reconcile_bootstrap);
+    assert_server_time(&run, &clock);
     let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
     let verdict = BootstrapVerdict::of(&bootstrap, &state);
     assert_eq!(verdict, BootstrapVerdict::DoesNotMatch);
@@ -1438,9 +1550,11 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     );
 
     assert_eq!(ws.runs.len(), 12);
+    let hashes = challenge_hashes(&pool, &issued.operation_id).await;
     let mut secret = secrets(
         &response.signature,
         &issued.challenge,
+        &hashes,
         &[&socket, &server._dir.0, &tap_path, &tap_dir, &ws.dir.0],
     );
     secret.push(served);
@@ -1448,6 +1562,13 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
 
     server.stop().await;
     db.drop([pool]).await;
+}
+
+/// The first line of a `status` of the binary: `server_time`, the
+/// transport's clock in microseconds, exactly.
+fn assert_server_time(run: &Run, clock: &TestClock) {
+    let line = format!("server_time: {}\n", micros_of(clock.now()));
+    assert!(run.stdout.starts_with(&line), "{line}: {run:?}");
 }
 
 /// A `status --reconcile restore` of the binary that succeeded on the
@@ -1517,21 +1638,25 @@ async fn the_operator_binary_lists_every_page_of_a_restore_through_the_transport
     let mut rest: Vec<OsString> = vec!["--reconcile".into(), "restore".into()];
     rest.extend(response_flag.iter().cloned());
     let run = ws.online("status", &socket, rest);
+    assert_server_time(&run, &clock);
     assert_eq!(RestoreVerdict::of(&status), RestoreVerdict::Committed);
     assert_eq!(revoked.len(), 2 * PAGE + 1);
     assert_reconciled_restore(&run, &status, &revoked);
 
     // Without the reconcile: the same list, and no verdict.
     let run = ws.online("status", &socket, response_flag);
+    assert_server_time(&run, &clock);
     assert_eq!(run.code, 0, "{run:?}");
     assert!(run.stdout.contains(&revoked_lines(&revoked)), "{run:?}");
     assert!(run.stdout.ends_with(&format!("\n{STATUS_OK}")), "{run:?}");
     assert!(!run.stdout.contains("verdict:"), "{run:?}");
 
+    let hashes = challenge_hashes(&pool, challenge.operation_id()).await;
     ws.assert_redacted(
         &secrets(
             &response.signature,
             challenge.message(),
+            &hashes,
             &[&socket, &server._dir.0, &ws.dir.0],
         ),
         &recovery_keys(),

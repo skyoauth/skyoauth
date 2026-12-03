@@ -407,12 +407,23 @@ them (the client is Unix), with the access-control-list residual of
   bootstrap's reconcile, then `does_not_match`. A second test restores
   2001 revoked IDs: `restore` lists the first 1000 with
   `revoked_credential_ids_complete: no`, and `status`, with the reconcile
-  and without, lists all 2001 over three pages. Every exit code is checked
-  to be within 0 to 6 and every output printable ASCII, and no run may
-  print a seed (raw or hexadecimal), the signature (hexadecimal or
-  base64), an operator key's DER or public key, `M` or a path; the
-  recovery public keys only in `status` and `verify-challenge`, which
-  print them by design.
+  and without, lists all 2001 over three pages. `verify-challenge`,
+  `sign` (its clock line included) and the writes are checked against
+  their whole expected output, and every `status` against its
+  `server_time`, the transport's clock. Each run goes through coreutils
+  `timeout` (120 s, then `SIGKILL` 10 s later), so a hung binary fails
+  the test. Every exit code is checked to be within 0 to 6 and every
+  output printable ASCII. What the outputs are checked not to hold, in
+  each run: the seed `sign` reads, the signature, an operator key's DER
+  and public key, `M`, `C` (`M` after its prefix) and the hashes of `C`
+  the service stored with the challenge (`request_digest`,
+  `challenge_hash`), each raw, in lowercase and uppercase hexadecimal
+  (whole and its first 8 bytes) and as the start of the `Debug` of its
+  bytes (decimal and hexadecimal), and the signature also in base64; the
+  recovery public keys raw and as `Debug`; and the paths of the sockets
+  and of the workstation's files. The recovery public keys in
+  hexadecimal are checked only outside `status` and `verify-challenge`,
+  which print them by design.
 - **Mutants** (by hand, each must turn a test red): a store failure after
   a write as 1; an unknown read as 5, or an unknown write as 6; not sent
   as 5; `--out` re-encoded from the parsed reply (a missing newline, say);
