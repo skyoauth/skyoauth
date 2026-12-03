@@ -827,8 +827,11 @@ after the encode and fails otherwise (6.5, "As built").
   `milestones=(tests/demo/golden/*/)`, under the same `shopt`, to
   `render.mjs --milestone`, and with no directory says so and renders
   nothing. The render and verify steps run `if: ${{ !cancelled() }}`; the
-  verify step has `id: verify` and no `continue-on-error`, and the upload
-  runs `if: ${{ !cancelled() && steps.verify.outcome == 'success' }}`, so
+  verify step has `id: verify` and no `continue-on-error` (so a failed
+  check fails the job; the upload's gate does not need that, since a
+  step's `outcome` is its result before `continue-on-error` applies), and
+  the upload runs `if: ${{ !cancelled() && steps.verify.outcome ==
+  'success' }}`, so
   an artifact is uploaded only after a passing `sha256sum --strict -c`
   (`!cancelled()` keeps it after a failed render or e2e test, whose
   verified outputs are still uploaded); the upload adds `*.milestone.json`.
@@ -837,23 +840,46 @@ after the encode and fails otherwise (6.5, "As built").
   milestone failed still uploads the milestones that rendered and passed
   the checksum check, and the run's own result is the only sign that
   something is missing.
-- `workflows.test.mjs` pins, each with mutants it must catch: the
-  `check-milestone` step's shape, glob, keys, stray-file failure and exact
-  command; in `demo.yml` the checkout and the commit step exactly, no `${{
-  }}` inside any script, no `defaults:`, `render.mjs` only in the two render
+- `workflows.test.mjs` pins, each with mutants it must catch: no CR, NEL,
+  LS or PS anywhere in `ci.yml` or `demo.yml` (YAML reads each as a line
+  break, the line patterns do not; one finding, CRLF line ends included),
+  and, outside block scripts, no anchor, alias or tag, no `?` key and no
+  double-quoted scalar with a backslash or over several lines (YAML the
+  line patterns do not read: `"u\x73es":`, `"\x24{{ ... }}"`, `run: *a`);
+  the `check-milestone` step's shape, glob, keys, stray-file failure and
+  exact command; the scripts of that step and of the two render steps
+  exactly, command for command against one approved text per step (the
+  finding names its constant and the first differing line, expected and
+  found),
+  read as bash reads them: only comments, blank lines, indentation, the
+  blanks between words outside quotes and where a command is split over
+  continuation lines may differ (a backslash-newline in single quotes, a
+  backslash in a comment and a `#` glued to a word, after a `)` too, are
+  compared), so no command can be added, dropped, moved or changed (an
+  `exit 0` or `set +e` before the command, a removed `shopt` or `test -d`,
+  two lines swapped, a word of an echo); in `demo.yml` the checkout and
+  the commit step exactly, no `${{ }}` inside any script, comment lines
+  included (GitHub substitutes it in the whole run string before bash
+  starts), no `defaults:`, `render.mjs` only in the two render
   steps, each in one shape (`if: ${{ !cancelled() }}`, `shell: bash`, only
   `DEMO_KEEP_RAW` in `env:`, a `run: |` block: no `working-directory`,
   folded block or other shell), with one exact whole command (nothing
-  chained to it: no `|| true`, `; true` or trailing `&`), no `cd`, `pushd`
-  or `popd`, and positive allow-lists on its variables (`milestones` is
+  chained to it: no `|| true`, `; true` or trailing `&`), which is also
+  the script's last command, after none ending in `||`, `&&` or `|` (so no
+  `true ||` line before it, no `if false; then ... fi` or uncalled
+  function around it), no here-document (`<<`) in the script, no `cd`,
+  `pushd` or `popd`, and positive allow-lists on its variables (`milestones` is
   only ever the one glob and its expansions, so `--milestone` names only
   `tests/demo/golden/*/`); `scripts/demo/sample` named nowhere in
   `demo.yml` but as the sample transcript; the verify step exactly and the
   upload gated on its outcome; the upload globs exactly; the triggers with
-  nothing under or after `workflow_dispatch:`; the actions at any major tag
-  (`@v<N>`, so a Dependabot bump passes; `@main` or a SHA fails); and the
-  timeout of 6.5, computed when the test runs, so a golden directory that
-  cannot be timed fails those tests, not the whole file.
+  nothing under or after `workflow_dispatch:`, blank lines or not; every
+  `uses` key written `uses: <action>` (not `-   uses:`, `uses :`,
+  `"uses":` or `{ uses: ... }`), and every action GitHub's own at a major
+  tag, `actions/<name>@v<N>` (so a Dependabot bump passes; `@main`, a
+  SHA, `@v7.1`, no ref, another owner, a local or a docker action fails);
+  and the timeout of 6.5, computed when the test runs, so a golden
+  directory that cannot be timed fails those tests, not the whole file.
 - **A milestone PR** adds `tests/demo/golden/<m>/` (its `milestone.json`
   and one golden file per journey, 6.2) and raises `demo.yml`'s
   `timeout-minutes` to the value `workflows.test.mjs` names; no other
@@ -861,9 +887,10 @@ after the encode and fails otherwise (6.5, "As built").
 - Not pinned: a write into `tests/demo/golden/` by another step at run
   time (only naming `scripts/demo/sample` in `demo.yml` is refused); an
   environment set where the render steps' `env:` pin does not reach:
-  `BASH_ENV` (or another variable bash reads) one level up, in the job's or
-  the workflow's `env:`, or through `$GITHUB_ENV`; and anything hidden
-  behind `eval` or an indirect expansion.
+  `BASH_ENV` or `NODE_OPTIONS` (or another variable bash or node reads)
+  one level up, in the job's or the workflow's `env:`, or through
+  `$GITHUB_ENV`; and anything hidden behind `eval` or an indirect
+  expansion in a step whose script is not pinned exactly.
 
 **6.8 Size and retention.** Measured on the sample (23.2 s, mostly a still
 terminal): 518 kB, about 180 kbit/s or 1.3 MB a minute. A five-minute
