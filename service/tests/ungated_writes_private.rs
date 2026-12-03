@@ -492,7 +492,10 @@ const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"]
 /// (`bootstrap_steps`, `issue_steps`, `restore_steps`), of `crate::trust` (each
 /// module's private `append_stamped`) and of `crate::operation` (the approval's
 /// `approve_steps` and `revoke_steps`, the toggle's `toggle_steps`, and
-/// `insert_pending`, which the gated `submit_*` writes call). The resource
+/// `insert_pending`, which the gated `submit_*` writes call); the audit append
+/// is also named, through `test_support`, by the `append` that seeds the
+/// audit sink forwarder's database unit tests (it follows their
+/// `impl Drop for Db`). The resource
 /// server, assignment, checker, action, tenant and principal writers, the
 /// service identity writers and the grant create, update and delete are
 /// defined and re-exported `pub(crate)`, named by their wrapper, and called
@@ -628,6 +631,7 @@ trust/keyset.rs |         impl Drop for Db { | create_admin_credential | 1
 trust/keyset.rs |         impl Drop for Db { | create_admin_role_binding | 1
 trust/source.rs | use crate::persistence::registry::{ | append_audit_event | 1
 trust/source.rs | async fn append_stamped( | append_audit_event | 1
+audit_sink/forward.rs |     impl Drop for Db { | append_audit_event | 1
 persistence/registry/audience.rs | pub(crate) async fn create_resource_server_checker<'e>( | create_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn update_resource_server_checker<'e>( | update_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn add_resource_server_checker_tenant<'e>( | add_resource_server_checker_tenant | 1

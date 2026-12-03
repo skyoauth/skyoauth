@@ -4,14 +4,18 @@
 //! create databases (`CREATEDB`); each test creates and drops its own
 //! database. Tests that create roles also need `CREATEROLE`, and the
 //! replica-role tests `GRANT SET ON PARAMETER session_replication_role`
-//! (PostgreSQL 15 or later). One test needs a superuser, to create a
-//! superuser role (`runtime_privileges.rs`,
-//! `the_runtime_role_check_refuses_members_of_a_superuser_role`); without
-//! one it prints a notice and passes, unless
-//! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (CI sets it). Nextest and libtest
-//! capture a passing test's output, so the notice shows only with
-//! nextest's `--no-capture` or `--success-output` (libtest's `--nocapture`
-//! or `--show-output`). No other test needs a superuser. The tests are
+//! (PostgreSQL 15 or later). Seven tests need a superuser (the root
+//! `README.md`'s superuser row lists them and why): one in
+//! `runtime_privileges.rs`
+//! (`the_runtime_role_check_refuses_members_of_a_superuser_role`) and six
+//! in `start_checks.rs`, of which
+//! `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on`
+//! returns before it asks on PostgreSQL 16 or earlier. Without one each
+//! prints a notice and passes, unless `SKYOAUTH_IT_REQUIRE_SUPERUSER` is
+//! set (CI sets it). Nextest and libtest capture a passing test's output,
+//! so the notice shows only with nextest's `--no-capture` or
+//! `--success-output` (libtest's `--nocapture` or `--show-output`). No
+//! other test needs a superuser. The tests are
 //! `#[ignore]`d, so runs without a database report them as ignored; run
 //! them with `cargo nextest run --run-ignored all` (as the
 //! `service-nextest` CI job does) or `cargo test -- --include-ignored`. An

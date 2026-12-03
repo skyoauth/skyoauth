@@ -1,13 +1,14 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b, 3 and
-5 of the rollout (section 6) are implemented; PR 4 is not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b, 3, 4
+and 5 of the rollout (section 6) are implemented.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
 differs from the plan, is under "PR 1 as implemented", "PR 2b as built",
-"PR 3 as implemented" and "PR 5 as implemented" in section 6. Each choice is labelled
+"PR 3 as implemented", "PR 4 as built" and "PR 5 as implemented" in section 6.
+Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -40,7 +41,7 @@ with the pinned `search_path` of the guard functions".
   router before the rustls acceptor (S6). So "one URL serves both" is true
   of the deployment contract, not yet of a running server, and the split
   can land before the first slice that gives `serve()` a pool.
-- **No grants.** No migration of `0001` to `0011` issues a `GRANT` or a
+- **No grants.** No migration of `0001` to `0012` issues a `GRANT` or a
   `REVOKE`, and none creates a `SECURITY DEFINER` function. Every table,
   `_sqlx_migrations` included, is owned by the role that ran `migrate`. The
   README prescribes grants in prose ("What 0004 adds" :796-801, "What 0005
@@ -256,6 +257,7 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `egress_allowlist_entry`           | yes    | `status`                                                                                                                            | no     | `admin::egress` (`instance.rs:107`, `:143-145`); locked `FOR SHARE` by `trust::source` (`source.rs:472`) and the `0011` guard (F1) |
 | `audit_chain_head`                 | no     | `sequence`, `head_hash`                                                                                                             | no     | `registry::events` only (`events.rs:529` `FOR UPDATE`, `:542`)                                                                     |
 | `audit_event`                      | yes    | **none**                                                                                                                            | **no** | `registry::events` only (`events.rs:536`); the `0005` guards read `id`, `tenant_id`; `verify_audit_chain` reads all (`:768`)       |
+| `audit_sink_cursor`                | no     | `acked_sequence`, `acked_hash`, `config_digest`, `lease_owner`, `lease_expires_at`, `updated_at`                                     | no     | `audit_sink` forwarder only (D6b: `cursor.rs` acquire, advance, release); one row seeded by `0012`; guards `_no_delete`, `_no_truncate` and the monotonic `BEFORE UPDATE` trigger, which reads `audit_chain_head` (`SELECT`, no lock) |
 | `resource_server`                  | yes    | `name`, `allowed_profiles`, `scopes`, `constraint_versions`, `status`                                                               | no     | `admin::workload` (`audience.rs:52`, `:106-108`; `admin/workload.rs:323`)                                                          |
 | `audience_tenant_assignment`       | yes    | `allowed_profiles`, `allowed_scopes`, `constraint_versions`, `status`                                                               | no     | `admin::workload` (`audience.rs:129`, `:195-197`; `admin/workload.rs:327`); locked by the `0010` guard (F1)                        |
 | `resource_server_checker`          | yes    | `public_mtls_identity`, `status`                                                                                                    | no     | `admin::workload` (`audience.rs:217`, `:268-270`, `:299`, `:333`)                                                                  |
@@ -278,7 +280,8 @@ or `REFERENCES` (foreign key checks run as the table owner, README
 | `consumed_assertion`               | yes    | **none**                                                                                                                            | no     | `registry::assertion` only (`assertion.rs:147`, `:223`), no conflict target, so `INSERT` alone (README :1034-1039); no `SELECT`    |
 
 **Must not hold.** `UPDATE`, `DELETE` or `TRUNCATE` on `audit_event`;
-`INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head`; `UPDATE` on
+`INSERT`, `DELETE` or `TRUNCATE` on `audit_chain_head` and on
+`audit_sink_cursor` (D6b; its one row is seeded by `0012`); `UPDATE` on
 `consumed_assertion`; `DELETE` on any table that the `0001`, `0002` and
 `0006` guards keep undeletable (every table above marked "no" except
 `_sqlx_migrations`, `consumed_assertion` and `principal_binding`, whose
@@ -389,11 +392,13 @@ and `consume_assertion_set`.
   `pg_catalog` and `pg_temp` for the chain functions of `0002` (:320-378),
   the `0004` binding-set check (:618-620) and the `0009` list guard
   (:133-135); `pg_catalog, pg_temp` for the others (`0002`, `0005`, `0006`,
-  `0009`, `0010`:81-84, `0011`:96-99), the table readers among them naming
-  their tables with the schema resolved at migrate time. The one exception
-  is `skyoauth_reject_mutation()` of `0001`, which resolves no names and is
-  unpinned by design (README :78-82). None is `SECURITY DEFINER`; `0005`,
-  `0010` and `0011` say `SECURITY INVOKER` explicitly. So there is no
+  `0009`, `0010`:81-84, `0011`:96-99, and
+  `skyoauth_audit_sink_cursor_monotonic()` of `0012`:85-89), the table
+  readers among them naming their tables with the schema resolved at
+  migrate time. The one exception is `skyoauth_reject_mutation()` of
+  `0001`, which resolves no names and is unpinned by design (README
+  :78-82). None is `SECURITY DEFINER`; `0005`, `0010`, `0011` and `0012`
+  say `SECURITY INVOKER` explicitly. So there is no
   in-place amendment and no `ALTER FUNCTION ... SET search_path`.
 - **The proof exists for a non-owner role.** The catalog test
   `assert_functions_pin_search_path` (`service/tests/schema_foundation.rs:196-259`)
@@ -520,8 +525,9 @@ root and migrations READMEs; the test session owns `service/tests/*`,
      `USAGE`, is exact again: the refusal is `GrantsStepError::Refused`
      and the test asserts its whole message, which names only the missing
      `USAGE` and its fix.
-  4. **test:** R8's negatives. Refusal paths PR 3's tests do not reach,
-     where a mutant that drops or narrows the path survives them:
+  4. **test (built; see "PR 4 as built"):** R8's negatives. Refusal
+     paths PR 3's tests do not reach, where a mutant that drops or narrows
+     the path survives them:
      `TRUNCATE`, `TRIGGER` and `REFERENCES` by any route (no test grants
      them, directly, through `PUBLIC` or through a membership); a missing
      `DELETE` on a table the grants file lists it for; sequence privileges
@@ -658,7 +664,7 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   and `admin_role_binding.role`, among other tables).
   `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
   in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
-  columns for all 28 tables, written out in the test, and compares each
+  columns for all 29 tables, written out in the test, and compares each
   entry with them; widening an entry now takes a second edit. The two
   gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the
@@ -779,6 +785,123 @@ Residual risks, and conditions for PR 5:
   there with `OtherDatabase`. PR 2b's harness and PR 5's start check need
   a role per database, or a harness that runs the role check only where
   the role is used alone.
+
+**PR 4 as built.** Test code only; no production code, migration or grants
+file change. Twelve tests in `service/tests/start_checks.rs` and one in
+`service/tests/runtime_privileges.rs`, each asserting the exact violations
+(and, for one of each class, the whole message). "Through a membership"
+is a role the runtime role is a member of without `INHERIT`
+(`non_inheriting_member`, which asserts that `pg_has_role` gives `MEMBER`
+but not `USAGE` and, from PostgreSQL 16 on, that the membership's
+`inherit_option` is false): an inheriting one shows in the runtime role's
+own `has_*_privilege`, so only a non-inheriting one shows that the check
+looks at every role in _R_. Each route the grants step does not revoke is
+also run through `apply_runtime_privileges`, which is refused.
+
+- `truncate_trigger_and_references_are_refused_by_every_route`: on
+  tables the grants file gives other privileges to and on `schema_info`,
+  granted directly (`REFERENCES` also on one column only), to `PUBLIC`
+  (also refused as `PublicGrant`) and through a membership.
+- `a_delete_held_through_a_membership_is_refused`: an extra `DELETE`
+  through a membership, and a listed `DELETE` held only by the member,
+  which is `Missing` (the role the queries run as must hold it).
+- `a_missing_delete_update_or_insert_is_refused_with_its_columns`: `DELETE`
+  revoked on the five tables that list it, two `UPDATE` columns of `tenant`
+  (reported in table order), and `INSERT` on `principal`.
+- `sequence_privileges_and_ownership_are_refused`: a sequence the table
+  owner creates, with `USAGE`, `SELECT` and `UPDATE` each alone, to the
+  runtime role and to `PUBLIC`, and each alone through a membership, where
+  the grants step is refused too; and the sequence given to the runtime
+  role (`OwnsObjects` and the owner's privileges).
+- `create_on_the_schema_through_a_membership_is_refused` (`via` names the
+  member).
+- `privileges_in_another_database_through_a_membership_are_refused`
+  (through `non_inheriting_member`): `CONNECT`, `TEMPORARY` and `CREATE`
+  on another database (its ACL), each alone, a table privilege there
+  (`pg_shdepend`), and ownership of a database whose ACL was never set
+  (`datdba` only: `ALTER DATABASE … OWNER` on a database with an ACL
+  writes the new owner into it, which hid the ownership route in the
+  first version of the test); each is refused by the check and by the
+  grants step, which revokes nothing in another database.
+- `the_role_check_refuses_a_role_that_does_not_exist`: exactly
+  `NotFound`, with its message.
+- `a_login_with_usage_on_no_schema_is_refused_as_no_schema`: `USAGE` on
+  the migrations' schema revoked from `PUBLIC` and the runtime role in the
+  test's database; the login's `current_schema()` is null and it is
+  refused with exactly `NoSchema`, with its message.
+- `column_level_public_grants_are_refused`: `UPDATE` of a listed column
+  (only `PublicGrant`), of unlisted columns, and `REFERENCES`.
+- `maintain_is_asked_only_from_postgresql_17_on`: before 17 it shows that
+  `has_table_privilege(…, 'MAINTAIN')` is an error (`22023`) and that both
+  checks pass, so the check never evaluates it; from 17 on (CI's 17.12
+  only; not run locally) a `MAINTAIN` through a membership is refused, by
+  the check and by the grants step.
+- `a_stored_replica_setting_for_every_role_in_the_database_is_refused`:
+  `ALTER ROLE ALL IN DATABASE <test database> SET` (the same
+  `pg_db_role_setting` row as `ALTER DATABASE … SET`, scoped to the test's
+  database and dropped with it), refused as `CurrentUser` through the
+  session's value and by name as `DATABASE <database>`, each with its
+  whole message (role, value and the `RESET` that removes it).
+- `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name`
+  (a superuser test): the bare `ALTER ROLE ALL SET` is cluster-wide, and
+  committed it would be the default of every new session of every
+  concurrent test and the role check would refuse every role by name, so
+  it is made in a transaction that is never committed, and `check_role`
+  (`Named`) runs inside it, where the row is visible; the whole message
+  is asserted. A second session reads the cluster-wide
+  `session_replication_role` entries before, during and after it, and
+  they must be equal: a cluster that already stores `origin` passes, and
+  one that already stores another value (which the role check refuses,
+  `local` too, so every grants step is refused there) fails before the
+  test changes anything, reporting the stored value and naming the
+  `RESET`. Its `CurrentUser` refusal,
+  which needs a committed setting and a new session, is the session-value
+  row the other stored-setting tests cover; it is not run in a shared
+  cluster. The preset cases were run only in a throwaway cluster.
+- R13, `the_grants_step_leaves_no_runtime_role_setting_on_its_connection`:
+  on a pool of one connection (the backend is compared) whose session
+  value of the setting is first set to `prior`, the value is still `prior`
+  after a committed, a refused and a failed (`P0001`) grants step.
+  `apply_runtime_privileges` sets it with `set_config(…, true)`,
+  transaction-local, so the test passes; with `false`, or with the
+  session value reset or emptied around the step, it fails.
+
+*Mutants*, each applied alone to `start_checks.rs`, `runtime_privileges.rs`
+or the grants file and run against the lib unit tests and both files (as a
+superuser, PostgreSQL 16.15): of 39, 38 fail a test. Killed only by the
+new tests: `TRUNCATE`, `TRIGGER` or `REFERENCES` dropped from the
+table-level comparison or from the `PUBLIC` table grants (the
+`REFERENCES` one also by the unit pin of the `MAINTAIN` list),
+`REFERENCES` asked with `has_table_privilege` (a column-only grant
+missed), the table-level and the sequence comparison and `CREATE` on the
+schema and other databases limited to the checked role, `CREATE`'s `via`
+list ignoring members, the table-level `Missing` dropped, a listed
+privilege accepted from any role in _R_, missing `UPDATE` columns ignored,
+sequences never asked, narrowed to `USAGE`, or not counted as owned,
+ownership of another database dropped, the `UPDATE` and `REFERENCES`
+column `PUBLIC` grants ignored, the bare `ROLE ALL` setting ignored or
+mislabelled, and R13's `set_config(…, false)`, a `RESET` of the setting
+after the commit and an empty session value set before the transaction,
+the `not_found` and the `no_schema` rows dropped (each survived the whole
+suite before), and the stored-setting message without its role or its
+value (each survived before). Controls, already killed by PR 3's tests
+too: a missing `INSERT` ignored, the other database's ACL route dropped,
+the session value ignored, `MAINTAIN` always asked (every check fails on
+16), and the grants step accepting a refusal made only of
+`OtherDatabase` violations (PR 3's
+`the_grants_step_refuses_a_role_with_privileges_in_another_database`);
+with only one of its grants-step assertions kept, the other-database
+test kills it through each route alone (`CONNECT`, `TEMPORARY`,
+`CREATE`, the table privilege and the ownership), and with none it
+passes. A fixture mutant that grants `non_inheriting_member`'s membership
+`WITH INHERIT TRUE`, or without `NOINHERIT`, fails its assertion. The one survivor, as expected on 16:
+`MAINTAIN` never asked, killed on 17 only by the `MAINTAIN` tests. The two
+bare `ROLE ALL` mutants survive without a superuser, where that test
+returns with a notice. The PR 2b survivor that dropped `GRANT USAGE ON
+SCHEMA` from the grants file (with or without its guard) is killed by
+PR 3's `a_migrate_role_with_the_grant_option_grants_usage_on_the_schema`
+and `the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_schema`
+(no lib unit test reads it), so PR 4 adds no test for it.
 
 **PR 5 as implemented.** `serve()` (`service/src/main.rs`) installs its
 signal handlers first (SIGTERM and SIGINT, both registered before
@@ -1021,8 +1144,9 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
   the `MEMBER` lookup on 15 and on 16 or later) were designs for PR 3 when
   this text was written; PR 3's tests ran them on 16.15 locally. CI's
   17.12 executes the version-gated `MAINTAIN` call, and the `MAINTAIN` and
-  `pg_maintain` refusal tests, added with the review of PR 3, run on 17 or
-  later only.
+  `pg_maintain` refusal tests, added with the review of PR 3, and the
+  refusal half of PR 4's `maintain_is_asked_only_from_postgresql_17_on`,
+  run on 17 or later only (PR 4's runs were on 16.15).
 
 ## What this does not do
 

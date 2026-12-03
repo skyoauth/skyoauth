@@ -107,6 +107,14 @@ const fn case(
     }
 }
 
+/// The `timestamptz` columns added after `0007`, which carry the same
+/// named range check from the migration that adds them. They are not in
+/// [`RANGE_CASES`], whose rows the `0006` upgrade precondition counts.
+const LATER_RANGE_COLUMNS: [(&str, &str); 2] = [
+    ("audit_sink_cursor", "lease_expires_at"),
+    ("audit_sink_cursor", "updated_at"),
+];
+
 /// Every `timestamptz` column of `0001` to `0005`.
 const RANGE_CASES: [RangeCase; 15] = [
     case("schema_info", "created_at", "true", "", OUTSIDE, BOUNDS),
@@ -476,7 +484,9 @@ async fn every_timestamp_column_has_a_named_range_check() {
     columns.sort();
     let mut expected: Vec<(String, String)> = RANGE_CASES
         .iter()
-        .map(|c| (c.table.to_string(), c.column.to_string()))
+        .map(|c| (c.table, c.column))
+        .chain(LATER_RANGE_COLUMNS)
+        .map(|(table, column)| (table.to_string(), column.to_string()))
         .collect();
     expected.sort();
     assert_eq!(columns, expected);
@@ -498,12 +508,14 @@ async fn every_timestamp_column_has_a_named_range_check() {
     checks.sort();
     let mut expected: Vec<(String, String, String, String, bool)> = RANGE_CASES
         .iter()
-        .map(|c| {
+        .map(|c| (c.table, c.column))
+        .chain(LATER_RANGE_COLUMNS)
+        .map(|(table, column)| {
             (
-                c.table.to_string(),
-                c.column.to_string(),
-                format!("{}_{}_range_check", c.table, c.column),
-                range_check(c.column),
+                table.to_string(),
+                column.to_string(),
+                format!("{table}_{column}_range_check"),
+                range_check(column),
                 true,
             )
         })
@@ -549,12 +561,9 @@ async fn range_bounds_do_not_depend_on_the_migrating_sessions_time_zone() {
     checks.sort();
     let mut expected: Vec<(String, String)> = RANGE_CASES
         .iter()
-        .map(|c| {
-            (
-                format!("{}_{}_range_check", c.table, c.column),
-                range_check(c.column),
-            )
-        })
+        .map(|c| (c.table, c.column))
+        .chain(LATER_RANGE_COLUMNS)
+        .map(|(table, column)| (format!("{table}_{column}_range_check"), range_check(column)))
         .collect();
     expected.sort();
     assert_eq!(checks, expected);

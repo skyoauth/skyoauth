@@ -264,17 +264,18 @@ tests that need a superuser themselves (the last row):
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
 | `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `serve_start.rs` and `shutdown.rs` among them, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
-| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, `the_role_check_refuses_a_stored_replica_session_replication_role` and `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
+| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
 | `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
-| superuser                                                   | six tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and five in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only five need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
+| superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
 ### Audit sink
 
 The external audit sink is a syslog-over-TLS receiver, set in deployment
 configuration ([audit sink proposal](docs/proposals/audit-sink-forwarder.md)).
-The configuration, its digest and its startup validation are implemented
-(`skyoauth_service::audit_sink`); the forwarder and its wiring into the
-server are later slices, so the server does not read these variables yet.
+The configuration, its digest, its startup validation and the forwarder
+are implemented (`skyoauth_service::audit_sink`); the forwarder's wiring
+into the server is a later slice, so the server does not read these
+variables yet.
 
 | Variable                               | Meaning                                                                                                                                       |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -327,10 +328,12 @@ server are later slices, so the server does not read these variables yet.
   `close_notify`, not even in the same segment (`drain`). Resolve, connect and
   handshake have 10 seconds together, the exchange another 10, so a
   validation can take up to 20 seconds. The resolved addresses are tried in
-  order, one at a time. A failure reports only its step (`resolve`,
-  `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
-  `certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`,
-  `peer_silent`, `timeout`).
+  order, one at a time, each within its share of what remains of the 10
+  seconds (the remaining time divided by the addresses left), so an address
+  that never answers cannot use it all. A failure reports only its step
+  (`resolve`, `connect`, `handshake`, `certificate_untrusted`,
+  `certificate_name`, `certificate_expired`, `protocol`, `peer_alert`,
+  `write`, `drain`, `peer_silent`, `timeout`).
 - The sink's certificate must use a key the `ring` provider verifies (RSA,
   ECDSA on P-256 or P-384, Ed25519): we do not offer the P-521 signature
   schemes, so a sink certificate with a P-521 key fails validation, as
@@ -339,6 +342,18 @@ server are later slices, so the server does not read these variables yet.
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.
+- The forwarder sends each audit event as one RFC 5424 message,
+  `<110>1 TIMESTAMP - skyoauth - audit - MSG`, in RFC 5425 octet-counted
+  framing, at most 8 KiB per frame. MSG is the event's IR-056 envelope as
+  JSON with its `hash` and `prev_hash` (lowercase hex) added. It sends a
+  batch per TLS connection and counts the batch delivered only after the
+  sink answered our `close_notify` with its own and closed cleanly, so a
+  sink may receive an event more than once: it deduplicates by
+  `(sequence, hash)` and alerts on a gap, a fork or a broken link (the
+  proposal's "Receiver rules"). Its position is the table
+  `audit_sink_cursor` (migration `0012`), and it forwards nothing until the
+  instance policy row holds this configuration's digest, which the startup
+  mirror (S8) will write.
 
 ## Operator
 

@@ -10,10 +10,17 @@
 //! [digest](SinkConfig::digest) and the validation time (the mirror, S8).
 //! The trust store is the operator's CA file only: no system roots.
 //!
-//! Not here yet: the forwarder (framing, the stored cursor, the lease and
-//! the forwarding loop, D6b), its wiring into the server (D6c) and the
-//! sink-change handover (D6d, pending a ruling). Nothing in the crate calls
-//! this module yet.
+//! The [`Forwarder`] (D6b) reads the committed audit events after its
+//! stored cursor (`audit_sink_cursor`, migration `0012`), frames them as
+//! RFC 5424 messages in RFC 5425 octet-counted framing, sends them a batch
+//! per TLS connection and advances the cursor only once the sink confirmed
+//! the batch. It holds a lease on the cursor, never a lock across network
+//! I/O, and forwards nothing until S8's mirror writes the policy row's
+//! `audit_sink_config_digest` (see its module docs).
+//!
+//! Not here yet: the wiring into the server (D6c) and the sink-change
+//! handover (D6d, pending a ruling). Nothing in the crate calls this module
+//! yet; [`Forwarder::run_once`] is the test entry point.
 //!
 //! # Not configured is not fatal
 //!
@@ -33,13 +40,20 @@
 //! prints the names the certificate carries).
 
 mod config;
+mod cursor;
+mod forward;
+mod frame;
 mod validate;
 
 pub use config::{
     CA_FILE_VAR, CLIENT_CERT_FILE_VAR, CLIENT_KEY_FILE_VAR, ENDPOINT_VAR, SERVER_NAME_VAR,
     SinkConfig, SinkConfigError,
 };
+pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
+pub use frame::FrameError;
 pub use validate::{StepKind, ValidateError, validate};
 
 #[cfg(test)]
 mod test_acceptor;
+#[cfg(test)]
+mod test_logs;
