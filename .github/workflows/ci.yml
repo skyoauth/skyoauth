@@ -228,7 +228,7 @@ jobs:
       # The milestone directories (docs/proposals/demo-walkthroughs.md §6.3,
       # §6.7): the sample milestone, always passed so the list is never
       # empty, and every tests/demo/golden/*/ directory (none yet), against
-      # the seeds of every committed test key. nullglob: with no golden
+      # the values of every committed test key. nullglob: with no golden
       # directory the glob passes nothing, not itself; dotglob: a hidden
       # directory is passed too, and refused for its name. A .jsonl under
       # tests/demo/golden/ outside a milestone directory fails the step; its
@@ -249,7 +249,7 @@ jobs:
             exit 1
           fi
           if [ "${#keys[@]}" -eq 0 ]; then
-            echo "No *.test-key.json under tests/conformance/fixtures: nothing to check the seeds against"
+            echo "No *.test-key.json under tests/conformance/fixtures: no test key values to check against"
             exit 1
           fi
           secret_files=()
