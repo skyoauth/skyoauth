@@ -480,8 +480,10 @@ recommendation that was made with the question.
    `verdict:` line.
 4. **`--service-uid` required; `--trust-ancestors` defaults to
    `service-or-root`.**
-5. **`--socket` required, no default**, until the binding slice fixes a
-   path.
+5. **`--socket` has the default `/run/skyoauth/local.sock`** (amended
+   2026-12-03: it was required with no default until the binding slice
+   fixed a path; see [local-socket-binding.md](local-socket-binding.md),
+   Q5).
 6. **The verbatim reply for `--out`:** a small addition to `LocalClient`
    that returns the reply line verbatim together with the parsed
    `Challenge`, in the D2 implementation.
