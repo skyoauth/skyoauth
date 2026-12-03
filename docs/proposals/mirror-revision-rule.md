@@ -678,10 +678,16 @@ all inferred unless a decision is named:
   - a result for a digest the row no longer holds writes nothing, for
     example when another replica's start changed the digest meanwhile;
   - a result whose write fails (a lock wait past the acquire timeout, a
-    lost connection) is kept and written again after the forwarder's
-    backoff, between validations and between forwarding cycles, until it
-    is written or the row holds another digest; forwarding does not wait
-    for it. Like the mirror, the record is begun `READ COMMITTED`.
+    lost connection) is kept and written again, until it is written or
+    the row holds another digest, once the forwarder's backoff for that
+    many failed writes in a row has passed. The forwarder's one task
+    tries it after each failed validation and before each forwarding
+    cycle: a due retry is awaited serially, so the next forwarding cycle
+    starts only when that write has ended; a retry not yet due is
+    skipped. Forwarding is not gated on the write succeeding: a failed
+    retry leaves the result kept, and the cycle runs. A stop signal ends
+    a retry in progress, and the kept result is dropped. Like the
+    mirror, the record is begun `READ COMMITTED`.
 
   So O4's "the validation time on success, `NULL` on failure" for a
   changed digest is two commits: `NULL` at the mirror, then the time at
