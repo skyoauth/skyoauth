@@ -297,7 +297,8 @@ pub enum RoleViolation {
     /// `pg_write_server_files` or (PostgreSQL 17 or later) `pg_maintain`.
     ServerRole { role: String, server_role: String },
     /// A role in _R_ owns objects of, or holds privileges in, another
-    /// database of the cluster (`pg_shdepend`), or owns one.
+    /// database of the cluster (`pg_shdepend`), owns one, or holds a
+    /// privilege on one (`CONNECT`, `CREATE`, `TEMPORARY` in its ACL).
     OtherDatabase {
         role: String,
         through: String,
@@ -761,7 +762,8 @@ WHERE d.datname <> current_database()
   AND (d.datdba = h.oid OR EXISTS (
       SELECT FROM pg_catalog.pg_shdepend AS sd
       WHERE sd.refclassid = 'pg_catalog.pg_authid'::regclass
-        AND sd.refobjid = h.oid AND sd.dbid = d.oid))
+        AND sd.refobjid = h.oid AND sd.dbid = d.oid)
+    OR EXISTS (SELECT FROM pg_catalog.aclexplode(d.datacl) AS da WHERE da.grantee = h.oid))
 UNION ALL
 SELECT 'session_replication_role', format('%I', s.rolname), format('%I', h.rolname),
     NULL, NULL, NULL, NULL, 0
