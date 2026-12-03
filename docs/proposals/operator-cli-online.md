@@ -65,7 +65,9 @@ socket inside a pod is the user's open question; D2 assumes a shell where
 the socket path is visible (`pods/exec`, OQ-TM-9). Nothing binds the socket
 yet: the service's `local_transport` is "served nowhere" (its module docs,
 "Not done here"), so D2 is testable against the harness only until the
-binding slice lands.
+binding slice lands (proposed in
+[local-socket-binding.md](local-socket-binding.md): the service serves the
+socket from `serve()`, its slice 1).
 
 ## Commands
 
@@ -106,7 +108,9 @@ SocketExpectations, Timeouts)` and checks the path before every connect
 (C3, `operator/src/local/path.rs`, `check_socket`):
 
 - `--socket PATH`, **required, no default**: the service has no socket
-  path setting yet (above), so there is no path to default to. Checked
+  path setting yet (above), so there is no path to default to. Once the
+  binding slice's slice 2 lands, it defaults to `/run/skyoauth/local.sock`
+  (ruling 5, as amended); until then it stays required. Checked
   with the client's rules: at most 107 bytes on Linux and 103 on macOS
   (`MAX_SOCKET_PATH_BYTES`), a relative path joined to the working
   directory once, every directory on the way owned by a trusted UID and
@@ -222,7 +226,7 @@ D1's table, its meanings for 0 to 4 kept exactly, extended (proposed: Q2).
 | ---- | ------- |
 | 0 | As D1. Online: the request succeeded: the bootstrap or the restore committed, the challenge was issued and `--out` written, the preview or the status was answered (whatever the reconcile verdict, Q3). |
 | 1 | As D1: refused. Online also: the service refused with a code of the closed set (`refused (<code>): …`): `forbidden`, `invalid_request`, `conflict`, `not_restorable`; after `preview` and `status`, `auth_unavailable` and `server_error` too. Its transaction was rolled back. And an input refused before anything was sent: a response artifact that is malformed or whose signature is not 64 bytes, a request over 64 KiB (`NotSent::TooLarge`). |
-| 2 | As D1: usage. Online also: a missing socket flag, a `--trust-ancestors` or wait out of its set, and an online command on a platform without Unix sockets (Q7). |
+| 2 | As D1: usage. Online also: a missing socket flag (`--service-uid`, and `--socket` until the binding slice's slice 2 gives it its default, ruling 5), a `--trust-ancestors` or wait out of its set, and an online command on a platform without Unix sockets (Q7). |
 | 3 | As D1: I/O. Online also: `--credential-spki`, `--challenge` or `--response` missing, unreadable or over its limit; `--out` that exists or cannot be created, written or synchronized. After a success the message says what succeeded (below). |
 | 4 | Unchanged: `verify-challenge` only; no online command exits 4. |
 | 5 | New. The outcome of a write is unknown (`CallError::Unknown` after `bootstrap`, `issue-challenge` or `restore`, `UncertainCommit` included): the service may have committed it. Do not repeat a `bootstrap` or a `restore`: reconcile first (`Retry::ReconcileFirst`); an `issue-challenge` cannot be reconciled: issue again (Q5). Also a write that committed but that no channel could say so: its output and error output both cannot be written, or an issue whose `--out` cannot be written and whose error output cannot be either. |
@@ -481,7 +485,15 @@ recommendation that was made with the question.
 4. **`--service-uid` required; `--trust-ancestors` defaults to
    `service-or-root`.**
 5. **`--socket` required, no default**, until the binding slice fixes a
-   path.
+   path. Amended by the lead, 2026-12-03
+   ([local-socket-binding.md](local-socket-binding.md), Q5): once that
+   proposal's slice 2 lands, `--socket` defaults to
+   `/run/skyoauth/local.sock`, the service's default, pinned by the
+   shared fixture; until then it stays required. Slice 2 changes
+   `socket_flags` (`operator/src/bin/skyoauth-operator/args.rs`, its
+   `required_path(SOCKET)`) and the help's "(required, no default)"
+   (`args.rs`:101), and the lines above that say "required, no default"
+   (the socket flags, the exit-2 row).
 6. **The verbatim reply for `--out`:** a small addition to `LocalClient`
    that returns the reply line verbatim together with the parsed
    `Challenge`, in the D2 implementation.
