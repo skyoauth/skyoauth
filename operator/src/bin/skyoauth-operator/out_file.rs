@@ -20,7 +20,7 @@
 //! whose default action kills the process before the write returns: no
 //! exit code, and the file is partial or empty too. No signal is handled
 //! here (that would take an `unsafe` call or a dependency), so the exit
-//! code 3 for such a write holds only where the signal is ignored.
+//! code 3 for such a write holds where the signal is ignored or blocked.
 //!
 //! No access control list is set or read: on macOS the new file inherits
 //! the ACL entries of its directory, which its mode does not show, so the
