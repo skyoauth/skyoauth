@@ -73,7 +73,11 @@ anything is written. It always runs in the `scenarios-pg` job; it needs
 `SKYOAUTH_IT_DATABASE_URL` like every `pg` test that uses a database, and
 fails without it. `tests/demo/agreement.v1.json` holds boundary cases that
 both this checker (`transcript.test.mjs`) and the Rust mirror run, with
-the verdict each must give.
+the verdict each must give, secret values in their printed form
+(`<U+0009>`) included. The mirror labels a test-key value as this checker
+labels a `--secret-file` value, and hides a file name or key path that
+holds a configured value the same way (`test-key file #N`, `property #N`,
+`<secret N>`).
 
 ```bash
 cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
@@ -85,13 +89,19 @@ cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
   the golden, `+` this run) on a mismatch, and on a missing golden. The
   golden is read and passes the same format and redaction checks first; a
   golden that fails them is reported by line or step and rule, never
-  printed. `two_runs_give_byte_identical_transcripts` runs the journey
+  printed (a wrong step number is not repeated either: the message gives
+  the step expected). `two_runs_give_byte_identical_transcripts` runs the journey
   twice, on two databases, checks both transcripts against both runs'
   secrets, and only then compares them.
 - **A copy.** With `SKYOAUTH_DEMO_OUT=<dir>` (an existing directory; an
   empty value fails; a relative path is resolved from the test's current
   directory, the package directory `tests/`) the golden test also writes
-  the transcript to `<dir>/<m>/<journey>.jsonl`, and still compares. A
+  the transcript to `<dir>/<m>/<journey>.jsonl`, and still compares. The
+  copy is written to a fresh staging file in that directory, created
+  exclusively (`.<journey>.jsonl.<pid>.<n>.partial`, the first `<n>` no
+  entry holds, so a link planted under such a name is never followed and
+  two exports never share one), synchronized, then renamed into place;
+  a step that fails removes it. A
   directory that, resolved, is, lies in or holds `tests/demo/golden`, or
   whose copy would resolve into it or be a hard link of the golden, is
   refused before anything is written.

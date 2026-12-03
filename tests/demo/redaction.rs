@@ -36,21 +36,28 @@
 //!   each multi-line record with its line feeds removed and replaced by
 //!   spaces, each pair of adjacent records and each run of three or more
 //!   `output` and `note` records, joined directly and with spaces;
-//! - the secret values (`secretVariants`, `pemVariants`, `SECRET_KEYS`,
-//!   `MIN_SECRET_LENGTH`): each value as given and JSON-escaped, a hex
+//! - the secret values (`secretVariants`, `pemVariants`, `valueForms`,
+//!   `printableName`, `SECRET_KEYS`, `MIN_SECRET_LENGTH`): each value as
+//!   given and JSON-escaped, a hex
 //!   value also in upper and lower case, base64 and base64url, and each
 //!   PEM block's body lines, joined body and DER bytes (hex in either case
-//!   and base64url); the values are every string under a `seed`,
+//!   and base64url), each of these also in its printed form
+//!   ([`printable`]: `<U+0009>` for a TAB, printable ASCII that the emitter
+//!   lets through); the values are every string under a `seed`,
 //!   `private_key`, `secret` or `password` key of every committed
 //!   `*.test-key.json` (what CI passes as `--secret-file`), plus the
-//!   values a journey registers.
+//!   values a journey registers;
+//! - the labels (`rulesFor`, `nameMatchesSecret`, `printedMatchesSecret`,
+//!   `secretsFromFile`): a value's label, or a test-key file's name or key
+//!   path in a diagnostic, that holds a configured value or a secret shape
+//!   is printed as a place instead (`<secret N>`, `test-key file #N`,
+//!   `property #N`).
 //!
 //! Not mirrored, because a transcript of this runner cannot hold what they
 //! are about: the character class (the emitter allows printable ASCII and
 //! line feeds only, so the Unicode blanks of `BLANK_CHARS` cannot occur
-//! either and are left out), the allow marker (the emitter never writes
-//! one) and the printed form of a value (`printableName`: a value with a
-//! control character). Each journey also passes the checker itself in CI,
+//! either and are left out) and the allow marker (the emitter never writes
+//! one). Each journey also passes the checker itself in CI,
 //! through its golden file.
 //!
 //! # Machine-specific values
@@ -122,6 +129,8 @@ pub(super) fn token(
 /// checker looks for, under a label that never holds the value.
 pub(super) struct Secrets {
     entries: Vec<(String, Vec<String>)>,
+    /// The test-key files read, for their `test-key file #N` label.
+    files: usize,
 }
 
 impl Secrets {
@@ -129,6 +138,7 @@ impl Secrets {
     pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
+            files: 0,
         }
     }
 
@@ -212,7 +222,8 @@ impl Secrets {
             value.len() >= MIN_SECRET_LENGTH,
             "{label}: a secret value is at least {MIN_SECRET_LENGTH} characters"
         );
-        self.entries.push((label.to_owned(), variants(value)));
+        self.entries
+            .push((label.to_owned(), printed_forms(variants(value))));
     }
 
     /// A machine-specific `value`: checked only when it has at least
@@ -220,7 +231,7 @@ impl Secrets {
     fn add_machine(&mut self, label: &str, value: &str) {
         if value.len() >= MIN_SECRET_LENGTH {
             self.entries
-                .push((label.to_owned(), vec![value.to_owned()]));
+                .push((label.to_owned(), printed_forms(vec![value.to_owned()])));
         }
     }
 
@@ -254,29 +265,62 @@ impl Secrets {
     /// rejected (the checker's `secretsFromFile` keeps every value; a
     /// `serde_json::Value` would keep only the last, so a value could be
     /// missed). Panics, without a value, on a file that is not JSON.
+    ///
+    /// A diagnostic names the file and a key path as the checker's
+    /// `secretsFromFile` does, never printing a configured value through
+    /// them: the file by its printable name ([`printable`]), or as
+    /// `test-key file #N` (N its 1-based place among the files this
+    /// `Secrets` read; the checker's `--secret-file #N`) when the name
+    /// holds a configured value or a secret shape ([`Self::name_matches`],
+    /// with the values read so far, this file's included); a key path as
+    /// [`Self::walk_test_key`] shows it, or as `property #N` (N its 1-based
+    /// place among the file's properties, in file order) when it holds one.
     pub(super) fn add_test_key_file(&mut self, file: &Path) {
+        self.files += 1;
+        let index = self.files;
         let text = fs::read_to_string(file).unwrap();
-        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let name = printable(&file.file_name().unwrap().to_string_lossy());
         let json = scan_json(&text).unwrap_or_else(|at| {
             panic!(
-                "{name}: not JSON at byte {}",
+                "{}: not JSON at byte {}",
+                self.shown_file(&name, index),
                 super::runner::decimal(at as u64)
             )
         });
-        self.walk_test_key(&name, "", &json);
+        let mut properties = 0;
+        self.walk_test_key((&name, index), "", &json, &mut properties);
+    }
+
+    /// The file `name` (the `index`-th read) as a diagnostic shows it.
+    fn shown_file(&self, name: &str, index: usize) -> String {
+        if self.name_matches(name) {
+            format!("test-key file #{}", super::runner::decimal(index as u64))
+        } else {
+            name.to_owned()
+        }
     }
 
     /// A key path's segments are shown as the checker shows them: a plain
-    /// name (`[A-Za-z0-9_]`) as itself, any other as `<key N>`.
-    fn walk_test_key(&mut self, file: &str, at: &str, node: &Json) {
+    /// name (`[A-Za-z0-9_]`) as itself, any other as `<key N>`. A value's
+    /// label is `<file> <key path>`, as the checker labels a
+    /// `--secret-file` value; [`check`] hides a label that holds a
+    /// configured value.
+    fn walk_test_key(
+        &mut self,
+        file: (&str, usize),
+        at: &str,
+        node: &Json,
+        properties: &mut usize,
+    ) {
         match node {
             Json::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    self.walk_test_key(file, &format!("{at}[{index}]"), item);
+                    self.walk_test_key(file, &format!("{at}[{index}]"), item, properties);
                 }
             }
             Json::Object(entries) => {
                 for (index, (key, value)) in entries.iter().enumerate() {
+                    *properties += 1;
                     let plain = !key.is_empty()
                         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
                     let segment = if plain {
@@ -290,15 +334,21 @@ impl Secrets {
                         format!("{at}.{segment}")
                     };
                     if entries[..index].iter().any(|(earlier, _)| earlier == key) {
+                        let path = if self.name_matches(&here) {
+                            format!("property #{}", super::runner::decimal(*properties as u64))
+                        } else {
+                            here
+                        };
                         panic!(
-                            "{file}: duplicate property at {here}: a key repeated in one object"
+                            "{}: duplicate property at {path}: a key repeated in one object",
+                            self.shown_file(file.0, file.1)
                         );
                     }
                     match value {
                         Json::String(secret) if SECRET_KEYS.contains(&key.as_str()) => {
-                            self.add(&format!("{file} {here}"), secret);
+                            self.add(&format!("{} {here}", file.0), secret);
                         }
-                        other => self.walk_test_key(file, &here, other),
+                        other => self.walk_test_key(file, &here, other, properties),
                     }
                 }
             }
@@ -306,11 +356,43 @@ impl Secrets {
         }
     }
 
-    fn hit(&self, text: &str) -> Vec<&str> {
+    /// Whether `name` holds a secret shape or a configured value, as given
+    /// or as printed: the checker's `printedMatchesSecret` (its
+    /// `nameMatchesSecret`, on the name and on its `printableName`). Such
+    /// a name is never printed.
+    fn name_matches(&self, name: &str) -> bool {
+        [name.to_owned(), printable(name)].iter().any(|form| {
+            !secret_shapes(form, false).is_empty()
+                || !secret_shapes(form, true).is_empty()
+                || !self.hit(form).is_empty()
+        })
+    }
+
+    /// Each value's label as [`check`] prints it: the label, or
+    /// `<secret N>` (N its 1-based place among the values) when the label
+    /// holds a secret shape or a configured value (any value's, its own
+    /// included), as the checker's `rulesFor` names a value's rule.
+    fn shown_labels(&self) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, forms)| forms.iter().any(|form| text.contains(form.as_str())))
-            .map(|(label, _)| label.as_str())
+            .enumerate()
+            .map(|(index, (label, _))| {
+                if self.name_matches(label) {
+                    format!("<secret {}>", super::runner::decimal(index as u64 + 1))
+                } else {
+                    label.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// The places of the values `text` holds, in any of their forms.
+    fn hit(&self, text: &str) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, forms))| forms.iter().any(|form| text.contains(form.as_str())))
+            .map(|(index, _)| index)
             .collect()
     }
 }
@@ -572,6 +654,7 @@ fn collect_test_keys(dir: &Path, files: &mut Vec<PathBuf>) {
 /// transcript may be written.
 pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<String> {
     let mut problems = Vec::new();
+    let labels = secrets.shown_labels();
     let mut fired: Vec<BTreeSet<String>> = vec![BTreeSet::new(); records.len()];
     for (index, record) in records.iter().enumerate() {
         let at = format!("step {}", super::runner::decimal(record.step));
@@ -590,7 +673,7 @@ pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<
                 secrets
                     .hit(form)
                     .into_iter()
-                    .map(|label| format!("the value of {label}")),
+                    .map(|index| format!("the value of {}", labels[index])),
             );
         }
         if let Some(line) = raw.get(index) {
@@ -598,7 +681,7 @@ pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<
                 secrets
                     .hit(line)
                     .into_iter()
-                    .map(|label| format!("the value of {label}")),
+                    .map(|index| format!("the value of {}", labels[index])),
             );
         }
         for rule in &found {
@@ -621,7 +704,7 @@ pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<
                 secrets
                     .hit(form)
                     .into_iter()
-                    .map(|label| format!("the value of {label}")),
+                    .map(|index| format!("the value of {}", labels[index])),
             );
         }
         found.retain(|rule| fired[start..end].iter().all(|done| !done.contains(rule)));
@@ -1075,6 +1158,37 @@ fn has_unix_time(t: &[u8]) -> bool {
     false
 }
 
+/// `forms` and each one's printed form ([`printable`]), as the checker's
+/// `valueForms` (`secretVariants(value)`, each as given and as printed):
+/// a value holding a TAB or an ESC also shows as `<U+0009>` or
+/// `<U+001B>`, which is printable ASCII and so passes the emitter.
+fn printed_forms(forms: Vec<String>) -> Vec<String> {
+    let mut all: BTreeSet<String> = forms.iter().map(|form| printable(form)).collect();
+    all.extend(forms);
+    all.into_iter().collect()
+}
+
+/// `text` as the checker's `printableName` prints a name, each unsafe
+/// character as `<U+XXXX>` (upper-case hex, at least four digits). The
+/// checker replaces its `CONTROL` class and the line feed; this replaces
+/// every character that is not printable ASCII, a superset: on printable
+/// ASCII text (all the emitter and the format check let through) the two
+/// give the same form whenever the checker's form is printable ASCII, and
+/// otherwise this one only adds a form (`<U+00E9>` for an `é`), so the
+/// mirror refuses at least what the checker refuses. A Unicode property
+/// table (`Cf`, `Default_Ignorable_Code_Point`) is not needed for that.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if (' '..='~').contains(&ch) {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("<U+{:04X}>", u32::from(ch)));
+        }
+    }
+    out
+}
+
 /// `secretVariants`: the value, JSON-escaped, and for an even-length hex
 /// value its bytes in either case, base64 (padded and not) and base64url;
 /// and `pemVariants` for each PEM block.
@@ -1247,7 +1361,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// FNV-1a (64-bit) digest of its source text: from its first line to its
 /// closing line (`}`, `];` or `);` at the start of a line), or that line
 /// alone when it ends in `;`, joined with line feeds.
-const PINNED: [(&str, u64); 33] = [
+const PINNED: [(&str, u64); 41] = [
     ("MIN_SECRET_LENGTH", 0xdb3b_3839_bf6d_f616),
     ("MULTILINE_TYPES", 0x872c_564d_3d8d_a1c1),
     ("SECRET_RULES", 0xaede_86de_bb35_f50b),
@@ -1281,6 +1395,14 @@ const PINNED: [(&str, u64); 33] = [
     ("hits", 0x4096_985c_b0db_3576),
     ("scanJson", 0x3ab6_3daf_3032_b20a),
     ("secretsFromFile", 0x9488_21c5_84b0_6d2c),
+    ("CONTROL", 0x20d4_9984_32c4_5c6d),
+    ("NAME_UNSAFE", 0x0d28_37d0_c3a9_a38e),
+    ("describeChar", 0x6a44_e38b_e522_02fd),
+    ("printableName", 0x0fee_3dd7_3d5a_d4ce),
+    ("valueForms", 0xc618_8b57_86fe_bb5f),
+    ("rulesFor", 0x95b0_c402_0798_05bc),
+    ("nameMatchesSecret", 0x9363_0ddb_8da0_61d9),
+    ("printedMatchesSecret", 0xd991_3d5a_c9a2_b17d),
 ];
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1650,53 +1772,76 @@ fn each_part_of_the_database_url_is_refused_alone() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// D2: [`Secrets::for_database`] refuses, each alone, the URL's user,
-/// password and database name (each of at least 8 characters; the CI
-/// URL's are), the test database's template name and a committed test-key
-/// seed. The URL is split here by hand, not by the parser under test.
+/// D2, and P2 of the last review of #260: [`Secrets::for_database`]
+/// refuses the values this run is known to have, whatever the URL's
+/// spelling (inline user info or `user`/`password` parameters, a database
+/// path or none, encoded or not): the URL itself, the test database's name,
+/// its template's name and a committed test-key seed. How each part of a
+/// URL is read is the table-driven
+/// `each_part_of_the_database_url_is_refused_alone`'s concern. Nothing
+/// here asserts or unwraps before the database is dropped: the checks run
+/// under `catch_unwind`, then the database is dropped, then the outcome is
+/// asserted (the `TestDb` drop guard would also drop it on a panic).
 #[tokio::test]
-async fn for_database_refuses_the_url_parts_the_template_and_a_seed() {
+async fn for_database_refuses_the_run_specific_values() {
     let db = TestDb::create().await;
-    let secrets = Secrets::for_database(&db);
-    let url = env::var(IT_DATABASE_URL_VAR).unwrap();
-    let rest = url.split_once("://").unwrap().1;
-    let (authority, path) = rest.split_once('/').unwrap();
-    let (userinfo, _) = authority.rsplit_once('@').unwrap();
-    let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-    let database = path.split('?').next().unwrap();
-    let fixture: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/conformance/fixtures/_recovery/recovery.test-key.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    let seed = fixture["keys"][0]["seed"].as_str().unwrap().to_owned();
-    let mut values = vec![
-        ("the user", user.to_owned()),
-        ("the password", password.to_owned()),
-        ("the database", database.to_owned()),
-        ("the template", db.template().to_owned()),
-        ("a test-key seed", seed),
-    ];
-    values.retain(|(_, value)| value.len() >= MIN_SECRET_LENGTH && !value.contains('%'));
-    assert!(
-        values.len() >= 3,
-        "the URL's parts are all short or encoded"
-    );
-    let mut wrong = Vec::new();
-    for (what, value) in &values {
-        let records = [
-            record(0, Kind::Chapter, "M1a-99: a test"),
-            record(1, Kind::Output, &format!("x {value} y")),
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let secrets = Secrets::for_database(&db);
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/conformance/fixtures/_recovery/recovery.test-key.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime_role = db.runtime_role_name();
+        // Each value with the label of its own entry: a value is also
+        // refused through another one that it holds (a database name holds
+        // the user `skyoauth` of the CI URL), so only its own entry shows
+        // that it is registered. The label is compared as registered, not
+        // as `check` prints it (`<secret N>` when it holds a value).
+        let values = [
+            (
+                IT_DATABASE_URL_VAR,
+                env::var(IT_DATABASE_URL_VAR).unwrap_or_default(),
+            ),
+            (
+                "the test database's name",
+                runtime_role.trim_end_matches("_runtime").to_owned(),
+            ),
+            ("the template database's name", db.template().to_owned()),
+            (
+                "recovery.test-key.json keys[0].seed",
+                fixture["keys"][0]["seed"].as_str().unwrap().to_owned(),
+            ),
         ];
-        if check(&records, &[], &secrets).is_empty() {
-            wrong.push(format!("{what} is not refused alone"));
+        let mut wrong = Vec::new();
+        for (label, value) in &values {
+            if value.len() < MIN_SECRET_LENGTH {
+                wrong.push(format!("{label}: shorter than {MIN_SECRET_LENGTH}"));
+                continue;
+            }
+            let text = format!("x {value} y");
+            let own = secrets
+                .hit(&text)
+                .into_iter()
+                .any(|index| secrets.entries[index].0 == *label);
+            let records = [
+                record(0, Kind::Chapter, "M1a-99: a test"),
+                record(1, Kind::Output, &text),
+            ];
+            if !own || check(&records, &[], &secrets).is_empty() {
+                wrong.push(format!("{label}: not refused as itself"));
+            }
         }
-    }
+        wrong
+    }));
     db.drop([]).await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    match outcome {
+        Ok(wrong) => assert!(wrong.is_empty(), "{}", wrong.join("\n")),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Item 4 and D6 of the review of #260: a key repeated in one object of a
@@ -1720,7 +1865,7 @@ fn a_test_key_file_with_a_duplicate_property_is_rejected() {
         ),
         (
             "an escaped spelling",
-            r#"{"keys":[{"seed":"first-seed-11111111","seed":"second-seed-2222222"}]}"#,
+            r#"{"keys":[{"seed":"first-seed-11111111","s\u0065ed":"second-seed-2222222"}]}"#,
         ),
     ] {
         let path = dir.join("dup.test-key.json");
@@ -1756,7 +1901,9 @@ fn a_test_key_file_with_a_duplicate_property_is_rejected() {
 /// give the verdicts the file states here too (the format check, then the
 /// redaction check). The values are the Node tests' where they have one
 /// (`'x'.repeat(MAX_COLUMNS)`, `'a'.repeat(95)`, lines of 100 characters
-/// for the byte cap), each with its neighbour across the limit.
+/// for the byte cap), each with its neighbour across the limit; a case with
+/// a `secret_file` is checked against that file's values (the printed form
+/// of a value holding a TAB, an ESC or a zero width space).
 #[test]
 fn rust_and_node_agree_on_the_shared_boundaries() {
     static JOURNEY: super::runner::Journey = super::runner::Journey {
@@ -1781,9 +1928,18 @@ fn rust_and_node_agree_on_the_shared_boundaries() {
             })
             .collect()
     };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-agreement");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let mut wrong = Vec::new();
     for case in fixture["transcripts"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
+        let mut secrets = Secrets::new();
+        if let Some(secret_file) = case.get("secret_file") {
+            let file = dir.join(secret_file["name"].as_str().unwrap());
+            fs::write(&file, secret_file["content"].as_str().unwrap()).unwrap();
+            secrets.add_test_key_file(&file);
+        }
         let mut bytes = String::new();
         for line in case["lines"].as_array().unwrap() {
             bytes.push_str(&expand(line));
@@ -1801,7 +1957,7 @@ fn rust_and_node_agree_on_the_shared_boundaries() {
                 .collect(),
             Ok(records) => {
                 let raw: Vec<&str> = bytes.lines().collect();
-                check(&records, &raw, &Secrets::new())
+                check(&records, &raw, &secrets)
                     .iter()
                     .map(|p| {
                         let rest = p
@@ -1825,9 +1981,6 @@ fn rust_and_node_agree_on_the_shared_boundaries() {
         }
     }
     let duplicate = &fixture["duplicate_secret_file"];
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-agreement");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
     let file = dir.join(duplicate["name"].as_str().unwrap());
     fs::write(&file, duplicate["content"].as_str().unwrap()).unwrap();
     let earlier = duplicate["earlier_value"].as_str().unwrap();
@@ -1840,4 +1993,93 @@ fn rust_and_node_agree_on_the_shared_boundaries() {
         )),
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// P2 of the last review of #260 (b): a test-key file's name or a property
+/// path that holds a configured value is never printed, neither by a
+/// diagnostic of the file (a repeated key, not JSON) nor in the label of a
+/// refused value: it is replaced by a place (`test-key file #N`,
+/// `property #N`, `<secret N>`), as the Node checker does.
+#[test]
+fn a_configured_value_in_a_file_name_or_property_path_is_never_printed() {
+    let configured = "zq7configured9";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-redaction-labels");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let named = format!("{configured}.test-key.json");
+    let dup = r#"{"keys":[{"seed":"aaaaaaaa-11","seed":"bbbbbbbb-22"}]}"#;
+    let dup_in_path =
+        format!(r#"{{"{configured}":{{"seed":"aaaaaaaa-11","seed":"bbbbbbbb-22"}}}}"#);
+    let mut wrong = Vec::new();
+    // The diagnostics of a file.
+    for (label, name, content, expected) in [
+        (
+            "a repeated key, the file named after the value",
+            named.as_str(),
+            dup.to_owned(),
+            "duplicate property",
+        ),
+        (
+            "a repeated key under the value",
+            "plain.test-key.json",
+            dup_in_path,
+            "duplicate property",
+        ),
+        (
+            "not JSON, the file named after the value",
+            named.as_str(),
+            "{".to_owned(),
+            "not JSON",
+        ),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, content).unwrap();
+        let mut secrets = Secrets::new();
+        secrets.add("the configured value", configured);
+        match super::runner::panic_message(|| secrets.add_test_key_file(&path)) {
+            Some(message) if message.contains(expected) && !message.contains(configured) => {}
+            other => wrong.push(format!("{label}: {}", printed(other, configured))),
+        }
+        let _ = fs::remove_file(&path);
+    }
+    // The label of a refused value.
+    for (label, name, content) in [
+        (
+            "the file named after the value",
+            named.as_str(),
+            r#"{"keys":[{"seed":"cccccccc-33"}]}"#.to_owned(),
+        ),
+        (
+            "the value in the key path",
+            "plain.test-key.json",
+            format!(r#"{{"{configured}":{{"seed":"cccccccc-33"}}}}"#),
+        ),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, content).unwrap();
+        let mut secrets = Secrets::new();
+        secrets.add("the configured value", configured);
+        secrets.add_test_key_file(&path);
+        let records = [
+            record(0, Kind::Chapter, "M1a-99: a test"),
+            record(1, Kind::Output, "seed cccccccc-33"),
+        ];
+        let found = check(&records, &[], &secrets);
+        let text = found.join("\n");
+        if found.is_empty() || text.contains(configured) {
+            wrong.push(format!("{label}: {}", printed(Some(text), configured)));
+        }
+        let _ = fs::remove_file(&path);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A test's report of `message` with `value` masked, so that a failing
+/// test does not print it either.
+#[cfg(test)]
+fn printed(message: Option<String>, value: &str) -> String {
+    message.map_or_else(
+        || "no message".to_owned(),
+        |m| m.replace(value, "<the configured value>"),
+    )
 }

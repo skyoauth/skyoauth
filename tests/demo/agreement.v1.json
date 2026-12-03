@@ -1,5 +1,5 @@
 {
-  "about": "Boundary cases run through both transcript checks, scripts/demo/transcript.mjs (transcript.test.mjs) and its Rust mirror (tests/demo/redaction.rs, demo::redaction::rust_and_node_agree_on_the_shared_boundaries). A line is the concatenation of its parts; a part {\"repeat\": s, \"times\": n} is s written n times. `refused` lists every expected problem by line and a text both checks' messages contain.",
+  "about": "Boundary cases run through both transcript checks, scripts/demo/transcript.mjs (transcript.test.mjs) and its Rust mirror (tests/demo/redaction.rs, demo::redaction::rust_and_node_agree_on_the_shared_boundaries). A line is the concatenation of its parts; a part {\"repeat\": s, \"times\": n} is s written n times. A case with `secret_file` checks the transcript against the values of that --secret-file (Node: secretsFromFile; Rust: Secrets::add_test_key_file), written under its name. `refused` lists every expected problem by line and a text both checks' messages contain.",
   "transcripts": [
     {
       "name": "an output record of 16384 bytes (160 lines of 100 characters and one of 28, as Node's 200 lines of 100)",
@@ -128,6 +128,85 @@
           "rule": "base64url run of 86 or more characters (signature-sized)"
         }
       ]
+    },
+    {
+      "name": "a secret holding a TAB, its printed form (<U+0009>) in the text",
+      "secret_file": {
+        "name": "tab.test-key.json",
+        "content": "{\"keys\":[{\"seed\":\"tab\\tsecret-value-77\"}]}"
+      },
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"seed tab<U+0009>secret-value-77\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "the value of tab.test-key.json keys[0].seed"
+        }
+      ]
+    },
+    {
+      "name": "a secret holding an ESC, its printed form (<U+001B>) in the text",
+      "secret_file": {
+        "name": "esc.test-key.json",
+        "content": "{\"keys\":[{\"seed\":\"esc\\u001bsecret-value-88\"}]}"
+      },
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"seed esc<U+001B>secret-value-88\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "the value of esc.test-key.json keys[0].seed"
+        }
+      ]
+    },
+    {
+      "name": "a secret holding a zero width space, its printed form (<U+200B>) in the text",
+      "secret_file": {
+        "name": "zws.test-key.json",
+        "content": "{\"keys\":[{\"seed\":\"zws\\u200bsecret-value-99\"}]}"
+      },
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"seed zws<U+200B>secret-value-99\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "the value of zws.test-key.json keys[0].seed"
+        }
+      ]
+    },
+    {
+      "name": "a secret holding a TAB, another code point printed in its place",
+      "secret_file": {
+        "name": "tab2.test-key.json",
+        "content": "{\"keys\":[{\"seed\":\"tab\\tsecret-value-66\"}]}"
+      },
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"seed tab<U+0008>secret-value-66\"}"
+        ]
+      ],
+      "refused": []
     }
   ],
   "duplicate_secret_file": {

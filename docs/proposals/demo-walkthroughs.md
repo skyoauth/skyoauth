@@ -170,7 +170,11 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    the redaction check before anything is written or printed. With
    `SKYOAUTH_DEMO_OUT` (an existing directory; an empty value fails) the
    transcript is also written to `<dir>/<m>/<journey>.jsonl`, through a
-   temporary file renamed into place; a directory that, resolved (symlinks,
+   fresh staging file renamed into place (created exclusively under a name
+   no entry holds, as the operator creates its `--out` file, so never
+   opened through a symlink or hard link planted there nor shared by two
+   exports; written, synchronized, renamed, and removed if a step fails);
+   a directory that, resolved (symlinks,
    `..`, a relative path), is, lies in or holds the golden tree, or whose
    copy would resolve into it or be a hard link of the golden, is refused
    before anything is written. The golden test always compares with
@@ -178,7 +182,8 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    a transcript (format and redaction, against the run's secrets) before
    anything is written, and fails with a line diff of the two checked texts
    on a mismatch, or on a missing golden; a golden that fails the checks
-   is reported by line or step and rule, with no diff.
+   is reported by line or step and rule, with no diff (a step number read
+   from it is not printed: the message gives the step expected).
    `SKYOAUTH_DEMO_BLESS=1` writes the golden instead, for review with `git
    diff` (any other value fails, and so does blessing where `CI` or
    `GITHUB_ACTIONS` is present, even empty). A second test runs the journey
@@ -194,9 +199,14 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    their source text fails the pin test until the mirror is reviewed; the
    boundary cases of `tests/demo/agreement.v1.json` run through both
    checks), every value of the committed `*.test-key.json` files in the
-   checker's variants (a file with a key repeated in one object is
-   rejected: the checker keeps both values, a plain JSON reader would drop
-   one), and the run's machine-specific values: the database URL as
+   checker's variants, each also in its printed form (`<U+0009>` for a
+   TAB, as the checker's `printableName` prints it; the mirror prints every
+   character that is not printable ASCII so, a superset) (a file with a
+   key repeated in one object is rejected: the checker keeps both values,
+   a plain JSON reader would drop one; a file name or key path that holds
+   a configured value is shown by its place, `test-key file #N`,
+   `property #N`, or `<secret N>` in a refusal, as the checker shows one),
+   and the run's machine-specific values: the database URL as
    written, and, each alone as the harness's connection parser decodes it
    (percent-decoding included), its user, password, database name and
    host, its host and port, the test database's and template's names, the

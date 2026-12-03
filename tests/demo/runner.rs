@@ -49,7 +49,9 @@
 //!    rule, with no diff, so no unchecked text is printed.
 //! 5. The copy is written to `<dir>/<m>/<journey>.jsonl` (`<m>` the
 //!    lower-case milestone, as under `tests/demo/golden/`), through a
-//!    temporary file renamed into place.
+//!    fresh staging file ([`stage`]: created exclusively, so never through
+//!    a link planted under its name nor shared by two exports), written,
+//!    synchronized and renamed into place, or removed if a step fails.
 //! 6. With `SKYOAUTH_DEMO_BLESS=1` ([`BLESS_VAR`]) the transcript is
 //!    written as the golden, `tests/demo/golden/<m>/<journey>.jsonl`, in
 //!    place of the comparison; the blessed file is then reviewed with
@@ -71,7 +73,8 @@
 use std::{
     env,
     ffi::OsString,
-    fs,
+    fs::{self, File, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -394,9 +397,11 @@ pub(super) fn check_format(journey: &Journey, bytes: &str) -> Result<Vec<Record>
         }
         let expected = u64::try_from(index).unwrap();
         if record.step != expected {
+            // The step read is not printed: a malformed golden's number
+            // could be anything, a configured value included. The message
+            // is the Node checker's.
             problems.push(format!(
-                "line {number}: step {} where {} was expected",
-                decimal(record.step),
+                "line {number}: \"step\" must be {} (steps count from 0 with no gap)",
                 decimal(expected)
             ));
         }
@@ -468,8 +473,8 @@ pub(super) fn finish(transcript: &Transcript, secrets: &Secrets) {
 /// `SKYOAUTH_DEMO_OUT` that overlaps the golden tree is refused
 /// ([`refuse_overlap`]); the golden is read and checked like a transcript
 /// ([`validate`], against the same secrets) before anything is written;
-/// then the copy is written (to a temporary file renamed into place, so
-/// never through a link); then the golden is written (bless) or compared,
+/// then the copy is written (to a fresh staging file renamed into place,
+/// so never through a link, [`write_copy`]); then the golden is written (bless) or compared,
 /// and only checked text reaches the diff.
 pub(super) fn finish_with(
     transcript: &Transcript,
@@ -493,9 +498,7 @@ pub(super) fn finish_with(
         fs::create_dir_all(&dir).unwrap_or_else(|err| {
             panic!("{OUT_VAR}: cannot create the milestone directory: {err}")
         });
-        let partial = dir.join(format!(".{}.partial", journey.file_name()));
-        fs::write(&partial, &bytes)
-            .and_then(|()| fs::rename(&partial, dir.join(journey.file_name())))
+        write_copy(&dir, &journey.file_name(), &bytes)
             .unwrap_or_else(|err| panic!("{OUT_VAR}: cannot write the transcript: {err}"));
     }
     let Some(expected) = expected else {
@@ -512,6 +515,59 @@ pub(super) fn finish_with(
         journey.id,
         diff(&expected, &bytes)
     );
+}
+
+/// The most staging names [`stage`] tries before it gives up.
+const STAGING_ATTEMPTS: u64 = 1024;
+
+/// Writes `bytes` to `<dir>/<file>`: through a fresh staging file
+/// ([`stage`]), written, synchronized and renamed into place ([`commit`]).
+fn write_copy(dir: &Path, file: &str, bytes: &str) -> io::Result<()> {
+    let (staging, handle) = stage(dir, file)?;
+    commit(&staging, handle, bytes, &dir.join(file))
+}
+
+/// A new, empty staging file for `<dir>/<file>`: `.<file>.<pid>.<n>.partial`,
+/// `<n>` the first number from 0 whose name no entry holds. It is created
+/// exclusively (`create_new`, as `out_file::create_new` of the operator
+/// creates its `--out` file), so an entry already under the name (a
+/// symlink or a hard link to the golden, another export's staging file) is
+/// never opened, followed or truncated: the name is skipped. Two exports
+/// never share a staging file, whether they are two processes (two pids) or
+/// two threads that race for one name (one of them gets `AlreadyExists`).
+fn stage(dir: &Path, file: &str) -> io::Result<(PathBuf, File)> {
+    let pid = decimal(u64::from(std::process::id()));
+    for n in 0..STAGING_ATTEMPTS {
+        let staging = dir.join(format!(".{file}.{pid}.{}.partial", decimal(n)));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(handle) => return Ok((staging, handle)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every staging name is taken",
+    ))
+}
+
+/// Writes `bytes` through `handle` (the staging file `staging`), synchronizes
+/// it to the disk (as `out_file::write` of the operator) and renames it to
+/// `dest`; when any step fails, removes the staging file, so none is left.
+fn commit(staging: &Path, mut handle: File, bytes: &str, dest: &Path) -> io::Result<()> {
+    let written = handle
+        .write_all(bytes.as_bytes())
+        .and_then(|()| handle.sync_all());
+    drop(handle);
+    let result = written.and_then(|()| fs::rename(staging, dest));
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    result
 }
 
 /// The golden at `golden`, once it passed the format and redaction checks
@@ -1351,4 +1407,147 @@ fn a_record_over_the_byte_cap_is_refused() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// P1 of the last review of #260 (a): an entry planted where the copy is
+/// staged, a symlink or a hard link to the golden, never lets the copy
+/// reach the golden. The names planted are the legacy fixed one and the
+/// first names this process stages under. The copy is still written, as a
+/// file of its own, and the comparison still fails on the mismatch.
+#[cfg(unix)]
+#[test]
+fn a_planted_staging_entry_never_reaches_the_golden() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (transcript, dir, golden) =
+        scratch_tree("a_planted_staging_entry_never_reaches_the_golden");
+    let mismatching = transcript.to_jsonl().replace("applied", "pending");
+    let file = transcript.journey().file_name();
+    let mut wrong = Vec::new();
+    for link in ["symlink", "hard link"] {
+        fs::write(&golden, &mismatching).unwrap();
+        let out = dir.join("out");
+        let _ = fs::remove_dir_all(&out);
+        let milestone = out.join("m1a");
+        fs::create_dir_all(&milestone).unwrap();
+        let mut planted = vec![format!(".{file}.partial")];
+        for n in 0..3 {
+            planted.push(format!(".{file}.{}.{n}.partial", std::process::id()));
+        }
+        for name in &planted {
+            let at = milestone.join(name);
+            if link == "symlink" {
+                std::os::unix::fs::symlink(&golden, &at).unwrap();
+            } else {
+                fs::hard_link(&golden, &at).unwrap();
+            }
+        }
+        let mode = Mode {
+            out: Some(out.clone()),
+            bless: false,
+        };
+        let message = panic_message(|| {
+            finish_with(&transcript, &Secrets::new(), &golden, "scratch", &mode);
+        })
+        .unwrap_or_default();
+        if fs::read_to_string(&golden).unwrap() != mismatching {
+            wrong.push(format!("{link}: the golden changed"));
+        }
+        if !message.contains("differs from its golden") {
+            wrong.push(format!(
+                "{link}: not the comparison's failure: {}",
+                message.lines().next().unwrap_or_default()
+            ));
+        }
+        let copy = milestone.join(&file);
+        match fs::symlink_metadata(&copy) {
+            Ok(meta) if meta.file_type().is_file() && meta.nlink() == 1 => {
+                if fs::read_to_string(&copy).unwrap() != transcript.to_jsonl() {
+                    wrong.push(format!("{link}: the copy is not the transcript"));
+                }
+            }
+            Ok(_) => wrong.push(format!("{link}: the copy is a link, not a file of its own")),
+            Err(err) => wrong.push(format!("{link}: no copy ({err})")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// P1 (b): two exports to one destination, each staged before either is
+/// renamed (the interleaving of two concurrent exports where they could
+/// meet), get two staging files; each rename leaves a complete file.
+#[test]
+fn two_exports_to_one_destination_never_share_a_staging_file() {
+    let (_, dir, _) = scratch_tree("two_exports_to_one_destination_never_share_a_staging_file");
+    let dest_dir = dir.join("out");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("m1a-99.jsonl");
+    let long = "the first export, the longer of the two\n".repeat(4);
+    let short = "the second export\n".to_owned();
+    let mut wrong = Vec::new();
+    let (first, first_handle) = stage(&dest_dir, "m1a-99.jsonl").unwrap();
+    let (second, second_handle) = stage(&dest_dir, "m1a-99.jsonl").unwrap();
+    if first == second {
+        wrong.push("both exports staged in one file".to_owned());
+    }
+    if let Err(err) = commit(&first, first_handle, &long, &dest) {
+        wrong.push(format!("the first rename failed: {err}"));
+    }
+    if fs::read_to_string(&dest).ok().as_deref() != Some(long.as_str()) {
+        wrong.push("after the first export the file is not its text".to_owned());
+    }
+    if let Err(err) = commit(&second, second_handle, &short, &dest) {
+        wrong.push(format!("the second rename failed: {err}"));
+    }
+    if fs::read_to_string(&dest).ok().as_deref() != Some(short.as_str()) {
+        wrong.push("after the second export the file is not its text".to_owned());
+    }
+    let left: Vec<_> = fs::read_dir(&dest_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "m1a-99.jsonl")
+        .collect();
+    if !left.is_empty() {
+        wrong.push(format!("{} staging file(s) left", left.len()));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// P1: a copy that cannot be renamed into place (the destination is a
+/// directory that holds a file) leaves no staging file behind.
+#[test]
+fn a_failed_copy_leaves_no_staging_file() {
+    let (_, dir, _) = scratch_tree("a_failed_copy_leaves_no_staging_file");
+    let dest_dir = dir.join("out");
+    fs::create_dir_all(dest_dir.join("m1a-99.jsonl")).unwrap();
+    fs::write(dest_dir.join("m1a-99.jsonl").join("keep"), "x").unwrap();
+    assert!(write_copy(&dest_dir, "m1a-99.jsonl", "a transcript\n").is_err());
+    let left: Vec<_> = fs::read_dir(&dest_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "m1a-99.jsonl")
+        .collect();
+    assert!(left.is_empty(), "{} staging file(s) left", left.len());
+}
+
+/// P2 of the last review of #260 (a): a malformed golden's step number,
+/// here a configured secret, is never printed: the message names the line
+/// and the step expected there.
+#[test]
+fn a_golden_step_number_is_never_printed() {
+    let (transcript, golden) = scratch("a_golden_step_number_is_never_printed");
+    let number = "3141592653589";
+    let mut secrets = Secrets::new();
+    secrets.add("a configured number", number);
+    let mut lines: Vec<String> = transcript.to_jsonl().lines().map(str::to_owned).collect();
+    lines[1] = lines[1].replacen("\"step\":1", &format!("\"step\":{number}"), 1);
+    fs::write(&golden, lines.join("\n") + "\n").unwrap();
+    let message = panic_message(|| {
+        finish_with(&transcript, &secrets, &golden, "scratch", &COMPARE);
+    })
+    .expect("a malformed golden passed");
+    assert!(!message.contains(number), "the step number was printed");
+    assert!(
+        message.contains("golden line 2: \"step\" must be 1"),
+        "{message}"
+    );
 }

@@ -1538,7 +1538,13 @@ describe('agreement with the Rust mirror (tests/demo/agreement.v1.json)', () => 
 
   for (const c of AGREEMENT.transcripts) {
     it(c.name, () => {
-      const { errors } = check(file(c.lines.map(expand)));
+      let options;
+      if (c.secret_file) {
+        const path = join(TMP, c.secret_file.name);
+        writeFileSync(path, c.secret_file.content);
+        options = { secrets: secretsFromFile(path) };
+      }
+      const { errors } = check(file(c.lines.map(expand)), options);
       assert.equal(errors.length, c.refused.length, JSON.stringify(errors));
       for (const want of c.refused) {
         assert.ok(
