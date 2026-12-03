@@ -242,6 +242,78 @@ tests that need a superuser themselves (the last row):
 | `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind |
 | superuser                                                   | six tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and five in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only five need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
+### Audit sink
+
+The external audit sink is a syslog-over-TLS receiver, set in deployment
+configuration ([audit sink proposal](docs/proposals/audit-sink-forwarder.md)).
+The configuration, its digest and its startup validation are implemented
+(`skyoauth_service::audit_sink`); the forwarder and its wiring into the
+server are later slices, so the server does not read these variables yet.
+
+| Variable                               | Meaning                                                                                                                                       |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_AUDIT_SINK_ENDPOINT`         | `host:port`: a DNS name, an IPv4 address or a bracketed IPv6 address (`[::1]:6514`); the port is required, 1 to 65535                         |
+| `SKYOAUTH_AUDIT_SINK_CA_FILE`          | A PEM file of the CA certificates that sign the sink's certificate, at least one; the only trust anchors (no system roots)                    |
+| `SKYOAUTH_AUDIT_SINK_SERVER_NAME`      | The name the sink's certificate must carry, a DNS name or an IP address; defaults to the endpoint's host (an IP address then needs an IP SAN) |
+| `SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE` | Optional mutual TLS: a PEM file of the client certificate chain, leaf first; set with the key file or not at all                              |
+| `SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE`  | Optional mutual TLS: a PEM file holding exactly one private key (PKCS#8, SEC 1 or PKCS#1); set with the certificate file or not at all        |
+
+- An empty variable counts as unset. No variable at all means no sink is
+  configured. A partial configuration (the endpoint without the CA file, a
+  CA file, server name or client file without the endpoint, one client file
+  without the other) is an error. There is no plaintext fallback. Errors
+  name the variable, never its value. The file variables are native paths
+  and need not be UTF-8; an endpoint or server name that is not valid
+  UTF-8 is an error, never taken as unset.
+- Each file must be a regular file (a symbolic link to one is followed) of
+  at most 1 MiB: a FIFO, a device, a directory, an unreadable, empty or
+  larger file is an error.
+- A certificate file holds only `CERTIFICATE` sections, at least one: a
+  line with `-----BEGIN` that does not start a `CERTIFICATE` section is an
+  error, a `TRUSTED CERTIFICATE` or `ENCRYPTED PRIVATE KEY` section among
+  them (the PEM parser would skip such a section silently; the
+  configuration refuses it). The key file holds exactly one section, a
+  `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY`
+  (PKCS#1) one; an encrypted key is refused. Every certificate of the
+  client certificate file, the leaf and each intermediate, must parse as
+  an X.509 certificate (as `rustls`'s certificate checks parse one), so a
+  malformed intermediate is refused before the digest is computed.
+- The client key may be RSA of 2048 to 4096 bits (PKCS#8 or PKCS#1), ECDSA
+  on P-256 or P-384 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds the
+  `ring` provider signs with. Any other kind (ECDSA on P-521, Ed448, RSA
+  outside 2048 to 4096 bits) is refused as an unsupported key, and so is a
+  key that does not match the client certificate.
+- The endpoint's host is not an unspecified address: `0.0.0.0`, `[::]` and
+  `[::ffff:0.0.0.0]` are refused. A DNS name, in the endpoint or the server
+  name, is ASCII: a U-label (a name with non-ASCII characters) is refused;
+  write its A-label (`xn--` form) instead. A trailing dot and an IPv6 zone
+  are refused too.
+- A configuration or validation error leaves the sink not configured; it
+  will raise an alert and never stop the service, so emergency disable and
+  standby promotion are never refused.
+- Validation connects with TLS 1.2 or 1.3, checks the certificate against
+  the CA file and the server name, sends no event, and runs the
+  `close_notify` exchange: we send our `close_notify` and keep the TCP
+  connection open for writing; the sink must answer with its own
+  `close_notify` before it sees our FIN (a sink that waits for our FIN
+  first fails as `peer_silent`); only then do we half-close, and the sink
+  must end the connection with a FIN, sending nothing after its
+  `close_notify`, not even in the same segment (`drain`). Resolve, connect and
+  handshake have 10 seconds together, the exchange another 10, so a
+  validation can take up to 20 seconds. The resolved addresses are tried in
+  order, one at a time. A failure reports only its step (`resolve`,
+  `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
+  `certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`,
+  `peer_silent`, `timeout`).
+- The sink's certificate must use a key the `ring` provider verifies (RSA,
+  ECDSA on P-256 or P-384, Ed25519): we do not offer the P-521 signature
+  schemes, so a sink certificate with a P-521 key fails validation, as
+  `peer_alert` when the sink answers with an alert (a review observation;
+  the test fixtures hold no P-521 certificate).
+- The configuration digest covers the endpoint, the effective server name
+  and the SHA-256 of each CA and client certificate, not the file paths or
+  the key: a rotated certificate changes it.
+
 ## Operator
 
 `skyoauth-operator` is the workstation library and the command line of the
