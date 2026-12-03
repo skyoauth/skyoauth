@@ -47,7 +47,8 @@ use std::{
 use common::TestDb;
 use serde::Deserialize;
 use skyoauth_service::persistence::{
-    self, DatabaseConfig, PgPool, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
+    self, DatabaseConfig, GrantsStepError, PgPool, RuntimeRoleError, apply_runtime_privileges,
+    check_runtime_role,
     registry::{RegistryError, test_support::delete_service_grant},
 };
 use sqlx::{AssertSqlSafe, postgres::PgConnectOptions};
@@ -497,7 +498,11 @@ async fn the_grants_step_refuses_a_migrate_role_that_owns_nothing() {
         .await
         .expect_err("a migrate role that owns nothing must be refused");
     let message = err.to_string();
-    assert_eq!(sqlstate(&err), "P0001", "{message}");
+    assert_eq!(
+        sqlstate(err.database_error().unwrap()),
+        "P0001",
+        "{message}"
+    );
     assert!(
         message.contains(&format!("the migrate role {other} does not own")),
         "{message}"
@@ -575,7 +580,11 @@ async fn the_grants_step_refuses_a_migrate_role_that_does_not_own_a_function_or_
         .await
         .expect_err("a migrate role that does not own a function or a sequence must be refused");
     let message = err.to_string();
-    assert_eq!(sqlstate(&err), "P0001", "{message}");
+    assert_eq!(
+        sqlstate(err.database_error().unwrap()),
+        "P0001",
+        "{message}"
+    );
     assert!(
         message.contains(&format!(
             "the migrate role {migrator} does not own (and has no privileges of the owner of) \
@@ -627,7 +636,7 @@ async fn the_grants_step_rolls_back_when_a_membership_gives_more() {
         .await
         .expect_err("an inherited UPDATE on audit_event must fail the step");
     let message = err.to_string();
-    assert_eq!(sqlstate(&err), "P0001", "{message}");
+    assert!(matches!(err, GrantsStepError::Refused(_)), "{message}");
     assert!(
         message.contains("privileges differ from the grants file"),
         "{message}"
@@ -667,10 +676,17 @@ async fn the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_sch
     let err = apply_runtime_privileges(&migrate_pool, &runtime_role)
         .await
         .expect_err("a runtime role without USAGE on the schema must fail the step");
-    let message = err.to_string();
-    assert_eq!(sqlstate(&err), "P0001", "{message}");
-    // Only loosely: PR 3 of the proposal rewrites the verify step's message.
-    assert!(message.contains("USAGE"), "{message}");
+    assert!(matches!(err, GrantsStepError::Refused(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "grants step: after granting, the role check refuses the runtime role, or its \
+             privileges differ from the grants file; rolled back, nothing was granted: role \
+             {runtime_role} lacks USAGE on schema public; grant it (GRANT USAGE ON SCHEMA \
+             public TO {runtime_role}) as the schema's owner, or give the migrate role USAGE \
+             WITH GRANT OPTION on it and rerun `skyoauth-service migrate`"
+        )
+    );
     // A migrate role with the schema owner's privileges grants it: the role
     // of the test URL, which created the database, once it also has the
     // privileges of the tables' owner.

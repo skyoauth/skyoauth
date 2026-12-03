@@ -88,27 +88,40 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   (`service/src/persistence/runtime_privileges.sql`): it revokes every
   privilege on the schema's tables and sequences from the runtime role and
   from `PUBLIC`, grants the role its privileges, and grants `USAGE` on the
-  schema when the migrate role has the schema owner's privileges (otherwise
-  the runtime role relies on `PUBLIC`'s `USAGE`). It fails, exits non-zero
-  and grants nothing when the migrate role does not own (or have the
-  privileges of the owner of) every table, sequence and function of the
-  schema, when a table has no entry in the grants file, or when the runtime
-  role's resulting privileges differ from the grants file (a grant made by
-  another grantor, or held through a membership, survives the revoke); an
-  extra `SELECT` is a WARN only. A renamed runtime role keeps its old
-  grants until the operator removes them (`REVOKE` or `DROP ROLE`).
+  schema when the migrate role holds `USAGE WITH GRANT OPTION` on it (the
+  schema's owner does; otherwise the runtime role relies on `PUBLIC`'s
+  `USAGE`). It then runs the role check of the server's start checks on
+  the runtime role, in the same transaction. It fails, exits non-zero and
+  grants nothing when the migrate role has no `USAGE` on the schema, when
+  it does not own (or have the privileges of the owner of) every table,
+  sequence and function of the schema, when a table has no entry in the
+  grants file, or when the role check refuses the runtime role: its
+  privileges differ from the grants file column by column (a grant made by
+  another grantor, held through `PUBLIC` or through a membership, survives
+  the revoke), it lacks `USAGE` on the schema, or it, or a role it is a
+  member of with or without `INHERIT`, is a superuser, has `CREATEROLE`,
+  owns the schema, an object of it or the database, has `CREATE` on the
+  schema (directly, through `PUBLIC` or a stale grant), is a member of
+  `pg_execute_server_program`, `pg_write_server_files` or (PostgreSQL 17 or
+  later) `pg_maintain`, holds `TRUNCATE`, `TRIGGER`, `REFERENCES`, (17 or
+  later) `MAINTAIN` or a sequence privilege, owns objects or holds
+  privileges in another database of the cluster, or may set
+  `session_replication_role`. An extra `SELECT` is a WARN only, and so is
+  another role that holds `INSERT`, `UPDATE` or `DELETE` on the tables: a
+  renamed runtime role keeps its old grants until the operator removes
+  them (`REVOKE` or `DROP ROLE`).
 - The application schema must hold only skyoauth's objects. An extension
   such as `pgcrypto` or `pg_stat_statements` installed in that schema makes
   `migrate` refuse (R2 step 2), because the schema's objects are not all
   owned by the migrate role or have no entry in the grants file.
-- Known window until the R8 checks land (the next slices): `migrate`'s
-  checks do not catch a runtime role that can become an owner by other
-  routes. These are a non-inheriting member of the table-owner role when
-  the owner is not the migrate role, the database owner used as the
-  runtime role, `CREATE` on the schema held through `PUBLIC` or a stale
-  grant, and membership in `pg_execute_server_program`. Keep the runtime
-  role clear of them; R8 (in `migrate`, then at server start) closes the
-  window.
+- The routes by which a runtime role could become an owner, which the
+  first version of these checks missed (a non-inheriting member of the
+  table-owner role when the owner is not the migrate role, the database
+  owner used as the runtime role, `CREATE` on the schema through `PUBLIC`
+  or a stale grant, membership in `pg_execute_server_program` or
+  `pg_write_server_files`), are refused by `migrate`'s role check. The
+  server does not run the start checks yet; the slice that gives it a pool
+  runs them before serving.
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
   transaction mode. Waiting for the lock has no timeout yet (follow-up).
