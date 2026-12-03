@@ -13,6 +13,12 @@
 //! and migration names, quoted as SQL identifiers where needed), never a URL
 //! or a password. All violations are collected, sorted and reported
 //! together.
+//!
+//! Both checks look at one schema, `current_schema()` of the connection:
+//! the schema check reads `_sqlx_migrations` only when that table is in it,
+//! and the role check refuses a grants-file entry that names no table of
+//! it, so an empty schema earlier in the `search_path` (such as a `$user`
+//! schema) cannot make them compare nothing.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -105,9 +111,15 @@ impl From<sqlx::Error> for SchemaCheckError {
 }
 
 /// The table sqlx records applied migrations in ([`MIGRATOR`] uses the
-/// default name; a unit test pins it).
-const MIGRATIONS_TABLE_EXISTS: &str =
-    "SELECT pg_catalog.to_regclass('_sqlx_migrations') IS NOT NULL";
+/// default name; a unit test pins it), counted only when the name resolves
+/// to the table of `current_schema()`, the schema the role check compares:
+/// a `_sqlx_migrations` of another schema of the `search_path` (or a
+/// temporary one) is not this schema's record.
+const MIGRATIONS_TABLE_EXISTS: &str = "\
+    SELECT EXISTS (SELECT FROM pg_catalog.pg_class AS c \
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+        WHERE c.oid = pg_catalog.to_regclass('_sqlx_migrations') \
+          AND n.nspname = current_schema())";
 const APPLIED_MIGRATIONS: &str =
     "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version";
 
@@ -116,7 +128,8 @@ const APPLIED_MIGRATIONS: &str =
 /// successful, a checksum mismatch, and an applied migration the binary
 /// does not know are refusals, the conditions `migrate` refuses or
 /// resolves. Needs `SELECT` on `_sqlx_migrations` (the runtime role has
-/// it); without the table, every migration is reported as not applied.
+/// it); without the table in `current_schema()`, every migration is
+/// reported as not applied.
 pub async fn check_schema(conn: &mut PgConnection) -> Result<(), SchemaCheckError> {
     let exists: bool = sqlx::query_scalar(MIGRATIONS_TABLE_EXISTS)
         .fetch_one(&mut *conn)
@@ -173,13 +186,20 @@ fn compare_migrations<'a>(
 /// The role [`check_role`] checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleSubject<'a> {
-    /// The role of the connection (`current_user`): the server's login.
-    /// Also probes `SET LOCAL session_replication_role` in a transaction
+    /// The login of the connection (`session_user`): the server's login.
+    /// _R_ and the refusals are built from it, not from `current_user`,
+    /// which a stored `ALTER ROLE … SET role` can make another role that
+    /// `SET ROLE NONE` leaves again; the privileges the grants file lists
+    /// must be held by `current_user`, the role the queries run as. Also
+    /// refuses a session whose `session_replication_role` is not `origin`,
+    /// and probes `SET LOCAL session_replication_role` in a transaction
     /// that is rolled back.
     CurrentUser,
     /// A role by name: the runtime group role in `migrate`'s grants step.
     /// A `NOLOGIN` group role cannot be probed from another session, so
-    /// only `has_parameter_privilege` speaks for `session_replication_role`.
+    /// only `has_parameter_privilege` speaks for `session_replication_role`,
+    /// with the stored settings (`pg_db_role_setting`) of the role and of
+    /// the database.
     Named(&'a str),
 }
 
@@ -250,13 +270,18 @@ pub enum RoleViolation {
     /// `current_schema()` is null: no schema of the search path exists or
     /// the role has `USAGE` on none.
     NoSchema { role: String },
+    /// Tables the grants file lists are not in the checked schema
+    /// (`current_schema()`): another schema of the `search_path` (such as an
+    /// empty `$user` schema) comes first, or the migrations are not applied.
+    TablesMissing { schema: String, tables: Vec<String> },
     /// A role in _R_ is a superuser.
     Superuser { role: String, through: String },
     /// A role in _R_ has `CREATEROLE` (on PostgreSQL 15 it can grant itself
     /// membership in the owner's role).
     CreateRole { role: String, through: String },
     /// A role in _R_ owns the schema or objects of it (tables, views,
-    /// sequences, functions), listed.
+    /// sequences, functions, and types: domains, enums, ranges and
+    /// standalone composite types), listed.
     OwnsObjects {
         role: String,
         through: String,
@@ -281,12 +306,34 @@ pub enum RoleViolation {
     /// A role in _R_ may set `session_replication_role`, which turns off
     /// the foreign keys and ordinary triggers.
     SessionReplicationRole { role: String, through: String },
+    /// `session_replication_role` is not `origin`: for
+    /// [`RoleSubject::CurrentUser`] in the session (`source` is `None`),
+    /// for [`RoleSubject::Named`] in a stored setting of the role or of
+    /// the database (`source` is the `ALTER` target that resets it, such
+    /// as `ROLE r IN DATABASE d` or `DATABASE d`). Its sessions run with
+    /// the foreign keys and ordinary triggers off without being able to
+    /// set the parameter.
+    ReplicationRoleSetting {
+        role: String,
+        value: String,
+        source: Option<String>,
+    },
     /// The role, or a role in _R_, has `CREATE` on the schema; `via` lists
     /// the grantees of the schema's ACL that give it (`PUBLIC` or roles in
     /// _R_).
     CreateOnSchema {
         role: String,
         schema: String,
+        via: Vec<String>,
+    },
+    /// The role, or a role in _R_, has `CREATE` on the current database
+    /// (it can create schemas, and install trusted extensions); `via` lists
+    /// the grantees of the database's ACL that give it (`PUBLIC` or roles
+    /// in _R_). `CONNECT` and `TEMPORARY`, which `PUBLIC` holds by default,
+    /// are not refused.
+    CreateOnDatabase {
+        role: String,
+        database: String,
         via: Vec<String>,
     },
     /// The role lacks `USAGE` on the schema.
@@ -302,7 +349,8 @@ pub enum RoleViolation {
         columns: Vec<String>,
     },
     /// The role lacks a privilege the grants file lists, on the table or on
-    /// those columns.
+    /// those columns (for [`RoleSubject::CurrentUser`], `role` is
+    /// `current_user`, the role the queries run as).
     Missing {
         role: String,
         privilege: String,
@@ -362,6 +410,20 @@ impl fmt::Display for RoleViolation {
                 "no schema is selected for role {role}: it has USAGE on no schema of its \
                  search_path; grant it USAGE on the application schema"
             ),
+            Self::TablesMissing { schema, tables } => {
+                write!(f, "schema {schema}, the checked schema, has no table ")?;
+                let shown = tables.len().min(OBJECTS_SHOWN);
+                write!(f, "{}", tables[..shown].join(", "))?;
+                if tables.len() > shown {
+                    write!(f, " and {} more", tables.len() - shown)?;
+                }
+                write!(
+                    f,
+                    " of the grants file; put the application schema first in the role's \
+                     search_path (another schema, such as one named after the role, comes \
+                     first), or run `skyoauth-service migrate`"
+                )
+            }
             Self::Superuser { role, through } => write!(
                 f,
                 "{} is a superuser; use a role that is not one and is not a member of one",
@@ -423,6 +485,26 @@ impl fmt::Display for RoleViolation {
                  revoke it (REVOKE SET ON PARAMETER session_replication_role FROM {through})",
                 who(role, through)
             ),
+            Self::ReplicationRoleSetting {
+                role,
+                value,
+                source: None,
+            } => write!(
+                f,
+                "the session of role {role} runs with session_replication_role = {value}, which \
+                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE \
+                 {role} RESET session_replication_role, or the database's)"
+            ),
+            Self::ReplicationRoleSetting {
+                role,
+                value,
+                source: Some(source),
+            } => write!(
+                f,
+                "the sessions of role {role} get session_replication_role = {value} from a \
+                 stored setting, which turns off the foreign keys; remove it (ALTER {source} \
+                 RESET session_replication_role)"
+            ),
             Self::CreateOnSchema { role, schema, via } => {
                 write!(f, "role {role} has CREATE on schema {schema}")?;
                 if via.is_empty() {
@@ -432,6 +514,23 @@ impl fmt::Display for RoleViolation {
                     write!(
                         f,
                         " (granted to {via}); revoke it (REVOKE CREATE ON SCHEMA {schema} \
+                         FROM {via})"
+                    )
+                }
+            }
+            Self::CreateOnDatabase {
+                role,
+                database,
+                via,
+            } => {
+                write!(f, "role {role} has CREATE on database {database}")?;
+                if via.is_empty() {
+                    write!(f, "; revoke it from the role that holds it")
+                } else {
+                    let via = via.join(", ");
+                    write!(
+                        f,
+                        " (granted to {via}); revoke it (REVOKE CREATE ON DATABASE {database} \
                          FROM {via})"
                     )
                 }
@@ -551,10 +650,16 @@ fn maintain_exists(server_version_num: u32) -> bool {
 }
 
 /// R8's role check as one catalog query. `$1` is the checked role's name,
-/// or null for `current_user`; `$2` the grants file's privilege table
-/// (jsonb text); `$3` whether to ask for `MAINTAIN` ([`maintain_exists`]).
-/// Each row is (kind, role, through, object, privilege, column, via, ord),
-/// identifiers quoted with `format('%I')`; `ord` orders a table's columns.
+/// or null for the connection's login (`session_user`); `$2` the grants
+/// file's privilege table (jsonb text); `$3` whether to ask for `MAINTAIN`
+/// ([`maintain_exists`]). Each row is (kind, role, through, object,
+/// privilege, column, via, ord), identifiers quoted with `format('%I')`;
+/// `ord` orders a table's columns.
+///
+/// `subject` is the checked role; `actor` is the role the queries run as
+/// (the named role, or `current_user`), which must hold what the grants
+/// file lists. They differ only when a login's session switched role
+/// (`ALTER ROLE login SET role`), and `actor` is then in _R_ of `subject`.
 ///
 /// _R_ (`held`) is the role and every role it is a member of:
 /// `pg_has_role(…, 'MEMBER')`, which counts a membership without `INHERIT`
@@ -570,7 +675,12 @@ const ROLE_CHECK: &str = r#"
 WITH subject AS (
     SELECT r.oid, r.rolname, r.rolsuper
     FROM pg_catalog.pg_roles AS r
-    WHERE r.rolname = coalesce($1::text, current_user::text)::name
+    WHERE r.rolname = coalesce($1::text, session_user::text)::name
+),
+actor AS (
+    SELECT r.oid, r.rolname
+    FROM pg_catalog.pg_roles AS r, subject AS s
+    WHERE NOT s.rolsuper AND r.rolname = coalesce($1::text, current_user::text)::name
 ),
 held AS (
     SELECT r.oid, r.rolname, r.rolsuper, r.rolcreaterole
@@ -599,13 +709,18 @@ cols AS (
     JOIN pg_catalog.pg_attribute AS a
       ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
 )
-SELECT 'not_found' AS kind, format('%I', coalesce($1::text, current_user::text)) AS role,
+SELECT 'not_found' AS kind, format('%I', coalesce($1::text, session_user::text)) AS role,
     NULL::text AS through, NULL::text AS object, NULL::text AS privilege,
     NULL::text AS col, NULL::text[] AS via, 0 AS ord
 WHERE NOT EXISTS (SELECT FROM subject)
 UNION ALL
 SELECT 'no_schema', format('%I', s.rolname), NULL, NULL, NULL, NULL, NULL, 0
 FROM subject AS s WHERE NOT EXISTS (SELECT FROM nsp)
+UNION ALL
+SELECT 'table_missing', NULL, NULL, format('%I', n.nspname), NULL, format('%I', listed.name),
+    NULL, 0
+FROM nsp AS n, jsonb_object_keys($2::jsonb) AS listed(name)
+WHERE NOT EXISTS (SELECT FROM tables AS t WHERE t.relname::text = listed.name)
 UNION ALL
 SELECT 'superuser', format('%I', s.rolname), format('%I', h.rolname), NULL, NULL, NULL, NULL, 0
 FROM subject AS s, held AS h WHERE h.rolsuper
@@ -623,6 +738,11 @@ FROM subject AS s, held AS h JOIN (
     UNION ALL
     SELECT format('%I()', p.proname), p.proowner
     FROM pg_catalog.pg_proc AS p JOIN nsp AS n ON p.pronamespace = n.oid
+    UNION ALL
+    SELECT format('type %I', t.typname), t.typowner
+    FROM pg_catalog.pg_type AS t JOIN nsp AS n ON t.typnamespace = n.oid
+    LEFT JOIN pg_catalog.pg_class AS c ON c.oid = t.typrelid
+    WHERE t.typtype IN ('d', 'e', 'r') OR (t.typtype = 'c' AND c.relkind = 'c')
 ) AS o ON o.owner = h.oid
 UNION ALL
 SELECT 'database_owner', format('%I', s.rolname), format('%I', h.rolname),
@@ -648,6 +768,41 @@ SELECT 'session_replication_role', format('%I', s.rolname), format('%I', h.rolna
 FROM checked AS s, held AS h
 WHERE pg_catalog.has_parameter_privilege(h.oid, 'session_replication_role', 'SET')
 UNION ALL
+SELECT 'replication_role_setting', format('%I', s.rolname), NULL, NULL,
+    current_setting('session_replication_role'), NULL, NULL, 0
+FROM subject AS s
+WHERE $1::text IS NULL AND current_setting('session_replication_role') <> 'origin'
+UNION ALL
+SELECT 'replication_role_setting', format('%I', s.rolname), NULL,
+    CASE WHEN rs.setrole = 0 AND rs.setdatabase <> 0
+             THEN format('DATABASE %I', current_database())
+         WHEN rs.setrole = 0 THEN 'ROLE ALL'
+         WHEN rs.setdatabase = 0 THEN format('ROLE %I', s.rolname)
+         ELSE format('ROLE %I IN DATABASE %I', s.rolname, current_database()) END,
+    substr(c.cfg, strpos(c.cfg, '=') + 1), NULL, NULL, 0
+FROM subject AS s, pg_catalog.pg_db_role_setting AS rs, unnest(rs.setconfig) AS c(cfg)
+WHERE $1::text IS NOT NULL
+  AND rs.setrole IN (0, s.oid)
+  AND rs.setdatabase IN (0, (SELECT d.oid FROM pg_catalog.pg_database AS d
+                             WHERE d.datname = current_database()))
+  AND lower(split_part(c.cfg, '=', 1)) = 'session_replication_role'
+  AND lower(substr(c.cfg, strpos(c.cfg, '=') + 1)) <> 'origin'
+UNION ALL
+SELECT 'create_on_database', format('%I', s.rolname), NULL, format('%I', d.datname), 'CREATE',
+    NULL,
+    ARRAY(SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE format('%I', g.rolname) END
+          FROM pg_catalog.aclexplode(
+              coalesce(d.datacl, pg_catalog.acldefault('d', d.datdba))) AS a
+          LEFT JOIN pg_catalog.pg_roles AS g ON g.oid = a.grantee
+          WHERE a.privilege_type = 'CREATE'
+            AND (a.grantee = 0 OR a.grantee IN (SELECT h.oid FROM held AS h))
+          ORDER BY 1),
+    0
+FROM checked AS s, pg_catalog.pg_database AS d
+WHERE d.datname = current_database()
+  AND EXISTS (SELECT FROM held AS h
+              WHERE pg_catalog.has_database_privilege(h.oid, d.oid, 'CREATE'))
+UNION ALL
 SELECT 'create_on_schema', format('%I', s.rolname), NULL, format('%I', n.nspname), 'CREATE',
     NULL,
     ARRAY(SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE format('%I', g.rolname) END
@@ -661,20 +816,21 @@ FROM checked AS s, nsp AS n
 WHERE EXISTS (SELECT FROM held AS h
               WHERE pg_catalog.has_schema_privilege(h.oid, n.oid, 'CREATE'))
 UNION ALL
-SELECT 'schema_usage_missing', format('%I', s.rolname), NULL, format('%I', n.nspname), 'USAGE',
+SELECT 'schema_usage_missing', format('%I', a.rolname), NULL, format('%I', n.nspname), 'USAGE',
     NULL, NULL, 0
-FROM checked AS s, nsp AS n
-WHERE NOT pg_catalog.has_schema_privilege(s.oid, n.oid, 'USAGE')
+FROM actor AS a, nsp AS n
+WHERE NOT pg_catalog.has_schema_privilege(a.oid, n.oid, 'USAGE')
 UNION ALL
-SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END, format('%I', s.rolname), NULL,
+SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END,
+    format('%I', CASE WHEN x.listed THEN a.rolname ELSE s.rolname END), NULL,
     format('%I', t.relname), x.privilege, NULL, NULL, 0
-FROM checked AS s, tables AS t,
+FROM checked AS s, actor AS a, tables AS t,
     LATERAL (VALUES
         ('DELETE', coalesce((t.entry ->> 'delete')::boolean, false)),
         ('TRUNCATE', false), ('TRIGGER', false), ('REFERENCES', false), ('MAINTAIN', false)
     ) AS x(privilege, listed)
 WHERE CASE WHEN x.listed
-    THEN NOT pg_catalog.has_table_privilege(s.oid, t.oid, x.privilege)
+    THEN NOT pg_catalog.has_table_privilege(a.oid, t.oid, x.privilege)
     ELSE EXISTS (SELECT FROM held AS h WHERE CASE x.privilege
         WHEN 'MAINTAIN' THEN
             CASE WHEN $3 THEN pg_catalog.has_table_privilege(h.oid, t.oid, 'MAINTAIN')
@@ -684,16 +840,17 @@ WHERE CASE WHEN x.listed
         ELSE pg_catalog.has_table_privilege(h.oid, t.oid, x.privilege) END)
     END
 UNION ALL
-SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END, format('%I', s.rolname), NULL,
+SELECT CASE WHEN x.listed THEN 'missing' ELSE 'extra' END,
+    format('%I', CASE WHEN x.listed THEN a.rolname ELSE s.rolname END), NULL,
     format('%I', c.relname), x.privilege, format('%I', c.attname), NULL, c.attnum
-FROM checked AS s, cols AS c,
+FROM checked AS s, actor AS a, cols AS c,
     LATERAL (VALUES
         ('INSERT', coalesce((c.entry ->> 'insert')::boolean, false)),
         ('UPDATE', coalesce((c.entry -> 'update') ? c.attname::text, false)),
         ('SELECT', coalesce((c.entry ->> 'select')::boolean, false))
     ) AS x(privilege, listed)
 WHERE CASE WHEN x.listed
-    THEN NOT pg_catalog.has_column_privilege(s.oid, c.relid, c.attnum, x.privilege)
+    THEN NOT pg_catalog.has_column_privilege(a.oid, c.relid, c.attnum, x.privilege)
     ELSE EXISTS (SELECT FROM held AS h
         WHERE pg_catalog.has_column_privilege(h.oid, c.relid, c.attnum, x.privilege))
     END
@@ -748,20 +905,26 @@ type CheckRow = (
 );
 
 /// R8's role check of `subject`, in the schema of `current_schema()`,
-/// against the grants file's privilege table. Let _R_ be the role and every
-/// role it is a member of, with or without `INHERIT`. It refuses when any
-/// role in _R_ is a superuser, has `CREATEROLE`, owns the schema or a
-/// table, view, sequence or function of it, owns the database, is
-/// `pg_execute_server_program`, `pg_write_server_files` or (PostgreSQL 17
-/// or later) `pg_maintain`, owns objects or holds privileges in another
-/// database of the cluster, or may set `session_replication_role`; when the
-/// role or a role in _R_ has `CREATE` on the schema, `TRUNCATE`, `TRIGGER`,
-/// `REFERENCES` or (17 or later) `MAINTAIN` on a table, a privilege on a
-/// sequence, or an `INSERT`, `UPDATE` (column by column) or `DELETE` the
-/// grants file does not list; when the role lacks `USAGE` on the schema or
-/// a privilege the grants file lists (`SELECT` included); and when `PUBLIC`
-/// holds a write privilege on a table. An extra `SELECT`, and a role
-/// outside _R_ that is not the owner and can write a table, are warnings.
+/// against the grants file's privilege table. Let _R_ be the role (for
+/// [`RoleSubject::CurrentUser`], the login, `session_user`) and every role
+/// it is a member of, with or without `INHERIT`. It refuses when the schema
+/// lacks a table the grants file lists; when any role in _R_ is a
+/// superuser, has `CREATEROLE`, owns the schema or a table, view,
+/// sequence, function or type (domain, enum, range, standalone composite)
+/// of it, owns the database, is `pg_execute_server_program`,
+/// `pg_write_server_files` or (PostgreSQL 17 or later) `pg_maintain`, owns
+/// objects or holds privileges in another database of the cluster, or may
+/// set `session_replication_role`; when `session_replication_role` is not
+/// `origin` in the session ([`RoleSubject::CurrentUser`]) or in a stored
+/// setting of the role or the database ([`RoleSubject::Named`]); when the
+/// role or a role in _R_ has `CREATE` on the schema or on the database,
+/// `TRUNCATE`, `TRIGGER`, `REFERENCES` or (17 or later) `MAINTAIN` on a
+/// table, a privilege on a sequence, or an `INSERT`, `UPDATE` (column by
+/// column) or `DELETE` the grants file does not list; when the role the
+/// queries run as lacks `USAGE` on the schema or a privilege the grants
+/// file lists (`SELECT` included); and when `PUBLIC` holds a write
+/// privilege on a table. An extra `SELECT`, and a role outside _R_ that is
+/// not the owner and can write a table, are warnings.
 ///
 /// The catalog is read in one statement, in a transaction (a savepoint
 /// when `conn` is already in one) that is rolled back. For
@@ -804,15 +967,14 @@ pub async fn check_role(
     tx.rollback().await?;
     let (mut violations, notices) = classify(rows)?;
     if probed == Some(true) {
-        // The probe ran as current_user, which the not-found row would
-        // have named had it been missing.
-        let role: String = sqlx::query_scalar("SELECT format('%I', current_user)")
-            .fetch_one(&mut *conn)
-            .await?;
-        violations.push(RoleViolation::SessionReplicationRole {
-            through: role.clone(),
-            role,
-        });
+        // The probe ran as current_user, a role in R of the login
+        // (session_user), which the not-found row would have named had it
+        // been missing.
+        let (role, through): (String, String) =
+            sqlx::query_as("SELECT format('%I', session_user), format('%I', current_user)")
+                .fetch_one(&mut *conn)
+                .await?;
+        violations.push(RoleViolation::SessionReplicationRole { role, through });
         violations.sort();
         violations.dedup();
     }
@@ -840,6 +1002,7 @@ fn classify(rows: Vec<CheckRow>) -> Result<(Vec<RoleViolation>, Vec<RoleWarning>
     let mut public: BTreeMap<(String, String), BTreeSet<(i32, String)>> = BTreeMap::new();
     let mut sequences: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut writers: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut tables_missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (kind, role, through, object, privilege, column, via, ord) in rows {
         let role = role.unwrap_or_default();
         let through = through.unwrap_or_default();
@@ -852,6 +1015,26 @@ fn classify(rows: Vec<CheckRow>) -> Result<(Vec<RoleViolation>, Vec<RoleWarning>
             }
             "no_schema" => {
                 violations.insert(RoleViolation::NoSchema { role });
+            }
+            "table_missing" => {
+                tables_missing
+                    .entry(object)
+                    .or_default()
+                    .extend(column.map(|(_, table)| table));
+            }
+            "replication_role_setting" => {
+                violations.insert(RoleViolation::ReplicationRoleSetting {
+                    role,
+                    value: privilege,
+                    source: (!object.is_empty()).then_some(object),
+                });
+            }
+            "create_on_database" => {
+                violations.insert(RoleViolation::CreateOnDatabase {
+                    role,
+                    database: object,
+                    via: via.unwrap_or_default(),
+                });
             }
             "superuser" => {
                 violations.insert(RoleViolation::Superuser { role, through });
@@ -936,6 +1119,12 @@ fn classify(rows: Vec<CheckRow>) -> Result<(Vec<RoleViolation>, Vec<RoleWarning>
     let names = |columns: BTreeSet<(i32, String)>| -> Vec<String> {
         columns.into_iter().map(|(_, name)| name).collect()
     };
+    violations.extend(tables_missing.into_iter().map(|(schema, tables)| {
+        RoleViolation::TablesMissing {
+            schema,
+            tables: tables.into_iter().collect(),
+        }
+    }));
     violations.extend(owned.into_iter().map(|((role, through), objects)| {
         RoleViolation::OwnsObjects {
             role,
@@ -1206,6 +1395,58 @@ mod tests {
             ]
         );
         assert!(classify(vec![row("bogus", None, None, None, None)]).is_err());
+        // The tables a schema lacks group into one violation, sorted; a
+        // stored setting keeps its source, the session's value has none.
+        let (violations, _) = classify(vec![
+            row(
+                "table_missing",
+                None,
+                Some("app"),
+                None,
+                Some(("tenant", 0)),
+            ),
+            row(
+                "table_missing",
+                None,
+                Some("app"),
+                None,
+                Some(("_sqlx_migrations", 0)),
+            ),
+            row(
+                "replication_role_setting",
+                None,
+                None,
+                Some("replica"),
+                None,
+            ),
+            row(
+                "replication_role_setting",
+                None,
+                Some("DATABASE d"),
+                Some("local"),
+                None,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            violations,
+            [
+                RoleViolation::TablesMissing {
+                    schema: "app".into(),
+                    tables: vec!["_sqlx_migrations".into(), "tenant".into()],
+                },
+                RoleViolation::ReplicationRoleSetting {
+                    role: "runtime".into(),
+                    value: "local".into(),
+                    source: Some("DATABASE d".into()),
+                },
+                RoleViolation::ReplicationRoleSetting {
+                    role: "runtime".into(),
+                    value: "replica".into(),
+                    source: None,
+                },
+            ]
+        );
     }
 
     /// Every message is built from identifiers and fixed text; a long list
@@ -1251,7 +1492,59 @@ mod tests {
              session_replication_role, which turns off the foreign keys; revoke it (REVOKE \
              SET ON PARAMETER session_replication_role FROM g)"
         );
-        for message in [owns.to_string(), create.to_string(), err.to_string()] {
+        let missing = RoleViolation::TablesMissing {
+            schema: "app".into(),
+            tables: (0..7).map(|i| format!("t{i}")).collect(),
+        };
+        assert!(
+            missing
+                .to_string()
+                .starts_with("schema app, the checked schema, has no table t0, t1, t2, t3, t4 and 2 more of the grants file; "),
+            "{missing}"
+        );
+        let session = RoleViolation::ReplicationRoleSetting {
+            role: "r".into(),
+            value: "replica".into(),
+            source: None,
+        };
+        assert!(
+            session.to_string().starts_with(
+                "the session of role r runs with session_replication_role = replica, which \
+                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE r \
+                 RESET session_replication_role"
+            ),
+            "{session}"
+        );
+        let stored = RoleViolation::ReplicationRoleSetting {
+            role: "r".into(),
+            value: "local".into(),
+            source: Some("DATABASE d".into()),
+        };
+        assert!(
+            stored
+                .to_string()
+                .ends_with("; remove it (ALTER DATABASE d RESET session_replication_role)"),
+            "{stored}"
+        );
+        let database = RoleViolation::CreateOnDatabase {
+            role: "r".into(),
+            database: "d".into(),
+            via: vec!["PUBLIC".into(), "g".into()],
+        };
+        assert_eq!(
+            database.to_string(),
+            "role r has CREATE on database d (granted to PUBLIC, g); revoke it (REVOKE CREATE \
+             ON DATABASE d FROM PUBLIC, g)"
+        );
+        for message in [
+            owns.to_string(),
+            create.to_string(),
+            err.to_string(),
+            missing.to_string(),
+            session.to_string(),
+            stored.to_string(),
+            database.to_string(),
+        ] {
             assert!(
                 !message.contains("://") && !message.contains("password"),
                 "{message}"

@@ -22,9 +22,9 @@ use super::start_checks::{RoleCheckError, RoleReport, RoleSubject, RoleViolation
 /// The grants step's SQL, run in one transaction: a dedicated
 /// transaction-level advisory lock; a check that a schema is selected,
 /// that every table of the schema is classified and that the migrate role
-/// owns every table, sequence and function; `REVOKE ALL` on every table and
-/// sequence from the runtime role and from `PUBLIC`, then the grants (see
-/// the file). [`apply_runtime_privileges`] then runs [`check_role`] in the
+/// owns every table, sequence, function and type; `REVOKE ALL` on every
+/// table and sequence from the runtime role and from `PUBLIC`, then the
+/// grants (see the file). [`apply_runtime_privileges`] then runs [`check_role`] in the
 /// same transaction.
 const RUNTIME_PRIVILEGES_SQL: &str = include_str!("runtime_privileges.sql");
 
@@ -196,8 +196,8 @@ impl From<sqlx::Error> for GrantsStepError {
 /// before it commits. It fails, and grants nothing, when no schema is
 /// selected, when a table of the schema has no entry in the grants file,
 /// when the migrate role does not own (or have the privileges of the owner
-/// of) every table, sequence and function of the schema, or when the role
-/// check refuses the runtime role. The role check's warnings (an extra
+/// of) every table, sequence, function and type of the schema, or when the
+/// role check refuses the runtime role. The role check's warnings (an extra
 /// `SELECT`, another role that can write the tables) are logged and
 /// returned. `migrate` calls it after the migrations, on every run.
 pub async fn apply_runtime_privileges(

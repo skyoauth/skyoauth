@@ -94,19 +94,23 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   the runtime role, in the same transaction. It fails, exits non-zero and
   grants nothing when the migrate role has no `USAGE` on the schema, when
   it does not own (or have the privileges of the owner of) every table,
-  sequence and function of the schema, when a table has no entry in the
-  grants file, or when the role check refuses the runtime role: its
+  sequence, function and type (domain, enum, range or composite type) of
+  the schema, when a table has no entry in the grants file, or when the
+  role check refuses the runtime role: its
   privileges differ from the grants file column by column (a grant made by
   another grantor, held through `PUBLIC` or through a membership, survives
   the revoke), it lacks `USAGE` on the schema, or it, or a role it is a
   member of with or without `INHERIT`, is a superuser, has `CREATEROLE`,
-  owns the schema, an object of it or the database, has `CREATE` on the
-  schema (directly, through `PUBLIC` or a stale grant), is a member of
+  owns the schema, an object of it (types included) or the database, has
+  `CREATE` on the schema or on the database (directly, through `PUBLIC` or
+  a stale grant), is a member of
   `pg_execute_server_program`, `pg_write_server_files` or (PostgreSQL 17 or
   later) `pg_maintain`, holds `TRUNCATE`, `TRIGGER`, `REFERENCES`, (17 or
   later) `MAINTAIN` or a sequence privilege, owns objects or holds
   privileges in another database of the cluster, or may set
-  `session_replication_role`. An extra `SELECT` is a WARN only, and so is
+  `session_replication_role`, or a stored setting of the role or of the
+  database (`ALTER ROLE … SET`, `ALTER DATABASE … SET`) gives its sessions
+  a `session_replication_role` other than `origin`. An extra `SELECT` is a WARN only, and so is
   another role that holds `INSERT`, `UPDATE` or `DELETE` on the tables: a
   renamed runtime role keeps its old grants until the operator removes
   them (`REVOKE` or `DROP ROLE`).
@@ -196,15 +200,15 @@ cargo test -p skyoauth-scenarios --test pg
 Some tests need more than `CREATEDB`. A superuser has every privilege below,
 and CI connects as the service container's superuser; a role that is not one
 needs each privilege its tests need (PostgreSQL 15 or later), and skips the
-one test that needs a superuser itself (the last row):
+tests that need a superuser themselves (the last row):
 
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
 | `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests and `runtime_privileges.rs` among them (login roles, and in `runtime_privileges.rs` also `NOLOGIN` roles and a `CREATEROLE` role); in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`) and the harness's teardown test |
-| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it; the `pg` scenarios do not need it |
+| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role` in `service/tests/start_checks.rs`, which stores the setting with `ALTER ROLE … SET` and `ALTER DATABASE … SET`; the `pg` scenarios do not need it |
 | `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, 12 of the 22 tests of `runtime_privileges.rs` among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind |
-| superuser                                                   | one test: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role; as a role that is not a superuser it prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
+| superuser                                                   | five tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and four in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` (grants `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only four need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
 ## Operator
 

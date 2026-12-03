@@ -82,8 +82,8 @@ BEGIN
     END IF;
 
     -- Step 2: a schema is selected, the classification is complete, and
-    -- the migrate role owns every table, sequence and function of the schema
-    -- (or has the privileges of their owner). A non-owner would get only
+    -- the migrate role owns every table, sequence, function and type of the
+    -- schema (or has the privileges of their owner). A non-owner would get only
     -- WARNINGs from GRANT and REVOKE, and `migrate` would succeed with
     -- nothing granted; a migrate role without USAGE on the schema would fail
     -- the REVOKE below with a bare "permission denied for schema" (42501).
@@ -123,6 +123,16 @@ BEGIN
         SELECT format('%I()', p.proname), p.proowner
         FROM pg_catalog.pg_proc AS p
         WHERE p.pronamespace = schema_oid
+        UNION ALL
+        -- Types the migrations create (domains, enums, ranges, standalone
+        -- composites): their owner can ALTER or DROP ... CASCADE them, which
+        -- drops the columns that use them. Row types of tables and views
+        -- and array types follow their relation or element type.
+        SELECT format('type %I', t.typname), t.typowner
+        FROM pg_catalog.pg_type AS t
+        LEFT JOIN pg_catalog.pg_class AS c ON c.oid = t.typrelid
+        WHERE t.typnamespace = schema_oid
+          AND (t.typtype IN ('d', 'e', 'r') OR (t.typtype = 'c' AND c.relkind = 'c'))
     ) AS owned
     WHERE NOT pg_catalog.pg_has_role(current_user, owned.owner, 'USAGE');
     IF table_list IS NOT NULL THEN
