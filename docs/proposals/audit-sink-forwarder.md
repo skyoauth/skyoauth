@@ -1,8 +1,8 @@
 # Proposal: the D6 audit sink forwarder (syslog over TLS)
 
-Status: proposal, revised twice after review (#237). D6a and D6b are
-implemented (see "D6a as implemented" and "D6b as implemented"); D6c waits
-for T10.1 PR 5; D6d is pending a ruling ("Changing the sink"). Written for
+Status: proposal, revised twice after review (#237). D6a, D6b and D6c are
+implemented (see "D6a as implemented", "D6b as implemented" and "D6c as
+implemented"); D6d is pending a ruling ("Changing the sink"). Written for
 the M1a gate's "append-only external audit sink" (tasks section 13, D6,
 ruled by the user, 2026-11-27, relayed by the lead).
 Every choice not in a ruling or a contract is labelled **(pick)** and is an
@@ -76,6 +76,10 @@ which D6 does not add, so it is a residual for M1a.
 **Parsing never stops the service.** A configuration or validation error
 leaves the sink "not configured" with an alert; the service still starts, so
 emergency disable and standby promotion are never refused (IR-053; A19).
+*D6c departs from this for a configuration error* (the lead's plan): a
+partial or invalid configuration refuses the start, naming the variable,
+as a bad database URL does; a validation error still never stops the
+service. See "D6c as implemented" and open question 5.
 
 **Digest, split from validation (pick).** `SinkConfig::digest()` is pure
 (no network): SHA-256 over `skyoauth.audit-sink.v1` + 0x00 + the JCS JSON
@@ -408,8 +412,8 @@ client (the operator remote client proposal, #238, "Tests"). No
    tests for its own code; the conformance tests of crash and resend, two
    forwarders, digest mismatch, the monotonic trigger and the receiver rules
    belong to the test session.
-4. **D6c (coding): wiring into `serve()`**, after T10.1 PR 5 (the server
-   pool). Until then the forwarder is a library with a test entry point.
+4. **D6c (coding, implemented): wiring into `serve()`**, after T10.1 PR 5
+   (the server pool).
 5. **D6d: the sink-change handover: not scheduled, pending the ruling of
    "Changing the sink".** It needs S8's mirror (the change event and the
    digest write), and is ordered with it.
@@ -462,7 +466,7 @@ server yet. Where it settles what the text above leaves open (each a
 - `validate` has two deadlines of 10 s, as "Deadlines" says: resolve,
   connect and handshake together, then the `close_notify` exchange, so it
   can take about 20 s. D6c must keep it off the startup critical path (run
-  it beside startup, not before the listener). Resolution is `getaddrinfo`
+  it beside startup, not before the listener; done in D6c). Resolution is `getaddrinfo`
   on a `tokio` blocking-pool thread: when the deadline passes, the thread
   stays held until `getaddrinfo` returns. The resolved addresses are tried
   in order, one at a time. It returns the validation time (`SystemTime`)
@@ -573,7 +577,8 @@ departs from it (each a **pick**):
 - **Deferred to D6c:** bound each row's size in SQL (`octet_length` of the
   variable columns) before fetching up to 500 rows, so an oversized row
   stalls without being fetched whole; today the 8 KiB frame check runs
-  after the fetch.
+  after the fetch. Done in D6c ("D6c as implemented", "Row size in
+  SQL").
 - **Deadlines.** The 60 s covers the whole cycle, from before the acquire
   to the advance; each network step gets the smaller of its own deadline
   and what remains. A timeout fails the cycle with `timeout` and drops the
@@ -609,7 +614,8 @@ departs from it (each a **pick**):
   confirmed batch or nothing to send resets the count; `NotMirrored`,
   `Busy` and a lost lease leave it. The forwarder publishes it on a
   `tokio::sync::watch` channel. `validated` is reported as given: whether a
-  forwarder runs for a sink that failed validation is D6c's choice.
+  forwarder runs for a sink that failed validation is D6c's choice (it
+  does not: "D6c as implemented").
 - **Alerts** are `tracing` events with an `alert` field:
   `audit_sink.delivery_failed` (every failed batch, with the step, the lag
   and the failure count), `audit_sink.outage_head` (the head's sequence and
@@ -636,7 +642,8 @@ departs from it (each a **pick**):
   the lease expires on its own (120 s).
 - **Unit test hygiene** (review of #254): the database tests drop their
   database and their `_fwd` role with one statement each (`DROP DATABASE`
-  cannot run in a multi-statement query's implicit transaction); a failed
+  cannot run in a multi-statement query's implicit transaction; since D6c,
+  the role only when the test created one); a failed
   drop panics in `Db::drop` and is printed to standard error from `Drop`,
   which also runs while a failed test unwinds, where a panic would abort.
   The log assertions use one global `tracing` subscriber with a dynamic
@@ -655,6 +662,133 @@ departs from it (each a **pick**):
   `registry::test_support::append_audit_event` (listed in
   `service/tests/ungated_writes_private.rs`).
 
+### D6c as implemented
+
+`service/src/main.rs` (`serve()`), `service/src/audit_sink/task.rs`
+(`SinkTask`), the forwarder's validation loop
+(`Forwarder::validate_then_run`) and, carried over from the review of
+D6b, the row size bound in SQL
+(`persistence::registry::first_oversized_event`). Where it settles what
+the text above leaves open, or departs from it (each a **pick** unless
+marked as the lead's):
+
+- **Where in `serve()`.** After the start checks pass and the runtime
+  pool is kept (`RuntimePool::into_pool`), `serve()` reads
+  `SinkConfig::from_env()`. `None`: one INFO line (`no audit sink is
+  configured (SKYOAUTH_AUDIT_SINK_ENDPOINT is not set); audit events are
+  not forwarded`) and nothing else changes. An error: the pool is closed
+  and the start is refused, exit 1, with the error's text, which names the
+  variable and never a value (the lead's plan; a departure from "Parsing
+  never stops the service", open question 5). A configuration: a
+  `SinkTask` is spawned on a clone of the runtime pool's handle (one
+  pool, its connections shared with the server) **before** the listener
+  binds, and returns at once: the listener never waits for a validation.
+- **One stop signal.** The server's signal future is wrapped so that it
+  also completes a `oneshot`; the task's shutdown future waits on its
+  receiver, which also completes when the sender is dropped (the listener
+  failed to bind, or ended without a signal), so the task never outlives
+  the listener. After the listener returns, `serve()` waits for the task,
+  at most `SinkTask::STOP_BOUND` (15 s: the forwarder's release takes at
+  most 10 s, a validation in progress is dropped at once), then closes
+  the pool, so the release has its connection. Past the bound the task is
+  aborted with `audit_sink.stop_timeout` and the lease expires on its own
+  (120 s). A task that panicked logs `audit_sink.task_failed`.
+- **Validation failure policy (the lead's ruling, not the user's):** a
+  configured sink that fails validation does **not** fail the start. The
+  task raises `audit_sink.validate_failed` (error: the redacted step kind
+  and the failure count) at every failed attempt, forwards nothing (no
+  lease is taken), counts the failure in `SinkStatus.consecutive_failures`
+  and tries again after the forwarder's backoff (1 s doubled per failure
+  up to 60 s, jittered as "Backoff" above; at the cap one line a minute).
+  A pass sets `SinkStatus.validated`, resets the failure count (so the
+  first forwarding failure backs off from 1 s), logs `audit sink
+  validated; forwarding` at INFO and runs `Forwarder::run`. The
+  validation uses the forwarder's own TLS client and its connect and close
+  deadlines (10 s each, as `validate()`). Its time (`SystemTime`) is not
+  used yet: it is the policy row's `audit_sink_validated_at`, which S8's
+  mirror writes.
+- **No periodic re-validation** in D6c: once validated, the sink is not
+  validated again until the next start; a sink whose certificate later
+  expires or changes fails its batches (`delivery_failed`, with the step)
+  instead. A candidate for a later slice: re-validate after a run of
+  failed batches, or on a timer.
+- **`SinkStatus`** stays on the forwarder's `watch` channel
+  (`SinkTask::status()`) and in the alerts; it is **not** wired into
+  `/healthz` readiness, since the server has no application state yet. The
+  slice that adds application state must reflect it there (tasks section
+  3: "observed sink health is a metric and health signal").
+- **The digest write stays S8.** The task forwards nothing until the
+  policy row holds `audit_sink_config_digest`, as in D6b
+  (`audit_sink.not_mirrored` once a minute until then); D6c's tests seed
+  the digest by SQL. D6d (the handover) stays out of scope.
+- **The random source.** `SinkTask::spawn` fails only when the lease owner
+  cannot be drawn (`ForwarderInitError`); `serve()` then logs
+  `audit_sink.init_failed` and serves without a forwarder, as for a
+  validation failure (a sink problem never stops the service).
+- **Row size in SQL** (deferred from D6b). Before the read, one statement
+  sums `octet_length` of the row's text and hash columns (`id`,
+  `tenant_id`, `prev_hash`, `actor`, `action`, `object_id`, `outcome`)
+  for the rows of the batch (the same `sequence` range and `LIMIT`), and
+  returns the first whose sum exceeds the 8 KiB frame limit;
+  `octet_length` reads a stored value's size without fetching or
+  decompressing it. The read then fetches only the rows before it, and the
+  cycle stalls before it as `frame_too_large`, as before. Every one of
+  those bytes appears at least once in the frame (hex doubles the hash),
+  so the bound never refuses a row whose frame would fit; a row under it
+  whose frame is still too large (escaped control characters grow six
+  times) is fetched and stalls at the frame check, as in D6b. A batch is
+  so at most 500 rows of about 8 KiB of content each. A `prev_hash` that
+  is not 32 bytes but large enough to cross the bound stalls as
+  `frame_too_large`, not `unencodable` (both stall; only the reason
+  differs). With the oversized row first, the lag in seconds reads 0, as
+  for an unencodable first row (no event was read).
+- **Carry-overs from the review of #254 and #255.** `Forwarder::release`
+  is private (only `run` calls it, within its bound); the test database's
+  `DROP ROLE` runs only for a role the test created (a login that may
+  create databases but not roles runs the others); a test kills the
+  mutant that reads past the acquire's bound (the head is rewound below a
+  committed event, its guard trigger disabled by the owner for the
+  rewind); the validation's redaction test captures every `tracing`
+  target, and the capture subscriber is installed with `try_init`, which
+  also routes `log` records into it. The M9 case of the start checks (a
+  session that moves during checks that then pass) has a test now,
+  `a_session_that_moves_during_checks_that_then_pass_is_refused_as_moved`
+  in `service/tests/serve_start.rs` (a second schema migrated and granted
+  under another name, renamed after the login while the schema check
+  waits); see [runtime-role-split.md](runtime-role-split.md). The role
+  check's refusal of a `session_replication_role` setting other than
+  `origin` (in the session or stored) now names the value found and the
+  `origin` requirement and no longer says it "turns off the foreign keys",
+  which is false for `local` (as #255 did for the start's moved-session
+  refusal).
+- **Tests.** Binary-level, `service/tests/serve_audit_sink.rs`, with a
+  minimal clean TLS receiver of its own built on `tokio-rustls` (the
+  library's misbehaving acceptor is a unit-test module; the receiver
+  reads the same committed fixtures, with the real clock, at which every
+  good certificate is valid): events forwarded and the server serving, the
+  lease released at SIGTERM; a sink whose certificate the CA file does not
+  sign (`certificate_untrusted`, retried, nothing forwarded although the
+  digest is seeded, the server serving, SIGTERM at once); a sink that never
+  answers the handshake (the listener binds within seconds, before the
+  10-second validation fails as `timeout`; SIGTERM during the next
+  validation stops the server at once); a partial or invalid
+  configuration (exit 1, the variable named, no value); no sink variable
+  (one INFO line). Unit tests of the task, in `forward.rs`, through
+  `SinkTask::start`, the function `SinkTask::spawn` calls: a validation
+  that fails and then passes (the status, the alert, nothing acquired
+  during the backoff, then forwarding and the release), a stop during a
+  validation, and the bound's abort.
+- **Residual.** A validation's DNS lookup runs on a `tokio` blocking-pool
+  thread (D6a); dropping the task at shutdown leaves that thread to finish
+  its `getaddrinfo`, and the runtime waits for it as the process exits.
+
+**Open item for the user (not ruled by the user, lead's default):**
+whether a configured sink that fails validation should fail the start
+instead of alerting and retrying. The lead's default, implemented here, is
+to alert and retry, so a sink outage never blocks a restart (IR-053;
+A19); the alternative would stop a deployment whose sink is down from
+starting at all.
+
 ## Reconciliation
 
 Wording and text that D6 changes or contradicts, to be updated with the
@@ -662,7 +796,9 @@ slice that makes them stale:
 
 - tasks section 3, "Instance security policy": "sink-changed event to the
   old sink" (change handover, above); "observed sink health is a metric and
-  health signal" (`SinkStatus` is that signal); "Still open: the sink TLS
+  health signal" (`SinkStatus` is that signal; D6c keeps it on its channel
+  and in the alerts, not in `/healthz`: the slice that adds application
+  state must expose it); "Still open: the sink TLS
   trust settings and alert routing" (trust is the operator's CA file; alert
   routing stays open: amended in D6a).
 - threat-model lines 1406 to 1408: the same "still open" sentence (amended
@@ -673,7 +809,10 @@ slice that makes them stale:
   the "sink-changed event to the old sink" sentence follows the ruling above.
 - tasks section 13, "TLS dependency", and the comment on `tokio-rustls` in
   `service/Cargo.toml` ("no code uses it", "wired at S7"): D6a uses it as a
-  client.
+  client (amended in D6a); tasks section 13, "D6 audit sink": "D6c wires
+  the forwarder into `serve()`" (amended in D6c).
+- This proposal's "Parsing never stops the service": D6c refuses the start
+  on a configuration error (marked there; open question 5).
 - [runtime-role-split.md](runtime-role-split.md) section 4 and the migrations
   README: the new table, its grants and its triggers.
 - [mirror-revision-rule.md](mirror-revision-rule.md) lines 306 to 307, "the
@@ -691,3 +830,12 @@ slice that makes them stale:
 2. **A19's wording** of the local record, or a file if one is wanted.
 3. **Mutual TLS** is included as optional (both or neither); drop it if the
    user wants the smallest surface.
+4. **An unvalidated sink at start** (not ruled by the user, lead's
+   default): D6c alerts and retries; failing the start is the alternative
+   ("D6c as implemented").
+5. **A configuration error at start**: D6c refuses the start (the lead's
+   plan), where "Parsing never stops the service" says the service still
+   starts; IR-053 and A19 say a missing or failed sink never blocks
+   emergency disable or standby promotion, which a refused start does
+   until the configuration is fixed. The lead confirms one of the two, and
+   the text follows.

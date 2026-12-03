@@ -15,7 +15,8 @@
 //!    lease.
 //!
 //! [`Forwarder::run`] repeats cycles until its shutdown future completes,
-//! then releases the lease. Nothing in the server calls it yet (D6c).
+//! then releases the lease. The server runs it through a
+//! [`SinkTask`](super::SinkTask), after a passing validation (D6c).
 //!
 //! # Digest gating
 //!
@@ -59,7 +60,11 @@
 //! of the condition and every 60 seconds while it lasts),
 //! `audit_sink.cursor_link_mismatch` (each batch whose first event's
 //! `prev_hash` is not the cursor's `acked_hash`; the forwarder keeps
-//! forwarding), `audit_sink.lease_lost` and `audit_sink.store_failed`.
+//! forwarding), `audit_sink.lease_lost`, `audit_sink.store_failed`,
+//! `audit_sink.release_timeout` and, before forwarding starts,
+//! `audit_sink.validate_failed` (error, every failed validation: the step
+//! and the failure count). The [`SinkTask`](super::SinkTask) adds
+//! `audit_sink.stop_timeout` and `audit_sink.task_failed`.
 
 use std::{
     fmt,
@@ -82,7 +87,7 @@ use super::{
     frame::{self, FrameError, hex},
     validate::{self, StepKind},
 };
-use crate::persistence::registry::{AuditEvent, read_events_after};
+use crate::persistence::registry::{AuditEvent, first_oversized_event, read_events_after};
 
 /// The forwarder's limits and deadlines (all picks of the proposal).
 #[derive(Debug, Clone, Copy)]
@@ -328,8 +333,9 @@ fn backoff(failures: u32, min: Duration, max: Duration, random: u64) -> Duration
 impl Forwarder {
     /// A forwarder for `sink` on `pool` (the runtime role's), with a fresh
     /// random lease owner. `validated` is whether [`validate()`](fn@super::validate)
-    /// passed, for [`SinkStatus::validated`]; the caller decides whether to
-    /// run a forwarder for a sink that failed it (D6c).
+    /// passed, for [`SinkStatus::validated`]; the server's
+    /// [`SinkTask`](super::SinkTask) starts one unvalidated and runs it only
+    /// once a validation passes (D6c).
     pub fn new(
         pool: PgPool,
         sink: SinkConfig,
@@ -405,11 +411,68 @@ impl Forwarder {
     }
 
     /// Releases the lease if this forwarder holds it. A failure is logged;
-    /// the lease then expires on its own.
-    pub async fn release(&mut self) {
+    /// the lease then expires on its own. Only [`run`](Self::run) calls it,
+    /// within its bound, at shutdown.
+    async fn release(&mut self) {
         if let Err(error) = cursor::release(&self.pool, &self.holder).await {
             store_failed(&error, "release");
         }
+    }
+
+    /// Validates the sink ([`validate()`](fn@super::validate), with this
+    /// forwarder's TLS client and its connect and close deadlines), then
+    /// [`run`](Self::run)s; both end when `shutdown` completes (D6c).
+    ///
+    /// A failed validation forwards nothing: it raises
+    /// `audit_sink.validate_failed` with the step kind and the failure
+    /// count, counts a failure in the [`SinkStatus`] and tries again after
+    /// the forwarder's backoff (1 second doubled per failure up to 60,
+    /// jittered), until it passes. A pass sets
+    /// [`SinkStatus::validated`], resets the failure count and starts
+    /// forwarding. A shutdown during a validation drops it; no lease is
+    /// held then.
+    pub(super) async fn validate_then_run(self, shutdown: impl Future<Output = ()>) {
+        let mut shutdown = std::pin::pin!(shutdown);
+        loop {
+            let validated = tokio::select! {
+                () = &mut shutdown => return,
+                validated = self.validate() => validated,
+            };
+            match validated {
+                Ok(_) => break,
+                Err(error) => {
+                    self.status.send_modify(SinkStatus::failed);
+                    let failures = self.status.borrow().consecutive_failures;
+                    tracing::error!(
+                        alert = "audit_sink.validate_failed",
+                        step = error.step().as_str(),
+                        consecutive_failures = failures,
+                        "audit sink validation failed; nothing is forwarded until it passes"
+                    );
+                    let pause = self.backoff();
+                    tokio::select! {
+                        () = &mut shutdown => return,
+                        () = sleep(pause) => {}
+                    }
+                }
+            }
+        }
+        self.status.send_modify(|status| {
+            status.validated = true;
+            status.consecutive_failures = 0;
+        });
+        tracing::info!("audit sink validated; forwarding");
+        self.run(shutdown).await;
+    }
+
+    /// One validation of the sink with this forwarder's client and
+    /// deadlines.
+    async fn validate(&self) -> Result<SystemTime, validate::ValidateError> {
+        let deadlines = validate::Deadlines {
+            connect: self.settings.connect,
+            close: self.settings.close,
+        };
+        validate::validate_with(&self.sink, Arc::clone(&self.client), deadlines).await
     }
 
     /// The pause after `cycle`.
@@ -418,21 +481,24 @@ impl Forwarder {
             Cycle::Forwarded {
                 caught_up: false, ..
             } => Duration::ZERO,
-            Cycle::Failed(_) | Cycle::Store => {
-                let mut random = [0u8; 8];
-                // Without the random source, no jitter.
-                let random = getrandom::fill(&mut random)
-                    .map(|()| u64::from_le_bytes(random))
-                    .unwrap_or(u64::MAX);
-                backoff(
-                    self.status.borrow().consecutive_failures,
-                    self.settings.backoff_min,
-                    self.settings.backoff_max,
-                    random,
-                )
-            }
+            Cycle::Failed(_) | Cycle::Store => self.backoff(),
             _ => self.settings.poll,
         }
+    }
+
+    /// The backoff after the failures in a row the status counts.
+    fn backoff(&self) -> Duration {
+        let mut random = [0u8; 8];
+        // Without the random source, no jitter.
+        let random = getrandom::fill(&mut random)
+            .map(|()| u64::from_le_bytes(random))
+            .unwrap_or(u64::MAX);
+        backoff(
+            self.status.borrow().consecutive_failures,
+            self.settings.backoff_min,
+            self.settings.backoff_max,
+            random,
+        )
     }
 
     /// One cycle: acquire, read, send, advance (see the module docs). The
@@ -480,8 +546,8 @@ impl Forwarder {
         self.status
             .send_modify(|status| status.held(acked.sequence));
 
-        let events = match self.read(acked, head.sequence).await {
-            Ok(events) => events,
+        let Page { events, oversized } = match self.read(acked, head.sequence).await {
+            Ok(page) => page,
             Err(error) => return self.store(&error, "read"),
         };
         let oldest = events.iter().find_map(|event| event.as_ref().ok());
@@ -493,7 +559,7 @@ impl Forwarder {
                 SystemTime::now(),
             );
         });
-        if events.is_empty() {
+        if events.is_empty() && oversized.is_none() {
             self.standing = None;
             self.status.send_modify(SinkStatus::caught_up);
             return Cycle::CaughtUp;
@@ -515,7 +581,7 @@ impl Forwarder {
             frames,
             last,
             stall,
-        } = self.frames(&events);
+        } = self.frames(&events, oversized);
         let Some(last) = last else {
             let (sequence, reason) = stall.expect("a batch without a frame stalled");
             self.status.send_modify(SinkStatus::failed);
@@ -568,30 +634,45 @@ impl Forwarder {
     }
 
     /// Up to a batch of events after `acked` and at most `bound` (the chain
-    /// head the acquire returned), in one short transaction, with a plain
-    /// read.
-    async fn read(
-        &self,
-        acked: Acked,
-        bound: i64,
-    ) -> Result<Vec<Result<AuditEvent, i64>>, StoreError> {
+    /// head the acquire returned), in one short transaction, with plain
+    /// reads. Each row of the batch is first sized in SQL
+    /// ([`first_oversized_event`]): the read stops before the first row
+    /// whose stored content alone exceeds the frame limit, which is not
+    /// fetched, and reports its `sequence`.
+    async fn read(&self, acked: Acked, bound: i64) -> Result<Page, StoreError> {
+        let unreadable = |_| StoreError { sqlstate: None };
         let mut transaction = cursor::begin(&self.pool, self.settings.timeouts).await?;
-        let events = read_events_after(
+        let oversized = first_oversized_event(
             &mut transaction,
             acked.sequence,
             bound,
             self.settings.batch_events,
+            MAX_ROW_BYTES,
         )
         .await
-        .map_err(|_| StoreError { sqlstate: None })?;
+        .map_err(unreadable)?;
+        let events = read_events_after(
+            &mut transaction,
+            acked.sequence,
+            oversized.map_or(bound, |sequence| sequence - 1),
+            self.settings.batch_events,
+        )
+        .await
+        .map_err(unreadable)?;
         transaction.commit().await?;
-        Ok(events)
+        Ok(Page { events, oversized })
     }
 
     /// The frames of the batch, in order: up to the first event that
-    /// cannot be framed and within the batch's byte limit, at least one
-    /// frame when the first event can be framed (see [`Batch`]).
-    fn frames<'a>(&self, events: &'a [Result<AuditEvent, i64>]) -> Batch<'a> {
+    /// cannot be framed (or, after the events read, the `oversized` one
+    /// the read did not fetch) and within the batch's byte limit, at
+    /// least one frame when the first event can be framed (see
+    /// [`Batch`]).
+    fn frames<'a>(
+        &self,
+        events: &'a [Result<AuditEvent, i64>],
+        oversized: Option<i64>,
+    ) -> Batch<'a> {
         let mut batch = Batch {
             frames: Vec::new(),
             last: None,
@@ -603,23 +684,24 @@ impl Forwarder {
                 Ok(event) => event,
                 Err(sequence) => {
                     batch.stall = Some((*sequence, FrameError::Unencodable));
-                    break;
+                    return batch;
                 }
             };
             let frame = match frame::frame(event) {
                 Ok(frame) => frame,
                 Err(reason) => {
                     batch.stall = Some((event.sequence, reason));
-                    break;
+                    return batch;
                 }
             };
             if !batch.frames.is_empty() && bytes + frame.len() > self.settings.batch_bytes {
-                break;
+                return batch;
             }
             bytes += frame.len();
             batch.frames.push(frame);
             batch.last = Some(event);
         }
+        batch.stall = oversized.map(|sequence| (sequence, FrameError::TooLarge));
         batch
     }
 
@@ -699,6 +781,21 @@ fn store_failed(error: &StoreError, step: &'static str) {
     );
 }
 
+/// The bound of [`Forwarder::read`]'s SQL sizing of a row: the frame
+/// limit, since every byte of a row's text and hash columns appears at
+/// least once in its frame.
+const MAX_ROW_BYTES: i64 = frame::MAX_FRAME as i64;
+
+/// What one read returned.
+struct Page {
+    /// The events read, in order: each one, or the `sequence` of a row the
+    /// envelope cannot encode.
+    events: Vec<Result<AuditEvent, i64>>,
+    /// The `sequence` of the row after the last one read whose stored
+    /// content exceeds the frame limit; not fetched.
+    oversized: Option<i64>,
+}
+
 /// The frames of one batch.
 struct Batch<'a> {
     frames: Vec<Vec<u8>>,
@@ -757,7 +854,7 @@ mod tests {
     use super::*;
     use crate::{
         audit_sink::{
-            CA_FILE_VAR, ENDPOINT_VAR,
+            CA_FILE_VAR, ENDPOINT_VAR, SinkTask,
             test_acceptor::{Acceptor, Acceptors, Behaviour, Fixture},
             test_logs::Capture,
         },
@@ -817,6 +914,20 @@ mod tests {
         Forwarder::with_settings(pool.clone(), sink, Arc::new(client), settings, true).unwrap()
     }
 
+    /// As [`forwarder`], not validated yet: what [`SinkTask::spawn`]
+    /// starts.
+    fn unvalidated(
+        pool: &PgPool,
+        fixture: &Fixture,
+        address: std::net::SocketAddr,
+        settings: Settings,
+    ) -> Forwarder {
+        let sink = sink(fixture, address);
+        let mut client = ClientConfig::clone(sink.client_config());
+        client.time_provider = fixture.clock();
+        Forwarder::with_settings(pool.clone(), sink, Arc::new(client), settings, false).unwrap()
+    }
+
     /// A database of its own, migrated, dropped by [`Db::drop`] or, after a
     /// failure, by `Drop`. A failure to drop is never silent: [`Db::drop`]
     /// (a test that got that far) panics with it, failing the test, and
@@ -826,6 +937,11 @@ mod tests {
         admin_url: String,
         name: String,
         pool: Option<PgPool>,
+        /// The roles this test created ([`Db::create_role`]), dropped
+        /// with the database; none is dropped when none was created, so a
+        /// login that may create databases but not roles can run the
+        /// tests that create none.
+        roles: Vec<String>,
     }
 
     impl Db {
@@ -852,6 +968,7 @@ mod tests {
                 admin_url,
                 name,
                 pool: None,
+                roles: Vec::new(),
             };
             let config =
                 DatabaseConfig::new(db.options(None), None, 4, Duration::from_secs(10)).unwrap();
@@ -877,11 +994,21 @@ mod tests {
             self.pool.as_ref().unwrap()
         }
 
+        /// Creates the `NOLOGIN` role `{name}_fwd`, dropped with the
+        /// database. It is recorded before it is created, so a creation
+        /// that commits and then reports an error is still dropped.
+        async fn create_role(&mut self) -> String {
+            let role = format!("{}_fwd", self.name);
+            self.roles.push(role.clone());
+            run(self.pool(), &format!("CREATE ROLE {role} NOLOGIN")).await;
+            role
+        }
+
         async fn drop(mut self) {
             if let Some(pool) = self.pool.take() {
                 pool.close().await;
             }
-            let dropped = drop_database(&self.admin_url, &self.name).await;
+            let dropped = drop_database(&self.admin_url, &self.name, &self.roles).await;
             self.name.clear();
             if let Err(error) = dropped {
                 panic!("{error}");
@@ -894,13 +1021,17 @@ mod tests {
             if self.name.is_empty() {
                 return;
             }
-            let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+            let (admin_url, name, roles) = (
+                self.admin_url.clone(),
+                self.name.clone(),
+                self.roles.clone(),
+            );
             let cleanup = std::thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .ok()?;
-                Some(runtime.block_on(drop_database(&admin_url, &name)))
+                Some(runtime.block_on(drop_database(&admin_url, &name, &roles)))
             });
             match cleanup.join() {
                 Ok(Some(Ok(()))) => {}
@@ -910,21 +1041,30 @@ mod tests {
         }
     }
 
-    /// `DROP DATABASE … WITH (FORCE)` and the test's runtime role, if any,
-    /// one statement each: `DROP DATABASE` cannot run in the implicit
-    /// transaction of a multi-statement query. The error names the
-    /// database and the step.
-    async fn drop_database(admin_url: &str, name: &str) -> Result<(), String> {
+    /// The statements that drop the database `name` and the `roles` the
+    /// test created, one statement each: `DROP DATABASE` cannot run in the
+    /// implicit transaction of a multi-statement query. No `DROP ROLE` when
+    /// the test created no role.
+    fn drop_statements(name: &str, roles: &[String]) -> Vec<String> {
+        std::iter::once(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            .chain(
+                roles
+                    .iter()
+                    .map(|role| format!("DROP ROLE IF EXISTS {role}")),
+            )
+            .collect()
+    }
+
+    /// Runs [`drop_statements`]. The error names the database and the
+    /// step.
+    async fn drop_database(admin_url: &str, name: &str, roles: &[String]) -> Result<(), String> {
         let not_dropped = |step: &str, error: sqlx::Error| {
             format!("test database {name} was not dropped ({step}): {error}")
         };
         let mut admin = PgConnection::connect(admin_url)
             .await
             .map_err(|error| not_dropped("connect", error))?;
-        for statement in [
-            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
-            format!("DROP ROLE IF EXISTS {name}_fwd"),
-        ] {
+        for statement in drop_statements(name, roles) {
             sqlx::raw_sql(AssertSqlSafe(statement))
                 .execute(&mut admin)
                 .await
@@ -1824,10 +1964,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn the_runtime_role_holds_what_the_forwarder_needs() {
-        let db = Db::create().await;
+        let mut db = Db::create().await;
         let fixture = Fixture::load();
-        let role = format!("{}_fwd", db.name);
-        run(db.pool(), &format!("CREATE ROLE {role} NOLOGIN")).await;
+        let role = db.create_role().await;
         persistence::apply_runtime_privileges(db.pool(), &role)
             .await
             .unwrap();
@@ -1966,15 +2105,266 @@ mod tests {
         };
         assert_eq!(bound.sequence, 2);
         append(pool, "success").await;
-        let events = forwarder.read(acked, bound.sequence).await.unwrap();
-        let read: Vec<i64> = events
+        let page = forwarder.read(acked, bound.sequence).await.unwrap();
+        let read: Vec<i64> = page
+            .events
             .iter()
             .map(|event| event.as_ref().unwrap().sequence)
             .collect();
         assert_eq!(read, [1, 2]);
-        let events = forwarder.read(acked, 3).await.unwrap();
-        assert_eq!(events.len(), 3);
+        let page = forwarder.read(acked, 3).await.unwrap();
+        assert_eq!((page.events.len(), page.oversized), (3, None));
         db.drop().await;
+    }
+
+    /// The read measures each row in SQL before it fetches it: a row
+    /// whose text and hash columns alone exceed the frame limit is not
+    /// fetched, and the read ends before it; a row under that bound whose
+    /// frame is still too large is fetched and stalls at the frame check.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_row_over_the_frame_limit_is_not_fetched() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let mut forwarder = forwarder(pool, &fixture, "127.0.0.1:9".parse().unwrap(), quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        append(pool, "success").await;
+        append(pool, &"x".repeat(frame::MAX_FRAME + 1)).await;
+        append(pool, "success").await;
+        let Lease::Held(acked, bound) = cursor::acquire(pool, &forwarder.holder).await.unwrap()
+        else {
+            panic!("the lease is free");
+        };
+        let page = forwarder.read(acked, bound.sequence).await.unwrap();
+        let read: Vec<i64> = page
+            .events
+            .iter()
+            .map(|event| event.as_ref().unwrap().sequence)
+            .collect();
+        assert_eq!((read, page.oversized), (vec![1], Some(2)));
+        // Only the oversized row first: nothing fetched, and the cycle
+        // stalls, not caught up.
+        forwarder.settings.batch_events = 1;
+        let after_first = Acked {
+            sequence: 1,
+            hash: page.events[0].as_ref().unwrap().hash.into(),
+        };
+        let page = forwarder.read(after_first, bound.sequence).await.unwrap();
+        assert_eq!((page.events.len(), page.oversized), (0, Some(2)));
+        // The bound looks only at the batch: an oversized row past it is
+        // not reported.
+        let page = forwarder.read(acked, bound.sequence).await.unwrap();
+        assert_eq!((page.events.len(), page.oversized), (1, None));
+        db.drop().await;
+    }
+
+    /// A row under the SQL bound whose frame is over the limit (its
+    /// content grows when escaped) is fetched and stalls at the frame
+    /// check, as `frame_too_large`.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_row_under_the_sql_bound_whose_frame_is_too_large_still_stalls() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let mut forwarder = forwarder(pool, &fixture, "127.0.0.1:9".parse().unwrap(), quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        // Each control character is six bytes in the JSON (\u0001).
+        append(pool, &"\u{1}".repeat(2000)).await;
+        let Lease::Held(acked, bound) = cursor::acquire(pool, &forwarder.holder).await.unwrap()
+        else {
+            panic!("the lease is free");
+        };
+        let page = forwarder.read(acked, bound.sequence).await.unwrap();
+        assert_eq!((page.events.len(), page.oversized), (1, None));
+        assert_eq!(
+            forwarder.run_once().await,
+            Cycle::Stalled {
+                sequence: 1,
+                reason: FrameError::TooLarge
+            }
+        );
+        db.drop().await;
+    }
+
+    /// A whole cycle reads no further than the head its acquire saw. The
+    /// head is rewound below a committed event (its guard trigger
+    /// disabled for the rewind, as the database owner may): a cycle that
+    /// read past the bound would send event 3 and fail to advance past
+    /// the head.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_cycle_sends_no_event_past_the_head_its_acquire_saw() {
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let acceptor = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Clean).await;
+        let mut forwarder = forwarder(pool, &fixture, acceptor.address, quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        append(pool, "success").await;
+        let second = append(pool, "success").await;
+        append(pool, "success").await;
+        let rewind = format!(
+            "BEGIN; \
+             ALTER TABLE audit_chain_head DISABLE TRIGGER audit_chain_head_advance; \
+             UPDATE audit_chain_head SET sequence = 2, head_hash = '\\x{}'; \
+             ALTER TABLE audit_chain_head ENABLE ALWAYS TRIGGER audit_chain_head_advance; \
+             COMMIT",
+            hex(&second.hash)
+        );
+        run(pool, &rewind).await;
+        assert_eq!(
+            forwarder.run_once().await,
+            Cycle::Forwarded {
+                through: 2,
+                events: 2,
+                caught_up: true
+            }
+        );
+        assert_eq!(sequences(&acceptor.report().await.data), [1, 2]);
+        assert_eq!(forwarder.status().lag_events, Some(0));
+        db.drop().await;
+    }
+
+    // The server's task (D6c): validation, then forwarding.
+
+    /// A sink that fails its validation forwards nothing, even with the
+    /// policy row's digest in place: the task alerts, counts the failure,
+    /// and validates again after the backoff (1 second after the first
+    /// failure); once a validation passes, the status says so, the count
+    /// is reset, and the events go. The stop signal then releases the
+    /// lease.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_task_validates_again_after_a_failure_and_then_forwards() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let acceptors = Acceptors::start(
+            &fixture,
+            "server_localhost",
+            vec![
+                Behaviour::CloseInHandshake,
+                Behaviour::Clean,
+                Behaviour::Clean,
+            ],
+        )
+        .await;
+        let forwarder = unvalidated(pool, &fixture, acceptors.address, quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        append(pool, "success").await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = SinkTask::start(forwarder, async {
+            let _ = stopped.await;
+        });
+        let mut status = task.status();
+        assert!(!status.borrow().validated);
+        let failed = tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.consecutive_failures == 1),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(failed.configured && !failed.validated, "{failed:?}");
+        // Within the backoff: nothing acquired, nothing sent.
+        let row = cursor_row(pool).await;
+        assert_eq!((row.acked_sequence, row.lease_owner), (0, None));
+        let logs = capture.logs();
+        assert!(
+            logs.contains(
+                "alert=\"audit_sink.validate_failed\" step=\"handshake\" consecutive_failures=1"
+            ),
+            "{logs}"
+        );
+        let forwarded = tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.last_ok_sequence == Some(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(forwarded.validated, "{forwarded:?}");
+        assert_eq!(forwarded.consecutive_failures, 0);
+        assert!(cursor_row(pool).await.lease_owner.is_some());
+        stop.send(()).unwrap();
+        let started = Instant::now();
+        task.wait().await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(cursor_row(pool).await.lease_owner, None);
+        let reports = acceptors.reports().await;
+        // The validation sends nothing; the batch, event 1.
+        assert!(reports[1].data.is_empty() && reports[1].client_close_notify);
+        assert_eq!(sequences(&reports[2].data), [1]);
+        let logs = capture.logs();
+        assert_eq!(logs.matches("audit_sink.validate_failed").count(), 1);
+        assert!(logs.contains("audit sink validated; forwarding"), "{logs}");
+        for needle in ["127.0.0.1", "localhost", &fixture.sentinel()] {
+            assert!(!logs.contains(needle), "{needle}: {logs}");
+        }
+        db.drop().await;
+    }
+
+    /// A stop signal while a validation waits on a sink that never
+    /// answers ends the task at once, well before the validation's own
+    /// deadline, with no lease to release.
+    #[tokio::test]
+    async fn a_stop_during_the_validation_ends_the_task_at_once() {
+        let fixture = Fixture::load();
+        let acceptor = Acceptor::start(&fixture, "server_localhost", None, Behaviour::Stall).await;
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let forwarder = unvalidated(&pool, &fixture, acceptor.address, quick());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = SinkTask::start(forwarder, async {
+            let _ = stopped.await;
+        });
+        let status = task.status();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.send(()).unwrap();
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            task.wait_within(Duration::from_secs(4)),
+        )
+        .await
+        .expect("the task ends at once");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let status = status.borrow().clone();
+        assert!(status.configured && !status.validated, "{status:?}");
+        assert_eq!(status.consecutive_failures, 0);
+    }
+
+    /// A task that does not end within the bound is aborted, with an
+    /// alert: here its stop signal never comes while it validates a sink
+    /// that refuses every connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_task_that_does_not_stop_in_time_is_aborted_with_an_alert() {
+        let capture = Capture::start();
+        let fixture = Fixture::load();
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let forwarder = unvalidated(&pool, &fixture, "127.0.0.1:9".parse().unwrap(), quick());
+        let task = SinkTask::start(forwarder, std::future::pending());
+        let status = task.status();
+        let started = Instant::now();
+        task.wait_within(Duration::from_millis(300)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let logs = capture.logs();
+        assert!(logs.contains("audit_sink.stop_timeout"), "{logs}");
+        assert!(
+            logs.contains("alert=\"audit_sink.validate_failed\" step=\"connect\""),
+            "{logs}"
+        );
+        // Aborted: the status sender is gone with the task.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut status = status;
+            while status.changed().await.is_ok() {}
+        })
+        .await
+        .expect("the task was aborted");
     }
 
     /// What is left of the test database `name` and its role `{name}_fwd`.
@@ -1996,17 +2386,43 @@ mod tests {
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn a_test_database_and_its_role_leave_nothing_behind() {
         // The normal path.
-        let db = Db::create().await;
-        run(db.pool(), &format!("CREATE ROLE {}_fwd NOLOGIN", db.name)).await;
+        let mut db = Db::create().await;
+        db.create_role().await;
         let (admin_url, name) = (db.admin_url.clone(), db.name.clone());
         assert_eq!(leftovers(&admin_url, &name).await, (1, 1));
         db.drop().await;
         assert_eq!(leftovers(&admin_url, &name).await, (0, 0));
         // The path of a failed test: `Drop` alone.
-        let db = Db::create().await;
-        run(db.pool(), &format!("CREATE ROLE {}_fwd NOLOGIN", db.name)).await;
+        let mut db = Db::create().await;
+        db.create_role().await;
         let name = db.name.clone();
         drop(db);
         assert_eq!(leftovers(&admin_url, &name).await, (0, 0));
+        // Without a role, on both paths.
+        let db = Db::create().await;
+        let name = db.name.clone();
+        db.drop().await;
+        assert_eq!(leftovers(&admin_url, &name).await, (0, 0));
+        let db = Db::create().await;
+        let name = db.name.clone();
+        drop(db);
+        assert_eq!(leftovers(&admin_url, &name).await, (0, 0));
+    }
+
+    /// A test that created no role runs no `DROP ROLE`, which a login
+    /// that may create databases but not roles could not run.
+    #[test]
+    fn only_the_roles_a_test_created_are_dropped() {
+        assert_eq!(
+            drop_statements("skyoauth_test_1_sink_2", &[]),
+            ["DROP DATABASE IF EXISTS skyoauth_test_1_sink_2 WITH (FORCE)"]
+        );
+        assert_eq!(
+            drop_statements("db", &["db_fwd".to_owned()]),
+            [
+                "DROP DATABASE IF EXISTS db WITH (FORCE)",
+                "DROP ROLE IF EXISTS db_fwd"
+            ]
+        );
     }
 }

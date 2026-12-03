@@ -1063,10 +1063,12 @@ locked, is refused by the read after `BEGIN` before any check waits on
 it; a `replica` setting pinned by the first connection, reset and that
 connection terminated, is refused on a new `origin` connection with the
 pinned value; a check that fails in the database with the session
-unchanged keeps its own error). No test covers a session that moves
-during checks that then pass: the schema it moves to would need every
-table and grant of the grants file for the role check to pass, so the
-read at the end is tested only after a refusal. Unit tests
+unchanged keeps its own error; and a session that moves during checks
+that then pass: a second schema, migrated and granted under another
+name, renamed after the login while the schema check waits on the lock,
+is refused with `SessionMoved` by the read at the end, and a new start
+on that schema passes, so the refusal is the move, not the checks; added
+with the audit sink's D6c). Unit tests
 of the helper that builds a login's URL cover a base URL whose query
 carries `user` and `password`, and one without a host (a socket
 directory in `?host=`). Each test creates a

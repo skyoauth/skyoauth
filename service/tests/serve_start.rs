@@ -797,6 +797,62 @@ async fn a_session_that_moved_before_the_start_checks_is_refused_before_they_run
     runtime.drop().await;
 }
 
+/// A session that moves during start checks that then pass is refused as
+/// moved: only the read at the end of the check transaction catches it.
+/// A second schema is migrated and granted under another name ahead of
+/// time; while the schema check waits on a lock on `public`'s
+/// `_sqlx_migrations`, it is renamed after the login, which `$user` puts
+/// first in the login's `search_path`. The waiting check resolves the name
+/// again, and both checks then run in, and pass in, the moved-to schema;
+/// the read at the end refuses the session. A new start on that schema,
+/// pinned from the first connection, passes: the refusal is the move,
+/// not the checks.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_session_that_moves_during_checks_that_then_pass_is_refused_as_moved() {
+    let runtime = RuntimeDb::create().await;
+    let login = &runtime.login;
+    let staged = format!("{login}_staged");
+    run(&runtime.pool, &format!("CREATE SCHEMA {staged}")).await;
+    let options = runtime
+        .db
+        .database_url()
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .options([("search_path", staged.as_str())]);
+    let owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    skyoauth_service::persistence::migrate(&owner)
+        .await
+        .unwrap();
+    skyoauth_service::persistence::apply_runtime_privileges(&owner, &runtime.runtime_role)
+        .await
+        .unwrap();
+    owner.close().await;
+
+    let lock = lock_migrations_table(&runtime).await;
+    let config = runtime_config(&runtime);
+    let check = tokio::spawn(async move { connect_runtime(&config).await.map(|(pool, _)| pool) });
+    assert!(wait_for_lock_wait(&runtime.pool, || !check.is_finished()).await);
+    run(
+        &runtime.pool,
+        &format!("ALTER SCHEMA {staged} RENAME TO {login}"),
+    )
+    .await;
+    lock.close().await.unwrap();
+    let err = check.await.unwrap().unwrap_err();
+    assert_moved_to_the_login_schema(&err, login);
+
+    // The control: the same schema, selected from the start, passes.
+    let (pool, report) = connect_runtime(&runtime_config(&runtime)).await.unwrap();
+    assert_eq!(report.schema, *login);
+    pool.close().await;
+    runtime.drop().await;
+}
+
 /// The pinned session's `session_replication_role` must be `origin`, even
 /// when the connection the checks run on has `origin`: here the pool's
 /// first connection is opened with a stored `replica` setting, which is

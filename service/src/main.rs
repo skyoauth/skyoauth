@@ -1,7 +1,10 @@
 use std::process::ExitCode;
 
-use skyoauth_service::persistence::{self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig};
-use tokio::{net::TcpListener, signal};
+use skyoauth_service::{
+    audit_sink::{self, SinkConfig, SinkTask},
+    persistence::{self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig},
+};
+use tokio::{net::TcpListener, signal, sync::oneshot};
 use tracing_subscriber::EnvFilter;
 
 /// Installs the signal handlers and returns a future that resolves on Ctrl-C
@@ -44,7 +47,9 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 the runtime role of $SKYOAUTH_DATABASE_URL; refuses to start
                 unless the schema is migrated and the role passes the start
                 checks (it owns nothing and holds the grants file's
-                privileges)
+                privileges); with $SKYOAUTH_AUDIT_SINK_ENDPOINT set,
+                validates the audit sink in the background and forwards
+                the audit events to it
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -81,6 +86,15 @@ async fn main() -> ExitCode {
 /// Runs the start checks on the runtime URL, then serves until a stop
 /// signal. A refusal is an error, so the process exits 1, before the
 /// listener is bound.
+///
+/// After the checks it reads the audit sink's configuration: none is an
+/// INFO line; a partial or invalid one is a refusal naming the variable
+/// (exit 1). A configured sink gets a [`SinkTask`] on a handle of the
+/// runtime pool, spawned before the listener binds: it validates the sink
+/// in the background (a failure alerts and is retried; it never stops the
+/// server) and then forwards. The stop signal ends the task and the
+/// listener together; the server waits for the task, within its bound, so
+/// the forwarder releases its lease before the pool closes.
 ///
 /// The signal handlers are installed first, so a stop signal that arrives
 /// while the server connects or runs the checks (which can wait on a lock,
@@ -128,8 +142,53 @@ async fn serve() -> Result<(), String> {
     }
     tracing::info!(schema = %start.schema, "start checks passed");
     let pool = runtime.into_pool();
+    let sink = match SinkConfig::from_env() {
+        Ok(sink) => sink,
+        Err(err) => {
+            pool.close().await;
+            return Err(format!("the server refuses to start: {err}"));
+        }
+    };
+    // One stop signal for the listener and the sink task. The sender is
+    // dropped with the listener's future, so the task also stops when the
+    // listener fails or ends without a signal.
+    let (stop, stopped) = oneshot::channel::<()>();
+    let signal = async move {
+        shutdown.await;
+        let _ = stop.send(());
+    };
+    let sink_task = match sink {
+        None => {
+            tracing::info!(
+                "no audit sink is configured ({} is not set); audit events are not forwarded",
+                audit_sink::ENDPOINT_VAR
+            );
+            None
+        }
+        Some(sink) => {
+            let stopped = async move {
+                let _ = stopped.await;
+            };
+            match SinkTask::spawn(pool.clone(), sink, stopped) {
+                Ok(task) => {
+                    tracing::info!("audit sink configured; validating it in the background");
+                    Some(task)
+                }
+                Err(err) => {
+                    tracing::error!(
+                        alert = "audit_sink.init_failed",
+                        "{err}; audit events are not forwarded"
+                    );
+                    None
+                }
+            }
+        }
+    };
     // The pool stays open while serving; the app takes no state yet.
-    let result = listen(shutdown).await.map_err(|err| err.to_string());
+    let result = listen(signal).await.map_err(|err| err.to_string());
+    if let Some(task) = sink_task {
+        task.wait().await;
+    }
     pool.close().await;
     result
 }

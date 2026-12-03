@@ -319,9 +319,11 @@ pub enum RoleViolation {
     /// [`RoleSubject::CurrentUser`] in the session (`source` is `None`),
     /// for [`RoleSubject::Named`] in a stored setting of the role or of
     /// the database (`source` is the `ALTER` target that resets it, such
-    /// as `ROLE r IN DATABASE d` or `DATABASE d`). Its sessions run with
-    /// the foreign keys and ordinary triggers off without being able to
-    /// set the parameter.
+    /// as `ROLE r IN DATABASE d` or `DATABASE d`). The server requires
+    /// `origin`, which the role cannot set back; `replica` would turn the
+    /// foreign keys and ordinary triggers off (`local` does not, but is
+    /// refused all the same), so the message names the value found and
+    /// the requirement, not an effect.
     ReplicationRoleSetting {
         role: String,
         value: String,
@@ -500,9 +502,9 @@ impl fmt::Display for RoleViolation {
                 source: None,
             } => write!(
                 f,
-                "the session of role {role} runs with session_replication_role = {value}, which \
-                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE \
-                 {role} RESET session_replication_role, or the database's)"
+                "the session of role {role} runs with session_replication_role = {value}; the \
+                 server requires origin: remove the setting that sets it (ALTER ROLE {role} \
+                 RESET session_replication_role, or the database's)"
             ),
             Self::ReplicationRoleSetting {
                 role,
@@ -511,8 +513,8 @@ impl fmt::Display for RoleViolation {
             } => write!(
                 f,
                 "the sessions of role {role} get session_replication_role = {value} from a \
-                 stored setting, which turns off the foreign keys; remove it (ALTER {source} \
-                 RESET session_replication_role)"
+                 stored setting; the server requires origin: remove it (ALTER {source} RESET \
+                 session_replication_role)"
             ),
             Self::CreateOnSchema { role, schema, via } => {
                 write!(f, "role {role} has CREATE on schema {schema}")?;
@@ -1967,24 +1969,24 @@ mod tests {
             value: "replica".into(),
             source: None,
         };
-        assert!(
-            session.to_string().starts_with(
-                "the session of role r runs with session_replication_role = replica, which \
-                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE r \
-                 RESET session_replication_role"
-            ),
-            "{session}"
+        assert_eq!(
+            session.to_string(),
+            "the session of role r runs with session_replication_role = replica; the server \
+             requires origin: remove the setting that sets it (ALTER ROLE r RESET \
+             session_replication_role, or the database's)"
         );
+        // `local` is named as found, with nothing said of what it turns off
+        // (it leaves the foreign keys on).
         let stored = RoleViolation::ReplicationRoleSetting {
             role: "r".into(),
             value: "local".into(),
             source: Some("DATABASE d".into()),
         };
-        assert!(
-            stored
-                .to_string()
-                .ends_with("; remove it (ALTER DATABASE d RESET session_replication_role)"),
-            "{stored}"
+        assert_eq!(
+            stored.to_string(),
+            "the sessions of role r get session_replication_role = local from a stored \
+             setting; the server requires origin: remove it (ALTER DATABASE d RESET \
+             session_replication_role)"
         );
         let database = RoleViolation::CreateOnDatabase {
             role: "r".into(),
