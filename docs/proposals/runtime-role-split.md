@@ -452,7 +452,8 @@ root and migrations READMEs; the test session owns `service/tests/*`,
      tests; R2's verify step switches to it.
   4. **test:** R8's negatives.
   5. **coding, in the slice that gives `serve()` a pool:** the server reads
-     the runtime URL, runs R8 before binding, and warns per R7.
+     the runtime URL and runs R8 before binding. The R7 WARN is already
+     wired in PR 1.
 
 **PR 1 as implemented.** The grants file is
 `service/src/persistence/runtime_privileges.sql`, embedded by
@@ -473,6 +474,14 @@ role and every role it is a member of. `migrate` does not parse the
 runtime URL. `PGHOSTADDR` is refused when it is set and nonempty, whatever
 its value. The server's R7 WARN is wired now (it reads no database
 configuration yet), and `main.rs`'s usage text names the new variables.
+**Known window until PR 3.** The PR 1 checks do not catch a runtime role
+that can become an owner or reach the tables by other routes: a
+non-inheriting member of the table-owner role when the owner is not the
+migrate role; the database owner used as the runtime role; `CREATE` on the
+schema held through `PUBLIC` or a stale grant; and membership in
+`pg_execute_server_program`. R3's ruled list is unchanged and PR 1 adds no
+code for these. R8 closes the window: PR 3 in `migrate`, PR 5 at server
+start.
 The tests of PR 2 that need a runtime role are not part of it; it adds the
 completeness test (an ignored database unit test that needs only
 `CREATEDB`), the config unit tests, and the `cli.rs` and `redaction.rs`
@@ -521,7 +530,7 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
   not start. Acceptable before the first tagged release (no upgrade path);
   to revisit with the upgrade contract.
 - **Stale grants.** A renamed runtime role keeps its grants until the
-  operator revokes them (R2 step 4 warns).
+  operator revokes them. `migrate` does not warn about them in PR 1.
 - **Sequences.** None today; the revoke already covers
   `ALL SEQUENCES IN SCHEMA`, and a migration that adds one needs its grant
   in the grants file (the completeness test catches a missing table, not a
@@ -545,8 +554,10 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
 
 ## What this does not do
 
-No code, migration, test or contract changes in this PR; no new
-dependency; no endpoint. It does not change the rule that the server never
+This proposal, as first written, changed no code, migration, test or
+contract; PR 1 implements the grants file, `migrate`'s steps and the R7
+WARN (see "PR 1 as implemented"). It adds no new dependency and no
+endpoint. It does not change the rule that the server never
 migrates (R7), does not add row-level security, does not move the S8 mirror
 (F2), and does not split the runtime role further now (Q-roles).
 
@@ -607,5 +618,5 @@ errata go into the README, as its "Frozen comments" items do):
 - the root `README.md` variable table and migration notes (R3, R4a, R7,
   R7a).
 
-PR 5 updates the `persistence` module docs (`persistence/mod.rs:6-7`) and
-`main.rs`'s usage text. The `0002` comment at :129-134 stays true (F2).
+PR 5 updates the `persistence` module docs (`persistence/mod.rs:6-7`);
+`main.rs`'s usage text was updated in PR 1. The `0002` comment at :129-134 stays true (F2).

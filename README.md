@@ -97,6 +97,18 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   another grantor, or held through a membership, survives the revoke); an
   extra `SELECT` is a WARN only. A renamed runtime role keeps its old
   grants until the operator removes them (`REVOKE` or `DROP ROLE`).
+- The application schema must hold only skyoauth's objects. An extension
+  such as `pgcrypto` or `pg_stat_statements` installed in that schema makes
+  `migrate` refuse (R2 step 2), because the schema's objects are not all
+  owned by the migrate role or have no entry in the grants file.
+- Known window until the R8 checks land (the next slices): `migrate`'s
+  checks do not catch a runtime role that can become an owner by other
+  routes. These are a non-inheriting member of the table-owner role when
+  the owner is not the migrate role, the database owner used as the
+  runtime role, `CREATE` on the schema held through `PUBLIC` or a stale
+  grant, and membership in `pg_execute_server_program`. Keep the runtime
+  role clear of them; R8 (in `migrate`, then at server start) closes the
+  window.
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
   transaction mode. Waiting for the lock has no timeout yet (follow-up).
