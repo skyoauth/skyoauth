@@ -1081,9 +1081,9 @@ impl FromRow<'_, PgRow> for ServiceIdentity {
     }
 }
 
-/// The input of the registry-private `create_service_identity` (tests
-/// reach it through the `test-support` feature), with the identity's
-/// initial audiences.
+/// The input of the crate-private `create_service_identity`, which
+/// `crate::admin` calls (tests reach it through the `test-support`
+/// feature), with the identity's initial audiences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewServiceIdentity {
     pub id: String,
@@ -1096,8 +1096,9 @@ pub struct NewServiceIdentity {
 }
 
 /// The mutable columns of a service identity, all replaced by the
-/// registry-private `update_service_identity` (tests only, through the
-/// `test-support` feature). Its audiences are unchanged.
+/// crate-private `update_service_identity`, which `crate::admin` calls
+/// (tests through the `test-support` feature). Its audiences are
+/// unchanged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceIdentityChanges {
     pub name: String,
@@ -1163,9 +1164,9 @@ impl FromRow<'_, PgRow> for ServiceGrant {
     }
 }
 
-/// The input of the registry-private `create_service_grant` (tests reach
-/// it through the `test-support` feature), with the grant's initial
-/// bindings and audiences. `allowed_binding_ids` must
+/// The input of the crate-private `create_service_grant`, which
+/// `crate::admin` calls (tests reach it through the `test-support`
+/// feature), with the grant's initial bindings and audiences. `allowed_binding_ids` must
 /// not be empty by commit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewServiceGrant {
@@ -1186,9 +1187,9 @@ pub struct NewServiceGrant {
     pub resource_server_ids: Vec<String>,
 }
 
-/// The mutable columns of a grant, all replaced by the registry-private
-/// `update_service_grant` (tests only, through the `test-support`
-/// feature). The actor, target and mode are immutable; the bindings and
+/// The mutable columns of a grant, all replaced by the crate-private
+/// `update_service_grant`, which `crate::admin` calls (tests through the
+/// `test-support` feature). The actor, target and mode are immutable; the bindings and
 /// audiences are unchanged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceGrantChanges {

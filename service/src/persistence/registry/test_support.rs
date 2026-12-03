@@ -54,9 +54,17 @@
 //! authorization, no destination syntax check and no audit event, so they
 //! are `pub(crate)` for the same reason: the audited, authorized writes of
 //! [`crate::admin::egress`] call them, and nothing else in the crate does.
+//! So are the service identity writers [`create_service_identity`],
+//! [`update_service_identity`], [`add_service_identity_resource_server`]
+//! and [`remove_service_identity_resource_server`] and the grant writers
+//! [`create_service_grant`], [`update_service_grant`] and
+//! [`delete_service_grant`]: the audited, authorized (and, for a grant,
+//! gated) writes of [`crate::admin::workload`] call them, and nothing else
+//! in the crate does.
 //!
-//! The remaining writers of the principal binding, service identity, grant
-//! and trust keyset tables ([`create_principal_binding`] to
+//! The remaining writers of the principal binding, grant list set and
+//! trust keyset tables ([`create_principal_binding`],
+//! [`update_principal_binding`], [`add_service_grant_binding`] to
 //! [`remove_service_grant_resource_server`], [`create_trust_keyset`] and
 //! [`update_trust_keyset`] below) write those rows, a re-enable or a
 //! widened list set included, with no authorization and no audit event.
@@ -391,8 +399,8 @@ pub async fn update_principal_binding<'e>(
     grant::update_principal_binding(executor, tenant_id, id, expected_revision, changes).await
 }
 
-/// The registry's `create_service_identity` (`pub(super)`, no caller in the
-/// crate): a service identity with its audiences, unauthorized and
+/// The registry's `create_service_identity` (`pub(crate)`, called only by
+/// `crate::admin`): a service identity with its audiences, unauthorized and
 /// unaudited. Tests only.
 pub async fn create_service_identity<'e>(
     executor: impl PgExecutor<'e>,
@@ -401,9 +409,9 @@ pub async fn create_service_identity<'e>(
     grant::create_service_identity(executor, new).await
 }
 
-/// The registry's `update_service_identity` (`pub(super)`, no caller in the
-/// crate): a service identity's mutable columns, a re-enable included,
-/// unauthorized and unaudited. Tests only.
+/// The registry's `update_service_identity` (`pub(crate)`, called only by
+/// `crate::admin`): a service identity's mutable columns, a re-enable
+/// included, unauthorized and unaudited. Tests only.
 pub async fn update_service_identity<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -414,8 +422,8 @@ pub async fn update_service_identity<'e>(
     grant::update_service_identity(executor, tenant_id, id, expected_revision, changes).await
 }
 
-/// The registry's `add_service_identity_resource_server` (`pub(super)`, no
-/// caller in the crate): an audience added to a service identity,
+/// The registry's `add_service_identity_resource_server` (`pub(crate)`,
+/// called only by `crate::admin`): an audience added to a service identity,
 /// unauthorized and unaudited. Tests only.
 pub async fn add_service_identity_resource_server<'e>(
     executor: impl PgExecutor<'e>,
@@ -434,9 +442,9 @@ pub async fn add_service_identity_resource_server<'e>(
     .await
 }
 
-/// The registry's `remove_service_identity_resource_server` (`pub(super)`,
-/// no caller in the crate): an audience removed from a service identity,
-/// unauthorized and unaudited. Tests only.
+/// The registry's `remove_service_identity_resource_server` (`pub(crate)`,
+/// called only by `crate::admin`): an audience removed from a service
+/// identity, unauthorized and unaudited. Tests only.
 pub async fn remove_service_identity_resource_server<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -454,9 +462,9 @@ pub async fn remove_service_identity_resource_server<'e>(
     .await
 }
 
-/// The registry's `create_service_grant` (`pub(super)`, no caller in the
-/// crate): a service grant with its bindings and audiences, unauthorized
-/// and unaudited. Tests only.
+/// The registry's `create_service_grant` (`pub(crate)`, called only by
+/// `crate::admin`): a service grant with its bindings and audiences,
+/// unauthorized, ungated and unaudited. Tests only.
 pub async fn create_service_grant<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewServiceGrant,
@@ -464,9 +472,9 @@ pub async fn create_service_grant<'e>(
     grant::create_service_grant(executor, new).await
 }
 
-/// The registry's `update_service_grant` (`pub(super)`, no caller in the
-/// crate): a grant's mutable columns, a re-enable included, unauthorized
-/// and unaudited. Tests only.
+/// The registry's `update_service_grant` (`pub(crate)`, called only by
+/// `crate::admin`): a grant's mutable columns, a re-enable included,
+/// unauthorized, ungated and unaudited. Tests only.
 pub async fn update_service_grant<'e>(
     executor: impl PgExecutor<'e>,
     tenant_id: &str,
@@ -475,6 +483,18 @@ pub async fn update_service_grant<'e>(
     changes: &ServiceGrantChanges,
 ) -> Result<ServiceGrant, RegistryError> {
     grant::update_service_grant(executor, tenant_id, id, expected_revision, changes).await
+}
+
+/// The registry's `delete_service_grant` (`pub(crate)`, called only by
+/// `crate::admin`): a disabled grant hard-deleted with its list rows,
+/// unauthorized, ungated and unaudited. Tests only.
+pub async fn delete_service_grant<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(), RegistryError> {
+    grant::delete_service_grant(executor, tenant_id, id, expected_revision).await
 }
 
 /// The registry's `add_service_grant_binding` (`pub(super)`, no caller in
