@@ -33,8 +33,11 @@
 //! connects, writes the frames while it watches the read side (anything the
 //! sink sends before our `close_notify` leaves the batch unconfirmed),
 //! flushes, then runs the closing exchange of [`validate()`](fn@super::validate):
-//! our `close_notify` and TCP half-close, the sink's `close_notify`, then a
-//! FIN. Only that clean sequence advances the cursor; any error, timeout,
+//! our `close_notify`, flushed; the sink's `close_notify`; only then our
+//! TCP half-close; then the sink's FIN, with no byte after its
+//! `close_notify`. The connection and its reads are `validate`'s own,
+//! through its record-bounded stream, and the watch before each frame is
+//! its non-blocking one-read poll. Only that clean sequence advances the cursor; any error, timeout,
 //! early close or reset leaves it, and the batch is sent again. Delivery is
 //! at least once, in order within one connection.
 //!
@@ -714,7 +717,9 @@ async fn deliver(
     let mut tls = validate::connect(sink, client, limit(settings.connect)).await?;
     for frame in frames {
         // Anything from the sink before our close_notify: it is closing or
-        // misbehaving, and the batch is unconfirmed.
+        // misbehaving, and the batch is unconfirmed. The poll reads through
+        // validate's `RecordStream`, at most one record, so nothing past it
+        // is buffered by rustls.
         if let Some(early) = validate::poll_read_once(&mut tls).await {
             return Err(match early {
                 Ok(_) => StepKind::Drain,
@@ -775,7 +780,7 @@ mod tests {
             |var| {
                 vars.iter()
                     .find(|(name, _)| *name == var)
-                    .map(|(_, value)| value.clone())
+                    .map(|(_, value)| value.into())
             },
             |path| {
                 files
@@ -1461,6 +1466,9 @@ mod tests {
             Behaviour::NoCloseNotify,
             Behaviour::ResetAfterClose,
             Behaviour::DataAfterClose,
+            Behaviour::HalfOpen,
+            Behaviour::DataAfterCloseNotify,
+            Behaviour::WaitForFin,
             Behaviour::CloseInHandshake,
             Behaviour::Clean,
         ];
@@ -1475,6 +1483,9 @@ mod tests {
             StepKind::Drain,
             StepKind::Drain,
             StepKind::Drain,
+            StepKind::Drain,
+            StepKind::Drain,
+            StepKind::PeerSilent,
             StepKind::Handshake,
         ];
         for (failures, step) in steps.into_iter().enumerate() {
@@ -1497,12 +1508,13 @@ mod tests {
         let reports = acceptors.reports().await;
         // The sinks that read to our close_notify got the whole batch; the
         // last one confirmed it.
-        for report in &reports[1..5] {
+        for report in &reports[1..8] {
             assert!(report.client_close_notify);
             assert_eq!(sequences(&report.data), [1, 2]);
         }
         assert!(!reports[0].client_close_notify);
-        assert_eq!(sequences(&reports[6].data), [1, 2]);
+        assert_eq!(sequences(&reports[9].data), [1, 2]);
+        assert!(reports[9].client_fin);
         assert_eq!(cursor_row(pool).await.acked_sequence, 2);
         db.drop().await;
     }

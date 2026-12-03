@@ -9,7 +9,8 @@
 //!
 //! The acceptor accepts one connection and drives a `rustls` server
 //! connection by hand over a `tokio` TCP stream, so a test can place a
-//! `close_notify` or a reset exactly where it needs one.
+//! `close_notify` or a reset exactly where it needs one. [`Acceptors`]
+//! accepts several in turn, for the forwarder's tests.
 
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -19,7 +20,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::rustls::{
-    self, RootCertStore, ServerConfig, ServerConnection,
+    self, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     server::WebPkiClientVerifier,
     time_provider::TimeProvider,
@@ -96,9 +97,12 @@ impl TimeProvider for FixedClock {
 /// What the acceptor does with its one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Behaviour {
-    /// Completes the handshake, waits for the client's `close_notify` and
-    /// FIN, answers with its own `close_notify` and closes with a FIN.
+    /// Completes the handshake, waits for the client's `close_notify`,
+    /// answers it with its own at once (before the client's FIN), then waits
+    /// for the client's FIN and closes with its own.
     Clean,
+    /// As [`Behaviour::Clean`], offering TLS 1.2 only.
+    CleanTls12,
     /// Accepts the TCP connection and never reads or writes.
     Stall,
     /// Reads the first bytes of the client's handshake, then drops the
@@ -119,6 +123,16 @@ pub(super) enum Behaviour {
     /// Sends application data after the client's `close_notify`, then
     /// closes cleanly.
     DataAfterClose,
+    /// Answers the client's `close_notify` with its own and then holds the
+    /// connection open, never sending its FIN.
+    HalfOpen,
+    /// Answers the client's `close_notify` with its own followed, in the
+    /// same write, by bytes that are not a TLS record, then closes
+    /// cleanly.
+    DataAfterCloseNotify,
+    /// Waits for the client's FIN before it answers the client's
+    /// `close_notify`, then answers and closes cleanly.
+    WaitForFin,
 }
 
 /// What the acceptor saw.
@@ -130,6 +144,11 @@ pub(super) struct Report {
     pub(super) client_certificate: bool,
     /// The client's `close_notify` arrived.
     pub(super) client_close_notify: bool,
+    /// The client's FIN arrived after the acceptor's `close_notify`
+    /// (clean behaviours only).
+    pub(super) client_fin: bool,
+    /// The negotiated protocol version, once the handshake completed.
+    pub(super) version: Option<ProtocolVersion>,
     /// The application data the client sent before its `close_notify`.
     pub(super) data: Vec<u8>,
 }
@@ -140,8 +159,8 @@ pub(super) struct Acceptor {
     task: Option<JoinHandle<Report>>,
 }
 
-/// How long [`Behaviour::Stall`] and [`Behaviour::NeverReplyToClose`] hold
-/// a connection of an [`Acceptor`].
+/// How long [`Behaviour::Stall`], [`Behaviour::NeverReplyToClose`] and
+/// [`Behaviour::HalfOpen`] hold a connection of an [`Acceptor`].
 const HOLD: Duration = Duration::from_secs(60);
 
 /// How long they hold one of [`Acceptors`], so that its report arrives.
@@ -164,8 +183,19 @@ impl Acceptor {
         client_ca: Option<&str>,
         behaviour: Behaviour,
     ) -> Self {
-        let config = server_config(fixture, server, client_ca);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(fixture, "127.0.0.1:0", server, client_ca, behaviour).await
+    }
+
+    /// [`Acceptor::start`] listening on `bind`, an address with port 0.
+    pub(super) async fn start_on(
+        fixture: &Fixture,
+        bind: &str,
+        server: &str,
+        client_ca: Option<&str>,
+        behaviour: Behaviour,
+    ) -> Self {
+        let config = server_config(fixture, server, client_ca, behaviour);
+        let listener = TcpListener::bind(bind).await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -198,16 +228,19 @@ impl Drop for Acceptor {
 impl Acceptors {
     /// As [`Acceptor::start`] without a client CA, but accepts one
     /// connection per behaviour, in turn, each served in a task of its own,
-    /// and holds a stalled or silent connection for 2 seconds only.
+    /// and holds a stalled, silent or half-open connection for 2 seconds
+    /// only.
     pub(super) async fn start(fixture: &Fixture, server: &str, behaviours: Vec<Behaviour>) -> Self {
-        let config = server_config(fixture, server, None);
+        let configs: Vec<_> = behaviours
+            .iter()
+            .map(|behaviour| server_config(fixture, server, None, *behaviour))
+            .collect();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut served = Vec::new();
-            for behaviour in behaviours {
+            for (behaviour, config) in behaviours.into_iter().zip(configs) {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let config = Arc::clone(&config);
                 served.push(tokio::spawn(serve(tcp, config, behaviour, SHORT_HOLD)));
             }
             let mut reports = Vec::new();
@@ -241,11 +274,21 @@ impl Drop for Acceptors {
 }
 
 /// The server configuration with the fixture's `server` certificate and
-/// key, requiring a client certificate that chains to `client_ca` if given.
-fn server_config(fixture: &Fixture, server: &str, client_ca: Option<&str>) -> Arc<ServerConfig> {
+/// key, requiring a client certificate that chains to `client_ca` if given,
+/// and offering TLS 1.2 only for [`Behaviour::CleanTls12`].
+fn server_config(
+    fixture: &Fixture,
+    server: &str,
+    client_ca: Option<&str>,
+    behaviour: Behaviour,
+) -> Arc<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions: &[&rustls::SupportedProtocolVersion] = match behaviour {
+        Behaviour::CleanTls12 => &[&rustls::version::TLS12],
+        _ => rustls::DEFAULT_VERSIONS,
+    };
     let builder = ServerConfig::builder_with_details(provider.clone(), fixture.clock())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap();
     let builder = match client_ca {
         None => builder.with_no_client_auth(),
@@ -297,6 +340,7 @@ async fn serve(
     }
     report.handshake = true;
     report.client_certificate = conn.peer_certificates().is_some();
+    report.version = conn.protocol_version();
     if wait_for_close_notify(&mut conn, &mut tcp, &mut report.data)
         .await
         .is_err()
@@ -305,23 +349,42 @@ async fn serve(
         return report;
     }
     report.client_close_notify = true;
-    read_to_end(&mut tcp).await;
     match behaviour {
         Behaviour::NeverReplyToClose => {
             tokio::time::sleep(hold).await;
         }
         Behaviour::NoCloseNotify => {
             let _ = tcp.shutdown().await;
+            read_to_end(&mut tcp).await;
         }
         Behaviour::ResetAfterClose => {
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
-            // Let the close_notify reach the client before the reset.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The client reads to the FIN once it has the close_notify.
+            read_to_end(&mut tcp).await;
             tcp.set_zero_linger().unwrap();
         }
         Behaviour::DataAfterClose => {
             let _ = rustls_write(&mut conn, b"unexpected");
+            conn.send_close_notify();
+            let _ = flush(&mut conn, &mut tcp).await;
+            read_to_end(&mut tcp).await;
+            let _ = tcp.shutdown().await;
+        }
+        Behaviour::HalfOpen => {
+            conn.send_close_notify();
+            let _ = flush(&mut conn, &mut tcp).await;
+            read_to_end(&mut tcp).await;
+            tokio::time::sleep(hold).await;
+        }
+        Behaviour::DataAfterCloseNotify => {
+            conn.send_close_notify();
+            let _ = flush_with(&mut conn, &mut tcp, b"unexpected").await;
+            read_to_end(&mut tcp).await;
+            let _ = tcp.shutdown().await;
+        }
+        Behaviour::WaitForFin => {
+            report.client_fin = read_to_end(&mut tcp).await;
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
             let _ = tcp.shutdown().await;
@@ -329,6 +392,7 @@ async fn serve(
         _ => {
             conn.send_close_notify();
             let _ = flush(&mut conn, &mut tcp).await;
+            report.client_fin = read_to_end(&mut tcp).await;
             let _ = tcp.shutdown().await;
         }
     }
@@ -342,10 +406,20 @@ fn rustls_write(conn: &mut ServerConnection, data: &[u8]) -> io::Result<()> {
 
 /// Writes everything `rustls` has queued, in one write.
 async fn flush(conn: &mut ServerConnection, tcp: &mut TcpStream) -> io::Result<()> {
+    flush_with(conn, tcp, &[]).await
+}
+
+/// Writes everything `rustls` has queued and then `extra`, in one write.
+async fn flush_with(
+    conn: &mut ServerConnection,
+    tcp: &mut TcpStream,
+    extra: &[u8],
+) -> io::Result<()> {
     let mut out = Vec::new();
     while conn.wants_write() {
         conn.write_tls(&mut out)?;
     }
+    out.extend_from_slice(extra);
     tcp.write_all(&out).await
 }
 
@@ -415,15 +489,18 @@ async fn wait_for_close_notify(
 }
 
 /// Reads and discards until the client's FIN, so that closing sends a FIN
-/// and not a reset.
-async fn read_to_end(tcp: &mut TcpStream) {
+/// and not a reset: `true` when the FIN arrived within 10 seconds.
+async fn read_to_end(tcp: &mut TcpStream) -> bool {
     let mut buffer = [0u8; 4096];
     let drain = async {
         while let Ok(n) = tcp.read(&mut buffer).await {
             if n == 0 {
-                break;
+                return true;
             }
         }
+        false
     };
-    let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
+    tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .unwrap_or(false)
 }

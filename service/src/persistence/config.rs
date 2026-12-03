@@ -328,8 +328,11 @@ impl DatabaseConfig {
     }
 
     /// Reads the runtime configuration ([`DATABASE_URL_VAR`], purpose
-    /// [`Purpose::Runtime`]) from the process environment. `migrate` reads
-    /// [`MigrateConfig::from_env`] instead.
+    /// [`Purpose::Runtime`]) from the process environment: the server's.
+    /// `migrate` reads [`MigrateConfig::from_env`] instead. Unlike
+    /// [`MigrateConfig`], this does not refuse `PGHOSTADDR` when the
+    /// migrate URL is set too: the server never reads the migrate URL, so
+    /// the one `PGHOSTADDR` can redirect only the runtime connection.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(DATABASE_URL_VAR, Purpose::Runtime, |var| {
             std::env::var(var).ok()
