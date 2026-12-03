@@ -41,15 +41,63 @@
 //!   [`RestoreVerdict`]: `not_found`, `issued`, `revoked`, `expiring` (with
 //!   its `settles_at`) and `expired` through the transport's clock,
 //!   `restored` and `retired`.
+//!
+//! The built `skyoauth-operator` binary runs the journey as a process,
+//! against the same transport (`docs/proposals/operator-cli-online.md`,
+//! "Testing plan" and ruling 8). Its absolute path comes from the variable
+//! `SKYOAUTH_OPERATOR_BIN`: Cargo sets `CARGO_BIN_EXE_<name>` only for the
+//! binary's own package, so the job that runs this target builds the
+//! binary and sets the variable, and these tests fail when it is unset,
+//! empty, not absolute or names no file. The workstation's files are in a
+//! private directory of their own; the issue goes through a relay that
+//! keeps the bytes the service sent, which `--out` must equal; its accept
+//! blocks until the binary connects or the test, after the run, wakes it
+//! (nothing sleeps). Each run goes through coreutils `timeout` (120 s,
+//! then `SIGKILL` 10 s later), so a hung binary fails the test instead of
+//! hanging it. Every exit code must be within 0 to 6 and every output
+//! printable ASCII. No output of any run may hold, raw, in lowercase or
+//! uppercase hexadecimal (whole or its first 8 bytes) or as the start of
+//! the `Debug` of its bytes (decimal or hexadecimal): the seed `sign`
+//! reads, the signature (also in base64), an operator key's DER or public
+//! key, `M`, `C` (`M` after its prefix), or the hashes of `C` the service
+//! stored with the challenge (`request_digest`, `challenge_hash`); nor the
+//! recovery public keys raw or as `Debug`, nor a path. The recovery
+//! public keys in hexadecimal are allowed in `status` and
+//! `verify-challenge`, which print them by design, and in no other
+//! command's output:
+//!
+//! - the binary's journey: `status --reconcile bootstrap` before and after
+//!   the bootstrap (`repeat_bootstrap`, then `matches (enabled: yes)`, the
+//!   library's verdict of the same state), the bootstrap and its refused
+//!   repeat (`conflict`, exit 1), `issue-challenge --out`,
+//!   `verify-challenge` (its whole output built from the challenge's plan)
+//!   and `sign` (its whole output, the clock line included) offline,
+//!   `preview`, `restore`
+//!   (`revoked_credential_ids_complete: yes`), its refused repeat
+//!   (`not_restorable`, exit 1), `status --reconcile restore` (`committed`,
+//!   every revoked ID), and the bootstrap's reconcile then
+//!   `does_not_match`;
+//! - the binary over more than a page: a restore that revoked 2001
+//!   credentials lists the first 1000 (`revoked_credential_ids_complete:
+//!   no`), and `status`, with the reconcile and without, lists all 2001,
+//!   read over three pages.
 
 use std::{
+    ffi::OsString,
     fs,
-    os::unix::{fs::DirBuilderExt as _, fs::MetadataExt as _, net::UnixStream},
-    path::PathBuf,
+    io::{self, Read as _, Write as _},
+    net::Shutdown,
+    os::unix::{
+        fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -58,12 +106,12 @@ use skyoauth_operator::{
     identity::public_identity_of_spki,
     local::{
         AncestorTrust, BootstrapRequest, BootstrapVerdict, CallError, CheckedSocketPath, Connector,
-        ErrorCode, IssueChallengeRequest, LocalClient, OperationState, ResponseRequest,
-        RestoreVerdict, SocketExpectations, StatusRequest, Timeouts,
+        ErrorCode, IssueChallengeRequest, LocalClient, Op, OperationState, Reply, ResponseRequest,
+        RestoreVerdict, SocketExpectations, Status, StatusRequest, Timeouts, parse_reply,
     },
     recovery::{
-        Challenge, Expectations, RecoveryPublicKey, RecoverySigner as _, SoftwareSigner,
-        check_challenge, sign_challenge,
+        CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey, RecoverySigner as _,
+        SoftwareSigner, check_challenge, parse_challenge, sign_challenge,
     },
 };
 use skyoauth_scenarios::pg::TestDb;
@@ -696,6 +744,922 @@ async fn each_operation_state_reaches_the_client_through_the_transport() {
     assert_eq!(
         (state, verdict),
         (Some(OperationState::Revoked), RestoreVerdict::NeverCommits)
+    );
+
+    server.stop().await;
+    db.drop([pool]).await;
+}
+
+// The built binary: `skyoauth-operator` run as a process, as the operator
+// runs it, against the same transport.
+
+/// The variable that names the built `skyoauth-operator` binary by its
+/// absolute path. Cargo sets `CARGO_BIN_EXE_<name>` only for the tests of
+/// the binary's own package, so the job that runs this target builds the
+/// binary (`cargo build -p skyoauth-operator --locked`) and sets this.
+const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
+
+/// The coreutils `timeout` every run of the binary goes through (this
+/// module is compiled on Linux only).
+const TIMEOUT: &str = "/usr/bin/timeout";
+/// How long a run may take before `timeout` stops it with `SIGTERM`, and
+/// then how long until it sends `SIGKILL`: a hung binary ends the run
+/// with exit 124, outside 0 to 6, or, if it ignores `SIGTERM`, with
+/// `timeout` itself killed by `SIGKILL` (no exit code), so the test fails
+/// instead of hanging.
+const RUN_LIMIT: &str = "120s";
+const KILL_AFTER: &str = "10s";
+
+/// The end of every `status` that succeeded.
+const STATUS_OK: &str = "result: ok; the service answered; status changes nothing\n";
+
+/// The base64 alphabets, standard and URL-safe.
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// The built binary [`OPERATOR_BIN`] names. A test of the binary calls
+/// this first, and fails here when the variable is unset, empty or not an
+/// absolute path, or names no file: it never passes without running the
+/// binary.
+fn operator_bin() -> PathBuf {
+    let how = "build it with `cargo build -p skyoauth-operator --locked` and set \
+               SKYOAUTH_OPERATOR_BIN to the absolute path of target/debug/skyoauth-operator";
+    let value = std::env::var_os(OPERATOR_BIN).unwrap_or_else(|| {
+        panic!(
+            "{OPERATOR_BIN} is not set: this test runs the built skyoauth-operator binary; {how}"
+        )
+    });
+    assert!(
+        !value.is_empty(),
+        "{OPERATOR_BIN} is empty: this test runs the built skyoauth-operator binary; {how}"
+    );
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_absolute(),
+        "{OPERATOR_BIN} is not an absolute path ({}); {how}",
+        path.display()
+    );
+    assert!(
+        path.is_file(),
+        "{OPERATOR_BIN} names no file ({}); {how}",
+        path.display()
+    );
+    path
+}
+
+/// Bytes in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Bytes in base64 of `alphabet`, without padding (a prefix of the padded
+/// form).
+fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let bits = chunk.iter().enumerate().fold(0_u32, |bits, (at, byte)| {
+            bits | u32::from(*byte) << (16 - 8 * at)
+        });
+        for at in 0..=chunk.len() {
+            out.push(char::from(alphabet[(bits >> (18 - 6 * at)) as usize & 63]));
+        }
+    }
+    out
+}
+
+/// Whether `needle` is in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// One run of the binary: its command, exit code and outputs.
+#[derive(Debug, Clone)]
+struct Run {
+    command: String,
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    /// The exit code and both outputs, to compare at once.
+    fn result(&self) -> (i32, &str, &str) {
+        (self.code, &self.stdout, &self.stderr)
+    }
+}
+
+/// The output `bytes` of a run, which must be printable ASCII and
+/// newlines.
+fn printable(bytes: Vec<u8>, what: &str, command: &str) -> String {
+    assert!(
+        bytes
+            .iter()
+            .all(|byte| *byte == b'\n' || (b' '..=b'~').contains(byte)),
+        "{command}: its {what} is not printable ASCII: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The operator's workstation: the built binary, a private directory for
+/// the files it reads and writes, the service's UID, and every run, for
+/// the redaction check at the end.
+struct Workstation {
+    bin: PathBuf,
+    dir: TempDir,
+    service_uid: u32,
+    runs: Vec<Run>,
+}
+
+impl Workstation {
+    fn new(bin: PathBuf, server: &Server) -> Self {
+        Self {
+            bin,
+            dir: TempDir::new(),
+            service_uid: server.expectations.owner_uid,
+            runs: Vec::new(),
+        }
+    }
+
+    /// The path of the file `name` in the directory.
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.0.join(name)
+    }
+
+    /// Writes `bytes` to the new file `name` in the directory.
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.path(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The seed file of `seed`, as `sign` reads it: 64 lowercase
+    /// hexadecimal digits and a newline, in a new file of mode 0600.
+    fn seed_file(&self, seed: [u8; 32]) -> PathBuf {
+        let path = self.path("recovery.seed");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(format!("{}\n", hex(&seed)).as_bytes())
+            .unwrap();
+        path
+    }
+
+    /// Runs the binary with `arguments` (the command first), with an
+    /// empty environment, under [`TIMEOUT`] (its output is the binary's);
+    /// checks that it exited with a code from 0 to 6 and printed printable
+    /// ASCII only, and keeps the run.
+    fn run(&mut self, arguments: Vec<OsString>) -> Run {
+        let command = arguments[0].to_string_lossy().into_owned();
+        let bin = &self.bin;
+        let output = call(|| {
+            Command::new(TIMEOUT)
+                .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
+                .arg(bin)
+                .args(&arguments)
+                .env_clear()
+                .output()
+        })
+        .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
+        let code = output.status.code().unwrap_or_else(|| {
+            panic!(
+                "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
+                     and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
+                output.status
+            )
+        });
+        assert!(
+            (0..=6).contains(&code),
+            "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
+             it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
+             {:?}, stderr {:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = Run {
+            code,
+            stdout: printable(output.stdout, "standard output", &command),
+            stderr: printable(output.stderr, "standard error", &command),
+            command,
+        };
+        self.runs.push(run.clone());
+        run
+    }
+
+    /// Runs the online `command` at `socket`, the service's UID its
+    /// `--service-uid` (the trusted ancestors the default,
+    /// `service-or-root`), with `rest`.
+    fn online(&mut self, command: &str, socket: &Path, rest: Vec<OsString>) -> Run {
+        let mut arguments: Vec<OsString> = vec![
+            command.into(),
+            "--socket".into(),
+            socket.into(),
+            "--service-uid".into(),
+            self.service_uid.to_string().into(),
+        ];
+        arguments.extend(rest);
+        self.run(arguments)
+    }
+
+    /// Checks every run for what it must never print: in each run
+    /// `secret`, and in each run but `status` and `verify-challenge` also
+    /// `given` (those two print the recovery public keys by design: the
+    /// service's state, and the plan to compare).
+    fn assert_redacted(&self, secret: &[Vec<u8>], given: &[Vec<u8>]) {
+        assert!(!self.runs.is_empty());
+        for run in &self.runs {
+            let prints_keys = matches!(run.command.as_str(), "status" | "verify-challenge");
+            let needles = secret.iter().chain(given.iter().filter(|_| !prints_keys));
+            for needle in needles {
+                assert!(!needle.is_empty());
+                for (name, output) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+                    assert!(
+                        !contains(output.as_bytes(), needle),
+                        "{}: its {name} shows {:?}: {run:?}",
+                        run.command,
+                        String::from_utf8_lossy(needle)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The hexadecimal forms of `bytes`, lowercase and uppercase, whole and
+/// its first 8 bytes (as `needles_of` in `operator/tests/redaction/mod.rs`
+/// lists them).
+fn hex_forms(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let whole = hex(bytes);
+    vec![
+        whole.as_bytes()[..16].to_vec(),
+        whole[..16].to_ascii_uppercase().into_bytes(),
+        whole.to_ascii_uppercase().into_bytes(),
+        whole.into_bytes(),
+    ]
+}
+
+/// The starts of the `Debug` of `bytes` as a byte slice, decimal and
+/// hexadecimal, without the closing bracket (`[81, 81, 81, 81` and
+/// `[51, 51, 51, 51` for bytes 0x51), as `needles_of` in
+/// `operator/tests/redaction/mod.rs` lists them: an array, a slice and a
+/// type that wraps one (`Zeroizing([81, …])`) all print it.
+fn debug_forms(bytes: &[u8]) -> Vec<Vec<u8>> {
+    [format!("{:?}", &bytes[..4]), format!("{:x?}", &bytes[..4])]
+        .map(|shown| shown.trim_end_matches(']').as_bytes().to_vec())
+        .to_vec()
+}
+
+/// What no run may print, each raw, in [`hex_forms`] and in
+/// [`debug_forms`]: the seed of the recovery key the bootstrap enrolled,
+/// [`SEED`] (`sign` reads it from its file; the binary is never given the
+/// other test seeds, only their public keys, so it could print none of
+/// them); the operator keys' DER and their raw public keys; the signature
+/// (also in base64, standard and URL-safe); `M`, whole, and `C`, `M` after
+/// [`CHALLENGE_PREFIX`]; `hashes`, the hashes of `C` the service stored
+/// with the challenge (its `request_digest` and `challenge_hash`); the
+/// recovery public keys raw and in their `Debug` forms (their hexadecimal
+/// is [`recovery_keys`]); and the paths of the sockets and of the
+/// workstation's files.
+fn secrets(
+    signature: &[u8; 64],
+    message: &[u8],
+    hashes: &[Vec<u8>],
+    paths: &[&Path],
+) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut add = |bytes: &[u8]| {
+        out.push(bytes.to_vec());
+        out.extend(hex_forms(bytes));
+        out.extend(debug_forms(bytes));
+    };
+    add(&SEED);
+    for n in [1, 2] {
+        let der = spki(n);
+        add(&der);
+        add(&der[ED25519_SPKI_PREFIX.len()..]);
+    }
+    add(signature);
+    add(message);
+    assert!(message.starts_with(CHALLENGE_PREFIX));
+    add(&message[CHALLENGE_PREFIX.len()..]);
+    assert_eq!(hashes.len(), 2);
+    for hash in hashes {
+        add(hash);
+    }
+    for seed in [SEED, NEW_SEED] {
+        let key = recovery_key(seed);
+        out.push(key.as_bytes().to_vec());
+        out.extend(debug_forms(key.as_bytes()));
+    }
+    out.push(base64(signature, BASE64).into_bytes());
+    out.push(base64(signature, BASE64_URL).into_bytes());
+    for path in paths {
+        out.push(path.as_os_str().as_encoded_bytes().to_vec());
+    }
+    out
+}
+
+/// The hashes of `C` the service stored with the challenge of the
+/// operation `id`: its `request_digest` and its `challenge_hash`.
+async fn challenge_hashes(pool: &PgPool, id: &str) -> Vec<Vec<u8>> {
+    let (request_digest, challenge_hash): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT request_digest, challenge_hash FROM administrative_operation WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    vec![request_digest, challenge_hash]
+}
+
+/// The recovery public keys of the tests in [`hex_forms`]: given on the
+/// command line, printed only by `status` and `verify-challenge`, by
+/// design.
+fn recovery_keys() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for seed in [SEED, NEW_SEED] {
+        out.extend(hex_forms(recovery_key(seed).as_bytes()));
+    }
+    out
+}
+
+/// The value of the line `name: value` of `output`, its quotes removed.
+fn value<'a>(output: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}: ");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no {name}: in {output}"))
+        .trim_matches('"')
+}
+
+/// The response artifact of `response`, as `sign` writes it: the `restore`
+/// request line of the transport's codec without its `op` member.
+fn response_artifact(response: &ResponseRequest) -> Vec<u8> {
+    format!(
+        "{{\"operation_id\":{},\"signature\":\"{}\"}}\n",
+        serde_json::to_string(&response.operation_id).unwrap(),
+        hex(&response.signature)
+    )
+    .into_bytes()
+}
+
+/// The end of a `status --reconcile bootstrap` with `verdict`: its
+/// `verdict:` and `next:` lines (the proposal's, written here, not read
+/// from the binary) and the result.
+fn bootstrap_verdict_end(verdict: BootstrapVerdict) -> String {
+    let (name, next) = match verdict {
+        BootstrapVerdict::Matches { enabled: true } => (
+            "matches (enabled: yes)",
+            "do not repeat; the credential is usable only when enabled",
+        ),
+        BootstrapVerdict::Matches { enabled: false } => (
+            "matches (enabled: no)",
+            "do not repeat; the credential is usable only when enabled",
+        ),
+        BootstrapVerdict::RepeatBootstrap => ("repeat_bootstrap", "run the same bootstrap"),
+        BootstrapVerdict::DoesNotMatch => (
+            "does_not_match",
+            "do not claim the bootstrap committed; stop",
+        ),
+    };
+    format!("verdict: {name}\nnext: {next}\n{STATUS_OK}")
+}
+
+/// The end of a `status --reconcile restore` whose verdict is
+/// `committed`.
+const COMMITTED_END: &str = "verdict: committed\nnext: the replacement's IDs and every revoked ID \
+                             are listed; do not repeat\nresult: ok; the service answered; status \
+                             changes nothing\n";
+
+/// The lines of a `status` that list `ids`, every revoked ID, followed by
+/// the next member.
+fn revoked_lines(ids: &[String]) -> String {
+    let mut out = format!("\nrevoked_credential_ids: {}\n", ids.len());
+    for id in ids {
+        out.push_str(&format!("revoked_credential_id: \"{id}\"\n"));
+    }
+    out.push_str("enrolled_state: ");
+    out
+}
+
+/// The output of a `restore` of `plan` that revoked `count` credentials
+/// and listed `listed`, at the recovery state revision `revision`.
+fn restore_output(challenge: &Challenge, count: usize, listed: &[String], revision: i64) -> String {
+    let plan = challenge.plan();
+    let complete = listed.len() == count;
+    let mut out = format!(
+        "admin_id: \"{}\"\ncredential_id: \"{}\"\nbinding_id: \"{}\"\n\
+         revoked_credential_count: {count}\nrevoked_credential_ids: {}\n",
+        plan.admin_id,
+        plan.credential_id,
+        plan.binding_id,
+        listed.len()
+    );
+    for id in listed {
+        out.push_str(&format!("revoked_credential_id: \"{id}\"\n"));
+    }
+    out.push_str(&format!(
+        "revoked_credential_ids_complete: {}\nrecovery_key_epoch: 2\n\
+         recovery_state_revision: {revision}\nresult: ok; the restore committed; do not repeat it",
+        if complete { "yes" } else { "no" }
+    ));
+    if !complete {
+        out.push_str(
+            "; not every revoked ID is listed: skyoauth-operator status --response FILE with the \
+             same socket flags lists every one",
+        );
+    }
+    out.push('\n');
+    out
+}
+
+/// A relay between the binary and the transport, at a socket of its own
+/// (mode 0600, this process's UID, the transport's) in a private
+/// directory: it passes the bytes of one connection both ways, unchanged,
+/// and keeps the bytes the service sent. Its accept blocks, without a
+/// deadline: once the run is over, [`Tap::finish`] wakes an accept still
+/// waiting with a connection of its own.
+struct Tap {
+    path: PathBuf,
+    stopped: Arc<AtomicBool>,
+    relay: thread::JoinHandle<Vec<u8>>,
+    dir: TempDir,
+}
+
+impl Tap {
+    fn start(server: &Server) -> Self {
+        let dir = TempDir::new();
+        let path = dir.0.join("tap.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let service = server.path.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        let relay = thread::spawn(move || {
+            let (client, _) = listener.accept().expect("the tap's accept");
+            drop(listener);
+            // Set before `finish`'s own connection: this one is not the
+            // binary's, which never came.
+            assert!(
+                !stop.load(Ordering::SeqCst),
+                "the tap accepted no connection from the binary"
+            );
+            let upstream = UnixStream::connect(&service).unwrap();
+            let (mut from_client, mut to_service) =
+                (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+            let forward = thread::spawn(move || {
+                let _ = io::copy(&mut from_client, &mut to_service);
+                let _ = to_service.shutdown(Shutdown::Write);
+            });
+            let (mut from_service, mut to_client) = (upstream, client);
+            let mut served = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = from_service.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                served.extend_from_slice(&buffer[..read]);
+                let _ = to_client.write_all(&buffer[..read]);
+            }
+            let _ = to_client.shutdown(Shutdown::Write);
+            forward.join().unwrap();
+            served
+        });
+        Self {
+            path,
+            stopped,
+            relay,
+            dir,
+        }
+    }
+
+    /// The bytes the service sent, once the run is over. A relay still in
+    /// its accept is woken by a connection of this test's, after the stop
+    /// flag is set, and fails: the binary never connected. Once the relay
+    /// has accepted the binary's connection, that connection is refused
+    /// (the listener is closed) and ignored.
+    fn finish(self) -> Vec<u8> {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        self.relay.join().expect("the tap's relay")
+    }
+}
+
+/// The journey of the built binary through the transport, every write and
+/// read a run of the binary, the files on the workstation: `status
+/// --reconcile bootstrap` before the bootstrap is `repeat_bootstrap`; the
+/// bootstrap prints what the service wrote; a repeat is `conflict` (exit
+/// 1, with the hint to reconcile); the reconcile with the same flags
+/// `matches (enabled: yes)`, the library's verdict of the same state; the
+/// issue writes the service's reply line to `--out` verbatim (as a relay
+/// saw it), a new file of mode 0600, which `verify-challenge` confirms
+/// offline and `sign` signs with a seed file into the response the
+/// library would make; the preview and the restore print the plan's
+/// replacement, the restore every ID it revoked
+/// (`revoked_credential_ids_complete: yes`); a repeat is `not_restorable`
+/// (exit 1, with the hint); the restore's reconcile is `committed` and
+/// lists every revoked ID through the walk; the bootstrap's then
+/// `does_not_match`. Every `status` prints the transport's clock as
+/// `server_time`. Every exit code is within 0 to 6, every output
+/// printable ASCII, and no output holds what [`secrets`] lists, in the
+/// forms it lists (the recovery public keys in hexadecimal aside, which
+/// `status` and `verify-challenge` print by design).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_transport() {
+    let bin = operator_bin();
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    let clock = TestClock::new();
+    let now = micros_of(clock.now()).to_string();
+    let server = Server::start(&pool, &clock).await;
+    let socket = server.path.clone();
+    let client = server.client();
+    let mut ws = Workstation::new(bin, &server);
+    let bootstrap = bootstrap_request();
+    let reconciling_bootstrap = StatusRequest::reconciling_bootstrap(&bootstrap);
+    let spki_1 = ws.file("operator-1.der", &spki(1));
+    let spki_2 = ws.file("operator-2.der", &spki(2));
+    let bootstrap_flags: Vec<OsString> = vec![
+        "--instance-id".into(),
+        INSTANCE.into(),
+        "--credential-spki".into(),
+        spki_1.into(),
+        "--trust-anchor".into(),
+        ANCHOR.into(),
+        "--recovery-key".into(),
+        recovery_key(SEED).to_hex().into(),
+    ];
+    let mut reconcile_bootstrap: Vec<OsString> = vec!["--reconcile".into(), "bootstrap".into()];
+    reconcile_bootstrap.extend(bootstrap_flags.iter().cloned());
+
+    // Before the bootstrap: the binary's verdict is the library's.
+    let run = ws.online("status", &socket, reconcile_bootstrap.clone());
+    assert_server_time(&run, &clock);
+    let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
+    let verdict = BootstrapVerdict::of(&bootstrap, &state);
+    assert_eq!(verdict, BootstrapVerdict::RepeatBootstrap);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stdout.contains("\ninstance_id: null\n"), "{run:?}");
+    assert!(
+        run.stdout.ends_with(&bootstrap_verdict_end(verdict)),
+        "{run:?}"
+    );
+
+    // The bootstrap: what the service wrote, which its state names.
+    let run = ws.online("bootstrap", &socket, bootstrap_flags.clone());
+    let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
+    let admin_id = state.enrolled_admin_id.clone().expect("an enrolled admin");
+    let credential_id = state
+        .enrolled_credential_id
+        .clone()
+        .expect("an enrolled credential");
+    let binding_id = value(&run.stdout, "binding_id").to_owned();
+    let binding_admin: String =
+        sqlx::query_scalar("SELECT admin_id FROM admin_role_binding WHERE id = $1")
+            .bind(&binding_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(binding_admin, admin_id);
+    let printed = format!(
+        "instance_id: \"{INSTANCE}\"\nadmin_id: \"{admin_id}\"\ncredential_id: \
+         \"{credential_id}\"\nbinding_id: \"{binding_id}\"\nrecovery_key_epoch: 1\nresult: ok; \
+         the bootstrap committed; keep this output: verify-challenge needs the instance ID and \
+         the epoch\n"
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+
+    // A repeat is refused: bootstrap closes once.
+    let run = ws.online("bootstrap", &socket, bootstrap_flags.clone());
+    let refused = format!(
+        "skyoauth-operator: refused (conflict): {}; if an earlier bootstrap may have committed, \
+         run status --reconcile bootstrap with the same flags\n",
+        CallError::Refused(ErrorCode::Conflict)
+    );
+    assert_eq!(run.result(), (1, "", refused.as_str()), "{run:?}");
+
+    // Its reconcile with the same flags: the library's verdict, matches.
+    let run = ws.online("status", &socket, reconcile_bootstrap.clone());
+    assert_server_time(&run, &clock);
+    let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
+    let verdict = BootstrapVerdict::of(&bootstrap, &state);
+    assert_eq!(verdict, BootstrapVerdict::Matches { enabled: true });
+    assert_eq!(run.code, 0, "{run:?}");
+    for line in [
+        format!("\ninstance_id: \"{INSTANCE}\"\n"),
+        "\nrecovery_key_epoch: 1\n".to_owned(),
+        "\nenrolled_state: enabled\n".to_owned(),
+        format!("\nenrolled_admin_id: \"{admin_id}\"\n"),
+        format!("\nenrolled_credential_id: \"{credential_id}\"\n"),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}: {run:?}");
+    }
+    assert!(
+        run.stdout.ends_with(&bootstrap_verdict_end(verdict)),
+        "{run:?}"
+    );
+    assert_eq!(run.stderr, "");
+
+    // More credentials of the first operator, for the restore to revoke.
+    let mut revoked = insert_credentials(&pool, "cred_extra", 5).await;
+    revoked.push(credential_id.clone());
+    revoked.sort_unstable();
+
+    // The issue, through a relay that keeps what the service sent: `--out`
+    // is that line, verbatim, a new file of mode 0600.
+    let tap = Tap::start(&server);
+    let tap_path = tap.path.clone();
+    let tap_dir = tap.dir.0.clone();
+    let out = ws.path("challenge");
+    let new_key = recovery_key(NEW_SEED).to_hex();
+    let identity = public_identity_of_spki(&spki(2)).unwrap();
+    let issue_flags: Vec<OsString> = vec![
+        "--credential-spki".into(),
+        spki_2.into(),
+        "--trust-anchor".into(),
+        ANCHOR.into(),
+        "--new-recovery-key".into(),
+        new_key.clone().into(),
+        "--out".into(),
+        out.clone().into(),
+    ];
+    let run = ws.online("issue-challenge", &tap_path, issue_flags);
+    let served = tap.finish();
+    assert!(
+        served.ends_with(b"\n"),
+        "{:?}",
+        String::from_utf8_lossy(&served)
+    );
+    let line = fs::read(&out).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&line),
+        String::from_utf8_lossy(&served),
+        "--out is the service's reply line, verbatim"
+    );
+    assert_eq!(line, served);
+    let metadata = fs::symlink_metadata(&out).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    let issued = match parse_reply(Op::IssueChallenge, &line) {
+        Ok(Reply::Issued(issued)) => issued,
+        Ok(_) => panic!("--out is not an issue_challenge reply"),
+        Err(err) => panic!("--out is refused: {err:?}"),
+    };
+    let challenge = parse_challenge(&issued.challenge).unwrap();
+    assert_eq!(challenge.operation_id(), issued.operation_id);
+    assert_eq!(issued.expires_at, micros_of(clock.now() + TTL));
+    let printed = format!(
+        "operation_id: \"{}\"\nexpires_at: {}\nexpected_revision: {}\nreplacement_identity: \
+         \"{identity}\"\nresult: ok; the challenge was issued and written to --out; check it on \
+         the workstation with verify-challenge\n",
+        issued.operation_id, issued.expires_at, issued.expected_revision
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+
+    // Offline: `verify-challenge` confirms the file, and `sign` signs it
+    // with the seed file into the response the library would make.
+    let expectations: Vec<OsString> = vec![
+        "--instance-id".into(),
+        INSTANCE.into(),
+        "--epoch".into(),
+        "1".into(),
+        "--replacement-identity".into(),
+        identity.clone().into(),
+        "--trust-anchor".into(),
+        ANCHOR.into(),
+        "--new-recovery-key".into(),
+        new_key.into(),
+        "--now".into(),
+        now.clone().into(),
+    ];
+    let mut arguments: Vec<OsString> = vec![
+        "verify-challenge".into(),
+        "--challenge".into(),
+        out.clone().into(),
+    ];
+    arguments.extend(expectations.iter().cloned());
+    let run = ws.run(arguments);
+    let plan = challenge.plan();
+    let printed = format!(
+        "clock: --now {now}\noperation_id: \"{}\"\nexpected_revision: {}\nexpires_at: {}\n\
+         instance_id: \"{}\"\nrecovery_key_epoch: {}\nadmin_id: \"{}\"\ncredential_id: \"{}\"\n\
+         binding_id: \"{}\"\npublic_identity: \"{}\"\ntrust_anchor_ref: \"{}\"\n\
+         new_recovery_public_key: {}\ngiven: instance_id, expires_at, recovery_key_epoch, \
+         public_identity, trust_anchor_ref, new_recovery_public_key\nnot checked (generated by \
+         the service): admin_id, credential_id, binding_id\nreplacement_confirmed: yes\nresult: \
+         ok; every check passed, the replacement is confirmed\n",
+        issued.operation_id,
+        issued.expected_revision,
+        issued.expires_at,
+        plan.instance_id,
+        plan.recovery_key_epoch,
+        plan.admin_id,
+        plan.credential_id,
+        plan.binding_id,
+        plan.public_identity,
+        plan.trust_anchor_ref,
+        plan.new_recovery_public_key.to_hex(),
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+
+    let seed_file = ws.seed_file(SEED);
+    let response_file = ws.path("response");
+    let mut arguments: Vec<OsString> = vec![
+        "sign".into(),
+        "--challenge".into(),
+        out.into(),
+        "--seed-file".into(),
+        seed_file.into(),
+        "--out".into(),
+        response_file.clone().into(),
+    ];
+    arguments.extend(expectations);
+    let run = ws.run(arguments);
+    let printed = format!(
+        "clock: --now {now}\noperation_id: \"{}\"\nreplacement_confirmed: yes\nresult: ok; the \
+         challenge is signed, the response artifact is written to --out\n",
+        issued.operation_id
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+    let response = signed(&challenge, 2, clock.now());
+    assert_eq!(
+        fs::read(&response_file).unwrap(),
+        response_artifact(&response)
+    );
+    let response_flag: Vec<OsString> = vec!["--response".into(), response_file.into()];
+
+    // The preview and the restore: the plan's replacement.
+    let run = ws.online("preview", &socket, response_flag.clone());
+    let printed = format!(
+        "admin_id: \"{}\"\ncredential_id: \"{}\"\nbinding_id: \"{}\"\nnew_recovery_key_epoch: \
+         2\nexpires_at: {}\nresult: ok; the service previewed the restore of this response; \
+         nothing was written\n",
+        plan.admin_id, plan.credential_id, plan.binding_id, issued.expires_at
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+
+    let run = ws.online("restore", &socket, response_flag.clone());
+    let status = call(|| client.status(&of_operation(&response.operation_id))).unwrap();
+    let printed = restore_output(
+        &challenge,
+        revoked.len(),
+        &revoked,
+        status.recovery_state_revision.unwrap(),
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+    assert!(
+        run.stdout
+            .contains("\nrevoked_credential_ids_complete: yes\n")
+    );
+
+    // The restore is single use.
+    let run = ws.online("restore", &socket, response_flag.clone());
+    let refused = format!(
+        "skyoauth-operator: refused (not_restorable): {}; if an earlier restore of this challenge \
+         may have committed, run status --reconcile restore on the original response\n",
+        CallError::Refused(ErrorCode::NotRestorable)
+    );
+    assert_eq!(run.result(), (1, "", refused.as_str()), "{run:?}");
+
+    // Its reconcile: committed, the library's verdict, with the
+    // replacement and every revoked ID, walked.
+    let mut rest: Vec<OsString> = vec!["--reconcile".into(), "restore".into()];
+    rest.extend(response_flag);
+    let run = ws.online("status", &socket, rest);
+    assert_server_time(&run, &clock);
+    assert_eq!(RestoreVerdict::of(&status), RestoreVerdict::Committed);
+    assert_reconciled_restore(&run, &status, &revoked);
+
+    // The bootstrap no longer matches: the recovery key was rotated.
+    let run = ws.online("status", &socket, reconcile_bootstrap);
+    assert_server_time(&run, &clock);
+    let state = call(|| client.status(&reconciling_bootstrap)).unwrap();
+    let verdict = BootstrapVerdict::of(&bootstrap, &state);
+    assert_eq!(verdict, BootstrapVerdict::DoesNotMatch);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(
+        run.stdout.ends_with(&bootstrap_verdict_end(verdict)),
+        "{run:?}"
+    );
+
+    assert_eq!(ws.runs.len(), 12);
+    let hashes = challenge_hashes(&pool, &issued.operation_id).await;
+    let mut secret = secrets(
+        &response.signature,
+        &issued.challenge,
+        &hashes,
+        &[&socket, &server._dir.0, &tap_path, &tap_dir, &ws.dir.0],
+    );
+    secret.push(served);
+    ws.assert_redacted(&secret, &recovery_keys());
+
+    server.stop().await;
+    db.drop([pool]).await;
+}
+
+/// The first line of a `status` of the binary: `server_time`, the
+/// transport's clock in microseconds, exactly.
+fn assert_server_time(run: &Run, clock: &TestClock) {
+    let line = format!("server_time: {}\n", micros_of(clock.now()));
+    assert!(run.stdout.starts_with(&line), "{line}: {run:?}");
+}
+
+/// A `status --reconcile restore` of the binary that succeeded on the
+/// restored operation `status` (the library's read of it): `committed`,
+/// with the replacement and `revoked`, every revoked ID in byte order.
+fn assert_reconciled_restore(run: &Run, status: &Status, revoked: &[String]) {
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!(run.stderr, "");
+    for line in [
+        "\noperation_state: restored\n".to_owned(),
+        format!("\nadmin_id: \"{}\"\n", status.admin_id.as_deref().unwrap()),
+        format!(
+            "\ncredential_id: \"{}\"\n",
+            status.credential_id.as_deref().unwrap()
+        ),
+        format!(
+            "\nbinding_id: \"{}\"\n",
+            status.binding_id.as_deref().unwrap()
+        ),
+        format!("\nrevoked_credential_count: {}\n", revoked.len()),
+        revoked_lines(revoked),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}: {run:?}");
+    }
+    assert!(run.stdout.ends_with(COMMITTED_END), "{run:?}");
+}
+
+/// The binary's restore and walk over more than a page: a restore that
+/// revoked 2001 credentials (2000 and the bootstrap's) prints the first
+/// page of 1000 and `revoked_credential_ids_complete: no`, with the
+/// command that lists every one; `status --reconcile restore` and `status
+/// --response` list all 2001, in byte order, read over three pages. The
+/// bootstrap, the issue and the signature are the library's here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_binary_lists_every_page_of_a_restore_through_the_transport() {
+    let bin = operator_bin();
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    let clock = TestClock::new();
+    let server = Server::start(&pool, &clock).await;
+    let socket = server.path.clone();
+    let client = server.client();
+    let mut ws = Workstation::new(bin, &server);
+    let bootstrapped = call(|| client.bootstrap(&bootstrap_request())).unwrap();
+    let mut revoked = insert_credentials(&pool, "cred_b", 2 * PAGE).await;
+    revoked.push(bootstrapped.credential_id);
+    revoked.sort_unstable();
+    let challenge = call(|| client.issue_challenge(&issue_request(2))).unwrap();
+    let response = signed(&challenge, 2, clock.now());
+    let response_file = ws.file("response", &response_artifact(&response));
+    let response_flag: Vec<OsString> = vec!["--response".into(), response_file.into()];
+
+    let run = ws.online("restore", &socket, response_flag.clone());
+    let status = call(|| client.status(&of_operation(&response.operation_id))).unwrap();
+    let printed = restore_output(
+        &challenge,
+        revoked.len(),
+        &revoked[..PAGE],
+        status.recovery_state_revision.unwrap(),
+    );
+    assert_eq!(run.result(), (0, printed.as_str(), ""), "{run:?}");
+    assert!(
+        run.stdout
+            .contains("\nrevoked_credential_ids_complete: no\n")
+    );
+
+    let mut rest: Vec<OsString> = vec!["--reconcile".into(), "restore".into()];
+    rest.extend(response_flag.iter().cloned());
+    let run = ws.online("status", &socket, rest);
+    assert_server_time(&run, &clock);
+    assert_eq!(RestoreVerdict::of(&status), RestoreVerdict::Committed);
+    assert_eq!(revoked.len(), 2 * PAGE + 1);
+    assert_reconciled_restore(&run, &status, &revoked);
+
+    // Without the reconcile: the same list, and no verdict.
+    let run = ws.online("status", &socket, response_flag);
+    assert_server_time(&run, &clock);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stdout.contains(&revoked_lines(&revoked)), "{run:?}");
+    assert!(run.stdout.ends_with(&format!("\n{STATUS_OK}")), "{run:?}");
+    assert!(!run.stdout.contains("verdict:"), "{run:?}");
+
+    let hashes = challenge_hashes(&pool, challenge.operation_id()).await;
+    ws.assert_redacted(
+        &secrets(
+            &response.signature,
+            challenge.message(),
+            &hashes,
+            &[&socket, &server._dir.0, &ws.dir.0],
+        ),
+        &recovery_keys(),
     );
 
     server.stop().await;
