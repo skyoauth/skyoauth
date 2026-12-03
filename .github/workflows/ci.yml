@@ -161,12 +161,13 @@ jobs:
   # or more characters, and the values of the committed *.test-key.json
   # fixtures (the recovery seeds; of a PEM key, its whole text, each base64
   # body line of 8 or more characters, the joined body and the DER bytes as
-  # lower-case hex; the encrypted key's password), each also across line
-  # breaks and adjacent records; plus wall-clock values and control
-  # characters per line. It does not find a credential of another shape (a
-  # 64-digit hex key or seed not in a fixture, a short opaque token without
-  # the Bearer scheme, a password), so a reviewer still reads every golden
-  # transcript. Like docs-check it
+  # hex in either case and as base64url; the encrypted key's password), each
+  # also across line breaks and adjacent records; plus wall-clock values and
+  # control characters per line. It does not find a credential of another
+  # shape (a 64-digit hex key or seed not in a fixture, a short opaque token
+  # without the Bearer scheme, a password), nor a part of a key's DER, such
+  # as its private scalar or seed, in hex or base64, so a reviewer still
+  # reads every golden transcript. Like docs-check it
   # runs for every change, docs-only ones included, so it does not need
   # `changes`. The rendering (Chromium, ffmpeg) is in demo.yml, which
   # `ci-passed` does not need. `npm ci` installs playwright from the
@@ -205,8 +206,8 @@ jobs:
       # The golden transcripts under tests/demo (none yet: the directory
       # holds only .gitkeep) and the sample, against the values of every
       # committed test key (--secret-file: the recovery seeds, the TLS keys'
-      # PEM texts, body lines and DER hex, and the encrypted key's
-      # password). The checker refuses an empty
+      # PEM texts, body lines and DER in hex and base64url, and the encrypted
+      # key's password). The checker refuses an empty
       # file list (exit 2); the sample keeps the list non-empty, and the
       # golden and key counts are printed, so no golden is a visible state,
       # not a vacuous pass. No test key at all fails the step.

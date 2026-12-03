@@ -586,14 +586,22 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
     assert.equal(SMALL.toString('hex').length, 90);
     assert.ok(wrapAt(SHORT_BODY, 7).every((l) => l.length === 7));
     assert.ok(wrapAt(SHORT_BODY, 8).every((l) => l.length === 8));
+    // So the DER's base64url differs from the body.
+    for (const b of [BODY, SMALL.toString('base64'), SHORT_BODY]) assert.match(b, /[+/]/);
   });
 
-  it('registers each body line of 8 characters or more, the joined body and the DER bytes as lower-case hex', () => {
+  it('registers each body line of 8 characters or more, the joined body and the DER bytes as hex in either case and base64url', () => {
     const sorted = (xs) => [...new Set(xs)].sort();
     const whole = (v) => [v, JSON.stringify(v).slice(1, -1)];
-    assert.deepEqual(sorted(secretVariants(PEMS.key)), sorted([...whole(PEMS.key), ...LINES.slice(0, 4), BODY, DER.toString('hex')]));
-    assert.deepEqual(sorted(secretVariants(PEMS.by7)), sorted([...whole(PEMS.by7), SHORT_BODY, SHORT.toString('hex')]));
-    assert.deepEqual(sorted(secretVariants(PEMS.legacy)), sorted([...whole(PEMS.legacy), ...LINES.slice(0, 4), BODY, DER.toString('hex')]));
+    const der = (bytes) => [bytes.toString('hex'), bytes.toString('hex').toUpperCase(), bytes.toString('base64url')];
+    assert.deepEqual(sorted(secretVariants(PEMS.key)), sorted([...whole(PEMS.key), ...LINES.slice(0, 4), BODY, ...der(DER)]));
+    assert.deepEqual(sorted(secretVariants(PEMS.by7)), sorted([...whole(PEMS.by7), SHORT_BODY, ...der(SHORT)]));
+    assert.deepEqual(sorted(secretVariants(PEMS.legacy)), sorted([...whole(PEMS.legacy), ...LINES.slice(0, 4), BODY, ...der(DER)]));
+    // A PEM written into a JSON string escaped twice: literal \n or \r\n.
+    for (const eol of ['\\n', '\\r\\n']) {
+      const v = pemOf('PRIVATE KEY', LINES, eol);
+      assert.deepEqual(sorted(secretVariants(v)), sorted([...whole(v), ...LINES.slice(0, 4), BODY, ...der(DER)]), eol);
+    }
   });
 
   it('refuses a body line in a text field, alone or in an error quote', () => {
@@ -624,8 +632,10 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
     ]);
   });
 
-  it('refuses the DER bytes as lower-case hex', () => {
-    assert.deepEqual(errorsOf(transcript(['output', `der: ${SMALL.toString('hex')}`]), { secrets: secretsOf('small') }), appears('small'));
+  it('refuses the DER bytes as hex in either case and as base64url', () => {
+    for (const form of [SMALL.toString('hex'), SMALL.toString('hex').toUpperCase(), SMALL.toString('base64url')]) {
+      assert.deepEqual(errorsOf(transcript(['output', `der: ${form}`]), { secrets: secretsOf('small') }), appears('small'), form);
+    }
     const hex = DER.toString('hex');
     const errors = errorsOf(transcript(['output', wrapAt(hex, 100).join('\n')]), { secrets: secretsOf('key') });
     assert.ok(errors.some((e) => e.message === 'the value of pem-key.test-key.json private_key in "text" with its line breaks removed'), JSON.stringify(errors));
@@ -646,6 +656,17 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
     assert.deepEqual(errorsOf(transcript(['output', cert[1]]), { secrets }), appears('chain'));
     assert.deepEqual(errorsOf(transcript(['output', SMALL.toString('base64')]), { secrets }), appears('chain'));
     assert.deepEqual(errorsOf(transcript(['output', SMALL.toString('hex')]), { secrets }), appears('chain'));
+    // Blocks collapsed onto one line (as in an environment variable), each
+    // body between blanks: the first END line does not run into the second
+    // block.
+    const certBody = hashBytes('pem-cert', 96).toString('base64');
+    const oneLine = `-----BEGIN CERTIFICATE----- ${certBody} -----END CERTIFICATE----- -----BEGIN PRIVATE KEY----- ${SMALL.toString('base64')} -----END PRIVATE KEY-----`;
+    for (const form of [certBody, SMALL.toString('base64'), SMALL.toString('hex')]) assert.ok(secretVariants(oneLine).includes(form), form);
+    // Each block's joined body and DER are its own, not a run to a later END.
+    const variants = secretVariants(PEMS.chain);
+    for (const bytes of [hashBytes('pem-cert', 96), SMALL]) {
+      for (const form of [bytes.toString('base64'), bytes.toString('hex')]) assert.ok(variants.includes(form), form);
+    }
   });
 
   it('registers the base64 body of an encrypted key, and not the headers of a legacy one', () => {
@@ -661,6 +682,15 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
 
   it('reads a PEM value with CRLF line ends', () => {
     assert.deepEqual(errorsOf(transcript(['output', LINES[0]]), { secrets: secretsOf('crlf') }), appears('crlf'));
+  });
+
+  it('reads a PEM value whose line ends are a literal \\n (escaped twice in the JSON file)', () => {
+    const path = join(TMP, 'pem-escaped.test-key.json');
+    writeFileSync(path, JSON.stringify({ private_key: pemOf('PRIVATE KEY', LINES, '\\n') }));
+    const secrets = secretsFromFile(path);
+    assert.ok(secrets.get('pem-escaped.test-key.json private_key').includes('-----\\n'));
+    assert.deepEqual(errorsOf(transcript(['output', LINES[1]]), { secrets }), appears('escaped'));
+    assert.deepEqual(errorsOf(transcript(['output', `error: ${JSON.stringify(LINES[2])}`]), { secrets }), appears('escaped'));
   });
 
   it('skips the DER hex when the joined body is not base64', () => {
@@ -683,6 +713,41 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
     const path = join(TMP, 'pem-open.test-key.json');
     writeFileSync(path, JSON.stringify({ private_key: open }));
     assert.deepEqual(errorsOf(transcript(['output', LINES[0]]), { secrets: secretsFromFile(path) }), []);
+  });
+
+  // A value is configuration, read whole, so its size is not capped. Each
+  // shape cost seconds at 16 KiB (cubic) before the scan was linear; at 256
+  // KiB a quadratic scan would too. The bound is generous: a linear scan
+  // takes milliseconds.
+  it('reads a pathological value in linear time', () => {
+    const one = `${rec(0, 'output', 'hello')}\n`;
+    const shapes = {
+      'BEGIN repeated on one line': (n) => '-----BEGIN '.repeat(n / 11),
+      'BEGIN X----- repeated on one line': (n) => '-----BEGIN X-----'.repeat(n / 17),
+      'BEGIN then dashes': (n) => `-----BEGIN ${'-'.repeat(n)}`,
+      'BEGINs, then END lines that never close': (n) => `${'-----BEGIN X-----'.repeat(n / 34)}${'-----END X\n'.repeat(n / 22)}`,
+      'BEGIN and an unclosed END alternating': (n) => '-----BEGIN X----------END X '.repeat(n / 28),
+      'BEGIN with a long label': (n) => `-----BEGIN ${'A'.repeat(n)}`,
+      'many small blocks': (n) => `-----BEGIN X-----\nQUJDREVGR0g=\n-----END X-----\n`.repeat(n / 46),
+    };
+    for (const n of [16 * 1024, 256 * 1024]) {
+      for (const [name, make] of Object.entries(shapes)) {
+        const value = make(n);
+        const start = process.hrtime.bigint();
+        secretVariants(value);
+        check(one, { secrets: new Map([['k', value]]) });
+        const ms = Number(process.hrtime.bigint() - start) / 1e6;
+        assert.ok(ms < 2000, `${name}, ${value.length} characters: ${ms.toFixed(0)} ms`);
+      }
+    }
+  });
+
+  it('reads a value of 300000 body lines without running out of stack', () => {
+    const lines = Array.from({ length: 300_000 }, (_, i) => Buffer.from(String(i).padStart(9, '0')).toString('base64'));
+    const value = pemOf('PRIVATE KEY', lines);
+    const variants = secretVariants(value);
+    assert.ok(variants.includes(lines[150_000]) && variants.includes(lines.join('')));
+    assert.deepEqual(errorsOf(transcript(['output', `x ${lines[150_000]} y`]), { secrets: new Map([['k', value]]) }), [{ line: 1, message: 'the value of k appears in the record' }]);
   });
 
   it('the check CLI never prints a PEM value, a body line, the joined body or the DER hex', () => {

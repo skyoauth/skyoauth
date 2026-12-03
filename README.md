@@ -333,11 +333,15 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   base64url runs of 86 characters or more, and the values of the committed
   `*.test-key.json` fixtures: the recovery seeds, of the TLS keys each key's
   whole PEM text, each base64 body line of 8 or more characters, the joined
-  body and the DER bytes as lower-case hex, and the encrypted key's
-  password; and, per line, wall-clock values and control
+  body and the DER bytes as hex in either case and as base64url, and the
+  encrypted key's password; and, per line, wall-clock values and control
   characters. It does not find a credential of another shape (a 64-digit
   hex key or seed that is not a fixture's, a short opaque token without the
-  Bearer scheme, a password), so golden transcripts still need review. The
+  Bearer scheme, a password), nor a part of a key's DER, such as its
+  private scalar or seed, in hex or base64, so golden transcripts still
+  need review. A key's body line can hold public bytes (the public point of
+  a P-256 key, an RSA key's modulus), so a message may call an excerpt of a
+  public certificate or key a private key's value. The
   demo videos themselves are rendered by
   a separate workflow, `.github/workflows/demo.yml` (Chromium and ffmpeg),
   and kept only as run artifacts (`demo-videos-N`, and on a failure the raw
