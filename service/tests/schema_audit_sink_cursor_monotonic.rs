@@ -36,9 +36,11 @@
 //! test migrates into a schema whose quoted name needs `%I` and holds `$$`.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`); each
-//! test creates and drops its own database. The replica-role test needs
-//! `SET` on `session_replication_role`, and the shadowing and privilege
-//! tests `CREATEROLE` (`common/mod.rs`).
+//! test creates and drops its own database. The two tests that run in
+//! replica mode (`replica_mode_keeps_every_rule` and
+//! `the_cursor_row_is_never_deleted_or_truncated`) need `SET` on
+//! `session_replication_role`, and the shadowing and privilege tests
+//! `CREATEROLE` (`common/mod.rs`).
 //!
 //! No test name here may match the scenario pattern
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
