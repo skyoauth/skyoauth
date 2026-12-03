@@ -263,9 +263,9 @@ tests that need a superuser themselves (the last row):
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
-| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `serve_start.rs` and `shutdown.rs` among them, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
+| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `serve_start.rs`, `serve_audit_sink.rs` and `shutdown.rs` among them, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
 | `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
-| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
+| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
 | superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
 ### Audit sink
@@ -273,9 +273,33 @@ tests that need a superuser themselves (the last row):
 The external audit sink is a syslog-over-TLS receiver, set in deployment
 configuration ([audit sink proposal](docs/proposals/audit-sink-forwarder.md)).
 The configuration, its digest, its startup validation and the forwarder
-are implemented (`skyoauth_service::audit_sink`); the forwarder's wiring
-into the server is a later slice, so the server does not read these
-variables yet.
+are implemented (`skyoauth_service::audit_sink`), and the server reads
+these variables after its start checks:
+
+- No variable set: one INFO line (`no audit sink is configured`), and the
+  server serves as before; no event is forwarded.
+- A partial or invalid configuration (below) never stops the server: it
+  starts and serves as usual, forwards nothing, and raises
+  `audit_sink.config_invalid` (error), naming the variable, never its
+  value, at start and then once a minute. The environment does not change
+  while the server runs: correct the configuration and restart.
+- A configuration that parses: the server starts a background task and
+  binds its listener without waiting for it. The task validates the sink
+  (below); a failed validation raises `audit_sink.validate_failed` with
+  its step, forwards nothing and is tried again after a backoff (1 second
+  doubled per failure up to 60, jittered), and never stops the server.
+  Once a validation passes, the task forwards the audit events on the
+  server's runtime pool. No periodic validation follows a pass.
+- The forwarder forwards nothing until the instance security policy row
+  holds this configuration's digest (`audit_sink_config_digest`), which
+  the mirror (S8, not implemented) will write; until then it logs
+  `audit_sink.not_mirrored` once a minute.
+- A stop signal (SIGTERM or Ctrl-C) ends the task with the listener: a
+  validation or a batch in progress is dropped (a batch is sent again
+  later), and the forwarder releases its cursor lease, within 10 seconds,
+  before the server closes its database pool; the server waits at most
+  15 seconds for the task.
+- The sink's status is not part of `/healthz` yet.
 
 | Variable                               | Meaning                                                                                                                                       |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -315,9 +339,13 @@ variables yet.
   name, is ASCII: a U-label (a name with non-ASCII characters) is refused;
   write its A-label (`xn--` form) instead. A trailing dot and an IPv6 zone
   are refused too.
-- A configuration or validation error leaves the sink not configured; it
-  will raise an alert and never stop the service, so emergency disable and
-  standby promotion are never refused.
+- A validation error leaves the sink unvalidated: it raises an alert and
+  never stops the service, so emergency disable and standby promotion are
+  never refused. A configuration error (a partial or invalid
+  configuration) does not stop the start either, as above. Failing the
+  start on either is an option for the user, not chosen here (see the
+  [proposal](docs/proposals/audit-sink-forwarder.md), open questions 4
+  and 5).
 - Validation connects with TLS 1.2 or 1.3, checks the certificate against
   the CA file and the server name, sends no event, and runs the
   `close_notify` exchange: we send our `close_notify` and keep the TCP
@@ -448,7 +476,7 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   `SKYOAUTH_IT_DATABASE_URL`. They are `#[ignore]`d, so jobs without a
   database report them as ignored. The server runs its start checks on a
   database before it binds, so every test that starts it serving
-  (`serve_start.rs`, `shutdown.rs`) is one of them: the aarch64 job and
+  (`serve_start.rs`, `serve_audit_sink.rs`, `shutdown.rs`) is one of them: the aarch64 job and
   local runs without a database no longer start the server serving; they
   run only the server tests that need no database, which end in a refusal.
 - TypeScript: formatting, lint, type check, tests and build on Node 22 and 24;

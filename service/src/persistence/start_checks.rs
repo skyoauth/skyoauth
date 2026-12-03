@@ -319,9 +319,11 @@ pub enum RoleViolation {
     /// [`RoleSubject::CurrentUser`] in the session (`source` is `None`),
     /// for [`RoleSubject::Named`] in a stored setting of the role or of
     /// the database (`source` is the `ALTER` target that resets it, such
-    /// as `ROLE r IN DATABASE d` or `DATABASE d`). Its sessions run with
-    /// the foreign keys and ordinary triggers off without being able to
-    /// set the parameter.
+    /// as `ROLE r IN DATABASE d` or `DATABASE d`). The server requires
+    /// `origin`, which the role cannot set back; `replica` would turn the
+    /// foreign keys and ordinary triggers off (`local` does not, but is
+    /// refused all the same), so the message names the value found and
+    /// the requirement, not an effect.
     ReplicationRoleSetting {
         role: String,
         value: String,
@@ -500,9 +502,9 @@ impl fmt::Display for RoleViolation {
                 source: None,
             } => write!(
                 f,
-                "the session of role {role} runs with session_replication_role = {value}, which \
-                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE \
-                 {role} RESET session_replication_role, or the database's)"
+                "the session of role {role} runs with session_replication_role = {value}; the \
+                 server requires origin: remove the setting that sets it (ALTER ROLE {role} \
+                 RESET session_replication_role, or the database's)"
             ),
             Self::ReplicationRoleSetting {
                 role,
@@ -511,8 +513,8 @@ impl fmt::Display for RoleViolation {
             } => write!(
                 f,
                 "the sessions of role {role} get session_replication_role = {value} from a \
-                 stored setting, which turns off the foreign keys; remove it (ALTER {source} \
-                 RESET session_replication_role)"
+                 stored setting; the server requires origin: remove it (ALTER {source} RESET \
+                 session_replication_role)"
             ),
             Self::CreateOnSchema { role, schema, via } => {
                 write!(f, "role {role} has CREATE on schema {schema}")?;
@@ -1399,6 +1401,43 @@ async fn read_session(conn: &mut PgConnection) -> Result<Session, sqlx::Error> {
     })
 }
 
+/// [`SESSION`], with the schema read through `pg_namespace` in the same
+/// statement, for the read at the end of the check transaction.
+const SESSION_AGAIN: &str = "SELECT n.nspname::text, pg_catalog.quote_ident(n.nspname), \
+    current_user::text, pg_catalog.quote_ident(current_user), \
+    pg_catalog.current_setting('session_replication_role') \
+    FROM (SELECT pg_catalog.current_schema() AS name) AS s \
+    LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = s.name";
+
+/// Reads the session at the end of the check transaction, as
+/// [`read_session`] does, but in a statement that opens `pg_namespace`.
+/// Inside a transaction, PostgreSQL takes in the catalog changes that
+/// other sessions committed (a schema created ahead of the checked one in
+/// the `search_path`, say) only at points such as a statement opening a
+/// relation, never for a statement that only calls `current_schema()`: on
+/// its own, [`SESSION`] returns the schema as of the checks' last catalog
+/// access, and a schema committed after it would pass. Opening
+/// `pg_namespace` takes them in before `current_schema()` is evaluated:
+/// when the statement is parsed, and when a statement already prepared on
+/// the connection runs again (a later check on it), by locking
+/// `pg_namespace`, which takes in nothing if the transaction holds that
+/// lock already. It holds none here: the read after `BEGIN` opens no
+/// relation (were it to open `pg_namespace`, a prepared read at the end
+/// would miss the new schema), and the checks' locks are released when
+/// their savepoint is rolled back. Checked on PostgreSQL 16 by
+/// `the_read_at_the_end_of_the_checks_resolves_the_schema_again`.
+async fn read_session_again(conn: &mut PgConnection) -> Result<Session, sqlx::Error> {
+    let (schema, schema_shown, user, user_shown, replication_role) =
+        sqlx::query_as(SESSION_AGAIN).fetch_one(conn).await?;
+    Ok(Session {
+        schema,
+        schema_shown,
+        user,
+        user_shown,
+        replication_role,
+    })
+}
+
 /// The session a runtime pool's connections must have: set by the first
 /// connection the pool opens, which the start checks then check.
 type PinnedSession = Arc<OnceLock<Session>>;
@@ -1509,7 +1548,10 @@ impl RuntimePool {
     /// that read found, which a refusal names, in a savepoint that is
     /// rolled back; then the session is read again, after a refusal too
     /// (the savepoint keeps the transaction usable after a check that
-    /// failed in the database), and must still be the pinned one, else
+    /// failed in the database), in a statement that opens
+    /// `pg_catalog.pg_namespace`, so that it sees a schema committed after
+    /// the checks' last catalog access, and must still be the pinned one,
+    /// else
     /// [`StartError::SessionMoved`] replaces the checks' result. The whole
     /// check must finish
     /// within the configured acquire timeout ([`StartError::Timeout`]),
@@ -1572,12 +1614,13 @@ fn checked_session(pinned: &OnceLock<Session>, found: Session) -> Result<&Sessio
 /// `pinned`, in one transaction that is rolled back. The session is read
 /// as the transaction begins ([`checked_session`]); its schema is the one
 /// a refusal names. The checks run in a savepoint, rolled back before the
-/// session is read again, so that it is read after a refusal too, one in
-/// the database included, and must still be the pinned one: a session
-/// that changed during the checks
-/// (a schema created ahead of the checked one in the `search_path`, say)
-/// is refused as [`StartError::SessionMoved`], in place of what the checks
-/// found in it.
+/// session is read again ([`read_session_again`], which resolves the
+/// schema anew), so that it is read after a refusal too, one in the
+/// database included, and must still be the pinned one: a session that
+/// changed during the checks or after their last catalog access (a schema
+/// created ahead of the checked one in the `search_path`, say) is refused
+/// as [`StartError::SessionMoved`], in place of what the checks found in
+/// it.
 async fn check_session(
     conn: &mut PgConnection,
     pinned: &OnceLock<Session>,
@@ -1593,7 +1636,9 @@ async fn check_session(
     let mut savepoint = tx.begin().await.map_err(StartError::Database)?;
     let checked = run_checks(&mut savepoint, &schema).await;
     savepoint.rollback().await.map_err(StartError::Database)?;
-    let found = read_session(&mut tx).await.map_err(StartError::Database)?;
+    let found = read_session_again(&mut tx)
+        .await
+        .map_err(StartError::Database)?;
     pin_session(pinned, found).map_err(StartError::SessionMoved)?;
     let report = checked?;
     tx.rollback().await.map_err(StartError::Database)?;
@@ -1967,24 +2012,24 @@ mod tests {
             value: "replica".into(),
             source: None,
         };
-        assert!(
-            session.to_string().starts_with(
-                "the session of role r runs with session_replication_role = replica, which \
-                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE r \
-                 RESET session_replication_role"
-            ),
-            "{session}"
+        assert_eq!(
+            session.to_string(),
+            "the session of role r runs with session_replication_role = replica; the server \
+             requires origin: remove the setting that sets it (ALTER ROLE r RESET \
+             session_replication_role, or the database's)"
         );
+        // `local` is named as found, with nothing said of what it turns off
+        // (it leaves the foreign keys on).
         let stored = RoleViolation::ReplicationRoleSetting {
             role: "r".into(),
             value: "local".into(),
             source: Some("DATABASE d".into()),
         };
-        assert!(
-            stored
-                .to_string()
-                .ends_with("; remove it (ALTER DATABASE d RESET session_replication_role)"),
-            "{stored}"
+        assert_eq!(
+            stored.to_string(),
+            "the sessions of role r get session_replication_role = local from a stored \
+             setting; the server requires origin: remove it (ALTER DATABASE d RESET \
+             session_replication_role)"
         );
         let database = RoleViolation::CreateOnDatabase {
             role: "r".into(),
@@ -2147,6 +2192,80 @@ mod tests {
                 found: Some("other".into()),
             })
         );
+    }
+
+    /// The read at the end of the check transaction resolves the schema
+    /// again: a schema created ahead of the checked one by another session
+    /// after the checks' last catalog access (here a read of
+    /// `pg_namespace` in the checks' savepoint, rolled back) is the one it
+    /// finds, and the session is refused as moved. Needs only `CREATEDB`.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_read_at_the_end_of_the_checks_resolves_the_schema_again() {
+        use std::str::FromStr;
+
+        use sqlx::{AssertSqlSafe, postgres::PgConnectOptions};
+
+        let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty())
+            .expect("SKYOAUTH_IT_DATABASE_URL must be set to run this database test");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let name = format!("skyoauth_test_{}_end_read_{nanos}", std::process::id());
+        let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+        // The name is digits, letters and underscores.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        let options = PgConnectOptions::from_str(&admin_url)
+            .unwrap()
+            .database(&name);
+        let mut checked =
+            PgConnection::connect_with(&options.clone().options([("search_path", "ahead,public")]))
+                .await
+                .unwrap();
+        let mut other = PgConnection::connect_with(&options).await.unwrap();
+
+        // Once before, so that the read at the end runs as a statement
+        // prepared on this connection already, as in a later check on it.
+        read_session_again(&mut checked).await.unwrap();
+        let pinned = OnceLock::new();
+        let mut tx = checked.begin().await.unwrap();
+        let found = read_session(&mut tx).await.unwrap();
+        assert_eq!(found.schema.as_deref(), Some("public"));
+        checked_session(&pinned, found).unwrap();
+        let mut savepoint = tx.begin().await.unwrap();
+        sqlx::query("SELECT count(*) FROM pg_catalog.pg_namespace")
+            .execute(&mut *savepoint)
+            .await
+            .unwrap();
+        savepoint.rollback().await.unwrap();
+        sqlx::raw_sql("CREATE SCHEMA ahead")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let found = read_session_again(&mut tx).await.unwrap();
+        assert_eq!(
+            pin_session(&pinned, found),
+            Err(SessionMoved::Schema {
+                expected: Some("public".into()),
+                found: Some("ahead".into()),
+            })
+        );
+        tx.rollback().await.unwrap();
+        checked.close().await.unwrap();
+        other.close().await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        admin.close().await.unwrap();
     }
 
     #[test]

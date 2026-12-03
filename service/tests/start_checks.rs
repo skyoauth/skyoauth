@@ -2087,8 +2087,8 @@ async fn a_stored_replica_setting_for_every_role_in_the_database_is_refused() {
     assert_eq!(
         found[0].to_string(),
         format!(
-            "the session of role {login} runs with session_replication_role = {value}, which \
-             turns off the foreign keys; remove the setting that sets it (ALTER ROLE {login} \
+            "the session of role {login} runs with session_replication_role = {value}; the \
+             server requires origin: remove the setting that sets it (ALTER ROLE {login} \
              RESET session_replication_role, or the database's)"
         )
     );
@@ -2106,7 +2106,7 @@ async fn a_stored_replica_setting_for_every_role_in_the_database_is_refused() {
         found[0].to_string(),
         format!(
             "the sessions of role {rt} get session_replication_role = {value} from a stored \
-             setting, which turns off the foreign keys; remove it (ALTER DATABASE {database} \
+             setting; the server requires origin: remove it (ALTER DATABASE {database} \
              RESET session_replication_role)"
         )
     );
@@ -2210,7 +2210,7 @@ async fn a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name()
         found[0].to_string(),
         format!(
             "the sessions of role {rt} get session_replication_role = {value} from a stored \
-             setting, which turns off the foreign keys; remove it (ALTER ROLE ALL RESET \
+             setting; the server requires origin: remove it (ALTER ROLE ALL RESET \
              session_replication_role)"
         )
     );

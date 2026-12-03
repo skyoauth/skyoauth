@@ -216,6 +216,26 @@ impl fmt::Display for SinkConfigError {
 
 impl std::error::Error for SinkConfigError {}
 
+impl SinkConfigError {
+    /// The variable the error is about, for an alert's `variable` field:
+    /// the name, never its value. A client key that cannot be parsed or
+    /// does not match the client certificate names [`CLIENT_KEY_FILE_VAR`].
+    pub fn variable(&self) -> &'static str {
+        match self {
+            Self::Missing(var)
+            | Self::Unreadable(var)
+            | Self::EmptyFile(var)
+            | Self::TooLarge(var)
+            | Self::InvalidPem(var)
+            | Self::NoCertificate(var)
+            | Self::InvalidCertificate(var) => var,
+            Self::InvalidEndpoint => ENDPOINT_VAR,
+            Self::InvalidServerName => SERVER_NAME_VAR,
+            Self::InvalidClientKey | Self::ClientKeyMismatch => CLIENT_KEY_FILE_VAR,
+        }
+    }
+}
+
 impl SinkConfig {
     /// Reads the configuration from the process environment and the files
     /// it names. `Ok(None)` means no sink is configured.

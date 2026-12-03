@@ -23,15 +23,20 @@ use sqlx::AssertSqlSafe;
 
 use crate::common::TestDb;
 
-/// The server binary with none of the database variables of the test
-/// environment, on an ephemeral port, logging at INFO without colour.
-/// `url`, when given, is its `SKYOAUTH_DATABASE_URL`.
+/// The server binary with none of the database or audit sink variables of
+/// the test environment, on an ephemeral port, logging at INFO without
+/// colour. `url`, when given, is its `SKYOAUTH_DATABASE_URL`.
 pub fn server_command(url: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
         .env_remove("SKYOAUTH_DATABASE_URL")
         .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
         .env_remove("SKYOAUTH_DATABASE_RUNTIME_ROLE")
+        .env_remove("SKYOAUTH_AUDIT_SINK_ENDPOINT")
+        .env_remove("SKYOAUTH_AUDIT_SINK_CA_FILE")
+        .env_remove("SKYOAUTH_AUDIT_SINK_SERVER_NAME")
+        .env_remove("SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE")
+        .env_remove("SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE")
         // As in `cli.rs`: the child dials the URL's own host.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")
@@ -55,10 +60,12 @@ impl Server {
         Self(command.spawn().unwrap())
     }
 
+    #[allow(dead_code, reason = "not every test binary uses the spawned server")]
     pub fn id(&self) -> u32 {
         self.0.id()
     }
 
+    #[allow(dead_code, reason = "not every test binary uses the spawned server")]
     pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
         self.0.wait()
     }
@@ -113,6 +120,10 @@ impl Drop for Server {
 /// # Panics
 ///
 /// When the server exits before it logs `listening`.
+#[allow(
+    dead_code,
+    reason = "not every test binary reads to the listening line"
+)]
 pub fn spawn_until_listening(mut command: Command) -> (Server, String) {
     let mut server = Server(command.stdout(Stdio::piped()).spawn().unwrap());
     let mut stdout = BufReader::new(server.0.stdout.take().unwrap());

@@ -18,17 +18,25 @@
 //! I/O, and forwards nothing until S8's mirror writes the policy row's
 //! `audit_sink_config_digest` (see its module docs).
 //!
-//! Not here yet: the wiring into the server (D6c) and the sink-change
-//! handover (D6d, pending a ruling). Nothing in the crate calls this module
-//! yet; [`Forwarder::run_once`] is the test entry point.
+//! The server starts a [`SinkTask`] (D6c) after its start checks when a
+//! sink is configured: it validates the sink off the startup critical path
+//! and then runs the forwarder on the runtime pool until the server's stop
+//! signal. Not here yet: the sink-change handover (D6d, pending a ruling).
+//! [`Forwarder::run_once`] is the test entry point.
 //!
 //! # Not configured is not fatal
 //!
 //! No sink variable at all means no sink is configured, which is not an
-//! error here. A [`SinkConfigError`] or a failed [`validate()`] leaves the
-//! sink not configured: the caller raises an alert and the service still
-//! starts, so emergency disable and standby promotion are never refused
-//! (IR-053; A19).
+//! error here: the server logs it and serves. A failed [`validate()`]
+//! leaves the sink unvalidated: the [`SinkTask`] raises an alert, forwards
+//! nothing and validates again with backoff, and the service still serves,
+//! so emergency disable and standby promotion are never refused (IR-053;
+//! A19). A [`SinkConfigError`] (a partial or invalid configuration) never
+//! stops the service either ("Parsing never stops the service"): the
+//! server starts a [`SinkTask::config_error`] task, which forwards
+//! nothing, reports the error in its [`SinkStatus`] and raises
+//! `audit_sink.config_invalid`, naming the variable, at start and every 60
+//! seconds; the server serves.
 //!
 //! # Redaction
 //!
@@ -43,6 +51,7 @@ mod config;
 mod cursor;
 mod forward;
 mod frame;
+mod task;
 mod validate;
 
 pub use config::{
@@ -51,6 +60,7 @@ pub use config::{
 };
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;
+pub use task::SinkTask;
 pub use validate::{StepKind, ValidateError, validate};
 
 #[cfg(test)]

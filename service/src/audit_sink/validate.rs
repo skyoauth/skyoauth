@@ -157,16 +157,17 @@ pub async fn validate(config: &SinkConfig) -> Result<SystemTime, ValidateError> 
     validate_with(config, Arc::clone(config.client_config()), deadlines).await
 }
 
-/// The deadlines of [`validate()`]; tests shorten them.
+/// The deadlines of [`validate()`]; tests shorten them, and the forwarder
+/// passes its own.
 #[derive(Clone, Copy)]
-struct Deadlines {
-    connect: Duration,
-    close: Duration,
+pub(super) struct Deadlines {
+    pub(super) connect: Duration,
+    pub(super) close: Duration,
 }
 
 /// [`validate()`] with the TLS client configuration (tests fix its clock) and
 /// the deadlines passed in.
-async fn validate_with(
+pub(super) async fn validate_with(
     config: &SinkConfig,
     client_config: Arc<ClientConfig>,
     deadlines: Deadlines,
@@ -877,8 +878,11 @@ mod tests {
     async fn a_name_mismatch_reveals_no_name_of_the_certificate() {
         let fixture = Fixture::load();
         let sentinel = fixture.sentinel();
-        let capture = Capture::start();
+        // Every target: a dependency's line (rustls's, say) must not
+        // carry the certificate's names either.
+        let capture = Capture::all_targets();
         tracing::trace!("capture check");
+        tracing::trace!(target: "rustls::capture", "dependency capture check");
 
         let acceptor = Acceptor::start(&fixture, "server_sentinel", None, Behaviour::Clean).await;
         let config = config(
@@ -893,6 +897,10 @@ mod tests {
 
         let logs = capture.logs();
         assert!(logs.contains("capture check"), "the capture works");
+        assert!(
+            logs.contains("dependency capture check"),
+            "the capture takes every target"
+        );
         for output in [
             error.to_string(),
             format!("{error:?}"),

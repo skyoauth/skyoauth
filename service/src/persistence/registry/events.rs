@@ -787,6 +787,38 @@ pub(crate) async fn read_events_after(
     Ok(events)
 }
 
+/// The first of up to `limit` events with a `sequence` above `after` and at
+/// most `bound` (the page [`read_events_after`] would read) whose text and
+/// hash columns hold more than `max_bytes` bytes together, measured in SQL
+/// with `octet_length`, which reads a stored value's size without fetching
+/// or decompressing it. The forwarder reads only the events before it, so
+/// a huge row is never fetched whole (`crate::audit_sink`; D6 proposal,
+/// "D6c as implemented"). Every one of those bytes appears at least once
+/// in the event's frame, so such a row's frame exceeds `max_bytes` too.
+pub(crate) async fn first_oversized_event(
+    connection: &mut PgConnection,
+    after: i64,
+    bound: i64,
+    limit: i64,
+    max_bytes: i64,
+) -> Result<Option<i64>, RegistryError> {
+    Ok(sqlx::query_scalar(FIRST_OVERSIZED)
+        .bind(after)
+        .bind(bound)
+        .bind(limit)
+        .bind(max_bytes)
+        .fetch_one(&mut *connection)
+        .await?)
+}
+
+/// [`first_oversized_event`]'s query: the page of `READ_EVENTS`, sized.
+const FIRST_OVERSIZED: &str = "SELECT min(sequence) FROM ( \
+     SELECT sequence, octet_length(id) + coalesce(octet_length(tenant_id), 0) \
+         + coalesce(octet_length(prev_hash), 0) + octet_length(actor) \
+         + octet_length(action) + octet_length(object_id) + octet_length(outcome) AS size \
+     FROM audit_event WHERE sequence > $1 AND sequence <= $2 ORDER BY sequence LIMIT $3 \
+     ) page WHERE size > $4";
+
 /// Why [`verify_audit_chain`] found the chain broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainBreak {

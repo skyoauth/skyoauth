@@ -494,7 +494,7 @@ pub use events::{
 };
 pub(crate) use events::{append_audit_event, push_string};
 // The audit sink forwarder's read (D6b).
-pub(crate) use events::read_events_after;
+pub(crate) use events::{first_oversized_event, read_events_after};
 pub use grant::{
     get_principal_binding, get_service_grant, get_service_identity, list_principal_bindings,
     list_service_grants, list_service_identities,

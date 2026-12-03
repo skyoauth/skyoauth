@@ -970,7 +970,17 @@ refusal of the checks too, and must still be the pinned one, else
 reads it at connect time, before the checks, so only this read catches a
 change during them, such as a schema created ahead of the checked one in
 the `search_path`, which the role check would otherwise report as a
-schema missing the grants file's tables). The hook sets nothing: through
+schema missing the grants file's tables). That read resolves the schema
+anew: it reads `current_schema()` through a join with
+`pg_catalog.pg_namespace` in the same statement, because inside a
+transaction a statement that only calls `current_schema()` takes in no
+catalog change other sessions committed, and would return the schema as
+of the checks' last catalog access (checked on PostgreSQL 16, below).
+Opening `pg_namespace` takes them in, when the statement is parsed, and
+when it runs again prepared by locking `pg_namespace`, which takes in
+nothing if the transaction holds that lock already; it holds none then,
+since the read after `BEGIN` opens no relation and the checks' locks go
+with their savepoint. The hook sets nothing: through
 a pooler in transaction mode, which R7 allows for the runtime
 URL, a session-level `SET search_path` would apply to whichever server
 connection ran it and could leak to the pooler's other clients, while the
@@ -1068,13 +1078,21 @@ locked, is refused by the read after `BEGIN` before any check waits on
 it; a `replica` setting pinned by the first connection, reset and that
 connection terminated, is refused on a new `origin` connection with the
 pinned value; a check that fails in the database with the session
-unchanged keeps its own error). No test covers a session that moves
-during checks that then pass: the schema it moves to would need every
-table and grant of the grants file for the role check to pass, so the
-read at the end is tested only after a refusal. Unit tests
+unchanged keeps its own error; and a session that moves during checks
+that then pass: a second schema, migrated and granted under another
+name, renamed after the login while the schema check waits on the lock,
+is refused with `SessionMoved` by the read at the end, and a new start
+on that schema passes, so the refusal is the move, not the checks; added
+with the audit sink's D6c). Unit tests
 of the helper that builds a login's URL cover a base URL whose query
 carries `user` and `password`, and one without a host (a socket
-directory in `?host=`). Each test creates a
+directory in `?host=`). A database unit test in `start_checks.rs`
+(`the_read_at_the_end_of_the_checks_resolves_the_schema_again`) covers
+the read at the end on its own: a schema created ahead of the pinned one
+by another session after a read of `pg_namespace` in a rolled-back
+savepoint, with the read's statement already prepared on the connection,
+is the schema it finds; with `current_schema()` alone it finds the old
+one. Each test creates a
 runtime role of its own database, as the last residual risk above
 requires. The server tests of `cli.rs` and `shutdown.rs` were adapted:
 the R7 WARN test now runs the server without a database, with a
