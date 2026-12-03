@@ -55,9 +55,10 @@ async fn databases_of(pool: &PgPool, role: &str) -> BTreeSet<String> {
 }
 
 /// The roles whose privileges a database holds in the schema, as ACL
-/// grantees of its tables and columns, `PUBLIC` and the current user left
-/// out. Table and column ACLs are read independently: a table whose every
-/// column has an ACL of its own still shows its table ACL.
+/// grantees of the schema itself, its tables and its columns; `PUBLIC`, the
+/// current user and the schema's owner are left out. The ACLs are read
+/// independently: a table whose every column has an ACL of its own still
+/// shows its table ACL.
 async fn grantees(pool: &PgPool) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT g.rolname::text
@@ -71,7 +72,13 @@ async fn grantees(pool: &PgPool) -> BTreeSet<String> {
          JOIN pg_attribute t ON t.attrelid = c.oid AND t.attnum > 0, aclexplode(t.attacl) a
          JOIN pg_roles g ON g.oid = a.grantee
          WHERE c.relnamespace = to_regnamespace(quote_ident(current_schema()))
-           AND g.rolname <> current_user",
+           AND g.rolname <> current_user
+         UNION
+         SELECT g.rolname::text
+         FROM pg_namespace n, aclexplode(n.nspacl) a
+         JOIN pg_roles g ON g.oid = a.grantee
+         WHERE n.oid = to_regnamespace(quote_ident(current_schema()))
+           AND g.oid <> n.nspowner AND g.rolname <> current_user",
     )
     .fetch_all(pool)
     .await
@@ -80,17 +87,24 @@ async fn grantees(pool: &PgPool) -> BTreeSet<String> {
 }
 
 /// `grantees` sees a table-level grantee of a table whose every column has
-/// an ACL of its own, and a column-level grantee of the same table.
+/// an ACL of its own, a column-level grantee of the same table, and a role
+/// that holds only `USAGE` on the schema.
 #[tokio::test]
-async fn the_grantees_scan_reads_table_and_column_acls_independently() {
+async fn the_grantees_scan_reads_schema_table_and_column_acls_independently() {
     let mut db = TestDb::create().await;
     let pool = db.pool().await;
     let (table_role, table_pool) = db.create_login_role(&[], 1).await;
     let (column_role, column_pool) = db.create_login_role(&[], 1).await;
+    let (schema_role, schema_pool) = db.create_login_role(&[], 1).await;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     for statement in [
         "CREATE TABLE grantee_probe (a int, b int)".to_string(),
         format!("GRANT SELECT ON grantee_probe TO {table_role}"),
         format!("GRANT UPDATE (a, b) ON grantee_probe TO {column_role}"),
+        format!("GRANT USAGE ON SCHEMA {schema} TO {schema_role}"),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
             .execute(&pool)
@@ -99,9 +113,9 @@ async fn the_grantees_scan_reads_table_and_column_acls_independently() {
     }
     assert_eq!(
         grantees(&pool).await,
-        BTreeSet::from([table_role, column_role])
+        BTreeSet::from([table_role, column_role, schema_role])
     );
-    db.drop([pool, table_pool, column_pool]).await;
+    db.drop([pool, table_pool, column_pool, schema_pool]).await;
 }
 
 /// Two sibling copies of the template each get their own runtime role,
