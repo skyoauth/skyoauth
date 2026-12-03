@@ -1679,17 +1679,31 @@ async fn sequence_privileges_and_ownership_are_refused() {
     // The grants step revokes the runtime role's own.
     apply_runtime_privileges(&pool, rt).await.unwrap();
 
+    // Each privilege alone through a membership without INHERIT, which the
+    // grants step cannot revoke.
     let member = non_inheriting_member(&mut db, &pool, rt).await;
-    run(
-        &pool,
-        &format!("GRANT UPDATE ON SEQUENCE check_sequence TO {member}"),
-    )
-    .await;
-    assert_eq!(violations(&pool, rt).await, [on_sequence(&["UPDATE"])]);
-    assert_eq!(
-        refused(apply_runtime_privileges(&pool, rt).await),
-        [on_sequence(&["UPDATE"])]
-    );
+    for privilege in ["USAGE", "SELECT", "UPDATE"] {
+        run(
+            &pool,
+            &format!("GRANT {privilege} ON SEQUENCE check_sequence TO {member}"),
+        )
+        .await;
+        assert_eq!(
+            violations(&pool, rt).await,
+            [on_sequence(&[privilege])],
+            "{privilege} through {member}"
+        );
+        assert_eq!(
+            refused(apply_runtime_privileges(&pool, rt).await),
+            [on_sequence(&[privilege])],
+            "{privilege} through {member}"
+        );
+        run(
+            &pool,
+            &format!("REVOKE {privilege} ON SEQUENCE check_sequence FROM {member}"),
+        )
+        .await;
+    }
     run(&pool, &format!("REVOKE {member} FROM {rt}")).await;
     check(&pool, RoleSubject::Named(rt)).await.unwrap();
 
@@ -1748,17 +1762,17 @@ async fn create_on_the_schema_through_a_membership_is_refused() {
     db.drop([pool]).await;
 }
 
-/// A role the runtime role is a member of that holds `CONNECT`, `TEMPORARY`
-/// or `CREATE` on another database (that database's ACL), a privilege on a
-/// table there (`pg_shdepend`), or owns that database, is refused, naming
-/// the member role and that database; the grants step is refused too.
+/// A role the runtime role is a member of without `INHERIT` that holds
+/// `CONNECT`, `TEMPORARY` or `CREATE` on another database (that database's
+/// ACL), a privilege on a table there (`pg_shdepend`), or owns another
+/// database, is refused, naming the member role and that database; the
+/// grants step is refused too.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn privileges_in_another_database_through_a_membership_are_refused() {
     let (mut db, pool, runtime_role) = granted().await;
     let rt = runtime_role.as_str();
-    let member = db.create_role("NOLOGIN").await;
-    run(&pool, &format!("GRANT {member} TO {rt}")).await;
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
     let other_db = TestDb::create().await;
     let other_pool = other_db.pool().await;
     let other_name = database_name(&other_pool).await;
@@ -1879,9 +1893,9 @@ async fn column_level_public_grants_are_refused() {
 /// is shown to be an error on this server, and the checks by name and as a
 /// login, which evaluate the comparison for every table, pass. From 17 on
 /// (that half runs only on PostgreSQL 17 or later, as CI's 17.12) a
-/// `MAINTAIN` held through a membership without `INHERIT` is refused; the
-/// direct and `PUBLIC` grants are
-/// `the_role_check_refuses_maintain_from_postgresql_17_on`.
+/// `MAINTAIN` held through a membership without `INHERIT` is refused, by the
+/// role check and by the grants step, which cannot revoke it; the direct and
+/// `PUBLIC` grants are `the_role_check_refuses_maintain_from_postgresql_17_on`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn maintain_is_asked_only_from_postgresql_17_on() {
@@ -1908,10 +1922,10 @@ async fn maintain_is_asked_only_from_postgresql_17_on() {
     // PostgreSQL 17 or later only.
     let member = non_inheriting_member(&mut db, &pool, rt).await;
     run(&pool, &format!("GRANT MAINTAIN ON audit_event TO {member}")).await;
-    assert_eq!(
-        violations(&pool, rt).await,
-        [extra(rt, "MAINTAIN", "audit_event", &[])]
-    );
+    let expected = [extra(rt, "MAINTAIN", "audit_event", &[])];
+    assert_eq!(violations(&pool, rt).await, expected);
+    // The grants step does not revoke the member's grant: it is refused.
+    assert_eq!(refused(apply_runtime_privileges(&pool, rt).await), expected);
     db.drop([pool]).await;
 }
 
@@ -1979,30 +1993,61 @@ async fn a_stored_replica_setting_for_every_role_in_the_database_is_refused() {
     db.drop([pool, login_pool]).await;
 }
 
+/// The `session_replication_role` entries stored for every role in every
+/// database (`pg_db_role_setting` with neither role nor database), as
+/// `session_replication_role=<value>`, sorted: the key compared exactly
+/// (PostgreSQL stores a parameter's canonical name), not with `LIKE`, whose
+/// `_` matches any character.
+const STORED_FOR_EVERY_ROLE_EVERYWHERE: &str = "\
+    SELECT coalesce(array_agg(c.cfg ORDER BY c.cfg), '{}'::text[]) \
+    FROM pg_catalog.pg_db_role_setting AS rs, unnest(rs.setconfig) AS c(cfg) \
+    WHERE rs.setrole = 0 AND rs.setdatabase = 0 \
+      AND split_part(c.cfg, '=', 1) = 'session_replication_role'";
+
 /// A stored setting for every role in every database (`ALTER ROLE ALL SET`,
 /// `pg_db_role_setting` with neither role nor database) is refused by name,
 /// the message naming `ALTER ROLE ALL RESET`. That setting is cluster-wide:
 /// committed, it would put every new session of every concurrently running
 /// test in replica mode. It is therefore made in a transaction that is
 /// never committed, and the check runs inside it (in a savepoint), where
-/// the uncommitted row is visible; no other session ever sees it, and a
-/// failed test's transaction ends with its connection. The session-value
-/// refusal of `RoleSubject::CurrentUser`, which needs a committed setting
-/// and a new session, is the same row for every source and is tested with
-/// the role and database forms above. Storing a setting for all databases
-/// needs a superuser.
+/// the uncommitted row is visible. Another session's view of the stored
+/// entry is read before the transaction, while it is open and after it,
+/// and must not change: absent, or an `origin` the cluster stores itself,
+/// stays as it was. A failed test's transaction ends with its connection.
+/// A cluster that already stores another value there runs every session in
+/// replica mode and refuses every grants step; the test fails first, naming
+/// the setting. The session-value refusal of `RoleSubject::CurrentUser`,
+/// which needs a committed setting and a new session, is the same row for
+/// every source and is tested with the role and database forms above.
+/// Storing a setting for all databases needs a superuser.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name() {
-    let (db, pool, runtime_role) = granted().await;
+    let (db, pool, runtime_role) = migrated_with_runtime_role().await;
     if !superuser_or_notice(&pool, "an ALTER ROLE ALL SET setting").await {
         db.drop([pool]).await;
         return;
     }
     let rt = runtime_role.as_str();
-    let stored_for_all = "SELECT EXISTS (SELECT FROM pg_catalog.pg_db_role_setting AS rs, \
-        unnest(rs.setconfig) AS c(cfg) WHERE rs.setrole = 0 AND rs.setdatabase = 0 \
-          AND c.cfg LIKE 'session_replication_role=%')";
+    let stored = || async {
+        sqlx::query_scalar::<_, Vec<String>>(STORED_FOR_EVERY_ROLE_EVERYWHERE)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+    assert!(
+        before
+            .iter()
+            .all(|cfg| cfg.eq_ignore_ascii_case("session_replication_role=origin")),
+        "this cluster stores {before:?} for every role in every database: every session \
+         runs in replica mode and every grants step is refused; remove it (ALTER ROLE ALL \
+         RESET session_replication_role) before running the database tests"
+    );
+    assert_eq!(
+        apply_runtime_privileges(&pool, rt).await.unwrap(),
+        RoleReport::default()
+    );
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("ALTER ROLE ALL SET session_replication_role = replica")
         .execute(&mut *tx)
@@ -2012,13 +2057,13 @@ async fn a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name()
         Err(RoleCheckError::Violations(violations)) => violations,
         other => panic!("{rt} must be refused: {other:?}"),
     };
-    // Not committed: another session sees no such setting.
-    let seen_elsewhere: bool = sqlx::query_scalar(stored_for_all)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    // Not committed: another session sees what was stored before.
+    let during = stored().await;
     tx.rollback().await.unwrap();
-    assert!(!seen_elsewhere);
+    assert_eq!(
+        during, before,
+        "another session saw the uncommitted setting"
+    );
     assert_eq!(
         found,
         [RoleViolation::ReplicationRoleSetting {
@@ -2034,11 +2079,11 @@ async fn a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name()
         "{}",
         found[0]
     );
-    let stored: bool = sqlx::query_scalar(stored_for_all)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(!stored);
+    assert_eq!(
+        stored().await,
+        before,
+        "the setting outlived its transaction"
+    );
     check(&pool, RoleSubject::Named(rt)).await.unwrap();
     db.drop([pool]).await;
 }

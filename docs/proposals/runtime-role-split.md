@@ -796,12 +796,13 @@ also run through `apply_runtime_privileges`, which is refused.
   (reported in table order), and `INSERT` on `principal`.
 - `sequence_privileges_and_ownership_are_refused`: a sequence the table
   owner creates, with `USAGE`, `SELECT` and `UPDATE` each alone, to the
-  runtime role and to `PUBLIC`, and through a membership; and the sequence
-  given to the runtime role (`OwnsObjects` and the owner's privileges).
+  runtime role and to `PUBLIC`, and each alone through a membership, where
+  the grants step is refused too; and the sequence given to the runtime
+  role (`OwnsObjects` and the owner's privileges).
 - `create_on_the_schema_through_a_membership_is_refused` (`via` names the
   member).
-- `privileges_in_another_database_through_a_membership_are_refused`:
-  `CONNECT`, `TEMPORARY` and `CREATE` on another database (its ACL), a
+- `privileges_in_another_database_through_a_membership_are_refused`
+  (through `non_inheriting_member`): `CONNECT`, `TEMPORARY` and `CREATE` on another database (its ACL), a
   table privilege there (`pg_shdepend`), and ownership of a database whose
   ACL was never set (`datdba` only: `ALTER DATABASE … OWNER` on a database
   with an ACL writes the new owner into it, which hid the ownership route
@@ -811,7 +812,8 @@ also run through `apply_runtime_privileges`, which is refused.
 - `maintain_is_asked_only_from_postgresql_17_on`: before 17 it shows that
   `has_table_privilege(…, 'MAINTAIN')` is an error (`22023`) and that both
   checks pass, so the check never evaluates it; from 17 on (CI's 17.12
-  only; not run locally) a `MAINTAIN` through a membership is refused.
+  only; not run locally) a `MAINTAIN` through a membership is refused, by
+  the check and by the grants step.
 - `a_stored_replica_setting_for_every_role_in_the_database_is_refused`:
   `ALTER ROLE ALL IN DATABASE <test database> SET` (the same
   `pg_db_role_setting` row as `ALTER DATABASE … SET`, scoped to the test's
@@ -821,20 +823,26 @@ also run through `apply_runtime_privileges`, which is refused.
   (a superuser test): the bare `ALTER ROLE ALL SET` is cluster-wide, and
   committed it would put every new session of every concurrent test in
   replica mode, so it is made in a transaction that is never committed,
-  and `check_role` (`Named`) runs inside it, where the row is visible; a
-  second session checks it sees nothing. Its `CurrentUser` refusal, which
-  needs a committed setting and a new session, is the session-value row
-  the other stored-setting tests cover; it is not run in a shared cluster.
+  and `check_role` (`Named`) runs inside it, where the row is visible.
+  A second session reads the cluster-wide `session_replication_role`
+  entries before, during and after it, and they must be equal: a cluster
+  that already stores `origin` passes, and one that already stores another
+  value fails before the test changes anything, with a message naming the
+  `RESET` (every grants step is refused on it). Its `CurrentUser` refusal,
+  which needs a committed setting and a new session, is the session-value
+  row the other stored-setting tests cover; it is not run in a shared
+  cluster. The preset cases were run only in a throwaway cluster.
 - R13, `the_grants_step_leaves_no_runtime_role_setting_on_its_connection`:
-  on a pool of one connection (the backend is compared), the setting is
-  null or empty after a committed, a refused and a failed (`P0001`)
-  grants step. `apply_runtime_privileges` sets it with
-  `set_config(…, true)`, transaction-local, so the test passes; with
-  `false` it fails.
+  on a pool of one connection (the backend is compared) whose session
+  value of the setting is first set to `prior`, the value is still `prior`
+  after a committed, a refused and a failed (`P0001`) grants step.
+  `apply_runtime_privileges` sets it with `set_config(…, true)`,
+  transaction-local, so the test passes; with `false`, or with the
+  session value reset or emptied around the step, it fails.
 
 *Mutants*, each applied alone to `start_checks.rs`, `runtime_privileges.rs`
 or the grants file and run against the lib unit tests and both files (as a
-superuser, PostgreSQL 16.15): of 32, 31 fail a test. Killed only by the
+superuser, PostgreSQL 16.15): of 34, 33 fail a test. Killed only by the
 new tests: `TRUNCATE`, `TRIGGER` or `REFERENCES` dropped from the
 table-level comparison or from the `PUBLIC` table grants (the
 `REFERENCES` one also by the unit pin of the `MAINTAIN` list),
@@ -846,7 +854,8 @@ privilege accepted from any role in _R_, missing `UPDATE` columns ignored,
 sequences never asked, narrowed to `USAGE`, or not counted as owned,
 ownership of another database dropped, the `UPDATE` and `REFERENCES`
 column `PUBLIC` grants ignored, the bare `ROLE ALL` setting ignored or
-mislabelled, and R13's `set_config(…, false)`. Controls, already killed by
+mislabelled, and R13's `set_config(…, false)`, a `RESET` of the setting
+after the commit and an empty session value set before the transaction. Controls, already killed by
 PR 3's tests too: a missing `INSERT` ignored, the other database's ACL
 route dropped, the session value ignored, and `MAINTAIN` always asked
 (every check fails on 16). The one survivor, as expected on 16:
