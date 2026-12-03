@@ -327,9 +327,16 @@ const ADDR_VAR: &str = "SKYOAUTH_ADDR";
 
 /// The addresses `SKYOAUTH_ADDR` names (default `127.0.0.1:8080`), resolved
 /// as the listener's bind resolves them, so an address that does not parse
-/// refuses the start before the server connects.
+/// refuses the start before the server connects. A value that is not UTF-8
+/// is refused too, never replaced by the default nor read lossily, and the
+/// error does not repeat it.
 async fn listen_addr() -> Result<Vec<SocketAddr>, String> {
-    let addr = std::env::var(ADDR_VAR).unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let addr = match std::env::var_os(ADDR_VAR) {
+        None => "127.0.0.1:8080".to_owned(),
+        Some(addr) => addr
+            .into_string()
+            .map_err(|_| format!("{ADDR_VAR} is not UTF-8"))?,
+    };
     let invalid = |reason: &dyn std::fmt::Display| {
         format!("{ADDR_VAR} is not an address to listen on: {reason}")
     };

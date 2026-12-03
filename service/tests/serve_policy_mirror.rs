@@ -245,6 +245,42 @@ async fn an_invalid_listen_address_refuses_the_start_before_it_connects() {
     runtime.drop().await;
 }
 
+/// A `SKYOAUTH_ADDR` that is not UTF-8 is refused, not replaced by the
+/// default address nor read lossily: the start exits 1 before it connects,
+/// naming the variable and not its value, and the row and the audit history
+/// are as they were although the configuration differs from the row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_listen_address_that_is_not_utf8_refuses_the_start_before_it_connects() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    let before = (row(&runtime.pool).await, history(&runtime.pool).await);
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env(
+            "SKYOAUTH_ADDR",
+            OsStr::from_bytes(b"127.0.0.1:0\xffvalue-5c1d"),
+        )
+        .env("SKYOAUTH_SINGLE_ACTOR_MODE", "true");
+    let (code, text) = run_to_exit(command);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("SKYOAUTH_ADDR is not UTF-8"), "{text}");
+    assert!(!text.contains("value-5c1d"), "{text}");
+    assert!(!text.contains("127.0.0.1:0"), "{text}");
+    assert!(!text.contains("connecting"), "{text}");
+    assert!(!text.contains("listening"), "{text}");
+    assert!(!text.contains("instance security policy row"), "{text}");
+    assert_eq!(
+        (row(&runtime.pool).await, history(&runtime.pool).await),
+        before
+    );
+    runtime.drop().await;
+}
+
 /// A mirror that cannot take the policy row's lock within its bound (here
 /// a transaction of this test holds the row `FOR UPDATE`, and the acquire
 /// timeout, which bounds each of the mirror's statements, is one second)

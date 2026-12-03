@@ -128,16 +128,21 @@ requires revision 1 on insert and exactly +1 on every update. The
   `instance_id` and any column added later unless it is named as mirrored.
   The function diffs the old and new rows as `jsonb`, as
   `skyoauth_reject_immutable_change(…)` does, so no such column can slip
-  through unversioned, with two exceptions. In `to_jsonb` a SQL `NULL` and
-  a JSON `null` serialise alike, so for a `jsonb` column that allows
-  `NULL`, a change between the two is not seen; and `to_jsonb` normalises
-  a `json` value, so for a `json` column, `NOT NULL` or not, a change of
-  key order, duplicate keys or white space only is not seen. So
-  `instance_security_policy` has no `json` column, and a `jsonb` column on
-  it must be `NOT NULL` or named as mirrored; the foundation catalog test
-  (`service/tests/schema_foundation.rs`) checks that the table has neither
-  a `json` column nor a nullable `jsonb` one, resolving a domain to its
-  base type through any number of domains. An
+  through unversioned, within the known limits of that diff. In `to_jsonb`
+  a SQL `NULL` and a JSON `null` serialise alike, so a change between the
+  two in a `jsonb` value that can be `NULL` is not seen; `to_jsonb`
+  normalises a `json` value, so a change of key order, duplicate keys or
+  white space only in a `json` value, `NOT NULL` or not, is not seen; and
+  both hold inside an array or a composite value too. So the rule for
+  `instance_security_policy` refuses `json` columns, nullable `jsonb`
+  columns (a `jsonb` column must be `NOT NULL` or named as mirrored) and
+  any array or composite containing either, a domain counting as its base
+  type. The foundation catalog test (`service/tests/schema_foundation.rs`)
+  checks that the table has neither a `json` column nor a nullable `jsonb`
+  one, resolving a domain to its base type through any number of domains;
+  it does not look inside arrays or composites, a known gap. The diff also
+  compares numbers by value, so a `numeric` change of scale only (`1.0` to
+  `1.00`) is not seen; the table has no `numeric` column. An
   argument that names no column is a plain `P0001` error on the first
   insert or update. An insert must be at revision 1. An update:
 

@@ -2780,6 +2780,54 @@ mod tests {
         assert_eq!(status.consecutive_failures, 0);
     }
 
+    /// A stop signal while `run` writes a kept result again (a retry: one
+    /// write of it failed already) ends `run` at once, well before the
+    /// write's own bound, and no write follows. The database here accepts
+    /// connections and never answers, so the retry's write waits for the
+    /// pool's acquire timeout (60 seconds), and the forwarder's backoff is
+    /// as long; only the release at shutdown is bounded short.
+    #[tokio::test]
+    async fn a_stop_during_a_retried_record_write_ends_run_at_once() {
+        let fixture = Fixture::load();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!(
+                "postgres://skyoauth@{}/unused",
+                silent.local_addr().unwrap()
+            ))
+            .unwrap();
+        let settings = Settings {
+            backoff_min: Duration::from_secs(60),
+            release: Duration::from_millis(200),
+            ..quick()
+        };
+        let mut forwarder = forwarder(&pool, &fixture, "127.0.0.1:9".parse().unwrap(), settings)
+            .recording(MirroredDigest::Changed);
+        forwarder.kept = Some(Kept {
+            validation: Validation::Passed(SystemTime::now()),
+            failures: 1,
+            due: Instant::now(),
+        });
+        let faults = forwarder.record_faults.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(forwarder.run(async {
+            let _ = stopped.await;
+        }));
+        until(|| async { faults.attempts() == 1 }).await;
+        sleep(Duration::from_millis(200)).await;
+        assert!(!run.is_finished());
+        stop.send(()).unwrap();
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("run returns at once")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(faults.attempts(), 1);
+        drop(silent);
+    }
+
     /// A task that does not end within the bound is aborted, with an
     /// alert: here its stop signal never comes while it validates a sink
     /// that refuses every connection.

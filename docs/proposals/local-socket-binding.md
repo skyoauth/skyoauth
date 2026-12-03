@@ -16,8 +16,11 @@ what unblocks the served form of M1a-5 (:69, :244). Labels: **(pick)** a
 choice made here that a source does not fix; **(inferred)** a reading of
 the sources that no text states; **(not verified)** a claim not checked by
 running anything. Line numbers refer to `main` at `7a582cb`; a line marked
-**#261** refers to the unmerged S8 writer PR, read at its head
-`ea34b9e`, and no claim here depends on it unless so marked.
+**#261** refers to the S8 writer PR, read at its head `ea34b9e` before it
+merged, and no claim here depends on it unless so marked. #261 has since
+merged (`8663ed7`): the `RandomIds` entry of section 1 and the order in
+`serve()` of section 3 are corrected to `main` at `8663ed7`, and their
+line numbers refer to it.
 
 ## Who decided what
 
@@ -35,7 +38,7 @@ running anything. Line numbers refer to `main` at `7a582cb`; a line marked
   splits" (tasks :1030: `operator/` must not depend on
   `skyoauth-service`); D1 IDs (tasks :1022: the production generator
   `RandomIds`, of which it says "no served write path constructs it yet",
-  true on `main`; section 1 says what #261 changes); the bootstrap
+  no longer true on `main` since #261; section 1 says what is); the bootstrap
   reconcile, lead rulings F4 and (b) of the
   [status proposal](local-read-operation.md#rulings), which the Q7 slice
   amends (section 6); and rulings 4, 5, 7 and 8 of the
@@ -128,17 +131,18 @@ running anything. Line numbers refer to `main` at `7a582cb`; a line marked
 - **No setting** for the socket path; `main.rs` reads only the database
   variables, `SKYOAUTH_ADDR` (:195) and the audit sink's (:160).
 - **No default** for `--socket` (`args.rs`:771, :101; ruling 5).
-- **No served construction** of `RandomIds` on `main`
-  (`service/src/ids.rs`:265-289; its module docs, :54-55: "It has no
-  production caller yet"; tasks :1022), nor of `SystemClock` for the
-  transport (`service/src/operation/mod.rs`:446 exists). **#261:**
-  `serve()` constructs `RandomIds` for the mirror's audit event IDs (its
-  `main.rs`:180) and the sink forwarder one for each validation record
-  (its `audit_sink/forward.rs`:542); the mirror's new `instance_id` is a
-  UUIDv7 drawn from `getrandom` directly (its
-  `persistence/registry/bootstrap.rs`:427-435, `new_instance_id`), not from
-  `RandomIds`; #261 rewrites the `ids.rs` sentence but leaves tasks :1022
-  as it is.
+- **No served construction for the transport** of `RandomIds` or of
+  `SystemClock` (`service/src/operation/mod.rs`:446 exists). On `main`,
+  since #261 (S8, merged), the start's writes are the only served
+  constructions of `RandomIds` (`service/src/ids.rs`:275-286): `serve()`
+  constructs one for the mirror's audit event IDs (`main.rs`:199), and the
+  sink forwarder one for each validation record it writes
+  (`audit_sink/forward.rs`:639). The mirror's new `instance_id` is a
+  UUIDv7 drawn from `getrandom` directly
+  (`persistence/registry/bootstrap.rs`:427-435, `new_instance_id`), not
+  from `RandomIds`. The `ids.rs` module docs say so (:54-63, "Its one
+  production caller is the server's start"); tasks :1022 still says "no
+  served write path constructs it yet".
 - **`status` reads no policy row:** its `instance_id` is the recovery
   state's, `null` before bootstrap (`mod.rs`:302; `READ_STATUS`,
   `service/src/persistence/registry/recovery.rs`:700-737). Once S8 creates
@@ -243,15 +247,20 @@ variable; no subcommand is added.
 
 ### Order in `serve()` (Q1, as amended by the lead)
 
-Today: signal handlers (`main.rs`:109), the runtime URL, the pool and the
-start checks (:118-147), then the sink configuration and task (:160-184),
-then the HTTP listener, bound and served in one function (:186,
-:194-201). The S8 policy mirror is not in `serve()` on `main`; **#261**
-puts it after the checks and before the sink task (its `main.rs`:165-212),
-and binds the HTTP listener after it (its `main.rs`:250, :304-308).
+Today (`main` at `8663ed7`, with #261's S8 mirror): signal handlers
+(`main.rs`:130); the runtime URL, `SKYOAUTH_SINGLE_ACTOR_MODE` and
+`SKYOAUTH_ADDR`, read and resolved before any connection (:139-142); the
+pool and the start checks (:143-171); the HTTP listener, bound but not yet
+served (:173-183: "Bound before the mirror, served only after it: a start
+that cannot listen writes nothing to the policy row"), so an address in
+use refuses the start before the mirror writes; the sink configuration,
+read once, and the policy mirror, committed (:184-231); the sink task
+(:232-267); then `axum::serve` on the bound listener (`listen`, :269-271).
 
 Decided order: every listener is bound before anything is served, and
 nothing is served before the checks, the mirror and the sink task's start.
+Slice 1 adds steps 2, 4 and 8 to today's order and changes the failure
+path of step 5; the rest is unchanged.
 
 1. signal handlers (unchanged);
 2. **read and validate `SKYOAUTH_LOCAL_SOCKET`** (section 2), before
@@ -266,33 +275,30 @@ nothing is served before the checks, the mirror and the sink task's start.
    `select!` on the stop signal as the checks (a stop while binding: drop
    the listener, which removes the socket, close the pool, exit 0); a
    refusal closes the pool and exits 1;
-5. **(S8, #261)** the policy mirror, committed; a refusal or a stop drops
-   the bound listener, which removes the socket, before the pool closes;
-6. the sink task (unchanged);
-7. **bind the HTTP listener** (`TcpListener::bind`, split out of `listen`);
-   a failure drops the stop sender (the sink task stops) and the bound
-   local listener (which removes the socket), waits for the sink task,
-   closes the pool and exits 1;
+5. bind the HTTP listener, not yet served (`TcpListener::bind`, as
+   today); a failure now also drops the bound local listener (which
+   removes the socket) before the pool closes and the start exits 1; no
+   sink task has started yet;
+6. the policy mirror, committed (S8, as today); a refusal or a stop drops
+   both bound listeners, which removes the socket, before the pool
+   closes;
+7. the sink task (unchanged);
 8. **spawn `LocalListener::serve`** on the stop signal;
-9. `axum::serve` on the listener bound at step 7.
+9. `axum::serve` on the listener bound at step 5 (unchanged).
 
 So the transport never serves before the checks or the mirror, and a
-socket refusal (`InUse`, an unsafe directory) stops the start before the
-mirror writes the row or its audit event: the reason the socket is bound
-before the mirror. The start's rule that a refusal exits 1 "before the
-listener is bound" (`main.rs`:88-90) then holds for every refusal up to
-step 6, and its text becomes "before anything is served". Whichever of
-#261 and slice 1 lands second puts the mirror at step 5.
-
-**Follow-up on #261's code, not in this slice:** the same
-bind-before-mirror order for the HTTP listener (step 7 moved to just
-after step 4), so that an address in use also refuses before the mirror
-writes. Until that follow-up lands, it refuses after.
+socket refusal (`InUse`, an unsafe directory) or an HTTP address that
+cannot be listened on stops the start before the mirror writes the row
+or its audit event: the reason both are bound before the mirror. The
+start's rule that a refusal exits 1 "before the listener is bound"
+(`main.rs`:95-97) then holds for every refusal up to step 6, and its text
+becomes "before anything is served".
 
 A request sent while the socket is bound but not served (steps 4 to 8;
-the mirror is bounded by twice the acquire timeout in #261, 20 seconds by
-default) waits in the listen queue and is served at step 8; the client's
-total wait (100 seconds by default) alone bounds its wait for the first
+the mirror is bounded by twice the acquire timeout, `main.rs`:196-206, 20
+seconds by default) waits in the listen queue and is served at step 8;
+the client's total wait (100 seconds by default) alone bounds its wait
+for the first
 byte (`operator/src/local/exchange.rs`:59-68), so it outlasts that bound
 (inferred). A start refused or stopped in that window drops the listener
 and the queued connection with it: for a write, the client sees an
@@ -451,16 +457,17 @@ Consequences, all intended:
   default (`README.md`:74); the acquire counts against the deadline
   (:379-383).
 - **Clock and IDs:** `SystemClock` (`operation/mod.rs`:446) and
-  `RandomIds::new()` (`ids.rs`:276-283), each in an `Arc`. On `main` this
-  is the first served construction of `RandomIds`; after #261 it is the
-  third (section 1).
+  `RandomIds::new()` (`ids.rs`:276-283), each in an `Arc`. On `main`,
+  since #261, it is the third served construction of `RandomIds`
+  (section 1).
 - **App state:** none. `app()` takes no state (`main.rs`:185) and stays
   unaware of the socket; the transport needs nothing from the HTTP side.
 
 What `main.rs` wires, in all: the variable's reader (a small function, in
 `local_transport` next to `MAX_SOCKET_PATH_BYTES` or in a
 `local_transport::config` module, pick), the directory check, the bind in
-the `select!`, the HTTP bind split from its serve, the spawned `serve`,
+the `select!`, the local listener dropped when the HTTP bind (already
+split from its serve on `main` since #261) fails, the spawned `serve`,
 the fanned-out stop signal, the watch on the local task's early end, the
 wait before `pool.close()`, the `cfg(not(unix))` refusal, and `USAGE`.
 
@@ -713,7 +720,7 @@ on a migrated database with a runtime login, `#[ignore]`d without
   not `auth_unavailable`, so the pool closes only after the local task
   ended;
 - **HTTP bind failure:** `SKYOAUTH_ADDR` on an address the test holds:
-  exit 1, the stop sender dropped and the socket listener stopped, the
+  exit 1 before the mirror writes, the bound socket listener dropped, the
   path holding nothing (the lock file stays), within the stop bound;
 - **stale socket:** a socket file of the test's UID with no listener is
   replaced at start;
@@ -848,9 +855,6 @@ slice: tokio's `sync` and `net` are on, and `RandomIds` and
   pod-access question.
 - **Fail-closed start:** a misplaced directory stops every replica at
   deploy time (intended, Q2), and development runs need the variable.
-- **The bind-before-mirror gap for HTTP:** until the follow-up on #261's
-  code, an address in use refuses the start after the mirror has written
-  (section 3).
 - **The 10-second grace** cuts a restore whose commit is in flight at
   shutdown; the client sees an unknown outcome and reconciles (designed,
   `mod.rs`:421-426).
@@ -864,8 +868,8 @@ For the lead unless marked. Q1 to Q7 are decided (2026-12-03).
    variable validated before `open_runtime`; the socket bound, not
    served, before the mirror; the HTTP listener bound before anything is
    served; the socket served after the mirror and the sink task start,
-   then `axum::serve`. The same reordering for the HTTP listener on
-   #261's code is a follow-up.
+   then `axum::serve`. #261, merged, already binds the HTTP listener
+   before the mirror (section 3, "Order in `serve()`").
 2. **Q2. Bind failure.** Decided by the lead: refuse the start (exit 1,
    before anything is served), with no variable to turn the socket off;
    on a platform without the transport, refuse too; a socket directory
@@ -939,7 +943,7 @@ it):
   binding path"); M1a-5's "Needs" (:69) and its "Unblocked by" (:244);
   "What is demoable now" (:233).
 - `docs/skyoauth-tasks.md` §13, D1 (:1022: "no served write path
-  constructs it yet", stale once #261 or slice 1 lands); no T13 box is
+  constructs it yet", stale on `main` since #261); no T13 box is
   ticked by this slice.
 - `docs/testing/conformance-layout.md`: A32's bootstrap row (:219), whose
   "deployment-local bootstrap command and its Unix socket" gains a served
@@ -959,8 +963,9 @@ it):
   the grants file reads so; no test was found that runs them that way.
 - That `/run` is root's with mode 0755 in the service's eventual image:
   no image exists in the repository.
-- #261's lines: read on its branch at `ea34b9e`, unmerged; they may move
-  before it merges.
+- #261's lines: read on its branch at `ea34b9e`, before it merged; those
+  of the `RandomIds` entry of section 1 and of the order in `serve()` of
+  section 3 were checked again on `main` at `8663ed7`, the others were not.
 - That a request queued while the socket is bound but not served
   outlasts the mirror within the client's default total wait: from the
   bounds, not tried.
