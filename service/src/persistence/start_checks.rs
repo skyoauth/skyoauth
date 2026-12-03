@@ -1255,10 +1255,10 @@ impl fmt::Display for SessionMoved {
             ),
             Self::ReplicationRole { found } => write!(
                 f,
-                "a database connection runs with session_replication_role = {found}, which \
-                 turns off the foreign keys; remove the setting that sets it (ALTER ROLE … \
-                 RESET session_replication_role, or the database's or the server's), then \
-                 restart the server"
+                "a database connection runs with session_replication_role = {found}; the \
+                 server requires origin: remove the setting that sets it (ALTER ROLE … RESET \
+                 session_replication_role, or the database's or the server's), then restart \
+                 the server"
             ),
         }
     }
@@ -2081,12 +2081,23 @@ mod tests {
                 found: "replica".into()
             }
         );
-        assert!(
-            moved
-                .to_string()
-                .starts_with("a database connection runs with session_replication_role = replica,"),
-            "{moved}"
+        assert_eq!(
+            moved.to_string(),
+            "a database connection runs with session_replication_role = replica; the server \
+             requires origin: remove the setting that sets it (ALTER ROLE … RESET \
+             session_replication_role, or the database's or the server's), then restart the \
+             server"
         );
+        // `local` is named as found, with nothing said of what it turns off.
+        let local = pin_session(&pinned, session(Some("public"), "login", "local")).unwrap_err();
+        assert!(
+            local.to_string().starts_with(
+                "a database connection runs with session_replication_role = local; the server \
+                 requires origin:"
+            ),
+            "{local}"
+        );
+        assert!(!local.to_string().contains("foreign keys"), "{local}");
         assert_eq!(pinned.get(), Some(&public));
 
         // Only the unquoted names are compared: the same schema and role
