@@ -1,0 +1,1125 @@
+//! The audit sink's deployment configuration and its digest.
+
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::Path,
+    sync::Arc,
+};
+
+use sha2::{Digest as _, Sha256};
+use tokio_rustls::rustls::{
+    self, ClientConfig, RootCertStore,
+    pki_types::{
+        CertificateDer, DnsName, PrivateKeyDer, ServerName,
+        pem::{PemObject, SectionKind},
+    },
+};
+
+use crate::persistence::registry::push_string;
+
+/// Environment variable holding the sink's endpoint, `host:port`: a DNS
+/// name, an IPv4 literal or a bracketed IPv6 literal (`[::1]:6514`), and a
+/// port from 1 to 65535.
+pub const ENDPOINT_VAR: &str = "SKYOAUTH_AUDIT_SINK_ENDPOINT";
+/// Environment variable holding the path of a PEM file with the CA
+/// certificates that sign the sink's certificate: the only trust anchors.
+pub const CA_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CA_FILE";
+/// Environment variable holding the name the sink's certificate must
+/// carry: a DNS name or an IP literal. Defaults to the endpoint's host (an
+/// IP literal then needs an IP subjectAltName).
+pub const SERVER_NAME_VAR: &str = "SKYOAUTH_AUDIT_SINK_SERVER_NAME";
+/// Environment variable holding the path of a PEM file with the client
+/// certificate chain, leaf first, for mutual TLS. Set with
+/// [`CLIENT_KEY_FILE_VAR`] or not at all.
+pub const CLIENT_CERT_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE";
+/// Environment variable holding the path of a PEM file with the client
+/// certificate's private key, for mutual TLS. Set with
+/// [`CLIENT_CERT_FILE_VAR`] or not at all.
+pub const CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE";
+
+/// The domain separator of [`SinkConfig::digest`], followed by one 0x00
+/// byte.
+const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
+
+/// A host or server name, in the form the digest writes it. No `Debug`:
+/// it would print the name.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Name {
+    /// A DNS name, lower-cased, with no trailing dot.
+    Dns(String),
+    /// An IP literal.
+    Ip(IpAddr),
+}
+
+impl Name {
+    /// The name as the certificate check takes it.
+    fn server_name(&self) -> ServerName<'static> {
+        match self {
+            // `parse_name` validated it.
+            Self::Dns(name) => ServerName::DnsName(
+                DnsName::try_from(name.as_str())
+                    .expect("a validated DNS name")
+                    .to_owned(),
+            ),
+            Self::Ip(ip) => ServerName::IpAddress((*ip).into()),
+        }
+    }
+
+    /// The canonical text: the lower-cased DNS name, or the IP literal in
+    /// Rust's canonical form (RFC 5952 for IPv6), without brackets.
+    fn text(&self) -> String {
+        match self {
+            Self::Dns(name) => name.clone(),
+            Self::Ip(ip) => ip.to_string(),
+        }
+    }
+}
+
+/// The audit sink's validated deployment configuration.
+///
+/// Read by [`SinkConfig::from_lookup`] (or [`SinkConfig::from_env`]), which
+/// reads the CA file and the optional client certificate and key files once
+/// and builds the TLS client configuration: the CA file's certificates are
+/// the only trust anchors, with `rustls`'s default protocol versions (TLS
+/// 1.2 and 1.3) and the `ring` provider.
+///
+/// `Debug` shows the number of CA certificates and whether a client
+/// certificate is configured, never the endpoint, a name, a path or key
+/// material. The private key is held only inside the TLS client
+/// configuration; its buffer is not wiped (that would need `zeroize` as a
+/// direct dependency; a residual for M1a).
+pub struct SinkConfig {
+    host: Name,
+    port: u16,
+    server_name: Name,
+    /// The CA certificates, as the sorted, de-duplicated lowercase hex
+    /// SHA-256 of each certificate's DER.
+    ca_sha256: Vec<String>,
+    /// The client certificate chain, as the lowercase hex SHA-256 of each
+    /// certificate's DER in file order, when mutual TLS is configured.
+    client_cert_sha256: Option<Vec<String>>,
+    client_config: Arc<ClientConfig>,
+}
+
+/// An audit sink configuration error. Messages name the variable, never
+/// its value or anything read from a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkConfigError {
+    /// The named variable is unset or empty while another audit sink
+    /// variable is set: a partial configuration. The endpoint and the CA
+    /// file go together, the server name and the client files need the
+    /// endpoint, and the client certificate and key files go together.
+    Missing(&'static str),
+    /// [`ENDPOINT_VAR`] is not `host:port` with a DNS name, an IPv4 literal
+    /// or a bracketed IPv6 literal and a port from 1 to 65535.
+    InvalidEndpoint,
+    /// [`SERVER_NAME_VAR`] is not a DNS name or an IP literal.
+    InvalidServerName,
+    /// The file the named variable points to cannot be read.
+    Unreadable(&'static str),
+    /// The file the named variable points to is empty.
+    EmptyFile(&'static str),
+    /// The file the named variable points to is not valid PEM, or holds a
+    /// section of the wrong kind: the certificate files hold only
+    /// `CERTIFICATE` sections, the key file exactly one private key.
+    InvalidPem(&'static str),
+    /// The certificate file the named variable points to holds no
+    /// certificate.
+    NoCertificate(&'static str),
+    /// A certificate in the file the named variable points to cannot be
+    /// parsed.
+    InvalidCertificate(&'static str),
+    /// The private key in [`CLIENT_KEY_FILE_VAR`]'s file is of an
+    /// unsupported kind or cannot be parsed.
+    InvalidClientKey,
+    /// The private key in [`CLIENT_KEY_FILE_VAR`]'s file does not match the
+    /// first certificate of [`CLIENT_CERT_FILE_VAR`]'s file.
+    ClientKeyMismatch,
+}
+
+impl fmt::Display for SinkConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(var) => write!(
+                f,
+                "{var} is not set, but other audit sink variables are; the endpoint \
+                 and the CA file go together, the server name and the client files \
+                 need the endpoint, and the client certificate and key files go \
+                 together"
+            ),
+            Self::InvalidEndpoint => write!(
+                f,
+                "{ENDPOINT_VAR} must be host:port, with a DNS name, an IPv4 address \
+                 or a bracketed IPv6 address ([::1]:6514) and a port from 1 to 65535"
+            ),
+            Self::InvalidServerName => {
+                write!(f, "{SERVER_NAME_VAR} must be a DNS name or an IP address")
+            }
+            Self::Unreadable(var) => write!(f, "the file named by {var} cannot be read"),
+            Self::EmptyFile(var) => write!(f, "the file named by {var} is empty"),
+            Self::InvalidPem(var) => write!(
+                f,
+                "the file named by {var} is not valid PEM or holds a section of the \
+                 wrong kind (certificate files hold only CERTIFICATE sections, the \
+                 key file exactly one private key)"
+            ),
+            Self::NoCertificate(var) => {
+                write!(f, "the file named by {var} holds no certificate")
+            }
+            Self::InvalidCertificate(var) => write!(
+                f,
+                "the file named by {var} holds a certificate that cannot be parsed"
+            ),
+            Self::InvalidClientKey => write!(
+                f,
+                "the file named by {CLIENT_KEY_FILE_VAR} holds a private key of an \
+                 unsupported kind or one that cannot be parsed"
+            ),
+            Self::ClientKeyMismatch => write!(
+                f,
+                "the private key named by {CLIENT_KEY_FILE_VAR} does not match the \
+                 first certificate named by {CLIENT_CERT_FILE_VAR}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SinkConfigError {}
+
+impl SinkConfig {
+    /// Reads the configuration from the process environment and the files
+    /// it names. `Ok(None)` means no sink is configured.
+    pub fn from_env() -> Result<Option<Self>, SinkConfigError> {
+        Self::from_lookup(|var| std::env::var(var).ok())
+    }
+
+    /// Reads the configuration through `lookup`, which maps a variable name
+    /// to its value; an empty value counts as unset. The files it names are
+    /// read from the file system, once each.
+    ///
+    /// `Ok(None)` means no audit sink variable is set: no sink is
+    /// configured, which is not an error here. A partial configuration is
+    /// an error ([`SinkConfigError::Missing`]), and so is an unreadable,
+    /// empty or unparsable file. There is no plaintext fallback.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, SinkConfigError> {
+        Self::from_lookup_with_files(lookup, |path| std::fs::read(path).ok())
+    }
+
+    /// [`SinkConfig::from_lookup`] with the file reader passed in; `None`
+    /// from `read` means the file cannot be read.
+    pub(super) fn from_lookup_with_files(
+        lookup: impl Fn(&str) -> Option<String>,
+        read: impl Fn(&Path) -> Option<Vec<u8>>,
+    ) -> Result<Option<Self>, SinkConfigError> {
+        let get = |var| lookup(var).filter(|value: &String| !value.is_empty());
+        let endpoint = get(ENDPOINT_VAR);
+        let ca_file = get(CA_FILE_VAR);
+        let server_name = get(SERVER_NAME_VAR);
+        let client_cert_file = get(CLIENT_CERT_FILE_VAR);
+        let client_key_file = get(CLIENT_KEY_FILE_VAR);
+
+        let Some(endpoint) = endpoint else {
+            return match ca_file.is_some()
+                || server_name.is_some()
+                || client_cert_file.is_some()
+                || client_key_file.is_some()
+            {
+                true => Err(SinkConfigError::Missing(ENDPOINT_VAR)),
+                false => Ok(None),
+            };
+        };
+        let ca_file = ca_file.ok_or(SinkConfigError::Missing(CA_FILE_VAR))?;
+        let client_files = match (client_cert_file, client_key_file) {
+            (Some(cert), Some(key)) => Some((cert, key)),
+            (None, None) => None,
+            (Some(_), None) => return Err(SinkConfigError::Missing(CLIENT_KEY_FILE_VAR)),
+            (None, Some(_)) => return Err(SinkConfigError::Missing(CLIENT_CERT_FILE_VAR)),
+        };
+
+        let (host, port) = parse_endpoint(&endpoint).ok_or(SinkConfigError::InvalidEndpoint)?;
+        let server_name = match server_name {
+            Some(name) => parse_name(&name).ok_or(SinkConfigError::InvalidServerName)?,
+            None => host.clone(),
+        };
+
+        let read_file = |var: &'static str, path: &str| {
+            let bytes = read(Path::new(path)).ok_or(SinkConfigError::Unreadable(var))?;
+            match bytes.is_empty() {
+                true => Err(SinkConfigError::EmptyFile(var)),
+                false => Ok(bytes),
+            }
+        };
+
+        let ca_certificates = certificates(CA_FILE_VAR, &read_file(CA_FILE_VAR, &ca_file)?)?;
+        let mut roots = RootCertStore::empty();
+        for certificate in &ca_certificates {
+            roots
+                .add(certificate.clone())
+                .map_err(|_| SinkConfigError::InvalidCertificate(CA_FILE_VAR))?;
+        }
+        let mut ca_sha256: Vec<String> = ca_certificates.iter().map(|c| sha256_hex(c)).collect();
+        ca_sha256.sort();
+        ca_sha256.dedup();
+
+        let builder =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("the ring provider supports the default protocol versions")
+                .with_root_certificates(roots);
+
+        let (client_config, client_cert_sha256) = match client_files {
+            None => (builder.with_no_client_auth(), None),
+            Some((cert_file, key_file)) => {
+                let chain = certificates(
+                    CLIENT_CERT_FILE_VAR,
+                    &read_file(CLIENT_CERT_FILE_VAR, &cert_file)?,
+                )?;
+                let key = private_key(&read_file(CLIENT_KEY_FILE_VAR, &key_file)?)?;
+                let hashes = chain.iter().map(|c| sha256_hex(c)).collect();
+                let config =
+                    builder
+                        .with_client_auth_cert(chain, key)
+                        .map_err(|error| match error {
+                            rustls::Error::InconsistentKeys(_) => {
+                                SinkConfigError::ClientKeyMismatch
+                            }
+                            rustls::Error::InvalidCertificate(_) => {
+                                SinkConfigError::InvalidCertificate(CLIENT_CERT_FILE_VAR)
+                            }
+                            _ => SinkConfigError::InvalidClientKey,
+                        })?;
+                (config, Some(hashes))
+            }
+        };
+
+        Ok(Some(Self {
+            host,
+            port,
+            server_name,
+            ca_sha256,
+            client_cert_sha256,
+            client_config: Arc::new(client_config),
+        }))
+    }
+
+    /// The configuration digest: SHA-256 over `skyoauth.audit-sink.v1`, one
+    /// 0x00 byte and the RFC 8785 (JCS) JSON of `{endpoint, server_name,
+    /// ca_sha256, client_cert_sha256}`, where
+    ///
+    /// - `endpoint` is `host:port`, the host lower-cased and an IPv6
+    ///   literal in canonical text, in brackets;
+    /// - `server_name` is the effective server name (the endpoint's host
+    ///   when [`SERVER_NAME_VAR`] is unset), an IP literal without brackets;
+    /// - `ca_sha256` is the sorted, de-duplicated lowercase hex SHA-256 of
+    ///   each CA certificate's DER;
+    /// - `client_cert_sha256` is the lowercase hex SHA-256 of each
+    ///   certificate of the client chain in file order, or `null`.
+    ///
+    /// Pure: no network. The file paths and the private key are not in it;
+    /// a rotated CA or client certificate changes it.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(DIGEST_DOMAIN);
+        hasher.update([0]);
+        hasher.update(self.canonical_json().as_bytes());
+        hasher.finalize().into()
+    }
+
+    /// The JCS JSON the digest covers. The member names are ASCII, so their
+    /// fixed order is JCS's sort order.
+    fn canonical_json(&self) -> String {
+        let push_list = |out: &mut String, list: &[String]| {
+            out.push('[');
+            for (index, item) in list.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                push_string(out, item);
+            }
+            out.push(']');
+        };
+        let mut out = String::from("{\"ca_sha256\":");
+        push_list(&mut out, &self.ca_sha256);
+        out.push_str(",\"client_cert_sha256\":");
+        match &self.client_cert_sha256 {
+            Some(list) => push_list(&mut out, list),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"endpoint\":");
+        push_string(&mut out, &self.endpoint_text());
+        out.push_str(",\"server_name\":");
+        push_string(&mut out, &self.server_name.text());
+        out.push('}');
+        out
+    }
+
+    /// `host:port`, an IPv6 host in brackets.
+    fn endpoint_text(&self) -> String {
+        match &self.host {
+            Name::Ip(IpAddr::V6(ip)) => format!("[{ip}]:{}", self.port),
+            host => format!("{}:{}", host.text(), self.port),
+        }
+    }
+
+    /// The endpoint's host: a DNS name to resolve, or an IP literal.
+    pub(super) fn host(&self) -> &Name {
+        &self.host
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The name the sink's certificate must carry.
+    pub(super) fn server_name(&self) -> ServerName<'static> {
+        self.server_name.server_name()
+    }
+
+    pub(super) fn client_config(&self) -> &Arc<ClientConfig> {
+        &self.client_config
+    }
+}
+
+impl fmt::Debug for SinkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SinkConfig")
+            .field("ca_certificates", &self.ca_sha256.len())
+            .field("client_auth", &self.client_cert_sha256.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parses `host:port`: a DNS name, an IPv4 literal or a bracketed IPv6
+/// literal, and a port from 1 to 65535.
+fn parse_endpoint(endpoint: &str) -> Option<(Name, u16)> {
+    let (host, port) = match endpoint.strip_prefix('[') {
+        Some(rest) => {
+            let (ip, port) = rest.split_once("]:")?;
+            (Name::Ip(IpAddr::V6(ip.parse::<Ipv6Addr>().ok()?)), port)
+        }
+        None => {
+            let (host, port) = endpoint.rsplit_once(':')?;
+            if host.contains(':') {
+                return None;
+            }
+            (parse_name(host)?, port)
+        }
+    };
+    Some((host, parse_port(port)?))
+}
+
+/// A port from 1 to 65535, in decimal digits only.
+fn parse_port(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+/// Parses a DNS name (lower-cased; no trailing dot) or an IP literal (an
+/// IPv6 literal without brackets).
+fn parse_name(name: &str) -> Option<Name> {
+    if let Ok(ip) = name.parse::<Ipv4Addr>() {
+        return Some(Name::Ip(IpAddr::V4(ip)));
+    }
+    if let Ok(ip) = name.parse::<Ipv6Addr>() {
+        return Some(Name::Ip(IpAddr::V6(ip)));
+    }
+    if name.ends_with('.') {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    DnsName::try_from(lower.as_str()).ok()?;
+    Some(Name::Dns(lower))
+}
+
+/// The certificates of a PEM file that holds only `CERTIFICATE` sections,
+/// at least one.
+fn certificates(
+    var: &'static str,
+    pem: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+    let mut certificates = Vec::new();
+    for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
+        match section {
+            Ok((SectionKind::Certificate, der)) => certificates.push(CertificateDer::from(der)),
+            _ => return Err(SinkConfigError::InvalidPem(var)),
+        }
+    }
+    match certificates.is_empty() {
+        true => Err(SinkConfigError::NoCertificate(var)),
+        false => Ok(certificates),
+    }
+}
+
+/// The private key of a PEM file that holds exactly one section, a
+/// PKCS#8, SEC 1 or PKCS#1 private key.
+fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
+    let invalid = SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR);
+    let mut sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(pem);
+    let (kind, der) = match sections.next() {
+        Some(Ok(section)) => section,
+        _ => return Err(invalid),
+    };
+    if sections.next().is_some() {
+        return Err(invalid);
+    }
+    PrivateKeyDer::from_pem(kind, der).ok_or(invalid)
+}
+
+/// The lowercase hex SHA-256 of `der`.
+fn sha256_hex(der: &[u8]) -> String {
+    Sha256::digest(der)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::audit_sink::test_acceptor::Fixture;
+
+    const ENDPOINT: &str = "sink.example:6514";
+    const CA_PATH: &str = "/etc/sink/ca-path-marker.pem";
+    const CERT_PATH: &str = "/etc/sink/client-cert-path-marker.pem";
+    const KEY_PATH: &str = "/etc/sink/client-key-path-marker.pem";
+
+    /// Reads a configuration from `vars`, with the files of `files`; a path
+    /// missing from `files` is unreadable.
+    fn read(
+        vars: &[(&str, &str)],
+        files: &HashMap<&str, Vec<u8>>,
+    ) -> Result<Option<SinkConfig>, SinkConfigError> {
+        SinkConfig::from_lookup_with_files(
+            |var| {
+                vars.iter()
+                    .find(|(name, _)| *name == var)
+                    .map(|(_, value)| value.to_string())
+            },
+            |path| files.get(path.to_str().unwrap()).cloned(),
+        )
+    }
+
+    fn files(fixture: &Fixture) -> HashMap<&'static str, Vec<u8>> {
+        HashMap::from([
+            (CA_PATH, fixture.certificate("server_ca").into_bytes()),
+            (CERT_PATH, fixture.certificate("client_p256").into_bytes()),
+            (KEY_PATH, fixture.private_key("client_p256").into_bytes()),
+        ])
+    }
+
+    /// A configuration with `endpoint` and the server CA.
+    fn with_endpoint(endpoint: &str) -> Result<Option<SinkConfig>, SinkConfigError> {
+        let fixture = Fixture::load();
+        read(
+            &[(ENDPOINT_VAR, endpoint), (CA_FILE_VAR, CA_PATH)],
+            &files(&fixture),
+        )
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn no_variable_or_only_empty_ones_is_no_sink() {
+        let none = HashMap::new();
+        assert_eq!(read(&[], &none).unwrap().map(|_| ()), None);
+        let empty = [
+            (ENDPOINT_VAR, ""),
+            (CA_FILE_VAR, ""),
+            (SERVER_NAME_VAR, ""),
+            (CLIENT_CERT_FILE_VAR, ""),
+            (CLIENT_KEY_FILE_VAR, ""),
+        ];
+        assert_eq!(read(&empty, &none).unwrap().map(|_| ()), None);
+    }
+
+    #[test]
+    fn a_minimal_configuration_is_read() {
+        let config = with_endpoint(ENDPOINT).unwrap().unwrap();
+        assert_eq!(config.endpoint_text(), ENDPOINT);
+        assert_eq!(config.port(), 6514);
+        assert!(config.host() == &Name::Dns("sink.example".into()));
+        assert!(config.client_cert_sha256.is_none());
+    }
+
+    #[test]
+    fn a_partial_configuration_names_the_missing_variable() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[(ENDPOINT_VAR, ENDPOINT)], CA_FILE_VAR),
+            (&[(CA_FILE_VAR, CA_PATH)], ENDPOINT_VAR),
+            (&[(SERVER_NAME_VAR, "sink.example")], ENDPOINT_VAR),
+            (&[(CLIENT_CERT_FILE_VAR, CERT_PATH)], ENDPOINT_VAR),
+            (&[(CLIENT_KEY_FILE_VAR, KEY_PATH)], ENDPOINT_VAR),
+            (
+                &[
+                    (CA_FILE_VAR, CA_PATH),
+                    (CLIENT_CERT_FILE_VAR, CERT_PATH),
+                    (CLIENT_KEY_FILE_VAR, KEY_PATH),
+                ],
+                ENDPOINT_VAR,
+            ),
+            (&[(ENDPOINT_VAR, ENDPOINT), (CA_FILE_VAR, "")], CA_FILE_VAR),
+            (
+                &[
+                    (ENDPOINT_VAR, ENDPOINT),
+                    (CA_FILE_VAR, CA_PATH),
+                    (CLIENT_CERT_FILE_VAR, CERT_PATH),
+                ],
+                CLIENT_KEY_FILE_VAR,
+            ),
+            (
+                &[
+                    (ENDPOINT_VAR, ENDPOINT),
+                    (CA_FILE_VAR, CA_PATH),
+                    (CLIENT_KEY_FILE_VAR, KEY_PATH),
+                    (CLIENT_CERT_FILE_VAR, ""),
+                ],
+                CLIENT_CERT_FILE_VAR,
+            ),
+        ];
+        for (vars, missing) in cases {
+            let error = read(vars, &files).unwrap_err();
+            assert_eq!(error, SinkConfigError::Missing(missing), "{vars:?}");
+            let message = error.to_string();
+            assert!(message.starts_with(missing), "{message}");
+            for (_, value) in vars.iter() {
+                if !value.is_empty() {
+                    assert!(!message.contains(value), "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_endpoints_are_read_in_canonical_form() {
+        let cases = [
+            ("sink.example:6514", "sink.example:6514"),
+            ("SINK.Example:6514", "sink.example:6514"),
+            ("sink-1.example:1", "sink-1.example:1"),
+            ("localhost:65535", "localhost:65535"),
+            ("10.0.0.1:6514", "10.0.0.1:6514"),
+            ("[::1]:6514", "[::1]:6514"),
+            ("[2001:0DB8:0:0::1]:6514", "[2001:db8::1]:6514"),
+            ("sink.example:06514", "sink.example:6514"),
+        ];
+        for (endpoint, canonical) in cases {
+            let config = with_endpoint(endpoint).unwrap().unwrap();
+            assert_eq!(config.endpoint_text(), canonical, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_endpoint_is_refused() {
+        let cases = [
+            "sink.example",
+            "sink.example:",
+            ":6514",
+            "sink.example:0",
+            "sink.example:65536",
+            "sink.example:+6514",
+            "sink.example:-1",
+            "sink.example:6514x",
+            "sink.example:6 514",
+            "::1:6514",
+            "::1",
+            "[::1]",
+            "[::1]6514",
+            "[::1]:",
+            "[10.0.0.1]:6514",
+            "[fe80::1%eth0]:6514",
+            "[sink.example]:6514",
+            "sink.example.:6514",
+            "sink..example:6514",
+            "sink example:6514",
+            " sink.example:6514",
+            "-sink.example:6514",
+            "256.0.0.1:6514",
+            "10.0.0:6514",
+            "sink.example:6514:6514",
+            "s\u{e9}nk.example:6514",
+        ];
+        for endpoint in cases {
+            // The variant carries no value, so its message cannot echo one.
+            let error = with_endpoint(endpoint).unwrap_err();
+            assert_eq!(error, SinkConfigError::InvalidEndpoint, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn the_server_name_defaults_to_the_endpoint_host() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        let cases = [
+            ("SINK.example:6514", None, "sink.example"),
+            ("10.0.0.1:6514", None, "10.0.0.1"),
+            ("[2001:db8::1]:6514", None, "2001:db8::1"),
+            ("10.0.0.1:6514", Some("Sink.Example"), "sink.example"),
+            ("sink.example:6514", Some("2001:0db8::1"), "2001:db8::1"),
+            ("sink.example:6514", Some("10.0.0.2"), "10.0.0.2"),
+        ];
+        for (endpoint, server_name, effective) in cases {
+            let mut vars = vec![(ENDPOINT_VAR, endpoint), (CA_FILE_VAR, CA_PATH)];
+            if let Some(name) = server_name {
+                vars.push((SERVER_NAME_VAR, name));
+            }
+            let config = read(&vars, &files).unwrap().unwrap();
+            assert_eq!(config.server_name.text(), effective, "{endpoint}");
+            let expected = match effective.parse::<IpAddr>() {
+                Ok(ip) => ServerName::IpAddress(ip.into()),
+                Err(_) => ServerName::try_from(effective.to_owned()).unwrap(),
+            };
+            assert_eq!(config.server_name(), expected);
+        }
+    }
+
+    #[test]
+    fn an_invalid_server_name_is_refused_without_echoing_it() {
+        let fixture = Fixture::load();
+        let files = files(&fixture);
+        for name in [
+            "sink.example.",
+            "sink..example",
+            "[::1]",
+            "sink.example:6514",
+            "sink example",
+            "256.0.0.1",
+        ] {
+            let error = read(
+                &[
+                    (ENDPOINT_VAR, ENDPOINT),
+                    (CA_FILE_VAR, CA_PATH),
+                    (SERVER_NAME_VAR, name),
+                ],
+                &files,
+            )
+            .unwrap_err();
+            assert_eq!(error, SinkConfigError::InvalidServerName, "{name}");
+            assert!(!error.to_string().contains(name));
+        }
+    }
+
+    /// Reads a configuration with mutual TLS whose files are `ca`, `cert`
+    /// and `key` (`None`: unreadable).
+    fn with_files(
+        ca: Option<&[u8]>,
+        cert: Option<&[u8]>,
+        key: Option<&[u8]>,
+    ) -> Result<Option<SinkConfig>, SinkConfigError> {
+        let mut files = HashMap::new();
+        for (path, content) in [(CA_PATH, ca), (CERT_PATH, cert), (KEY_PATH, key)] {
+            if let Some(content) = content {
+                files.insert(path, content.to_vec());
+            }
+        }
+        read(
+            &[
+                (ENDPOINT_VAR, ENDPOINT),
+                (CA_FILE_VAR, CA_PATH),
+                (CLIENT_CERT_FILE_VAR, CERT_PATH),
+                (CLIENT_KEY_FILE_VAR, KEY_PATH),
+            ],
+            &files,
+        )
+    }
+
+    #[test]
+    fn mutual_tls_reads_the_chain_and_every_supported_key_form() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        for (cert, key) in [
+            ("client_p256", fixture.private_key("client_p256")),
+            ("client_p256", fixture.private_key("client_p256_sec1")),
+            ("client_ed25519", fixture.private_key("client_ed25519")),
+            ("client_p384", fixture.private_key("client_p384")),
+            ("client_rsa2048", fixture.private_key("client_rsa2048")),
+            (
+                "client_rsa2048",
+                fixture.private_key("client_rsa2048_pkcs1"),
+            ),
+        ] {
+            let chain = fixture.certificate(cert) + &fixture.certificate("client_ca");
+            let config = with_files(
+                Some(ca.as_bytes()),
+                Some(chain.as_bytes()),
+                Some(key.as_bytes()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                config.client_cert_sha256.as_ref().unwrap().len(),
+                2,
+                "{cert}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_empty_and_unparsable_files_are_refused() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let cert = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let (ca, cert, key) = (ca.as_bytes(), cert.as_bytes(), key.as_bytes());
+        let bad_base64 = b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        let not_der = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let bad_key = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let no_end = b"-----BEGIN CERTIFICATE-----\nAAAA\n";
+        let text = b"no PEM section here\n";
+        let ca_and_key = [ca, key].concat();
+        let two_keys = [key, key].concat();
+        let key_and_cert = [key, cert].concat();
+        let encrypted = fixture.private_key("client_ed25519_encrypted");
+        let mismatched = fixture.private_key("client_ed25519_mismatched_key");
+        let ed25519_cert = fixture.certificate("client_ed25519_mismatched_key");
+        let other_key = fixture.private_key("client_ed25519");
+        use SinkConfigError::*;
+        type Case<'a> = (
+            Option<&'a [u8]>,
+            Option<&'a [u8]>,
+            Option<&'a [u8]>,
+            SinkConfigError,
+        );
+        let cases: Vec<Case> = vec![
+            (None, Some(cert), Some(key), Unreadable(CA_FILE_VAR)),
+            (Some(ca), None, Some(key), Unreadable(CLIENT_CERT_FILE_VAR)),
+            (Some(ca), Some(cert), None, Unreadable(CLIENT_KEY_FILE_VAR)),
+            (Some(b""), Some(cert), Some(key), EmptyFile(CA_FILE_VAR)),
+            (
+                Some(ca),
+                Some(b""),
+                Some(key),
+                EmptyFile(CLIENT_CERT_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(b""),
+                EmptyFile(CLIENT_KEY_FILE_VAR),
+            ),
+            (
+                Some(bad_base64),
+                Some(cert),
+                Some(key),
+                InvalidPem(CA_FILE_VAR),
+            ),
+            (Some(no_end), Some(cert), Some(key), InvalidPem(CA_FILE_VAR)),
+            (
+                Some(&ca_and_key),
+                Some(cert),
+                Some(key),
+                InvalidPem(CA_FILE_VAR),
+            ),
+            (
+                Some(text),
+                Some(cert),
+                Some(key),
+                NoCertificate(CA_FILE_VAR),
+            ),
+            (
+                Some(not_der),
+                Some(cert),
+                Some(key),
+                InvalidCertificate(CA_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(text),
+                Some(key),
+                NoCertificate(CLIENT_CERT_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(&key_and_cert),
+                Some(key),
+                InvalidPem(CLIENT_CERT_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(not_der),
+                Some(key),
+                InvalidCertificate(CLIENT_CERT_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(text),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(bad_base64),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(cert),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(&two_keys),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(&key_and_cert),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(encrypted.as_bytes()),
+                InvalidPem(CLIENT_KEY_FILE_VAR),
+            ),
+            (Some(ca), Some(cert), Some(bad_key), InvalidClientKey),
+            (
+                Some(ca),
+                Some(ed25519_cert.as_bytes()),
+                Some(mismatched.as_bytes()),
+                ClientKeyMismatch,
+            ),
+            (
+                Some(ca),
+                Some(cert),
+                Some(other_key.as_bytes()),
+                ClientKeyMismatch,
+            ),
+        ];
+        for (index, (ca, cert, key, expected)) in cases.into_iter().enumerate() {
+            let error = with_files(ca, cert, key).unwrap_err();
+            assert_eq!(error, expected, "case {index}");
+            let message = error.to_string();
+            for marker in [CA_PATH, CERT_PATH, KEY_PATH, "BEGIN", "AAAA", ENDPOINT] {
+                assert!(!message.contains(marker), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_lookup_reads_the_files_from_the_file_system() {
+        let fixture = Fixture::load();
+        let directory =
+            std::env::temp_dir().join(format!("skyoauth-audit-sink-config-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let ca = directory.join("ca.pem");
+        std::fs::write(&ca, fixture.certificate("server_ca")).unwrap();
+        let ca = ca.to_str().unwrap().to_owned();
+        let missing = directory.join("missing.pem").to_str().unwrap().to_owned();
+        let lookup = |ca: &str| {
+            let ca = ca.to_owned();
+            move |var: &str| match var {
+                ENDPOINT_VAR => Some(ENDPOINT.to_owned()),
+                CA_FILE_VAR => Some(ca.clone()),
+                _ => None,
+            }
+        };
+        let config = SinkConfig::from_lookup(lookup(&ca)).unwrap().unwrap();
+        assert_eq!(config.ca_sha256.len(), 1);
+        assert_eq!(
+            SinkConfig::from_lookup(lookup(&missing)).unwrap_err(),
+            SinkConfigError::Unreadable(CA_FILE_VAR)
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn the_digest_matches_independently_computed_values() {
+        let fixture = Fixture::load();
+        let config = with_endpoint(ENDPOINT).unwrap().unwrap();
+        assert_eq!(
+            config.canonical_json(),
+            "{\"ca_sha256\":[\"14a7198864e29e13810d5ab91fb5aaffe4432ee4755529d6330542e71b43d67d\"],\
+             \"client_cert_sha256\":null,\"endpoint\":\"sink.example:6514\",\
+             \"server_name\":\"sink.example\"}"
+        );
+        assert_eq!(
+            hex(&config.digest()),
+            "d20ac87482188d5ef815cf2f8f24c67867f0c3bcfbad67c868428553adce462c"
+        );
+
+        // Two CAs out of order with a duplicate, a two-certificate client
+        // chain, an IPv6 endpoint in non-canonical text and a server name in
+        // mixed case.
+        let ca = fixture.certificate("unrelated_ca")
+            + &fixture.certificate("server_ca")
+            + &fixture.certificate("server_ca");
+        let chain = fixture.certificate("client_p256") + &fixture.certificate("client_ca");
+        let files = HashMap::from([
+            (CA_PATH, ca.into_bytes()),
+            (CERT_PATH, chain.into_bytes()),
+            (KEY_PATH, fixture.private_key("client_p256").into_bytes()),
+        ]);
+        let config = read(
+            &[
+                (ENDPOINT_VAR, "[2001:0DB8:0::1]:6514"),
+                (CA_FILE_VAR, CA_PATH),
+                (SERVER_NAME_VAR, "SINK.example"),
+                (CLIENT_CERT_FILE_VAR, CERT_PATH),
+                (CLIENT_KEY_FILE_VAR, KEY_PATH),
+            ],
+            &files,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            hex(&config.digest()),
+            "db0c9dde54575b79b67dc9d9e0a3409f2ec0c4577ef578d07a82724e065d5594"
+        );
+    }
+
+    #[test]
+    fn the_digest_covers_what_it_names_and_nothing_else() {
+        let fixture = Fixture::load();
+        let digest = |vars: &[(&str, &str)], files: &HashMap<&str, Vec<u8>>| {
+            read(vars, files).unwrap().unwrap().digest()
+        };
+        let base_files = files(&fixture);
+        let minimal = [(ENDPOINT_VAR, ENDPOINT), (CA_FILE_VAR, CA_PATH)];
+        let base = digest(&minimal, &base_files);
+
+        // Not covered: the case of the host, an explicit server name equal
+        // to the default, the file paths, the private key's encoding.
+        assert_eq!(
+            digest(
+                &[(ENDPOINT_VAR, "SINK.EXAMPLE:6514"), (CA_FILE_VAR, CA_PATH)],
+                &base_files
+            ),
+            base
+        );
+        assert_eq!(
+            digest(
+                &[
+                    (ENDPOINT_VAR, ENDPOINT),
+                    (CA_FILE_VAR, CA_PATH),
+                    (SERVER_NAME_VAR, "sink.example"),
+                ],
+                &base_files
+            ),
+            base
+        );
+        let moved = HashMap::from([("/other/ca.pem", base_files[CA_PATH].clone())]);
+        assert_eq!(
+            digest(
+                &[(ENDPOINT_VAR, ENDPOINT), (CA_FILE_VAR, "/other/ca.pem")],
+                &moved
+            ),
+            base
+        );
+        let mutual = [
+            (ENDPOINT_VAR, ENDPOINT),
+            (CA_FILE_VAR, CA_PATH),
+            (CLIENT_CERT_FILE_VAR, CERT_PATH),
+            (CLIENT_KEY_FILE_VAR, KEY_PATH),
+        ];
+        let with_client = digest(&mutual, &base_files);
+        let mut sec1 = base_files.clone();
+        sec1.insert(
+            KEY_PATH,
+            fixture.private_key("client_p256_sec1").into_bytes(),
+        );
+        assert_eq!(digest(&mutual, &sec1), with_client);
+
+        // Covered: the port, the host, the server name, the CAs, the
+        // client chain and its order.
+        let differs = |other: [u8; 32]| assert_ne!(other, base);
+        differs(digest(
+            &[(ENDPOINT_VAR, "sink.example:6515"), (CA_FILE_VAR, CA_PATH)],
+            &base_files,
+        ));
+        differs(digest(
+            &[(ENDPOINT_VAR, "sink2.example:6514"), (CA_FILE_VAR, CA_PATH)],
+            &base_files,
+        ));
+        differs(digest(
+            &[
+                (ENDPOINT_VAR, ENDPOINT),
+                (CA_FILE_VAR, CA_PATH),
+                (SERVER_NAME_VAR, "other.example"),
+            ],
+            &base_files,
+        ));
+        let mut rotated = base_files.clone();
+        rotated.insert(CA_PATH, fixture.certificate("unrelated_ca").into_bytes());
+        differs(digest(&minimal, &rotated));
+        differs(with_client);
+        let mut chain = base_files.clone();
+        chain.insert(
+            CERT_PATH,
+            (fixture.certificate("client_p256") + &fixture.certificate("client_ca")).into_bytes(),
+        );
+        let in_order = digest(&mutual, &chain);
+        assert_ne!(in_order, with_client);
+        let mut reordered = base_files.clone();
+        reordered.insert(
+            CERT_PATH,
+            (fixture.certificate("client_ca") + &fixture.certificate("client_p256")).into_bytes(),
+        );
+        // The chain must start with the leaf, so the reversed file does not
+        // match the key; the order is covered through `canonical_json`.
+        assert_eq!(
+            read(&mutual, &reordered).unwrap_err(),
+            SinkConfigError::ClientKeyMismatch
+        );
+        let config = read(&mutual, &chain).unwrap().unwrap();
+        let hashes = config.client_cert_sha256.as_ref().unwrap();
+        assert_eq!(
+            hashes[0],
+            sha256_hex(
+                &CertificateDer::from_pem_slice(fixture.certificate("client_p256").as_bytes())
+                    .unwrap()
+            )
+        );
+        // After the leaf, the chain's order is the file's.
+        let three = |second: &str, third: &str| {
+            let mut files = base_files.clone();
+            let chain = fixture.certificate("client_p256")
+                + &fixture.certificate(second)
+                + &fixture.certificate(third);
+            files.insert(CERT_PATH, chain.into_bytes());
+            digest(&mutual, &files)
+        };
+        assert_ne!(
+            three("client_ca", "server_ca"),
+            three("server_ca", "client_ca")
+        );
+    }
+
+    #[test]
+    fn debug_shows_no_endpoint_name_path_or_key() {
+        let fixture = Fixture::load();
+        let config = read(
+            &[
+                (ENDPOINT_VAR, "sentinel-host.example:6514"),
+                (CA_FILE_VAR, CA_PATH),
+                (SERVER_NAME_VAR, "sentinel-name.example"),
+                (CLIENT_CERT_FILE_VAR, CERT_PATH),
+                (CLIENT_KEY_FILE_VAR, KEY_PATH),
+            ],
+            &files(&fixture),
+        )
+        .unwrap()
+        .unwrap();
+        let debug = format!("{config:?}");
+        assert_eq!(
+            debug,
+            "SinkConfig { ca_certificates: 1, client_auth: true, .. }"
+        );
+        for marker in ["sentinel", "6514", "path-marker", "/etc"] {
+            assert!(!debug.contains(marker), "{debug}");
+        }
+    }
+}

@@ -210,6 +210,44 @@ tests that need a superuser themselves (the last row):
 | `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`) and some of `runtime_privileges.rs` and `start_checks.rs` among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind |
 | superuser                                                   | six tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and five in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only five need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
+### Audit sink
+
+The external audit sink is a syslog-over-TLS receiver, set in deployment
+configuration ([audit sink proposal](docs/proposals/audit-sink-forwarder.md)).
+The configuration, its digest and its startup validation are implemented
+(`skyoauth_service::audit_sink`); the forwarder and its wiring into the
+server are later slices, so the server does not read these variables yet.
+
+| Variable                               | Meaning                                                                                                                                       |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_AUDIT_SINK_ENDPOINT`         | `host:port`: a DNS name, an IPv4 address or a bracketed IPv6 address (`[::1]:6514`); the port is required, 1 to 65535                         |
+| `SKYOAUTH_AUDIT_SINK_CA_FILE`          | A PEM file of the CA certificates that sign the sink's certificate, at least one; the only trust anchors (no system roots)                    |
+| `SKYOAUTH_AUDIT_SINK_SERVER_NAME`      | The name the sink's certificate must carry, a DNS name or an IP address; defaults to the endpoint's host (an IP address then needs an IP SAN) |
+| `SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE` | Optional mutual TLS: a PEM file of the client certificate chain, leaf first; set with the key file or not at all                              |
+| `SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE`  | Optional mutual TLS: a PEM file holding exactly one private key (PKCS#8, SEC 1 or PKCS#1); set with the certificate file or not at all        |
+
+- An empty variable counts as unset. No variable at all means no sink is
+  configured. A partial configuration (the endpoint without the CA file, a
+  CA file, server name or client file without the endpoint, one client file
+  without the other) is an error, and so is an unreadable, empty or
+  unparsable file, a certificate file with a section other than
+  `CERTIFICATE`, or a key that does not match the client certificate. There
+  is no plaintext fallback. Errors name the variable, never its value.
+- A configuration or validation error leaves the sink not configured; it
+  will raise an alert and never stop the service, so emergency disable and
+  standby promotion are never refused.
+- Validation connects with TLS 1.2 or 1.3, checks the certificate against
+  the CA file and the server name, sends no event, and runs the
+  `close_notify` exchange: the sink must answer our `close_notify` with its
+  own and then close the TCP connection cleanly. Resolve, connect and
+  handshake have 10 seconds together, the exchange another 10. A failure
+  reports only its step (`resolve`, `connect`, `handshake`,
+  `certificate_untrusted`, `certificate_name`, `certificate_expired`,
+  `protocol`, `peer_alert`, `write`, `drain`, `peer_silent`, `timeout`).
+- The configuration digest covers the endpoint, the effective server name
+  and the SHA-256 of each CA and client certificate, not the file paths or
+  the key: a rotated certificate changes it.
+
 ## Operator
 
 `skyoauth-operator` is the workstation library and the command line of the

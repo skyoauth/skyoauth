@@ -1,7 +1,8 @@
 # Proposal: the D6 audit sink forwarder (syslog over TLS)
 
-Status: proposal, revised twice after review (#237). D6a and D6b are for
-the lead's confirmation; D6d is pending a ruling ("Changing the sink"). Written for the M1a gate's "append-only external audit sink"
+Status: proposal, revised twice after review (#237). D6a is implemented
+(see "D6a as implemented"); D6b is for the lead's confirmation; D6d is
+pending a ruling ("Changing the sink"). Written for the M1a gate's "append-only external audit sink"
 (tasks section 13, D6, ruled by the user, 2026-11-27, relayed by the lead).
 Every choice not in a ruling or a contract is labelled **(pick)** and is an
 implementation choice that the lead or the user may change.
@@ -394,11 +395,11 @@ client (the operator remote client proposal, #238, "Tests"). No
    an in-process acceptor that records frames and can misbehave (close
    early, stall, drop mid-batch, never reply to `close_notify`). The
    operator remote client proposal (#238) shares the fixture set.
-2. **D6a (coding): configuration, digest, validation.** `SinkConfig`, the
-   digest, `validate` (with the `close_notify` exchange), step kinds and
-   redaction, the `tokio-rustls` client use (so the manifest comment "No code
-   uses it yet" and tasks section 13's TLS dependency note are updated in this
-   PR). No table. Needs slice 1.
+2. **D6a (coding, implemented): configuration, digest, validation.**
+   `SinkConfig`, the digest, `validate` (with the `close_notify` exchange),
+   step kinds and redaction, the `tokio-rustls` client use (so the manifest
+   comment "No code uses it yet" and tasks section 13's TLS dependency note
+   are updated in this PR). No table. Needs slice 1.
 3. **D6b (coding): framing, `audit_sink_cursor` (migration `0012`), grants
    entries, the lease, the forwarding loop.** It forwards **nothing until S8
    writes `audit_sink_config_digest`**; its tests seed the digest by SQL. Unit
@@ -410,6 +411,43 @@ client (the operator remote client proposal, #238, "Tests"). No
 5. **D6d: the sink-change handover: not scheduled, pending the ruling of
    "Changing the sink".** It needs S8's mirror (the change event and the
    digest write), and is ordered with it.
+
+### D6a as implemented
+
+`service/src/audit_sink` (`config.rs`, `validate.rs`), not called by the
+server yet. Where it settles what the text above leaves open (each a
+**pick**):
+
+- `SinkConfig::from_lookup` returns `Ok(None)` when no variable is set; it
+  reads `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` not at all (that set belongs to the
+  handover, D6d, pending its ruling). It builds the `rustls` client
+  configuration once, so a key of an unsupported kind or one that does not
+  match the client certificate is a configuration error.
+- A DNS name or server name with a trailing dot is refused (one spelling
+  per name in the digest); an IPv6 zone is refused; the port is decimal
+  digits only. The certificate files hold only `CERTIFICATE` sections (a
+  private key in the CA file is refused); the key file holds exactly one
+  PEM section, a PKCS#8, SEC 1 or PKCS#1 private key. No size cap on the
+  files.
+- The digest's `endpoint` writes an IPv6 host in brackets
+  (`[2001:db8::1]:6514`), and `server_name` writes an IP literal without
+  them.
+- `validate` has two deadlines of 10 s, as "Deadlines" says: resolve,
+  connect and handshake together, then the `close_notify` exchange, so it
+  takes at most 20 s. The resolved addresses are tried in order. It returns
+  the validation time (`SystemTime`) and logs nothing; the caller (D6c)
+  raises the alert.
+- Step kinds: `peer_silent` is one ("Reading and forwarding"), besides the
+  eleven of "Redaction". An early `close_notify` or data from the sink, data
+  after our `close_notify`, a close without the sink's `close_notify`, a
+  reset, or no FIN in time after the sink's `close_notify` are `drain`; a
+  not-yet-valid certificate is `certificate_expired`; an alert after the
+  handshake (a refused client certificate in TLS 1.3) is `peer_alert`; a
+  stall of our own `close_notify` is `timeout`.
+- The tests use an acceptor of their own (`audit_sink::test_acceptor`, unit
+  tests only), as the test session's acceptor (slice 1) is not on main;
+  they read the committed fixture set at run time and fix both clocks at
+  its `clock`.
 
 ## Reconciliation
 
