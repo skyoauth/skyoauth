@@ -557,6 +557,66 @@ async fn the_operators_client_bootstraps_restores_and_reconciles_through_the_tra
     db.drop([pool]).await;
 }
 
+/// A bootstrap whose reply is lost, on a database that holds only the
+/// policy row (Q7, `docs/proposals/local-socket-binding.md` section 6):
+/// `status` reports the row's instance ID and no recovery state, so the
+/// reconcile before the bootstrap is [`BootstrapVerdict::RepeatBootstrap`]
+/// for a bootstrap of that ID and [`BootstrapVerdict::OtherInstance`] for
+/// another, whose bootstrap is `conflict` and leaves bootstrap open; the
+/// bootstrap of the row's ID commits, its reply dropped as if lost; the
+/// reconcile after it is [`BootstrapVerdict::Matches`], enabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_bootstrap_on_a_policy_only_row_reconciles_through_the_transport() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    sqlx::query("INSERT INTO instance_security_policy (instance_id) VALUES ($1)")
+        .bind(INSTANCE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let clock = TestClock::new();
+    let server = Server::start(&pool, &clock).await;
+    let client = server.client();
+    let bootstrap = bootstrap_request();
+    let other = BootstrapRequest {
+        instance_id: "019a9f3c-5b2e-7c41-9d8e-00000000ffff".into(),
+        ..bootstrap.clone()
+    };
+    let reconcile = StatusRequest::reconciling_bootstrap(&bootstrap);
+
+    let before = call(|| client.status(&reconcile)).unwrap();
+    assert_eq!(before.instance_id.as_deref(), Some(INSTANCE));
+    assert_eq!(
+        (before.recovery_key_epoch, before.recovery_state_revision),
+        (None, None)
+    );
+    assert_eq!(
+        BootstrapVerdict::of(&bootstrap, &before),
+        BootstrapVerdict::RepeatBootstrap
+    );
+    assert_eq!(
+        BootstrapVerdict::of(&other, &before),
+        BootstrapVerdict::OtherInstance
+    );
+    assert_eq!(
+        call(|| client.bootstrap(&other)).unwrap_err(),
+        CallError::Refused(ErrorCode::Conflict)
+    );
+    assert!(call(|| client.status(&reconcile)).unwrap() == before);
+
+    // The bootstrap commits; its reply is dropped, as if lost.
+    let _lost = call(|| client.bootstrap(&bootstrap)).unwrap();
+    let after = call(|| client.status(&reconcile)).unwrap();
+    assert_eq!(
+        BootstrapVerdict::of(&bootstrap, &after),
+        BootstrapVerdict::Matches { enabled: true }
+    );
+    assert_eq!(after.instance_id.as_deref(), Some(INSTANCE));
+
+    server.stop().await;
+    db.drop([pool]).await;
+}
+
 /// The walk over more than a page, with the documented tie (lead ruling
 /// (a)) built through the database, the transport's clock fixed: 2000
 /// credentials, the bootstrap's and one revoked at the restore's own
@@ -1123,6 +1183,11 @@ fn bootstrap_verdict_end(verdict: BootstrapVerdict) -> String {
             "do not repeat; the credential is usable only when enabled",
         ),
         BootstrapVerdict::RepeatBootstrap => ("repeat_bootstrap", "run the same bootstrap"),
+        BootstrapVerdict::OtherInstance => (
+            "other_instance",
+            "bootstrap is still open on another instance ID: this bootstrap did not commit; \
+             check the instance ID status prints, then bootstrap with it",
+        ),
         BootstrapVerdict::DoesNotMatch => (
             "does_not_match",
             "do not claim the bootstrap committed; stop",
