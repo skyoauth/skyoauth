@@ -1405,7 +1405,8 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
     let run = ws.online("bootstrap", &socket, bootstrap_flags.clone());
     let refused = format!(
         "skyoauth-operator: refused (conflict): {}; if an earlier bootstrap may have committed, \
-         run status --reconcile bootstrap with the same flags\n",
+         run status --reconcile bootstrap with the same flags; or the instance ID may not be \
+         the one status prints\n",
         CallError::Refused(ErrorCode::Conflict)
     );
     assert_eq!(run.result(), (1, "", refused.as_str()), "{run:?}");
