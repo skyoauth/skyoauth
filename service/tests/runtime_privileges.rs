@@ -52,8 +52,8 @@ use std::{
 use common::TestDb;
 use serde::Deserialize;
 use skyoauth_service::persistence::{
-    self, DatabaseConfig, GrantsStepError, PgPool, RuntimeRoleError, apply_runtime_privileges,
-    check_runtime_role,
+    self, ConfigError, DatabaseConfig, GrantsStepError, MIGRATE_URL_VAR, MigrateConfig, PgPool,
+    RUNTIME_ROLE_VAR, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
     registry::{RegistryError, test_support::delete_service_grant},
 };
 use sqlx::{AssertSqlSafe, postgres::PgConnectOptions};
@@ -947,23 +947,21 @@ async fn a_grants_step_waits_for_one_in_progress_and_succeeds() {
 }
 
 /// `skyoauth-service migrate` with the migrate URL `url` and the runtime
-/// role `runtime_role`, and none of the database variables of the test
-/// environment.
+/// role `runtime_role`, and without the runtime URL of the test environment
+/// (`SKYOAUTH_DATABASE_URL`).
 fn migrate_command(url: &str, runtime_role: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
         .arg("migrate")
+        // `PGHOSTADDR` is inherited. `MigrateConfig` refuses it only when
+        // both `SKYOAUTH_DATABASE_URL` and `SKYOAUTH_DATABASE_MIGRATE_URL`
+        // are set (`persistence/config.rs`), and the next line removes the
+        // first. An inherited one therefore reaches the child as it reaches
+        // the fixture's own connections (`TestDb`, parsed with
+        // `PgConnectOptions::from_str`), which honour it: sqlx dials it
+        // for a URL without `hostaddr`, and `url` keeps the admin URL's
+        // query, so both reach the same server.
         .env_remove("SKYOAUTH_DATABASE_URL")
-        // Not inherited, as in `cli.rs`: the child dials the URL's own host
-        // (or the URL's `hostaddr`). `MigrateConfig` refuses `PGHOSTADDR`
-        // only when both `SKYOAUTH_DATABASE_URL` and
-        // `SKYOAUTH_DATABASE_MIGRATE_URL` are set (`persistence/config.rs`),
-        // which the removal above already rules out; an inherited one would
-        // be dialled instead. The fixture's own connections (`TestDb`,
-        // parsed with `PgConnectOptions::from_str`) do honour it, so with
-        // `PGHOSTADDR` set the child and the fixture can reach different
-        // servers.
-        .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_MIGRATE_URL", url)
         .env("SKYOAUTH_DATABASE_RUNTIME_ROLE", runtime_role)
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")
@@ -982,39 +980,93 @@ fn the_migrate_url_names_the_test_database_whatever_the_admin_url_says() {
     // The premise: sqlx takes a `dbname` pair over the path.
     let premise = PgConnectOptions::from_str("postgres://u@127.0.0.1:5432/a?dbname=b").unwrap();
     assert_eq!(premise.get_database(), Some("b"));
+    for (admin_url, expected) in migrate_url_cases(DB) {
+        let url = common::url_with_database(&admin_url, DB);
+        assert_eq!(url, expected, "from {admin_url}");
+        let parsed = PgConnectOptions::from_str(&url).unwrap();
+        assert_eq!(parsed.get_database(), Some(DB), "from {admin_url}");
+    }
+}
+
+/// Admin URLs and the migrate URL [`common::url_with_database`] makes of
+/// each for the database `db`.
+fn migrate_url_cases(db: &str) -> Vec<(String, String)> {
     let base = "postgres://u:p@127.0.0.1:5432";
-    let cases = [
-        (format!("{base}/admin"), format!("{base}/{DB}")),
-        (base.to_string(), format!("{base}/{DB}")),
-        (format!("{base}/admin?dbname=other"), format!("{base}/{DB}")),
-        (format!("{base}?dbname=other"), format!("{base}/{DB}")),
+    vec![
+        (format!("{base}/admin"), format!("{base}/{db}")),
+        (base.to_string(), format!("{base}/{db}")),
+        (format!("{base}/admin?dbname=other"), format!("{base}/{db}")),
+        (format!("{base}?dbname=other"), format!("{base}/{db}")),
         (
             format!("{base}/admin?db%6Eame=other"),
-            format!("{base}/{DB}"),
+            format!("{base}/{db}"),
         ),
         (
             format!(
                 "{base}/admin?sslmode=disable&dbname=other&application_name=a%20b\
                  &dbname=again&options[search_path]=x"
             ),
-            format!("{base}/{DB}?sslmode=disable&application_name=a%20b&options[search_path]=x"),
+            format!("{base}/{db}?sslmode=disable&application_name=a%20b&options[search_path]=x"),
         ),
         (
             format!("{base}/admin?application_name=x&dbname=other"),
-            format!("{base}/{DB}?application_name=x"),
+            format!("{base}/{db}?application_name=x"),
         ),
         // sqlx matches keys case-sensitively and ignores `DBNAME`.
         (
             format!("{base}/admin?DBNAME=other"),
-            format!("{base}/{DB}?DBNAME=other"),
+            format!("{base}/{db}?DBNAME=other"),
         ),
-    ];
-    for (admin_url, expected) in cases {
+    ]
+}
+
+/// [`MigrateConfig::from_lookup`], as `migrate` reads the URL, with
+/// `migrate_url` as the migrate URL, a runtime role and nothing else: no
+/// runtime URL, so an ambient `PGHOSTADDR` cannot make it a refusal.
+fn migrate_config(migrate_url: &str) -> Result<MigrateConfig, ConfigError> {
+    MigrateConfig::from_lookup(|var| match var {
+        MIGRATE_URL_VAR => Some(migrate_url.to_string()),
+        RUNTIME_ROLE_VAR => Some("skyoauth_runtime".to_string()),
+        _ => None,
+    })
+}
+
+/// `migrate` accepts the URL `migrate_command` gives it
+/// ([`TestDb::database_url`]), read by [`MigrateConfig::from_lookup`] as the
+/// child reads it, and connects to the test's database. The one exception
+/// is an admin URL with a `DBNAME` pair: sqlx ignores it, so the URL keeps
+/// it, and `MigrateConfig` refuses it as a query parameter it does not
+/// support, so such a run fails at once instead of migrating. A `dbname`
+/// pair, which `MigrateConfig` accepts and sqlx acts on, never reaches it:
+/// the URL drops it. Needs no database.
+#[test]
+fn migrate_reads_the_migrate_url_and_refuses_a_dbname_pair_it_keeps() {
+    const DB: &str = "skyoauth_test_1_2_3";
+    // The premise: a `dbname` pair is accepted, and it wins over the path.
+    let raw = migrate_config("postgres://u:p@127.0.0.1:5432/admin?dbname=other").unwrap();
+    let debug = format!("{raw:?}");
+    assert!(debug.contains(r#"database: Some("other")"#), "{debug}");
+    let mut refused = 0;
+    for (admin_url, _) in migrate_url_cases(DB) {
         let url = common::url_with_database(&admin_url, DB);
-        assert_eq!(url, expected, "from {admin_url}");
-        let parsed = PgConnectOptions::from_str(&url).unwrap();
-        assert_eq!(parsed.get_database(), Some(DB), "from {admin_url}");
+        match migrate_config(&url) {
+            Ok(config) => {
+                let debug = format!("{config:?}");
+                assert!(
+                    debug.contains("purpose: migrate")
+                        && debug.contains(&format!("database: Some({DB:?})")),
+                    "from {admin_url}: {debug}"
+                );
+                assert_eq!(config.runtime_role(), Some("skyoauth_runtime"));
+            }
+            Err(err) => {
+                assert!(admin_url.contains("DBNAME="), "from {admin_url}: {err}");
+                assert_eq!(err, ConfigError::UnsupportedQueryParameter(MIGRATE_URL_VAR));
+                refused += 1;
+            }
+        }
     }
+    assert_eq!(refused, 1);
 }
 
 fn all_output(output: &Output) -> String {
