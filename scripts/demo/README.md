@@ -73,7 +73,8 @@ Refused in each line of a record's text:
   U+3164 and U+FFA0, and unassigned ignorable code points); a lone
   surrogate (`Cs`, only reachable as a JSON escape such as `\ud800` with no
   partner); and by name the line and paragraph separators U+2028 and
-  U+2029 and U+2800 (Braille pattern blank). They show nothing, or make a
+  U+2029, U+2800 (Braille pattern blank), U+FFFC (object replacement) and
+  U+1D159 (musical symbol null notehead). They show nothing, or make a
   line read differently from its bytes, and could split a secret so that
   no rule below sees it whole. They are refused, never stripped. A record
   holding any of them gets one message, `control or bidirectional
@@ -82,7 +83,10 @@ Refused in each line of a record's text:
   surrogate). Accepted costs: an emoji with variation selector 16
   (U+FE0F), a zero width joiner sequence and a subdivision flag (tag
   characters) are refused, and so are ZWNJ, ZWJ, RLM and LRM in
-  non-English text. The properties follow the Unicode version of Node's
+  non-English text. Not found: a character a font draws with no ink
+  (U+A948 under Unifont, say), because the class is defined by Unicode
+  properties and the listed code points, not by rendering. The properties
+  follow the Unicode version of Node's
   ICU;
 - a line over 120 characters; a record over 16 KiB; a missing final line
   feed;
@@ -412,10 +416,12 @@ given:
 - a printed path is the printed directory and the printed name joined as
   text, never normalized (a `..` is printed as given), and a whole path
   that matches a secret value is printed with the entry's place instead;
-- a path argument (of `check` or `check-milestone`) that matches a secret
-  rule or value is `<argument N>`; `checkMilestone()` called directly names
-  its directory the same way by default (`argumentLabel`, shared with the
-  CLI), in its problems and in the note that the joined checks were skipped;
+- a path argument (of `check` or `check-milestone`, and the transcript of
+  `render.mjs`, in its validation errors and when it cannot be read) that
+  matches a secret rule or value is `<argument N>`; `checkMilestone()` and
+  `recordsFromBytes()` called directly name their path the same way by
+  default (`argumentLabel`, shared with the CLI), `checkMilestone()` in its
+  problems and in the note that the joined checks were skipped;
 - a secret's label in a message (`the value of DEMO_PW`, `the value of
   recovery.test-key.json keys[0].seed`: a `--secret-env` name, or a
   `--secret-file` base name and JSON key path) that matches a secret rule or
@@ -425,11 +431,16 @@ given:
   same (`A` followed by ESC, and `A<U+001B>`) keep both values, the later
   one labelled `A<U+001B> #2`;
 - a usage error about the options never prints a value configured before
-  it: a `--secret-env` name or a `--secret-file` path that matches a secret
-  rule or such a value is `--secret-env #N` or `--secret-file #N` (N its
-  place among the options of that kind), and a key path in a
-  `--secret-file` error that matches one is `field #N` (N its place among
-  the file's secret fields); otherwise they are printed readable;
+  it, and a `--secret-env` error none configured after it either
+  (`transcript.mjs` and `render.mjs` alike, `configuredSecrets`): every
+  `--secret-env` value is read, and every `--secret-file` loaded, before a
+  `--secret-env` error is raised, so a `--secret-env` name that matches a
+  secret rule or any configured value is `--secret-env #N`; a
+  `--secret-file` error is raised as its file loads, and its path, or a key
+  path in it, that matches a secret rule or a value configured before it
+  (its own file's values read so far included) is `--secret-file #N` or
+  `field #N` (N the place among the options of that kind, or among the
+  file's secret fields); otherwise they are printed readable;
 - every other name printed (paths, `--secret-file` paths and labels,
   `--secret-env` names) has the characters the transcript text refuses
   (the class above) and line feeds escaped, each as its whole code point:

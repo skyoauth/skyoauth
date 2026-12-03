@@ -10,7 +10,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -1120,13 +1121,52 @@ describe('the directory name follows the OS through a link (round 4, P2)', () =>
 });
 
 describe('the manifest is read up to its cap only (round 4, P3a)', () => {
+  // Runs `body` with node:fs readSync and readFileSync wrapped to count
+  // the bytes they return (transcript.mjs's named imports of node:fs
+  // follow syncBuiltinESMExports); returns the count. A readSync made by
+  // readFileSync itself is not counted twice.
+  const countingReads = (body) => {
+    const { readSync, readFileSync: readWhole } = fs;
+    let read = 0;
+    let inWhole = false;
+    fs.readSync = (...args) => {
+      const got = readSync(...args);
+      if (!inWhole) read += got;
+      return got;
+    };
+    fs.readFileSync = (...args) => {
+      inWhole = true;
+      try {
+        const got = readWhole(...args);
+        read += got.length;
+        return got;
+      } finally {
+        inWhole = false;
+      }
+    };
+    syncBuiltinESMExports();
+    try {
+      body();
+    } finally {
+      fs.readSync = readSync;
+      fs.readFileSync = readWhole;
+      syncBuiltinESMExports();
+    }
+    return read;
+  };
+
   it('a manifest that grows after the size check is refused as too large, without reading it whole', () => {
     const dir = mkdtempSync(join(TMP, 'grow-'));
     const file = join(dir, 'milestone.json');
     writeFileSync(file, '{}');
-    // 3 GiB after the fstat: readFileSync(fd) would try to read it whole.
-    const grow = () => truncateSync(file, 3 * 2 ** 30);
-    assert.throws(() => readNoFollow(file, MAX_MANIFEST_BYTES, { beforeRead: grow }), (e) => e.code === 'too large');
+    // 32 MiB past the cap after the fstat (sparse). A reverted bound is
+    // seen in the bytes read, counted below, not by letting it read or
+    // allocate gigabytes: readFileSync(fd) would read all 32 MiB.
+    const GROWN = MAX_MANIFEST_BYTES + 32 * 2 ** 20;
+    const read = countingReads(() =>
+      assert.throws(() => readNoFollow(file, MAX_MANIFEST_BYTES, { beforeRead: () => truncateSync(file, GROWN) }), (e) => e.code === 'too large'),
+    );
+    assert.ok(read > 0 && read <= MAX_MANIFEST_BYTES + 1, `read ${read} bytes of a ${GROWN}-byte file`);
     // One byte over the cap after the fstat.
     writeFileSync(file, '{}');
     assert.throws(() => readNoFollow(file, 10, { beforeRead: () => writeFileSync(file, 'x'.repeat(11)) }), (e) => e.code === 'too large');
@@ -1438,5 +1478,43 @@ describe('every kind of bad entry shares the budget (round 4c, item 5)', () => {
     assert.equal(p.filter((x) => x.endsWith(': cannot read: ENOENT')).length, MAX_REPORTED_ENTRIES);
     assert.equal(p.at(-1), `${dir}: ... and 5 ${GENERIC}`);
     assert.equal(p.length, MAX_REPORTED_ENTRIES + 1);
+  });
+});
+
+describe('a --secret-env error never prints a value configured after it (follow-up to #225)', () => {
+  const usage = (args, env) => {
+    const err = [];
+    const status = main(args, { env, out: () => {}, error: (s) => err.push(s) });
+    return { status, stderr: err.join('\n') };
+  };
+  const LATER = 'later-value-not-real-77';
+
+  it('every --secret-env value is read before an error names a variable', () => {
+    // The first name holds the second variable's value.
+    const r = usage(['check', '--secret-env', LATER, '--secret-env', 'B', SAMPLE], { B: LATER });
+    assert.equal(r.status, 2, r.stderr);
+    assert.ok(r.stderr.startsWith('transcript: --secret-env #1: the variable is unset or empty\n'), r.stderr);
+    assert.ok(!r.stderr.includes(LATER), r.stderr);
+    const s = usage(['check', '--secret-env', LATER, '--secret-env', 'B', SAMPLE], { B: LATER, [LATER]: 'short' });
+    assert.ok(s.stderr.startsWith('transcript: --secret-env #1: the value is shorter than 8 characters and would match ordinary text\n'), s.stderr);
+    assert.ok(!s.stderr.includes(LATER), s.stderr);
+    // secretsFromEnv alone reads every value first too.
+    assert.throws(() => secretsFromEnv([LATER, 'B'], { B: LATER }), (e) => e.message === '--secret-env #1: the variable is unset or empty');
+  });
+
+  it('the --secret-file values are loaded before a --secret-env error is raised', () => {
+    const dir = mkdtempSync(join(TMP, 'env-later-'));
+    const file = join(dir, 'k.json');
+    writeFileSync(file, JSON.stringify({ seed: LATER }));
+    const r = usage(['check', '--secret-env', LATER, '--secret-file', file, SAMPLE], {});
+    assert.equal(r.status, 2, r.stderr);
+    assert.ok(r.stderr.startsWith('transcript: --secret-env #1: the variable is unset or empty\n'), r.stderr);
+    assert.ok(!r.stderr.includes(LATER), r.stderr);
+    // A name that matches nothing keeps its readable name.
+    assert.ok(usage(['check', '--secret-env', 'PLAIN_NAME', '--secret-file', file, SAMPLE], {}).stderr.startsWith('transcript: --secret-env PLAIN_NAME: the variable is unset or empty\n'));
+    // A --secret-file error is raised as the files load, before the
+    // deferred --secret-env error.
+    const f = usage(['check', '--secret-env', 'PLAIN_NAME', '--secret-file', join(dir, 'missing.json'), SAMPLE], {});
+    assert.ok(f.stderr.startsWith(`transcript: --secret-file ${join(dir, 'missing.json')}: cannot read: ENOENT\n`), f.stderr);
   });
 });

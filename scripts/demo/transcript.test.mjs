@@ -959,13 +959,13 @@ describe('invisible characters (refused, never stripped)', () => {
   // U+2029, and U+2800 (Braille pattern blank). Every plane, U+0000 to
   // U+10FFFF; a surrogate (U+D800 to U+DFFF) is tested as a lone one.
   const PROPS = /^[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cs}]$/u;
-  const refusedCp = (cp) => (cp < 0x20 && cp !== 0x0a) || (cp >= 0x7f && cp <= 0x9f) || cp === 0x2028 || cp === 0x2029 || cp === 0x2800 || PROPS.test(String.fromCodePoint(cp));
+  const refusedCp = (cp) => (cp < 0x20 && cp !== 0x0a) || (cp >= 0x7f && cp <= 0x9f) || cp === 0x2028 || cp === 0x2029 || cp === 0x2800 || cp === 0xfffc || cp === 0x1d159 || PROPS.test(String.fromCodePoint(cp));
   const ALL = Array.from({ length: 0x110000 }, (_, cp) => cp);
   const REFUSED = ALL.filter(refusedCp);
   const hex = (cp) => cp.toString(16).toUpperCase().padStart(4, '0');
 
   it('the oracle covers the characters listed by name, and U+2800, U+3164, U+FFA0, variation selectors and tag characters', () => {
-    for (const cp of [0x00ad, 0x034f, 0x061c, 0x115f, 0x1160, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2060, 0x2064, 0x2066, 0x2069, 0x2800, 0x3164, 0xfe00, 0xfe0f, 0xfeff, 0xffa0, 0xd800, 0xdfff, 0xe0001, 0xe0020, 0xe007f, 0xe0100]) {
+    for (const cp of [0x00ad, 0x034f, 0x061c, 0x115f, 0x1160, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2060, 0x2064, 0x2066, 0x2069, 0x2800, 0xfffc, 0x1d159, 0x3164, 0xfe00, 0xfe0f, 0xfeff, 0xffa0, 0xd800, 0xdfff, 0xe0001, 0xe0020, 0xe007f, 0xe0100]) {
       assert.ok(refusedCp(cp), hex(cp));
     }
     for (const cp of [0x0a, 0x20, 0xa0, 0x3000, 0x41, 0xe9, 0x1f600, 0x1f469, 0x10000, 0x10ffff]) assert.ok(!refusedCp(cp), hex(cp));
@@ -1185,7 +1185,7 @@ describe('refused characters: accepted costs and Bearer positions', () => {
   });
 
   it('refuses U+2800, U+FFA0 and U+3164 after Bearer and in the Authorization positions (as control characters)', () => {
-    for (const [cp, code] of [[0x2800, '2800'], [0xffa0, 'FFA0'], [0x3164, '3164'], [0x115f, '115F']]) {
+    for (const [cp, code] of [[0x2800, '2800'], [0xfffc, 'FFFC'], [0x1d159, '1D159'], [0xffa0, 'FFA0'], [0x3164, '3164'], [0x115f, '115F']]) {
       const ch = cps(cp);
       for (const text of [
         `Bearer${ch}abc123`,
@@ -1202,5 +1202,14 @@ describe('refused characters: accepted costs and Bearer positions', () => {
       // Not a blank: no Bearer rule reads it as a gap.
       assert.equal(hasBearerCredential(`Bearer${ch}abc123`), false, code);
     }
+  });
+});
+
+describe('a repeated Bearer word does not hide the token', () => {
+  it('finds the token after `Bearer Bearer`', () => {
+    for (const text of ['Bearer Bearer abc123def456', 'bearer Bearer abc123', 'Bearer Bearer Bearer abc123', 'x Bearer Bearer dGhpc2lz=']) {
+      assert.equal(hasBearerCredential(text), true, text);
+    }
+    assert.equal(hasBearerCredential('Bearer Bearer tokens are shown'), false);
   });
 });

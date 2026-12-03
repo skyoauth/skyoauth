@@ -67,6 +67,19 @@ export function commands(lines) {
   return out;
 }
 
+// One whole command (commands()) split into its simple commands: a comment
+// (a `#` at the start of a word, to the end of the line) is dropped, and
+// the rest is split on `;`, `&&`, `||`, `|`, `|&` and `&` (not the `&` of a
+// redirection such as `2>&1`). Quotes are not parsed: a separator or a `#`
+// inside quotes also splits or cuts, which can only drop words from the
+// script's command, never add some.
+export function simpleCommands(command) {
+  return command
+    .replace(/(^|\s)#.*$/, '')
+    .split(/\s*(?:;|&&|\|\||\|&|\||(?<![<>])&(?!>))\s*/)
+    .filter((c) => c.trim() !== '');
+}
+
 // Every problem of the npm ci lines in `text`: each must carry
 // --ignore-scripts when it runs in scripts/demo; returns the count of
 // scripts/demo installs too.
@@ -159,12 +172,15 @@ export function demoProblems(demo) {
   const step = (name) => steps.find((st) => st.startsWith(`      - name: ${name}\n`)) ?? '';
   const keys = / {10}mapfile -d '' secret_files < "\$RUNNER_TEMP\/demo-secret-files"\n/;
   // The keys are an argument of the command itself: each step is read as
-  // whole commands (commands(), continuation lines joined), and the
-  // command that runs the script must hold "${secret_files[@]}" as one of
-  // its words.
+  // whole commands (commands(), continuation lines joined), each split into
+  // simple commands (simpleCommands(): a trailing comment dropped, split on
+  // ;, &&, ||, | and &), and the simple command that runs the script must
+  // hold "${secret_files[@]}" as one of its words.
   const withKeys = (name, script) =>
     keys.test(step(name)) &&
-    commands(step(name).split('\n')).some((c) => script.test(c) && / "\$\{secret_files\[@\]\}"(?: |$)/.test(c));
+    commands(step(name).split('\n'))
+      .flatMap(simpleCommands)
+      .some((c) => script.test(c) && / "\$\{secret_files\[@\]\}"(?: |$)/.test(c));
   if (!withKeys('Check the transcripts', /^ {10}node scripts\/demo\/transcript\.mjs check /)) {
     out.push('demo.yml checks the transcripts without the test keys');
   }
@@ -288,6 +304,17 @@ describe('the wiring checks catch their mutants', () => {
     ['render keys moved to another command', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"\n', ' --out "$RUNNER_TEMP/demo"\n          echo "${secret_files[@]}"\n'), /renders without the test keys/],
     ['check keys moved to another command', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl\n          echo "${secret_files[@]}"'), /checks the transcripts without the test keys/],
     ['split render of the sample milestone with the keys', (t) => split(t).replace('            scripts/demo/sample/sample.transcript.jsonl \\\n            --out', '            scripts/demo/sample/m1a \\\n            --out'), /renders the sample milestone/],
+    // The keys in another simple command of the same line (after `&&`,
+    // `||`, `;` or `|`), or in a trailing comment, do not count either.
+    ['check keys after &&', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl && echo "${secret_files[@]}"'), /checks the transcripts without the test keys/],
+    ['check keys in a trailing comment', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl # "${secret_files[@]}"'), /checks the transcripts without the test keys/],
+    ['check keys after ||', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl || true "${secret_files[@]}"'), /checks the transcripts without the test keys/],
+    ['render keys after &&', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" && echo "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys in a trailing comment', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" # "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after ||', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" || true "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after ;', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo"; echo "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after |', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" | tee "${secret_files[@]}"'), /renders without the test keys/],
+    ['split render keys after || on a continuation line', (t) => split(t).replace(' \\\n            "${secret_files[@]}"\n', ' \\\n            || true "${secret_files[@]}"\n'), /renders without the test keys/],
   ];
   for (const [name, mutate, expected] of splitMutants) {
     it(`demo.yml: ${name}`, () => {
@@ -299,6 +326,20 @@ describe('the wiring checks catch their mutants', () => {
 
   it('commands joins shell continuation lines into one command', () => {
     assert.deepEqual(commands(['  run: a \\', '    b \\  ', '    c', 'd', 'e \\']), ['  run: a b c', 'd', 'e']);
+  });
+
+  it('a trailing comment after the keys, or a command after the approved one, is not a finding', () => {
+    const commented = DEMO.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"  # the test keys').replace(
+      'check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl',
+      'check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl && echo checked',
+    );
+    assert.notEqual(commented, DEMO);
+    assert.deepEqual(demoProblems(commented), []);
+  });
+
+  it('simpleCommands strips a trailing comment and splits on ;, &&, ||, | and &', () => {
+    assert.deepEqual(simpleCommands('  a "${#k[@]}" b && c || d; e | f & g # h && i'), ['  a "${#k[@]}" b', 'c', 'd', 'e', 'f', 'g']);
+    assert.deepEqual(simpleCommands('a 2>&1 b >&2 c'), ['a 2>&1 b >&2 c']);
   });
 
   it('a commented-out pull_request_target or secret is not a finding', () => {

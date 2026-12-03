@@ -43,7 +43,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import timing from './timing.js';
-import { mergeSecrets, printableName, recordsFromBytes, secretsFromEnv, secretsFromFile } from './transcript.mjs';
+import { argumentLabel, configuredSecrets, printableName, recordsFromBytes } from './transcript.mjs';
 import { toVtt } from './vtt.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -85,7 +85,7 @@ export function requireTools(env = process.env) {
   run(ffmpeg, ['-hide_banner', '-version'], 'ffmpeg');
   run(ffprobe, ['-hide_banner', '-version'], 'ffprobe');
   const encoders = run(ffmpeg, ['-hide_banner', '-encoders'], 'ffmpeg').stdout;
-  if (!/\blibx264\b/.test(encoders)) throw new RenderError(`ffmpeg (${ffmpeg}) has no libx264 encoder`);
+  if (!/\blibx264\b/.test(encoders)) throw new RenderError(`ffmpeg (${printableName(ffmpeg)}) has no libx264 encoder`);
   return { ffmpeg, ffprobe };
 }
 
@@ -318,13 +318,13 @@ async function launchBrowser() {
   try {
     playwright = await import('playwright');
   } catch (e) {
-    throw new RenderError(`cannot load playwright (${e.code ?? e.message}): run npm ci --ignore-scripts in scripts/demo`);
+    throw new RenderError(`cannot load playwright (${printableName(String(e.code ?? e.message))}): run npm ci --ignore-scripts in scripts/demo`);
   }
   try {
     return await playwright.chromium.launch({ args: ['--force-color-profile=srgb', '--font-render-hinting=none'] });
   } catch (e) {
     throw new RenderError(
-      `cannot launch Chromium for Playwright: ${String(e.message).split('\n')[0]}\n` +
+      `cannot launch Chromium for Playwright: ${printableName(String(e.message).split('\n')[0])}\n` +
         'install it with: npx playwright install --with-deps chromium (in scripts/demo)',
     );
   }
@@ -454,14 +454,17 @@ export function readSnapshot(path, label) {
 }
 
 export async function render(transcriptPath, outDir, { secretEnv = [], secretFiles = [], env = process.env, log = console.log, warn = console.error } = {}) {
-  const secrets = secretsFromEnv(secretEnv, env);
-  for (const f of secretFiles) mergeSecrets(secrets, secretsFromFile(f));
+  // As transcript.mjs main (configuredSecrets): a --secret-env error prints
+  // no configured value, a --secret-file error none configured before it.
+  // The transcript path is printed as argumentLabel names it (`<argument 1>`
+  // when it matches a secret rule or value).
+  const secrets = configuredSecrets(secretEnv, secretFiles, env);
   // The one read of the transcript: validation, playback, the captions, the
   // published copy and its checksum all use this snapshot, so a file
   // changed during the render cannot publish unchecked bytes.
-  // `label` is how messages name the transcript: printable (control,
-  // bidirectional and invisible characters escaped), never the raw path.
-  const label = printableName(transcriptPath);
+  // `label` is how messages name the transcript: argumentLabel (printable,
+  // and `<argument 1>` when the path matches a secret rule or value).
+  const label = argumentLabel(transcriptPath, 0, secrets);
   const bytes = readSnapshot(transcriptPath, label);
   const records = recordsFromBytes(bytes, label, { secrets });
   refuseChapters(records);
@@ -575,7 +578,7 @@ export async function main(argv) {
     await render(resolve(transcript), resolve(out), { secretEnv, secretFiles });
     return 0;
   } catch (e) {
-    console.error(`render: ${e.message}`);
+    console.error(`render: ${String(e.message).split('\n').map(printableName).join('\n')}`);
     return 1;
   }
 }
