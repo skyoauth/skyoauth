@@ -626,6 +626,9 @@ never into a published one (its id is `M1a`, but it is invented).
 
 The mp4 files and `out/` (in `.gitignore`). The videos are run artifacts of
 `.github/workflows/demo.yml`, which is not part of `CI passed`; it checks
-and renders against the seeds and private keys of every committed
-`*.test-key.json` (`--secret-file`, failing when there is none), as the `demo-transcripts`
-job of `ci.yml` does for the committed transcripts on every change.
+and renders against the values of every committed `*.test-key.json`
+(`--secret-file`, failing when there is none), as the `demo-transcripts`
+job of `ci.yml` does for the committed transcripts on every change. Those
+values are the recovery seeds and, of the TLS keys, each key's whole PEM
+text only (which the PEM rule refuses anyway) and the encrypted key's
+password: a line of a TLS key's base64 body alone is not found.

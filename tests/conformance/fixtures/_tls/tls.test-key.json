@@ -5,6 +5,7 @@
   "generator": "scripts/ci/gen-tls-fixtures.mjs",
   "openssl_version": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)",
   "clock": "2026-06-01T00:00:00Z",
+  "clock_unix": 1780272000,
   "sentinel_san": "redaction-sentinel-5f0c2e9a.skyoauth.invalid",
   "certificates": [
     {

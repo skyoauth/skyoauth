@@ -13,7 +13,8 @@
 //   - files    the _tls directory holds exactly tls.test-key.json;
 //   - shape    the envelope's members, and each entry's, are exactly the
 //              documented ones (no extra, no missing), the description
-//              says TEST-ONLY, the clock is 2026-06-01T00:00:00Z;
+//              says TEST-ONLY, the clock is 2026-06-01T00:00:00Z and
+//              clock_unix the same instant in Unix seconds (1780272000);
 //   - set      the certificate and key-file names are exactly the
 //              documented set (EXPECTED_CERTIFICATES, EXPECTED_KEY_FILES),
 //              in that order, and every documented property the envelope
@@ -21,18 +22,29 @@
 //   - openssl  each certificate, parsed by openssl: its subject, issuer,
 //              serial, validity window (and its RFC 5280 time encoding:
 //              UTCTime through 2049, GeneralizedTime from 2050), version 3,
-//              basic constraints, subjectAltName (absent where documented
+//              critical basic constraints (CA:TRUE, pathlen:0 for a CA,
+//              CA:FALSE for a leaf), critical key usage (certificate and CRL
+//              signing for a CA, digital signature for a leaf),
+//              subjectAltName (absent where documented
 //              absent), extended key usage and key algorithm equal what the
 //              envelope states; `openssl verify -attime` at the clock
 //              against each documented CA and purpose gives the documented
 //              result (ok, expired, not_yet_valid, untrusted,
-//              unsuitable_purpose); each leaf's private key is a single
-//              PKCS#8 PRIVATE KEY section whose public key matches, or for
-//              the mismatched pair does not match, the certificate's;
+//              unsuitable_purpose); each certificate is one CERTIFICATE
+//              section and each leaf's private key one PKCS#8 PRIVATE KEY
+//              section, each ending in a line feed, the key's public key
+//              matching, or for the mismatched pair not matching, the
+//              certificate's;
 //   - keys     each hand-made key file has the documented PEM labels, the
-//              documented text outside its sections, and holds the private
-//              key of the entry it is derived from (the encrypted one
-//              decrypts with its documented password).
+//              documented text outside its sections (none between them),
+//              LF line ends, and holds the private key of the entry it is
+//              derived from. The encrypted one must really be encrypted:
+//              its DER is PBES2 with PBKDF2 and aes-256-cbc (openssl
+//              asn1parse), it decrypts with its documented password (at
+//              least 8 characters) and not with a wrong or empty one
+//              (openssl 3.0 reads a plain PKCS#8 key under an ENCRYPTED
+//              PRIVATE KEY label with any password, so decrypting alone
+//              proves nothing).
 // Errors exit 1, one per line. Usage errors and a missing openssl exit 2.
 // Needs Node (>=20) and the openssl command line tool (OpenSSL 3), no
 // network, no dependencies.
@@ -46,6 +58,9 @@ import { fileURLToPath } from 'node:url';
 export const TLS_DIR = 'tests/conformance/fixtures/_tls';
 export const TLS_FILE = 'tls.test-key.json';
 export const CLOCK = '2026-06-01T00:00:00Z';
+// CLOCK in Unix seconds, for readers that build a time provider from an
+// integer: Date.parse(CLOCK) / 1000.
+export const CLOCK_UNIX = 1780272000;
 export const SENTINEL_SAN = 'redaction-sentinel-5f0c2e9a.skyoauth.invalid';
 
 const GOOD = ['2026-01-01T00:00:00Z', '2126-01-01T00:00:00Z'];
@@ -157,7 +172,7 @@ export const EXPECTED_KEY_FILES = [
   { name: 'client_ed25519_text_after', derived_from: 'client_ed25519', labels: ['PRIVATE KEY'], before: false, after: true, password: false },
 ];
 
-const TOP_KEYS = ['fixture_version', 'kind', 'description', 'generator', 'openssl_version', 'clock', 'sentinel_san', 'certificates', 'key_files'];
+const TOP_KEYS = ['fixture_version', 'kind', 'description', 'generator', 'openssl_version', 'clock', 'clock_unix', 'sentinel_san', 'certificates', 'key_files'];
 const CA_KEYS = ['name', 'role', 'description', 'issuer', 'subject', 'key_algorithm', 'serial', 'not_before', 'not_after', 'is_ca', 'san', 'eku', 'verify', 'certificate'];
 const LEAF_KEYS = [...CA_KEYS, 'private_key', 'key_matches_certificate'];
 const KEY_FILE_KEYS = ['name', 'description', 'derived_from', 'expected', 'private_key'];
@@ -295,6 +310,7 @@ export function checkEnvelope(env, { only = null, at = CLOCK } = {}) {
   if (env.generator !== 'scripts/ci/gen-tls-fixtures.mjs') err('envelope: generator must be scripts/ci/gen-tls-fixtures.mjs');
   if (typeof env.openssl_version !== 'string' || !/^OpenSSL 3\./.test(env.openssl_version)) err('envelope: openssl_version must name the OpenSSL 3 release that generated the set');
   if (env.clock !== CLOCK) err(`envelope: clock must be ${CLOCK}`);
+  if (env.clock_unix !== CLOCK_UNIX || CLOCK_UNIX !== Date.parse(CLOCK) / 1000) err(`envelope: clock_unix must be ${CLOCK_UNIX}, the clock in Unix seconds (a JSON number)`);
   if (env.sentinel_san !== SENTINEL_SAN) err(`envelope: sentinel_san must be ${SENTINEL_SAN}`);
   if (!Array.isArray(env.certificates) || !Array.isArray(env.key_files)) {
     err('envelope: certificates and key_files must be arrays');
@@ -362,7 +378,7 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
     return;
   }
   const sections = pemSections(c.certificate);
-  if (sections.length !== 1 || sections[0].label !== 'CERTIFICATE' || sections[0].pem !== c.certificate) {
+  if (sections.length !== 1 || sections[0].label !== 'CERTIFICATE' || sections[0].pem !== c.certificate || !c.certificate.endsWith('\n')) {
     err(`${at}: certificate must be exactly one CERTIFICATE PEM section ending in a line feed`);
     return;
   }
@@ -400,8 +416,8 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
   const extOut = openssl(['x509', '-in', certFile, '-noout', '-ext', 'subjectAltName,extendedKeyUsage,basicConstraints,keyUsage']).out;
   const exts = extensionsOf(extOut);
   const bc = exts.get('X509v3 Basic Constraints');
-  const isCa = bc ? /CA:TRUE/.test(bc.value) : null;
-  if (!bc || !bc.critical || isCa !== exp.is_ca) err(`${at}: basic constraints must be critical with CA:${exp.is_ca ? 'TRUE' : 'FALSE'}`);
+  const wantBc = exp.is_ca ? 'CA:TRUE, pathlen:0' : 'CA:FALSE';
+  if (!bc || !bc.critical || bc.value !== wantBc) err(`${at}: basic constraints must be critical with ${wantBc}`);
   const ku = exts.get('X509v3 Key Usage');
   const wantKu = exp.is_ca ? 'Certificate Sign, CRL Sign' : 'Digital Signature';
   if (!ku || !ku.critical || ku.value !== wantKu) err(`${at}: key usage must be critical ${wantKu}`);
@@ -437,7 +453,7 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
     return;
   }
   const keySections = pemSections(c.private_key);
-  if (keySections.length !== 1 || keySections[0].label !== 'PRIVATE KEY' || keySections[0].pem !== c.private_key) {
+  if (keySections.length !== 1 || keySections[0].label !== 'PRIVATE KEY' || keySections[0].pem !== c.private_key || !c.private_key.endsWith('\n')) {
     err(`${at}: private_key must be exactly one PKCS#8 PRIVATE KEY section ending in a line feed`);
     return;
   }
@@ -476,6 +492,11 @@ function checkKeyFile(k, exp, at, err, byName, publicKeyOfKey) {
   for (const [i, s] of sections.entries()) {
     const pub = publicKeyOfKey(s.pem, exp.password ? k.password : undefined);
     if (pub !== sourcePub) err(`${at}: section ${i + 1} does not hold the private key of ${exp.derived_from}`);
+    if (!exp.password) continue;
+    const objects = [...openssl(['asn1parse'], s.pem).out.matchAll(/prim: OBJECT\s*:(\S+)/g)].map((m) => m[1]);
+    if (objects[0] !== 'PBES2' || objects[1] !== 'PBKDF2' || !objects.includes('aes-256-cbc')) err(`${at}: section ${i + 1} is not PBES2 with PBKDF2 and aes-256-cbc (openssl asn1parse reads ${objects.join(', ') || 'no object'})`);
+    const wrong = `not ${k.password}`;
+    if (publicKeyOfKey(s.pem, wrong) !== null || publicKeyOfKey(s.pem, '') !== null) err(`${at}: section ${i + 1} decrypts with a wrong or empty password: it is not encrypted`);
   }
 }
 

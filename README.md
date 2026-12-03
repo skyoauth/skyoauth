@@ -308,7 +308,12 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   scripts/ci/publish-badges.test.mjs
   scripts/ci/verify-badges-render.test.mjs`, without network access), the
   self-test of `scripts/ci/root-transport-run.sh` (`node --test
-  scripts/ci/root-transport-run.test.mjs`), and the
+  scripts/ci/root-transport-run.test.mjs`), the check of the TLS test
+  fixtures with its self-test (`node --test
+  scripts/ci/check-tls-fixtures.test.mjs`: the committed
+  `tests/conformance/fixtures/_tls/tls.test-key.json` against its documented
+  properties, mutants of it and a fresh generation; it needs the `openssl`
+  command line tool, OpenSSL 3, which the runner has preinstalled), and the
   self-test of the result reporter
   `scripts/ci/report-conformance.mjs`, which joins the registry with the
   JUnit artifacts of one commit into per-stage and per-milestone passed,
@@ -325,11 +330,15 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   committed transcript under `tests/demo`. The check refuses known shapes and
   known values, also across line breaks and adjacent records: PEM headers,
   JWT-shaped strings, Bearer credentials, hex runs of 96 digits or more,
-  base64url runs of 86 characters or more, and the seeds and private keys of
-  the committed `*.test-key.json` fixtures; and, per line, wall-clock values and control
+  base64url runs of 86 characters or more, and the values of the committed
+  `*.test-key.json` fixtures: the recovery seeds, and of the TLS keys only
+  each key's whole PEM text (which the PEM rule refuses anyway) and the
+  encrypted key's password; and, per line, wall-clock values and control
   characters. It does not find a credential of another shape (a 64-digit
   hex key or seed that is not a fixture's, a short opaque token without the
-  Bearer scheme, a password), so golden transcripts still need review. The
+  Bearer scheme, a password) nor a line of a TLS key's base64 body alone
+  (such as one a PEM decoding error quotes), so golden transcripts still
+  need review. The
   demo videos themselves are rendered by
   a separate workflow, `.github/workflows/demo.yml` (Chromium and ffmpeg),
   and kept only as run artifacts (`demo-videos-N`, and on a failure the raw

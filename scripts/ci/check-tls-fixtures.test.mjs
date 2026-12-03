@@ -44,6 +44,43 @@ function assertReports(errors, ...patterns) {
   for (const p of patterns) assert.ok(errors.some((e) => p.test(e)), `no error matches ${p}:\n${errors.join('\n')}`);
 }
 
+// openssl run in a fresh directory under TOP; each call must succeed.
+function opensslIn(prefix) {
+  const dir = mkdtempSync(join(TOP, prefix));
+  const run = (...args) => {
+    const r = spawnSync('openssl', args, { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  return { dir, run };
+}
+
+// A certificate for client_ed25519's key, subject and serial, issued by a
+// look-alike client CA (same name, another key) with these extension lines;
+// none makes a version 1 certificate.
+function forgeClient(prefix, ext) {
+  const { dir, run } = opensslIn(prefix);
+  writeFileSync(join(dir, 'leaf.key'), cert(COMMITTED, 'client_ed25519').private_key);
+  run('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
+  run('req', '-x509', '-new', '-key', 'ca.key', '-subj', '/CN=skyoauth TEST-ONLY client CA', '-days', '36500', '-out', 'ca.crt');
+  run('req', '-new', '-key', 'leaf.key', '-subj', '/CN=skyoauth TEST-ONLY operator client Ed25519', '-out', 'leaf.csr');
+  const extArgs = [];
+  if (ext !== null) {
+    writeFileSync(join(dir, 'ext'), `${ext.join('\n')}\n`);
+    extArgs.push('-extfile', 'ext');
+  }
+  run('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-set_serial', '0x3001', '-days', '36500', ...extArgs, '-out', 'leaf.crt');
+  return readFileSync(join(dir, 'leaf.crt'), 'utf8');
+}
+
+// client_ed25519's key, encrypted by openssl pkcs8 with this cipher and
+// password.
+function encryptClientKey(prefix, cipher, password) {
+  const { dir, run } = opensslIn(prefix);
+  writeFileSync(join(dir, 'k.pem'), cert(COMMITTED, 'client_ed25519').private_key);
+  return run('pkcs8', '-topk8', '-in', 'k.pem', '-v2', cipher, '-passout', `pass:${password}`);
+}
+
 test('openssl 3 is on PATH (the check needs it)', () => {
   const v = opensslVersion();
   assert.ok(v, 'the openssl command line tool is not on PATH');
@@ -89,6 +126,23 @@ describe('the committed fixtures', () => {
     for (const c of COMMITTED.certificates) if (c.private_key) assert.ok(values.has(c.private_key), c.name);
     for (const k of COMMITTED.key_files) assert.ok(values.has(k.private_key), k.name);
   });
+});
+
+// What the demo transcript check (CI's --secret-file) finds of the TLS
+// keys: the whole PEM text (also by its PEM rule) and the password, never
+// a base64 body line alone. README.md, scripts/demo/README.md, the layout
+// doc and the ci.yml and demo.yml comments say exactly this; if the check
+// changes, change them with this test.
+test('the transcript check finds a TLS key as its whole PEM text and the password only', async () => {
+  const { validateTranscript, secretsFromFile } = await import('../demo/transcript.mjs');
+  const secrets = secretsFromFile(join(ROOT, TLS_DIR, TLS_FILE));
+  const found = (text) => validateTranscript(Buffer.from(`${JSON.stringify({ step: 0, type: 'output', text })}\n`), { secrets }).errors.map((e) => e.message);
+  const key = cert(COMMITTED, 'client_ed25519').private_key;
+  const body = key.split('\n')[1];
+  assert.ok(found(key).some((m) => /PEM block/.test(m)) && found(key).some((m) => /the value of tls\.test-key\.json certificates\[\d+\]\.private_key/.test(m)), found(key).join('\n'));
+  assert.ok(found(keyFile(COMMITTED, 'client_ed25519_encrypted').password).some((m) => /key_files\[\d+\]\.password/.test(m)));
+  assert.deepEqual(found(body), [], 'a base64 body line is found now: the docs say it is not');
+  assert.deepEqual(found(`error: ${JSON.stringify(body)}`), [], 'a PEM error quoting a body line is found now: the docs say it is not');
 });
 
 describe('a fresh generation', () => {
@@ -162,6 +216,15 @@ describe('mutants of what the envelope states', () => {
   });
   test('the clock moved', () => {
     assertReports(mutant([], (e) => (e.clock = '2027-06-01T00:00:00Z')), /clock must be 2026-06-01T00:00:00Z/);
+  });
+  test('clock_unix one second off', () => {
+    assertReports(mutant([], (e) => (e.clock_unix = 1780272001)), /clock_unix must be 1780272000/);
+  });
+  test('clock_unix as a string', () => {
+    assertReports(mutant([], (e) => (e.clock_unix = '1780272000')), /clock_unix must be 1780272000/);
+  });
+  test('clock_unix missing', () => {
+    assertReports(mutant([], (e) => delete e.clock_unix), /envelope: missing member clock_unix/);
   });
   test('the sentinel changed', () => {
     assertReports(mutant([], (e) => (e.sentinel_san = 'localhost')), /sentinel_san must be/);
@@ -275,17 +338,7 @@ describe('mutants of the PEM the envelope holds', () => {
     );
   });
   test('a version 1 certificate (no extensions)', () => {
-    const d = mkdtempSync(join(TOP, 'v1-'));
-    writeFileSync(join(d, 'leaf.key'), cert(COMMITTED, 'client_ed25519').private_key);
-    const ossl = (...args) => {
-      const r = spawnSync('openssl', args, { cwd: d, encoding: 'utf8' });
-      assert.equal(r.status, 0, r.stderr);
-    };
-    ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
-    ossl('req', '-x509', '-new', '-key', 'ca.key', '-subj', '/CN=skyoauth TEST-ONLY client CA', '-days', '36500', '-out', 'ca.crt');
-    ossl('req', '-new', '-key', 'leaf.key', '-subj', '/CN=skyoauth TEST-ONLY operator client Ed25519', '-out', 'leaf.csr');
-    ossl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-set_serial', '0x3001', '-days', '36500', '-out', 'leaf.crt');
-    const v1 = readFileSync(join(d, 'leaf.crt'), 'utf8');
+    const v1 = forgeClient('v1-', null);
     assertReports(
       mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = v1)),
       /client_ed25519: not an X\.509 version 3 certificate/,
@@ -293,6 +346,39 @@ describe('mutants of the PEM the envelope holds', () => {
       /client_ed25519: key usage must be critical Digital Signature/,
       /client_ed25519: openssl reads extended key usage \(none\), documented clientAuth/,
     );
+  });
+  test('non-critical basic constraints on a leaf', () => {
+    const forged = forgeClient('bc-', ['basicConstraints=CA:FALSE', 'keyUsage=critical,digitalSignature', 'extendedKeyUsage=clientAuth']);
+    const errors = mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = forged));
+    assertReports(errors, /client_ed25519: basic constraints must be critical with CA:FALSE/);
+    assert.ok(!errors.some((m) => /key usage must be/.test(m)), errors.join('\n'));
+  });
+  test('non-critical key usage on a leaf', () => {
+    const forged = forgeClient('ku-', ['basicConstraints=critical,CA:FALSE', 'keyUsage=digitalSignature', 'extendedKeyUsage=clientAuth']);
+    const errors = mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = forged));
+    assertReports(errors, /client_ed25519: key usage must be critical Digital Signature/);
+    assert.ok(!errors.some((m) => /basic constraints must be/.test(m)), errors.join('\n'));
+  });
+  for (const [label, bc] of [['no path length', 'critical,CA:TRUE'], ['pathlen:1', 'critical,CA:TRUE,pathlen:1']]) {
+    test(`a CA with ${label}`, () => {
+      const { dir, run } = opensslIn('ca-');
+      writeFileSync(join(dir, 'req.cnf'), `[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n[dn]\nCN = skyoauth TEST-ONLY server CA\n[ext]\nbasicConstraints = ${bc}\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n`);
+      run('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
+      run('req', '-x509', '-new', '-config', 'req.cnf', '-key', 'ca.key', '-set_serial', '0x1001', '-days', '36500', '-out', 'ca.crt');
+      const ca = readFileSync(join(dir, 'ca.crt'), 'utf8');
+      const errors = mutant(['server_ca'], (e) => (cert(e, 'server_ca').certificate = ca));
+      assertReports(errors, /server_ca: basic constraints must be critical with CA:TRUE, pathlen:0/);
+      assert.ok(!errors.some((m) => /key usage must be|openssl reads subject|openssl reads serial/.test(m)), errors.join('\n'));
+    });
+  }
+  test('a certificate without its final line feed', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').certificate = cert(e, 'server_localhost').certificate.slice(0, -1))), /server_localhost: certificate must be exactly one CERTIFICATE PEM section ending in a line feed/);
+  });
+  test('a certificate with CRLF line ends', () => {
+    assertReports(mutant(['server_localhost'], (e) => (cert(e, 'server_localhost').certificate = cert(e, 'server_localhost').certificate.replace(/\n/g, '\r\n'))), /server_localhost: certificate must be exactly one CERTIFICATE PEM section/);
+  });
+  test('a leaf key without its final line feed', () => {
+    assertReports(mutant(['client_p256'], (e) => (cert(e, 'client_p256').private_key = cert(e, 'client_p256').private_key.slice(0, -1))), /client_p256: private_key must be exactly one PKCS#8 PRIVATE KEY section ending in a line feed/);
   });
   test('a notBefore of 2026 encoded as GeneralizedTime (RFC 5280 wants UTCTime)', () => {
     // openssl always encodes RFC 5280's way, so the mutant is made by hand:
@@ -330,19 +416,7 @@ describe('mutants of the PEM the envelope holds', () => {
     assert.ok(!errors.some((e) => /openssl reads validity/.test(e)), `the instant is unchanged:\n${errors.join('\n')}`);
   });
   test('a certificate from another generation (a look-alike client CA)', () => {
-    const d = mkdtempSync(join(TOP, 'lookalike-'));
-    const key = join(d, 'leaf.key');
-    writeFileSync(key, cert(COMMITTED, 'client_ed25519').private_key);
-    const ossl = (...args) => {
-      const r = spawnSync('openssl', args, { cwd: d, encoding: 'utf8' });
-      assert.equal(r.status, 0, r.stderr);
-    };
-    ossl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
-    ossl('req', '-x509', '-new', '-key', 'ca.key', '-subj', '/CN=skyoauth TEST-ONLY client CA', '-days', '36500', '-out', 'ca.crt');
-    ossl('req', '-new', '-key', 'leaf.key', '-subj', '/CN=skyoauth TEST-ONLY operator client Ed25519', '-out', 'leaf.csr');
-    writeFileSync(join(d, 'ext'), 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n');
-    ossl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-set_serial', '0x3001', '-days', '36500', '-extfile', 'ext', '-out', 'leaf.crt');
-    const forged = readFileSync(join(d, 'leaf.crt'), 'utf8');
+    const forged = forgeClient('lookalike-', ['basicConstraints=critical,CA:FALSE', 'keyUsage=critical,digitalSignature', 'extendedKeyUsage=clientAuth']);
     assertReports(mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = forged)), /client_ed25519: openssl reads validity/, /client_ed25519: openssl verify at .* against client_ca \(sslclient\) gives (untrusted|openssl error \d+), documented ok/);
   });
 });
@@ -375,6 +449,46 @@ describe('mutants of the hand-made key files', () => {
   });
   test('the wrong password of the encrypted key', () => {
     assertReports(mutant(['client_ed25519_encrypted'], (e) => (keyFile(e, 'client_ed25519_encrypted').password = 'not-the-password')), /client_ed25519_encrypted: section 1 does not hold/);
+  });
+  test('text between the two sections', () => {
+    const ed = cert(COMMITTED, 'client_ed25519').private_key;
+    assertReports(mutant(['client_ed25519_two_sections'], (e) => (keyFile(e, 'client_ed25519_two_sections').private_key = `${ed}between\n${ed}`)), /client_ed25519_two_sections: has text between sections/);
+  });
+  test('a key file without its final line feed', () => {
+    assertReports(mutant(['client_ed25519_text_after'], (e) => (keyFile(e, 'client_ed25519_text_after').private_key = keyFile(e, 'client_ed25519_text_after').private_key.slice(0, -1))), /client_ed25519_text_after: every line must end in a line feed/);
+  });
+  test('text before the section on the BEGIN line', () => {
+    const ed = cert(COMMITTED, 'client_ed25519').private_key;
+    assertReports(mutant(['client_ed25519_text_before'], (e) => (keyFile(e, 'client_ed25519_text_before').private_key = `text ${ed}`)), /client_ed25519_text_before: every line must end in a line feed/);
+  });
+  test('a key file with CRLF line ends', () => {
+    assertReports(mutant(['client_p256_sec1'], (e) => (keyFile(e, 'client_p256_sec1').private_key = keyFile(e, 'client_p256_sec1').private_key.replace(/\n/g, '\r\n'))), /client_p256_sec1: PEM labels are \(none\)/);
+  });
+  test('a password shorter than 8 characters', () => {
+    const short = encryptClientKey('short-', 'aes-256-cbc', 'short');
+    const errors = mutant(['client_ed25519_encrypted'], (e) => {
+      keyFile(e, 'client_ed25519_encrypted').private_key = short;
+      keyFile(e, 'client_ed25519_encrypted').password = 'short';
+    });
+    assertReports(errors, /client_ed25519_encrypted: password must be a string of at least 8 characters/);
+    assert.ok(!errors.some((m) => /does not hold|not encrypted|decrypts/.test(m)), errors.join('\n'));
+  });
+  test('a plain key under the ENCRYPTED PRIVATE KEY label', () => {
+    // openssl 3.0 reads a plain PKCS#8 key whatever the label says, with
+    // any password: only the structure and a wrong password tell.
+    const plain = cert(COMMITTED, 'client_ed25519').private_key.replace(/PRIVATE KEY/g, 'ENCRYPTED PRIVATE KEY');
+    assertReports(
+      mutant(['client_ed25519_encrypted'], (e) => (keyFile(e, 'client_ed25519_encrypted').private_key = plain)),
+      /client_ed25519_encrypted: section 1 is not PBES2 with PBKDF2 and aes-256-cbc/,
+      /client_ed25519_encrypted: section 1 decrypts with a wrong or empty password/,
+    );
+  });
+  test('encrypted with another cipher', () => {
+    const password = keyFile(COMMITTED, 'client_ed25519_encrypted').password;
+    const other = encryptClientKey('cipher-', 'aes-128-cbc', password);
+    const errors = mutant(['client_ed25519_encrypted'], (e) => (keyFile(e, 'client_ed25519_encrypted').private_key = other));
+    assertReports(errors, /client_ed25519_encrypted: section 1 is not PBES2 with PBKDF2 and aes-256-cbc/);
+    assert.ok(!errors.some((m) => /decrypts with a wrong|does not hold/.test(m)), errors.join('\n'));
   });
   test('the encrypted key file without its password', () => {
     assertReports(mutant(['client_ed25519_encrypted'], (e) => delete keyFile(e, 'client_ed25519_encrypted').password), /missing member password/);

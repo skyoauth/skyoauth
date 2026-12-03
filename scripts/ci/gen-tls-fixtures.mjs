@@ -264,6 +264,7 @@ export function generate() {
       generator: 'scripts/ci/gen-tls-fixtures.mjs',
       openssl_version: version,
       clock: '2026-06-01T00:00:00Z',
+      clock_unix: Date.parse('2026-06-01T00:00:00Z') / 1000,
       sentinel_san: SENTINEL_SAN,
       certificates,
       key_files,
