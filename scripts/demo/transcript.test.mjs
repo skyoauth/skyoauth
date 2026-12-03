@@ -717,8 +717,12 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
 
   // A value is configuration, read whole, so its size is not capped. Each
   // shape cost seconds at 16 KiB (cubic) before the scan was linear; at 256
-  // KiB a quadratic scan would too. The bound is generous: a linear scan
-  // takes milliseconds.
+  // KiB a quadratic scan would too. The scan's bound is relative, so that a
+  // quadratic scan fails it on a fast machine too: a value 16 times as long
+  // may take at most 64 times as long (linear: about 16; quadratic: about
+  // 256), each time the fastest of three runs, and 1 ms at least for the
+  // short value, so that timer noise on a scan of microseconds cannot fail
+  // it. The whole check keeps the generous absolute bound.
   it('reads a pathological value in linear time', () => {
     const one = `${rec(0, 'output', 'hello')}\n`;
     const shapes = {
@@ -729,17 +733,49 @@ describe('--secret-file PEM values: body lines, joined body and DER hex', () => 
       'BEGIN and an unclosed END alternating': (n) => '-----BEGIN X----------END X '.repeat(n / 28),
       'BEGIN with a long label': (n) => `-----BEGIN ${'A'.repeat(n)}`,
       'many small blocks': (n) => `-----BEGIN X-----\nQUJDREVGR0g=\n-----END X-----\n`.repeat(n / 46),
+      // A value that holds a closed END line, so a scan cannot stop early
+      // for want of one, and after it BEGIN lines that no END line follows:
+      // a scan that looks for each BEGIN's END to the end of the value is
+      // quadratic here.
+      'a closed END line, then BEGIN lines with no END': (n) => `-----END X-----\n${'-----BEGIN X-----\n'.repeat(n / 18)}`,
     };
-    for (const n of [16 * 1024, 256 * 1024]) {
-      for (const [name, make] of Object.entries(shapes)) {
-        const value = make(n);
+    const scanMs = (value) => {
+      let fastest = Infinity;
+      for (let run = 0; run < 3; run++) {
         const start = process.hrtime.bigint();
         secretVariants(value);
+        fastest = Math.min(fastest, Number(process.hrtime.bigint() - start) / 1e6);
+      }
+      return fastest;
+    };
+    const [SHORT, LONG] = [16 * 1024, 256 * 1024];
+    for (const [name, make] of Object.entries(shapes)) {
+      const short = scanMs(make(SHORT));
+      const long = scanMs(make(LONG));
+      assert.ok(long <= 64 * Math.max(short, 1), `${name}: ${long.toFixed(1)} ms at ${LONG} characters, ${short.toFixed(1)} ms at ${SHORT}`);
+      for (const n of [SHORT, LONG]) {
+        const value = make(n);
+        const start = process.hrtime.bigint();
         check(one, { secrets: new Map([['k', value]]) });
         const ms = Number(process.hrtime.bigint() - start) / 1e6;
         assert.ok(ms < 2000, `${name}, ${value.length} characters: ${ms.toFixed(0)} ms`);
       }
     }
+  });
+
+  // An END line is `-----END <label>-----`: one whose label is not closed
+  // ends no block. A value whose only END line is such is not a block (only
+  // the whole value is registered, as for a BEGIN line with no END), and a
+  // closed END line after it ends the block there, the unclosed one being
+  // no body line.
+  it('does not end a block at an END line whose label is not closed', () => {
+    const open = `-----BEGIN PRIVATE KEY-----\n${LINES[0]}\n${LINES[1]}\n-----END PRIVATE KEY\n`;
+    assert.deepEqual(secretVariants(open), [open, JSON.stringify(open).slice(1, -1)]);
+    const closed = `${open}${LINES[2]}\n-----END PRIVATE KEY-----`;
+    const body = LINES.slice(0, 3).join('');
+    const der = Buffer.from(body, 'base64');
+    const sorted = (xs) => [...new Set(xs)].sort();
+    assert.deepEqual(sorted(secretVariants(closed).slice(2)), sorted([...LINES.slice(0, 3), body, der.toString('hex'), der.toString('hex').toUpperCase(), der.toString('base64url')]));
   });
 
   it('reads a value of 300000 body lines without running out of stack', () => {
