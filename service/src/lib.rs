@@ -5,6 +5,7 @@ use serde::Serialize;
 
 pub mod admin;
 pub mod admin_http;
+pub mod audit_sink;
 pub mod identity;
 pub mod ids;
 pub mod jwk;

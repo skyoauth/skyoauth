@@ -2297,14 +2297,21 @@ async fn the_grants_step_names_the_missing_usage_of_the_migrate_role() {
 // ---------------------------------------------------------------------------
 
 /// `skyoauth-service migrate` with the migrate URL `url` and the runtime
-/// role `runtime_role`, and none of the database variables of the test
-/// environment.
+/// role `runtime_role`, and without the runtime URL of the test environment
+/// (`SKYOAUTH_DATABASE_URL`).
 fn migrate_command(url: &str, runtime_role: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
         .arg("migrate")
+        // `PGHOSTADDR` is inherited. `MigrateConfig` refuses it only when
+        // both `SKYOAUTH_DATABASE_URL` and `SKYOAUTH_DATABASE_MIGRATE_URL`
+        // are set (`persistence/config.rs`), and the next line removes the
+        // first. An inherited one therefore reaches the child as it reaches
+        // the fixture's own connections (`TestDb`, parsed with
+        // `PgConnectOptions::from_str`), which honour it: sqlx dials it
+        // for a URL without `hostaddr`, and `url` keeps the admin URL's
+        // query, so both reach the same server.
         .env_remove("SKYOAUTH_DATABASE_URL")
-        .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_MIGRATE_URL", url)
         .env("SKYOAUTH_DATABASE_RUNTIME_ROLE", runtime_role)
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")

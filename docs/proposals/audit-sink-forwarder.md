@@ -1,7 +1,8 @@
 # Proposal: the D6 audit sink forwarder (syslog over TLS)
 
-Status: proposal, revised twice after review (#237). D6a and D6b are for
-the lead's confirmation; D6d is pending a ruling ("Changing the sink"). Written for the M1a gate's "append-only external audit sink"
+Status: proposal, revised twice after review (#237). D6a is implemented
+(see "D6a as implemented"); D6b is for the lead's confirmation; D6d is
+pending a ruling ("Changing the sink"). Written for the M1a gate's "append-only external audit sink"
 (tasks section 13, D6, ruled by the user, 2026-11-27, relayed by the lead).
 Every choice not in a ruling or a contract is labelled **(pick)** and is an
 implementation choice that the lead or the user may change.
@@ -360,7 +361,8 @@ lead's note), or the lead says if a file is wanted.
 
 **Redaction.** Errors are step kinds, never the underlying text: `resolve`,
 `connect`, `handshake`, `certificate_untrusted`, `certificate_name`,
-`certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`, `timeout`.
+`certificate_expired`, `protocol`, `peer_alert`, `write`, `drain`,
+`peer_silent`, `timeout`.
 `rustls` error text is **never** printed (`NotValidForNameContext` prints
 the certificate's names), and neither `Display` nor `Debug` of any D6 type
 holds an endpoint, a name, a path or a key. A test connects to an acceptor
@@ -394,11 +396,11 @@ client (the operator remote client proposal, #238, "Tests"). No
    an in-process acceptor that records frames and can misbehave (close
    early, stall, drop mid-batch, never reply to `close_notify`). The
    operator remote client proposal (#238) shares the fixture set.
-2. **D6a (coding): configuration, digest, validation.** `SinkConfig`, the
-   digest, `validate` (with the `close_notify` exchange), step kinds and
-   redaction, the `tokio-rustls` client use (so the manifest comment "No code
-   uses it yet" and tasks section 13's TLS dependency note are updated in this
-   PR). No table. Needs slice 1.
+2. **D6a (coding, implemented): configuration, digest, validation.**
+   `SinkConfig`, the digest, `validate` (with the `close_notify` exchange),
+   step kinds and redaction, the `tokio-rustls` client use (so the manifest
+   comment "No code uses it yet" and tasks section 13's TLS dependency note
+   are updated in this PR). No table. Needs slice 1.
 3. **D6b (coding): framing, `audit_sink_cursor` (migration `0012`), grants
    entries, the lease, the forwarding loop.** It forwards **nothing until S8
    writes `audit_sink_config_digest`**; its tests seed the digest by SQL. Unit
@@ -411,6 +413,100 @@ client (the operator remote client proposal, #238, "Tests"). No
    "Changing the sink".** It needs S8's mirror (the change event and the
    digest write), and is ordered with it.
 
+### D6a as implemented
+
+`service/src/audit_sink` (`config.rs`, `validate.rs`), not called by the
+server yet. Where it settles what the text above leaves open (each a
+**pick**):
+
+- `SinkConfig::from_lookup` returns `Ok(None)` when no variable is set; it
+  reads `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` not at all (that set belongs to the
+  handover, D6d, pending its ruling). It builds the `rustls` client
+  configuration once, so a key of an unsupported kind or one that does not
+  match the client certificate is a configuration error. The lookup
+  returns OS strings (`std::env::var_os`): a file variable is a native
+  path that need not be UTF-8, and an endpoint or server name that is not
+  UTF-8 is invalid (`InvalidEndpoint`, `InvalidServerName`), never taken
+  as unset, so it cannot silently select the endpoint's host as the
+  server name or drop mutual TLS.
+- Every certificate of the client certificate file is parsed with
+  `rustls::server::ParsedCertificate` (webpki's certificate parser) before
+  it is hashed: the TLS configuration checks only the leaf against the
+  key, so a malformed intermediate is refused here
+  (`InvalidCertificate`, naming the variable only).
+- A DNS name or server name with a trailing dot is refused (one spelling
+  per name in the digest); a U-label (non-ASCII) name and an IPv6 zone are
+  refused; the port is decimal digits only. The endpoint's host may not be
+  an unspecified address: `0.0.0.0`, `[::]` and the IPv4-mapped
+  `[::ffff:0.0.0.0]` are refused (a sink cannot listen there).
+- Each file must be a regular file (a symbolic link to one is followed)
+  of at most 1 MiB: a FIFO would block the read, a device need not end.
+- PEM: `rustls-pki-types` silently skips a section whose label it does not
+  know, so D6a checks the labels first. In the certificate files (the CA
+  file and the client certificate file), every line holding `-----BEGIN`
+  must start a `CERTIFICATE` section: a private key, a `TRUSTED
+  CERTIFICATE` or an `ENCRYPTED PRIVATE KEY` section is refused. The key
+  file holds exactly one section, labelled `PRIVATE KEY` (PKCS#8), `EC
+  PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY` (PKCS#1); any other label, an
+  `ENCRYPTED PRIVATE KEY` or a `CERTIFICATE` among them, is refused. The
+  key kinds the `ring` provider accepts are RSA of 2048 to 4096 bits, ECDSA
+  on P-256 or P-384 and Ed25519; another kind is `InvalidClientKey`. A
+  sink certificate with a P-521 key fails validation, as `peer_alert` when
+  the sink sends an alert, since the client offers no P-521 signature
+  scheme (a review observation, not tested: the fixture set holds no P-521
+  certificate).
+- The digest's `endpoint` writes an IPv6 host in brackets
+  (`[2001:db8::1]:6514`), and `server_name` writes an IP literal without
+  them.
+- `validate` has two deadlines of 10 s, as "Deadlines" says: resolve,
+  connect and handshake together, then the `close_notify` exchange, so it
+  can take about 20 s. D6c must keep it off the startup critical path (run
+  it beside startup, not before the listener). Resolution is `getaddrinfo`
+  on a `tokio` blocking-pool thread: when the deadline passes, the thread
+  stays held until `getaddrinfo` returns. The resolved addresses are tried
+  in order, one at a time. It returns the validation time (`SystemTime`)
+  and logs nothing; the caller (D6c) raises the alert.
+- The closing exchange runs in the order of "Reading and forwarding": our
+  `close_notify` is flushed with the TCP connection still open for
+  writing; the half-close follows only once the sink's `close_notify` has
+  arrived, and the raw socket is then read to the FIN. A sink that waits
+  for our FIN before it answers is `peer_silent`. Reads go through a
+  stream that never crosses a TLS record boundary, so `rustls` (which
+  drops whatever it buffered past a `close_notify`) never holds a byte
+  after the sink's `close_notify`: such a byte, even one in the same
+  segment, stays in the socket and fails the FIN check as `drain`.
+- Step kinds: the twelve of "Redaction", `peer_silent` among them
+  ("Reading and forwarding"). An early `close_notify` or data from the sink, data
+  after our `close_notify`, a close without the sink's `close_notify`, any
+  byte after the sink's `close_notify`, a reset, or no FIN in time after
+  our half-close are `drain`; a
+  not-yet-valid certificate is `certificate_expired`; an alert after the
+  handshake (a refused client certificate in TLS 1.3) is `peer_alert`; a
+  stall of our own `close_notify` (or of the half-close) is `timeout`, and
+  an error while sending either is `write`.
+- The tests use an acceptor of their own (`audit_sink::test_acceptor`, unit
+  tests only), as the test session's acceptor (slice 1) is not on main;
+  they read the committed fixture set at run time and fix both clocks at
+  its `clock`. The `[::1]` endpoint test returns early on a host without
+  IPv6 loopback.
+
+**Known gaps, for D6b** (the forwarder reuses this connect and close code):
+
+- The connection attempts are sequential, with no timeout per address: a
+  blackholed first address (one that drops the SYN) uses up the whole
+  10 s connect deadline, and the addresses after it are never tried. D6b
+  must fix this (a per-address timeout, or attempts in parallel with a
+  delay, as Happy Eyeballs does).
+- Detecting an early close (step 1 of the exchange) polls the read side
+  once, without waiting, after the handshake: it sees only what has
+  arrived by the end of the handshake. A `close_notify` or data arriving
+  later, while ours is in flight, is the crossing of closes that "Reading
+  and forwarding" describes and cannot rule out from the sender's side.
+- An IPv4-mapped IPv6 endpoint (`[::ffff:192.0.2.1]:6514`) gives the
+  default server name `::ffff:192.0.2.1`, an IPv6 address, which does not
+  match an IPv4 subjectAltName `192.0.2.1`: such an endpoint needs
+  `SKYOAUTH_AUDIT_SINK_SERVER_NAME`, or the IPv4 form.
+
 ## Reconciliation
 
 Wording and text that D6 changes or contradicts, to be updated with the
@@ -420,8 +516,9 @@ slice that makes them stale:
   old sink" (change handover, above); "observed sink health is a metric and
   health signal" (`SinkStatus` is that signal); "Still open: the sink TLS
   trust settings and alert routing" (trust is the operator's CA file; alert
-  routing stays open).
-- threat-model lines 1406 to 1407: the same "still open" sentence.
+  routing stays open: amended in D6a).
+- threat-model lines 1406 to 1408: the same "still open" sentence (amended
+  in D6a).
 - ADR-002 item 4 (the sink requirement and "sink delivery failures", the
   lines about the sink in its item 4 and the audit of emergency disable): the
   same sink wording, unchanged by D6a and D6b; D6 adds no contradiction, but
