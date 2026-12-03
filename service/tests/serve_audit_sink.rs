@@ -1,9 +1,11 @@
 //! The audit sink in the server (slice D6c of
 //! `docs/proposals/audit-sink-forwarder.md`): after the start checks the
 //! server reads `SKYOAUTH_AUDIT_SINK_*`. No variable: one INFO line and
-//! nothing else. A partial or invalid configuration: exit 1 naming the
-//! variable. A configured sink: a background task, spawned before the
-//! listener binds, validates the sink (a failure alerts with
+//! nothing else. A partial or invalid configuration never stops the
+//! server: it serves, alerts with `audit_sink.config_invalid` naming the
+//! variable, and forwards nothing. A configured sink: a background task,
+//! spawned before the listener binds, validates the sink (a failure
+//! alerts with
 //! `audit_sink.validate_failed`, forwards nothing and is retried; the
 //! server serves all along) and then forwards the audit events on the
 //! runtime pool; SIGTERM stops it with the listener, and the forwarder
@@ -537,18 +539,26 @@ async fn the_server_listens_while_the_sink_validation_waits() {
     runtime.drop().await;
 }
 
-/// A partial or invalid sink configuration refuses the start after the
-/// start checks: exit 1, the variable named, no value printed, no
-/// `listening` line.
-#[tokio::test]
+/// A partial or invalid sink configuration never stops the server
+/// (IR-053; A19): it starts, listens and serves, raises
+/// `audit_sink.config_invalid` naming the variable (no value printed),
+/// starts no forwarder and forwards nothing, even with a reachable sink
+/// at the endpoint; SIGTERM stops it at once, exit 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_partial_or_invalid_sink_configuration_refuses_to_start_naming_the_variable() {
+async fn a_partial_or_invalid_sink_configuration_alerts_naming_the_variable_and_the_server_serves()
+{
     let runtime = RuntimeDb::create().await;
     let fixture = Fixture::load();
+    let sink = Sink::start(&fixture).await;
     let ca = CaFile::new(&fixture.certificate("server_ca"));
-    let endpoint = "sink-value-7c1d.invalid:6514";
+    append(&runtime.pool, "aud_1").await;
     let cases: [(Vec<(&str, OsString)>, &str); 3] = [
-        (vec![(ENDPOINT_VAR, endpoint.into())], CA_FILE_VAR),
+        // A reachable sink, but no CA file: a partial configuration.
+        (
+            vec![(ENDPOINT_VAR, sink.address.to_string().into())],
+            CA_FILE_VAR,
+        ),
         (
             vec![
                 (ENDPOINT_VAR, "sink-value-7c1d.invalid:99999".into()),
@@ -565,18 +575,40 @@ async fn a_partial_or_invalid_sink_configuration_refuses_to_start_naming_the_var
         let mut command = server_command(Some(&runtime.url));
         command.envs(vars);
         let mut server = Running::spawn(command);
-        let (code, _) = server.exit_within(Duration::from_secs(60));
-        let logs = server.logs();
-        assert_eq!(code, Some(1), "{logs}");
+        let address = server.address();
+        let logs = server.wait_for("audit_sink.config_invalid", Duration::from_secs(30));
         assert!(logs.contains("start checks passed"), "{logs}");
-        let refusal = logs
+        let alert = logs
             .lines()
-            .find(|line| line.contains("the server refuses to start"))
-            .unwrap_or_else(|| panic!("no refusal: {logs}"));
-        assert!(refusal.contains(named), "{refusal}");
-        assert!(!logs.contains("listening"), "{logs}");
+            .find(|line| line.contains("alert=\"audit_sink.config_invalid\""))
+            .unwrap_or_else(|| panic!("no alert: {logs}"));
+        assert!(alert.contains(" ERROR "), "{alert}");
+        assert!(alert.contains(&format!("variable=\"{named}\"")), "{alert}");
+        assert!(alert.contains("nothing is forwarded"), "{alert}");
+        assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
+        // No forwarder: no validation, no lease, nothing sent.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(cursor(&runtime.pool).await, (0, false));
+        assert!(sink.sequences().is_empty());
+        assert!(get_healthz(&address).starts_with("HTTP/1.1 200 OK"));
+
+        server.sigterm();
+        let (code, took) = server.exit_within(Duration::from_secs(30));
+        let logs = server.logs();
+        assert_eq!(code, Some(0), "{logs}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // Once at start; the next is a minute away.
+        assert_eq!(
+            logs.matches("audit_sink.config_invalid").count(),
+            1,
+            "{logs}"
+        );
+        assert!(!logs.contains("refuses to start"), "{logs}");
+        assert!(!logs.contains("validating it in the background"), "{logs}");
+        assert!(!logs.contains("audit_sink.validate_failed"), "{logs}");
         assert!(!logs.contains("sink-value-7c1d"), "{logs}");
         assert!(!logs.contains("sink-ca.pem"), "{logs}");
+        assert!(!logs.contains(&sink.address.to_string()), "{logs}");
     }
     runtime.drop().await;
 }

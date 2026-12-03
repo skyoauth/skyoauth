@@ -31,9 +31,12 @@
 //! leaves the sink unvalidated: the [`SinkTask`] raises an alert, forwards
 //! nothing and validates again with backoff, and the service still serves,
 //! so emergency disable and standby promotion are never refused (IR-053;
-//! A19). A [`SinkConfigError`] (a partial or invalid configuration) is
-//! the caller's to handle: the server refuses to start on it, naming the
-//! variable, as it does for its database URL (D6c, the lead's plan).
+//! A19). A [`SinkConfigError`] (a partial or invalid configuration) never
+//! stops the service either ("Parsing never stops the service"): the
+//! server starts a [`SinkTask::config_error`] task, which forwards
+//! nothing, reports the error in its [`SinkStatus`] and raises
+//! `audit_sink.config_invalid`, naming the variable, at start and every 60
+//! seconds; the server serves.
 //!
 //! # Redaction
 //!

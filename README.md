@@ -278,9 +278,11 @@ these variables after its start checks:
 
 - No variable set: one INFO line (`no audit sink is configured`), and the
   server serves as before; no event is forwarded.
-- A partial or invalid configuration (below): the server refuses to start
-  and exits 1, naming the variable, never its value, as it does for its
-  database URL.
+- A partial or invalid configuration (below) never stops the server: it
+  starts and serves as usual, forwards nothing, and raises
+  `audit_sink.config_invalid` (error), naming the variable, never its
+  value, at start and then once a minute. The environment does not change
+  while the server runs: correct the configuration and restart.
 - A configuration that parses: the server starts a background task and
   binds its listener without waiting for it. The task validates the sink
   (below); a failed validation raises `audit_sink.validate_failed` with
@@ -340,10 +342,10 @@ these variables after its start checks:
 - A validation error leaves the sink unvalidated: it raises an alert and
   never stops the service, so emergency disable and standby promotion are
   never refused. A configuration error (a partial or invalid
-  configuration) does stop the start, as above (whether an unvalidated
-  sink should stop it instead is open, see the
-  [proposal](docs/proposals/audit-sink-forwarder.md), "D6c as
-  implemented").
+  configuration) does not stop the start either, as above. Failing the
+  start on either is an option for the user, not chosen here (see the
+  [proposal](docs/proposals/audit-sink-forwarder.md), open questions 4
+  and 5).
 - Validation connects with TLS 1.2 or 1.3, checks the certificate against
   the CA file and the server name, sends no event, and runs the
   `close_notify` exchange: we send our `close_notify` and keep the TCP

@@ -76,10 +76,10 @@ which D6 does not add, so it is a residual for M1a.
 **Parsing never stops the service.** A configuration or validation error
 leaves the sink "not configured" with an alert; the service still starts, so
 emergency disable and standby promotion are never refused (IR-053; A19).
-*D6c departs from this for a configuration error* (the lead's plan): a
-partial or invalid configuration refuses the start, naming the variable,
-as a bad database URL does; a validation error still never stops the
-service. See "D6c as implemented" and open question 5.
+D6c follows this for a configuration error too (the lead's ruling, open
+question 5): a partial or invalid configuration does not stop the start;
+the server serves, alerts naming the variable and forwards nothing. See
+"D6c as implemented".
 
 **Digest, split from validation (pick).** `SinkConfig::digest()` is pure
 (no network): SHA-256 over `skyoauth.audit-sink.v1` + 0x00 + the JCS JSON
@@ -603,7 +603,9 @@ departs from it (each a **pick**):
   simplest rule that leaves time for every address; no Happy Eyeballs).
   Its test feeds `connect_first` a connector that never completes for one
   address, so it needs no unroutable network.
-- **`SinkStatus`** has `configured`, `validated`, `last_ok_sequence` (the
+- **`SinkStatus`** has `configured`, `config_error` (added in D6c: the
+  configuration error, naming the variable, when the variables are set
+  but do not parse; `None` otherwise), `validated`, `last_ok_sequence` (the
   cursor's `acked_sequence` as last seen, also when another replica
   advanced it), `lag_events` and `lag_seconds` (the text's `lag`, in events
   and in seconds as `delivery_failed` reports it: the head minus the cursor,
@@ -676,10 +678,19 @@ marked as the lead's):
   pool is kept (`RuntimePool::into_pool`), `serve()` reads
   `SinkConfig::from_env()`. `None`: one INFO line (`no audit sink is
   configured (SKYOAUTH_AUDIT_SINK_ENDPOINT is not set); audit events are
-  not forwarded`) and nothing else changes. An error: the pool is closed
-  and the start is refused, exit 1, with the error's text, which names the
-  variable and never a value (the lead's plan; a departure from "Parsing
-  never stops the service", open question 5). A configuration: a
+  not forwarded`) and nothing else changes. An error never stops the
+  service ("Parsing never stops the service"; IR-053; A19; the lead's
+  ruling, open question 5): `serve()` spawns `SinkTask::config_error`
+  instead of a forwarder and serves as usual. That task forwards nothing
+  (no forwarder, no connection, no database statement), reports the
+  error in its `SinkStatus` (`config_error`, the error naming the
+  variable; `configured` false) and raises `audit_sink.config_invalid`
+  (error, with the error's text and a `variable` field, which name the
+  variable and never a value) once at start and then every 60 seconds,
+  the forwarder's cadence for a standing condition, until the stop
+  signal, which ends it at once. It does not read the environment again:
+  it cannot change while the process runs, so there is nothing to retry
+  until a restart with a corrected configuration. A configuration: a
   `SinkTask` is spawned on a clone of the runtime pool's handle (one
   pool, its connections shared with the server) **before** the listener
   binds, and returns at once: the listener never waits for a validation.
@@ -772,8 +783,14 @@ marked as the lead's):
   answers the handshake (the listener binds within seconds, before the
   10-second validation fails as `timeout`; SIGTERM during the next
   validation stops the server at once); a partial or invalid
-  configuration (exit 1, the variable named, no value); no sink variable
-  (one INFO line). Unit tests of the task, in `forward.rs`, through
+  configuration (the server listens and serves `/healthz`,
+  `audit_sink.config_invalid` names the variable and prints no value,
+  nothing is forwarded to a reachable sink and no lease is taken, and
+  SIGTERM stops it at once, exit 0); no sink variable (one INFO line).
+  Unit tests of the configuration error task, in `task.rs`: the status,
+  the alert at start and at each repeat (shortened) with no busy loop,
+  the stop, the 60-second default and the variable each error names.
+  Unit tests of the task, in `forward.rs`, through
   `SinkTask::start`, the function `SinkTask::spawn` calls: a validation
   that fails and then passes (the status, the alert, nothing acquired
   during the backoff, then forwarding and the release), a stop during a
@@ -811,8 +828,9 @@ slice that makes them stale:
   `service/Cargo.toml` ("no code uses it", "wired at S7"): D6a uses it as a
   client (amended in D6a); tasks section 13, "D6 audit sink": "D6c wires
   the forwarder into `serve()`" (amended in D6c).
-- This proposal's "Parsing never stops the service": D6c refuses the start
-  on a configuration error (marked there; open question 5).
+- This proposal's "Parsing never stops the service": D6c first refused the
+  start on a configuration error; resolved by open question 5, D6c now
+  follows the text as written.
 - [runtime-role-split.md](runtime-role-split.md) section 4 and the migrations
   README: the new table, its grants and its triggers.
 - [mirror-revision-rule.md](mirror-revision-rule.md) lines 306 to 307, "the
@@ -833,9 +851,13 @@ slice that makes them stale:
 4. **An unvalidated sink at start** (not ruled by the user, lead's
    default): D6c alerts and retries; failing the start is the alternative
    ("D6c as implemented").
-5. **A configuration error at start**: D6c refuses the start (the lead's
-   plan), where "Parsing never stops the service" says the service still
-   starts; IR-053 and A19 say a missing or failed sink never blocks
-   emergency disable or standby promotion, which a refused start does
-   until the configuration is fixed. The lead confirms one of the two, and
-   the text follows.
+5. **A configuration error at start** (resolved, the lead's ruling: the
+   spec wins). The spec as written applies: "Parsing never stops the
+   service", and IR-053 and A19 say a missing or failed sink never blocks
+   emergency disable or standby promotion, which a refused start would
+   until the configuration is fixed. D6c no longer refuses the start: the
+   server serves, raises `audit_sink.config_invalid` naming the variable
+   at start and every 60 seconds, forwards nothing and reports the error
+   in `SinkStatus` ("D6c as implemented"). Failing the start on a bad
+   configuration remains an option for the user to take up, not chosen
+   here.

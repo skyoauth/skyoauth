@@ -64,7 +64,9 @@
 //! `audit_sink.release_timeout` and, before forwarding starts,
 //! `audit_sink.validate_failed` (error, every failed validation: the step
 //! and the failure count). The [`SinkTask`](super::SinkTask) adds
-//! `audit_sink.stop_timeout` and `audit_sink.task_failed`.
+//! `audit_sink.stop_timeout`, `audit_sink.task_failed` and, for a partial
+//! or invalid configuration (no forwarder then),
+//! `audit_sink.config_invalid`.
 
 use std::{
     fmt,
@@ -82,12 +84,17 @@ use tokio::{
 use tokio_rustls::rustls::ClientConfig;
 
 use super::{
-    config::SinkConfig,
+    config::{SinkConfig, SinkConfigError},
     cursor::{self, Acked, Bound, Holder, Lease, StoreError, Timeouts},
     frame::{self, FrameError, hex},
     validate::{self, StepKind},
 };
 use crate::persistence::registry::{AuditEvent, first_oversized_event, read_events_after};
+
+/// How often a standing condition is logged again: the forwarder's
+/// standing alerts and the outage head, and the
+/// [`SinkTask`](super::SinkTask)'s configuration alert.
+pub(super) const ALERT_REPEAT: Duration = Duration::from_secs(60);
 
 /// The forwarder's limits and deadlines (all picks of the proposal).
 #[derive(Debug, Clone, Copy)]
@@ -134,7 +141,7 @@ impl Default for Settings {
             poll: Duration::from_secs(2),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
-            repeat: Duration::from_secs(60),
+            repeat: ALERT_REPEAT,
             timeouts: Timeouts {
                 statement: Duration::from_secs(5),
                 idle: Duration::from_secs(10),
@@ -151,6 +158,11 @@ impl Default for Settings {
 pub struct SinkStatus {
     /// A sink configuration parsed.
     pub configured: bool,
+    /// The audit sink variables are set but do not form a valid
+    /// configuration: why, naming the variable, never its value. Nothing
+    /// is forwarded, and `configured` is false. The environment does not
+    /// change while the server runs, so this holds until a restart.
+    pub config_error: Option<SinkConfigError>,
     /// Its startup validation passed.
     pub validated: bool,
     /// The cursor's `acked_sequence` as last seen: the highest sequence the
@@ -173,11 +185,21 @@ impl SinkStatus {
     pub fn not_configured() -> Self {
         Self {
             configured: false,
+            config_error: None,
             validated: false,
             last_ok_sequence: None,
             lag_events: None,
             lag_seconds: None,
             consecutive_failures: 0,
+        }
+    }
+
+    /// The status of a partial or invalid configuration, `error`: nothing
+    /// is forwarded ([`SinkStatus::config_error`]).
+    pub fn config_error(error: SinkConfigError) -> Self {
+        Self {
+            config_error: Some(error),
+            ..Self::not_configured()
         }
     }
 
@@ -1185,6 +1207,7 @@ mod tests {
             status,
             SinkStatus {
                 configured: true,
+                config_error: None,
                 validated: true,
                 last_ok_sequence: None,
                 lag_events: None,
