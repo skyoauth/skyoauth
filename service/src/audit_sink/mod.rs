@@ -55,3 +55,5 @@ pub use validate::{StepKind, ValidateError, validate};
 
 #[cfg(test)]
 mod test_acceptor;
+#[cfg(test)]
+mod test_logs;

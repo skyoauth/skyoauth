@@ -27,13 +27,17 @@ const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
 /// Acquire or renew: `$1` the owner, `$2` the TTL in milliseconds, `$3` the
 /// forwarder's digest. The digest predicates are in the `WHERE`, so a
 /// replica whose digest differs from the policy row's, or from the one the
-/// cursor was advanced under, never takes or renews the lease.
+/// cursor was advanced under, never takes or renews the lease. It also
+/// returns the audit chain head as this statement sees it (one snapshot
+/// with the digest check, no row lock): the bound of the cycle's read.
 const ACQUIRE: &str = "UPDATE audit_sink_cursor \
      SET lease_owner = $1, lease_expires_at = now() + $2::bigint * interval '1 millisecond' \
      WHERE (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at < now()) \
        AND (config_digest IS NULL OR config_digest = $3) \
        AND $3 = (SELECT audit_sink_config_digest FROM instance_security_policy) \
-     RETURNING acked_sequence, acked_hash";
+     RETURNING acked_sequence, acked_hash, \
+       (SELECT h.sequence FROM audit_chain_head h) AS bound_sequence, \
+       (SELECT h.head_hash FROM audit_chain_head h) AS bound_hash";
 
 /// Why an acquire returned no row: the cursor's digest and the policy
 /// row's (`NULL` when there is no policy row).
@@ -72,11 +76,20 @@ pub(super) struct Acked {
     pub(super) hash: Option<[u8; 32]>,
 }
 
+/// The audit chain head an acquire saw: the cycle reads no event past
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bound {
+    pub(super) sequence: i64,
+    /// `None` at sequence 0.
+    pub(super) hash: Option<[u8; 32]>,
+}
+
 /// The outcome of an acquire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lease {
-    /// This forwarder holds the lease.
-    Held(Acked),
+    /// This forwarder holds the lease; the cursor and the chain head.
+    Held(Acked, Bound),
     /// Another forwarder with a matching digest holds the lease.
     Busy,
     /// The policy row has no sink digest (S8's mirror has not written one,
@@ -151,10 +164,16 @@ pub(super) async fn acquire(pool: &PgPool, holder: &Holder) -> Result<Lease, Sto
         .fetch_optional(&mut *transaction)
         .await?;
     let lease = match row {
-        Some(row) => Lease::Held(Acked {
-            sequence: row.try_get("acked_sequence")?,
-            hash: hash_of(row.try_get("acked_hash")?)?,
-        }),
+        Some(row) => Lease::Held(
+            Acked {
+                sequence: row.try_get("acked_sequence")?,
+                hash: hash_of(row.try_get("acked_hash")?)?,
+            },
+            Bound {
+                sequence: row.try_get("bound_sequence")?,
+                hash: hash_of(row.try_get("bound_hash")?)?,
+            },
+        ),
         None => {
             let row = sqlx::query(DIAGNOSE).fetch_one(&mut *transaction).await?;
             let cursor: Option<Vec<u8>> = row.try_get("config_digest")?;
@@ -237,6 +256,8 @@ mod tests {
         );
         assert!(RELEASE.ends_with("WHERE lease_owner = $1"));
         assert!(!ACQUIRE.contains("FOR UPDATE") && !ADVANCE.contains("FOR UPDATE"));
+        // The bound comes from the acquire's own statement.
+        assert!(ACQUIRE.contains("(SELECT h.sequence FROM audit_chain_head h) AS bound_sequence"));
     }
 
     #[test]

@@ -183,7 +183,10 @@ mod tests {
         let mut previous: Option<[u8; 32]> = None;
         for event in [&first, &second] {
             let frame = frame(event).unwrap();
-            let (_, message) = split(&frame);
+            let (count, message) = split(&frame);
+            // The octet count counts bytes, not characters (the second
+            // event's euro sign is three bytes).
+            assert_eq!(count, message.len());
             let json = message.split_once(" - audit - ").unwrap().1;
             let mut object: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(json).unwrap();

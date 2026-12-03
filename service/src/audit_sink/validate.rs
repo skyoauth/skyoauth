@@ -428,11 +428,7 @@ pub(super) fn read_step(error: &io::Error) -> StepKind {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        io::Write,
-        sync::{Arc, Mutex},
-    };
+    use std::{collections::HashMap, sync::Arc};
 
     use tokio::net::TcpListener;
 
@@ -440,6 +436,7 @@ mod tests {
     use crate::audit_sink::{
         CA_FILE_VAR, CLIENT_CERT_FILE_VAR, CLIENT_KEY_FILE_VAR, ENDPOINT_VAR, SERVER_NAME_VAR,
         test_acceptor::{Acceptor, Behaviour, Fixture},
+        test_logs::Capture,
     };
 
     const SHORT: Duration = Duration::from_millis(500);
@@ -876,32 +873,11 @@ mod tests {
         assert!(acceptor.report().await.client_close_notify);
     }
 
-    /// A `tracing` writer that keeps every line.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn a_name_mismatch_reveals_no_name_of_the_certificate() {
         let fixture = Fixture::load();
         let sentinel = fixture.sentinel();
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let capture = Capture::start();
         tracing::trace!("capture check");
 
         let acceptor = Acceptor::start(&fixture, "server_sentinel", None, Behaviour::Clean).await;
@@ -915,7 +891,7 @@ mod tests {
         let error = run(&fixture, &config, LONG, LONG).await.unwrap_err();
         assert_eq!(error.step(), StepKind::CertificateName);
 
-        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let logs = capture.logs();
         assert!(logs.contains("capture check"), "the capture works");
         for output in [
             error.to_string(),

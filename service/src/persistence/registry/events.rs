@@ -755,16 +755,11 @@ impl StoredEvent {
     }
 }
 
-/// The events after a sequence, in order, for the audit sink forwarder.
-const READ_EVENTS_AFTER: &str = concat!(
-    "SELECT ",
-    event_columns!(),
-    " FROM audit_event WHERE sequence > $1 ORDER BY sequence LIMIT $2"
-);
-
-/// Reads up to `limit` events with a `sequence` above `after`, in sequence
+/// Reads up to `limit` events with a `sequence` above `after` and at most
+/// `bound` (the chain head the forwarder's acquire saw), in sequence
 /// order, with a plain read (no row lock), for the audit sink forwarder
-/// (`crate::audit_sink`; D6 proposal, "Reading and forwarding"). Each is
+/// (`crate::audit_sink`; D6 proposal, "Reading and forwarding"). The query
+/// is [`verify_audit_chain`]'s own page read. Each is
 /// the stored event with its hash recomputed from its columns and its
 /// stored `prev_hash`, exactly as [`verify_audit_chain`] recomputes it, or
 /// `Err(sequence)` for a row the writer could not have written
@@ -774,10 +769,12 @@ const READ_EVENTS_AFTER: &str = concat!(
 pub(crate) async fn read_events_after(
     connection: &mut PgConnection,
     after: i64,
+    bound: i64,
     limit: i64,
 ) -> Result<Vec<Result<AuditEvent, i64>>, RegistryError> {
-    let rows = sqlx::query(READ_EVENTS_AFTER)
+    let rows = sqlx::query(READ_EVENTS)
         .bind(after)
+        .bind(bound)
         .bind(limit)
         .fetch_all(&mut *connection)
         .await?;

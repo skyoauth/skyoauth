@@ -389,11 +389,13 @@ and `consume_assertion_set`.
   `pg_catalog` and `pg_temp` for the chain functions of `0002` (:320-378),
   the `0004` binding-set check (:618-620) and the `0009` list guard
   (:133-135); `pg_catalog, pg_temp` for the others (`0002`, `0005`, `0006`,
-  `0009`, `0010`:81-84, `0011`:96-99), the table readers among them naming
-  their tables with the schema resolved at migrate time. The one exception
-  is `skyoauth_reject_mutation()` of `0001`, which resolves no names and is
-  unpinned by design (README :78-82). None is `SECURITY DEFINER`; `0005`,
-  `0010` and `0011` say `SECURITY INVOKER` explicitly. So there is no
+  `0009`, `0010`:81-84, `0011`:96-99, and
+  `skyoauth_audit_sink_cursor_monotonic()` of `0012`:85-89), the table
+  readers among them naming their tables with the schema resolved at
+  migrate time. The one exception is `skyoauth_reject_mutation()` of
+  `0001`, which resolves no names and is unpinned by design (README
+  :78-82). None is `SECURITY DEFINER`; `0005`, `0010`, `0011` and `0012`
+  say `SECURITY INVOKER` explicitly. So there is no
   in-place amendment and no `ALTER FUNCTION ... SET search_path`.
 - **The proof exists for a non-owner role.** The catalog test
   `assert_functions_pin_search_path` (`service/tests/schema_foundation.rs:196-259`)
@@ -658,7 +660,7 @@ unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
   and `admin_role_binding.role`, among other tables).
   `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
   in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
-  columns for all 28 tables, written out in the test, and compares each
+  columns for all 29 tables, written out in the test, and compares each
   entry with them; widening an entry now takes a second edit. The two
   gains above and a column on an `UPDATE`-less table fail it.
 - *Mutants*, each applied alone to the grants file and run against the

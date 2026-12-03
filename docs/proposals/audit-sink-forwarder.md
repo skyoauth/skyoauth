@@ -546,12 +546,18 @@ departs from it (each a **pick**):
 - **The monotonic trigger** checks only an update that changes
   `acked_sequence`; a lease acquire, renewal or release reads no table. A
   missing head row refuses the change. The head bound applies to a
-  decrease too.
+  decrease too. The decrease rule (refused while `config_digest` is not
+  distinct from its old value) is correct as written, per review; the
+  case of a decrease with the digest `NULL` before and after goes into the
+  test session's conformance test of the trigger.
 - **The advance** adds `(config_digest IS NULL OR config_digest = $own)` to
   the `WHERE` of "Advance" above, as the acquire has it, so a cursor
   re-keyed under another digest between the acquire and the advance is not
-  overwritten. The acquire returns `acked_sequence` and `acked_hash`, and
-  sets no `updated_at` (as written above). When it returns no row, the same
+  overwritten. The acquire returns `acked_sequence` and `acked_hash` and,
+  in the same statement (one snapshot with the digest check, no row
+  lock), the chain head's `sequence` and `head_hash`: the cycle's bound
+  (review of #254; D6d needs the bound too). It sets no `updated_at` (as
+  written above). When it returns no row, the same
   transaction reads the cursor's and the policy row's digests to tell the
   cases apart: no policy row or a `NULL` digest (`NotMirrored`: a warning,
   not a failure, and the steady state until S8), a different policy digest
@@ -561,7 +567,13 @@ departs from it (each a **pick**):
   `statement_timeout` and `lock_timeout` of 5 s and an
   `idle_in_transaction_session_timeout` of 10 s, set with `set_config(...,
   true)`. The read step is a transaction too (for its timeouts), with a
-  plain read of the head and of the batch, no row lock.
+  plain read of the batch, `sequence > acked AND sequence <= bound`, no
+  row lock: an event appended after the acquire waits for the next cycle,
+  and the lag is measured against the same bound.
+- **Deferred to D6c:** bound each row's size in SQL (`octet_length` of the
+  variable columns) before fetching up to 500 rows, so an oversized row
+  stalls without being fetched whole; today the 8 KiB frame check runs
+  after the fetch.
 - **Deadlines.** The 60 s covers the whole cycle, from before the acquire
   to the advance; each network step gets the smaller of its own deadline
   and what remains. A timeout fails the cycle with `timeout` and drops the
@@ -601,14 +613,16 @@ departs from it (each a **pick**):
 - **Alerts** are `tracing` events with an `alert` field:
   `audit_sink.delivery_failed` (every failed batch, with the step, the lag
   and the failure count), `audit_sink.outage_head` (the head's sequence and
-  hash at an outage's first failed batch and every 60 s during it),
+  hash, as the cycle's acquire saw them, at an outage's first failed batch
+  and every 60 s during it),
   `audit_sink.cursor_link_mismatch` (each batch whose first `prev_hash` is
   not the cursor's `acked_hash`; forwarding goes on),
   `audit_sink.stalled`, `audit_sink.digest_mismatch`,
   `audit_sink.sink_changed`, `audit_sink.not_mirrored` (each at the first
   cycle of the condition and every 60 s while it lasts),
-  `audit_sink.lease_lost` and `audit_sink.store_failed` (the SQLSTATE
-  only). None carries an endpoint, a name or event content.
+  `audit_sink.lease_lost`, `audit_sink.store_failed` (the SQLSTATE
+  only) and `audit_sink.release_timeout` (below). None carries an
+  endpoint, a name or event content.
 - **Backoff.** After the `n`th failure in a row: 1 s doubled `n - 1`
   times, capped at 60 s, then a uniform draw between half of it and all of
   it from `getrandom`, never below 1 s. Only a failed batch and a store
@@ -617,7 +631,18 @@ departs from it (each a **pick**):
   `outage_head` (the head is not known to the timed-out step).
 - **Lease owner**: 16 bytes of `getrandom` in hex, one per `Forwarder`. At
   shutdown `run` drops a cycle in progress (its batch is sent again) and
-  releases the lease.
+  releases the lease within 10 s, the pool's connection included (review
+  of #254); past that it logs `audit_sink.release_timeout` and returns, and
+  the lease expires on its own (120 s).
+- **Unit test hygiene** (review of #254): the database tests drop their
+  database and their `_fwd` role with one statement each (`DROP DATABASE`
+  cannot run in a multi-statement query's implicit transaction); a failed
+  drop panics in `Db::drop` and is printed to standard error from `Drop`,
+  which also runs while a failed test unwinds, where a panic would abort.
+  The log assertions use one global `tracing` subscriber with a dynamic
+  filter that captures per thread (`audit_sink::test_logs`): a scoped
+  subscriber lost its events when a parallel test thread cached a
+  callsite's interest as never.
 - **Code outside the new files.** D6a's `validate.rs` exports its connect,
   close and read helpers and `RecordStream` to the module (`pub(super)`),
   and its `connect_first` takes the connect deadline and a connector (the
