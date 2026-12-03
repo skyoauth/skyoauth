@@ -172,8 +172,9 @@ over the limit raises `SIGXFSZ`, whose default action ends the process
 before it can empty `--out`: the challenge was issued, `--out` is left
 partial or empty, and no message says so, with no exit code of its own
 (as for `sign`, [D1](operator-cli-artifacts.md)). The binary handles no
-signal; the exit 3 of a write over the limit holds only where `SIGXFSZ`
-is ignored. The same signal can also come later, when a redirected summary
+signal; the exit 3 of a write over the limit holds where `SIGXFSZ`
+is ignored or blocked, since the write then fails with an error instead of a
+signal. The same signal can also come later, when a redirected summary
 reaches its size limit after `--out` was saved, so an unexplained signal
 does not show that `--out` is incomplete: keep an `--out` that existed,
 and verify a nonempty new `--out` (`verify-challenge`) before removing it.
