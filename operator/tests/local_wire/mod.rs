@@ -1708,9 +1708,29 @@ fn every_wire_fixture_file_and_case_is_covered() {
         assert!(reply_names.contains(text(step, "reply")), "{step}");
     }
     // Every success shape is in the exchange, so each golden success line
-    // is one the service sent.
+    // is one the service sent; the replies of a state the exchange on a
+    // fresh database never reaches are each checked against the service by
+    // a test of their own.
     let exchanged: BTreeSet<&str> = steps.iter().map(|step| text(step, "reply")).collect();
     for case in replies.iter().filter(|case| text(case, "reply") != "error") {
-        assert!(exchanged.contains(text(case, "case")), "{case}");
+        assert!(
+            exchanged.contains(text(case, "case"))
+                || OUTSIDE_THE_EXCHANGE.contains(&text(case, "case")),
+            "{case}"
+        );
+    }
+    for name in OUTSIDE_THE_EXCHANGE {
+        assert!(!exchanged.contains(name), "{name}");
+        assert!(reply_names.contains(name), "{name}");
     }
 }
+
+/// The golden success replies that no step of the exchange sends, since
+/// the exchange starts from an empty database: `status_policy_only`, a
+/// `status` on a database that holds only the policy row (the state the
+/// service's first start leaves, Q7 of
+/// `docs/proposals/local-socket-binding.md`), the reply to the golden
+/// `status_empty` request, which `service/tests/local_transport.rs`
+/// (`status_reports_the_policy_rows_instance_before_bootstrap`) checks
+/// byte for byte against the transport.
+const OUTSIDE_THE_EXCHANGE: [&str; 1] = ["status_policy_only"];

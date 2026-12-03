@@ -254,26 +254,24 @@ T00.8–T00.17 and Gate M0):
   row, the state of a service started before bootstrap, is adopted:
   bootstrap keeps its stored `instance_id` and writes nothing to the row.
   A bootstrap request with another `instance_id` is refused, naming
-  neither value, and writes nothing; bootstrap stays open. This is the
-  lead's ruling on IR-053 and IR-057 read together. IR-053 says
-  "`single_actor_mode` is set at install, and the row mirrors it" and that
-  a change is "recorded in an audit event at startup"; IR-057 says the
-  `instance_id` is "generated once, at first bootstrap, and stored
-  immutably on the `InstanceSecurityPolicy` row". Neither says that the
-  row exists before bootstrap, nor that it does not. The startup path does
-  not exist yet; a startup that creates the row before bootstrap needs an
-  `instance_id` then, which contradicts "generated at first bootstrap"
-  unless startup generates it and bootstrap adopts it. A policy row that
-  bootstrap inserts itself takes the column defaults (`single_actor_mode`
-  and `widening_second_approver` false, no audit sink) until the IR-053
-  startup mirror exists. A policy row another writer commits while
-  bootstrap waits to insert its own is adopted the same way under
-  `READ COMMITTED`, not refused as closed; under `REPEATABLE READ` or
-  `SERIALIZABLE` bootstrap cannot see it and asks for a retry. For the
-  startup path: it must store a lowercase hyphenated UUIDv7, since a
-  stored `instance_id` that no valid request can equal makes bootstrap
-  impossible, failing closed; and a startup insert racing a bootstrap on
-  an empty database is adopted by it, not a false closure.
+  neither value, and writes nothing; bootstrap stays open. The
+  deployment-local `status` reports the stored `instance_id` before
+  bootstrap ("Reading the recovery state" below), so the operator learns
+  from the service the ID a bootstrap must name. This is the lead's
+  ruling on IR-053 and IR-057 read together: the startup mirror of IR-053
+  creates the row, with a generated `instance_id`, at the first start
+  that finds none, and bootstrap adopts it (IR-057, amended for the
+  startup mirror). A policy row that bootstrap inserts itself, when no
+  start has created one, takes the column defaults (`single_actor_mode`
+  and `widening_second_approver` false, no audit sink) until the next
+  start's mirror writes the configured values. A policy row another
+  writer commits while bootstrap waits to insert its own is adopted the
+  same way under `READ COMMITTED`, not refused as closed; under
+  `REPEATABLE READ` or `SERIALIZABLE` bootstrap cannot see it and asks for
+  a retry. The startup mirror stores a lowercase hyphenated UUIDv7, since
+  a stored `instance_id` that no valid request can equal would make
+  bootstrap impossible, failing closed; and a startup insert racing a
+  bootstrap on an empty database is adopted by it, not a false closure.
 - **Recovery key at bootstrap.** The offline recovery public key enrolled
   at bootstrap is the raw 32-byte Ed25519 key of IR-058, and the registry
   refuses any other length before writing, and any key that does not decode
@@ -436,7 +434,12 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   one operation, `status`, that changes no row, under the peer check of
   bootstrap and restoration. It appends no audit event, and consumes,
   extends and grants nothing. It reports the `RecoveryState` (instance,
-  key epoch, revision, current recovery public key); for a named
+  key epoch, revision, current recovery public key) and, while there is
+  none, the `instance_id` of the `InstanceSecurityPolicy` row if there is
+  one (IR-057), with no key epoch, revision or key: bootstrap is still
+  open while there is no recovery state, whatever instance is reported
+  (lead decision, 2026-12-03, Q7 of
+  `docs/proposals/local-socket-binding.md`); for a named
   operation ID, the state of an `operator_restoration` challenge (not
   found, restored, revoked, retired, issued, expiring or expired), its
   expiry and restoration time, and, once restored, the replacement's
@@ -588,10 +591,15 @@ The instance security policy is one `InstanceSecurityPolicy` row per instance
     the last event, `audit_chain_head.head_hash`.
 
 - **IR-057** `instance_id` is a UUIDv7 in lowercase hyphenated form. It is
-  generated once, at first bootstrap, and stored immutably on the
-  `InstanceSecurityPolicy` row. Instance-scope audit events use it as
-  `object_id`. Provisional until the maintainer ratifies the ADRs
-  (T00.8–T00.17, Gate M0). (lead decision, 2026-11-20, OQ-IR-14)
+  generated once, when the `InstanceSecurityPolicy` row is created, and
+  stored immutably on that row: by the startup mirror (IR-053) at the
+  first start that finds no row, or, where bootstrap finds no row, taken
+  from the bootstrap request. Bootstrap adopts a stored row's
+  `instance_id`, and the deployment-local `status` reports it before
+  bootstrap. Instance-scope audit events use it as `object_id`.
+  Provisional until the maintainer ratifies the ADRs (T00.8–T00.17, Gate
+  M0). (lead decision, 2026-11-20, OQ-IR-14; amended 2026-12-03, the
+  startup mirror)
 - **IR-058** Events that the service writes on its own, with no
   administrator acting (such as the startup event of IR-053), record the
   fixed reserved actor `{"type": "system", "id": "system"}`. The system actor

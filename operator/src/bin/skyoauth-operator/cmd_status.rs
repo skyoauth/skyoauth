@@ -146,7 +146,10 @@ fn restore_verdict(verdict: RestoreVerdict) -> (&'static str, &'static str) {
     }
 }
 
-/// The `verdict:` and `next:` of a bootstrap reconcile.
+/// The `verdict:` and `next:` of a bootstrap reconcile
+/// (`docs/proposals/operator-cli-online.md`, "Unknown outcomes and
+/// reconciling"; `other_instance`: `docs/proposals/local-socket-binding.md`,
+/// section 6).
 fn bootstrap_verdict(verdict: BootstrapVerdict) -> (&'static str, &'static str) {
     match verdict {
         BootstrapVerdict::Matches { enabled: true } => (
@@ -158,6 +161,11 @@ fn bootstrap_verdict(verdict: BootstrapVerdict) -> (&'static str, &'static str) 
             "do not repeat; the credential is usable only when enabled",
         ),
         BootstrapVerdict::RepeatBootstrap => ("repeat_bootstrap", "run the same bootstrap"),
+        BootstrapVerdict::OtherInstance => (
+            "other_instance",
+            "bootstrap is still open on another instance ID: this bootstrap did not commit; \
+             check the instance ID status prints, then bootstrap with it",
+        ),
         BootstrapVerdict::DoesNotMatch => (
             "does_not_match",
             "do not claim the bootstrap committed; stop",

@@ -119,7 +119,7 @@ The type notation is the fixture's, with `|null` for a nullable member
 | Member | Type | Value |
 | ------ | ---- | ----- |
 | `server_time` | `integer` | the transport's `now`, from the injected clock the writes use, read after the barrier (F3) |
-| `instance_id` | `string\|null` | the `RecoveryState` row's, closed or not; null when there is no row |
+| `instance_id` | `string\|null` | the recovery state row's, closed or not; else the policy row's; null when there is neither (amended by the lead, 2026-12-03: Q7 of [the binding slice](local-socket-binding.md), section 6) |
 | `recovery_key_epoch` | `integer\|null` | the row's |
 | `recovery_state_revision` | `integer\|null` | the row's |
 | `recovery_public_key` | `hex\|null` | the row's current recovery public key (F4; lead scoping, user informed) |
@@ -254,7 +254,10 @@ accept on a default server (`mod.rs:361-364`; `DEFAULT_TOTAL_WAIT`,
 `exchange.rs:41-45`). It cannot see the listen queue, where a request the
 client gave up on may still wait (`mod.rs:364-373`). So only `not_found`,
 `restored`, `revoked` and `retired` are final, and a non-null `instance_id`
-(bootstrap closes once). The procedure the operator crate documents; the
+(bootstrap closes once; the policy row's `instance_id`, reported before
+bootstrap, is immutable and bootstrap adopts it), but not a null
+`recovery_key_epoch` (bootstrap is still open, whatever instance is
+reported). The procedure the operator crate documents; the
 client still never retries on its own (`operator/src/local/mod.rs:75`):
 
 - **restore, outcome unknown:** `status` with its `operation_id`.
@@ -292,14 +295,21 @@ client still never retries on its own (`operator/src/local/mod.rs:75`):
   - A member "the operator holds an enabled instance `security_admin`"
     would widen a local peer's read: recorded as an option for the lead,
     user informed, not built.
-  - `instance_id` null: repeat the same bootstrap, which the database
-    closes once (`mod.rs:313-317`).
-  - anything else (another instance, another recovery key, the mTLS key
-    not enrolled, another trust anchor): the current state does not match;
-    do not claim the bootstrap committed, and stop. With an equal instance
-    and another recovery key, the recovery key the operator holds cannot
-    restore this instance. The historical outcome of the differing request
-    is not reconstructible from the state.
+  - no recovery state (`recovery_key_epoch` and `recovery_public_key`
+    null) and `instance_id` null or the one sent: repeat the same
+    bootstrap, which the database closes once (`mod.rs:313-317`); no
+    recovery state and another `instance_id`: this bootstrap did not
+    commit and cannot; bootstrap with the reported ID (amended by the
+    lead, 2026-12-03, when `status` began to report the policy row's
+    `instance_id` before bootstrap: Q7 of
+    [the binding slice](local-socket-binding.md), section 6; the
+    operator's verdict `other_instance`).
+  - anything else (a recovery state of another instance, another recovery
+    key, the mTLS key not enrolled, another trust anchor): the current
+    state does not match; do not claim the bootstrap committed, and stop.
+    With an equal instance and another recovery key, the recovery key the
+    operator holds cannot restore this instance. The historical outcome of
+    the differing request is not reconstructible from the state.
 - **issue_challenge, outcome unknown:** no reconcile possible: issue
   again. A stray challenge expires unused and any restore retires the
   others (`mod.rs:399-404`). `Op::retry` stays `Retry::ReconcileFirst` for

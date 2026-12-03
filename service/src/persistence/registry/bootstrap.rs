@@ -118,8 +118,8 @@
 //!
 //! IR-053 says "`single_actor_mode` is set at install, and the row mirrors
 //! it", and that a change is "recorded in an audit event at startup".
-//! IR-057 says the `instance_id` is "generated once, at first bootstrap,
-//! and stored immutably on the `InstanceSecurityPolicy` row". Neither says
+//! IR-057 said the `instance_id` is "generated once, at first bootstrap,
+//! and stored immutably on the `InstanceSecurityPolicy` row". Neither said
 //! whether the policy row exists before bootstrap. Reading them together,
 //! the lead ruled (2026-11-21, provisional) that bootstrap adopts a policy
 //! row it finds without a recovery state, the state of a service started
@@ -131,8 +131,11 @@
 //! The server's start creates the row before any bootstrap can run on its
 //! database ([`super::mirror::sync`], S8), so it generates the
 //! `instance_id` then, with the generator of this module, and bootstrap
-//! adopts it: "generated at first bootstrap" holds in that the ID is
-//! generated once, before the first bootstrap, and never changes. When
+//! adopts it: the ID is generated once, before the first bootstrap, and
+//! never changes, as IR-057 now says (amended 2026-12-03 for the startup
+//! mirror). The deployment-local `status` reports it before bootstrap
+//! ([`super::read_recovery_status`]), so the operator learns from the
+//! service the ID the request must name. When
 //! bootstrap inserts the row itself (no server has started on the
 //! database), the other columns take their defaults (`single_actor_mode`
 //! and `widening_second_approver` false, no audit sink) until the next

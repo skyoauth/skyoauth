@@ -34,9 +34,10 @@
 //! - the operations, on a database (`#[ignore]`d, `SKYOAUTH_IT_DATABASE_URL`,
 //!   see `common/mod.rs`): bootstrap and its closure, durable across a new
 //!   transport; concurrent bootstraps on two transports with exactly one
-//!   winner; issue, preview, restore and a refused replay; an issue for a
-//!   registered key; the trust anchor check against the database's; a
-//!   wrong signature, an expired challenge, a missing store, a failed audit
+//!   winner; `status` before bootstrap, reporting the policy row's
+//!   instance ID, which a bootstrap must name; issue, preview, restore and
+//!   a refused replay; an issue for a registered key; the trust anchor
+//!   check against the database's; a wrong signature, an expired challenge, a missing store, a failed audit
 //!   append, an ID generator failure and an unframed request, each writing
 //!   nothing; a database whose default isolation is `SERIALIZABLE`;
 //!   requests serialized per transport; the deadline covering the wait for
@@ -5132,7 +5133,8 @@ async fn an_unclosed_recovery_state_is_reported_and_its_challenges_are_not() {
 /// With the recovery state row gone (deleted by raw SQL past its
 /// trigger), a recovery challenge is `server_error` whatever its own
 /// state, restored, revoked or issued; an ID that is no challenge is still
-/// `not_found`, and `status` without an operation reports no state.
+/// `not_found`, and `status` without an operation reports no state, only
+/// the policy row's instance ID, which the deletion left.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_missing_recovery_state_leaves_no_challenge_state() {
@@ -5179,11 +5181,17 @@ async fn a_missing_recovery_state_leaves_no_challenge_state() {
         server
             .call(status_request(Some("oper_unknown"), None, None))
             .await,
-        status_reply(t0, &[("operation_state", json!("not_found"))])
+        status_reply(
+            t0,
+            &[
+                ("instance_id", json!(INSTANCE)),
+                ("operation_state", json!("not_found")),
+            ]
+        )
     );
     assert_eq!(
         server.call(status_request(None, None, None)).await,
-        status_reply(t0, &[])
+        status_reply(t0, &[("instance_id", json!(INSTANCE))])
     );
     server.stop().await;
     db.drop([pool]).await;
@@ -5388,6 +5396,200 @@ async fn status_reconciles_a_bootstrap() {
     assert_ne!(
         new["enrolled_trust_anchor_sha256"],
         json!(sha256_hex("deployment/caf\\u00e9-ca"))
+    );
+    server.stop().await;
+    db.drop([pool]).await;
+}
+
+/// The instance ID of the golden `status_policy_only` reply of the wire
+/// fixture.
+const POLICY_INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
+
+/// The deployment-local transport's wire fixture, read at run time.
+fn wire_fixture() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/conformance/fixtures/_wire/local_transport.v1.json");
+    let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
+
+/// The `line` of the case `name` of the fixture's list `cases`.
+fn golden_line(fixture: &Value, cases: &str, name: &str) -> String {
+    fixture[cases]
+        .as_array()
+        .unwrap_or_else(|| panic!("no list {cases}"))
+        .iter()
+        .find(|case| case["case"] == name)
+        .and_then(|case| case["line"].as_str())
+        .unwrap_or_else(|| panic!("no line of {cases} {name}"))
+        .to_owned()
+}
+
+/// `status` before bootstrap (Q7, `docs/proposals/local-socket-binding.md`
+/// section 6): on an empty database every state member is `null`; with
+/// the policy row alone (inserted by raw SQL, the state a start of the
+/// policy mirror leaves), `instance_id` is the row's and the recovery key
+/// epoch, the revision and the key stay `null`, whatever is asked; the
+/// golden `status_empty` line is then answered with the golden
+/// `status_policy_only` line of the wire fixture, byte for byte. Every
+/// read writes nothing and draws no ID ([`read`]).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn status_reports_the_policy_rows_instance_before_bootstrap() {
+    let (db, pool) = migrated().await;
+    let dir = TempDir::new();
+    let clock = TestClock::new();
+    let counter = CountingIds::with_seed(1);
+    let server = Server::bind(
+        LocalTransport::new(
+            pool.clone(),
+            Arc::<TestClock>::clone(&clock),
+            Arc::<CountingIds>::clone(&counter),
+            None,
+        )
+        .with_settings(settings())
+        .unwrap(),
+        &dir.0.join("a.sock"),
+    )
+    .await;
+    let t0 = UNIX_EPOCH + T0;
+    let asked = [
+        (status_request(None, None, None), vec![]),
+        (
+            status_request(None, Some(1), None),
+            vec![("enrolled_state", json!("not_found"))],
+        ),
+        (
+            status_request(Some("oper_unknown"), None, None),
+            vec![("operation_state", json!("not_found"))],
+        ),
+    ];
+
+    // An empty database: no instance.
+    for (request, members) in &asked {
+        assert_eq!(
+            read(&server, &pool, &counter, request.clone()).await,
+            status_reply(t0, members),
+            "{request}"
+        );
+    }
+
+    // The policy row alone: its instance, and no recovery state.
+    sqlx::query("INSERT INTO instance_security_policy (instance_id) VALUES ($1)")
+        .bind(POLICY_INSTANCE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (request, members) in &asked {
+        let mut members = members.clone();
+        members.push(("instance_id", json!(POLICY_INSTANCE)));
+        assert_eq!(
+            read(&server, &pool, &counter, request.clone()).await,
+            status_reply(t0, &members),
+            "{request}"
+        );
+    }
+
+    // The golden lines, byte for byte.
+    let fixture = wire_fixture();
+    assert_eq!(fixture["exchange"]["now_micros"], json!(micros_of(t0)));
+    let request = golden_line(&fixture, "golden_requests", "status_empty");
+    let reply = golden_line(&fixture, "golden_replies", "status_policy_only");
+    let rows = snapshot(&pool).await;
+    let received = server.raw(request.into_bytes()).await.unwrap();
+    assert_eq!(String::from_utf8(received).unwrap(), reply);
+    assert_eq!(snapshot(&pool).await, rows);
+    server.stop().await;
+    db.drop([pool]).await;
+}
+
+/// A bootstrap on the policy row the startup mirror created (a generated
+/// `instance_id`, no recovery state): `status` reports that ID with the
+/// other three state members `null`; a bootstrap of another instance ID
+/// is `conflict`, writes nothing and leaves bootstrap open (`status`
+/// unchanged, the key not enrolled); one of the reported ID commits and
+/// adopts the row; `status` then reports the recovery state, which matches
+/// that bootstrap (lead ruling (b)), and a repeat is `conflict`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_bootstrap_of_the_reported_instance_commits_and_another_is_refused() {
+    let (db, pool) = migrated().await;
+    let dir = TempDir::new();
+    let clock = TestClock::new();
+    let t0 = UNIX_EPOCH + T0;
+    let mirrored = registry::mirror::sync(
+        &pool,
+        &registry::mirror::Deployment {
+            single_actor_mode: false,
+            sink: registry::mirror::MirroredSink::Absent,
+        },
+        &SequentialIds::with_seed(9),
+        t0,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(mirrored.created);
+    let instance_id = mirrored.instance_id;
+    assert_ne!(instance_id, INSTANCE);
+    let server = serve(&dir, "a.sock", &pool, &clock, 1).await;
+    let open = status_reply(
+        t0,
+        &[
+            ("instance_id", json!(instance_id)),
+            ("enrolled_state", json!("not_found")),
+        ],
+    );
+    assert_eq!(server.call(status_request(None, Some(1), None)).await, open);
+
+    // Another instance ID: refused, nothing written, bootstrap still open.
+    let other = bootstrap_request(1, &public_key(&SEED));
+    let rows = snapshot(&pool).await;
+    assert_eq!(server.call(other.clone()).await, error("conflict"));
+    assert_eq!(snapshot(&pool).await, rows);
+    let still = server.call(status_request(None, Some(1), None)).await;
+    assert_eq!(still, open);
+    assert!(!matches_bootstrap(&still, &other));
+
+    // The reported ID: committed, the row adopted.
+    let mut adopting = other.clone();
+    adopting["instance_id"] = json!(instance_id);
+    let reply = server.call(adopting.clone()).await;
+    assert_eq!(reply["instance_id"], json!(instance_id), "{reply}");
+    assert_eq!(reply["recovery_key_epoch"], 1, "{reply}");
+    let after = server.call(status_request(None, Some(1), None)).await;
+    assert_eq!(
+        after,
+        status_reply(
+            t0,
+            &[
+                ("instance_id", json!(instance_id)),
+                ("recovery_key_epoch", json!(1)),
+                ("recovery_state_revision", json!(1)),
+                ("recovery_public_key", json!(hex(&public_key(&SEED)))),
+                ("enrolled_state", json!("enabled")),
+                // The refused bootstrap drew the first IDs and wrote
+                // nothing: these are the ones the reply names.
+                ("enrolled_admin_id", reply["admin_id"].clone()),
+                ("enrolled_credential_id", reply["credential_id"].clone()),
+                ("enrolled_trust_anchor_sha256", json!(sha256_hex(ANCHOR))),
+            ],
+        )
+    );
+    assert!(reply["admin_id"].is_string(), "{reply}");
+    assert!(matches_bootstrap(&after, &adopting));
+    assert!(!matches_bootstrap(&after, &other));
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT instance_id FROM instance_security_policy")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, [instance_id]);
+    assert_eq!(server.call(adopting).await, error("conflict"));
+    // The mirror's `create` and the bootstrap's event.
+    assert_eq!(
+        verify(&pool).await,
+        ChainVerdict::Intact { last_sequence: 2 }
     );
     server.stop().await;
     db.drop([pool]).await;

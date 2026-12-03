@@ -785,7 +785,12 @@ IR-053 and `conformance-layout.md` remain.
 - `docs/testing/conformance-layout.md:96`, when the mirror replaces
   `seed_policy`;
 - `docs/contracts/identity-registry.md`, section 5.2, "Adopting the policy
-  row" (:263-269), which says "The startup path does not exist yet" and
+  row" (:263-269), which said "The startup path does not exist yet" and
   that a row bootstrap inserts takes the column defaults "until the IR-053
-  startup mirror exists": S8 built that path, so the sentences are stale.
-  They are for the Q7 slice's contract PR, not edited here.
+  startup mirror exists": S8 built that path, so the sentences were stale.
+  Done by the Q7 slice's PR (slice 0 of
+  [the binding slice](local-socket-binding.md)), on the lead's
+  recommendation, together with IR-057, which said the `instance_id` is
+  "generated once, at first bootstrap" and now names the startup mirror
+  as its first writer, and section 5.2's "Reading the recovery state",
+  which now reports the policy row's `instance_id` before bootstrap.

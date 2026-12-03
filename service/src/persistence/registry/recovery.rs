@@ -9,8 +9,9 @@
 //! savepoint, enrolls the replacement `security_admin` the challenge names,
 //! revokes every operator credential, rotates the recovery key and records
 //! the audit events. [`read_recovery_status`] reports, without writing,
-//! the recovery state, a challenge's state and an mTLS key's enrollment
-//! for the reconcile of an uncertain commit, and [`revoked_by_restoration`]
+//! the recovery state (and the policy row's instance ID), a challenge's
+//! state and an mTLS key's enrollment for the reconcile of an uncertain
+//! commit, and [`revoked_by_restoration`]
 //! the credentials a restoration revoked (see "Reading the state").
 //!
 //! The maintainer ratified the ADRs directionally on 2026-11-24. The lead
@@ -444,11 +445,23 @@
 //! 2. the caller's clock, read after the barrier: the reply's
 //!    `server_time`, against which the expiry is compared;
 //! 3. **one plain statement**, one snapshot, with no lock: the state row,
-//!    the challenge row by ID, the credential by public identity, and the
-//!    count and a page of the revoked credentials. No lock after the
-//!    barrier: a restore locks every unrevoked credential at its step 1
-//!    before it waits for the state at its step 2, so a read that held the
-//!    state and then locked a credential would close a cycle (`40P01`).
+//!    the policy row's `instance_id`, the challenge row by ID, the
+//!    credential by public identity, and the count and a page of the
+//!    revoked credentials. No lock after the barrier: a restore locks
+//!    every unrevoked credential at its step 1 before it waits for the
+//!    state at its step 2, so a read that held the state and then locked a
+//!    credential would close a cycle (`40P01`). The policy row is read
+//!    without a lock either: its `instance_id` is immutable (`0002`), so
+//!    the only change a read can miss is the row's creation, by the
+//!    startup mirror or by a bootstrap, which a later read sees.
+//!
+//! The policy row's `instance_id` is reported apart from the state
+//! ([`RecoveryStatus::policy_instance_id`]): before bootstrap, with no
+//! state row, it is the instance ID a bootstrap must name, since bootstrap
+//! adopts a row it finds and refuses another ID
+//! (`docs/proposals/local-socket-binding.md`, section 6, the lead's
+//! decision of 2026-12-03); after it, bootstrap has made the two equal. It
+//! decides nothing here: the challenge's state is the state row's alone.
 //!
 //! The challenge's state is decided in this order: asked against a state
 //! row whose `bootstrap_closed` is false, [`StatusError::Inconsistent`];
@@ -697,20 +710,26 @@ const MARK_RESTORED: &str = "UPDATE administrative_operation \
 /// (see the module docs, "Reading the state").
 const STATUS_BARRIER: &str = "SELECT FROM recovery_state FOR SHARE";
 
-/// The one statement of a status read, no lock: the state row, the
-/// operation row `$1`, the credential of public identity `$2`, and, when
-/// the operation is consumed and of kind `$5` ([`OPERATOR_RESTORATION`]),
-/// the count of the credentials revoked at its `consumed_at` and the page
-/// of their IDs after `$3` (none: from the first), at most `$4`, in byte
-/// order. The kind gate is only a cheap pre-filter, so that no other
-/// consumed row runs the two aggregates: [`is_restoration_challenge`]
-/// alone decides what is a recovery challenge. Each of the three tables has at
-/// most one row here (`recovery_state`'s unique index on `true`, the
-/// operation's key, `public_identity`'s unique key), so the statement
-/// returns exactly one row.
+/// The one statement of a status read, no lock: the state row, the policy
+/// row's `instance_id`, the operation row `$1`, the credential of public
+/// identity `$2`, and, when the operation is consumed and of kind `$5`
+/// ([`OPERATOR_RESTORATION`]), the count of the credentials revoked at its
+/// `consumed_at` and the page of their IDs after `$3` (none: from the
+/// first), at most `$4`, in byte order. The kind gate is only a cheap
+/// pre-filter, so that no other consumed row runs the two aggregates:
+/// [`is_restoration_challenge`] alone decides what is a recovery
+/// challenge. Each of the four tables has at most one row here
+/// (`recovery_state`'s and `instance_security_policy`'s unique indexes on
+/// `true`, the operation's key, `public_identity`'s unique key), so the
+/// statement returns exactly one row. The policy row is read by a scalar
+/// subquery, run once, not joined: the planner, without statistics on
+/// these small tables, would estimate the extra join as a cross product
+/// and pass the JIT thresholds, which costs more than a short statement
+/// timeout allows.
 const READ_STATUS: &str = concat!(
     "SELECT s.instance_id AS state_instance_id, s.bootstrap_closed, s.recovery_public_key, \
      s.recovery_key_epoch, s.revision AS state_revision, \
+     (SELECT p.instance_id FROM instance_security_policy p) AS policy_instance_id, \
      o.id, o.tenant_id, o.actor_id, o.kind, o.expected_revision, o.immutable_plan, \
      o.has_challenge_hash, o.consumed, o.revoked, o.outcome, o.expires_at_us, \
      o.consumed_at_us, \
@@ -1076,6 +1095,11 @@ pub struct RecoveryStatus {
     pub server_time: SystemTime,
     /// The `recovery_state` row, closed or not; `None` before bootstrap.
     pub state: Option<RecoveryState>,
+    /// The `instance_security_policy` row's `instance_id`, read in the same
+    /// snapshot; `None` when there is no row. Before bootstrap it is the
+    /// instance ID a bootstrap must name (the startup mirror generates it,
+    /// and bootstrap adopts it).
+    pub policy_instance_id: Option<String>,
     /// The state of [`StatusQuery::operation_id`]; `None` when none was
     /// asked.
     pub challenge: Option<ChallengeStatus>,
@@ -1731,6 +1755,7 @@ pub async fn read_recovery_status(
     )
     .await?;
     let state = recovery_state_of(&row)?;
+    let policy_instance_id = row.try_get("policy_instance_id")?;
     let challenge = match query.operation_id {
         None => None,
         Some(_) => Some(challenge_status(
@@ -1747,6 +1772,7 @@ pub async fn read_recovery_status(
     Ok(RecoveryStatus {
         server_time,
         state,
+        policy_instance_id,
         challenge,
         enrolled,
     })

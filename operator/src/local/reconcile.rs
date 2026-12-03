@@ -93,7 +93,9 @@ impl RestoreVerdict {
 /// What a `status` reply says of a bootstrap whose outcome is unknown,
 /// asked with its mTLS key ([`StatusRequest::reconciling_bootstrap`]): the
 /// bootstrap procedure of the [module documentation](super),
-/// "Reconciling" (lead rulings, F4 and (b)).
+/// "Reconciling" (lead rulings, F4 and (b), amended by the lead on
+/// 2026-12-03: `status` reports the policy row's instance ID before
+/// bootstrap, `docs/proposals/local-socket-binding.md` section 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BootstrapVerdict {
     /// The instance ID, the recovery public key, the mTLS key (enrolled,
@@ -107,44 +109,61 @@ pub enum BootstrapVerdict {
         /// Whether the credential is enabled.
         enabled: bool,
     },
-    /// No recovery state (`instance_id` is `null`): repeat the same
-    /// bootstrap, which the database closes once.
+    /// No recovery state (`recovery_key_epoch` and `recovery_public_key`
+    /// `null`), and `instance_id` `null` or the request's: repeat the same
+    /// bootstrap, which inserts or adopts the policy row and which the
+    /// database closes once.
     RepeatBootstrap,
-    /// Anything else (another instance, another recovery key, the mTLS key
-    /// not enrolled, another trust anchor): the current state does not
-    /// match. Do not claim the bootstrap committed; stop. The historical
-    /// outcome of the differing request is not reconstructible from the
-    /// state.
+    /// No recovery state, and an `instance_id` that is not the request's:
+    /// bootstrap is still open on another instance ID (the service holds a
+    /// policy row, which bootstrap adopts and whose ID it requires). This
+    /// bootstrap did not commit and cannot; check the instance ID `status`
+    /// reports, then bootstrap with it. Never a repeat.
+    OtherInstance,
+    /// Anything else (a recovery state of another instance, another
+    /// recovery key, the mTLS key not enrolled, another trust anchor): the
+    /// current state does not match. Do not claim the bootstrap committed;
+    /// stop. The historical outcome of the differing request is not
+    /// reconstructible from the state.
     DoesNotMatch,
 }
 
 impl BootstrapVerdict {
     /// The verdict of `status`, the reply to
-    /// [`StatusRequest::reconciling_bootstrap`] of `bootstrap`. The trust
-    /// anchor reference is compared by the SHA-256 of the UTF-8 bytes of
-    /// the value sent (the string, not its escaped wire form).
+    /// [`StatusRequest::reconciling_bootstrap`] of `bootstrap`, in this
+    /// order: all four values equal, [`Self::Matches`]; no recovery state
+    /// and the instance `null` or the request's, [`Self::RepeatBootstrap`];
+    /// no recovery state and another instance, [`Self::OtherInstance`];
+    /// else [`Self::DoesNotMatch`]. The trust anchor reference is compared
+    /// by the SHA-256 of the UTF-8 bytes of the value sent (the string, not
+    /// its escaped wire form).
     pub fn of(bootstrap: &BootstrapRequest, status: &Status) -> Self {
-        let Some(instance_id) = &status.instance_id else {
-            return Self::RepeatBootstrap;
-        };
         let anchor = Sha256::digest(bootstrap.trust_anchor_ref.as_bytes());
         let enrolled = match status.enrolled_state {
             Some(EnrolledState::Enabled) => Some(true),
             Some(EnrolledState::Disabled | EnrolledState::Revoked) => Some(false),
             Some(EnrolledState::NotFound) | None => None,
         };
-        match enrolled {
-            Some(enabled)
-                if *instance_id == bootstrap.instance_id
-                    && status.recovery_public_key.as_deref()
-                        == Some(bootstrap.recovery_public_key.as_bytes().as_slice())
-                    && status.enrolled_trust_anchor_sha256.as_deref()
-                        == Some(anchor.as_slice()) =>
-            {
-                Self::Matches { enabled }
-            }
-            _ => Self::DoesNotMatch,
+        let same_instance = status.instance_id.as_ref() == Some(&bootstrap.instance_id);
+        // 1. All four values equal.
+        if let Some(enabled) = enrolled
+            && same_instance
+            && status.recovery_public_key.as_deref()
+                == Some(bootstrap.recovery_public_key.as_bytes().as_slice())
+            && status.enrolled_trust_anchor_sha256.as_deref() == Some(anchor.as_slice())
+        {
+            return Self::Matches { enabled };
         }
+        // 2 and 3. No recovery state: bootstrap is open.
+        if status.recovery_key_epoch.is_none() && status.recovery_public_key.is_none() {
+            return if status.instance_id.is_none() || same_instance {
+                Self::RepeatBootstrap
+            } else {
+                Self::OtherInstance
+            };
+        }
+        // 4.
+        Self::DoesNotMatch
     }
 }
 
@@ -465,10 +484,141 @@ mod tests {
         }
     }
 
+    /// The reply before the bootstrap committed, the service holding the
+    /// policy row of `instance_id` and no recovery state (Q7,
+    /// `docs/proposals/local-socket-binding.md` section 6); the key
+    /// `enrolled` or not asked.
+    fn policy_only(instance_id: &str, enrolled: Option<EnrolledState>) -> Status {
+        Status {
+            instance_id: Some(instance_id.into()),
+            enrolled_state: enrolled,
+            ..empty()
+        }
+    }
+
+    /// The bootstrap verdict with no recovery state (`recovery_key_epoch`
+    /// and `recovery_public_key` `null`), in the order of
+    /// [`BootstrapVerdict::of`]: no instance, or the request's, is a
+    /// repeat, whatever else the reply says; another instance is
+    /// [`BootstrapVerdict::OtherInstance`], never a repeat and never
+    /// "does not match".
+    #[test]
+    fn with_no_recovery_state_the_instance_decides() {
+        let request = bootstrap();
+        for enrolled in [None, Some(EnrolledState::NotFound)] {
+            assert_eq!(
+                BootstrapVerdict::of(&request, &policy_only("instance", enrolled)),
+                BootstrapVerdict::RepeatBootstrap,
+                "{enrolled:?}"
+            );
+            assert_eq!(
+                BootstrapVerdict::of(&request, &policy_only("other", enrolled)),
+                BootstrapVerdict::OtherInstance,
+                "{enrolled:?}"
+            );
+            assert_eq!(
+                BootstrapVerdict::of(
+                    &request,
+                    &Status {
+                        enrolled_state: enrolled,
+                        ..empty()
+                    }
+                ),
+                BootstrapVerdict::RepeatBootstrap,
+                "{enrolled:?}"
+            );
+        }
+        // The rest of the reply does not change it: an enrolled key, a
+        // revision, an anchor.
+        let noisy = |instance_id: Option<&str>| Status {
+            instance_id: instance_id.map(str::to_owned),
+            recovery_key_epoch: None,
+            recovery_public_key: None,
+            ..bootstrapped(EnrolledState::Enabled)
+        };
+        assert_eq!(
+            BootstrapVerdict::of(&request, &noisy(None)),
+            BootstrapVerdict::RepeatBootstrap
+        );
+        assert_eq!(
+            BootstrapVerdict::of(&request, &noisy(Some("instance"))),
+            BootstrapVerdict::RepeatBootstrap
+        );
+        assert_eq!(
+            BootstrapVerdict::of(&request, &noisy(Some("other"))),
+            BootstrapVerdict::OtherInstance
+        );
+        // An instance ID compared as sent: no case folding, no trimming.
+        for other in ["Instance", "instance ", ""] {
+            assert_eq!(
+                BootstrapVerdict::of(&request, &policy_only(other, None)),
+                BootstrapVerdict::OtherInstance,
+                "{other:?}"
+            );
+        }
+    }
+
+    /// A recovery state, even a partial one (an epoch without a key, a key
+    /// without an epoch), is never a repeat and never another instance:
+    /// with any member differing it does not match, whatever its instance.
+    #[test]
+    fn a_recovery_state_is_never_repeated() {
+        let request = bootstrap();
+        let partial = [
+            Status {
+                recovery_public_key: None,
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+            Status {
+                recovery_key_epoch: None,
+                recovery_public_key: Some(key(OTHER_KEY).as_bytes().to_vec()),
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+            Status {
+                instance_id: None,
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+            Status {
+                instance_id: Some("other".into()),
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+            Status {
+                instance_id: Some("other".into()),
+                recovery_public_key: None,
+                ..bootstrapped(EnrolledState::NotFound)
+            },
+            Status {
+                instance_id: None,
+                recovery_public_key: None,
+                enrolled_state: None,
+                ..bootstrapped(EnrolledState::Enabled)
+            },
+        ];
+        for (at, status) in partial.iter().enumerate() {
+            assert_eq!(
+                BootstrapVerdict::of(&request, status),
+                BootstrapVerdict::DoesNotMatch,
+                "case {at}"
+            );
+        }
+        // The key alone, the epoch `null`: every other member equal still
+        // matches (the four values decide, the epoch is not one of them).
+        assert_eq!(
+            BootstrapVerdict::of(
+                &request,
+                &Status {
+                    recovery_key_epoch: None,
+                    ..bootstrapped(EnrolledState::Enabled)
+                }
+            ),
+            BootstrapVerdict::Matches { enabled: true }
+        );
+    }
+
     /// The bootstrap verdict: every member equal matches, whatever the
-    /// credential's state (only an enabled one is usable); no instance is
-    /// a repeat; each member that differs, or a key not enrolled or not
-    /// asked, does not match.
+    /// credential's state (only an enabled one is usable); no recovery
+    /// state is a repeat; each member that differs, or a key not enrolled
+    /// or not asked, does not match.
     #[test]
     fn the_bootstrap_verdict_needs_every_member_equal() {
         let request = bootstrap();
@@ -483,19 +633,9 @@ mod tests {
                 "{state:?}"
             );
         }
-        // No recovery state: repeat, whatever else the reply says.
+        // No recovery state and no instance: repeat.
         assert_eq!(
             BootstrapVerdict::of(&request, &empty()),
-            BootstrapVerdict::RepeatBootstrap
-        );
-        assert_eq!(
-            BootstrapVerdict::of(
-                &request,
-                &Status {
-                    instance_id: None,
-                    ..bootstrapped(EnrolledState::Enabled)
-                }
-            ),
             BootstrapVerdict::RepeatBootstrap
         );
         let differing = [

@@ -443,6 +443,31 @@
       "line": "{\"server_time\":1790000000000000,\"instance_id\":null,\"recovery_key_epoch\":null,\"recovery_state_revision\":null,\"recovery_public_key\":null,\"operation_state\":null,\"expires_at\":null,\"settles_at\":null,\"restored_at\":null,\"admin_id\":null,\"credential_id\":null,\"binding_id\":null,\"revoked_credential_count\":null,\"revoked_credential_ids\":null,\"enrolled_state\":null,\"enrolled_admin_id\":null,\"enrolled_credential_id\":null,\"enrolled_trust_anchor_sha256\":null}\n"
     },
     {
+      "case": "status_policy_only",
+      "reply": "status",
+      "values": {
+        "server_time": 1790000000000000,
+        "instance_id": "019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+        "recovery_key_epoch": null,
+        "recovery_state_revision": null,
+        "recovery_public_key": null,
+        "operation_state": null,
+        "expires_at": null,
+        "settles_at": null,
+        "restored_at": null,
+        "admin_id": null,
+        "credential_id": null,
+        "binding_id": null,
+        "revoked_credential_count": null,
+        "revoked_credential_ids": null,
+        "enrolled_state": null,
+        "enrolled_admin_id": null,
+        "enrolled_credential_id": null,
+        "enrolled_trust_anchor_sha256": null
+      },
+      "line": "{\"server_time\":1790000000000000,\"instance_id\":\"019a9f3c-5b2e-7c41-9d8e-0000000c1001\",\"recovery_key_epoch\":null,\"recovery_state_revision\":null,\"recovery_public_key\":null,\"operation_state\":null,\"expires_at\":null,\"settles_at\":null,\"restored_at\":null,\"admin_id\":null,\"credential_id\":null,\"binding_id\":null,\"revoked_credential_count\":null,\"revoked_credential_ids\":null,\"enrolled_state\":null,\"enrolled_admin_id\":null,\"enrolled_credential_id\":null,\"enrolled_trust_anchor_sha256\":null}\n"
+    },
+    {
       "case": "status_bootstrapped",
       "reply": "status",
       "values": {
