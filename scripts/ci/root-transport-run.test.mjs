@@ -422,6 +422,8 @@ const macroCalls = cached((file) => {
 // `predicate` and the paths of the attributes it `applied` are its
 // top-level arguments, split at the commas outside nested lists and string
 // literals (`allow(dead_code, clippy::x)` is one attribute, `allow`).
+// `cfg` is a `cfg`'s predicate, or that of the `cfg`s a `cfg_attr` applies:
+// `cfg_attr(P, cfg(Q))` is `cfg(any(not(P), all(Q)))`.
 const COUNTED_TESTS = ['test', 'tokio::test'];
 const GENERATING = /test|^(rstest|case|values|fixture|template|apply|proptest|quickcheck|serial|parallel)$/;
 const ATTRIBUTE_PATH = /^(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*/;
@@ -453,18 +455,21 @@ function attribute(text, inner, line) {
   let generator = generating(path);
   let predicate = null;
   let applied = [];
+  let cfg = path === 'cfg' && /^\(.*\)$/.test(args) ? args.slice(1, -1).trim() : null;
   if (path === 'cfg_attr' && /^\(.*\)$/.test(args)) {
     const [first = null, ...rest] = topLevel(args.slice(1, -1));
     predicate = first;
     applied = rest.map(pathOf);
     if (applied.some((p) => COUNTED_TESTS.includes(p) || generating(p))) generator = true;
+    const cfgs = rest.map((r) => attribute(r, inner, line).cfg).filter((c) => c !== null);
+    if (cfgs.length) cfg = `any(not(${predicate}), all(${cfgs.join(', ')}))`;
   }
   return {
     text,
     inner,
     line,
     path,
-    cfg: path === 'cfg' && /^\(.*\)$/.test(args) ? args.slice(1, -1).trim() : null,
+    cfg,
     pathValue: path === 'path' ? (/^=\s*"([^"]*)"$/.exec(args)?.[1] ?? null) : null,
     predicate,
     applied,
@@ -699,7 +704,7 @@ function moduleFiles(root) {
 // modules' path (`a::b::`), its visibility as written (`pub`,
 // `pub(crate)`, `pub(super)`, `pub(in ...)`, `pub(self)` or none; reachOf
 // reads it), and the `impl` or `trait` block it is in, if any: { kind: 'impl', trait, type }
-// (whether it implements a trait, and then the implementing type's name)
+// (whether it implements a trait, and the implementing type's name)
 // or { kind: 'trait', visibility, mods }.
 // Its inline modules: { path, start, end, from, cfgs }, their 0-based lines
 // (the `mod NAME {` and its closing `}`; `from`, its first attribute's).
@@ -778,9 +783,20 @@ const scopes = cached((file) => {
         if (block[2] === 'trait') owner = { kind: 'trait', visibility: vis, mods: top.path };
         else {
           // `impl<..> Trait for Type<..> {`: the type after ` for ` (a
-          // higher-ranked bound is written `for<'a>`, with no space).
+          // higher-ranked bound is written `for<'a>`, with no space);
+          // `impl<..> Type<..> {`: the type after `impl` and its generics.
           const forAt = /\bfor\s+/.exec(header);
-          const target = (forAt ? header.slice(forAt.index + forAt[0].length) : '').replace(/^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)*/, '');
+          let inherent = header.slice(/\bimpl\b/.exec(header).index + 4).trimStart();
+          if (inherent.startsWith('<')) {
+            let depth = 0;
+            let j = 0;
+            for (; j < inherent.length; j++) {
+              if (inherent[j] === '<') depth++;
+              else if (inherent[j] === '>' && inherent[j - 1] !== '-' && --depth === 0) break;
+            }
+            inherent = inherent.slice(j + 1).trimStart();
+          }
+          const target = (forAt ? header.slice(forAt.index + forAt[0].length) : inherent).replace(/^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)*/, '');
           owner = { kind: 'impl', trait: forAt !== null, type: /^(?:[A-Za-z_]\w*\s*::\s*)*([A-Za-z_]\w*)/.exec(target)?.[1] ?? null };
         }
         stack.push({ indent: block[1].length, path: top.path, cfgs: [...itemCfgs], owner });
@@ -986,12 +1002,13 @@ function unitInSelection(bin, path, file, unit) {
 // call, a use of a static; by name, so a same-named unit counts too), and
 // each method of a trait impl whose type's name the code of one of them
 // holds (a `Drop`, `PartialEq`, `Deref` or `Display` impl runs with no
-// call of it by name). A private helper of a selection that a `pub`
-// function of it calls is reached so, as a test outside the selections
-// can call that function. A unit that code reaches without naming it or
-// its type (through a trait object, a generic bound or a value made
-// elsewhere) is not seen: a false negative, so this can miss a reach as
-// well as count one too many.
+// call of it by name), or `Self` in a method of an impl of that type (a
+// constructor written `-> Self { Self }`). A private helper of a selection
+// that a `pub` function of it calls is reached so, as a test outside the
+// selections can call that function. A unit that code reaches without
+// naming it or its type (through a trait object, a generic bound or a
+// value made elsewhere) is not seen: a false negative, so this can miss a
+// reach as well as count one too many.
 function reachedFromOutside(bin, scope) {
   const units = [];
   for (const [file, entries] of workspaceFiles()) {
@@ -1007,8 +1024,9 @@ function reachedFromOutside(bin, scope) {
       if (reached.has(u)) continue;
       const name = new RegExp(`\\b${u.unit.name}\\b`);
       const owner = u.unit.fn?.owner;
-      const type = owner?.type ? new RegExp(`\\b${owner.type}\\b`) : null;
-      if ([...reached].some((r) => name.test(r.unit.body) || type?.test(r.unit.body))) {
+      const type = owner?.trait && owner.type ? new RegExp(`\\b${owner.type}\\b`) : null;
+      const names = (r) => type?.test(r.unit.body) || (type && r.unit.fn?.owner?.type === owner.type && /\bSelf\b/.test(r.unit.body));
+      if ([...reached].some((r) => name.test(r.unit.body) || names(r))) {
         reached.add(u);
         grew = true;
       }
@@ -1139,10 +1157,11 @@ const exported = (file, at) => attributesBefore(file, at).some((a) => a.path ===
 // their [target.*] tables; not [build-dependencies], which only its build
 // script calls). A dependency is read as `NAME = "version"`, `NAME = {
 // ... }` on one line, or dotted keys (`NAME.path = "..."`, `NAME.package =
-// "..."`, `NAME.workspace = true`); its package is its `package` (a
-// rename) or its name. A dependency on a workspace member that is not a
-// path dependency, an inline table over several lines, or any other line
-// of these tables that names a member throws, to be read here.
+// "..."`, `NAME.workspace = true`, `NAME.default-features = false`); its
+// package is its `package` (a rename) or its name. A dependency on a
+// workspace member that is not a path dependency, an inline table over
+// several lines, or any other line of these tables that names a member
+// throws, to be read here.
 function librariesOf(dir) {
   const members = workspaceTargets().filter((t) => t.kind === 'lib');
   const named = (text) => members.some((t) => new RegExp(`(?:^|[^\\w-])${escapeRe(t.id)}(?:$|[^\\w-])`).test(text));
@@ -1156,7 +1175,7 @@ function librariesOf(dir) {
       continue;
     }
     if (!/^(?:target\..+\.)?(?:dev-)?dependencies$/.test(table) || /^\s*(?:#.*)?$/.test(line)) continue;
-    const m = /^([\w-]+)(?:\.(\w+))?\s*=\s*(.*)$/.exec(line);
+    const m = /^([\w-]+)(?:\.([\w-]+))?\s*=\s*(.*)$/.exec(line);
     if (!m || (m[2] === undefined && m[3].startsWith('{') && !m[3].includes('}'))) {
       if (named(line)) throw new Error(`${where}: ${line}: a dependency line librariesOf does not read`);
       continue;
@@ -2782,9 +2801,6 @@ describe('the workspace\'s Rust sources', () => {
     withSources({ [lp]: `${read(lp)}\n#[::tokio::test]\nfn\nsplit() {}\n` }, () => assert.throws(() => minProblems(), /test attributes, \d+ on functions found/));
   });
 
-  // The #217 PR's gap: the exported macros a binary can call are those of
-  // its own package's library and its path dependencies; another library's
-  // test-writing macro of the same name is none of them.
   // A dependency is read in each form Cargo takes on one line: an inline
   // table, dotted keys, a `package` rename; anything else that names a
   // workspace member throws instead of being skipped.
@@ -2797,6 +2813,8 @@ describe('the workspace\'s Rust sources', () => {
       'skyoauth-service.version = "0.1.0"\nskyoauth-service.path = "../service"',
       'svc = { package = "skyoauth-service", path = "../service" }',
       'svc.package = "skyoauth-service"\nsvc.path = "../service"',
+      'skyoauth-service.path = "../service"\nskyoauth-service.default-features = false',
+      'svc.package = "skyoauth-service"\nsvc.default-features = false\nsvc.path = "../service"',
     ]) {
       withSources(dev(text), () => assert.deepEqual(ids(), ['skyoauth-operator', 'skyoauth-service'], text));
     }
@@ -2881,6 +2899,19 @@ describe('the workspace\'s Rust sources', () => {
     for (const text of [chain('pub(super) ', ''), chain('pub(in crate::local_path) ', ''), guard(''), inherent]) {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
     }
+    // Review of #241, R1: `Self` in a method of an impl names its type, so
+    // a reached constructor written `-> Self { Self }` reaches the type's
+    // trait impls (of a generic impl too); `Self` of another type's impl, or
+    // in a longer name, does not.
+    const drop = `impl Drop for Guard {\n    fn drop(&mut self) {\n        if ${branch} {}\n    }\n}\n`;
+    const armed = (vis) => `struct Guard;\nimpl Guard {\n    ${vis}fn armed() -> Self {\n        Self\n    }\n}\n${drop}`;
+    const generic = `struct Guard<F>(F);\nimpl<F: Fn() -> bool> Guard<F> {\n    pub fn armed(f: F) -> Self {\n        Self(f)\n    }\n}\n${drop.replace('impl Drop for Guard', 'impl<F> Drop for Guard<F>')}`;
+    for (const text of [armed('pub '), generic]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn drop\)/, text));
+    }
+    for (const text of [armed(''), `struct Guard;\n${drop}struct Other;\nimpl Other {\n    pub fn armed() -> Self {\n        Self\n    }\n}\n`, `struct Guard;\nstruct SelfCheck;\nimpl Guard {\n    pub fn check(_: SelfCheck) {}\n}\n${drop}`]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
+    }
   });
 
   // Review of #241, P1: a root-only test or helper of a selection that does
@@ -2899,6 +2930,30 @@ describe('the workspace\'s Rust sources', () => {
     // The module file's own cfg: `local_path` compiled out.
     const root = 'operator/tests/operator.rs';
     withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(windows)]\nmod local_path;') }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn of\)/));
+  });
+
+  // Review of #241, R3: `#[cfg_attr(P, cfg(Q))]` is `#[cfg(any(not(P),
+  // Q))]` (nested too), on a test, an inline module (inner), a module file
+  // and a helper.
+  test('a cfg that a cfg_attr applies is evaluated', () => {
+    const lp = 'operator/tests/local_path/mod.rs';
+    const count = () => sourceTests('skyoauth-operator::operator', 'local_path::').length;
+    const base = count();
+    for (const [text, want] of [
+      ['#[cfg_attr(unix, cfg(windows))]\n#[test]\nfn w() {}\n', base],
+      ['#[cfg_attr(windows, cfg(windows))]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg_attr(unix, cfg(unix))]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg_attr(unix, allow(dead_code), cfg(target_os = "linux"), cfg(windows))]\n#[test]\nfn w() {}\n', base],
+      ['#[cfg_attr(unix, cfg_attr(unix, cfg(windows)))]\n#[test]\nfn w() {}\n', base],
+      ['mod other {\n    #![cfg_attr(\n        unix,\n        cfg(windows)\n    )]\n    #[test]\n    fn w() {}\n}\n', base],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.equal(count(), want, text));
+    }
+    const root = 'operator/tests/operator.rs';
+    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg_attr(unix, cfg(windows))]\nmod local_path;') }, () => assert.equal(count(), 0));
+    const helper = (attr) => `${attr}\nfn helper() -> bool {\n    rustix::process::geteuid().as_raw() == 0\n}\n`;
+    withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(unix, cfg(windows))]')}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn helper\)/));
+    withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(windows, cfg(windows))]')}` }, () => assert.deepEqual(rootOnlyProblems(), []));
   });
 
   // Review of #241, F5: a file under a cfg that names `test` (a library's
@@ -2923,6 +2978,9 @@ describe('the workspace\'s Rust sources', () => {
     withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "macos")]\nconst MAC: u8 = 1;\n#[rstest]\nfn r() {}\n` }, () => assert.throws(() => minProblems(), /#\[rstest\] generates tests/));
   });
 
+  // The #217 PR's gap: the exported macros a binary can call are those of
+  // its own package's library and its path dependencies; another library's
+  // test-writing macro of the same name is none of them.
   test('a library the package does not depend on exports no test macro to it', () => {
     const lp = 'operator/tests/local_path/mod.rs';
     const service = 'service/src/lib.rs';
