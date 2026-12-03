@@ -411,7 +411,7 @@ root and migrations READMEs; the test session owns `service/tests/*`,
   `the_policy_row_lock_needs_the_prescribed_grant`
   (`schema_operation_approval_guard.rs:1308`, `:1438`), and A24's
   `INSERT`-only role (`tests/security/a24.rs:799`). They keep using
-  `create_login_role` (`service/tests/common/mod.rs:123`,
+  `create_login_role` (`service/tests/common/mod.rs:128`,
   `tests/src/pg.rs:187`).
 - **The harness.** Both harnesses (kept in step, as `tests/src/pg.rs:53-58`
   requires) apply the grants file when they build the template, to a
@@ -438,8 +438,8 @@ root and migrations READMEs; the test session owns `service/tests/*`,
     `pg_write_server_files`; the database owner; a role with privileges in
     another database; `session_replication_role` settable; a pending, a
     changed and an unknown migration; a privilege held through a
-    membership; a grant made by another grantor (the survivors S21 to S27
-    of the review of PR 2a, #239);
+    membership; a grant made by another grantor (the survivors S21 to S23
+    and S25 to S27 of the review of PR 2a, #239);
   - `migrate` with two URLs, with the fallback, and without the runtime
     role variable (`service/tests/cli.rs`); the redaction tests for the new
     variable (`service/tests/redaction.rs`).
@@ -475,9 +475,19 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        review's J01 and J06); the temporary-table shadow tests rerun as
        the runtime role; and a catalog check that no function of the
        schema is `SECURITY DEFINER`.
+       Tracked from the review of PR 2a: J04, an entry that gains an
+       `UPDATE` column no writer needs (`actor_principal_kind` on
+       `service_grant`), passes PR 2a's tests for the same reason.
   3. **coding:** R8's checks as a library function, not wired, with unit
-     tests; R2's verify step switches to it.
+     tests; R2's verify step switches to it. PR 3 also tightens again the
+     `USAGE` assertion of
+     `the_grants_step_rolls_back_when_the_runtime_role_lacks_usage_on_the_schema`,
+     which PR 2a loosened to SQLSTATE `P0001` and a message that contains
+     `USAGE` until PR 3 settles the verify step's message.
   4. **test:** R8's negatives.
+     Tracked from the review of PR 2a: R13, `apply_runtime_privileges`
+     setting `skyoauth.runtime_role` for the session instead of the
+     transaction, passes PR 2a's tests.
   5. **coding, in the slice that gives `serve()` a pool:** the server reads
      the runtime URL and runs R8 before binding. The R7 WARN is already
      wired in PR 1.

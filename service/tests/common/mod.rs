@@ -8,12 +8,15 @@
 //! superuser role (`runtime_privileges.rs`,
 //! `the_runtime_role_check_refuses_members_of_a_superuser_role`); without
 //! one it prints a notice and passes, unless
-//! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (CI sets it). No other test needs
-//! a superuser. The tests are `#[ignore]`d, so runs without a database
-//! report them as ignored; run them with `cargo nextest run --run-ignored
-//! all` (as the `service-nextest` CI job does) or `cargo test --
-//! --include-ignored`. An ignored test that is run without the variable
-//! fails loudly instead of passing vacuously.
+//! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (CI sets it). Nextest and libtest
+//! capture a passing test's output, so the notice shows only with
+//! nextest's `--no-capture` or `--success-output` (libtest's `--nocapture`
+//! or `--show-output`). No other test needs a superuser. The tests are
+//! `#[ignore]`d, so runs without a database report them as ignored; run
+//! them with `cargo nextest run --run-ignored all` (as the
+//! `service-nextest` CI job does) or `cargo test -- --include-ignored`. An
+//! ignored test that is run without the variable fails loudly instead of
+//! passing vacuously.
 
 use std::{
     collections::hash_map::RandomState,

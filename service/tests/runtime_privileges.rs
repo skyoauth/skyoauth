@@ -12,14 +12,14 @@
 //! `audit_event` gets no `UPDATE` or `DELETE`, `audit_chain_head` no
 //! `INSERT` or `DELETE` and `UPDATE` of `sequence` and `head_hash` only,
 //! `consumed_assertion` `INSERT` only, `schema_info` nothing and
-//! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly the four
-//! list tables; that every other table gets `SELECT` and `INSERT`; and that
-//! `service_grant_binding`'s `UPDATE` is `grant_id` only. The `UPDATE`
-//! lists of the other tables are checked only for naming existing columns
-//! and for listing `revision` where the table has one (the ignored unit
-//! test): a list that drops a column a writer updates passes here, and is
-//! caught only by running the writers as the runtime role (PR 2b of the
-//! proposal).
+//! `_sqlx_migrations` `SELECT` only; that `DELETE` goes to exactly five
+//! tables, the four list tables and `service_grant`; that every other table
+//! gets `SELECT` and `INSERT`; and that `service_grant_binding`'s `UPDATE`
+//! is `grant_id` only. The `UPDATE` lists of the other tables are checked
+//! only for naming existing columns and for listing `revision` where the
+//! table has one (the ignored unit test): a list that drops a column a
+//! writer updates passes here, and is caught only by running the writers as
+//! the runtime role (PR 2b of the proposal).
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`), with
 //! `CREATEROLE`: each creates and drops its own database and its own
@@ -28,7 +28,10 @@
 //! without one prints a notice and passes, or fails when
 //! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (as CI sets it). The others need
 //! none: the refusal of a superuser names the cluster's bootstrap
-//! superuser, which always exists.
+//! superuser, which always exists. The notice is on the test's standard
+//! error, which nextest and libtest capture for a test that passes: it
+//! shows only with nextest's `--no-capture` or `--success-output` (libtest:
+//! `--nocapture` or `--show-output`).
 //!
 //! No test name here may match the scenario pattern
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
@@ -514,9 +517,11 @@ async fn the_grants_step_refuses_a_migrate_role_that_owns_nothing() {
 /// The ownership check covers the schema's functions and sequences, not
 /// only its tables: a migrate role that owns every table but not
 /// `skyoauth_reject_mutation()`, nor a sequence of the schema, is refused,
-/// with both named. The migrations create no sequence (no `serial` or
-/// identity column), so the test creates one. Once the migrate role has the
-/// privileges of their owner the step succeeds.
+/// with both named, although it is a member (without `INHERIT`) of their
+/// owner: membership without the owner's privileges is not enough. The
+/// migrations create no sequence (no `serial` or identity column), so the
+/// test creates one. Once the migrate role has the privileges of their
+/// owner the step succeeds.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_grants_step_refuses_a_migrate_role_that_does_not_own_a_function_or_sequence() {
@@ -540,9 +545,17 @@ async fn the_grants_step_refuses_a_migrate_role_that_does_not_own_a_function_or_
     apply_runtime_privileges(&migrate_pool, &runtime_role)
         .await
         .unwrap();
-    // Giving an object away needs the privileges of the new owner, held
-    // only while the migrate role does so.
-    run(&pool, &format!("GRANT {other} TO {migrator}")).await;
+    // Giving an object away needs membership in the new owner (from
+    // PostgreSQL 16 on, the right to `SET ROLE` to it), not its privileges.
+    // The migrate role becomes a member of `other` that does not inherit its
+    // privileges, and stays one: the ownership check asks for the owner's
+    // privileges (`pg_has_role` with `USAGE`), not for membership
+    // (`MEMBER`), so the membership alone must not pass it.
+    run(
+        &pool,
+        &format!("ALTER ROLE {migrator} NOINHERIT; GRANT {other} TO {migrator}"),
+    )
+    .await;
     run(
         &migrate_pool,
         &format!(
@@ -552,7 +565,6 @@ async fn the_grants_step_refuses_a_migrate_role_that_does_not_own_a_function_or_
         ),
     )
     .await;
-    run(&pool, &format!("REVOKE {other} FROM {migrator}")).await;
     // A stale grant that a successful step would revoke.
     run(
         &migrate_pool,
@@ -574,7 +586,18 @@ async fn the_grants_step_refuses_a_migrate_role_that_does_not_own_a_function_or_
     // Nothing changed: the stale grant is still there.
     let held = effective_privileges(&pool, &runtime_role).await;
     assert!(held.contains("DELETE on tenant"), "{held:?}");
-    run(&pool, &format!("GRANT {other} TO {migrator}")).await;
+    // A membership that inherits the owner's privileges. From PostgreSQL 16
+    // on a grant keeps the inheritance of when it was made, so it is made
+    // again after the attribute changes.
+    run(
+        &pool,
+        &format!(
+            "REVOKE {other} FROM {migrator}; \
+             ALTER ROLE {migrator} INHERIT; \
+             GRANT {other} TO {migrator}"
+        ),
+    )
+    .await;
     apply_runtime_privileges(&migrate_pool, &runtime_role)
         .await
         .unwrap();
@@ -1020,7 +1043,9 @@ const REQUIRE_SUPERUSER_VAR: &str = "SKYOAUTH_IT_REQUIRE_SUPERUSER";
 /// with and without `INHERIT`: a member is refused as a superuser too.
 /// Creating a superuser role needs a superuser, the one test here that
 /// does; run by another role it prints a notice and passes, unless
-/// `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set.
+/// `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set. The notice goes to standard
+/// error, which nextest shows only with `--no-capture` or
+/// `--success-output`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_runtime_role_check_refuses_members_of_a_superuser_role() {
@@ -1172,7 +1197,7 @@ async fn delete_grant_row(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
 /// without `DELETE` on `service_grant` fails here.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn the_runtime_role_deletes_service_grants_as_the_grants_file_says() {
+async fn the_runtime_role_deletes_service_grants_as_section_4_says() {
     let (mut db, pool, runtime_role) = migrated_with_runtime_role().await;
     run(&pool, GRANT_SEED).await;
     apply_runtime_privileges(&pool, &runtime_role)
