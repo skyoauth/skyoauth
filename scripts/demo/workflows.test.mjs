@@ -2,32 +2,48 @@
 //   node --test scripts/demo/workflows.test.mjs
 //
 // ci.yml: no `pull_request_target`; the `demo-transcripts` job runs for
-// every change (no `needs`, no `if`), installs with `npm ci
-// --ignore-scripts`, runs the pure self-tests and the transcript check
-// against the committed test keys, and `ci-passed` both needs it and
-// requires its result to be `success`.
+// every change (no `needs`, no `if`, no `defaults`), installs with `npm ci
+// --ignore-scripts`, runs the pure self-tests, the transcript check against
+// the committed test keys and the milestone check (`check-milestone`, proposal
+// 6.7: the sample milestone, always, and every tests/demo/golden/*/ directory,
+// with every test key, failing on a .jsonl under tests/demo/golden/ outside a
+// milestone directory), and `ci-passed` both needs it and requires its result
+// to be `success`.
 // demo.yml: read-only (`permissions: contents: read` at the top and in
-// every job, no other permission), no `pull_request_target`, no secret,
-// `npm ci --ignore-scripts`, the check and the render against the
-// committed test keys, DEMO_KEEP_RAW on the e2e and render steps, a video
-// upload that errors on no files, a raw-recording upload only on failure
-// (its own artifact name, 3 days, no error when empty), no render of the
-// sample milestone (scripts/demo/sample/m1a: invented, but its id is M1a,
-// so a render would publish an invented m1a.mp4; proposal 6.7), and it is
-// not wired into ci.yml.
+// every job, no other permission), no `pull_request_target`, no secret, no
+// `defaults`, no `${{ }}` inside a script, `npm ci --ignore-scripts`; the
+// checkout of the pull request's head (6.4) and the commit the opening
+// caption names, from the approved expression only; the check and the
+// renders against the committed test keys, each render step in one approved
+// shape (`if: ${{ !cancelled() }}`, `shell: bash`, DEMO_KEEP_RAW only, a
+// `run: |` block, no `cd`) running one approved command; the milestones
+// rendered only from tests/demo/golden/*/ (a positive allow-list), never
+// the sample milestone (scripts/demo/sample/m1a: invented, but its id is
+// M1a, so a render would publish an invented m1a.mp4; proposal 6.7); the
+// checksum verification and the video upload `if: ${{ !cancelled() }}`,
+// with the approved globs; a raw-recording upload only on failure (its own
+// artifact name, 3 days, no error when empty); the job's timeout-minutes
+// from the 6.5 rule over the committed golden milestones; and it is not
+// wired into ci.yml.
 //
 // The workflows are read as text with strict line patterns (the layout
 // ci.yml uses: two-space indents, block lists), not with a YAML library;
 // each rule has a mutant below that it must catch.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { prepareMilestone } from './render.mjs';
+import timing from './timing.js';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
-const WORKFLOWS = join(HERE, '..', '..', '.github', 'workflows');
+const ROOT = join(HERE, '..', '..');
+const WORKFLOWS = join(ROOT, '.github', 'workflows');
+const GOLDEN = join(ROOT, 'tests', 'demo', 'golden');
 const CI = readFileSync(join(WORKFLOWS, 'ci.yml'), 'utf8');
 const DEMO = readFileSync(join(WORKFLOWS, 'demo.yml'), 'utf8');
 
@@ -80,6 +96,168 @@ export function simpleCommands(command) {
     .filter((c) => c.trim() !== '');
 }
 
+// The steps of a job body or a workflow (each from its `      - ` line), and
+// the one named `name` ('' when there is none).
+const stepsOf = (text) => text.split(/^(?= {6}- )/m).filter((s) => /^ {6}- /.test(s));
+const stepNamed = (steps, name) => steps.find((st) => st.startsWith(`      - name: ${name}\n`)) ?? '';
+
+// A step's script: the inline value of its `run:` or the lines of its block
+// (folded or literal, any chomping), '' when it has none.
+export function runScript(step) {
+  const m = /^ {8}run:(.*)\n((?:(?: {9,}.*)?\n)*)/m.exec(step.endsWith('\n') ? step : `${step}\n`);
+  if (!m) return '';
+  return /^ *[|>][-+]?\s*$/.test(m[1]) ? m[2] : m[1];
+}
+
+// The words of a simple command (blanks collapsed): what the exact-command
+// pins compare.
+const words = (command) => command.trim().split(/\s+/).join(' ');
+
+// The simple commands of `script` that match `re`: there is at least one,
+// and each is exactly `approved` (word for word, so no argument can be added,
+// dropped, moved or replaced).
+function onlyCommand(script, re, approved) {
+  const found = commands(script.split('\n'))
+    .flatMap(simpleCommands)
+    .filter((c) => re.test(c));
+  return found.length > 0 && found.every((c) => words(c) === approved);
+}
+
+// A positive allow-list on a shell variable: once every allowed form is
+// removed from `script`, the name is no longer there as a word (so it is
+// neither assigned, appended to, read into nor expanded any other way).
+export function onlyUses(script, name, allowed) {
+  let rest = script;
+  for (const form of allowed) rest = rest.split(form).join('');
+  return !new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`).test(rest);
+}
+
+// A simple command of `script` that changes the directory (cd, pushd, popd,
+// also after `(`, `{`, `!`, `builtin` or `command`).
+const changesDirectory = (script) =>
+  commands(script.split('\n'))
+    .flatMap(simpleCommands)
+    .some((c) => /^[\s({!]*(?:(?:builtin|command|then|else|do)\s+)*(?:cd|pushd|popd)(?:\s|$)/.test(c));
+
+// Exactly one line of `script` is `line` (after its indent).
+const oneLine = (script, line) => script.split('\n').filter((l) => l.trim() === line).length === 1;
+
+// The approved commands and the approved forms of their variables.
+export const CHECK_MILESTONE = 'node scripts/demo/transcript.mjs check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"';
+export const RENDER_SAMPLE = 'node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"';
+export const RENDER_MILESTONES = 'node scripts/demo/render.mjs --milestone "${milestones[@]}" --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"';
+const GOLDEN_GLOB = 'milestones=(tests/demo/golden/*/)';
+const MILESTONE_USES = [GOLDEN_GLOB, '"${milestones[@]}"', '${#milestones[@]}'];
+const KEYS_FIND = "mapfile -d '' keys < <(find tests/conformance/fixtures -type f -name '*.test-key.json' -print0 | LC_ALL=C sort -z)";
+const KEYS_LOOP = 'for key in "${keys[@]}"; do secret_files+=(--secret-file "$key"); done';
+const STRAYS_FIND = "mapfile -d '' strays < <(find tests/demo/golden -name '*.jsonl' ! -path 'tests/demo/golden/*/*' -print0)";
+const SECRET_FILES_READ = `mapfile -d '' secret_files < "$RUNNER_TEMP/demo-secret-files"`;
+const COMMIT_READ = 'commit=$(<"$RUNNER_TEMP/demo-commit")';
+// The commit the opening caption names (proposal 6.4): the pull request's
+// head on a pull_request run, github.sha otherwise. The checkout and the
+// caption take it from this one expression, through `with:` and `env:`,
+// never spliced into a script.
+export const COMMIT_EXPRESSION = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}";
+const CHECKOUT_STEP = ['      - uses: actions/checkout@v7', '        with:', `          ref: ${COMMIT_EXPRESSION}`, '          persist-credentials: false', ''].join('\n');
+const COMMIT_STEP = [
+  '      - name: Name the rendered commit',
+  '        shell: bash',
+  '        env:',
+  `          COMMIT_SHA: ${COMMIT_EXPRESSION}`,
+  '          LC_ALL: C',
+  '        run: |',
+  '          if [ "$(git rev-parse HEAD)" != "$COMMIT_SHA" ]; then',
+  '            echo "The checkout is not the commit the opening caption names"',
+  '            exit 1',
+  '          fi',
+  '          commit="${COMMIT_SHA:0:12}"',
+  '          if ! [[ "$commit" =~ ^[0-9a-f]{7,12}$ ]]; then',
+  '            echo "The commit is not 7 to 12 lower-case hex digits"',
+  '            exit 1',
+  '          fi',
+  `          printf '%s' "$commit" > "$RUNNER_TEMP/demo-commit"`,
+  '          echo "The opening caption names commit $commit"',
+  '',
+].join('\n');
+const UPLOAD_PATHS = ['*.mp4', '*.vtt', '*.transcript.jsonl', '*.milestone.json', 'SHA256SUMS'].map((g) => `            \${{ runner.temp }}/demo/${g}`).join('\n');
+
+// The "Check the milestones" step of demo-transcripts (proposal 6.7).
+function checkMilestoneProblems(job) {
+  const out = [];
+  const steps = stepsOf(code(job).join('\n'));
+  const named = steps.filter((st) => st.startsWith('      - name: Check the milestones\n'));
+  if (named.length !== 1) return [`demo-transcripts has ${named.length} "Check the milestones" steps, not 1`];
+  const step = named[0];
+  const script = runScript(step);
+  const at = (what) => `the "Check the milestones" step of demo-transcripts ${what}`;
+  if (!/^ {6}- name: Check the milestones\n {8}if: success\(\) \|\| failure\(\)\n {8}shell: bash\n {8}run: \|\n(?:(?: {10}.*)?\n)*$/.test(`${step.trimEnd()}\n`)) {
+    out.push(at('is not exactly if: success() || failure(), shell: bash and a run: | block'));
+  }
+  const lines = script.split('\n').map((l) => l.trim());
+  if (!oneLine(script, 'test -d tests/demo/golden')) out.push(at('does not require tests/demo/golden'));
+  const shopt = lines.indexOf('shopt -s nullglob dotglob');
+  if (shopt < 0 || shopt > lines.indexOf(GOLDEN_GLOB)) out.push(at('does not set nullglob and dotglob before its glob (no golden directory must pass nothing, not the pattern)'));
+  if (!oneLine(script, GOLDEN_GLOB) || !onlyUses(script, 'milestones', MILESTONE_USES)) out.push(at('does not take its golden milestones from tests/demo/golden/*/ alone'));
+  if (!onlyCommand(script, /check-milestone/, CHECK_MILESTONE)) out.push(at(`does not run exactly: ${CHECK_MILESTONE}`));
+  if (
+    !oneLine(script, KEYS_FIND) ||
+    !onlyUses(script, 'keys', [KEYS_FIND, '"${keys[@]}"', '${#keys[@]}']) ||
+    !/^ {10}if \[ "\$\{#keys\[@\]\}" -eq 0 \]; then\n(?: {12}.*\n)* {12}exit 1\n {10}fi$/m.test(script) ||
+    !oneLine(script, 'secret_files=()') ||
+    !oneLine(script, KEYS_LOOP) ||
+    !onlyUses(script, 'secret_files', ['secret_files=()', KEYS_LOOP, '"${secret_files[@]}"'])
+  ) {
+    out.push(at('does not pass every *.test-key.json as --secret-file, failing when there is none'));
+  }
+  if (
+    !oneLine(script, STRAYS_FIND) ||
+    !onlyUses(script, 'strays', [STRAYS_FIND, '${#strays[@]}']) ||
+    !/^ {10}if \[ "\$\{#strays\[@\]\}" -ne 0 \]; then\n(?: {12}.*\n)* {12}exit 1\n {10}fi$/m.test(script)
+  ) {
+    out.push(at('does not fail on a .jsonl under tests/demo/golden/ outside a milestone directory'));
+  }
+  if (changesDirectory(script)) out.push(at('changes directory'));
+  return out;
+}
+
+export function ciProblems(ci) {
+  const out = [];
+  if (/pull_request_target/.test(code(ci).join('\n'))) out.push('ci.yml uses pull_request_target');
+  const all = jobs(ci);
+  const job = all.get('demo-transcripts');
+  if (!job) return ['ci.yml has no demo-transcripts job'];
+  if (/^ {4}(needs|if):/m.test(job)) out.push('demo-transcripts has a needs or if: it must run for every change');
+  if (/^ {4}defaults:/m.test(job)) out.push('demo-transcripts has job defaults (a shell or working-directory under every step)');
+  if (!/^ {4}permissions:\n {6}contents: read\n(?! {6})/m.test(job)) out.push('demo-transcripts is not permissions: contents: read');
+  const npm = npmCi(job);
+  out.push(...npm.problems);
+  if (npm.demoInstalls !== 1) out.push(`demo-transcripts has ${npm.demoInstalls} scripts/demo npm ci steps, not 1`);
+  if (!/^ {10}cache-dependency-path: scripts\/demo\/package-lock\.json$/m.test(job)) out.push('demo-transcripts does not key its npm cache on scripts/demo/package-lock.json');
+  if (!/find scripts\/demo -maxdepth 1 -type f -name '\*\.test\.mjs' ! -name '\*\.e2e\.test\.mjs'/.test(job) || !/node --test "\$\{tests\[@\]\}"/.test(job)) {
+    out.push('demo-transcripts does not run the pure self-tests of scripts/demo');
+  }
+  if (!/node scripts\/demo\/transcript\.mjs check "\$\{secret_files\[@\]\}" scripts\/demo\/sample\/sample\.transcript\.jsonl "\$\{goldens\[@\]\}"/.test(job)) {
+    out.push('demo-transcripts does not check the sample and the goldens against the test keys');
+  }
+  if (!/find tests\/conformance\/fixtures -type f -name '\*\.test-key\.json'/.test(job) || !/secret_files\+=\(--secret-file "\$key"\)/.test(job)) {
+    out.push('demo-transcripts does not pass every *.test-key.json as --secret-file');
+  }
+  out.push(...checkMilestoneProblems(job));
+  for (const step of stepsOf(code(job).join('\n'))) {
+    if (/\$\{\{/.test(runScript(step))) out.push(`demo-transcripts expands a \${{ }} expression inside a script: ${JSON.stringify(step.split('\n')[0].trim())}`);
+  }
+  const gate = all.get('ci-passed') ?? '';
+  if (!needsOf(gate).includes('demo-transcripts')) out.push('ci-passed does not need demo-transcripts');
+  if (!/^ {10}DEMO_TRANSCRIPTS: \$\{\{ needs\.demo-transcripts\.result \}\}$/m.test(gate)) out.push('ci-passed does not read the demo-transcripts result');
+  if (!/^ {10}if \[ "\$DEMO_TRANSCRIPTS" != success \]; then\n {12}echo .*\n {12}exit 1\n {10}fi$/m.test(gate)) {
+    out.push('ci-passed does not require demo-transcripts to succeed (a skip would pass)');
+  }
+  for (const [id, body] of all) {
+    if (id !== 'demo-transcripts' && /scripts\/demo\/render|render\.e2e/.test(code(body).join('\n'))) out.push(`ci.yml job ${id} renders the demo: that belongs to demo.yml`);
+  }
+  return out;
+}
+
 // Every problem of the npm ci lines in `text`: each must carry
 // --ignore-scripts when it runs in scripts/demo; returns the count of
 // scripts/demo installs too.
@@ -95,45 +273,32 @@ function npmCi(body) {
   return { problems, demoInstalls };
 }
 
-export function ciProblems(ci) {
-  const out = [];
-  if (/pull_request_target/.test(code(ci).join('\n'))) out.push('ci.yml uses pull_request_target');
-  const all = jobs(ci);
-  const job = all.get('demo-transcripts');
-  if (!job) return ['ci.yml has no demo-transcripts job'];
-  if (/^ {4}(needs|if):/m.test(job)) out.push('demo-transcripts has a needs or if: it must run for every change');
-  if (!/^ {4}permissions:\n {6}contents: read\n(?! {6})/m.test(job)) out.push('demo-transcripts is not permissions: contents: read');
-  const npm = npmCi(job);
-  out.push(...npm.problems);
-  if (npm.demoInstalls !== 1) out.push(`demo-transcripts has ${npm.demoInstalls} scripts/demo npm ci steps, not 1`);
-  if (!/^ {10}cache-dependency-path: scripts\/demo\/package-lock\.json$/m.test(job)) out.push('demo-transcripts does not key its npm cache on scripts/demo/package-lock.json');
-  if (!/find scripts\/demo -maxdepth 1 -type f -name '\*\.test\.mjs' ! -name '\*\.e2e\.test\.mjs'/.test(job) || !/node --test "\$\{tests\[@\]\}"/.test(job)) {
-    out.push('demo-transcripts does not run the pure self-tests of scripts/demo');
+// The job's timeout-minutes by the rule of proposal 6.5: 15 (setup, the e2e
+// test and the sample render) plus, for each golden milestone directory
+// under `goldenRoot`, twice its video length in minutes plus 2, rounded up.
+// The length is that of the stream as played with --commit (the opening
+// caption included), from timing.js, as render.mjs computes it.
+export function expectedTimeoutMinutes(goldenRoot = GOLDEN) {
+  let minutes = 15;
+  const dirs = readdirSync(goldenRoot, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort();
+  for (const name of dirs) {
+    const { played } = prepareMilestone(join(goldenRoot, name), { secrets: new Map(), commit: 'abcdefabcdef' });
+    const totalMs = timing.totalMs(timing.buildTimeline(played));
+    minutes += Math.ceil((2 * totalMs) / 60000 + 2);
   }
-  if (!/node scripts\/demo\/transcript\.mjs check "\$\{secret_files\[@\]\}" scripts\/demo\/sample\/sample\.transcript\.jsonl "\$\{goldens\[@\]\}"/.test(job)) {
-    out.push('demo-transcripts does not check the sample and the goldens against the test keys');
-  }
-  if (!/find tests\/conformance\/fixtures -type f -name '\*\.test-key\.json'/.test(job) || !/secret_files\+=\(--secret-file "\$key"\)/.test(job)) {
-    out.push('demo-transcripts does not pass every *.test-key.json as --secret-file');
-  }
-  const gate = all.get('ci-passed') ?? '';
-  if (!needsOf(gate).includes('demo-transcripts')) out.push('ci-passed does not need demo-transcripts');
-  if (!/^ {10}DEMO_TRANSCRIPTS: \$\{\{ needs\.demo-transcripts\.result \}\}$/m.test(gate)) out.push('ci-passed does not read the demo-transcripts result');
-  if (!/^ {10}if \[ "\$DEMO_TRANSCRIPTS" != success \]; then\n {12}echo .*\n {12}exit 1\n {10}fi$/m.test(gate)) {
-    out.push('ci-passed does not require demo-transcripts to succeed (a skip would pass)');
-  }
-  for (const [id, body] of all) {
-    if (id !== 'demo-transcripts' && /scripts\/demo\/render|render\.e2e/.test(code(body).join('\n'))) out.push(`ci.yml job ${id} renders the demo: that belongs to demo.yml`);
-  }
-  return out;
+  return minutes;
 }
 
-export function demoProblems(demo) {
+export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   const out = [];
   const lines = code(demo);
   const text = lines.join('\n');
   if (/pull_request_target/.test(text)) out.push('demo.yml uses pull_request_target');
   if (/\$\{\{\s*secrets\./.test(text)) out.push('demo.yml reads a secret');
+  if (/^\s*defaults:/m.test(text)) out.push('demo.yml has defaults (a shell or working-directory under every step)');
   if (!/^permissions:\n {2}contents: read\n(?! )/m.test(`${text}\n`)) out.push('demo.yml top-level permissions are not exactly contents: read');
   // Every permissions block, at any level, holds contents: read and nothing else.
   for (const m of `${text}\n`.matchAll(/^( *)permissions:(.*)\n((?:\1 {2}.*\n)*)/gm)) {
@@ -158,6 +323,9 @@ export function demoProblems(demo) {
   if (commands(lines).some((l) => /render\.mjs/.test(l) && /scripts\/demo\/sample\/(?!sample\.transcript\.jsonl\b)/.test(l))) {
     out.push('demo.yml renders the sample milestone: it is rendered only by the e2e test');
   }
+  // Nor is anything of scripts/demo/sample but the sample transcript named
+  // anywhere else (copied into tests/demo/golden, say).
+  if (/scripts\/demo\/sample(?!\/sample\.transcript\.jsonl\b)/.test(text)) out.push('demo.yml names scripts/demo/sample other than the sample transcript: the sample milestone is rendered only by the e2e test');
   if (!/^ {10}retention-days: \$\{\{ github\.event_name == 'pull_request' && 7 \|\| 90 \}\}$/m.test(text)) out.push('demo.yml retention is not 7 days on pull requests, 90 otherwise');
   // The test keys: listed once (failing when there are none), then passed
   // to both the check and the render.
@@ -168,8 +336,13 @@ export function demoProblems(demo) {
   ) {
     out.push('demo.yml does not list every *.test-key.json as --secret-file, failing when there is none');
   }
-  const steps = text.split(/^(?= {6}- )/m);
-  const step = (name) => steps.find((st) => st.startsWith(`      - name: ${name}\n`)) ?? '';
+  const steps = stepsOf(text);
+  const step = (name) => stepNamed(steps, name);
+  // No ${{ }} expression is spliced into a script (expression injection):
+  // values reach a script through env: or a file.
+  for (const st of steps) {
+    if (/\$\{\{/.test(runScript(st))) out.push(`demo.yml expands a \${{ }} expression inside a script: ${JSON.stringify(st.split('\n')[0].trim())}`);
+  }
   const keys = / {10}mapfile -d '' secret_files < "\$RUNNER_TEMP\/demo-secret-files"\n/;
   // The keys are an argument of the command itself: each step is read as
   // whole commands (commands(), continuation lines joined), each split into
@@ -184,12 +357,72 @@ export function demoProblems(demo) {
   if (!withKeys('Check the transcripts', /^ {10}node scripts\/demo\/transcript\.mjs check /)) {
     out.push('demo.yml checks the transcripts without the test keys');
   }
-  if (!withKeys('Render the sample', /^ {10}node scripts\/demo\/render\.mjs /)) {
-    out.push('demo.yml renders without the test keys');
+  // The checkout is the pull request's head on a pull_request run, not the
+  // merge commit (proposal 6.4), without persisted credentials: one
+  // checkout, exactly the approved step.
+  const checkouts = steps.filter((st) => /actions\/checkout/.test(st));
+  if (checkouts.length !== 1 || checkouts[0].trimEnd() !== CHECKOUT_STEP.trimEnd()) {
+    out.push(`demo.yml does not check out exactly the commit it names, once (actions/checkout@v7 with ref: ${COMMIT_EXPRESSION} and persist-credentials: false)`);
   }
-  for (const name of ['End-to-end test of the renderer', 'Render the sample']) {
-    if (!/^ {8}env:\n {10}DEMO_KEEP_RAW: \$\{\{ runner\.temp \}\}\/demo-raw$/m.test(step(name))) out.push(`demo.yml step "${name}" does not set DEMO_KEEP_RAW`);
+  // The commit the opening caption names: exactly the approved step
+  // (COMMIT_EXPRESSION through env, the checkout compared with it, the
+  // first 12 digits validated, written to $RUNNER_TEMP/demo-commit).
+  const commitSteps = steps.filter((st) => /Name the rendered commit|demo-commit"$|COMMIT_SHA/m.test(st) && !/^ {6}- name: Render the /.test(st));
+  if (commitSteps.length !== 1 || commitSteps[0].trimEnd() !== COMMIT_STEP.trimEnd()) {
+    out.push('demo.yml does not name the rendered commit exactly as approved (the "Name the rendered commit" step)');
   }
+  // The render steps: render.mjs runs only in these two, each in one shape
+  // (no working-directory, no folded block, no other env or shell), with
+  // its one approved command, the keys and the commit read as approved, no
+  // cd, and DEMO_KEEP_RAW.
+  const renderSteps = { 'Render the sample': RENDER_SAMPLE, 'Render the milestones': RENDER_MILESTONES };
+  for (const st of steps.filter((s) => /render\.mjs/.test(s))) {
+    const name = /^ {6}- name: (.*)\n/.exec(st)?.[1];
+    if (!Object.hasOwn(renderSteps, name ?? '')) out.push(`demo.yml runs render.mjs outside the steps "Render the sample" and "Render the milestones": ${JSON.stringify(st.split('\n')[0].trim())}`);
+  }
+  for (const [name, approved] of Object.entries(renderSteps)) {
+    const named = steps.filter((st) => st.startsWith(`      - name: ${name}\n`));
+    if (named.length !== 1) {
+      out.push(`demo.yml has ${named.length} "${name}" steps, not 1`);
+      continue;
+    }
+    const st = named[0];
+    const script = runScript(st);
+    const at = (what) => `demo.yml step "${name}" ${what}`;
+    if (!new RegExp(`^ {6}- name: ${name}\\n {8}if: \\$\\{\\{ !cancelled\\(\\) \\}\\}\\n {8}shell: bash\\n {8}env:\\n {10}DEMO_KEEP_RAW: \\$\\{\\{ runner\\.temp \\}\\}/demo-raw\\n {8}run: \\|\\n(?:(?: {10}.*)?\\n)*$`).test(`${st.trimEnd()}\n`)) {
+      out.push(at('is not exactly if: ${{ !cancelled() }}, shell: bash, env DEMO_KEEP_RAW alone and a run: | block'));
+    }
+    if (!onlyCommand(script, /render\.mjs/, approved)) out.push(at(`does not run exactly: ${approved}`));
+    if (!withKeys(name, /^ {10}node scripts\/demo\/render\.mjs /) || !oneLine(script, SECRET_FILES_READ) || !onlyUses(script, 'secret_files', [SECRET_FILES_READ, '"${secret_files[@]}"'])) {
+      out.push(at('renders without the test keys'));
+    }
+    if (!oneLine(script, COMMIT_READ) || !onlyUses(script, 'commit', [COMMIT_READ, '--commit "$commit"'])) out.push(at('does not pass the commit of the "Name the rendered commit" step alone'));
+    if (changesDirectory(script)) out.push(at('changes directory'));
+    if (!/^ {8}env:\n {10}DEMO_KEEP_RAW: \$\{\{ runner\.temp \}\}\/demo-raw$/m.test(st)) out.push(`demo.yml step "${name}" does not set DEMO_KEEP_RAW`);
+  }
+  // The milestones: only the directories of tests/demo/golden/*/ (a
+  // positive allow-list: the one glob, under nullglob and dotglob, and the
+  // variable used in no other way).
+  {
+    const script = runScript(step('Render the milestones'));
+    const order = script.split('\n').map((l) => l.trim());
+    const shopt = order.indexOf('shopt -s nullglob dotglob');
+    if (!oneLine(script, GOLDEN_GLOB) || !onlyUses(script, 'milestones', MILESTONE_USES) || shopt < 0 || shopt > order.indexOf(GOLDEN_GLOB)) {
+      out.push('demo.yml step "Render the milestones" does not take its milestones from tests/demo/golden/*/ alone (nullglob and dotglob set first)');
+    }
+  }
+  if (!/^ {8}env:\n {10}DEMO_KEEP_RAW: \$\{\{ runner\.temp \}\}\/demo-raw$/m.test(step('End-to-end test of the renderer'))) out.push('demo.yml step "End-to-end test of the renderer" does not set DEMO_KEEP_RAW');
+  // Verify and upload whatever rendered, whether or not the e2e test or a
+  // render failed (6.7).
+  for (const name of ['Verify the checksums', 'Upload the videos']) {
+    if (!/^ {8}if: \$\{\{ !cancelled\(\) \}\}$/m.test(step(name))) out.push(`demo.yml step "${name}" does not run if: \${{ !cancelled() }}`);
+  }
+  if (!/^ {8}working-directory: \$\{\{ runner\.temp \}\}\/demo\n {8}run: sha256sum --strict -c SHA256SUMS$/m.test(step('Verify the checksums'))) out.push('demo.yml does not verify SHA256SUMS in the output directory');
+  // The upload: the files directly in the output directory (never the
+  // .staging-XXXXXX directory of a killed render), the milestone manifest
+  // copies included; the chapters VTT is under *.vtt.
+  const paths = /^ {10}path: \|\n((?: {12}.*\n)*)/m.exec(`${step('Upload the videos')}\n`)?.[1] ?? '';
+  if (paths.trimEnd() !== UPLOAD_PATHS) out.push('demo.yml does not upload exactly *.mp4, *.vtt, *.transcript.jsonl, *.milestone.json and SHA256SUMS of the output directory');
   const raw = step('Upload the raw recordings of failed renders');
   const rawExpected = [
     /^ {8}if: failure\(\)$/m,
@@ -200,15 +433,38 @@ export function demoProblems(demo) {
     /^ {10}if-no-files-found: ignore$/m,
   ];
   if (rawExpected.some((re) => !re.test(raw))) out.push('demo.yml does not upload the raw recordings only on failure, as demo-raw-recordings-N for 3 days');
+  // The job's timeout (6.5): a milestone PR that adds a golden directory
+  // raises it.
+  const timeout = /^ {4}timeout-minutes: ([0-9]+)$/m.exec(all.get('render') ?? '');
+  let expected;
+  try {
+    expected = expectedTimeoutMinutes(goldenRoot);
+  } catch (e) {
+    out.push(`demo.yml timeout-minutes: a golden milestone could not be timed: ${e.message.split('\n')[0]}`);
+  }
+  if (expected !== undefined && (!timeout || Number(timeout[1]) !== expected)) {
+    out.push(`demo.yml render job timeout-minutes is ${timeout ? timeout[1] : 'missing'}, not ${expected} (15, plus per golden milestone twice its video length in minutes plus 2, rounded up)`);
+  }
   return out;
 }
 
+const TMP = mkdtempSync(join(tmpdir(), 'skyoauth-demo-workflows-'));
+after(() => rmSync(TMP, { recursive: true, force: true }));
+
+// A golden root holding a copy of the sample milestone, as a milestone PR
+// would add one.
+function goldenWithSample() {
+  const root = mkdtempSync(join(TMP, 'golden-'));
+  cpSync(join(HERE, 'sample', 'm1a'), join(root, 'm1a'), { recursive: true });
+  return root;
+}
+
 describe('workflow wiring of scripts/demo', () => {
-  it('ci.yml: demo-transcripts runs everywhere, and ci-passed needs it and requires success', () => {
+  it('ci.yml: demo-transcripts runs everywhere, checks the milestones, and ci-passed needs it and requires success', () => {
     assert.deepEqual(ciProblems(CI), []);
   });
 
-  it('demo.yml: read-only, no pull_request_target, no secret, npm ci --ignore-scripts', () => {
+  it('demo.yml: read-only, no pull_request_target, no secret, npm ci --ignore-scripts, the approved checkout, commit, renders, upload and timeout', () => {
     assert.deepEqual(demoProblems(DEMO), []);
   });
 
@@ -216,9 +472,23 @@ describe('workflow wiring of scripts/demo', () => {
     assert.ok(!jobs(CI).has('render'));
     assert.ok(!needsOf(jobs(CI).get('ci-passed')).some((j) => /render|demo-video/.test(j)));
   });
+
+  it('the timeout rule: 15 with no golden milestone, and a golden milestone adds twice its length in minutes plus 2, rounded up', () => {
+    const empty = mkdtempSync(join(TMP, 'golden-'));
+    assert.equal(expectedTimeoutMinutes(empty), 15);
+    // The sample milestone plays for well under a minute: 2 * (< 1) + 2,
+    // rounded up, is 3 or 4.
+    const { played } = prepareMilestone(join(HERE, 'sample', 'm1a'), { secrets: new Map(), commit: 'abcdefabcdef' });
+    const totalMs = timing.totalMs(timing.buildTimeline(played));
+    assert.ok(totalMs > 3000 && totalMs < 60000, `${totalMs}`);
+    assert.equal(expectedTimeoutMinutes(goldenWithSample()), 15 + Math.ceil((2 * totalMs) / 60000 + 2));
+  });
 });
 
 describe('the wiring checks catch their mutants', () => {
+  // The "Check the milestones" step of ci.yml, for the mutants below.
+  const ciMilestoneStep = (t) => /^ {6}- name: Check the milestones\n(?: {8}.*\n|\n)*/m.exec(t)[0];
+  const inCiStep = (from, to) => (t) => t.replace(ciMilestoneStep(t), ciMilestoneStep(t).replace(from, to));
   const ciMutants = [
     ['ci-passed without the need', (t) => t.replace('      - demo-transcripts\n', ''), /ci-passed does not need demo-transcripts/],
     ['ci-passed without the result', (t) => t.replace(/ {10}DEMO_TRANSCRIPTS: .*\n/, ''), /does not read the demo-transcripts result/],
@@ -226,12 +496,42 @@ describe('the wiring checks catch their mutants', () => {
     ['status check that does not exit', (t) => t.replace(/("\$DEMO_TRANSCRIPTS" != success \]; then\n.*\n) {12}exit 1\n/, '$1            true\n'), /does not require demo-transcripts to succeed/],
     ['npm ci with scripts', (t) => t.replace(/(working-directory: scripts\/demo\n {8}run: npm ci) --ignore-scripts/, '$1'), /without --ignore-scripts/],
     ['job gated on changes', (t) => t.replace('  demo-transcripts:\n    name: Demo transcripts\n', '  demo-transcripts:\n    name: Demo transcripts\n    needs: changes\n'), /must run for every change/],
-    ['no secret files', (t) => t.replace('"${secret_files[@]}" ', ''), /against the test keys/],
+    ['no secret files', (t) => t.replace('check "${secret_files[@]}" ', 'check '), /against the test keys/],
     ['e2e in the pure run', (t) => t.replace(" ! -name '*.e2e.test.mjs'", ''), /pure self-tests/],
     ['wider permissions', (t) => t.replace('  demo-transcripts:\n    name: Demo transcripts\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n', '  demo-transcripts:\n    name: Demo transcripts\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      pull-requests: write\n'), /not permissions: contents: read/],
     ['job removed', (t) => t.replace('  demo-transcripts:\n', '  demo-transcripts-old:\n'), /no demo-transcripts job/],
     ['pull_request_target', (t) => t.replace('  pull_request:\n  workflow_dispatch:\n', '  pull_request_target:\n  workflow_dispatch:\n'), /ci\.yml uses pull_request_target/],
     ['pull_request_target added', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n  pull_request_target:\n'), /ci\.yml uses pull_request_target/],
+    // The milestone check (proposal 6.7).
+    ['milestone check removed', (t) => t.replace('      - name: Check the milestones\n', '      - name: Check the milestones later\n'), /has 0 "Check the milestones" steps/],
+    ['milestone check skipped after a failure', inCiStep('        if: success() || failure()\n', ''), /is not exactly if: success\(\) \|\| failure\(\)/],
+    ['milestone check as a folded block', inCiStep('        run: |\n', '        run: >\n'), /is not exactly if: success\(\) \|\| failure\(\)/],
+    ['milestone check in another directory', inCiStep('        shell: bash\n', '        shell: bash\n        working-directory: scripts\n'), /is not exactly if: success\(\) \|\| failure\(\)/],
+    ['milestone check under job defaults', (t) => t.replace('  demo-transcripts:\n    name: Demo transcripts\n', '  demo-transcripts:\n    name: Demo transcripts\n    defaults:\n      run:\n        working-directory: scripts\n'), /demo-transcripts has job defaults/],
+    ['milestone check that changes directory', inCiStep('          test -d tests/demo/golden\n', '          test -d tests/demo/golden\n          cd tests/demo/golden/..\n'), /"Check the milestones" step .* changes directory/],
+    ['milestone check that pushd-es', inCiStep('          test -d tests/demo/golden\n', '          test -d tests/demo/golden && pushd scripts\n'), /changes directory/],
+    ['milestone check without the golden directory test', inCiStep('          test -d tests/demo/golden\n', ''), /does not require tests\/demo\/golden/],
+    ['milestone check without nullglob', inCiStep('          shopt -s nullglob dotglob\n', ''), /does not set nullglob and dotglob before its glob/],
+    ['milestone check with nullglob after the glob', inCiStep('          shopt -s nullglob dotglob\n          milestones=(tests/demo/golden/*/)\n', '          milestones=(tests/demo/golden/*/)\n          shopt -s nullglob dotglob\n'), /does not set nullglob and dotglob before its glob/],
+    ['milestone check with a wider glob', inCiStep('milestones=(tests/demo/golden/*/)', 'milestones=(tests/demo/golden/*/ tests/demo/*/)'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestone check with a directory appended', inCiStep('          secret_files=()\n', '          secret_files=()\n          milestones+=(scripts/demo/sample)\n'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestone check with the goldens emptied', inCiStep('          secret_files=()\n', '          secret_files=()\n          milestones=()\n'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestone check with the goldens read from a list', inCiStep('milestones=(tests/demo/golden/*/)', 'mapfile -t milestones < list'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestone check without the sample', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' "${milestones[@]}"'), /does not run exactly: node scripts\/demo\/transcript\.mjs check-milestone/],
+    ['milestone check without the goldens', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' scripts/demo/sample/m1a'), /does not run exactly/],
+    ['milestone check without the keys', inCiStep('check-milestone "${secret_files[@]}" ', 'check-milestone '), /does not run exactly/],
+    ['milestone check keys after &&', inCiStep('check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"', 'check-milestone scripts/demo/sample/m1a "${milestones[@]}" && echo "${secret_files[@]}"'), /does not run exactly/],
+    ['milestone check with an extra argument', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' scripts/demo/sample/m1a "${milestones[@]}" --secret-env HOME'), /does not run exactly/],
+    ['a second milestone check, without keys', inCiStep('          node scripts/demo/transcript.mjs check-milestone', '          node scripts/demo/transcript.mjs check-milestone scripts/demo/sample/m1a\n          node scripts/demo/transcript.mjs check-milestone'), /does not run exactly/],
+    ['milestone check with no keys listed', inCiStep("-name '*.test-key.json'", "-name '*.nothing'"), /"Check the milestones" .* every \*\.test-key\.json/],
+    ['milestone check with no keys not a failure', inCiStep(/(if \[ "\$\{#keys\[@\]\}" -eq 0 \]; then\n(?: {12}.*\n)*) {12}exit 1\n/, '$1            true\n'), /"Check the milestones" .* every \*\.test-key\.json/],
+    ['milestone check with the keys emptied', inCiStep('          node scripts/demo/transcript.mjs check-milestone', '          secret_files=()\n          node scripts/demo/transcript.mjs check-milestone'), /"Check the milestones" .* every \*\.test-key\.json/],
+    ['milestone check with one key only', inCiStep('          secret_files=()\n', '          keys=("${keys[0]}")\n          secret_files=()\n'), /"Check the milestones" .* every \*\.test-key\.json/],
+    ['milestone check without the stray check', inCiStep(/ {10}if \[ "\$\{#strays\[@\]\}" -ne 0 \]; then\n(?: {12}.*\n)* {10}fi\n/, ''), /outside a milestone directory/],
+    ['milestone check whose stray check does not fail', inCiStep(/(if \[ "\$\{#strays\[@\]\}" -ne 0 \]; then\n(?: {12}.*\n)*) {12}exit 1\n/, '$1            true\n'), /outside a milestone directory/],
+    ['milestone check with a narrower stray find', inCiStep("find tests/demo/golden -name '*.jsonl'", "find tests/demo/golden -maxdepth 0 -name '*.jsonl'"), /outside a milestone directory/],
+    ['milestone check with the strays emptied', inCiStep('          if [ "${#strays[@]}" -ne 0 ]; then\n', '          strays=()\n          if [ "${#strays[@]}" -ne 0 ]; then\n'), /outside a milestone directory/],
+    ['an expression in the milestone check', inCiStep('          test -d tests/demo/golden\n', '          test -d tests/demo/golden\n          echo "${{ github.head_ref }}"\n'), /demo-transcripts expands a \$\{\{ \}\} expression inside a script/],
   ];
   for (const [name, mutate, expected] of ciMutants) {
     it(`ci.yml: ${name}`, () => {
@@ -241,6 +541,10 @@ describe('the wiring checks catch their mutants', () => {
     });
   }
 
+  // A step of demo.yml, for the mutants below.
+  const demoStep = (name) => (t) => new RegExp(`^ {6}- name: ${name}\\n(?: {8}.*\\n|\\n)*`, 'm').exec(t)[0];
+  const inStep = (name, from, to) => (t) => t.replace(demoStep(name)(t), demoStep(name)(t).replace(from, to));
+  const SAMPLE_TAIL = ' --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"';
   const demoMutants = [
     ['pull_request_target', (t) => t.replace('  pull_request:\n', '  pull_request_target:\n'), /pull_request_target/],
     ['write permission at the top', (t) => t.replace('permissions:\n  contents: read\n', 'permissions:\n  contents: write\n'), /top-level permissions/],
@@ -249,14 +553,17 @@ describe('the wiring checks catch their mutants', () => {
     ['a secret', (t) => t.replace('      - name: Install demo dependencies\n', '      - name: Install demo dependencies\n        env:\n          TOKEN: ${{ secrets.GITHUB_TOKEN }}\n'), /reads a secret/],
     ['npm ci with scripts', (t) => t.replace('run: npm ci --ignore-scripts', 'run: npm ci'), /without --ignore-scripts/],
     ['upload tolerates no files', (t) => t.replace('if-no-files-found: error', 'if-no-files-found: warn'), /error on no files/],
-    ['retention', (t) => t.replace("&& 7 || 90", '&& 7 || 400'), /retention/],
+    ['retention', (t) => t.replace('&& 7 || 90', '&& 7 || 400'), /retention/],
     ['wider trigger', (t) => t.replace('  pull_request:\n    paths:\n', '  pull_request:\n    branches: ["**"]\n    paths:\n'), /triggers/],
     ['no test keys listed', (t) => t.replace("find tests/conformance/fixtures -type f -name '*.test-key.json'", "find tests/conformance/fixtures -type f -name '*.nothing'"), /every \*\.test-key\.json/],
     ['no keys is not a failure', (t) => t.replace(/(if \[ "\$\{#keys\[@\]\}" -eq 0 \]; then\n(?: {12}.*\n)*) {12}exit 1\n/, '$1            true\n'), /failing when there is none/],
     ['check without keys', (t) => t.replace('transcript.mjs check "${secret_files[@]}" ', 'transcript.mjs check '), /checks the transcripts without the test keys/],
-    ['render without keys', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo"'), /renders without the test keys/],
+    ['render without keys', (t) => t.replace(SAMPLE_TAIL, ' --out "$RUNNER_TEMP/demo" --commit "$commit"'), /"Render the sample" renders without the test keys/],
+    ['milestone render without keys', inStep('Render the milestones', ' --commit "$commit" "${secret_files[@]}"', ' --commit "$commit"'), /"Render the milestones" renders without the test keys/],
+    ['milestone render with the keys emptied', inStep('Render the milestones', '          commit=$(<', '          secret_files=()\n          commit=$(<'), /"Render the milestones" renders without the test keys/],
     ['e2e without DEMO_KEEP_RAW', (t) => t.replace('      - name: End-to-end test of the renderer\n        env:\n          DEMO_KEEP_RAW: ${{ runner.temp }}/demo-raw\n', '      - name: End-to-end test of the renderer\n'), /"End-to-end test of the renderer" does not set DEMO_KEEP_RAW/],
-    ['render without DEMO_KEEP_RAW', (t) => t.replace(/( {6}- name: Render the sample\n {8}shell: bash\n) {8}env:\n {10}DEMO_KEEP_RAW: .*\n/, '$1'), /"Render the sample" does not set DEMO_KEEP_RAW/],
+    ['render without DEMO_KEEP_RAW', (t) => t.replace(/( {6}- name: Render the sample\n {8}if: .*\n {8}shell: bash\n) {8}env:\n {10}DEMO_KEEP_RAW: .*\n/, '$1'), /"Render the sample" does not set DEMO_KEEP_RAW/],
+    ['milestone render without DEMO_KEEP_RAW', (t) => t.replace(/( {6}- name: Render the milestones\n {8}if: .*\n {8}shell: bash\n) {8}env:\n {10}DEMO_KEEP_RAW: .*\n/, '$1'), /"Render the milestones" does not set DEMO_KEEP_RAW/],
     ['raw upload always', (t) => t.replace('        if: failure()\n', ''), /raw recordings only on failure/],
     ['raw upload under the video name', (t) => t.replace('name: demo-raw-recordings-${{ github.run_attempt }}', 'name: demo-videos-${{ github.run_attempt }}'), /raw recordings only on failure/],
     ['raw upload kept long', (t) => t.replace('          retention-days: 3\n', '          retention-days: 90\n'), /raw recordings only on failure/],
@@ -275,6 +582,62 @@ describe('the wiring checks catch their mutants', () => {
       (t) => t.replace('render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'render.mjs \\\n            scripts/demo/sample/sample.transcript.jsonl \\\n            --milestone scripts/demo/sample/m1a/ '),
       /renders the sample milestone/,
     ],
+    // The milestone render: tests/demo/golden/*/ only (6.7).
+    ['sample milestone after the goldens', inStep('Render the milestones', '--milestone "${milestones[@]}" --out', '--milestone "${milestones[@]}" scripts/demo/sample/m1a --out'), /"Render the milestones" does not run exactly/],
+    ['sample milestone at the end of the render', inStep('Render the milestones', ' "${secret_files[@]}"\n', ' "${secret_files[@]}" scripts/demo/sample/m1a\n'), /"Render the milestones" does not run exactly/],
+    ['sample milestone through the glob', inStep('Render the milestones', 'milestones=(tests/demo/golden/*/)', 'milestones=(tests/demo/golden/*/ scripts/demo/sample/*/)'), /"Render the milestones" does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['sample milestone appended', inStep('Render the milestones', '          echo "Golden', '          milestones+=(scripts/demo/sample/m1a)\n          echo "Golden'), /"Render the milestones" does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestones from another glob', inStep('Render the milestones', 'milestones=(tests/demo/golden/*/)', 'milestones=(tests/demo/*/*/)'), /does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestones read from a list', inStep('Render the milestones', 'milestones=(tests/demo/golden/*/)', 'mapfile -t milestones < "$RUNNER_TEMP/list"'), /does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['milestones without nullglob', inStep('Render the milestones', '          shopt -s nullglob dotglob\n', ''), /does not take its milestones from tests\/demo\/golden\/\*\/ alone/],
+    ['a literal milestone directory', inStep('Render the milestones', '--milestone "${milestones[@]}"', '--milestone tests/demo/golden/m1a/'), /"Render the milestones" does not run exactly/],
+    ['a second render command in the milestone step', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          node scripts/demo/render.mjs --milestone tests/demo/golden/m1a --out "$RUNNER_TEMP/demo"\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly/],
+    ['milestone render in a third step', (t) => t.replace('      - name: Verify the checksums\n', '      - name: Render more\n        shell: bash\n        run: node scripts/demo/render.mjs --milestone tests/demo/golden/m1a/ --out "$RUNNER_TEMP/demo"\n\n      - name: Verify the checksums\n'), /runs render\.mjs outside the steps/],
+    ['milestone render step renamed', (t) => t.replace('      - name: Render the milestones\n', '      - name: Render the golden milestones\n'), /has 0 "Render the milestones" steps|runs render\.mjs outside the steps/],
+    ['the sample copied into the goldens', (t) => t.replace('      - name: Render the milestones\n', '      - name: Prepare\n        run: cp -r scripts/demo/sample/m1a tests/demo/golden/\n\n      - name: Render the milestones\n'), /names scripts\/demo\/sample other than the sample transcript/],
+    // The render steps' shape: the pins above cannot be dodged.
+    ['milestone render after a cancel', inStep('Render the milestones', '        if: ${{ !cancelled() }}\n', '        if: always()\n'), /"Render the milestones" is not exactly if: \$\{\{ !cancelled\(\) \}\}/],
+    ['sample render only on success', inStep('Render the sample', '        if: ${{ !cancelled() }}\n', ''), /"Render the sample" is not exactly if: \$\{\{ !cancelled\(\) \}\}/],
+    ['milestone render as a folded block', inStep('Render the milestones', '        run: |\n', '        run: >\n'), /"Render the milestones" is not exactly/],
+    ['sample render as a folded block', inStep('Render the sample', '        run: |\n', '        run: >-\n'), /"Render the sample" is not exactly/],
+    ['milestone render in another directory', inStep('Render the milestones', '        shell: bash\n', '        shell: bash\n        working-directory: scripts/demo/sample/..\n'), /"Render the milestones" is not exactly/],
+    ['sample render in another directory', inStep('Render the sample', '        run: |\n', '        working-directory: scripts\n        run: |\n'), /"Render the sample" is not exactly/],
+    ['render steps under job defaults', (t) => t.replace('    timeout-minutes:', '    defaults:\n      run:\n        working-directory: scripts\n    timeout-minutes:'), /demo\.yml has defaults/],
+    ['milestone render with another shell', inStep('Render the milestones', '        shell: bash\n', '        shell: bash -c "cd scripts && bash {0}"\n'), /"Render the milestones" is not exactly/],
+    ['milestone render with BASH_ENV', inStep('Render the milestones', '          DEMO_KEEP_RAW: ${{ runner.temp }}/demo-raw\n', '          DEMO_KEEP_RAW: ${{ runner.temp }}/demo-raw\n          BASH_ENV: scripts/demo/env.sh\n'), /"Render the milestones" is not exactly/],
+    ['milestone render after cd', inStep('Render the milestones', '          shopt -s nullglob dotglob\n', '          cd scripts/demo/sample/..\n          shopt -s nullglob dotglob\n'), /"Render the milestones" changes directory/],
+    ['milestone render after a subshell cd', inStep('Render the milestones', '          node scripts/demo/render.mjs', '          (cd scripts; true) && node scripts/demo/render.mjs'), /"Render the milestones" changes directory/],
+    ['sample render after pushd', inStep('Render the sample', '          commit=$(<', '          pushd tests && popd\n          commit=$(<'), /"Render the sample" changes directory/],
+    // The commit (6.4): the head of the pull request, checked out and named.
+    ['checkout of the merge commit', (t) => t.replace(`          ref: ${COMMIT_EXPRESSION}\n`, ''), /does not check out exactly the commit it names/],
+    ['checkout of github.sha', (t) => t.replace(`          ref: ${COMMIT_EXPRESSION}\n`, '          ref: ${{ github.sha }}\n'), /does not check out exactly the commit it names/],
+    ['checkout of the merge commit sha', (t) => t.replace(`          ref: ${COMMIT_EXPRESSION}\n`, '          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}\n'), /does not check out exactly the commit it names/],
+    ['checkout with persisted credentials', (t) => t.replace('          persist-credentials: false\n', '          persist-credentials: true\n'), /does not check out exactly the commit it names/],
+    ['a second checkout', (t) => t.replace('      - name: Name the rendered commit\n', '      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n\n      - name: Name the rendered commit\n'), /does not check out exactly the commit it names/],
+    ['commit from github.sha alone', (t) => t.replace(`          COMMIT_SHA: ${COMMIT_EXPRESSION}\n`, '          COMMIT_SHA: ${{ github.sha }}\n'), /does not name the rendered commit exactly as approved/],
+    ['commit from the head ref', (t) => t.replace(`          COMMIT_SHA: ${COMMIT_EXPRESSION}\n`, '          COMMIT_SHA: ${{ github.head_ref }}\n'), /does not name the rendered commit exactly as approved/],
+    ['commit not compared with the checkout', (t) => t.replace(/ {10}if \[ "\$\(git rev-parse HEAD\)" != "\$COMMIT_SHA" \]; then\n.*\n.*\n {10}fi\n/, ''), /does not name the rendered commit exactly as approved/],
+    ['commit not validated', (t) => t.replace('[[ "$commit" =~ ^[0-9a-f]{7,12}$ ]]', '[[ "$commit" =~ ^.+$ ]]'), /does not name the rendered commit exactly as approved/],
+    ['commit of 40 digits', (t) => t.replace('${COMMIT_SHA:0:12}', '${COMMIT_SHA}'), /does not name the rendered commit exactly as approved/],
+    ['commit step removed', (t) => t.replace(/ {6}- name: Name the rendered commit\n(?: {8}.*\n)*\n/, ''), /does not name the rendered commit exactly as approved/],
+    ['commit spliced into the script', (t) => t.replace('commit="${COMMIT_SHA:0:12}"', 'commit="${{ github.event.pull_request.head.sha }}"'), /expands a \$\{\{ \}\} expression inside a script/],
+    ['commit spliced into a render', inStep('Render the milestones', '--commit "$commit"', '--commit ${{ github.event.pull_request.head.sha }}'), /expands a \$\{\{ \}\} expression inside a script/],
+    ['an expression in another script', inStep('Check the transcripts', '          mapfile', '          echo "${{ github.event.pull_request.title }}"\n          mapfile'), /expands a \$\{\{ \}\} expression inside a script/],
+    ['milestone render without the commit', inStep('Render the milestones', ' --commit "$commit"', ''), /"Render the milestones" does not run exactly|does not pass the commit/],
+    ['sample render with its own commit', inStep('Render the sample', '          commit=$(<"$RUNNER_TEMP/demo-commit")\n', '          commit=$(<"$RUNNER_TEMP/demo-commit")\n          commit=0123456789ab\n'), /"Render the sample" does not pass the commit/],
+    ['milestone render without reading the commit', inStep('Render the milestones', '          commit=$(<"$RUNNER_TEMP/demo-commit")\n', ''), /"Render the milestones" does not pass the commit/],
+    // Verify and upload (6.7).
+    ['verify only on success', inStep('Verify the checksums', '        if: ${{ !cancelled() }}\n', ''), /"Verify the checksums" does not run if/],
+    ['upload only on success', inStep('Upload the videos', '        if: ${{ !cancelled() }}\n', ''), /"Upload the videos" does not run if/],
+    ['verify elsewhere', inStep('Verify the checksums', 'working-directory: ${{ runner.temp }}/demo\n', 'working-directory: ${{ runner.temp }}\n'), /does not verify SHA256SUMS/],
+    ['upload without the manifests', (t) => t.replace('            ${{ runner.temp }}/demo/*.milestone.json\n', ''), /does not upload exactly/],
+    ['upload without the videos', (t) => t.replace('            ${{ runner.temp }}/demo/*.mp4\n', ''), /does not upload exactly/],
+    ['upload of the staging directories', (t) => t.replace('            ${{ runner.temp }}/demo/SHA256SUMS\n', '            ${{ runner.temp }}/demo/SHA256SUMS\n            ${{ runner.temp }}/demo/.staging-*\n'), /does not upload exactly/],
+    ['upload of everything below', (t) => t.replace('            ${{ runner.temp }}/demo/*.vtt\n', '            ${{ runner.temp }}/demo/**/*.vtt\n'), /does not upload exactly/],
+    // The timeout (6.5), whatever golden milestones are committed.
+    ['a longer timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+$/m, `    timeout-minutes: ${expectedTimeoutMinutes() + 1}`), new RegExp(`timeout-minutes is ${expectedTimeoutMinutes() + 1}, not ${expectedTimeoutMinutes()} `)],
+    ['a shorter timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+$/m, `    timeout-minutes: ${expectedTimeoutMinutes() - 1}`), new RegExp(`timeout-minutes is ${expectedTimeoutMinutes() - 1}, not ${expectedTimeoutMinutes()} `)],
+    ['no timeout', (t) => t.replace(/^ {4}timeout-minutes: [0-9]+\n/m, ''), /timeout-minutes is missing, not [0-9]+ /],
   ];
   for (const [name, mutate, expected] of demoMutants) {
     it(`demo.yml: ${name}`, () => {
@@ -284,16 +647,37 @@ describe('the wiring checks catch their mutants', () => {
     });
   }
 
+  // A milestone PR adds a golden directory (here the sample milestone
+  // alone, to a workflow at 15): the timeout is then too short, and the
+  // raised one passes.
+  it('demo.yml: a golden milestone added without raising the timeout', () => {
+    const root = goldenWithSample();
+    const expected = expectedTimeoutMinutes(root);
+    assert.ok(expected > 15);
+    const before = DEMO.replace(/^ {4}timeout-minutes: [0-9]+$/m, '    timeout-minutes: 15');
+    assert.ok(demoProblems(before, { goldenRoot: root }).some((p) => new RegExp(`timeout-minutes is 15, not ${expected} `).test(p)), JSON.stringify(demoProblems(before, { goldenRoot: root })));
+    const raised = before.replace(/^ {4}timeout-minutes: 15$/m, `    timeout-minutes: ${expected}`);
+    assert.notEqual(raised, before);
+    assert.deepEqual(demoProblems(raised, { goldenRoot: root }), []);
+  });
+
+  it('demo.yml: a golden directory that cannot be timed is a finding', () => {
+    const root = mkdtempSync(join(TMP, 'golden-'));
+    mkdirSync(join(root, 'm9'));
+    assert.ok(demoProblems(DEMO, { goldenRoot: root }).some((p) => /a golden milestone could not be timed/.test(p)));
+  });
+
   // Passing fixtures: the approved commands split over continuation lines
   // (the sample transcript and the test keys only) are not findings.
   const split = (t) =>
     t
-      .replace('node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', 'node scripts/demo/render.mjs \\\n            scripts/demo/sample/sample.transcript.jsonl \\\n            --out "$RUNNER_TEMP/demo" \\\n            "${secret_files[@]}"')
-      .replace('node scripts/demo/transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'node scripts/demo/transcript.mjs check \\\n            "${secret_files[@]}" \\\n            scripts/demo/sample/sample.transcript.jsonl');
+      .replace(`node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl${SAMPLE_TAIL}`, 'node scripts/demo/render.mjs \\\n            scripts/demo/sample/sample.transcript.jsonl \\\n            --out "$RUNNER_TEMP/demo" --commit "$commit" \\\n            "${secret_files[@]}"')
+      .replace('node scripts/demo/transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'node scripts/demo/transcript.mjs check \\\n            "${secret_files[@]}" \\\n            scripts/demo/sample/sample.transcript.jsonl')
+      .replace('node scripts/demo/render.mjs --milestone "${milestones[@]}" --out', 'node scripts/demo/render.mjs --milestone \\\n            "${milestones[@]}" \\\n            --out');
 
-  it('demo.yml: the approved check and render, each over continuation lines, pass', () => {
+  it('demo.yml: the approved check and renders, each over continuation lines, pass', () => {
     const mutated = split(DEMO);
-    assert.equal(mutated.split('\\\n').length - 1, 5, 'both commands were split');
+    assert.equal(mutated.split('\\\n').length - 1, 7, 'every command was split');
     assert.deepEqual(demoProblems(mutated), []);
   });
 
@@ -301,19 +685,20 @@ describe('the wiring checks catch their mutants', () => {
     ['split render without keys', (t) => split(t).replace(' \\\n            "${secret_files[@]}"\n', '\n'), /renders without the test keys/],
     ['split check without keys', (t) => split(t).replace('check \\\n            "${secret_files[@]}" \\\n', 'check \\\n'), /checks the transcripts without the test keys/],
     // The keys in another command of the same step do not count.
-    ['render keys moved to another command', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"\n', ' --out "$RUNNER_TEMP/demo"\n          echo "${secret_files[@]}"\n'), /renders without the test keys/],
+    ['render keys moved to another command', (t) => t.replace(`${SAMPLE_TAIL}\n`, ' --out "$RUNNER_TEMP/demo" --commit "$commit"\n          echo "${secret_files[@]}"\n'), /renders without the test keys/],
     ['check keys moved to another command', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl\n          echo "${secret_files[@]}"'), /checks the transcripts without the test keys/],
     ['split render of the sample milestone with the keys', (t) => split(t).replace('            scripts/demo/sample/sample.transcript.jsonl \\\n            --out', '            scripts/demo/sample/m1a \\\n            --out'), /renders the sample milestone/],
+    ['split milestone render with the sample milestone', (t) => split(t).replace('            "${milestones[@]}" \\\n', '            "${milestones[@]}" \\\n            scripts/demo/sample/m1a \\\n'), /"Render the milestones" does not run exactly/],
     // The keys in another simple command of the same line (after `&&`,
     // `||`, `;` or `|`), or in a trailing comment, do not count either.
     ['check keys after &&', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl && echo "${secret_files[@]}"'), /checks the transcripts without the test keys/],
     ['check keys in a trailing comment', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl # "${secret_files[@]}"'), /checks the transcripts without the test keys/],
     ['check keys after ||', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl || true "${secret_files[@]}"'), /checks the transcripts without the test keys/],
-    ['render keys after &&', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" && echo "${secret_files[@]}"'), /renders without the test keys/],
-    ['render keys in a trailing comment', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" # "${secret_files[@]}"'), /renders without the test keys/],
-    ['render keys after ||', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" || true "${secret_files[@]}"'), /renders without the test keys/],
-    ['render keys after ;', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo"; echo "${secret_files[@]}"'), /renders without the test keys/],
-    ['render keys after |', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" | tee "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after &&', (t) => t.replace(SAMPLE_TAIL, ' --out "$RUNNER_TEMP/demo" --commit "$commit" && echo "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys in a trailing comment', (t) => t.replace(SAMPLE_TAIL, ' --out "$RUNNER_TEMP/demo" --commit "$commit" # "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after ||', (t) => t.replace(SAMPLE_TAIL, ' --out "$RUNNER_TEMP/demo" --commit "$commit" || true "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after ;', (t) => t.replace(SAMPLE_TAIL, ' --out "$RUNNER_TEMP/demo" --commit "$commit"; echo "${secret_files[@]}"'), /renders without the test keys/],
+    ['render keys after |', (t) => t.replace(SAMPLE_TAIL, ' --out "$RUNNER_TEMP/demo" --commit "$commit" | tee "${secret_files[@]}"'), /renders without the test keys/],
     ['split render keys after || on a continuation line', (t) => split(t).replace(' \\\n            "${secret_files[@]}"\n', ' \\\n            || true "${secret_files[@]}"\n'), /renders without the test keys/],
   ];
   for (const [name, mutate, expected] of splitMutants) {
@@ -329,7 +714,7 @@ describe('the wiring checks catch their mutants', () => {
   });
 
   it('a trailing comment after the keys, or a command after the approved one, is not a finding', () => {
-    const commented = DEMO.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', ' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"  # the test keys').replace(
+    const commented = DEMO.replace(SAMPLE_TAIL, `${SAMPLE_TAIL}  # the test keys`).replace(
       'check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl',
       'check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl && echo checked',
     );
@@ -340,6 +725,21 @@ describe('the wiring checks catch their mutants', () => {
   it('simpleCommands strips a trailing comment and splits on ;, &&, ||, | and &', () => {
     assert.deepEqual(simpleCommands('  a "${#k[@]}" b && c || d; e | f & g # h && i'), ['  a "${#k[@]}" b', 'c', 'd', 'e', 'f', 'g']);
     assert.deepEqual(simpleCommands('a 2>&1 b >&2 c'), ['a 2>&1 b >&2 c']);
+  });
+
+  it('runScript reads an inline run, a literal block and a folded block', () => {
+    assert.equal(runScript('      - name: x\n        run: echo a\n'), ' echo a');
+    assert.equal(runScript('      - name: x\n        run: |\n          a\n\n          b\n        env:\n          X: y\n'), '          a\n\n          b\n');
+    assert.equal(runScript('      - name: x\n        run: >-\n          a\n          b\n'), '          a\n          b\n');
+    assert.equal(runScript('      - name: x\n        uses: y\n'), '');
+  });
+
+  it('onlyUses allows the listed forms of a variable and nothing else', () => {
+    assert.ok(onlyUses('m=(a/*/)\nf "${m[@]}" ${#m[@]}', 'm', ['m=(a/*/)', '"${m[@]}"', '${#m[@]}']));
+    for (const extra of ['m+=(b)', 'mapfile -t m < x', 'read -a m', 'f ${m[@]:1}', 'unset m', 'declare -a m=(b)']) {
+      assert.ok(!onlyUses(`m=(a/*/)\n${extra}\nf "\${m[@]}"`, 'm', ['m=(a/*/)', '"${m[@]}"']), extra);
+    }
+    assert.ok(onlyUses('mx=1 xm=2 m_1=3', 'm', []));
   });
 
   it('a commented-out pull_request_target or secret is not a finding', () => {
