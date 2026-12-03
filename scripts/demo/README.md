@@ -41,8 +41,10 @@ ffmpeg, ffprobe or browser is an error, never a skip.
 Both commands take `--secret-env NAME` and `--secret-file PATH`
 (repeatable): a record holding the value of that environment variable, or
 any string under a `seed`, `private_key`, `secret` or `password` key of that
-JSON file (a hex value also as upper-case hex, base64 and base64url), is
-refused. CI passes every `tests/conformance/fixtures/**/*.test-key.json`.
+JSON file (a hex value also as upper-case hex, base64 and base64url; a
+value holding PEM blocks also as each base64 body line of 8 characters or
+more, each block's body lines joined, and its DER bytes as lower-case hex),
+is refused. CI passes every `tests/conformance/fixtures/**/*.test-key.json`.
 A message names such a value by the file and its key path
 (`recovery.test-key.json keys[0].seed`); a key name that is not plain
 `[A-Za-z0-9_]` is shown by its position in its object (`<key 2>`), never

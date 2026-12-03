@@ -385,9 +385,10 @@ function describeChar(ch) {
   return `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
-// The strings a secret value is also refused as: its JSON-escaped form and,
+// The strings a secret value is also refused as: its JSON-escaped form;
 // for an even-length hexadecimal value, its bytes in upper and lower case
-// hex, base64 (padded and not) and base64url.
+// hex, base64 (padded and not) and base64url; and for each PEM block in the
+// value, its body (pemVariants).
 export function secretVariants(value) {
   const variants = new Set([value, JSON.stringify(value).slice(1, -1)]);
   if (/^(?:[0-9a-fA-F]{2})+$/.test(value)) {
@@ -395,7 +396,38 @@ export function secretVariants(value) {
     const b64 = bytes.toString('base64');
     for (const v of [value.toLowerCase(), value.toUpperCase(), b64, b64.replace(/=+$/, ''), bytes.toString('base64url')]) variants.add(v);
   }
+  for (const v of pemVariants(value)) variants.add(v);
   return [...variants];
+}
+
+// A PEM block: a BEGIN line, anything, the next END line. A value may hold
+// several (a certificate chain and its key); each is read on its own.
+const PEM_BLOCK = /-----BEGIN [^\r\n]*?-----([\s\S]*?)-----END [^\r\n]*?-----/g;
+// A body line: base64 characters, padding only at its end. Header lines
+// (Proc-Type:, DEK-Info: of a legacy encrypted key) and blank lines are not.
+const PEM_BODY_LINE = /^[A-Za-z0-9+/]+={0,2}$/;
+// Strict base64: what Buffer.from(s, 'base64') reads without dropping or
+// guessing characters.
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+// For each PEM block of a value, the forms a tool may print its key in
+// without the BEGIN and END lines (a parse error can quote one body line):
+// each body line, the body lines joined, and, when that joined body is
+// base64, the DER bytes it encodes as lower-case hex. A form shorter than
+// MIN_SECRET_LENGTH is left out (it would match ordinary text). An
+// encrypted key's body is its ciphertext, read the same way.
+function pemVariants(value) {
+  const forms = [];
+  for (const [, inner] of value.matchAll(PEM_BLOCK)) {
+    const lines = inner
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => PEM_BODY_LINE.test(l));
+    const body = lines.join('');
+    forms.push(...lines, body);
+    if (STRICT_BASE64.test(body)) forms.push(Buffer.from(body, 'base64').toString('hex'));
+  }
+  return forms.filter((f) => f.length >= MIN_SECRET_LENGTH);
 }
 
 // Validates one transcript given as bytes (Buffer or Uint8Array).
