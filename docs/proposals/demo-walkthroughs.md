@@ -1,6 +1,7 @@
 # Proposal: demo walk-throughs of the critical user journeys, one video per milestone
 
-Status: Draft; the pipeline is implemented, the journeys are not. Implemented
+Status: Draft; the pipeline and the journey runner are implemented, one
+journey is. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
 check (schema, timestamps, secret shapes and the committed test-key seeds),
@@ -9,10 +10,11 @@ milestone render (section 6, all four PRs of 6.11), the `demo-transcripts`
 job of `ci.yml` (in `CI passed`, with `check-milestone`), the separate
 `demo.yml` workflow that renders the sample transcript and every golden
 milestone directory into run artifacts, and the Dependabot entry for its
-one npm dependency, `playwright`. Not implemented: the journey runner and
-every journey of section 1, the golden transcripts (`tests/demo/golden/` is
-empty), the redaction at the source (section 2, item 2), and the release
-assets of section 5. The rest of this text is the plan as
+one npm dependency, `playwright`; the journey runner and the redaction at
+the source (section 2, items 1 and 2, "As built" there), and the first
+journey, M1a-9, with its golden transcript in `tests/demo/golden/m1a/`. Not
+implemented: every other journey of section 1, and the release assets of
+section 5. The rest of this text is the plan as
 proposed. It answers a request
 of the user (2026-11-27): "a demo walk-through video for the CUJs (no need to
 show every permutation) of each milestone". Each choice is labelled **lead
@@ -155,6 +157,62 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    are kept (they are opaque) but are stable only with the deterministic
    generator. A redaction test fails the run when a known secret pattern, or
    any value taken from a secret-holding variable, appears in a transcript.
+
+   **As built (the runner PR), items 1 and 2** (layout §1.2, "Demo
+   journeys"): the runner is the module `demo::runner` of the `pg` target,
+   in the layer directory `tests/demo/`, with one module per journey
+   (`demo::m1a_9`). A journey's library calls are `command` records, each
+   after its caption; IDs come from `SequentialIds` (seed 0) and times from
+   a fixed clock. The emitter accepts only printable ASCII (a line feed only
+   in `output` and `note`, lines of at most 120 characters, records of at
+   most 16,384 bytes as serialized) and panics otherwise, and writes the
+   checker's canonical form; every transcript passes a format check and
+   the redaction check before anything is written or printed. With
+   `SKYOAUTH_DEMO_OUT` (an existing directory; an empty value fails) the
+   transcript is also written to `<dir>/<m>/<journey>.jsonl`, through a
+   fresh staging file renamed into place (created exclusively under a name
+   no entry holds, as the operator creates its `--out` file, so never
+   opened through a symlink or hard link planted there nor shared by two
+   exports; written, synchronized, renamed, and removed if a step fails);
+   a directory that, resolved (symlinks,
+   `..`, a relative path), is, lies in or holds the golden tree, or whose
+   copy would resolve into it or be a hard link of the golden, is refused
+   before anything is written. The golden test always compares with
+   `tests/demo/golden/<m>/<journey>.jsonl`, which it reads and checks like
+   a transcript (format and redaction, against the run's secrets) before
+   anything is written, and fails with a line diff of the two checked texts
+   on a mismatch, or on a missing golden; a golden that fails the checks
+   is reported by line or step and rule, with no diff (a step number read
+   from it is not printed: the message gives the step expected).
+   `SKYOAUTH_DEMO_BLESS=1` writes the golden instead, for review with `git
+   diff` (any other value fails, and so does blessing where `CI` or
+   `GITHUB_ACTIONS` is present, even empty). A second test runs the journey
+   twice on two databases and requires byte-identical transcripts; it
+   checks both against both runs' secrets before any diff. Redaction: no
+   journey handles a private key or a signature (M1a-9 shows public
+   results only); `redaction::token` shows a token or cookie as its type,
+   audience and scope with the value `<redacted>`, and registers the value
+   as a secret. The redaction check refuses the checker's secret shapes and
+   timestamp shapes (mirrored in Rust, since `scenarios-pg` runs no Node
+   before its tests, and pinned to `scripts/demo/transcript.mjs` by a
+   digest of each mirrored declaration and of its limits, so any change to
+   their source text fails the pin test until the mirror is reviewed; the
+   boundary cases of `tests/demo/agreement.v1.json` run through both
+   checks), every value of the committed `*.test-key.json` files in the
+   checker's variants, each also in its printed form (`<U+0009>` for a
+   TAB, as the checker's `printableName` prints it; the mirror prints every
+   character that is not printable ASCII so, a superset) (a file with a
+   key repeated in one object is rejected: the checker keeps both values,
+   a plain JSON reader would drop one; a file name or key path that holds
+   a configured value is shown by its place, `test-key file #N`,
+   `property #N`, or `<secret N>` in a refusal, as the checker shows one),
+   and the run's machine-specific values: the database URL as
+   written, and, each alone as the harness's connection parser decodes it
+   (percent-decoding included), its user, password, database name and
+   host, its host and port, the test database's and template's names, the
+   workspace, test binary, temporary and home paths and the host name
+   (values shorter than 8 characters, such as a port alone or a PID, are
+   not checked).
 3. **A player** is a small static HTML page (no framework, no network) that
    plays a transcript as a terminal: typed commands, output, caption bar. A
    browser journey (M3) is recorded directly with Playwright against the real
@@ -204,8 +262,8 @@ mismatch blocks a merge. That is intended (a changed transcript is a reviewed
 change); it does not block a release. M1a-10 needs root and a second user, which
 `scenarios-pg` does not have: it runs in the root step of `service-nextest`
 (profile `ci-root`, which a separate root-step CI PR extends), not in
-`scenarios-pg`. A later PR must also amend `docs/testing/conformance-layout.md`
-§1.2 for the new directory and modules. A
+`scenarios-pg`. The runner PR amended `docs/testing/conformance-layout.md`
+§1.2 ("Demo journeys") for the new directory and modules. A
 `SKYOAUTH_DEMO_OUT`-gated silent skip is ruled out: the targets "never pass
 vacuously" (layout §1.2). Test names must not match `a\d\d_` (the "no
 orphans" rule of the registry check would otherwise demand that a stage claim
@@ -339,9 +397,9 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
   - whether the runner image carries Chrome and `ffmpeg`, or the job installs
     them (unverified).
 - **Not built yet:** the release job and release assets, which wait for
-  these questions. Built: the pipeline only, without journeys (the status
-  line above): `demo.yml` renders the sample transcript and every golden
-  milestone directory (none yet) into run artifacts (`demo-videos-N`, 7 days on a pull request, 90 otherwise; the raw
+  these questions. Built: the pipeline, the journey runner and the first
+  journey (the status line above): `demo.yml` renders the sample transcript
+  and every golden milestone directory (today `m1a`) into run artifacts (`demo-videos-N`, 7 days on a pull request, 90 otherwise; the raw
   recordings of a failed render, `demo-raw-recordings-N`, 3 days) and is not in
   `CI passed`; the `demo-transcripts` job of `ci.yml` checks the committed
   transcripts and is.
@@ -354,8 +412,8 @@ record, the milestone mode, `check-milestone` and the sample milestone),
 the timing, player and VTT side (the title card, the chapters VTT,
 `OPENING_MS`), the renderer (`render.mjs --milestone`, `--commit`, the
 mp4 chapters, staged publication and the deadlines; "As built" in 6.5) and
-the CI steps ("As built" in 6.7); see `scripts/demo/README.md`. No golden
-milestone exists yet: the first journey PR adds one (6.7). The checks of
+the CI steps ("As built" in 6.7); see `scripts/demo/README.md`. The first
+golden milestone, `m1a` with M1a-9, came with the runner PR (6.11, item 5). The checks of
 `scripts/demo/transcript.mjs` stay as they are; this section adds to them.
 
 **6.1 The `chapter` record.** A fifth record type,
@@ -681,7 +739,8 @@ sample transcript's render, 26 s with the lead-in), and `workflows.test.mjs`
 computes the value from the committed golden directories (the length is
 the timeline of the stream as played with `--commit`, from `timing.js`) and
 fails until `timeout-minutes` equals it. For scale, the sample milestone
-plays 28 s and would add 3.
+plays 28 s and would add 3. The runner PR's golden milestone `m1a` raised
+it to 21.
 
 **As built (PR 3)**, where the text above left a choice or was silent:
 
@@ -968,6 +1027,10 @@ transcript lands before PR 4, which puts `check-milestone` in CI.
    checkout on `pull_request` (6.4), no render of the sample milestone
    (6.7), the timeout, the wiring tests and the docs. The journeys and their
    golden files are separate later PRs, as in section 2.
+5. (built, after the four) The journey runner and the redaction at the
+   source (section 2, "As built" under items 1 and 2), the first journey,
+   M1a-9, its golden `tests/demo/golden/m1a/m1a-9.jsonl` and a draft
+   `milestone.json` listing it, and `demo.yml`'s timeout raised to 21.
 
 ## Decisions requested
 
@@ -1005,7 +1068,8 @@ Cost: recording is real time, about five minutes per milestone plus setup.
 
 ## Not verified
 
-- No journey was run, and no part of the mechanism was built: the availability
+- When this text was first written, no journey was run and no part of the
+  mechanism was built: the availability
   of Playwright, a browser and `ffmpeg` on the runner is not checked (the
   CI runner image was not read), and the repository's immutable-release
   setting was not read.

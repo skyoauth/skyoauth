@@ -1528,3 +1528,40 @@ describe('recordsFromBytes names a secret-matching path by its place', () => {
     assert.throws(() => recordsFromBytes(bytes, path, { argument: 2 }), (e) => e.message === `${path}:1: Bearer credential in "text"`);
   });
 });
+
+// The boundary cases shared with the Rust mirror of these checks
+// (tests/demo/redaction.rs, which runs the same file): both must give the
+// verdicts the file states.
+describe('agreement with the Rust mirror (tests/demo/agreement.v1.json)', () => {
+  const AGREEMENT = JSON.parse(readFileSync(join(HERE, '..', '..', 'tests', 'demo', 'agreement.v1.json'), 'utf8'));
+  const expand = (parts) => parts.map((p) => (typeof p === 'string' ? p : p.repeat.repeat(p.times))).join('');
+
+  for (const c of AGREEMENT.transcripts) {
+    it(c.name, () => {
+      let options;
+      if (c.secret_file) {
+        const path = join(TMP, c.secret_file.name);
+        writeFileSync(path, c.secret_file.content);
+        options = { secrets: secretsFromFile(path) };
+      }
+      const { errors } = check(file(c.lines.map(expand)), options);
+      assert.equal(errors.length, c.refused.length, JSON.stringify(errors));
+      for (const want of c.refused) {
+        assert.ok(
+          errors.some((e) => e.line === want.line && e.message.includes(want.rule)),
+          `expected "${want.rule}" on line ${want.line}, got ${JSON.stringify(errors)}`,
+        );
+      }
+    });
+  }
+
+  it('a repeated key of a secret file: the earlier value is refused (Node keeps both values)', () => {
+    const d = AGREEMENT.duplicate_secret_file;
+    const path = join(TMP, d.name);
+    writeFileSync(path, d.content);
+    const secrets = secretsFromFile(path);
+    assert.ok([...secrets.values()].includes(d.earlier_value));
+    const { errors } = check(file([rec(0, 'chapter', 'M1a-99: agreement'), rec(1, 'output', `seed ${d.earlier_value}`)]), { secrets });
+    assert.ok(errors.some((e) => e.line === 2 && /the value of dup\.test-key\.json keys\[0\]\.seed/.test(e.message)), JSON.stringify(errors));
+  });
+});

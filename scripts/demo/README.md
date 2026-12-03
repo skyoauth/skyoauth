@@ -2,10 +2,13 @@
 
 The player, the transcript checker and the render script of
 [the demo walk-through proposal](../../docs/proposals/demo-walkthroughs.md)
-(§2 "The mechanism", §5, §6). No journey exists yet: the only transcripts
-are invented samples, `sample/sample.transcript.jsonl` and the sample
-milestone `sample/m1a/` (two short journeys). A walk-through is not
-evidence; only the conformance scenarios gate a release.
+(§2 "The mechanism", §5, §6). One journey exists, M1a-9, with its golden
+transcript in `tests/demo/golden/m1a/` ([Journeys and golden
+transcripts](#journeys-and-golden-transcripts), below); the other
+transcripts here are invented samples, `sample/sample.transcript.jsonl`
+and the sample milestone `sample/m1a/` (two short journeys). A
+walk-through is not evidence; only the conformance scenarios gate a
+release.
 
 ## Run
 
@@ -57,6 +60,59 @@ first, in ascending order, then the others in file order), not file order.
 No value is dropped: a key repeated in one object (which `JSON.parse` would
 keep only once) and a label shared by two files of the same name keep every
 value, the later ones labelled `#2`, `#3`, ...
+
+## Journeys and golden transcripts
+
+The journeys are Rust tests of the `pg` target of `skyoauth-scenarios`, in
+`tests/demo/` (`demo::runner`, `demo::redaction` and one module per
+journey, today `demo::m1a_9`; layout §1.2, "Demo journeys"). Each drives
+the service libraries on fresh test databases and writes a transcript
+that passes the format and redaction checks (the rules of
+`transcript.mjs`, mirrored in Rust and pinned to this file) before
+anything is written. It always runs in the `scenarios-pg` job; it needs
+`SKYOAUTH_IT_DATABASE_URL` like every `pg` test that uses a database, and
+fails without it. `tests/demo/agreement.v1.json` holds boundary cases that
+both this checker (`transcript.test.mjs`) and the Rust mirror run, with
+the verdict each must give, secret values in their printed form
+(`<U+0009>`) included. The mirror labels a test-key value as this checker
+labels a `--secret-file` value, and hides a file name or key path that
+holds a configured value the same way (`test-key file #N`, `property #N`,
+`<secret N>`).
+
+```bash
+cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
+```
+
+- **The golden.** `demo::<journey>::the_transcript_matches_its_golden`
+  compares the transcript byte for byte with
+  `tests/demo/golden/<m>/<journey>.jsonl` and fails with a line diff (`-`
+  the golden, `+` this run) on a mismatch, and on a missing golden. The
+  golden is read and passes the same format and redaction checks first; a
+  golden that fails them is reported by line or step and rule, never
+  printed (a wrong step number is not repeated either: the message gives
+  the step expected). `two_runs_give_byte_identical_transcripts` runs the journey
+  twice, on two databases, checks both transcripts against both runs'
+  secrets, and only then compares them.
+- **A copy.** With `SKYOAUTH_DEMO_OUT=<dir>` (an existing directory; an
+  empty value fails; a relative path is resolved from the test's current
+  directory, the package directory `tests/`) the golden test also writes
+  the transcript to `<dir>/<m>/<journey>.jsonl`, and still compares. The
+  copy is written to a fresh staging file in that directory, created
+  exclusively (`.<journey>.jsonl.<pid>.<n>.partial`, the first `<n>` no
+  entry holds, so a link planted under such a name is never followed and
+  two exports never share one), synchronized, then renamed into place;
+  a step that fails removes it. A
+  directory that, resolved, is, lies in or holds `tests/demo/golden`, or
+  whose copy would resolve into it or be a hard link of the golden, is
+  refused before anything is written.
+- **Regenerating a golden.** After an intended change, rerun the journey
+  with `SKYOAUTH_DEMO_BLESS=1`: its golden test writes the golden instead
+  of comparing (any other value fails, and so does `SKYOAUTH_DEMO_BLESS`
+  where `CI` or `GITHUB_ACTIONS` is present, even empty). Review the change with `git diff tests/demo/golden`,
+  then run `check-milestone` over the directory with every
+  `--secret-file`, as CI does. A golden is always written by the runner,
+  never by hand. `milestone.json`, the journey order, is committed by
+  hand.
 
 ## Transcript format
 
@@ -533,8 +589,8 @@ a later step; `check` never uses it.
 `render.mjs --milestone <dir>... --out <dir> [--commit <sha>]` renders each
 milestone directory (built in chapters PR 3, section 6.11 of
 [the proposal](../../docs/proposals/demo-walkthroughs.md#6-chapters-and-one-video-per-milestone)).
-`demo.yml` runs it over every `tests/demo/golden/*/` directory (none yet;
-[CI](#ci) below); the sample milestone is rendered only by
+`demo.yml` runs it over every `tests/demo/golden/*/` directory (today
+`m1a`; [CI](#ci) below); the sample milestone is rendered only by
 `render.e2e.test.mjs`, into its own temporary directory, never into a
 published one (its id is `M1a`, but it is invented).
 
@@ -678,10 +734,10 @@ published one (its id is `M1a`, but it is invented).
 - **The timeout.** The render job's `timeout-minutes` is 15 (setup, the
   e2e test and the sample transcript's render) plus, for each golden
   milestone, twice its video length in minutes plus 2, rounded up; with no
-  golden milestone it is 15. `workflows.test.mjs` computes the value from
-  the committed golden directories (`expectedTimeoutMinutes`: the length
-  of the stream as played with `--commit`) and fails until the workflow
-  has it.
+  golden milestone it is 15; with `m1a` (M1a-9) it is 21.
+  `workflows.test.mjs` computes the value from the committed golden
+  directories (`expectedTimeoutMinutes`: the length of the stream as
+  played with `--commit`) and fails until the workflow has it.
 - **A milestone PR** adds `tests/demo/golden/<m>/` (`milestone.json` and
   one golden file per journey, above) and sets `demo.yml`'s
   `timeout-minutes` to the value the failing `workflows.test.mjs` names
