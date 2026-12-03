@@ -959,6 +959,61 @@ describe('the directory is looked up as given (round 3, review finding a)', () =
   });
 });
 
+// Invisible format characters and line/paragraph separators (refused in
+// transcript text, escaped in printed names), as [character, U+ code].
+const INVISIBLE = [0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff].map((cp) => [String.fromCodePoint(cp), cp.toString(16).toUpperCase().padStart(4, '0')]);
+
+describe('invisible characters in chapter titles and printed names', () => {
+  it('a chapter title holding one is refused with the control message', () => {
+    for (const [ch, code] of INVISIBLE) {
+      assert.deepEqual(errorsOf(journey(`M1a-1: SAMPLE ti${ch}tle`, ['caption', 'c'])), [{ line: 1, message: `control or bidirectional character U+${code} in "text"` }], code);
+    }
+  });
+
+  it('check-milestone refuses one in a journey\'s chapter title, at its file and line', () => {
+    const lines = sampleLines('m1a-2.jsonl');
+    const chapter = JSON.parse(lines[0]);
+    lines[0] = line(0, 'chapter', chapter.text.replace(' ', ' \u200b'));
+    const dir = milestone({ 'm1a-2.jsonl': `${lines.join('\n')}\n` });
+    assert.deepEqual(problemsOf(dir), ['m1a-2.jsonl:1: control or bidirectional character U+200B in "text"']);
+  });
+
+  it('printableName escapes each one, and leaves visible blanks (NBSP, U+3000) as they are', () => {
+    for (const [ch, code] of INVISIBLE) assert.equal(printableName(`a${ch}b`), `a<U+${code}>b`, code);
+    assert.equal(printableName('a\u00a0b\u3000c'), 'a\u00a0b\u3000c');
+  });
+
+  it('check prints a path holding one escaped', () => {
+    const parent = join(TMP, 'zw\u200bsp\u2028x');
+    mkdirSync(parent);
+    const r = cliRun(['check', join(parent, 'missing.jsonl')]);
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${printableName(parent)}/missing.jsonl: cannot read: ENOENT`), r.stderr);
+    assert.ok(printableName(parent).endsWith('zw<U+200B>sp<U+2028>x'));
+    assert.ok(!/[\u200b\u2028]/.test(r.stdout + r.stderr), JSON.stringify(r.stderr));
+  });
+});
+
+describe('printed names: astral code points and lone surrogates', () => {
+  it('printableName prints an astral code point whole and a lone surrogate as its code unit', () => {
+    assert.equal(printableName(`a${String.fromCodePoint(0xe0001)}b`), 'a<U+E0001>b');
+    assert.equal(printableName(`a${String.fromCharCode(0xd800)}b${String.fromCharCode(0xdfff)}`), 'a<U+D800>b<U+DFFF>');
+    // A pair is a visible astral character, not two surrogates.
+    assert.equal(printableName(`a${String.fromCodePoint(0x1f600)}b`), `a${String.fromCodePoint(0x1f600)}b`);
+  });
+
+  it('checkMilestone names a directory holding a lone surrogate (as the API can pass it) escaped', () => {
+    const bad = join(TMP, `lone${String.fromCharCode(0xd800)}`);
+    assert.deepEqual(checkMilestone(bad).problems, [{ path: join(TMP, 'lone<U+D800>'), line: null, message: 'cannot read: ENOENT' }]);
+  });
+
+  it('a lone surrogate cannot reach the CLI: the argument arrives as U+FFFD, which is visible and printed as is', () => {
+    const r = cliRun(['check', join(TMP, `nope${String.fromCharCode(0xd800)}x.jsonl`)]);
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr, `${join(TMP, `nope${String.fromCodePoint(0xfffd)}x.jsonl`)}: cannot read: ENOENT\n`);
+  });
+});
+
 describe('secret labels never print a configured value (round 4, P1)', () => {
   const SEED = 'seed-value-0001';
   const SECRET = 'hunter2-not-real-77';
