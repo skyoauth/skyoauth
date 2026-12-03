@@ -842,7 +842,10 @@ after the encode and fails otherwise (6.5, "As built").
   something is missing.
 - `workflows.test.mjs` pins, each with mutants it must catch: no CR, NEL,
   LS or PS anywhere in `ci.yml` or `demo.yml` (YAML reads each as a line
-  break, the line patterns do not; one finding, CRLF line ends included);
+  break, the line patterns do not; one finding, CRLF line ends included),
+  and, outside block scripts, no anchor, alias or tag, no `?` key and no
+  double-quoted scalar with a backslash or over several lines (YAML the
+  line patterns do not read: `"u\x73es":`, `"\x24{{ ... }}"`, `run: *a`);
   the `check-milestone` step's shape, glob, keys, stray-file failure and
   exact command; the scripts of that step and of the two render steps
   exactly, command for command against one approved text per step (the

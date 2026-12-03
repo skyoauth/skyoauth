@@ -34,7 +34,8 @@
 //
 // The workflows are read as text with strict line patterns (the layout
 // ci.yml uses: two-space indents, block lists), not with a YAML library,
-// so a workflow holding another YAML line break (CR, NEL, LS, PS) is
+// so a workflow holding another YAML line break (CR, NEL, LS, PS), an
+// anchor, alias, tag, `?` key or escape in a double-quoted scalar is
 // refused whole; each rule has a mutant below that it must catch.
 
 import assert from 'node:assert/strict';
@@ -67,13 +68,39 @@ export function lineBreakProblem(file, text) {
   return `${file} has ${NAMES[text[i]]} on line ${line}, which YAML reads as a line break and these checks do not: end lines with \\n alone`;
 }
 
+// The YAML outside the subset these line patterns read, refused whole: an
+// anchor, alias or tag (`&a`, `*a`, `!t`), a `?` key, and a double-quoted
+// scalar holding a backslash (an escape: `"u\x73es"`, `"\x24{{"`) or
+// going on to the next line. Only the lines outside block scalars are
+// read (a `run: |` script may hold `&&`, `*` and `\"`), with each `${{ }}`
+// taken out first (its `{`, `,` and `!` are no YAML).
+const OUTSIDE = [
+  ['an anchor, alias or tag (&, *, !)', /(?:^\s*(?:-\s+)*|:\s+|[[{,]\s*)[&*!]/],
+  ['a ? key', /^\s*(?:-\s+)*\?(?:\s|$)/],
+  ['a double-quoted scalar with a backslash or over several lines', /(?:^\s*(?:-\s+)*|:\s+|[[{,]\s*)"[^"\\]*(?:\\|$)/],
+];
+export function yamlSubsetProblems(file, text) {
+  const out = [];
+  let block = -1;
+  text.split('\n').forEach((l, i) => {
+    if (block >= 0 && (l.trim() === '' || l.length - l.trimStart().length > block)) return;
+    block = -1;
+    if (/^\s*(?:#|$)/.test(l)) return;
+    const bare = l.replace(/\$\{\{.*?\}\}/g, 'X');
+    for (const [what, re] of OUTSIDE) if (re.test(bare)) out.push(`${file} has ${what} on line ${i + 1}, outside the YAML these checks read: ${JSON.stringify(l.trim())}`);
+    const header = /^(\s*(?:-\s+)*)[^\s#][^:]*:\s+[|>][-+0-9]*\s*(?:#.*)?$/.exec(l);
+    if (header) block = header[1].length;
+  });
+  return out;
+}
+
 // Job id -> body (the lines indented four or more spaces after `  id:`, and
-// blank ones, whatever blanks they hold: YAML does not end a job there).
+// blank or comment lines at any indent: YAML does not end a job there).
 export function jobs(text) {
   const at = text.search(/^jobs:\n/m);
   if (at < 0) return new Map();
   const out = new Map();
-  for (const m of text.slice(at).matchAll(/^ {2}([A-Za-z0-9_-]+):\n((?:(?: {4}.*|[ \t]*)\n)*)/gm)) out.set(m[1], m[2]);
+  for (const m of text.slice(at).matchAll(/^ {2}([A-Za-z0-9_-]+):\n((?:(?: {4}.*|[ \t]*(?:#.*)?)\n)*)/gm)) out.set(m[1], m[2]);
   return out;
 }
 
@@ -123,9 +150,10 @@ const stepsOf = (text) => text.split(/^(?= {6}- )/m).filter((s) => /^ {6}- /.tes
 const stepNamed = (steps, name) => steps.find((st) => st.startsWith(`      - name: ${name}\n`)) ?? '';
 
 // A step's script: the inline value of its `run:` or the lines of its block
-// (folded or literal, any chomping), '' when it has none.
+// (folded or literal, any chomping; a blank line, whatever blanks it holds,
+// does not end a block), '' when it has none.
 export function runScript(step) {
-  const m = /^ {8}run:(.*)\n((?:(?: {9,}.*)?\n)*)/m.exec(step.endsWith('\n') ? step : `${step}\n`);
+  const m = /^ {8}run:(.*)\n((?:(?: {9,}.*|[ \t]*)\n)*)/m.exec(step.endsWith('\n') ? step : `${step}\n`);
   if (!m) return '';
   return /^ *[|>][-+]?\s*$/.test(m[1]) ? m[2] : m[1];
 }
@@ -416,6 +444,8 @@ function checkMilestoneProblems(job) {
 export function ciProblems(ci) {
   const breaks = lineBreakProblem('ci.yml', ci);
   if (breaks) return [breaks];
+  const subset = yamlSubsetProblems('ci.yml', ci);
+  if (subset.length > 0) return subset;
   const out = [];
   if (/pull_request_target/.test(code(ci).join('\n'))) out.push('ci.yml uses pull_request_target');
   const all = jobs(ci);
@@ -492,6 +522,8 @@ export function expectedTimeoutMinutes(goldenRoot = GOLDEN) {
 export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   const breaks = lineBreakProblem('demo.yml', demo);
   if (breaks) return [breaks];
+  const subset = yamlSubsetProblems('demo.yml', demo);
+  if (subset.length > 0) return subset;
   const out = [];
   const lines = code(demo);
   const text = lines.join('\n');
@@ -789,6 +821,15 @@ describe('the wiring checks catch their mutants', () => {
     ['a CR in a comment after the milestone check', inCiStep(/( {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n)/, '$1          # done\r          exit 0\n'), /^ci\.yml has a CR \(U\+000D\) on line [0-9]+, which YAML reads as a line break/],
     // A blank line of fewer than four blanks does not end a job (jobs()).
     ['a render after a two-blank line in another job', (t) => t.replace('      - name: Install stable Rust\n', '  \n      - name: Render\n        run: node scripts/demo/render.mjs x\n\n      - name: Install stable Rust\n'), /ci\.yml job rust renders the demo/],
+    // A blank line of fewer than nine blanks does not end a run block (R1).
+    ['an expression after a short blank line in a script', (t) => t.replace("          test -d tests/demo/golden\n          mapfile -d '' goldens", "          test -d tests/demo/golden\n    \n          echo \"${{ github.head_ref }}\"\n          mapfile -d '' goldens"), /demo-transcripts expands a \$\{\{ \}\} expression inside a script: "- name: Check the committed transcripts"/],
+    // Nor does a comment line at any indent end a job (R2), nor a
+    // tab-only line (J2).
+    ['an expression in a step after a column-0 comment', inCiStep(/( {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n)/, '$1# note\n      - name: Greet\n        run: echo "${{ github.head_ref }}"\n'), /demo-transcripts expands a \$\{\{ \}\} expression inside a script: "- name: Greet"/],
+    ['a render after a column-0 comment in another job', (t) => t.replace('      - name: Install stable Rust\n', '# note\n      - name: Render\n        run: node scripts/demo/render.mjs x\n\n      - name: Install stable Rust\n'), /ci\.yml job rust renders the demo/],
+    ['a render after a tab-only line in another job', (t) => t.replace('      - name: Install stable Rust\n', '\t\n      - name: Render\n        run: node scripts/demo/render.mjs x\n\n      - name: Install stable Rust\n'), /ci\.yml job rust renders the demo/],
+    // YAML outside the subset read here (R3).
+    ['an alias in ci.yml', inCiStep('        shell: bash\n', '        shell: *bash\n'), /^ci\.yml has an anchor, alias or tag \(&, \*, !\) on line [0-9]+/],
     ['an expression in the milestone check', inCiStep('          test -d tests/demo/golden\n', '          test -d tests/demo/golden\n          echo "${{ github.head_ref }}"\n'), /demo-transcripts expands a \$\{\{ \}\} expression inside a script/],
   ];
   for (const [name, mutate, expected] of ciMutants) {
@@ -902,6 +943,16 @@ describe('the wiring checks catch their mutants', () => {
     ['a CR line before another trigger', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\r  schedule:\n    - cron: "0 3 * * *"\n'), /^demo\.yml has a CR \(U\+000D\) on line [0-9]+/],
     ['an LS before another trigger', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\u2028  schedule:\n    - cron: "0 3 * * *"\n'), /^demo\.yml has an LS \(U\+2028\) on line [0-9]+/],
     ['a PS before another trigger', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\u2029  schedule:\n    - cron: "0 3 * * *"\n'), /^demo\.yml has a PS \(U\+2029\) on line [0-9]+/],
+    // A blank line of fewer than nine blanks does not end a run block (R1).
+    ['an expression after a short blank line in a script', inStep('Check the transcripts', '          node scripts/demo/transcript.mjs check', '  \n          echo "${{ github.event.pull_request.title }}"\n          node scripts/demo/transcript.mjs check'), /demo\.yml expands a \$\{\{ \}\} expression inside a script: "- name: Check the transcripts"/],
+    // YAML outside the subset read here (R3), each its own finding.
+    ['an escaped quoted key', (t) => t.replace('      - name: Install demo dependencies\n', '      - name: x\n        "u\\x73es": someone/x@main\n\n      - name: Install demo dependencies\n'), /^demo\.yml has a double-quoted scalar with a backslash or over several lines on line [0-9]+/],
+    ['a ? uses key', (t) => t.replace('      - name: Install demo dependencies\n', '      - name: x\n        ? uses\n        : someone/x@main\n\n      - name: Install demo dependencies\n'), /^demo\.yml has a \? key on line [0-9]+/],
+    ['an escaped expression in a double-quoted run', (t) => t.replace('      - name: Install demo dependencies\n', '      - name: x\n        run: "echo \\x24{{ github.head_ref }}"\n\n      - name: Install demo dependencies\n'), /^demo\.yml has a double-quoted scalar with a backslash/],
+    ['a double-quoted run over two lines', (t) => t.replace('      - name: Install demo dependencies\n', '      - name: x\n        run: "echo\n          \\x24{{ github.head_ref }}"\n\n      - name: Install demo dependencies\n'), /^demo\.yml has a double-quoted scalar with a backslash or over several lines/],
+    ['an anchor and an alias', (t) => t.replace('permissions:\n  contents: read\n', 'permissions:\n  contents: read\nx-inj: &inj "echo ${{ github.head_ref }}"\n').replace('      - name: Install demo dependencies\n', '      - name: x\n        run: *inj\n\n      - name: Install demo dependencies\n'), /^demo\.yml has an anchor, alias or tag \(&, \*, !\) on line [0-9]+/],
+    ['a tag', inStep('Render the sample', '        shell: bash\n', '        shell: !!str bash\n'), /^demo\.yml has an anchor, alias or tag/],
+    ['an anchor', inStep('Render the sample', '        shell: bash\n', '        shell: &sh bash\n'), /^demo\.yml has an anchor, alias or tag/],
     ['a second render command in the milestone step', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          node scripts/demo/render.mjs --milestone tests/demo/golden/m1a --out "$RUNNER_TEMP/demo"\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly/],
     ['milestone render in a third step', (t) => t.replace('      - name: Verify the checksums\n', '      - name: Render more\n        shell: bash\n        run: node scripts/demo/render.mjs --milestone tests/demo/golden/m1a/ --out "$RUNNER_TEMP/demo"\n\n      - name: Verify the checksums\n'), /runs render\.mjs outside the steps/],
     ['milestone render step renamed', (t) => t.replace('      - name: Render the milestones\n', '      - name: Render the golden milestones\n'), /has 0 "Render the milestones" steps|runs render\.mjs outside the steps/],
@@ -940,6 +991,7 @@ describe('the wiring checks catch their mutants', () => {
       ['a uses with a blank before its colon', '      - name: x\n        uses : actions/setup-node@main\n'],
       ['a quoted uses', '      - name: x\n        "uses": actions/setup-node@main\n'],
       ['a uses in a flow mapping', '      - { uses: actions/setup-node@main }\n'],
+      ['a uses in a flow mapping with no blank', '      - {uses: actions/setup-node@main}\n'],
     ].map(([name, step]) => [name, (t) => t.replace('      - name: Install demo dependencies\n', `${step}\n      - name: Install demo dependencies\n`), /demo\.yml has a uses key not written as "uses: <action>"/]),
     ['video upload from a branch', inStep('Upload the videos', 'actions/upload-artifact@v7', 'actions/upload-artifact@main'), /uses an action that is not actions\/<name>@v<N>: "actions\/upload-artifact@main"/],
     ['checkout with persisted credentials', (t) => t.replace('          persist-credentials: false\n', '          persist-credentials: true\n'), /does not check out exactly the commit it names/],
@@ -1092,6 +1144,18 @@ describe('the wiring checks catch their mutants', () => {
     assert.notEqual(demo, DEMO);
     assert.deepEqual(demoProblems(demo), []);
     assert.deepEqual(ciProblems(ci), []);
+  });
+
+  // Not outside the subset: `&&`, `*`, `\"` and a continuation in a block
+  // script, or an inline plain run with a quote and a backslash.
+  it('demo.yml: escapes and globs in scripts are not YAML findings', () => {
+    const t = inStep('Check the transcripts', '          node scripts/demo/transcript.mjs check', '          echo "a \\"*\\" &&" && ls tests/* \\\n            > /dev/null\n          node scripts/demo/transcript.mjs check')(DEMO).replace(
+      '      - name: Install demo dependencies\n',
+      '      - name: Say\n        run: echo "a\\"b" \\\n\n      - name: Install demo dependencies\n',
+    );
+    assert.notEqual(t, DEMO);
+    assert.deepEqual(yamlSubsetProblems('demo.yml', t), []);
+    assert.deepEqual(demoProblems(t), []);
   });
 
   it('demo.yml and ci.yml with CRLF line ends: one finding each', () => {
