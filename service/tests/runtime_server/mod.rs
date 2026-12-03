@@ -212,6 +212,9 @@ pub struct RuntimeDb {
     #[allow(dead_code, reason = "not every test binary reads the login's name")]
     pub login: String,
     pub url: String,
+    /// The login's password, the one in `url`.
+    #[allow(dead_code, reason = "not every test binary reads the login's password")]
+    pub password: String,
 }
 
 impl RuntimeDb {
@@ -221,13 +224,14 @@ impl RuntimeDb {
         let (mut db, pool) = Self::migrated().await;
         let (login, _) = db.runtime_login().await;
         let runtime_role = db.runtime_role_name();
-        let (_, url) = login_url(&db, &pool, &login).await;
+        let (password, url) = login_url(&db, &pool, &login).await;
         Self {
             db,
             pool,
             runtime_role,
             login,
             url,
+            password,
         }
     }
 
@@ -240,13 +244,14 @@ impl RuntimeDb {
         let runtime_role = db.runtime_role().await;
         let (login, _) = db.create_login_role().await;
         run(&pool, &membership(&runtime_role, &login)).await;
-        let (_, url) = login_url(&db, &pool, &login).await;
+        let (password, url) = login_url(&db, &pool, &login).await;
         Self {
             db,
             pool,
             runtime_role,
             login,
             url,
+            password,
         }
     }
 

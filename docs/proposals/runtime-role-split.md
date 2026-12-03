@@ -180,7 +180,9 @@ ruled them together, as recommended (2026-11-27, relayed by the lead).
   the migrate URL, before the server rollout. The migrate URL must be a
   direct connection (the session advisory lock, `persistence/mod.rs:27-33`);
   the runtime URL may go through a pooler such as PgBouncer in transaction
-  mode, since R8's probes and every write run inside transactions. The
+  mode, since R8's probes and every write run inside transactions, provided
+  the pooler tracks protocol-level named prepared statements (see the
+  pooler paragraph under "PR 5 as implemented" below). The
   server's environment should not carry the migrate URL: the server logs a
   WARN when `SKYOAUTH_DATABASE_MIGRATE_URL` is set in its environment.
 - **R7a (ruled by the user, 2026-11-27, as recommended): PostgreSQL 15 as the minimum.** R8 needs
@@ -835,9 +837,12 @@ the pool opens and the checks can say why: the check transaction reads
 the session right after `BEGIN`, refuses it unless it is the pinned one
 with `session_replication_role` `origin` (the same `SessionMoved`
 message, before the schema and role checks run), and names the schema
-it read in a refusal. At the end of the check transaction the session is
-read again, after a refusal of the checks too, and must still be the
-pinned one, else `SessionMoved` replaces the checks' result (kept after
+it read in a refusal. The checks run in a savepoint of the check
+transaction, rolled back after them, so that a check that fails in the
+database (SQLSTATE 42501 on a `_sqlx_migrations` that a schema created
+ahead of the checked one holds, say) does not abort the transaction. At
+the end of the check transaction the session is read again, after a
+refusal of the checks too, and must still be the pinned one, else `SessionMoved` replaces the checks' result (kept after
 review: the hook reads it at connect time, before the checks, so only
 this read catches a change during them, such as a schema created ahead
 of the checked one in the `search_path`, which the role check would
@@ -851,7 +856,10 @@ assertion only reads.
 What it does not cover: the checks run once, at start, and the hook once
 per new connection. A connection already open whose `search_path`
 resolves differently later (a schema created ahead of the checked one,
-such as one named after the login) keeps its schema; behind a
+such as one named after the login) selects the new schema from its next
+transaction on (checked on PostgreSQL 16: `current_schema()` keeps the
+old schema within the open transaction and returns the new one in the
+next), and nothing compares it then; behind a
 transaction-mode pooler, the server connection a later transaction lands
 on is not the one the hook read (all of them share the role's and the
 database's stored settings). A later `ALTER ROLE`, `ALTER DATABASE` or
@@ -860,23 +868,30 @@ another server reaches the pool's recycled and new connections unchecked,
 except for what the hook compares (schema, role, `session_replication_role`):
 the server is not re-checked until it restarts.
 
-Behind a pooler in transaction mode, the server needs the pooler to
-support protocol-level prepared statements (PgBouncer 1.21 or later with
-`max_prepared_statements` above 0) or `statement-cache-capacity=0` in
-`SKYOAUTH_DATABASE_URL`: sqlx prepares every query it sends with
-parameters, the start checks' and the hook's included. With its default
-statement cache, sqlx (0.9, `sqlx-postgres` `connection/executor.rs`)
-names each statement `sqlx_s_<n>`, numbered per client connection, and
-binds it again in later transactions without a new `Parse`; a pooler
-that does not track the names sends such a transaction to a server
-connection that never prepared it (`prepared statement "sqlx_s_1" does
-not exist`, SQLSTATE 26000) or prepares a name another client connection
-already prepared there (`… already exists`, 42P05), so queries fail
-depending on the server connection the pooler picks. With
-`statement-cache-capacity=0` sqlx uses the unnamed statement, prepared
-for each query in a round trip ended by its own `Sync` before the `Bind`;
-whether a pooler keeps both on one server connection outside a
-transaction is not verified (inside the check transaction it does).
+Behind a pooler in transaction mode, the supported setup is a pooler that
+tracks protocol-level named prepared statements (reportedly PgBouncer
+1.21 or later with `max_prepared_statements` above 0; not confirmed here,
+no PgBouncer was tested). sqlx 0.9 (`sqlx-core` `query.rs` and
+`executor.rs`, `sqlx-postgres` `connection/executor.rs`) runs every
+`query`, `query_as` and `query_scalar` as a prepared statement, with or
+without bound parameters, since they always carry an argument list; only
+`raw_sql` and a plain `&str`, which carry none, use the simple protocol.
+The start checks' queries and the hook's session read are prepared. With
+its default statement cache sqlx names each statement `sqlx_s_<n>`,
+numbered per client connection, and binds it again in later transactions
+without a new `Parse`; a pooler that does not track the names sends such
+a transaction to a server connection that never prepared it (`prepared
+statement "sqlx_s_1" does not exist`, SQLSTATE 26000) or prepares a name
+another client connection already prepared there (`… already exists`,
+42P05), so queries fail depending on the server connection the pooler
+picks. `statement-cache-capacity=0` is not a verified alternative and may
+be unreliable outside a transaction: sqlx then uses the unnamed
+statement, prepared for each query in a round trip ended by its own
+`Sync` before the `Bind`, and the hook's read runs outside any
+transaction on every new connection, where a pooler in transaction mode
+may send the `Bind` to another server connection, which lacks the
+statement. Inside the check transaction both stay on one server
+connection.
 
 After a hook refusal the server keeps running: the refused connection is
 logged, the acquire that needed it times out, and `/healthz` still answers
@@ -917,8 +932,18 @@ transaction's own reads (a login whose sessions start with a stored
 before the schema check, which would wait on a held lock on
 `_sqlx_migrations`; a schema named after the login, created while the
 schema check waits on that lock, is refused with `SessionMoved` by the
-read at the end, not reported by the role check; a check that fails in
-the database, aborting the transaction, keeps its own error). Unit tests
+read at the end, not reported by the role check, and so is one that also
+holds a `_sqlx_migrations` the login may not read, which makes the
+waiting schema check fail with SQLSTATE 42501 in its savepoint; the same
+schema created between `open_runtime` and `RuntimePool::check`, its table
+locked, is refused by the read after `BEGIN` before any check waits on
+it; a `replica` setting pinned by the first connection, reset and that
+connection terminated, is refused on a new `origin` connection with the
+pinned value; a check that fails in the database with the session
+unchanged keeps its own error). No test covers a session that moves
+during checks that then pass: the schema it moves to would need every
+table and grant of the grants file for the role check to pass, so the
+read at the end is tested only after a refusal. Unit tests
 of the helper that builds a login's URL cover a base URL whose query
 carries `user` and `password`, and one without a host (a socket
 directory in `?host=`). Each test creates a
