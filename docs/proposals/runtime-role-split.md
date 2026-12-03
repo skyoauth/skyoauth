@@ -461,7 +461,9 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        refusals of `check_runtime_role`, members of a superuser role among
        them (the one test that needs a superuser, which CI's
        `SKYOAUTH_IT_REQUIRE_SUPERUSER` makes required); and `DELETE` on
-       `service_grant` as the grants file says.
+       `service_grant`, through the registry's `delete_service_grant`
+       (#235) run as the runtime role, with the guards, not a missing
+       privilege, refusing an enabled and an impersonation grant.
      - **PR 2b**, right after PR 2a and before PR 4: the harness change
        above (both harnesses apply the grants file to the cluster-wide
        `NOLOGIN` role under `TEMPLATE_LOCK_KEY`, and the template digest
@@ -472,9 +474,7 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        expectation from the same table, so such an entry passes them: the
        review's J01 and J06); the temporary-table shadow tests rerun as
        the runtime role; and a catalog check that no function of the
-       schema is `SECURITY DEFINER`. Once #235 merges, the `DELETE` test
-       of PR 2a calls `delete_service_grant` as the runtime role instead of
-       deleting with SQL.
+       schema is `SECURITY DEFINER`.
   3. **coding:** R8's checks as a library function, not wired, with unit
      tests; R2's verify step switches to it.
   4. **test:** R8's negatives.

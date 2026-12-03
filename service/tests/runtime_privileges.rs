@@ -45,6 +45,7 @@ use common::TestDb;
 use serde::Deserialize;
 use skyoauth_service::persistence::{
     self, DatabaseConfig, PgPool, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
+    registry::{RegistryError, test_support::delete_service_grant},
 };
 use sqlx::{AssertSqlSafe, postgres::PgConnectOptions};
 
@@ -1148,20 +1149,6 @@ const GRANT_SEED: &str = r#"
     INSERT INTO service_grant_resource_server VALUES
         ('grt_off', 'ten_a', 'rs_1'), ('grt_on', 'ten_a', 'rs_1'), ('grt_imp', 'ten_a', 'rs_1')"#;
 
-/// Deletes grant `id` as the login of `pool`, with its list rows first, in
-/// one transaction, and commits.
-async fn delete_grant_with_its_list_rows(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    for sql in [
-        "DELETE FROM service_grant_binding WHERE grant_id = $1",
-        "DELETE FROM service_grant_resource_server WHERE grant_id = $1",
-        "DELETE FROM service_grant WHERE id = $1",
-    ] {
-        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
-    }
-    tx.commit().await
-}
-
 /// Deletes the row of grant `id` alone as the login of `pool`. The privilege
 /// is checked first, then the `0006` row guard, which runs before the
 /// foreign keys that the grant's list rows hold (they are checked after the
@@ -1175,13 +1162,14 @@ async fn delete_grant_row(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
         .map(drop)
 }
 
-/// What the runtime role may delete from `service_grant` follows the grants
-/// file. With `DELETE` granted (F6: the PR that adds the grant delete
-/// writer grants it), a disabled grant other than an impersonation grant
-/// goes, with its list rows, and the `0006` guard, not a missing privilege,
-/// refuses an enabled or an impersonation grant (SK001, never 42501).
-/// Without it, every delete is refused for the privilege (42501) and the
-/// rows stay.
+/// The runtime role deletes service grants as section 4 and F6 say, now
+/// that the grant delete writer exists (#235): the registry's
+/// `delete_service_grant`, run as the runtime role, deletes a disabled
+/// grant other than an impersonation grant with its list rows, and refuses
+/// an enabled or an impersonation grant with the guards' `SK001`
+/// ([`RegistryError::Guard`]), never a missing privilege (`42501`). The
+/// expectation is section 4's, not the grants file's: a grants file
+/// without `DELETE` on `service_grant` fails here.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_runtime_role_deletes_service_grants_as_the_grants_file_says() {
@@ -1191,43 +1179,64 @@ async fn the_runtime_role_deletes_service_grants_as_the_grants_file_says() {
         .await
         .unwrap();
     let (_, login_pool) = runtime_login(&mut db, &pool, &runtime_role).await;
-    let deletable = grants_file_entries()["service_grant"].delete;
-    let grants = || async {
-        sqlx::query_scalar::<_, String>("SELECT id FROM service_grant ORDER BY id")
-            .fetch_all(&pool)
+    let revision_of = |id: &'static str| {
+        let pool = &pool;
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT revision FROM service_grant WHERE id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+    };
+    let list_rows = |table: &'static str| {
+        let pool = &pool;
+        async move {
+            sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                "SELECT grant_id FROM {table} ORDER BY grant_id"
+            )))
+            .fetch_all(pool)
             .await
             .unwrap()
+        }
     };
-    if deletable {
-        for (id, message) in [
-            (
-                "grt_on",
-                "only a disabled row of service_grant may be deleted",
-            ),
-            (
-                "grt_imp",
-                "an impersonation grant of service_grant is never deleted",
-            ),
-        ] {
-            let err = delete_grant_row(&login_pool, id).await.unwrap_err();
-            assert_eq!(sqlstate(&err), "SK001", "{id}: {err}");
-            assert_eq!(err.as_database_error().unwrap().message(), message, "{id}");
-        }
-        delete_grant_with_its_list_rows(&login_pool, "grt_off")
-            .await
-            .unwrap();
-        assert_eq!(grants().await, ["grt_imp", "grt_on"]);
-    } else {
-        for id in ["grt_off", "grt_on", "grt_imp"] {
-            let err = delete_grant_row(&login_pool, id).await.unwrap_err();
-            assert_eq!(sqlstate(&err), "42501", "{id}: {err}");
-            assert!(err.to_string().contains("service_grant"), "{id}: {err}");
-        }
-        let err = delete_grant_with_its_list_rows(&login_pool, "grt_off")
-            .await
-            .unwrap_err();
-        assert_eq!(sqlstate(&err), "42501", "grt_off: {err}");
-        assert_eq!(grants().await, ["grt_imp", "grt_off", "grt_on"]);
+    // The `0006` row guard, not the privilege, refuses the grant row of an
+    // enabled or an impersonation grant.
+    for (id, message) in [
+        (
+            "grt_on",
+            "only a disabled row of service_grant may be deleted",
+        ),
+        (
+            "grt_imp",
+            "an impersonation grant of service_grant is never deleted",
+        ),
+    ] {
+        let err = delete_grant_row(&login_pool, id).await.unwrap_err();
+        assert_eq!(sqlstate(&err), "SK001", "{id}: {err}");
+        assert_eq!(err.as_database_error().unwrap().message(), message, "{id}");
+    }
+    // The writer: the same two refused by a guard, whole, and the disabled
+    // direct grant deleted with its list rows.
+    for id in ["grt_on", "grt_imp"] {
+        let revision = revision_of(id).await;
+        let result = delete_service_grant(&login_pool, "ten_a", id, revision).await;
+        assert!(
+            matches!(result, Err(RegistryError::Guard)),
+            "{id}: {result:?}"
+        );
+    }
+    let revision = revision_of("grt_off").await;
+    delete_service_grant(&login_pool, "ten_a", "grt_off", revision)
+        .await
+        .unwrap();
+    let grants: Vec<String> = sqlx::query_scalar("SELECT id FROM service_grant ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(grants, ["grt_imp", "grt_on"]);
+    for table in ["service_grant_binding", "service_grant_resource_server"] {
+        assert_eq!(list_rows(table).await, ["grt_imp", "grt_on"], "{table}");
     }
     db.drop([pool, login_pool]).await;
 }
