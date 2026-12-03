@@ -5,6 +5,7 @@
 // its checksum come from that snapshot, never from the input path again.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -33,7 +34,9 @@ import {
   parseBlackIntervals,
   publishFiles,
   refuseChapters,
+  render,
 } from './render.mjs';
+import * as R from './render.mjs';
 import { recordsFromBytes } from './transcript.mjs';
 import { toVtt } from './vtt.mjs';
 
@@ -70,9 +73,15 @@ describe('the transcript snapshot', () => {
   it('render() reads the input path once and never copies or re-reads it', () => {
     const source = readFileSync(join(HERE, 'render.mjs'), 'utf8');
     const body = source.slice(source.indexOf('export async function render('), source.indexOf('const USAGE'));
-    assert.equal(body.match(/readFileSync\(/g)?.length, 1, 'one read in render()');
-    assert.match(body, /const bytes = readFileSync\(transcriptPath\);/);
-    assert.match(body, /recordsFromBytes\(bytes, transcriptPath/);
+    // The one read is readSnapshot(), whose body is a single readFileSync
+    // of its path; render() calls it once and reads nothing else.
+    const snapshot = source.slice(source.indexOf('export function readSnapshot('), source.indexOf('export async function render('));
+    assert.equal(snapshot.match(/readFileSync\(/g)?.length, 1, 'one read in readSnapshot()');
+    assert.match(snapshot, /return readFileSync\(path\);/);
+    assert.equal(body.match(/readFileSync\(/g), null, 'no direct read in render()');
+    assert.equal(body.match(/readSnapshot\(/g)?.length, 1, 'one read in render()');
+    assert.match(body, /const bytes = readSnapshot\(transcriptPath, label\);/);
+    assert.match(body, /recordsFromBytes\(bytes, label/);
     assert.match(body, /publishFiles\(\{ outDir, name, bytes, records \}\)/);
     assert.doesNotMatch(source, /copyFileSync|readTranscript\(|createReadStream/);
   });
@@ -562,5 +571,108 @@ describe('chapters are refused until the milestone render exists', () => {
     const guard = body.indexOf('refuseChapters(records);');
     const tools = body.indexOf('requireTools(env)');
     assert.ok(read > 0 && read < guard && guard < tools, 'refuseChapters(records) must sit between recordsFromBytes and requireTools');
+  });
+});
+
+describe('paths in render messages are printable', () => {
+  // Built from code points, so this file holds no invisible character.
+  const ZWSP = String.fromCodePoint(0x200b);
+  const LSEP = String.fromCodePoint(0x2028);
+  const dir = join(TMP, `zw${ZWSP}sp${LSEP}x`);
+  mkdirSync(dir);
+  const shown = `${join(TMP, 'zw<U+200B>sp<U+2028>x')}/bad.jsonl`;
+  const bad = join(dir, 'bad.jsonl');
+  writeFileSync(bad, '{"step":0,"type":"output","text":"Bearer abc123"}\n');
+  const raw = (s) => s.includes(ZWSP) || s.includes(LSEP);
+
+  it('render() names an invalid transcript with its invisible characters escaped (it validates before any browser)', async () => {
+    await assert.rejects(render(bad, join(TMP, 'never-out'), { env: { PATH: process.env.PATH } }), (e) => {
+      assert.equal(e.message, `${shown}:1: Bearer credential in "text"`);
+      assert.ok(!raw(e.message));
+      return true;
+    });
+  });
+
+  it('render() names a transcript it cannot read with its invisible characters escaped', async () => {
+    await assert.rejects(render(join(dir, 'missing.jsonl'), join(TMP, 'never-out'), { env: { PATH: process.env.PATH } }), (e) => {
+      assert.ok(!raw(e.message), JSON.stringify(e.message));
+      assert.ok(e.message.includes(join(TMP, 'zw<U+200B>sp<U+2028>x')), e.message);
+      return true;
+    });
+  });
+
+  it('the render CLI prints the escaped path, and no raw invisible character', () => {
+    const r = spawnSync(process.execPath, [join(HERE, 'render.mjs'), bad, '--out', join(TMP, 'never-out')], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr, `render: ${shown}:1: Bearer credential in "text"\n`);
+    assert.ok(!raw(r.stdout + r.stderr));
+  });
+});
+
+describe('--out and DEMO_KEEP_RAW paths in render messages are printable', () => {
+  // Built from code points, so this file holds no invisible character.
+  const ZWSP = String.fromCodePoint(0x200b);
+  const raw = (s) => s.includes(ZWSP);
+  const base = join(TMP, `out${ZWSP}x`);
+  const shownBase = join(TMP, 'out<U+200B>x');
+  mkdirSync(base);
+  const rawDir = join(TMP, 'raw-for-escape');
+  mkdirSync(rawDir);
+  writeFileSync(join(rawDir, 'page.webm'), 'raw recording');
+
+  it('keepRawRecording names its destination escaped, on success and on failure', () => {
+    assert.equal(keepRawRecording(rawDir, join(base, 'kept')), `kept the raw recording in ${shownBase}/kept`);
+    writeFileSync(join(base, 'a-file'), 'x');
+    assert.equal(keepRawRecording(rawDir, join(base, 'a-file', 'below')), `DEMO_KEEP_RAW: could not keep the raw recording in ${shownBase}/a-file/below (ENOTDIR)`);
+  });
+
+  it('an --out directory that cannot be created is named escaped', () => {
+    writeFileSync(join(base, 'blocker'), 'x');
+    assert.throws(() => R.makeOutDir(join(base, 'blocker', 'out')), (e) => e instanceof RenderError && e.message === `--out ${shownBase}/blocker/out: cannot create: ENOTDIR`);
+  });
+
+  it('publishFiles names an --out directory it cannot write escaped', () => {
+    const bytes = readFileSync(SAMPLE);
+    assert.throws(
+      () => publishFiles({ outDir: join(base, 'missing'), name: 'm', bytes, records: recordsFromBytes(bytes, SAMPLE) }),
+      (e) => e instanceof RenderError && e.message === `--out ${shownBase}/missing: cannot write: ENOENT`,
+    );
+  });
+
+  it('the list of written files is escaped', () => {
+    const files = { mp4: join(base, 'm.mp4'), vtt: join(base, 'm.vtt'), transcript: join(base, 'm.transcript.jsonl'), sums: join(base, 'SHA256SUMS') };
+    assert.equal(R.wroteLine(files), `wrote ${shownBase}/m.mp4, ${shownBase}/m.vtt, ${shownBase}/m.transcript.jsonl, ${shownBase}/SHA256SUMS`);
+  });
+
+  it('a failed tool run (the encode names the --out path) is reported escaped', () => {
+    assert.throws(() => R.run(process.execPath, ['-e', 'process.exit(3)', join(base, 'm.mp4')], 'ffmpeg encode'), (e) => {
+      assert.ok(e instanceof RenderError);
+      assert.ok(e.message.startsWith(`ffmpeg encode failed (exit 3): ${process.execPath} -e process.exit(3) ${shownBase}/m.mp4\n`), e.message);
+      assert.ok(!raw(e.message));
+      return true;
+    });
+    // ffmpeg echoes its output path on stderr: the tail is escaped per line.
+    const echo = `process.stderr.write('Output #0, to ' + process.argv[1] + '\\nline two\\n'); process.exit(1)`;
+    assert.throws(() => R.run(process.execPath, ['-e', echo, join(base, 'm.mp4')], 'ffmpeg encode'), (e) => {
+      assert.ok(e.message.endsWith(`\nOutput #0, to ${shownBase}/m.mp4\nline two\n`), JSON.stringify(e.message));
+      assert.ok(!raw(e.message));
+      return true;
+    });
+    assert.throws(() => R.run(join(base, 'no-such-ffmpeg'), [], 'ffmpeg'), (e) => e.message === `ffmpeg not found (${shownBase}/no-such-ffmpeg): install it (Ubuntu: apt-get install ffmpeg) or set its path`);
+  });
+
+  it('the render CLI escapes an unexpected argument', () => {
+    const r = spawnSync(process.execPath, [join(HERE, 'render.mjs'), SAMPLE, '--out', base, `--bad${ZWSP}`], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+    assert.equal(r.status, 2);
+    assert.ok(r.stderr.startsWith('render: unexpected argument "--bad<U+200B>"\n'), r.stderr);
+    assert.ok(!raw(r.stdout + r.stderr));
+  });
+
+  it('render() reports the written files and the raw recording through the escaping helpers', () => {
+    const source = readFileSync(join(HERE, 'render.mjs'), 'utf8');
+    const body = source.slice(source.indexOf('export async function render('), source.indexOf('const USAGE'));
+    assert.match(body, /log\(`render: \$\{wroteLine\(result\)\}`\);/);
+    assert.match(body, /makeOutDir\(outDir\);/);
+    assert.doesNotMatch(body, /mkdirSync\(outDir/);
   });
 });
