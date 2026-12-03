@@ -385,9 +385,10 @@ function describeChar(ch) {
   return `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
-// The strings a secret value is also refused as: its JSON-escaped form and,
+// The strings a secret value is also refused as: its JSON-escaped form;
 // for an even-length hexadecimal value, its bytes in upper and lower case
-// hex, base64 (padded and not) and base64url.
+// hex, base64 (padded and not) and base64url; and for each PEM block in the
+// value, its body (pemVariants).
 export function secretVariants(value) {
   const variants = new Set([value, JSON.stringify(value).slice(1, -1)]);
   if (/^(?:[0-9a-fA-F]{2})+$/.test(value)) {
@@ -395,7 +396,83 @@ export function secretVariants(value) {
     const b64 = bytes.toString('base64');
     for (const v of [value.toLowerCase(), value.toUpperCase(), b64, b64.replace(/=+$/, ''), bytes.toString('base64url')]) variants.add(v);
   }
+  for (const v of pemVariants(value)) variants.add(v);
   return [...variants];
+}
+
+// The BEGIN and END lines of a PEM block, matched where an indexOf found
+// their start (sticky). The label holds no '-', so it ends at the next one:
+// each match reads at most up to the next BEGIN or END.
+const PEM_BEGIN = /-----BEGIN [^\r\n-]*-----/y;
+const PEM_END = /-----END [^\r\n-]*-----/y;
+// A body line: base64 characters, padding only at its end. Header lines
+// (Proc-Type:, DEK-Info: of a legacy encrypted key) and blank lines are not.
+const PEM_BODY_LINE = /^[A-Za-z0-9+/]+={0,2}$/;
+// Strict base64: what Buffer.from(s, 'base64') reads without dropping or
+// guessing characters.
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+// The body of each PEM block of a value: from the end of a BEGIN line to
+// the next END line; the scan then goes on after that END line. A value
+// may hold several blocks (a certificate chain and its key). Linear in the
+// value's length: every END line is found once, before the BEGIN lines,
+// and a BEGIN line with no END line after it ends the scan.
+function pemBodies(value) {
+  const ends = [];
+  for (let i = value.indexOf('-----END '); i >= 0; i = value.indexOf('-----END ', i + 1)) {
+    PEM_END.lastIndex = i;
+    if (PEM_END.test(value)) ends.push([i, PEM_END.lastIndex]);
+  }
+  const bodies = [];
+  let e = 0;
+  for (let at = 0; e < ends.length; ) {
+    const b = value.indexOf('-----BEGIN ', at);
+    if (b < 0) break;
+    PEM_BEGIN.lastIndex = b;
+    if (!PEM_BEGIN.test(value)) {
+      at = b + 1;
+      continue;
+    }
+    const start = PEM_BEGIN.lastIndex;
+    while (e < ends.length && ends[e][0] < start) e++;
+    if (e === ends.length) break;
+    bodies.push(value.slice(start, ends[e][0]));
+    at = ends[e][1];
+    e++;
+  }
+  return bodies;
+}
+
+// For each PEM block of a value, the forms a tool may print its key in
+// without the BEGIN and END lines (a parse error can quote one body line):
+// each body line, the body lines joined, and, when that joined body is
+// base64, the DER bytes it encodes as lower-case hex, upper-case hex and
+// base64url. Lines end at a line feed, or at a literal \n or \r\n (a PEM
+// written into a JSON string escaped twice). A form shorter than
+// MIN_SECRET_LENGTH is left out (it would match ordinary text). An
+// encrypted key's body is its ciphertext, read the same way.
+function pemVariants(value) {
+  const forms = [];
+  const add = (f) => {
+    if (f.length >= MIN_SECRET_LENGTH) forms.push(f);
+  };
+  for (const inner of pemBodies(value)) {
+    const lines = inner
+      .split(/\\r\\n|\\n|\n/)
+      .map((l) => l.trim())
+      .filter((l) => PEM_BODY_LINE.test(l));
+    for (const l of lines) add(l);
+    const body = lines.join('');
+    add(body);
+    if (STRICT_BASE64.test(body)) {
+      const der = Buffer.from(body, 'base64');
+      const hex = der.toString('hex');
+      add(hex);
+      add(hex.toUpperCase());
+      add(der.toString('base64url'));
+    }
+  }
+  return forms;
 }
 
 // Validates one transcript given as bytes (Buffer or Uint8Array).
@@ -443,12 +520,27 @@ export function validateTranscript(bytes, options = {}) {
 // so a value holding a TAB or an ESC shows in it only in that form, and the
 // same holds for transcript text that spells the printed form out.
 function rulesFor(secrets) {
-  const asPrinted = (v) => [...new Set([v, printableName(v)])];
-  const secretList = [...secrets].map(([label, v]) => [label, (Array.isArray(v) ? v : [v]).flatMap(secretVariants).flatMap(asPrinted)]);
+  const secretList = [...secrets].map(([label, v]) => [label, (Array.isArray(v) ? v : [v]).flatMap(valueForms)]);
   const valueRules = secretList.map(([, values]) => ({ value: true, test: (t) => values.some((v) => t.includes(v)) }));
   const unnamed = [...SECRET_RULES, ...valueRules];
   const shown = (label, i) => (nameMatchesSecret(label, unnamed) ? `<secret ${i + 1}>` : label);
   return [...SECRET_RULES, ...secretList.map(([label], i) => ({ ...valueRules[i], name: `the value of ${shown(label, i)}` }))];
+}
+
+// A value's variants (secretVariants), each as given and as printed,
+// computed once per value: rulesFor runs several times in one check (the
+// labels, the paths, the records), and a large PEM value has many forms.
+// The cache is cleared when it holds VALUE_FORMS_CACHE values.
+const VALUE_FORMS_CACHE = 64;
+const valueFormsCache = new Map();
+function valueForms(value) {
+  let forms = valueFormsCache.get(value);
+  if (forms === undefined) {
+    forms = [...new Set(secretVariants(value).flatMap((v) => [v, printableName(v)]))];
+    if (valueFormsCache.size >= VALUE_FORMS_CACHE) valueFormsCache.clear();
+    valueFormsCache.set(value, forms);
+  }
+  return forms;
 }
 
 // Whether a name matches a secret rule or value as given or as printed

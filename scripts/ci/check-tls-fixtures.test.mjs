@@ -12,6 +12,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createPrivateKey } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -129,20 +130,71 @@ describe('the committed fixtures', () => {
 });
 
 // What the demo transcript check (CI's --secret-file) finds of the TLS
-// keys: the whole PEM text (also by its PEM rule) and the password, never
-// a base64 body line alone. README.md, scripts/demo/README.md, the layout
-// doc and the ci.yml and demo.yml comments say exactly this; if the check
-// changes, change them with this test.
-test('the transcript check finds a TLS key as its whole PEM text and the password only', async () => {
-  const { validateTranscript, secretsFromFile } = await import('../demo/transcript.mjs');
+// keys: the whole PEM text (also by its PEM rule), each base64 body line of
+// 8 or more characters, the joined body, the DER bytes as hex in either
+// case and as base64url, and the password; and of a hex seed, its
+// upper-case hex, base64 (padded and not) and base64url forms. What it does
+// not find as the key's value: a piece of the body shorter than a line, and
+// a part of the DER such as the private scalar, in hex or base64.
+// README.md, scripts/demo/README.md, the layout doc and the ci.yml and
+// demo.yml comments say exactly this; if the check changes, change them
+// with this test.
+test('the transcript check finds a TLS key in the forms the docs name, and a hex seed in its encodings', async () => {
+  const { validateTranscript, secretsFromFile, secretVariants } = await import('../demo/transcript.mjs');
   const secrets = secretsFromFile(join(ROOT, TLS_DIR, TLS_FILE));
-  const found = (text) => validateTranscript(Buffer.from(`${JSON.stringify({ step: 0, type: 'output', text })}\n`), { secrets }).errors.map((e) => e.message);
-  const key = cert(COMMITTED, 'client_ed25519').private_key;
-  const body = key.split('\n')[1];
+  const found = (text, withSecrets = secrets) => validateTranscript(Buffer.from(`${JSON.stringify({ step: 0, type: 'output', text })}\n`), { secrets: withSecrets }).errors.map((e) => e.message);
+  const sorted = (xs) => [...new Set(xs)].sort();
+  // A key of several body lines (64, 64 and 56 characters), so a middle
+  // line is neither the first nor the joined body.
+  const key = cert(COMMITTED, 'client_p256').private_key;
+  const lines = key.split('\n').filter((l) => l && !l.startsWith('-----'));
+  assert.deepEqual(lines.map((l) => l.length), [64, 64, 56]);
+  const body = lines.join('');
+  const der = Buffer.from(body, 'base64');
+  assert.match(body, /[+/]/, 'the DER in base64url differs from the body');
+  assert.deepEqual(sorted(secretVariants(key)), sorted([key, JSON.stringify(key).slice(1, -1), ...lines, body, der.toString('hex'), der.toString('hex').toUpperCase(), der.toString('base64url')]));
   assert.ok(found(key).some((m) => /PEM block/.test(m)) && found(key).some((m) => /the value of tls\.test-key\.json certificates\[\d+\]\.private_key/.test(m)), found(key).join('\n'));
   assert.ok(found(keyFile(COMMITTED, 'client_ed25519_encrypted').password).some((m) => /key_files\[\d+\]\.password/.test(m)));
-  assert.deepEqual(found(body), [], 'a base64 body line is found now: the docs say it is not');
-  assert.deepEqual(found(`error: ${JSON.stringify(body)}`), [], 'a PEM error quoting a body line is found now: the docs say it is not');
+  const valueRe = /the value of tls\.test-key\.json/;
+  for (const [what, text] of [
+    ['the first body line', lines[0]],
+    ['a middle body line', lines[1]],
+    ['the last body line', lines[2]],
+    ['a PEM error quoting a middle body line', `error: ${JSON.stringify(lines[1])}`],
+    ['the joined body', body],
+    ['the DER bytes as lower-case hex', der.toString('hex')],
+    ['the DER bytes as upper-case hex', der.toString('hex').toUpperCase()],
+    ['the DER bytes as base64url', der.toString('base64url')],
+  ]) {
+    assert.match(found(text).join('\n'), valueRe, what);
+  }
+  // Not found as the key's value, and the docs say so: a piece shorter than
+  // a line, one across two lines that holds no whole line, and the private
+  // scalar (DER bytes 36 to 67) in hex or base64: each passes the check
+  // entirely (a generic shape rule could still refuse a longer one).
+  const scalar = der.subarray(36, 68);
+  assert.equal(scalar.toString('base64url'), createPrivateKey(key).export({ format: 'jwk' }).d, 'the private scalar');
+  for (const [what, text] of [
+    ['a 7-character piece', lines[1].slice(0, 7)],
+    ['a piece across two lines', lines[0].slice(32) + lines[1].slice(0, 32)],
+    ['the private scalar in hex', scalar.toString('hex')],
+    ['the private scalar in base64', scalar.toString('base64')],
+  ]) {
+    assert.deepEqual(found(text), [], what);
+  }
+  // A hex seed (from another key file): its other encodings are found too.
+  // Its base64 holds + and / and ends in ==, so the padded and unpadded
+  // base64 and the base64url forms all differ.
+  const dir = mkdtempSync(join(TOP, 'seed-'));
+  const seed = '2dbacafedf0e13ebde07534e9f8ad8d7';
+  writeFileSync(join(dir, 'seed.test-key.json'), JSON.stringify({ seed }));
+  const seedSecrets = secretsFromFile(join(dir, 'seed.test-key.json'));
+  const bytes = Buffer.from(seed, 'hex');
+  const b64 = bytes.toString('base64');
+  assert.match(b64, /^(?=.*\+)(?=.*\/).*==$/);
+  const forms = [seed, seed.toUpperCase(), b64, b64.slice(0, -2), bytes.toString('base64url')];
+  assert.deepEqual(secretVariants(seed), forms);
+  for (const form of forms) assert.match(found(form, seedSecrets).join('\n'), /the value of seed\.test-key\.json/, form);
 });
 
 describe('a fresh generation', () => {

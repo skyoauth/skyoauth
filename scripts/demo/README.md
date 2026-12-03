@@ -42,8 +42,12 @@ ffmpeg, ffprobe or browser is an error, never a skip.
 Both commands take `--secret-env NAME` and `--secret-file PATH`
 (repeatable): a record holding the value of that environment variable, or
 any string under a `seed`, `private_key`, `secret` or `password` key of that
-JSON file (a hex value also as upper-case hex, base64 and base64url), is
-refused. CI passes every `tests/conformance/fixtures/**/*.test-key.json`.
+JSON file (a hex value also as upper-case hex, base64 and base64url; a
+value holding PEM blocks also as each base64 body line of 8 characters or
+more, each block's body lines joined, and its DER bytes as hex in either
+case and as base64url), is refused. A PEM written into the JSON string
+with literal `\n` line ends (escaped twice) is read the same way. CI
+passes every `tests/conformance/fixtures/**/*.test-key.json`.
 A message names such a value by the file and its key path
 (`recovery.test-key.json keys[0].seed`); a key name that is not plain
 `[A-Za-z0-9_]` is shown by its position in its object (`<key 2>`), never
@@ -692,5 +696,6 @@ and renders against the values of every committed `*.test-key.json`
 (`--secret-file`, failing when there is none), as the `demo-transcripts`
 job of `ci.yml` does for the committed transcripts on every change. Those
 values are the recovery seeds and, of the TLS keys, each key's whole PEM
-text only (which the PEM rule refuses anyway) and the encrypted key's
-password: a line of a TLS key's base64 body alone is not found.
+text, each base64 body line of 8 or more characters, the joined body and
+the DER bytes as hex in either case and as base64url, and the encrypted
+key's password.
