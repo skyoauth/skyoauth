@@ -49,6 +49,24 @@ const needsOf = (body) => {
 // Lines that are not comments.
 const code = (text) => text.split('\n').filter((l) => !/^\s*#/.test(l));
 
+// Lines with shell continuations joined: a line that ends in a backslash
+// (trailing blanks allowed) is joined, with a space, to the next one, so
+// each element is one whole command.
+export function commands(lines) {
+  const out = [];
+  let pending = null;
+  for (const l of lines) {
+    const joined = pending === null ? l : `${pending} ${l.trimStart()}`;
+    if (/\\\s*$/.test(joined)) pending = joined.replace(/\\\s*$/, '').trimEnd();
+    else {
+      out.push(joined);
+      pending = null;
+    }
+  }
+  if (pending !== null) out.push(pending);
+  return out;
+}
+
 // Every problem of the npm ci lines in `text`: each must carry
 // --ignore-scripts when it runs in scripts/demo; returns the count of
 // scripts/demo installs too.
@@ -120,10 +138,11 @@ export function demoProblems(demo) {
     if (npm.demoInstalls === 0 && /\bnpm ci\b/.test(body)) out.push(`demo.yml job ${id} runs npm ci outside scripts/demo`);
   }
   if (!/^ {10}if-no-files-found: error$/m.test(text)) out.push('demo.yml upload does not error on no files');
-  // A render line (render.mjs) naming anything under scripts/demo/sample/
-  // but the single sample transcript. Only the line that holds render.mjs
-  // is read: a continuation line is not, so the review still reads it.
-  if (lines.some((l) => /render\.mjs/.test(l) && /scripts\/demo\/sample\/(?!sample\.transcript\.jsonl\b)/.test(l))) {
+  // A render command (render.mjs) naming anything under scripts/demo/sample/
+  // but the single sample transcript. The whole command is read: a line
+  // ending in a backslash is joined with the next (shell continuation), so
+  // a path on a continuation line is part of the command.
+  if (commands(lines).some((l) => /render\.mjs/.test(l) && /scripts\/demo\/sample\/(?!sample\.transcript\.jsonl\b)/.test(l))) {
     out.push('demo.yml renders the sample milestone: it is rendered only by the e2e test');
   }
   if (!/^ {10}retention-days: \$\{\{ github\.event_name == 'pull_request' && 7 \|\| 90 \}\}$/m.test(text)) out.push('demo.yml retention is not 7 days on pull requests, 90 otherwise');
@@ -139,10 +158,17 @@ export function demoProblems(demo) {
   const steps = text.split(/^(?= {6}- )/m);
   const step = (name) => steps.find((st) => st.startsWith(`      - name: ${name}\n`)) ?? '';
   const keys = / {10}mapfile -d '' secret_files < "\$RUNNER_TEMP\/demo-secret-files"\n/;
-  if (!keys.test(step('Check the transcripts')) || !/^ {10}node scripts\/demo\/transcript\.mjs check "\$\{secret_files\[@\]\}" /m.test(step('Check the transcripts'))) {
+  // The keys are an argument of the command itself: each step is read as
+  // whole commands (commands(), continuation lines joined), and the
+  // command that runs the script must hold "${secret_files[@]}" as one of
+  // its words.
+  const withKeys = (name, script) =>
+    keys.test(step(name)) &&
+    commands(step(name).split('\n')).some((c) => script.test(c) && / "\$\{secret_files\[@\]\}"(?: |$)/.test(c));
+  if (!withKeys('Check the transcripts', /^ {10}node scripts\/demo\/transcript\.mjs check /)) {
     out.push('demo.yml checks the transcripts without the test keys');
   }
-  if (!keys.test(step('Render the sample')) || !/^ {10}node scripts\/demo\/render\.mjs .* "\$\{secret_files\[@\]\}"$/m.test(step('Render the sample'))) {
+  if (!withKeys('Render the sample', /^ {10}node scripts\/demo\/render\.mjs /)) {
     out.push('demo.yml renders without the test keys');
   }
   for (const name of ['End-to-end test of the renderer', 'Render the sample']) {
@@ -221,6 +247,18 @@ describe('the wiring checks catch their mutants', () => {
     ['raw upload errors when empty', (t) => t.replace('if-no-files-found: ignore', 'if-no-files-found: error'), /raw recordings only on failure/],
     ['sample milestone rendered', (t) => t.replace('node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'node scripts/demo/render.mjs --milestone scripts/demo/sample/m1a '), /renders the sample milestone/],
     ['sample milestone rendered beside the sample', (t) => t.replace('render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'render.mjs scripts/demo/sample/sample.transcript.jsonl --milestone scripts/demo/sample/m1a/ '), /renders the sample milestone/],
+    // The publication command split over shell continuation lines: the
+    // sample milestone sits on a line that does not hold render.mjs.
+    [
+      'sample milestone on a continuation line',
+      (t) => t.replace('render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'render.mjs scripts/demo/sample/sample.transcript.jsonl \\\n            --milestone scripts/demo/sample/m1a \\\n            '),
+      /renders the sample milestone/,
+    ],
+    [
+      'sample milestone two continuation lines down',
+      (t) => t.replace('render.mjs scripts/demo/sample/sample.transcript.jsonl ', 'render.mjs \\\n            scripts/demo/sample/sample.transcript.jsonl \\\n            --milestone scripts/demo/sample/m1a/ '),
+      /renders the sample milestone/,
+    ],
   ];
   for (const [name, mutate, expected] of demoMutants) {
     it(`demo.yml: ${name}`, () => {
@@ -229,6 +267,39 @@ describe('the wiring checks catch their mutants', () => {
       assert.ok(demoProblems(mutated).some((p) => expected.test(p)), JSON.stringify(demoProblems(mutated)));
     });
   }
+
+  // Passing fixtures: the approved commands split over continuation lines
+  // (the sample transcript and the test keys only) are not findings.
+  const split = (t) =>
+    t
+      .replace('node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$RUNNER_TEMP/demo" "${secret_files[@]}"', 'node scripts/demo/render.mjs \\\n            scripts/demo/sample/sample.transcript.jsonl \\\n            --out "$RUNNER_TEMP/demo" \\\n            "${secret_files[@]}"')
+      .replace('node scripts/demo/transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'node scripts/demo/transcript.mjs check \\\n            "${secret_files[@]}" \\\n            scripts/demo/sample/sample.transcript.jsonl');
+
+  it('demo.yml: the approved check and render, each over continuation lines, pass', () => {
+    const mutated = split(DEMO);
+    assert.equal(mutated.split('\\\n').length - 1, 5, 'both commands were split');
+    assert.deepEqual(demoProblems(mutated), []);
+  });
+
+  const splitMutants = [
+    ['split render without keys', (t) => split(t).replace(' \\\n            "${secret_files[@]}"\n', '\n'), /renders without the test keys/],
+    ['split check without keys', (t) => split(t).replace('check \\\n            "${secret_files[@]}" \\\n', 'check \\\n'), /checks the transcripts without the test keys/],
+    // The keys in another command of the same step do not count.
+    ['render keys moved to another command', (t) => t.replace(' --out "$RUNNER_TEMP/demo" "${secret_files[@]}"\n', ' --out "$RUNNER_TEMP/demo"\n          echo "${secret_files[@]}"\n'), /renders without the test keys/],
+    ['check keys moved to another command', (t) => t.replace('transcript.mjs check "${secret_files[@]}" scripts/demo/sample/sample.transcript.jsonl', 'transcript.mjs check scripts/demo/sample/sample.transcript.jsonl\n          echo "${secret_files[@]}"'), /checks the transcripts without the test keys/],
+    ['split render of the sample milestone with the keys', (t) => split(t).replace('            scripts/demo/sample/sample.transcript.jsonl \\\n            --out', '            scripts/demo/sample/m1a \\\n            --out'), /renders the sample milestone/],
+  ];
+  for (const [name, mutate, expected] of splitMutants) {
+    it(`demo.yml: ${name}`, () => {
+      const mutated = mutate(DEMO);
+      assert.notEqual(mutated, DEMO, 'the mutant changed nothing');
+      assert.ok(demoProblems(mutated).some((p) => expected.test(p)), JSON.stringify(demoProblems(mutated)));
+    });
+  }
+
+  it('commands joins shell continuation lines into one command', () => {
+    assert.deepEqual(commands(['  run: a \\', '    b \\  ', '    c', 'd', 'e \\']), ['  run: a b c', 'd', 'e']);
+  });
 
   it('a commented-out pull_request_target or secret is not a finding', () => {
     assert.deepEqual(demoProblems(`${DEMO}# pull_request_target: ${'${{ secrets.X }}'}\n`), []);

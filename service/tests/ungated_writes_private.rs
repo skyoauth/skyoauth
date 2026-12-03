@@ -472,8 +472,9 @@ const REGISTRY_REMOVED: [&str; 1] = ["ChallengeBinding"];
 
 /// The ID items a normal build keeps public (`crate::ids`), compiled by the
 /// control probe, so that the probe of [`IDS_TEST_ONLY`] fails for the
-/// feature gate, not for a missing or renamed `ids` module.
-const IDS_PUBLIC: [&str; 4] = ["IdGenerator", "IdError", "IdKind", "encode_id"];
+/// feature gate, not for a missing or renamed `ids` module. `RandomIds`,
+/// the production generator, is among them.
+const IDS_PUBLIC: [&str; 5] = ["IdGenerator", "IdError", "IdKind", "encode_id", "RandomIds"];
 
 /// The deterministic ID generator of tests and its module, compiled only
 /// with the feature (`ids::test_support`): a normal build has no
@@ -1553,4 +1554,40 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
         let name = format!("probe_ids_{index}");
         assert_unreachable(&library, &probes, &name, &format!("ids::{item}"));
     }
+}
+
+/// The manifest line of the admin listener's TLS acceptor dependency
+/// (`docs/skyoauth-tasks.md`, "TLS dependency"): `tokio-rustls` 0.26.6 with
+/// no default features and exactly `ring` and `tls12`, in this crate only.
+/// Nothing uses it yet, so no build shows a change of this line; this pins it.
+#[test]
+fn the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dependency_lines = |manifest: &str| -> Vec<String> {
+        manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter(|line| line.contains("tokio-rustls"))
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let service = fs::read_to_string(root.join("service/Cargo.toml")).unwrap();
+    assert_eq!(
+        dependency_lines(&service),
+        [
+            r#"tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }"#
+        ],
+    );
+    let operator = fs::read_to_string(root.join("operator/Cargo.toml")).unwrap();
+    assert_eq!(dependency_lines(&operator), Vec::<String>::new());
+
+    // The lock file agrees: one locked package, listed by the service only.
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    assert_eq!(lock.matches("name = \"tokio-rustls\"").count(), 1);
+    assert_eq!(lock.matches("\n \"tokio-rustls\",").count(), 1);
+    let operator_entry = lock
+        .split("[[package]]")
+        .find(|entry| entry.contains("name = \"skyoauth-operator\""))
+        .unwrap();
+    assert!(!operator_entry.contains("tokio-rustls"));
 }

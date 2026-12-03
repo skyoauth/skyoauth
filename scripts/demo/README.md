@@ -140,7 +140,12 @@ first frame can come late, inside the lead-in, so it may hold less than
 `LEAD_IN_MS` of black: there is no minimum lead-in. The renderer runs
 ffmpeg's `blackdetect` on the raw recording once (any black frame counts; the
 player's own frames are never black) and starts the mp4 at the end of its
-one black interval: time 0 of the mp4 is t0. In the measurements below the VTT cues lined up to about one frame of
+one black interval: when the recording started before t0, time 0 of the mp4
+is t0. A recording that started at or after t0 holds none of the lead-in.
+The checks of the frames below fail a cut whose frame is not the player, or
+whose black follows a visible player. Not detected: a black start-up frame
+followed directly by the player, or a blank frame between the player and a
+blackout (when frame 0 is not the player either). In the measurements below the VTT cues lined up to about one frame of
 the 25 fps recording; that is what was measured, not a guarantee, and
 nothing in the render checks it to that precision.
 
@@ -156,11 +161,39 @@ estimate the cut comes depends on how long `newPage()` and the recording's
 first frame take, and that is unbounded under load: with 8 renders at once,
 `newPage()` returned 87 to 298 ms late and the video started from 177 ms
 before to 383 ms after it returned, and a two-sided check (an estimate taken
-after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. None
-is needed either: the cut is the first non-black frame after the lead-in,
-and the player shows nothing but black from its load until t0, so the cut
-cannot be early, unless the recording caught a black start-up frame and none
-of the lead-in; that case is not yet detected (follow-up PR). Every render logs `lead-in cut X s, page-clock estimate Y
+after `newPage()`, 200 ms either side) rejected 7 correct cuts of 24. No
+clock check is needed on that side: the cut is the first non-black frame
+after the lead-in, and the player shows nothing but black from its load
+until t0, so the cut cannot be early, unless the recording caught a black
+start-up frame and none of the lead-in. The picture catches that case when
+the frame at the cut is not the player: the renderer checks the frame at the
+cut (the frame the mp4 starts from) and fails unless it shows the player, a light title bar (rows 0-35,
+mean grey at least 150) over its dark grey terminal (rows 36-607, mean grey
+from 10 to 100; a real recording measured about 210 and 26). A 25 fps
+recording with one black frame and then a blank white page until the player
+appears at 0.640 s has one black interval, 0-0.040 s, inside the late bound;
+its frame at the 0.040 s cut is white, so the render fails with `does not
+show the player: the frame at the cut has no dark terminal`; a blank dark
+page fails on the title bar, and a light strip over black on the terminal's
+minimum (`no terminal background`). A black start-up frame followed directly
+by the player is not detected: its cut frame is the player.
+
+Frames before the black are checked too. The player is never shown before
+t0, so when the black interval starts after the recording's first frame,
+neither frame 0 (the start-up page or black in a recording that caught the
+lead-in) nor the frame one recording frame (40 ms) before the black may
+show the player. If one does, the interval is a blackout after t0 in a
+recording that caught none of the lead-in, its end is late, and the render
+fails with `the player was visible at the start of the recording` or `the
+player was visible before the black interval` (each `(a blackout, not the
+lead-in)`): for example the player from 0 to 0.16 s and black to 0.24 s,
+cut at 0.24 s, would show the second caption at 1.000 s for its 1.240 s
+cue. A blank or black start-up page before the lead-in (white to 0.20 s,
+black to 0.84 s) passes, and a lead-in from the first frame needs neither
+check. Not detected: a blank frame between the player and a blackout when
+frame 0 is not the player (white, the player, a white frame, then black).
+
+Every render logs `lead-in cut X s, page-clock estimate Y
 ms, delta D ms (late bound +80 ms)` (D is the cut less the estimate; it is
 usually negative, by about the start-up time). A cut past the bound is never
 used: the render fails with the estimate, the bound, the delta and the
@@ -188,7 +221,7 @@ bound. That is deliberate: a failed render is better than a misaligned
 video. Rerun it on a quieter runner; `DEMO_KEEP_RAW` keeps the recording
 for a look.
 
-A mis-cut is caught only once it is later than the start-up time plus 80 ms
+By the clock, a mis-cut is caught only once it is later than the start-up time plus 80 ms
 (measured start-up 69-503 ms under 8 concurrent renders); a cut a frame or
 two late is not caught by the bound. The quiet lead-in
 below is what keeps the cut on its frame, and the e2e test checks the
@@ -211,7 +244,13 @@ render; a copy that fails is reported on stderr and never replaces the
 render's own error, and a render that failed before the browser wrote a
 recording reports that nothing was kept. `demo.yml` sets it and, when a step fails, uploads the
 recordings as `demo-raw-recordings-N` (3 days). `render.e2e.test.mjs` checks that frame 0 is the player
-and that the caption bar changes at each cue boundary and not before;
+(title bar and terminal), runs the cut on clips generated with ffmpeg
+(`lavfi`, no browser) including the black-frame-then-white and blackout
+cases above,
+and checks that the caption bar changes at each cue boundary and not
+before: unchanged is a mean difference below 4 and changed one above 6,
+disjoint ranges (a keyframe pulse measures 1.4-2.4, a caption change
+8.9-11.8);
 `vtt.test.mjs` runs the player's own script on a virtual clock and checks
 that each caption appears exactly at its cue's start, and that each title
 card (below) clears the terminal and the caption bar for exactly its step.
@@ -273,8 +312,9 @@ journey:
 options) checks, for each directory:
 
 1. the names: the directory is named the lower case of the milestone id, which matches `^M[1-5][ab]?$`; the
-   manifest is at most 64 KiB and has exactly the keys `milestone` and
-   `journeys` (each once), a non-empty list of journey ids of that
+   manifest is at most 64 KiB (no more than 64 KiB and one byte is ever
+   read, even from a file that grows while it is read) and has exactly the
+   keys `milestone` and `journeys` (each once), a non-empty list of journey ids of that
    milestone (`M1a-...`), each once; each listed journey has its file,
    named `<lower-case journey id>.jsonl`; the directory holds nothing else.
    Every entry is checked with `lstat`: a symlink (the directory itself,
@@ -340,27 +380,79 @@ given:
   text, never normalized (a `..` is printed as given), and a whole path
   that matches a secret value is printed with the entry's place instead;
 - a path argument (of `check` or `check-milestone`) that matches a secret
-  rule or value is `<argument N>`;
+  rule or value is `<argument N>`; `checkMilestone()` called directly names
+  its directory the same way by default (`argumentLabel`, shared with the
+  CLI), in its problems and in the note that the joined checks were skipped;
+- a secret's label in a message (`the value of DEMO_PW`, `the value of
+  recovery.test-key.json keys[0].seed`: a `--secret-env` name, or a
+  `--secret-file` base name and JSON key path) that matches a secret rule or
+  any configured value, its own included, is `<secret N>` instead, N its
+  place among the configured secrets (the `--secret-env` ones first, then
+  each `--secret-file` in order). Two `--secret-env` names that print the
+  same (`A` followed by ESC, and `A<U+001B>`) keep both values, the later
+  one labelled `A<U+001B> #2`;
+- a usage error about the options never prints a value configured before
+  it: a `--secret-env` name or a `--secret-file` path that matches a secret
+  rule or such a value is `--secret-env #N` or `--secret-file #N` (N its
+  place among the options of that kind), and a key path in a
+  `--secret-file` error that matches one is `field #N` (N its place among
+  the file's secret fields); otherwise they are printed readable;
 - every other name printed (paths, `--secret-file` paths and labels,
   `--secret-env` names) has its control and bidirectional characters and
   line feeds escaped as `<U+001B>`, so a name cannot move the cursor,
   rewrite a line or fake another message.
 
 A manifest, a journey line or a `--secret-file` too deeply nested to read
-is reported as such (the last one as a usage error). At most 20 bad entries
-of `journeys`, 20 listed journeys with no file and 20 entries that are not
-listed (or, without a manifest, not a journey file) are reported one by
-one, then `... and N more`. With a bad manifest every
-`.jsonl` file of the directory is still checked alone, the joined checks
-are skipped (said on stderr), and the command goes on to the next
-directory. Exit 1 when anything failed, 2 on a usage error, including no
+is reported as such (the last one as a usage error).
+
+Four kinds of message are capped at 20 each, then one `... and N more`
+line:
+
+- bad entries of `journeys`;
+- listed journeys with no file;
+- listed journey files that are not regular files (a symlink, a directory,
+  anything else) or cannot be read (with `lstat`, or opened or read after
+  `lstat` saw a regular file);
+- every other bad directory entry, in one shared count: an entry that
+  cannot be `lstat`-ed, a symlink, a nested directory, any other
+  non-regular file, a regular file that is not listed (or, without a
+  manifest, is not `milestone.json` or a journey file name), and an
+  unlisted `.jsonl` file that `lstat` saw as a regular file but that then
+  cannot be read (so such a file takes two places: not listed, and not
+  readable). Its count line names unlisted entries when only they were left
+  out, else all of these kinds.
+
+`milestone.json`'s own entry message (a symlink, not a regular file) is
+never capped, and the listed journey files have their own cap, so both are
+named however many other entries are bad. The count lines come after the
+journey files are read, so the files that could not be read are counted.
+
+Not capped: the checks of each file alone. Every regular `.jsonl` file of
+the directory is read and checked alone: the listed ones, and also every
+unlisted one (and, with a bad or missing manifest, every one), even when
+its "not listed" message was left out by the cap; each such file's errors
+are all reported, at its file and line. The manifest's other problems and
+the errors of the joined passes are not capped either. With a bad manifest
+the joined checks are skipped (said on stderr), and the command goes on to
+the next directory. Exit 1 when anything failed, 2 on a usage error, including no
 directory at all, so a glob that matched nothing fails.
+
+Not limited: the total size of a milestone. Each journey file is checked
+alone first, but the joined pass serializes every journey of the milestone
+into one string before it validates it, so a very large milestone can
+exceed the longest string the runtime allows, or its memory, and abort the
+run (an uncaught error, not a reported problem), and the directories after
+it are then not checked. That is a failed run, not a leak (nothing is printed from the
+records). Incremental validation or a per-milestone cap is a follow-up
+(section 6.3 of the proposal).
 
 The directory is looked up as given: only trailing `/` and `/.` are
 removed (so `m1a/` and `m1a/.` still see a symlinked `m1a`), and a `..` is
 left to the file system, which resolves it after any link before it, as
 `ls` would. Its own name is the last segment, or for `.` and `..` the last
-segment of its real path (`check-milestone .` works inside it). Only the
+segment of its real path as the OS resolves it (`realpath(3)`, so
+`a/link/..` is the parent of the link's target, not `a`;
+`check-milestone .` works inside it). Only the
 directory itself and its entries are checked for links, not the
 directories above it, and only once: a directory replaced by a link after
 that check is not noticed (an accepted limit, section 6.3 of the proposal).
