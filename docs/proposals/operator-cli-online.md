@@ -157,13 +157,27 @@ to pass to `verify-challenge --replacement-identity`; the service stays
 the authority for it) and `result: ok; …; check it on the workstation with
 verify-challenge`. On any other outcome once `--out` was created, it is
 left empty: nothing is written to it, or, when its write or
-synchronization fails, what was written is truncated away; the message's
-last line is `--out was created and is left empty: remove it` (D1's
-precedent: the binary removes no file by path), or, when the truncation
-fails, that `--out` cannot be emptied and may hold part of the challenge:
-remove it. No other message says to remove `--out`: an `--out` that
-existed is never touched, and after a success whose output fails `--out`
-is complete.
+synchronization fails, what was written is truncated away; the message
+says `--out was created and is left empty: remove it` (D1's precedent:
+the binary removes no file by path), or, when the truncation fails, that
+`--out` cannot be emptied and may hold part of the challenge: remove it.
+That line is the message's last, except on exit 6, where `Nothing was
+changed by this command: it may be run again.` follows it. No other
+message says to remove `--out`: an `--out` that existed is never touched,
+and after a success whose output fails `--out` is complete.
+
+The empty `--out` holds only where the process ends by itself. Under a
+Unix file-size limit (`RLIMIT_FSIZE`, `ulimit -f`), a write to `--out`
+over the limit raises `SIGXFSZ`, whose default action ends the process
+before it can empty `--out`: the challenge was issued, `--out` is left
+partial or empty, and no message says so, with no exit code of its own
+(as for `sign`, [D1](operator-cli-artifacts.md)). The binary handles no
+signal; the exit 3 of a write over the limit holds where `SIGXFSZ`
+is ignored or blocked, since the write then fails with an error instead of a
+signal. The same signal can also come later, when a redirected summary
+reaches its size limit after `--out` was saved, so an unexplained signal
+does not show that `--out` is incomplete: keep an `--out` that existed,
+and verify a nonempty new `--out` (`verify-challenge`) before removing it.
 
 `LocalClient::issue_challenge` returns the parsed `Challenge`, not the
 reply's bytes, so the verbatim artifact needs a small library addition
@@ -218,7 +232,13 @@ So 5 is `Retry::ReconcileFirst` (or a commit that no channel could
 report) and 6 is "nothing happened or nothing could have been written",
 which makes a script's rule simple: 6 may be retried, 5 never without the
 reconcile, except after `issue-challenge`, which cannot be reconciled: its
-instruction after 5 is to issue again (Q5).
+instruction after 5 is to issue again (Q5). An `issue-challenge` that exits
+5 may still leave a complete challenge in `--out`: an issue that committed
+but whose output and error output both failed, which no message reports.
+So after 5, when `--out` is not empty, verify the file first
+(`verify-challenge`), and if a new issue is still needed, give it a fresh
+`--out` path: a repeat with the same `--out` fails (exit 3), since `--out`
+must be new.
 
 ## Unknown outcomes and reconciling
 
@@ -300,12 +320,21 @@ As D1 (proposed where D1 did not decide it):
   no value (`PathError` names the problem, never the path).
 - Success of a write whose output then fails: exit 3 as D1, and standard
   error says what succeeded, so the operator does not repeat a committed
-  write: `the restore committed, but its output cannot be written: run
-  status --reconcile restore`; `the challenge was issued, but --out cannot
-  be written: issue again` (then the line that says `--out` is left empty,
-  above). A write to standard error that then fails too makes such a write
-  exit 5, not 3: no message could say what it committed, so it must not be
-  repeated. A failed write to standard error never lowers a 5.
+  `bootstrap` or `restore`: `the restore committed, but its output cannot be written: run
+  status --reconcile restore`; for `issue-challenge`, whose own write to
+  `--out` fails after the issue, `the challenge was issued, but --out
+  cannot be written: issue again`, after the line that names the `--out`
+  error. That message ends with the line that says `--out` is left empty
+  or, when the truncation fails, that it cannot be emptied and may hold
+  part of the challenge (above). A write to standard error that then fails
+  too makes such a write exit 5, not 3: no message could say what it
+  committed (with exit 5, standard error may be unavailable, so none of
+  these lines may have been printed), so a `bootstrap` or `restore` of it
+  must not be repeated, but reconciled. An `issue-challenge` is not
+  reconciled: after its 5 the rule is to verify a nonempty `--out` first
+  and to issue again, to a fresh `--out`, when an empty `--out` or none
+  shows that nothing was saved (the scripting rule under the exit codes
+  above). A failed write to standard error never lowers a 5.
 
 ## Idempotence
 
@@ -385,6 +414,45 @@ them (the client is Unix), with the access-control-list residual of
   fixture above. A binary-level journey in `pg` needs the binary's path
   from the job, failing loudly when missing (conformance layout: never
   pass vacuously): a CI change, Q8.
+  **As implemented:** the binary journey is in
+  `tests/harness/local_client_round_trip.rs`, next to the library round
+  trip, on the same `LocalTransport` in a private directory. The binary's
+  absolute path comes from the variable `SKYOAUTH_OPERATOR_BIN`: the job
+  that runs the `pg` target builds the binary (`cargo build -p
+  skyoauth-operator --locked`) and sets it, and each test of the binary
+  fails, with a message that says how to set it, when it is unset, empty,
+  not an absolute path or names no file (no skip). The journey, each step a
+  run of the binary: `status --reconcile bootstrap` before the bootstrap
+  (`repeat_bootstrap`), the bootstrap (exit 0, the IDs it printed are the
+  service's), its repeat (exit 1, `conflict`, with the hint), the
+  reconcile with the same flags (`matches (enabled: yes)`, the library's
+  verdict of the same state), `issue-challenge --out` (exit 0; `--out` a
+  new file of mode 0600 equal to the reply line the service sent, as a
+  relay between the binary and the socket saw it), `verify-challenge` and
+  `sign` offline with a test seed file (the response the library would
+  make), `preview`, `restore` (`revoked_credential_ids_complete: yes`),
+  its repeat (exit 1, `not_restorable`, with the hint), `status
+  --reconcile restore --response` (`committed`, every revoked ID) and the
+  bootstrap's reconcile, then `does_not_match`. A second test restores
+  2001 revoked IDs: `restore` lists the first 1000 with
+  `revoked_credential_ids_complete: no`, and `status`, with the reconcile
+  and without, lists all 2001 over three pages. `verify-challenge`,
+  `sign` (its clock line included) and the writes are checked against
+  their whole expected output, and every `status` against its
+  `server_time`, the transport's clock. Each run goes through coreutils
+  `timeout` (120 s, then `SIGKILL` 10 s later), so a hung binary fails
+  the test. Every exit code is checked to be within 0 to 6 and every
+  output printable ASCII. What the outputs are checked not to hold, in
+  each run: the seed `sign` reads, the signature, an operator key's DER
+  and public key, `M`, `C` (`M` after its prefix) and the hashes of `C`
+  the service stored with the challenge (`request_digest`,
+  `challenge_hash`), each raw, in lowercase and uppercase hexadecimal
+  (whole and its first 8 bytes) and as the start of the `Debug` of its
+  bytes (decimal and hexadecimal), and the signature also in base64; the
+  recovery public keys raw and as `Debug`; and the paths of the sockets
+  and of the workstation's files. The recovery public keys in
+  hexadecimal are checked only outside `status` and `verify-challenge`,
+  which print them by design.
 - **Mutants** (by hand, each must turn a test red): a store failure after
   a write as 1; an unknown read as 5, or an unknown write as 6; not sent
   as 5; `--out` re-encoded from the parsed reply (a missing newline, say);
@@ -421,12 +489,17 @@ recommendation that was made with the question.
 8. **Tests:** the fake server with the fixture's real bytes in D2; the
    library journey with the approved `skyoauth-scenarios` dev-dependency
    (a separate PR); the binary journey in `pg` is a CI follow-up, the job
-   passing the binary's path and failing loudly when it is missing.
+   passing the binary's path and failing loudly when it is missing. As
+   implemented: the journey is in `tests/harness/local_client_round_trip.rs`
+   ("Testing plan", "The real service"); the binary's path reaches it as
+   `SKYOAUTH_OPERATOR_BIN`, which the job that runs the `pg` target sets
+   after building `-p skyoauth-operator --locked`, and its tests fail when
+   the variable is missing or names no file.
 
 Everything else in the proposal stands, including `--out` created new
 before the request is sent, and the output rules.
 
-Two amendments since the rulings, with the slice 2 implementation:
+Two lead-approved amendments during slice 2 review (not the user's rulings):
 
 - **Exit 5 also covers "committed, but no channel could say so":** a write
   that committed whose output and error output both cannot be written, or
@@ -438,6 +511,9 @@ Two amendments since the rulings, with the slice 2 implementation:
   bootstrap with the same flags`, as lead ruling (c) does for a
   `not_restorable` from `restore` and a `conflict` from `issue-challenge`
   (Unknown outcomes and reconciling).
+
+The lead accepted both on review of slice 2; neither is a ruling of the
+user.
 
 ## Not verified
 

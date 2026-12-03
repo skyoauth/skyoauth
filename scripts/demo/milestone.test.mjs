@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { MAX_CHAPTER_CHARS, MAX_MANIFEST_BYTES, MAX_RECORD_BYTES, MAX_REPORTED_ENTRIES, checkMilestone, joinJourneys, jsonErrorOffset, main, parseManifest, printableName, readNoFollow, scanJson, secretsFromFile, validateTranscript } from './transcript.mjs';
+import { MAX_CHAPTER_CHARS, MAX_MANIFEST_BYTES, MAX_RECORD_BYTES, MAX_REPORTED_ENTRIES, argumentLabel, checkMilestone, joinJourneys, jsonErrorOffset, main, parseManifest, printableName, readNoFollow, scanJson, secretsFromEnv, secretsFromFile, validateTranscript } from './transcript.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'transcript.mjs');
@@ -1011,5 +1011,432 @@ describe('printed names: astral code points and lone surrogates', () => {
     const r = cliRun(['check', join(TMP, `nope${String.fromCharCode(0xd800)}x.jsonl`)]);
     assert.equal(r.status, 1);
     assert.equal(r.stderr, `${join(TMP, `nope${String.fromCodePoint(0xfffd)}x.jsonl`)}: cannot read: ENOENT\n`);
+  });
+});
+
+describe('secret labels never print a configured value (round 4, P1)', () => {
+  const SEED = 'seed-value-0001';
+  const SECRET = 'hunter2-not-real-77';
+  // A --secret-file in a fresh directory, named `name`, holding `json`.
+  const keyFile = (name, json) => {
+    const dir = mkdtempSync(join(TMP, 'label-'));
+    const file = join(dir, name);
+    writeFileSync(file, JSON.stringify(json));
+    return file;
+  };
+  const leaked = (r, ...values) => values.filter((v) => (r.stdout + r.stderr).includes(v));
+
+  it('a --secret-file name that holds a --secret-env value is shown by its place, <secret N>', () => {
+    const file = keyFile(`${SECRET}.json`, { seed: SEED });
+    const t = join(dirname(file), 't.jsonl');
+    writeFileSync(t, transcript(['output', `x ${SEED}`], ['output', SEED.slice(0, 7)], ['output', SEED.slice(7)]));
+    const r = cliRun(['check', '--secret-env', 'S', '--secret-file', file, t], { env: { S: SECRET } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${t}:1: the value of <secret 2> appears in the record\n`), r.stderr);
+    assert.ok(r.stderr.includes(`${t}:3: the value of <secret 2> across the records on lines 2-3 (texts joined)\n`), r.stderr);
+    assert.deepEqual(leaked(r, SECRET), [], r.stderr);
+  });
+
+  it('a JSON key path that holds a --secret-env value is shown by its place', () => {
+    const PLAIN = 'hunter2_not_real_77';
+    const file = keyFile('keys.json', { [PLAIN]: { seed: SEED } });
+    const t = join(dirname(file), 't.jsonl');
+    writeFileSync(t, transcript(['output', `x ${SEED}`]));
+    const r = cliRun(['check', '--secret-env', 'S', '--secret-file', file, t], { env: { S: PLAIN } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${t}:1: the value of <secret 2> appears in the record\n`), r.stderr);
+    assert.deepEqual(leaked(r, PLAIN), [], r.stderr);
+  });
+
+  it('a label that holds its own value, a --secret-env name that is another value, and a label of a secret rule\'s shape', () => {
+    const own = keyFile(`${SEED}.json`, { seed: SEED });
+    assert.deepEqual(errorsOf(transcript(['output', SEED]), { secrets: secretsFromFile(own) }), [{ line: 1, message: 'the value of <secret 1> appears in the record' }]);
+    const env = new Map([['ABCDEFGHIJ', 'zzzzzzzz-value-1'], ['OTHER', 'ABCDEFGHIJ']]);
+    assert.deepEqual(errorsOf(transcript(['output', 'zzzzzzzz-value-1']), { secrets: env }), [{ line: 1, message: 'the value of <secret 1> appears in the record' }]);
+    const shaped = keyFile(`${JWT}.json`, { seed: SEED });
+    assert.deepEqual(errorsOf(transcript(['output', SEED]), { secrets: secretsFromFile(shaped) }), [{ line: 1, message: 'the value of <secret 1> appears in the record' }]);
+    // A label that matches nothing is printed as before.
+    assert.deepEqual(errorsOf(transcript(['output', SEED]), { secrets: secretsFromFile(keyFile('plain.json', { seed: SEED })) }), [{ line: 1, message: 'the value of plain.json seed appears in the record' }]);
+  });
+
+  it('in check-milestone: a chapter title and a window across a journey boundary name the value by its place', () => {
+    const file = keyFile(`${SECRET}.json`, { seed: SEED });
+    const dir = milestone({ 'm1a-1.jsonl': journey('M1a-1: SAMPLE', ['output', SEED.slice(0, 7)]), 'm1a-2.jsonl': journey(`M1a-2: SAMPLE ${SEED}`, ['output', SEED.slice(7)]) });
+    const r = cliRun(['check-milestone', '--secret-env', 'S', '--secret-file', file, dir], { env: { S: SECRET } });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${dir}/m1a-2.jsonl:1: the value of <secret 2> appears in the record\n`), r.stderr);
+    assert.ok(r.stderr.includes(`${dir}/m1a-2.jsonl:2: the value of <secret 2> across the records on m1a-1.jsonl:2 - m1a-2.jsonl:2 (chapters removed)\n`), r.stderr);
+    assert.deepEqual(leaked(r, SECRET), [], r.stderr);
+  });
+});
+
+describe('checkMilestone names its directory as the CLI does (round 4, P1)', () => {
+  const SECRET = 'dir-secret-424242';
+
+  it('by default: a directory that matches a secret value is <argument 1>, in problems and notes', () => {
+    const secrets = new Map([['S', SECRET]]);
+    const missing = checkMilestone(join(TMP, `missing-${SECRET}`), { secrets });
+    assert.deepEqual(missing.problems, [{ path: '<argument 1>', line: null, message: 'cannot read: ENOENT' }]);
+    const root = join(TMP, `root-${SECRET}`);
+    mkdirSync(root);
+    cpSync(SAMPLE_M1A, join(root, 'm1a'), { recursive: true });
+    writeFileSync(join(root, 'm1a', 'milestone.json'), '{}');
+    writeFileSync(join(root, 'm1a', 'm1a-2.jsonl'), journey('M1a-2: SAMPLE', ['output', 'Bearer abc123']));
+    const r = checkMilestone(join(root, 'm1a'), { secrets });
+    assert.deepEqual(r.notes, ['<argument 1>: the joined checks were not run: the manifest is missing or bad']);
+    assert.ok(r.problems.some((p) => p.path === '<argument 1>/m1a-2.jsonl' && p.line === 2), JSON.stringify(r.problems));
+    assert.ok(!JSON.stringify(r).includes(SECRET), JSON.stringify(r));
+    // `argument` is its 0-based place among the CLI's paths.
+    assert.equal(checkMilestone(join(TMP, `missing-${SECRET}`), { secrets, argument: 2 }).problems[0].path, '<argument 3>');
+  });
+
+  it('the CLI and the API share one formatter, argumentLabel', () => {
+    const secrets = new Map([['S', SECRET]]);
+    assert.equal(argumentLabel(`x/${SECRET}`, 1, secrets), '<argument 2>');
+    assert.equal(argumentLabel(`x/${JWT}`, 0), '<argument 1>');
+    assert.equal(argumentLabel(`x${ESC}y`, 0, secrets), 'x<U+001B>y');
+    // Without a secret: printableName, as before.
+    assert.deepEqual(checkMilestone(join(TMP, `missing${ESC}`)).problems[0].path, printableName(join(TMP, `missing${ESC}`)));
+  });
+});
+
+describe('the directory name follows the OS through a link (round 4, P2)', () => {
+  it('`a/link/..` where link points into m1a: the name is m1a, as realpath(3) resolves it', () => {
+    const root = join(TMP, 'dotdot-native');
+    mkdirSync(join(root, 'real'), { recursive: true });
+    mkdirSync(join(root, 'a'));
+    cpSync(SAMPLE_M1A, join(root, 'real', 'm1a'), { recursive: true });
+    mkdirSync(join(root, 'real', 'm1a', 'zz'));
+    symlinkSync(join(root, 'real', 'm1a', 'zz'), join(root, 'a', 'link'));
+    const r = cliRun(['check-milestone', 'a/link/..'], { cwd: root });
+    assert.equal(r.status, 1);
+    // Only the nested directory: the name check passed (the lexical
+    // reading, `a`, would fail it).
+    assert.equal(r.stderr, 'a/link/../<entry 4>: a nested directory: a milestone directory holds only milestone.json and its journey files\n');
+    // The API, with an absolute path built as text (path.join would
+    // collapse the `..` itself).
+    assert.deepEqual(problemsOf(`${root}/a/link/..`), ['<entry 4>: a nested directory: a milestone directory holds only milestone.json and its journey files']);
+  });
+});
+
+describe('the manifest is read up to its cap only (round 4, P3a)', () => {
+  it('a manifest that grows after the size check is refused as too large, without reading it whole', () => {
+    const dir = mkdtempSync(join(TMP, 'grow-'));
+    const file = join(dir, 'milestone.json');
+    writeFileSync(file, '{}');
+    // 3 GiB after the fstat: readFileSync(fd) would try to read it whole.
+    const grow = () => truncateSync(file, 3 * 2 ** 30);
+    assert.throws(() => readNoFollow(file, MAX_MANIFEST_BYTES, { beforeRead: grow }), (e) => e.code === 'too large');
+    // One byte over the cap after the fstat.
+    writeFileSync(file, '{}');
+    assert.throws(() => readNoFollow(file, 10, { beforeRead: () => writeFileSync(file, 'x'.repeat(11)) }), (e) => e.code === 'too large');
+    writeFileSync(file, '{}');
+    assert.equal(readNoFollow(file, 10, { beforeRead: () => writeFileSync(file, 'x'.repeat(10)) }).toString(), 'x'.repeat(10));
+  });
+});
+
+describe('symlinks and nested directories count toward the entry cap (round 4, P3a)', () => {
+  const NESTED = ': a nested directory: a milestone directory holds only milestone.json and its journey files';
+  const SYM = ': a symlink: a milestone directory holds only regular files, and symlinks are not followed';
+  const UNLISTED = ': not listed in milestone.json: a milestone directory holds only its manifest and the files of the journeys it lists';
+
+  it(`reports at most ${MAX_REPORTED_ENTRIES} nested directories, then how many more`, () => {
+    const dir = milestone();
+    for (let i = 0; i < MAX_REPORTED_ENTRIES + 5; i++) mkdirSync(join(dir, `d${String(i).padStart(2, '0')}`));
+    const p = problemsOf(dir);
+    assert.equal(p.filter((x) => x.endsWith(NESTED)).length, MAX_REPORTED_ENTRIES);
+    assert.equal(p.at(-1), `${dir}: ... and 5 more entries that cannot be read, are symlinks, nested directories or not regular files, or are not allowed in a milestone directory`);
+    assert.equal(p.length, MAX_REPORTED_ENTRIES + 1);
+  });
+
+  it('symlinks and unlisted files share one budget; the count names unlisted entries when only they are left out', () => {
+    const dir = milestone();
+    for (let i = 0; i < 15; i++) symlinkSync(join(SAMPLE_M1A, 'm1a-1.jsonl'), join(dir, `l${String(i).padStart(2, '0')}`));
+    for (let i = 0; i < 10; i++) writeFileSync(join(dir, `x${String(i).padStart(2, '0')}.txt`), 'x');
+    const p = problemsOf(dir);
+    assert.equal(p.filter((x) => x.endsWith(SYM)).length, 15);
+    assert.equal(p.filter((x) => x.endsWith(UNLISTED)).length, 5);
+    assert.equal(p.at(-1), `${dir}: ... and 5 more entries not listed in milestone.json`);
+    assert.equal(p.length, MAX_REPORTED_ENTRIES + 1);
+    // More symlinks than the cap, and unlisted files: the generic count.
+    const many = milestone();
+    for (let i = 0; i < MAX_REPORTED_ENTRIES + 2; i++) symlinkSync(join(SAMPLE_M1A, 'm1a-1.jsonl'), join(many, `l${String(i).padStart(2, '0')}`));
+    for (let i = 0; i < 3; i++) writeFileSync(join(many, `x${i}.txt`), 'x');
+    const q = problemsOf(many);
+    assert.equal(q.filter((x) => x.endsWith(SYM)).length, MAX_REPORTED_ENTRIES);
+    assert.equal(q.filter((x) => x.endsWith(UNLISTED)).length, 0);
+    assert.equal(q.at(-1), `${many}: ... and 5 more entries that cannot be read, are symlinks, nested directories or not regular files, or are not allowed in a milestone directory`);
+  });
+});
+
+describe('two --secret-env names that print the same keep both values (round 4b, item 1)', () => {
+  // `A` + ESC prints as A<U+001B>, the same as the literal name `A<U+001B>`.
+  const NAMES = [`A${ESC}`, 'A<U+001B>'];
+  const ENV = { [NAMES[0]]: 'first-env-value-1', [NAMES[1]]: 'second-env-value-2' };
+
+  it('secretsFromEnv keeps both, the later under `#2`', () => {
+    const secrets = secretsFromEnv(NAMES, ENV);
+    assert.deepEqual([...secrets], [['A<U+001B>', 'first-env-value-1'], ['A<U+001B> #2', 'second-env-value-2']]);
+    // The same name twice is one secret.
+    assert.equal(secretsFromEnv([NAMES[0], NAMES[0]], ENV).size, 1);
+  });
+
+  it('both values stay protected, through the CLI', () => {
+    const dir = mkdtempSync(join(TMP, 'env-collide-'));
+    for (const [i, v] of Object.values(ENV).entries()) {
+      const t = join(dir, `t${i}.jsonl`);
+      writeFileSync(t, transcript(['output', `x ${v}`]));
+      const err = [];
+      assert.equal(main(['check', '--secret-env', NAMES[0], '--secret-env', NAMES[1], t], { env: ENV, out: () => {}, error: (s) => err.push(s) }), 1, v);
+      assert.ok(err.some((e) => e.includes('appears in the record')), `${v}: ${err}`);
+    }
+  });
+});
+
+describe('configuration errors never print a configured value (round 4b, item 2)', () => {
+  const SECRET = 'hunter2-not-real-77';
+  const usage = (args, env) => {
+    const err = [];
+    const status = main(args, { env, out: () => {}, error: (s) => err.push(s) });
+    return { status, stderr: err.join('\n') };
+  };
+  const dirOf = () => mkdtempSync(join(TMP, 'cfg-'));
+
+  it('a --secret-file path that holds a --secret-env value is `--secret-file #N`, for every error', () => {
+    const dir = dirOf();
+    const named = (body) => {
+      const f = join(dir, `${SECRET}-${Math.random().toString(36).slice(2)}.json`);
+      if (body !== null) writeFileSync(f, body);
+      return f;
+    };
+    const cases = [
+      [null, 'cannot read: ENOENT'],
+      ['{"seed": x}', 'not JSON at character 10'],
+      [`{"x":${'['.repeat(20000)}}`, 'too deeply nested to read'],
+      ['{"other":"abcdefghij"}', 'no string under a key named seed, private_key, secret, password'],
+      ['{"seed":"short"}', 'seed is shorter than 8 characters'],
+    ];
+    for (const [body, message] of cases) {
+      const r = usage(['check', '--secret-env', 'S', '--secret-file', join(HERE, '..', '..', 'tests', 'conformance', 'fixtures', '_recovery', 'recovery.test-key.json'), '--secret-file', named(body), SAMPLE], { S: SECRET });
+      assert.equal(r.status, 2, r.stderr);
+      assert.ok(r.stderr.startsWith(`transcript: --secret-file #2: ${message}\n`), r.stderr);
+      assert.ok(!r.stderr.includes(SECRET), r.stderr);
+    }
+    // A path that matches nothing keeps its readable name.
+    const plain = join(dir, 'plain-missing.json');
+    assert.ok(usage(['check', '--secret-file', plain, SAMPLE], {}).stderr.startsWith(`transcript: --secret-file ${plain}: cannot read: ENOENT\n`));
+  });
+
+  it('a path that holds the value of an earlier --secret-file, or of its own file, is `#N` too', () => {
+    const dir = dirOf();
+    const first = join(dir, 'first.json');
+    writeFileSync(first, JSON.stringify({ seed: 'earlier-seed-1234' }));
+    const r = usage(['check', '--secret-file', first, '--secret-file', join(dir, 'earlier-seed-1234.json'), SAMPLE], {});
+    assert.ok(r.stderr.startsWith('transcript: --secret-file #2: cannot read: ENOENT\n'), r.stderr);
+    assert.ok(!r.stderr.includes('earlier-seed-1234'), r.stderr);
+    const own = join(dir, 'own-seed-value-77.json');
+    writeFileSync(own, JSON.stringify({ seed: 'own-seed-value-77', more: { password: 'short' } }));
+    const o = usage(['check', '--secret-file', own, SAMPLE], {});
+    assert.ok(o.stderr.startsWith('transcript: --secret-file #1: more.password is shorter than 8 characters\n'), o.stderr);
+    assert.ok(!o.stderr.includes('own-seed-value-77'), o.stderr);
+  });
+
+  it('a key path that holds a configured value is `field #N`', () => {
+    const PLAIN = 'hunter2_not_real_77';
+    const dir = dirOf();
+    const file = join(dir, 'keys.json');
+    writeFileSync(file, JSON.stringify({ a: { seed: 'long-enough-1' }, [PLAIN]: { seed: 'short' } }));
+    const r = usage(['check', '--secret-env', 'S', '--secret-file', file, SAMPLE], { S: PLAIN });
+    assert.ok(r.stderr.startsWith(`transcript: --secret-file ${file}: field #2 is shorter than 8 characters\n`), r.stderr);
+    assert.ok(!r.stderr.includes(PLAIN), r.stderr);
+    // The same field, without the env value: its key path.
+    assert.ok(usage(['check', '--secret-file', file, SAMPLE], {}).stderr.startsWith(`transcript: --secret-file ${file}: ${PLAIN}.seed is shorter than 8 characters\n`));
+    // secretsFromFile called directly takes the values already configured.
+    assert.throws(() => secretsFromFile(file, { known: new Map([['S', PLAIN]]), index: 4 }), (e) => e.message === `--secret-file ${file}: field #2 is shorter than 8 characters`);
+  });
+
+  it('a --secret-env name that holds an earlier --secret-env value is `--secret-env #N`', () => {
+    const r = usage(['check', '--secret-env', 'A', '--secret-env', 'ABCDEFGHIJKL', SAMPLE], { A: 'ABCDEFGHIJKL' });
+    assert.equal(r.status, 2);
+    assert.ok(r.stderr.startsWith('transcript: --secret-env #2: the variable is unset or empty\n'), r.stderr);
+    assert.ok(!r.stderr.includes('ABCDEFGHIJKL'), r.stderr);
+    const s = usage(['check', '--secret-env', 'A', '--secret-env', 'ABCDEFGHIJKL', SAMPLE], { A: 'ABCDEFGHIJKL', ABCDEFGHIJKL: 'short' });
+    assert.ok(s.stderr.startsWith(`transcript: --secret-env #2: the value is shorter than 8 characters and would match ordinary text\n`), s.stderr);
+  });
+});
+
+describe('unreadable journey files count toward a cap (round 4b, item 3; round 4c, item 2)', () => {
+  const READ = ': cannot read: ELOOP';
+  const GENERIC = 'more entries that cannot be read, are symlinks, nested directories or not regular files, or are not allowed in a milestone directory';
+  const ids = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `M1a-${from + i}`);
+  // Turns the files of `list` into symlinks: given as `beforeReads`, after
+  // the entry scan, so lstat saw regular files and the read fails.
+  const swapper = (dir, list) => () => {
+    for (const id of list) {
+      const f = join(dir, `${id.toLowerCase()}.jsonl`);
+      unlinkSync(f);
+      symlinkSync(join(SAMPLE_M1A, 'm1a-1.jsonl'), f);
+    }
+  };
+  const journeys = (list) => Object.fromEntries(list.map((id) => [`${id.toLowerCase()}.jsonl`, journey(`${id}: SAMPLE`, ['caption', 'SAMPLE'])]));
+
+  it(`listed journey files that cannot be read: at most ${MAX_REPORTED_ENTRIES} named, then how many more, after the reads`, () => {
+    const list = ids(1, 25);
+    const dir = milestone({ 'milestone.json': JSON.stringify({ milestone: 'M1a', journeys: list }), ...journeys(list) });
+    const p = problemsOf(dir, { beforeReads: swapper(dir, list) });
+    assert.equal(p.filter((x) => x.endsWith(READ)).length, MAX_REPORTED_ENTRIES);
+    assert.equal(p.at(-1), `${dir}: ... and 5 more listed journey files that are not regular files or cannot be read`);
+    assert.equal(p.length, MAX_REPORTED_ENTRIES + 1);
+  });
+
+  it('other journey files that cannot be read share the entry budget with nested directories', () => {
+    // No manifest: every journey file name is read alone, none is listed.
+    const list = ids(3, 12);
+    const dir = milestone({ 'milestone.json': null, ...journeys(list) });
+    for (let i = 0; i < 15; i++) mkdirSync(join(dir, `d${String(i).padStart(2, '0')}`));
+    const p = problemsOf(dir, { beforeReads: swapper(dir, list) });
+    assert.equal(p.filter((x) => x.endsWith(': a nested directory: a milestone directory holds only milestone.json and its journey files')).length, 15);
+    assert.equal(p.filter((x) => x.endsWith(READ)).length, 5);
+    assert.equal(p.at(-1), `${dir}: ... and 5 ${GENERIC}`);
+  });
+});
+
+describe('a printable label is compared with the values as printed too (round 4c, item 1)', () => {
+  const SEED = 'seed-value-0004';
+  const run = (args, env) => {
+    const err = [];
+    const status = main(args, { env, out: () => {}, error: (s) => err.push(s) });
+    return { status, stderr: err.join('\n') };
+  };
+
+  it('a --secret-file base name holding a value with a TAB is <secret N>', () => {
+    const VALUE = 'tab\tsecret-77';
+    const dir = mkdtempSync(join(TMP, 'tab-'));
+    const file = join(dir, `${VALUE}.json`);
+    writeFileSync(file, JSON.stringify({ seed: SEED }));
+    const t = join(dir, 't.jsonl');
+    writeFileSync(t, transcript(['output', `x ${SEED}`]));
+    const r = run(['check', '--secret-env', 'S', '--secret-file', file, t], { S: VALUE });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${t}:1: the value of <secret 2> appears in the record`), r.stderr);
+    assert.ok(!r.stderr.includes(printableName(VALUE)) && !r.stderr.includes(VALUE), r.stderr);
+  });
+
+  it('a --secret-env name holding a value with an ESC is <secret N>', () => {
+    const NAME = `esc${ESC}name-value`;
+    const dir = mkdtempSync(join(TMP, 'esc-'));
+    const t = join(dir, 't.jsonl');
+    writeFileSync(t, transcript(['output', 'x zzzzzzzz-value-1']));
+    const r = run(['check', '--secret-env', 'OTHER', '--secret-env', NAME, t], { OTHER: NAME, [NAME]: 'zzzzzzzz-value-1' });
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${t}:1: the value of <secret 2> appears in the record`), r.stderr);
+    assert.ok(!r.stderr.includes(printableName(NAME)), r.stderr);
+  });
+
+  it('a path or name whose printed form holds a value is shown by its place (argument, --secret-file, --secret-env)', () => {
+    const LITERAL = '<U+0009>abcdefgh';
+    const secrets = new Map([['S', LITERAL]]);
+    // Raw, the path holds a TAB; printed, it holds the value.
+    assert.equal(argumentLabel('x\tabcdefgh', 0, secrets), '<argument 1>');
+    const missing = run(['check', '--secret-env', 'S', '--secret-file', join(TMP, 'x\tabcdefgh.json'), SAMPLE], { S: LITERAL });
+    assert.ok(missing.stderr.startsWith('transcript: --secret-file #1: cannot read: ENOENT\n'), missing.stderr);
+    const env = run(['check', '--secret-env', 'S', '--secret-env', 'y\tabcdefgh', SAMPLE], { S: LITERAL });
+    assert.ok(env.stderr.startsWith('transcript: --secret-env #2: the variable is unset or empty\n'), env.stderr);
+    for (const r of [missing, env]) assert.ok(!r.stderr.includes(LITERAL), r.stderr);
+  });
+});
+
+describe('the manifest and the listed journey files are always named (round 4c, item 2)', () => {
+  const SYM = ': a symlink: a milestone directory holds only regular files, and symlinks are not followed';
+  // `n` nested directories named a00, a01, ...: they sort before every
+  // journey file and milestone.json.
+  const early = (dir, n) => {
+    for (let i = 0; i < n; i++) mkdirSync(join(dir, `a${String(i).padStart(2, '0')}`));
+  };
+
+  it('a symlinked milestone.json after 25 bad entries', () => {
+    const dir = milestone();
+    early(dir, 25);
+    unlinkSync(join(dir, 'milestone.json'));
+    symlinkSync(join(SAMPLE_M1A, 'milestone.json'), join(dir, 'milestone.json'));
+    const p = problemsOf(dir);
+    assert.ok(p.includes(`milestone.json${SYM}`), p.join('\n'));
+  });
+
+  it('a symlinked listed journey file after 25 bad entries', () => {
+    const dir = milestone();
+    early(dir, 25);
+    unlinkSync(join(dir, 'm1a-2.jsonl'));
+    symlinkSync(join(SAMPLE_M1A, 'm1a-2.jsonl'), join(dir, 'm1a-2.jsonl'));
+    const p = problemsOf(dir);
+    assert.ok(p.includes(`m1a-2.jsonl${SYM}`), p.join('\n'));
+    assert.equal(p.filter((x) => x.endsWith(': a nested directory: a milestone directory holds only milestone.json and its journey files')).length, MAX_REPORTED_ENTRIES);
+  });
+
+  it(`listed journey files have their own cap of ${MAX_REPORTED_ENTRIES}, and leave the entry budget to the others`, () => {
+    const list = Array.from({ length: 25 }, (_, i) => `M1a-${i + 1}`);
+    const dir = milestone({ 'milestone.json': JSON.stringify({ milestone: 'M1a', journeys: list }) });
+    for (const id of list) {
+      rmSync(join(dir, `${id.toLowerCase()}.jsonl`), { force: true });
+      symlinkSync(join(SAMPLE_M1A, 'm1a-1.jsonl'), join(dir, `${id.toLowerCase()}.jsonl`));
+    }
+    for (let i = 0; i < 3; i++) writeFileSync(join(dir, `x${i}.txt`), 'x');
+    const p = problemsOf(dir);
+    assert.equal(p.filter((x) => x.endsWith(SYM)).length, MAX_REPORTED_ENTRIES);
+    assert.equal(p.filter((x) => x.endsWith(': not listed in milestone.json: a milestone directory holds only its manifest and the files of the journeys it lists')).length, 3);
+    assert.equal(p.at(-1), `${dir}: ... and 5 more listed journey files that are not regular files or cannot be read`);
+  });
+});
+
+describe('what the entry cap covers, and what it does not (round 4c, item 3)', () => {
+  it('an unlisted .jsonl file counts once toward the cap, but is still checked alone, and its errors are all reported', () => {
+    const extra = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`x${String(i).padStart(2, '0')}.jsonl`, transcript(['caption', 'x'])]));
+    const dir = milestone(extra);
+    const r = checkMilestone(dir);
+    const p = problemsOf(dir);
+    // 20 "not listed" messages, then the count.
+    assert.equal(p.filter((x) => /^<entry \d+>: not listed in milestone\.json/.test(x)).length, MAX_REPORTED_ENTRIES);
+    assert.equal(p.at(-1), `${dir}: ... and 5 more entries not listed in milestone.json`);
+    // Each of the 25 is still read and checked alone: its errors are not
+    // in the cap.
+    assert.equal(p.filter((x) => /^<entry \d+>:1: a journey file of a milestone opens with its chapter, at step 0$/.test(x)).length, 25);
+    assert.equal(r.files, 27);
+  });
+
+  it('an unlisted .jsonl file that lstat saw as regular but cannot be read takes two places: not listed, and not readable', () => {
+    const dir = milestone({ 'x.jsonl': transcript(['caption', 'x']) });
+    const swap = () => {
+      unlinkSync(join(dir, 'x.jsonl'));
+      symlinkSync(join(SAMPLE_M1A, 'm1a-1.jsonl'), join(dir, 'x.jsonl'));
+    };
+    assert.deepEqual(problemsOf(dir, { beforeReads: swap }), [
+      '<entry 4>: not listed in milestone.json: a milestone directory holds only its manifest and the files of the journeys it lists',
+      '<entry 4>: cannot read: ELOOP',
+    ]);
+  });
+});
+
+describe('every kind of bad entry shares the budget (round 4c, item 5)', () => {
+  const GENERIC = 'more entries that cannot be read, are symlinks, nested directories or not regular files, or are not allowed in a milestone directory';
+  const fifoProbe = join(TMP, 'fifo-probe');
+  const canFifo = spawnSync('mkfifo', [fifoProbe]).status === 0;
+
+  it(`FIFOs: at most ${MAX_REPORTED_ENTRIES} "not a regular file", then how many more`, { skip: canFifo ? false : 'mkfifo is unavailable here' }, () => {
+    const dir = milestone();
+    for (let i = 0; i < 20; i++) assert.equal(spawnSync('mkfifo', [join(dir, `f${String(i).padStart(2, '0')}`)]).status, 0);
+    for (let i = 0; i < 5; i++) mkdirSync(join(dir, `n${i}`));
+    const p = problemsOf(dir);
+    assert.equal(p.filter((x) => x.endsWith(': not a regular file')).length, MAX_REPORTED_ENTRIES);
+    assert.equal(p.at(-1), `${dir}: ... and 5 ${GENERIC}`);
+  });
+
+  it('entries that cannot be lstat-ed (removed after the listing)', () => {
+    const dir = milestone();
+    const gone = Array.from({ length: 25 }, (_, i) => `x${String(i).padStart(2, '0')}.txt`);
+    for (const n of gone) writeFileSync(join(dir, n), 'x');
+    const p = problemsOf(dir, { afterList: () => gone.forEach((n) => unlinkSync(join(dir, n))) });
+    assert.equal(p.filter((x) => x.endsWith(': cannot read: ENOENT')).length, MAX_REPORTED_ENTRIES);
+    assert.equal(p.at(-1), `${dir}: ... and 5 ${GENERIC}`);
+    assert.equal(p.length, MAX_REPORTED_ENTRIES + 1);
   });
 });

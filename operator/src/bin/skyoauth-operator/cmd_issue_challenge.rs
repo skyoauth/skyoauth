@@ -17,15 +17,20 @@
 //!
 //! On any other outcome once `--out` was created, `--out` is left empty
 //! (nothing is written to it, or what was written is truncated away when
-//! its write or synchronization fails), and the message's last line says
-//! to remove it: the binary removes no file by path. When it cannot be
-//! emptied, that line says it may hold part of the challenge. No other
-//! message says to remove `--out`: not one of an `--out` that existed,
-//! which nothing touched, nor the one of a success whose output failed,
-//! after which `--out` is complete. An issue of unknown outcome (exit 5)
-//! cannot be reconciled: issue again (lead ruling Q5). A write to `--out`
-//! that fails after the issue is exit 3, or 5 when its message cannot be
-//! written either ([`Failure::IoAfterCommit`]).
+//! its write or synchronization fails), and the failure's message ends
+//! with the line that says to remove it: the binary removes no file by
+//! path. On exit 6, `main` prints the line that the command may be run
+//! again after it. When it cannot be emptied, that line says it may hold
+//! part of the challenge. A kill by `SIGXFSZ` under a file-size limit
+//! (see [`out_file`]) ends the process before it can empty `--out`. No
+//! other message says to remove `--out`: not one of an `--out` that
+//! existed, which nothing touched, nor the one of a success whose output
+//! failed, after which `--out` is complete. An issue of unknown outcome
+//! (exit 5) cannot be reconciled: issue again (lead ruling Q5). A write to
+//! `--out` that fails after the issue is exit 3, or 5 when its message
+//! cannot be written either ([`Failure::IoAfterCommit`]). A success whose
+//! output and error output both fail is exit 5 too, with `--out` complete:
+//! the help says to check it before issuing again, to a new `--out`.
 //!
 //! [`LocalClient::issue_challenge_verbatim`]: skyoauth_operator::local::LocalClient::issue_challenge_verbatim
 
