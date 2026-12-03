@@ -1,13 +1,13 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b and 3 of
-the rollout (section 6) are implemented; PRs 4 and 5 are not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b, 3 and
+5 of the rollout (section 6) are implemented; PR 4 is not.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
-differs from the plan, is under "PR 1 as implemented", "PR 2b as built"
-and "PR 3 as implemented" in section 6. Each choice is labelled
+differs from the plan, is under "PR 1 as implemented", "PR 2b as built",
+"PR 3 as implemented" and "PR 5 as implemented" in section 6. Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -152,6 +152,10 @@ ruled them together, as recommended (2026-11-27, relayed by the lead).
   Lead pick: T10.1's "documented as still read" covers the two-URL case in
   the root README. Ruled by the user, 2026-11-27, as recommended (it amends
   T10.1's accepted behaviour): refuse `PGHOSTADDR` when both URLs are set.
+  `migrate` refuses it (PR 1). The server does not (PR 5, after review):
+  it reads only the runtime URL, so in the server's process one
+  `PGHOSTADDR` can redirect only that connection, and the refusal would
+  protect nothing.
 - **R5 (lead pick): same-role detection is by privilege, not by URL.** Two
   URLs can name different login roles that share ownership through
   membership, and one role can be reached through two URLs, so comparing
@@ -225,8 +229,9 @@ ruled them together, as recommended (2026-11-27, relayed by the lead).
     R2 step 4, and commits only when it passes; see "PR 3 as
     implemented" for what it adds to this text.
 
-  The checks land as a library function now and are wired by the first
-  slice that gives `serve()` a pool.
+  The checks land as a library function (PR 3) and are wired by the
+  first slice that gives `serve()` a pool (PR 5; see "PR 5 as
+  implemented").
 
 ## 4. Runtime-role privileges
 
@@ -529,9 +534,9 @@ root and migrations READMEs; the test session owns `service/tests/*`,
      Tracked from the review of PR 2a: R13, `apply_runtime_privileges`
      setting `skyoauth.runtime_role` for the session instead of the
      transaction, passes PR 2a's tests.
-  5. **coding, in the slice that gives `serve()` a pool:** the server reads
-     the runtime URL and runs R8 before binding. The R7 WARN is already
-     wired in PR 1.
+  5. **coding (implemented; see "PR 5 as implemented"), in the slice that
+     gives `serve()` a pool:** the server reads the runtime URL and runs R8
+     before binding. The R7 WARN is already wired in PR 1.
 
 **PR 1 as implemented.** The grants file is
 `service/src/persistence/runtime_privileges.sql`, embedded by
@@ -563,7 +568,7 @@ runtime role (`OwnsDatabase`); `CREATE` on the schema held through
 `PUBLIC` or a stale grant (`CreateOnSchema`, naming `PUBLIC` or the
 grantee); and membership in `pg_execute_server_program` or
 `pg_write_server_files` (`ServerRole`). R3's ruled list is unchanged. The
-server start check (PR 5) is not wired yet.
+server start check is wired by PR 5 (see "PR 5 as implemented").
 The tests of PR 2 that need a runtime role are not part of it; it adds the
 completeness test (an ignored database unit test that needs only
 `CREATEDB`), the config unit tests, and the `cli.rs` and `redaction.rs`
@@ -773,6 +778,124 @@ Residual risks, and conditions for PR 5:
   a role per database, or a harness that runs the role check only where
   the role is used alone.
 
+**PR 5 as implemented.** `serve()` (`service/src/main.rs`) installs its
+signal handlers first (SIGTERM and SIGINT, both registered before
+anything else runs), logs the R7 WARN, reads `DatabaseConfig::from_env()`
+(`SKYOAUTH_DATABASE_URL`, purpose `runtime`, R4's errors, `Debug` and
+strict TLS) and opens the runtime pool with `persistence::open_runtime`
+(`service/src/persistence/start_checks.rs`), a constructor of its own:
+`persistence::connect`, which `migrate` uses, is unchanged. It then runs
+`RuntimePool::check`: on one connection of the pool, in one transaction
+that is rolled back (the role check's own transaction becomes a savepoint
+in it, so a pooler in transaction mode cannot split the checks across
+server connections), `check_schema`, then `check_role` with
+`RoleSubject::CurrentUser`. It returns a `StartReport`: the checked
+schema (`current_schema()`, quoted as an identifier where needed, for
+display) and the role check's `notices`. The server logs each notice as
+a WARN line and the schema in its `start checks passed` line, then binds,
+serves with the pool open (the app takes no state yet) and closes the
+pool after the graceful shutdown. A missing or invalid runtime URL, a
+failed connection (`cannot connect to the database of
+SKYOAUTH_DATABASE_URL: …`) and either check's refusal are errors: `serve`
+returns `Err`, `main` logs it (`the server refuses to start: …` for the
+connection and the checks, with the checks' messages, which carry
+identifiers only, and for a check the schema it checked, since a
+`search_path` that selects another schema than `migrate` ran on is not
+fixed by running `migrate`) and exits 1, before the listener is bound.
+`persistence::connect_runtime` runs both steps for callers that need no
+signal handling (the tests).
+
+Both start steps race the stop signal: a SIGTERM or SIGINT while the
+server connects or runs the checks makes it close its pool and exit 0
+without binding. Before review the handlers were installed after the
+checks, so a signal during the start was fatal, or lost when the server
+runs as PID 1 (which has no default action for SIGTERM), and the checks
+had no deadline: a check waiting on a lock (a `migrate` holding
+`_sqlx_migrations`) waited for it. The whole check must now finish
+within the configured acquire timeout
+(`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`), else the start is refused
+(`the start checks did not finish within N s …`). The checked connection
+is closed, not returned to the pool, when the check fails, times out or
+is interrupted, so closing the pool does not wait for a query still
+running.
+
+The checked session is kept by an after-connect hook of the runtime pool,
+not by pinning `search_path`: the hook reads `current_schema()`,
+`current_user` and `session_replication_role` of every new connection.
+The first connection's values (those of the connection `open_runtime`
+opens to verify the pool, which the checks then check) are pinned, and a
+later connection is refused when its schema or its role differs, compared
+on the unquoted names (`quote_ident` depends on `quote_all_identifiers`,
+which a role setting can change per session), or when its
+`session_replication_role` is not `origin` (sqlx closes it and logs
+`error returned from after_connect` with a message naming the
+difference; the acquire that needed it times out). The first connection
+is not refused for its `session_replication_role`: the role check refuses
+it with a message that names the setting. At the end of the check
+transaction the session is read again and must still be the pinned one
+(kept after review: the hook reads it at connect time, before the checks,
+so only this read catches a change during them, such as a schema created
+ahead of the checked one in the `search_path`). The hook sets nothing:
+through a pooler in transaction mode, which R7 allows for the runtime
+URL, a session-level `SET search_path` would apply to whichever server
+connection ran it and could leak to the pooler's other clients, while the
+assertion only reads.
+
+What it does not cover: the checks run once, at start, and the hook once
+per new connection. A connection already open whose `search_path`
+resolves differently later (a schema created ahead of the checked one,
+such as one named after the login) keeps its schema; behind a
+transaction-mode pooler, the server connection a later transaction lands
+on is not the one the hook read (all of them share the role's and the
+database's stored settings). A later `ALTER ROLE`, `ALTER DATABASE` or
+`ALTER SYSTEM`, a grant or revoke after the checks, or a failover to
+another server reaches the pool's recycled and new connections unchecked,
+except for what the hook compares (schema, role, `session_replication_role`):
+the server is not re-checked until it restarts.
+
+After a hook refusal the server keeps running: the refused connection is
+logged, the acquire that needed it times out, and `/healthz` still answers
+200. That is acceptable while the app takes no state and no route uses
+the pool; the slice that gives the app state from the pool must fail
+closed on such a refusal or reflect it in its readiness.
+
+Tests (`service/tests/serve_start.rs`, with helpers in
+`service/tests/runtime_server/mod.rs`, which use the test harness's
+`TestDb::runtime_role`, `runtime_login` and `create_login_role` of PR 2b):
+the happy start (a migrated database whose runtime role holds the grants
+file's privileges, the server logged in as an inheriting member: no WARN,
+`schema=public`, `/healthz` answers, a session of the login is open while
+serving, SIGTERM exits 0); a login whose sessions start as the runtime
+role (`ALTER ROLE login NOINHERIT … SET role`), which starts only because
+the check is of the session (`CurrentUser`), not of the login by name;
+a WARN line for a role-check notice (an extra `SELECT` granted to the
+runtime role); the refusals, each exit code 1 with no `listening` line
+(an unmigrated schema, with the schema check's message and the checked
+schema; the owner of the tables, migrated with `SKYOAUTH_DATABASE_URL`
+alone, refused by the role check as an owner with `CREATE` on the schema;
+a missing or empty `SKYOAUTH_DATABASE_URL`; an invalid one, printing none
+of it; a refused connection, naming the variable and printing neither the
+URL nor its password); `PGHOSTADDR` with both URLs, which the server does
+not refuse; a SIGTERM while the server connects to a listener that never
+answers (no database needed: exit 0, no `listening` line); with an
+`ACCESS EXCLUSIVE` lock held on `_sqlx_migrations`, a SIGTERM during the
+checks (exit 0 within seconds, no `listening` line,
+and the waiting query inside the check transaction, read from
+`pg_locks`) and the checks' timeout; and the hook (a connection opened
+after `ALTER ROLE … SET search_path` puts another schema first is refused
+while the open one keeps working, and a new pool refuses to start on that
+schema, naming it; one after `SET quote_all_identifiers = on` is
+accepted; one after `SET role` to the runtime role, or `SET
+session_replication_role = replica`, is refused). Each test creates a
+runtime role of its own database, as the last residual risk above
+requires. The server tests of `cli.rs` and `shutdown.rs` were adapted:
+the R7 WARN test now runs the server without a database, with a
+deadline, and expects the WARN, then exit 1 on the missing runtime URL;
+the SIGTERM test starts the server on a migrated database as a runtime
+login, so it is a database test (`#[ignore]`, `CREATEROLE`). No test
+starts the server as PID 1: the signal test shows that a signal during
+the checks is handled, not that it would otherwise be lost.
+
 ## Neighbouring note: S6 trust-anchor enforcement
 
 Not part of the role split; recorded here at the lead's request. The
@@ -866,6 +989,8 @@ migrates (R7), does not add row-level security, does not move the S8 mirror
   variable, `Debug` gains `purpose`.
 - **R4a:** the two-URL case documented (lead pick); refuse `PGHOSTADDR`
   when both URLs are set (ruled by the user, 2026-11-27, as recommended).
+  `migrate` refuses it; the server, which reads only the runtime URL, does
+  not (PR 5; see R4a in section 2).
 - **R5 (lead pick):** same-role detection by privilege in the database.
 - **R6 (ruled by the user, 2026-11-27, as recommended):** recommended: no development opt-out; if
   one is wanted, owner only, never superuser or `CREATEROLE`, an
@@ -907,5 +1032,5 @@ errata go into the README, as its "Frozen comments" items do):
 - the root `README.md` variable table and migration notes (R3, R4a, R7,
   R7a).
 
-PR 5 updates the `persistence` module docs (`persistence/mod.rs:6-7`);
-`main.rs`'s usage text was updated in PR 1. The `0002` comment at :129-134 stays true (F2).
+PR 5 updated the `persistence` module docs (`persistence/mod.rs:6-7`)
+and `main.rs`'s usage text (first updated in PR 1). The `0002` comment at :129-134 stays true (F2).
