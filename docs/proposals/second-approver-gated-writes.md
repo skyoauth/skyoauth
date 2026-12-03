@@ -1603,10 +1603,13 @@ changed by this PR; those edits are deferred to a follow-up PR.
 
 **Not decided here** (for the lead): how an approver learns of a pending
 operation (notification); metrics, including whether `SelfApproval` and
-`EchoMismatch` count as security signals; whether the IR-053 startup mirror of
-`single_actor_mode` bumps the policy row's revision, which would leave
-every pending toggle stale; and whether each coding PR is paired with its
-test PR or the test PR follows.
+`EchoMismatch` count as security signals; and whether each coding PR is
+paired with its test PR or the test PR follows. Whether the IR-053 startup
+mirror of `single_actor_mode` bumps the policy row's revision, which would
+leave every pending toggle stale, is answered by
+`docs/proposals/mirror-revision-rule.md` (lead decisions, 2026-11-25): a
+mirror write keeps the revision, and the `0002` trigger
+`skyoauth_check_policy_revision()` enforces the column split.
 
 ## Implementation notes
 

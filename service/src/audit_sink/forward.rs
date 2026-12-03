@@ -1112,13 +1112,16 @@ mod tests {
     }
 
     /// The instance policy row with `digest` as its sink digest, as S8's
-    /// mirror will write it (seeded by SQL; D6b's tests).
+    /// mirror will write it (seeded by SQL; D6b's tests): a changed digest
+    /// keeps the revision, and an unchanged one writes nothing
+    /// (`docs/proposals/mirror-revision-rule.md`).
     async fn policy(pool: &PgPool, digest: Option<[u8; 32]>) {
         sqlx::query(
             "INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) \
              VALUES ('inst_1', $1) \
              ON CONFLICT (instance_id) DO UPDATE \
-             SET audit_sink_config_digest = $1, revision = instance_security_policy.revision + 1",
+             SET audit_sink_config_digest = $1 \
+             WHERE instance_security_policy.audit_sink_config_digest IS DISTINCT FROM $1",
         )
         .bind(digest.map(Vec::from))
         .execute(pool)
