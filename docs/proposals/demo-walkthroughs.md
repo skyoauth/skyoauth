@@ -842,7 +842,15 @@ after the encode and fails otherwise (6.5, "As built").
   something is missing.
 - `workflows.test.mjs` pins, each with mutants it must catch: the
   `check-milestone` step's shape, glob, keys, stray-file failure and exact
-  command; in `demo.yml` the checkout and the commit step exactly, no `${{
+  command; the scripts of that step and of the two render steps exactly,
+  line for line against one approved text per step, read as bash reads
+  them (comments, blank lines, indentation and continuation lines aside; a
+  backslash-newline in single quotes, a backslash in a comment or a `#`
+  glued to a word is not set aside), so no line can be added, dropped,
+  moved or changed (an `exit 0` or `set +e` before the command, a removed
+  `shopt` or `test -d`, two lines swapped, a word of an echo), and the
+  finding names the first differing line, expected and found; in
+  `demo.yml` the checkout and the commit step exactly, no `${{
   }}` inside any script, no `defaults:`, `render.mjs` only in the two render
   steps, each in one shape (`if: ${{ !cancelled() }}`, `shell: bash`, only
   `DEMO_KEEP_RAW` in `env:`, a `run: |` block: no `working-directory`,
@@ -871,7 +879,8 @@ after the encode and fails otherwise (6.5, "As built").
   environment set where the render steps' `env:` pin does not reach:
   `BASH_ENV` (or another variable bash reads) one level up, in the job's or
   the workflow's `env:`, or through `$GITHUB_ENV`; and anything hidden
-  behind `eval` or an indirect expansion.
+  behind `eval` or an indirect expansion in a step whose script is not
+  pinned exactly.
 
 **6.8 Size and retention.** Measured on the sample (23.2 s, mostly a still
 terminal): 518 kB, about 180 kbit/s or 1.3 MB a minute. A five-minute

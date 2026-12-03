@@ -134,7 +134,7 @@ jobs:
 
       # The render steps run whether or not the e2e test passed (§6.7), in
       # the shape workflows.test.mjs pins (no working-directory, no cd, no
-      # folded block, one approved command each).
+      # folded block, each script exactly its approved text).
       - name: Render the sample
         if: ${{ !cancelled() }}
         shell: bash
