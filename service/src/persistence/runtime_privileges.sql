@@ -11,10 +11,18 @@
 -- that does not exist, is the migrate role, is a superuser, has CREATEROLE or
 -- is a member of the migrate role.
 --
+-- This file holds steps 1 to 3 of R2. Step 4, the verification, is R8's role
+-- check (`persistence::start_checks::check_role`), which the caller runs on
+-- the runtime role after this file, in the same transaction, and which rolls
+-- the whole step back on any violation. It reads the privilege table below
+-- (the `$expected$` literal) as its expectation: this file is the one source
+-- of truth for both.
+--
 -- Every table of the schema must have an entry in the privilege table below:
 -- a migration that adds a table adds its entry here, or `migrate` fails. A
 -- migration that adds a sequence adds its grant here too (none exists; the
--- REVOKE below covers sequences, and the verify step expects none).
+-- REVOKE below covers sequences, and the role check refuses any sequence
+-- privilege).
 
 -- Step 1: serialize concurrent grants steps. sqlx releases its own session
 -- lock when the migrations end, so two runs could otherwise update the same
@@ -68,19 +76,23 @@ $expected$;
     entry jsonb;
     updates text;
     table_list text;
-    column_record record;
-    table_record record;
-    differences text[] := '{}';
-    extra_select text[] := '{}';
 BEGIN
     IF runtime_role IS NULL OR runtime_role = '' THEN
         RAISE EXCEPTION 'grants step: no runtime role was given';
     END IF;
 
-    -- Step 2: the classification is complete, and the migrate role owns
-    -- every table, sequence and function of the schema (or has the
-    -- privileges of their owner). A non-owner would get only WARNINGs from
-    -- GRANT and REVOKE, and `migrate` would succeed with nothing granted.
+    -- Step 2: a schema is selected, the classification is complete, and
+    -- the migrate role owns every table, sequence, function and type of the
+    -- schema (or has the privileges of their owner). A non-owner would get only
+    -- WARNINGs from GRANT and REVOKE, and `migrate` would succeed with
+    -- nothing granted; a migrate role without USAGE on the schema would fail
+    -- the REVOKE below with a bare "permission denied for schema" (42501).
+    -- `current_schema()` skips the schemas of the search_path on which the
+    -- role has no USAGE, so it is null then.
+    IF schema_oid IS NULL THEN
+        RAISE EXCEPTION 'grants step: no schema is selected: the migrate role % has no USAGE on any schema of its search_path; grant it USAGE and CREATE on the application schema as the schema''s owner (GRANT USAGE, CREATE ON SCHEMA <schema> TO %)',
+            format('%I', current_user), format('%I', current_user);
+    END IF;
     SELECT string_agg(format('%I', c.relname), ', ' ORDER BY c.relname) INTO table_list
     FROM pg_catalog.pg_class AS c
     WHERE c.relnamespace = schema_oid
@@ -111,11 +123,22 @@ BEGIN
         SELECT format('%I()', p.proname), p.proowner
         FROM pg_catalog.pg_proc AS p
         WHERE p.pronamespace = schema_oid
+        UNION ALL
+        -- Types the migrations create (domains, enums, ranges, standalone
+        -- composites): their owner can ALTER or DROP ... CASCADE them, which
+        -- drops the columns that use them. Row types of tables and views
+        -- and array types follow their relation or element type.
+        SELECT format('type %I', t.typname), t.typowner
+        FROM pg_catalog.pg_type AS t
+        LEFT JOIN pg_catalog.pg_class AS c ON c.oid = t.typrelid
+        WHERE t.typnamespace = schema_oid
+          AND (t.typtype IN ('d', 'e', 'r') OR (t.typtype = 'c' AND c.relkind = 'c'))
     ) AS owned
     WHERE NOT pg_catalog.pg_has_role(current_user, owned.owner, 'USAGE');
     IF table_list IS NOT NULL THEN
-        RAISE EXCEPTION 'grants step: the migrate role % does not own (and has no privileges of the owner of) % in schema %',
-            format('%I', current_user), table_list, format('%I', schema_name);
+        RAISE EXCEPTION 'grants step: the migrate role % does not own (and has no privileges of the owner of) % in schema %; run migrate as their owner, or grant their owner''s role to % with INHERIT (GRANT <owner> TO %)',
+            format('%I', current_user), table_list, format('%I', schema_name),
+            format('%I', current_user), format('%I', current_user);
     END IF;
 
     -- Step 3: revoke everything from the runtime role and from PUBLIC (a
@@ -141,87 +164,16 @@ BEGIN
                 updates, schema_name, entry_table, runtime_role);
         END IF;
     END LOOP;
-    -- `USAGE` on the schema needs its owner's privileges. A migrate role
-    -- that only has CREATE on the schema (the README's minimum) cannot
-    -- grant it; the runtime role then relies on PUBLIC's USAGE, which the
-    -- verify step below requires.
-    IF pg_catalog.pg_has_role(current_user,
-        (SELECT nspowner FROM pg_catalog.pg_namespace WHERE oid = schema_oid), 'USAGE') THEN
+    -- `USAGE` on the schema: granted only when the migrate role may grant
+    -- it, that is when it holds USAGE WITH GRANT OPTION (the schema's
+    -- owner, a role with its privileges, or a role granted the option). A
+    -- migrate role that only has CREATE and USAGE on the schema (the
+    -- README's minimum), or is a member of the owner without inheriting its
+    -- privileges, would get only a WARNING from the GRANT; it skips it, and
+    -- the runtime role relies on PUBLIC's USAGE, which the role check
+    -- requires.
+    IF pg_catalog.has_schema_privilege(current_user, schema_oid, 'USAGE WITH GRANT OPTION') THEN
         EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', schema_name, runtime_role);
-    END IF;
-
-    -- Step 4, limited: compare the runtime role's effective table and column
-    -- privileges (inherited and PUBLIC ones included) with the table above,
-    -- and roll back on any difference: INSERT, UPDATE and DELETE column by
-    -- column must match, SELECT must be held where listed (an extra SELECT
-    -- is a WARNING), and TRUNCATE, TRIGGER, REFERENCES and every sequence
-    -- privilege must be absent; USAGE on the schema must be held. This is
-    -- the part of R8's comparison that needs no server wiring; PR 3 of the
-    -- proposal replaces it with R8's full comparison (the role checks and
-    -- the warning about other roles that can write the tables).
-    IF NOT pg_catalog.has_schema_privilege(runtime_role, schema_oid, 'USAGE') THEN
-        differences := differences || format('USAGE on schema %I is not held', schema_name);
-    END IF;
-    FOR table_record IN
-        SELECT c.oid, c.relname FROM pg_catalog.pg_class AS c
-        WHERE c.relnamespace = schema_oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-        ORDER BY c.relname
-    LOOP
-        entry := expected -> table_record.relname;
-        IF pg_catalog.has_table_privilege(runtime_role, table_record.oid, 'DELETE')
-            <> (entry ->> 'delete')::boolean THEN
-            differences := differences || format('DELETE on %I', table_record.relname);
-        END IF;
-        IF pg_catalog.has_table_privilege(runtime_role, table_record.oid, 'TRUNCATE, TRIGGER, REFERENCES') THEN
-            differences := differences
-                || format('TRUNCATE, TRIGGER or REFERENCES on %I', table_record.relname);
-        END IF;
-        FOR column_record IN
-            SELECT a.attname FROM pg_catalog.pg_attribute AS a
-            WHERE a.attrelid = table_record.oid AND a.attnum > 0 AND NOT a.attisdropped
-            ORDER BY a.attnum
-        LOOP
-            IF pg_catalog.has_column_privilege(runtime_role, table_record.oid, column_record.attname, 'INSERT')
-                <> (entry ->> 'insert')::boolean THEN
-                differences := differences
-                    || format('INSERT on %I.%I', table_record.relname, column_record.attname);
-            END IF;
-            IF pg_catalog.has_column_privilege(runtime_role, table_record.oid, column_record.attname, 'UPDATE')
-                <> ((entry -> 'update') ? column_record.attname) THEN
-                differences := differences
-                    || format('UPDATE on %I.%I', table_record.relname, column_record.attname);
-            END IF;
-            IF pg_catalog.has_column_privilege(runtime_role, table_record.oid, column_record.attname, 'SELECT') THEN
-                IF NOT (entry ->> 'select')::boolean THEN
-                    extra_select := extra_select
-                        || format('%I.%I', table_record.relname, column_record.attname);
-                END IF;
-            ELSIF (entry ->> 'select')::boolean THEN
-                differences := differences
-                    || format('SELECT on %I.%I', table_record.relname, column_record.attname);
-            END IF;
-            IF pg_catalog.has_column_privilege(runtime_role, table_record.oid, column_record.attname, 'REFERENCES') THEN
-                differences := differences
-                    || format('REFERENCES on %I.%I', table_record.relname, column_record.attname);
-            END IF;
-        END LOOP;
-    END LOOP;
-    FOR table_record IN
-        SELECT c.oid, c.relname FROM pg_catalog.pg_class AS c
-        WHERE c.relnamespace = schema_oid AND c.relkind = 'S'
-        ORDER BY c.relname
-    LOOP
-        IF pg_catalog.has_sequence_privilege(runtime_role, table_record.oid, 'USAGE, SELECT, UPDATE') THEN
-            differences := differences || format('a privilege on sequence %I', table_record.relname);
-        END IF;
-    END LOOP;
-    IF cardinality(extra_select) > 0 THEN
-        RAISE WARNING 'grants step: the runtime role % holds SELECT that the grants file does not list, on %',
-            format('%I', runtime_role), array_to_string(extra_select, ', ');
-    END IF;
-    IF cardinality(differences) > 0 THEN
-        RAISE EXCEPTION 'grants step: the runtime role''s privileges differ from the grants file after granting (held where not listed, or missing where listed; check other grantors, PUBLIC and the role''s memberships): %',
-            array_to_string(differences, '; ');
     END IF;
 END
 $grants$;
