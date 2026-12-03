@@ -166,18 +166,16 @@ impl TestDb {
     }
 
     /// `SKYOAUTH_IT_DATABASE_URL` with this test's database in place of its
-    /// own, for a subprocess such as `skyoauth-service migrate`. It carries
-    /// the URL's password, if any: pass it only to a process of this test.
+    /// own ([`url_with_database`]), for a subprocess such as
+    /// `skyoauth-service migrate`. It carries the URL's password, if any:
+    /// pass it only to a process of this test.
     ///
     /// # Panics
     ///
     /// When `SKYOAUTH_IT_DATABASE_URL` does not parse as a URL.
     #[allow(dead_code, reason = "not every test binary runs a subprocess")]
     pub fn database_url(&self) -> String {
-        let mut url = url::Url::parse(&self.admin_url)
-            .unwrap_or_else(|err| panic!("{IT_DATABASE_URL_VAR} is not a URL: {err}"));
-        url.set_path(&format!("/{}", self.name));
-        url.into()
+        url_with_database(&self.admin_url, &self.name)
     }
 
     /// Creates a role with `attributes`, fixed SQL such as `NOLOGIN` or
@@ -230,6 +228,35 @@ impl TestDb {
         }
         self.dropped = true;
     }
+}
+
+/// `admin_url` naming `database` instead of its own database: the path set
+/// to `/{database}`, and every `dbname` query pair removed, because sqlx
+/// lets a `dbname` pair override the path (the last one wins). A pair is
+/// matched as sqlx matches it, on its decoded key and case-sensitively: an
+/// encoded `db%6Eame` is removed, a `DBNAME`, which sqlx ignores, is kept.
+/// The other pairs are kept as written, in their order.
+///
+/// # Panics
+///
+/// When `admin_url` does not parse as a URL.
+#[allow(dead_code, reason = "not every test binary runs a subprocess")]
+pub fn url_with_database(admin_url: &str, database: &str) -> String {
+    let mut url = url::Url::parse(admin_url)
+        .unwrap_or_else(|err| panic!("{IT_DATABASE_URL_VAR} is not a URL: {err}"));
+    url.set_path(&format!("/{database}"));
+    if let Some(query) = url.query() {
+        // Split as `form_urlencoded::parse`, which sqlx uses, splits.
+        let kept = query
+            .split('&')
+            .filter(|pair| {
+                !url::form_urlencoded::parse(pair.as_bytes()).any(|(key, _)| key == "dbname")
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    }
+    url.into()
 }
 
 /// How long a `DROP DATABASE … WITH (FORCE)` that PostgreSQL refuses with
