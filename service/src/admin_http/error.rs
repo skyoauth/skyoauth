@@ -300,8 +300,9 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // The gate is on and no egress operation kind exists, so the write
-        // cannot proceed in this state (a conflict with the instance policy).
+        // The gate is on and no egress or grant operation kind exists, so
+        // the write cannot proceed in this state (a conflict with the
+        // instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
         // Effectively unreachable after the authorization: bootstrap writes
         // the policy row in the transaction that enrolls the first

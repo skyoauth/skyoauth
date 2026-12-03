@@ -130,11 +130,22 @@ pub(crate) async fn authorize_gated_requester<E: WriteError>(
     submission: &Submission<'_>,
     tenant_id: &str,
 ) -> Result<GatedRequester, E> {
+    authorize_gated_identity::<E>(transaction, submission.public_identity, tenant_id).await
+}
+
+/// [`authorize_gated_requester`] for the credential of `public_identity`,
+/// shared with the gated grant writes of [`crate::admin::workload`], whose
+/// request is no [`Submission`].
+pub(crate) async fn authorize_gated_identity<E: WriteError>(
+    transaction: &mut Transaction<'_, Postgres>,
+    public_identity: &str,
+    tenant_id: &str,
+) -> Result<GatedRequester, E> {
     let roles = [
         (OperatorScope::Tenant(tenant_id), AdminRole::TrustAdmin),
         (OperatorScope::Instance, AdminRole::SecurityAdmin),
     ];
-    let held = authorize_roles_locked(transaction, submission.public_identity, &roles)
+    let held = authorize_roles_locked(transaction, public_identity, &roles)
         .await?
         .filter(|held| held.holds(0))
         .ok_or(E::UNAUTHORIZED)?;
@@ -185,10 +196,19 @@ pub(crate) fn widening_mode<E: GatedWriteError>(
     policy_mode::<E>(requester.security_admin, policy)
 }
 
+impl GatedRequester {
+    /// Whether the requester also holds instance `security_admin`, which
+    /// `single_actor_mode` asks for (Q4).
+    pub(crate) fn security_admin(&self) -> bool {
+        self.security_admin
+    }
+}
+
 /// [`widening_mode`] for a requester who holds instance `security_admin`
 /// (`security_admin`) or not: the mode table on its own, shared with the
 /// egress allowlist writes of [`crate::admin::egress`], whose requester is
-/// always an instance `security_admin`.
+/// always an instance `security_admin`, and the gated grant writes of
+/// [`crate::admin::workload`].
 pub(crate) fn policy_mode<E: GatedWriteError>(
     security_admin: bool,
     policy: Option<&InstanceSecurityPolicy>,
