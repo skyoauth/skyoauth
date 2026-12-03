@@ -164,30 +164,45 @@ M3 has no transcript source: the SPA is recorded with Playwright (section 2).
    (`demo::m1a_9`). A journey's library calls are `command` records, each
    after its caption; IDs come from `SequentialIds` (seed 0) and times from
    a fixed clock. The emitter accepts only printable ASCII (a line feed only
-   in `output` and `note`, lines of at most 120 characters) and panics
-   otherwise, and writes the checker's canonical form; every transcript
-   passes a format check and the redaction check before anything is
-   written or printed. With `SKYOAUTH_DEMO_OUT` (an existing directory; an
-   empty value fails) the transcript is also written to
-   `<dir>/<m>/<journey>.jsonl`. The golden test always compares with
-   `tests/demo/golden/<m>/<journey>.jsonl` and fails with a line diff on a
-   mismatch or a missing golden; `SKYOAUTH_DEMO_BLESS=1` writes the golden
-   instead, for review with `git diff` (any other value fails, and so does
-   blessing where `CI` is set). A second test runs the journey twice on two
-   databases and requires byte-identical transcripts. Redaction: no
+   in `output` and `note`, lines of at most 120 characters, records of at
+   most 16,384 bytes as serialized) and panics otherwise, and writes the
+   checker's canonical form; every transcript passes a format check and
+   the redaction check before anything is written or printed. With
+   `SKYOAUTH_DEMO_OUT` (an existing directory; an empty value fails) the
+   transcript is also written to `<dir>/<m>/<journey>.jsonl`, through a
+   temporary file renamed into place; a directory that, resolved (symlinks,
+   `..`, a relative path), is, lies in or holds the golden tree, or whose
+   copy would resolve into it or be a hard link of the golden, is refused
+   before anything is written. The golden test always compares with
+   `tests/demo/golden/<m>/<journey>.jsonl`, which it reads and checks like
+   a transcript (format and redaction, against the run's secrets) before
+   anything is written, and fails with a line diff of the two checked texts
+   on a mismatch, or on a missing golden; a golden that fails the checks
+   is reported by line or step and rule, with no diff.
+   `SKYOAUTH_DEMO_BLESS=1` writes the golden instead, for review with `git
+   diff` (any other value fails, and so does blessing where `CI` or
+   `GITHUB_ACTIONS` is present, even empty). A second test runs the journey
+   twice on two databases and requires byte-identical transcripts; it
+   checks both against both runs' secrets before any diff. Redaction: no
    journey handles a private key or a signature (M1a-9 shows public
    results only); `redaction::token` shows a token or cookie as its type,
    audience and scope with the value `<redacted>`, and registers the value
    as a secret. The redaction check refuses the checker's secret shapes and
    timestamp shapes (mirrored in Rust, since `scenarios-pg` runs no Node
    before its tests, and pinned to `scripts/demo/transcript.mjs` by a
-   digest of each mirrored declaration, so a change to a rule there fails
-   the pin test until the mirror follows), every value of the committed
-   `*.test-key.json` files in the checker's variants, and the run's
-   machine-specific values: the database URL, its user, host, port and
-   database names, the template, the workspace, test binary, temporary and
-   home paths and the host name (values shorter than 8 characters, such as
-   a port alone or a PID, are not checked).
+   digest of each mirrored declaration and of its limits, so any change to
+   their source text fails the pin test until the mirror is reviewed; the
+   boundary cases of `tests/demo/agreement.v1.json` run through both
+   checks), every value of the committed `*.test-key.json` files in the
+   checker's variants (a file with a key repeated in one object is
+   rejected: the checker keeps both values, a plain JSON reader would drop
+   one), and the run's machine-specific values: the database URL as
+   written, and, each alone as the harness's connection parser decodes it
+   (percent-decoding included), its user, password, database name and
+   host, its host and port, the test database's and template's names, the
+   workspace, test binary, temporary and home paths and the host name
+   (values shorter than 8 characters, such as a port alone or a PID, are
+   not checked).
 3. **A player** is a small static HTML page (no framework, no network) that
    plays a transcript as a terminal: typed commands, output, caption bar. A
    browser journey (M3) is recorded directly with Playwright against the real
@@ -372,9 +387,9 @@ The user asked (2026-11-27) that the videos be part of the release artifacts
   - whether the runner image carries Chrome and `ffmpeg`, or the job installs
     them (unverified).
 - **Not built yet:** the release job and release assets, which wait for
-  these questions. Built: the pipeline only, without journeys (the status
-  line above): `demo.yml` renders the sample transcript and every golden
-  milestone directory (none yet) into run artifacts (`demo-videos-N`, 7 days on a pull request, 90 otherwise; the raw
+  these questions. Built: the pipeline, the journey runner and the first
+  journey (the status line above): `demo.yml` renders the sample transcript
+  and every golden milestone directory (today `m1a`) into run artifacts (`demo-videos-N`, 7 days on a pull request, 90 otherwise; the raw
   recordings of a failed render, `demo-raw-recordings-N`, 3 days) and is not in
   `CI passed`; the `demo-transcripts` job of `ci.yml` checks the committed
   transcripts and is.

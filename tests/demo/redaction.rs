@@ -58,7 +58,10 @@
 //! On top of the checker's rules, [`Secrets::for_database`] refuses what
 //! would tie a transcript to the machine or the run: the value of
 //! `SKYOAUTH_IT_DATABASE_URL` (it holds a password), its user and password
-//! and its host and port, the test database's and its template's names,
+//! together and its host and port as written, and, each alone as the
+//! harness's parser decodes them (`PgConnectOptions`, percent-decoding
+//! included), its user, its password, its database name and its host;
+//! the test database's and its template's names,
 //! the package and workspace directories, the test binary's path, the
 //! current and temporary directories, the home directory, the host name,
 //! `SKYOAUTH_OPERATOR_BIN` and `SKYOAUTH_DEMO_OUT`. Like the checker's
@@ -71,9 +74,11 @@ use std::{
     collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use skyoauth_scenarios::pg::{IT_DATABASE_URL_VAR, TestDb};
+use sqlx::{ConnectOptions, postgres::PgConnectOptions};
 
 use super::runner::{Kind, Record};
 
@@ -132,19 +137,7 @@ impl Secrets {
     pub(super) fn for_database(db: &TestDb) -> Self {
         let mut secrets = Self::new();
         secrets.add_test_keys();
-        let url = env::var(IT_DATABASE_URL_VAR).unwrap_or_default();
-        secrets.add_machine(IT_DATABASE_URL_VAR, &url);
-        if let Some((_, rest)) = url.split_once("://") {
-            let authority = rest.split('/').next().unwrap_or_default();
-            let (userinfo, host) = match authority.rsplit_once('@') {
-                Some((userinfo, host)) => (userinfo, host),
-                None => ("", authority),
-            };
-            secrets.add_machine("the database URL's user and password", userinfo);
-            secrets.add_machine("the database URL's host and port", host);
-            let hostname = host.rsplit_once(':').map_or(host, |(name, _)| name);
-            secrets.add_machine("the database URL's host", hostname);
-        }
+        secrets.add_database_url(&env::var(IT_DATABASE_URL_VAR).unwrap_or_default());
         let runtime_role = db.runtime_role_name();
         let database = runtime_role.strip_suffix("_runtime").unwrap_or_default();
         secrets.add_machine("the test database's name", database);
@@ -178,6 +171,38 @@ impl Secrets {
             secrets.add_machine("the host name", hostname.trim());
         }
         secrets
+    }
+
+    /// The machine-specific values of the PostgreSQL URL `url`.
+    pub(super) fn add_database_url(&mut self, url: &str) {
+        self.add_machine(IT_DATABASE_URL_VAR, url);
+        if let Some((_, rest)) = url.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let (userinfo, host) = match authority.rsplit_once('@') {
+                Some((userinfo, host)) => (userinfo, host),
+                None => ("", authority),
+            };
+            self.add_machine("the database URL's user and password", userinfo);
+            self.add_machine("the database URL's host and port", host);
+            let hostname = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            self.add_machine("the database URL's host", hostname);
+        }
+        // Each part alone, as the harness's parser reads the URL
+        // (`PgConnectOptions::from_str`, as `config_for` in `src/pg.rs`):
+        // percent-decoded, the password also from a `password` parameter.
+        // The parser keeps the password private: `to_url_lossy` writes it
+        // back percent-encoded (every byte but ASCII letters and digits),
+        // and [`percent_decode`] undoes exactly that.
+        if let Ok(options) = PgConnectOptions::from_str(url) {
+            self.add_machine("the database URL's user", options.get_username());
+            if let Some(password) = options.to_url_lossy().password() {
+                self.add_machine("the database URL's password", &percent_decode(password));
+            }
+            if let Some(database) = options.get_database() {
+                self.add_machine("the database URL's database", database);
+            }
+            self.add_machine("the database URL's host", options.get_host());
+        }
     }
 
     /// `value` under `label`, with its variants; panics when it is shorter
@@ -219,33 +244,58 @@ impl Secrets {
         );
         let before = self.entries.len();
         for file in files {
-            let text = fs::read_to_string(&file).unwrap();
-            let json: serde_json::Value = serde_json::from_str(&text)
-                .unwrap_or_else(|_| panic!("a test-key file is not JSON"));
-            let name = file.file_name().unwrap().to_str().unwrap().to_owned();
-            self.walk_test_key(&name, "", &json);
+            self.add_test_key_file(&file);
         }
         assert!(self.entries.len() > before, "no test-key value found");
     }
 
-    fn walk_test_key(&mut self, file: &str, at: &str, node: &serde_json::Value) {
+    /// The secret values of one `*.test-key.json`, read with [`scan_json`]
+    /// so that a key repeated in one object is seen: such a file is
+    /// rejected (the checker's `secretsFromFile` keeps every value; a
+    /// `serde_json::Value` would keep only the last, so a value could be
+    /// missed). Panics, without a value, on a file that is not JSON.
+    pub(super) fn add_test_key_file(&mut self, file: &Path) {
+        let text = fs::read_to_string(file).unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let json = scan_json(&text).unwrap_or_else(|at| {
+            panic!(
+                "{name}: not JSON at byte {}",
+                super::runner::decimal(at as u64)
+            )
+        });
+        self.walk_test_key(&name, "", &json);
+    }
+
+    /// A key path's segments are shown as the checker shows them: a plain
+    /// name (`[A-Za-z0-9_]`) as itself, any other as `<key N>`.
+    fn walk_test_key(&mut self, file: &str, at: &str, node: &Json) {
         match node {
-            serde_json::Value::Array(items) => {
+            Json::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
                     self.walk_test_key(file, &format!("{at}[{index}]"), item);
                 }
             }
-            serde_json::Value::Object(map) => {
-                for (key, value) in map {
-                    let here = if at.is_empty() {
+            Json::Object(entries) => {
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    let plain = !key.is_empty()
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                    let segment = if plain {
                         key.clone()
                     } else {
-                        format!("{at}.{key}")
+                        format!("<key {}>", index + 1)
                     };
+                    let here = if at.is_empty() {
+                        segment
+                    } else {
+                        format!("{at}.{segment}")
+                    };
+                    if entries[..index].iter().any(|(earlier, _)| earlier == key) {
+                        panic!(
+                            "{file}: duplicate property at {here}: a key repeated in one object"
+                        );
+                    }
                     match value {
-                        serde_json::Value::String(secret)
-                            if SECRET_KEYS.contains(&key.as_str()) =>
-                        {
+                        Json::String(secret) if SECRET_KEYS.contains(&key.as_str()) => {
                             self.add(&format!("{file} {here}"), secret);
                         }
                         other => self.walk_test_key(file, &here, other),
@@ -263,6 +313,236 @@ impl Secrets {
             .map(|(label, _)| label.as_str())
             .collect()
     }
+}
+
+/// A JSON value as [`scan_json`] reads it: an object keeps every entry,
+/// in file order, a repeated key included.
+enum Json {
+    Scalar,
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+/// Parses `text` (RFC 8259) as the checker's `scanJson` does, keeping
+/// every entry of an object; the error is the byte offset of the first
+/// syntax error, never the text.
+fn scan_json(text: &str) -> Result<Json, usize> {
+    let mut scanner = Scanner {
+        bytes: text.as_bytes(),
+        at: 0,
+    };
+    let value = scanner.value(0)?;
+    scanner.space();
+    if scanner.at == scanner.bytes.len() {
+        Ok(value)
+    } else {
+        Err(scanner.at)
+    }
+}
+
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Scanner<'_> {
+    fn space(&mut self) {
+        while self
+            .bytes
+            .get(self.at)
+            .is_some_and(|b| b" \t\n\r".contains(b))
+        {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> Result<(), usize> {
+        if self.bytes.get(self.at) == Some(&byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(self.at)
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, usize> {
+        if depth > 128 {
+            return Err(self.at);
+        }
+        self.space();
+        match self.bytes.get(self.at) {
+            Some(b'{') => {
+                self.at += 1;
+                let mut entries = Vec::new();
+                self.space();
+                if self.eat(b'}').is_ok() {
+                    return Ok(Json::Object(entries));
+                }
+                loop {
+                    self.space();
+                    let key = self.string()?;
+                    self.space();
+                    self.eat(b':')?;
+                    entries.push((key, self.value(depth + 1)?));
+                    self.space();
+                    if self.eat(b',').is_err() {
+                        self.eat(b'}')?;
+                        return Ok(Json::Object(entries));
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.eat(b']').is_ok() {
+                    return Ok(Json::Array(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    if self.eat(b',').is_err() {
+                        self.eat(b']')?;
+                        return Ok(Json::Array(items));
+                    }
+                }
+            }
+            Some(b'"') => Ok(Json::String(self.string()?)),
+            _ => self.scalar(),
+        }
+    }
+
+    /// `true`, `false`, `null` or a number
+    /// (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
+    fn scalar(&mut self) -> Result<Json, usize> {
+        for word in [&b"true"[..], b"false", b"null"] {
+            if self.bytes[self.at..].starts_with(word) {
+                self.at += word.len();
+                return Ok(Json::Scalar);
+            }
+        }
+        let start = self.at;
+        let digits = |s: &mut Self| {
+            let from = s.at;
+            while s.bytes.get(s.at).is_some_and(u8::is_ascii_digit) {
+                s.at += 1;
+            }
+            s.at - from
+        };
+        let _ = self.eat(b'-');
+        if self.eat(b'0').is_err() && digits(self) == 0 {
+            return Err(start);
+        }
+        if self.eat(b'.').is_ok() && digits(self) == 0 {
+            return Err(self.at);
+        }
+        if self.eat(b'e').is_ok() || self.eat(b'E').is_ok() {
+            if self.eat(b'+').is_err() {
+                let _ = self.eat(b'-');
+            }
+            if digits(self) == 0 {
+                return Err(self.at);
+            }
+        }
+        Ok(Json::Scalar)
+    }
+
+    fn hex4(&mut self) -> Result<u32, usize> {
+        let digits = self.bytes.get(self.at..self.at + 4).ok_or(self.at)?;
+        let text = std::str::from_utf8(digits).map_err(|_| self.at)?;
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.at);
+        }
+        self.at += 4;
+        u32::from_str_radix(text, 16).map_err(|_| self.at)
+    }
+
+    fn string(&mut self) -> Result<String, usize> {
+        self.eat(b'"')?;
+        let mut out = String::new();
+        loop {
+            let start = self.at;
+            while self
+                .bytes
+                .get(self.at)
+                .is_some_and(|&b| b != b'"' && b != b'\\' && b >= 0x20)
+            {
+                self.at += 1;
+            }
+            out.push_str(std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| start)?);
+            match self.bytes.get(self.at) {
+                Some(b'"') => {
+                    self.at += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.at += 1;
+                    let escape = *self.bytes.get(self.at).ok_or(self.at)?;
+                    self.at += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let unit = self.hex4()?;
+                            // A lone surrogate becomes U+FFFD, as
+                            // `JSON.parse` keeps it unpaired.
+                            let c = if (0xd800..0xdc00).contains(&unit)
+                                && self.bytes[self.at..].starts_with(b"\\u")
+                            {
+                                let back = self.at;
+                                self.at += 2;
+                                let low = self.hex4()?;
+                                if (0xdc00..0xe000).contains(&low) {
+                                    char::from_u32(
+                                        0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00),
+                                    )
+                                } else {
+                                    self.at = back;
+                                    None
+                                }
+                            } else {
+                                char::from_u32(unit)
+                            };
+                            out.push(c.unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err(self.at - 1),
+                    }
+                }
+                _ => return Err(self.at),
+            }
+        }
+    }
+}
+
+/// `text` with each `%XX` replaced by its byte (a lone `%` kept);
+/// invalid UTF-8 becomes U+FFFD, which no transcript holds.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push(u8::try_from(hi * 16 + lo).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn collect_test_keys(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -967,7 +1247,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// FNV-1a (64-bit) digest of its source text: from its first line to its
 /// closing line (`}`, `];` or `);` at the start of a line), or that line
 /// alone when it ends in `;`, joined with line feeds.
-const PINNED: [(&str, u64); 27] = [
+const PINNED: [(&str, u64); 33] = [
     ("MIN_SECRET_LENGTH", 0xdb3b_3839_bf6d_f616),
     ("MULTILINE_TYPES", 0x872c_564d_3d8d_a1c1),
     ("SECRET_RULES", 0xaede_86de_bb35_f50b),
@@ -995,6 +1275,12 @@ const PINNED: [(&str, u64); 27] = [
     ("recordWindows", 0x28e5_d72c_feb3_1811),
     ("checkRecordForms", 0x38ce_c447_0ba1_aa5b),
     ("checkGroups", 0x97fd_0b71_39cc_28fa),
+    ("MAX_COLUMNS", 0xb56d_c781_4ea5_c2a1),
+    ("MAX_CHAPTER_CHARS", 0x3917_28e7_4b6d_4e44),
+    ("MAX_RECORD_BYTES", 0x5ebf_0905_9b69_8a12),
+    ("hits", 0x4096_985c_b0db_3576),
+    ("scanJson", 0x3ab6_3daf_3032_b20a),
+    ("secretsFromFile", 0x9488_21c5_84b0_6d2c),
 ];
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1047,10 +1333,37 @@ fn the_mirror_pins_the_checker_rules() {
     }
     assert!(
         changed.is_empty(),
-        "scripts/demo/transcript.mjs changed a rule that tests/demo/redaction.rs mirrors: \
-         update the mirror to match, then its pin (PINNED):\n{}",
+        "the source text of a declaration of scripts/demo/transcript.mjs that \
+         tests/demo/redaction.rs or tests/demo/runner.rs mirrors changed (any change counts, a \
+         re-indent too): review the mirror against it, change the mirror if the meaning \
+         changed, then update its digest in PINNED:\n{}",
         changed.join("\n")
     );
+}
+
+/// D6 of the review of #260: the runner's limits have the checker's
+/// values (read from its source, beside the digest pin of their lines).
+#[test]
+fn the_limits_are_the_checkers() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/demo/transcript.mjs");
+    let source = fs::read_to_string(path).unwrap();
+    for (name, value) in [
+        ("MAX_COLUMNS", super::runner::MAX_COLUMNS),
+        ("MAX_CHAPTER_CHARS", super::runner::MAX_CHAPTER_CHARS),
+        ("MAX_RECORD_BYTES", super::runner::MAX_RECORD_BYTES),
+        ("MIN_SECRET_LENGTH", MIN_SECRET_LENGTH),
+    ] {
+        let line = declaration(&source, name).unwrap()[0];
+        let found = line
+            .rsplit_once(" = ")
+            .and_then(|(_, rest)| rest.strip_suffix(';'))
+            .unwrap_or_else(|| panic!("{name}: not a number declaration"));
+        assert!(
+            found == super::runner::decimal(value as u64),
+            "{name}: {found} in the checker, {} here",
+            super::runner::decimal(value as u64)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1261,4 +1574,270 @@ fn a_token_is_shown_without_its_value() {
             "step 2: the value of access token",
         ]
     );
+}
+
+/// A URL, the values refused alone with their labels, and the values too
+/// short to check.
+#[cfg(test)]
+type UrlCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+
+/// Item 2 and D2 of the review of #260: each part of the database URL is
+/// refused alone, as the harness's parser decodes it (percent-decoding
+/// included); a part shorter than [`MIN_SECRET_LENGTH`] is not checked,
+/// like every machine value.
+#[test]
+fn each_part_of_the_database_url_is_refused_alone() {
+    let cases: [UrlCase<'_>; 4] = [
+        (
+            "postgres://demo_user:plain-password-1@db.example:5432/demo_database",
+            &[
+                ("plain-password-1", "the database URL's password"),
+                ("demo_user", "the database URL's user"),
+                ("demo_database", "the database URL's database"),
+            ],
+            &[],
+        ),
+        (
+            "postgres://demo%5Fuser:p%40ss%2Fw0rd%21x@db.example:5432/demo%5Fdatabase",
+            &[
+                ("p@ss/w0rd!x", "the database URL's password"),
+                ("demo_user", "the database URL's user"),
+                ("demo_database", "the database URL's database"),
+            ],
+            &[],
+        ),
+        (
+            "postgres://demo_user@db.example:5432/demo_database?password=query-pass-01",
+            &[("query-pass-01", "the database URL's password")],
+            &[],
+        ),
+        (
+            "postgres://usr:short@db.example:5432/db",
+            &[],
+            &["short", "usr"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (url, refused, unchecked) in cases {
+        let mut secrets = Secrets::new();
+        secrets.add_database_url(url);
+        for (value, label) in refused {
+            let records = [
+                record(0, Kind::Chapter, "M1a-99: a test"),
+                record(1, Kind::Output, &format!("connected as {value}")),
+            ];
+            let found = check(&records, &[], &secrets);
+            if !found
+                .iter()
+                .any(|f| f == &format!("step 1: the value of {label}"))
+            {
+                wrong.push(format!("{url}: {label} not refused alone: {found:?}"));
+            }
+        }
+        for value in unchecked {
+            let records = [
+                record(0, Kind::Chapter, "M1a-99: a test"),
+                record(1, Kind::Output, &format!("connected as {value}")),
+            ];
+            let found = check(&records, &[], &secrets);
+            if !found.is_empty() {
+                wrong.push(format!(
+                    "{url}: {value:?}, under 8 characters, refused: {found:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// D2: [`Secrets::for_database`] refuses, each alone, the URL's user,
+/// password and database name (each of at least 8 characters; the CI
+/// URL's are), the test database's template name and a committed test-key
+/// seed. The URL is split here by hand, not by the parser under test.
+#[tokio::test]
+async fn for_database_refuses_the_url_parts_the_template_and_a_seed() {
+    let db = TestDb::create().await;
+    let secrets = Secrets::for_database(&db);
+    let url = env::var(IT_DATABASE_URL_VAR).unwrap();
+    let rest = url.split_once("://").unwrap().1;
+    let (authority, path) = rest.split_once('/').unwrap();
+    let (userinfo, _) = authority.rsplit_once('@').unwrap();
+    let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let database = path.split('?').next().unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/conformance/fixtures/_recovery/recovery.test-key.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let seed = fixture["keys"][0]["seed"].as_str().unwrap().to_owned();
+    let mut values = vec![
+        ("the user", user.to_owned()),
+        ("the password", password.to_owned()),
+        ("the database", database.to_owned()),
+        ("the template", db.template().to_owned()),
+        ("a test-key seed", seed),
+    ];
+    values.retain(|(_, value)| value.len() >= MIN_SECRET_LENGTH && !value.contains('%'));
+    assert!(
+        values.len() >= 3,
+        "the URL's parts are all short or encoded"
+    );
+    let mut wrong = Vec::new();
+    for (what, value) in &values {
+        let records = [
+            record(0, Kind::Chapter, "M1a-99: a test"),
+            record(1, Kind::Output, &format!("x {value} y")),
+        ];
+        if check(&records, &[], &secrets).is_empty() {
+            wrong.push(format!("{what} is not refused alone"));
+        }
+    }
+    db.drop([]).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Item 4 and D6 of the review of #260: a key repeated in one object of a
+/// test-key file is rejected (the Node reader keeps every value; a
+/// `serde_json::Value` would keep only the last), and the message holds
+/// neither value.
+#[test]
+fn a_test_key_file_with_a_duplicate_property_is_rejected() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-redaction-duplicate");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut wrong = Vec::new();
+    for (label, content) in [
+        (
+            "nested",
+            r#"{"keys":[{"seed":"first-seed-11111111","seed":"second-seed-2222222"}]}"#,
+        ),
+        (
+            "top level",
+            r#"{"keys":[{"seed":"first-seed-11111111"}],"keys":[{"seed":"second-seed-2222222"}]}"#,
+        ),
+        (
+            "an escaped spelling",
+            r#"{"keys":[{"seed":"first-seed-11111111","seed":"second-seed-2222222"}]}"#,
+        ),
+    ] {
+        let path = dir.join("dup.test-key.json");
+        fs::write(&path, content).unwrap();
+        let message = super::runner::panic_message(|| Secrets::new().add_test_key_file(&path));
+        match message {
+            Some(m)
+                if m.contains("duplicate property")
+                    && !m.contains("seed-1")
+                    && !m.contains("seed-2") => {}
+            other => wrong.push(format!("{label}: {other:?}")),
+        }
+    }
+    let path = dir.join("plain.test-key.json");
+    fs::write(
+        &path,
+        r#"{"keys":[{"seed":"first-seed-11111111"},{"seed":"second-seed-2222222"}]}"#,
+    )
+    .unwrap();
+    let mut secrets = Secrets::new();
+    secrets.add_test_key_file(&path);
+    assert!(
+        secrets
+            .hit("x first-seed-11111111 second-seed-2222222")
+            .len()
+            == 2
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Item 4 and D6: the boundary cases of `tests/demo/agreement.v1.json`,
+/// which `scripts/demo/transcript.test.mjs` runs through the Node checker,
+/// give the verdicts the file states here too (the format check, then the
+/// redaction check). The values are the Node tests' where they have one
+/// (`'x'.repeat(MAX_COLUMNS)`, `'a'.repeat(95)`, lines of 100 characters
+/// for the byte cap), each with its neighbour across the limit.
+#[test]
+fn rust_and_node_agree_on_the_shared_boundaries() {
+    static JOURNEY: super::runner::Journey = super::runner::Journey {
+        milestone: "M1a",
+        id: "M1a-99",
+        title: "agreement",
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/agreement.v1.json");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let expand = |parts: &serde_json::Value| -> String {
+        parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| match part.as_str() {
+                Some(text) => text.to_owned(),
+                None => part["repeat"]
+                    .as_str()
+                    .unwrap()
+                    .repeat(usize::try_from(part["times"].as_u64().unwrap()).unwrap()),
+            })
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for case in fixture["transcripts"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut bytes = String::new();
+        for line in case["lines"].as_array().unwrap() {
+            bytes.push_str(&expand(line));
+            bytes.push('\n');
+        }
+        // (line, message) of every problem.
+        let found: Vec<(u64, String)> = match super::runner::check_format(&JOURNEY, &bytes) {
+            Err(problems) => problems
+                .iter()
+                .map(|p| {
+                    let rest = p.strip_prefix("line ").unwrap();
+                    let (n, message) = rest.split_once(": ").unwrap();
+                    (n.parse().unwrap(), message.to_owned())
+                })
+                .collect(),
+            Ok(records) => {
+                let raw: Vec<&str> = bytes.lines().collect();
+                check(&records, &raw, &Secrets::new())
+                    .iter()
+                    .map(|p| {
+                        let rest = p
+                            .strip_prefix("step ")
+                            .or_else(|| p.strip_prefix("steps "))
+                            .unwrap();
+                        let n: u64 = rest.split([' ', ':']).next().unwrap().parse().unwrap();
+                        (n + 1, p.clone())
+                    })
+                    .collect()
+            }
+        };
+        let refused = case["refused"].as_array().unwrap();
+        let all_expected = refused.iter().all(|want| {
+            let line = want["line"].as_u64().unwrap();
+            let rule = want["rule"].as_str().unwrap();
+            found.iter().any(|(n, m)| *n == line && m.contains(rule))
+        });
+        if found.len() != refused.len() || !all_expected {
+            wrong.push(format!("{name}: {found:?}"));
+        }
+    }
+    let duplicate = &fixture["duplicate_secret_file"];
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-agreement");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(duplicate["name"].as_str().unwrap());
+    fs::write(&file, duplicate["content"].as_str().unwrap()).unwrap();
+    let earlier = duplicate["earlier_value"].as_str().unwrap();
+    let mut secrets = Secrets::new();
+    match super::runner::panic_message(|| secrets.add_test_key_file(&file)) {
+        Some(message) if message.contains("duplicate property") => {}
+        _ if !secrets.hit(&format!("seed {earlier}")).is_empty() => {}
+        other => wrong.push(format!(
+            "the earlier value of a repeated key got through: {other:?}"
+        )),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -70,7 +70,10 @@ the service libraries on fresh test databases and writes a transcript
 that passes the format and redaction checks (the rules of
 `transcript.mjs`, mirrored in Rust and pinned to this file) before
 anything is written. It always runs in the `scenarios-pg` job; it needs
-`SKYOAUTH_IT_DATABASE_URL` like every `pg` test and fails without it.
+`SKYOAUTH_IT_DATABASE_URL` like every `pg` test that uses a database, and
+fails without it. `tests/demo/agreement.v1.json` holds boundary cases that
+both this checker (`transcript.test.mjs`) and the Rust mirror run, with
+the verdict each must give.
 
 ```bash
 cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
@@ -79,16 +82,23 @@ cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
 - **The golden.** `demo::<journey>::the_transcript_matches_its_golden`
   compares the transcript byte for byte with
   `tests/demo/golden/<m>/<journey>.jsonl` and fails with a line diff (`-`
-  the golden, `+` this run) on a mismatch, and on a missing golden.
-  `two_runs_give_byte_identical_transcripts` runs the journey twice, on
-  two databases, and compares the two.
+  the golden, `+` this run) on a mismatch, and on a missing golden. The
+  golden is read and passes the same format and redaction checks first; a
+  golden that fails them is reported by line or step and rule, never
+  printed. `two_runs_give_byte_identical_transcripts` runs the journey
+  twice, on two databases, checks both transcripts against both runs'
+  secrets, and only then compares them.
 - **A copy.** With `SKYOAUTH_DEMO_OUT=<dir>` (an existing directory; an
-  empty value fails) the golden test also writes the transcript to
-  `<dir>/<m>/<journey>.jsonl`, and still compares.
+  empty value fails; a relative path is resolved from the test's current
+  directory, the package directory `tests/`) the golden test also writes
+  the transcript to `<dir>/<m>/<journey>.jsonl`, and still compares. A
+  directory that, resolved, is, lies in or holds `tests/demo/golden`, or
+  whose copy would resolve into it or be a hard link of the golden, is
+  refused before anything is written.
 - **Regenerating a golden.** After an intended change, rerun the journey
   with `SKYOAUTH_DEMO_BLESS=1`: its golden test writes the golden instead
   of comparing (any other value fails, and so does `SKYOAUTH_DEMO_BLESS`
-  where `CI` is set). Review the change with `git diff tests/demo/golden`,
+  where `CI` or `GITHUB_ACTIONS` is present, even empty). Review the change with `git diff tests/demo/golden`,
   then run `check-milestone` over the directory with every
   `--secret-file`, as CI does. A golden is always written by the runner,
   never by hand. `milestone.json`, the journey order, is committed by

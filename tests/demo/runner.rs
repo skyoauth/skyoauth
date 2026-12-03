@@ -37,26 +37,41 @@
 //!    of the checker's rules and no value of a secret-holding variable,
 //!    and no machine-specific value. It runs before anything is written or
 //!    printed, so neither a file nor a diff can carry a leak.
-//! 3. When `SKYOAUTH_DEMO_OUT` ([`OUT_VAR`]) is set, the transcript is
-//!    written to `<dir>/<m>/<journey>.jsonl` (`<m>` the lower-case
-//!    milestone, as under `tests/demo/golden/`); the directory must exist.
-//!    An empty value is an error, not "unset".
-//! 4. With `SKYOAUTH_DEMO_BLESS=1` ([`BLESS_VAR`]) the transcript is
+//! 3. When `SKYOAUTH_DEMO_OUT` ([`OUT_VAR`]) is set, it must name an
+//!    existing directory (an empty value is an error, not "unset") apart
+//!    from the golden tree: one that is, lies in or holds
+//!    `tests/demo/golden`, or whose copy's milestone directory or file
+//!    resolves into it (a symlink, `..`, a relative path, a hard link of
+//!    the golden), is refused before anything is written.
+//! 4. Unless blessing, the golden is read and passes the same format and
+//!    redaction checks (against the same secrets) before anything is
+//!    written: a golden that fails them is reported by line or step and
+//!    rule, with no diff, so no unchecked text is printed.
+//! 5. The copy is written to `<dir>/<m>/<journey>.jsonl` (`<m>` the
+//!    lower-case milestone, as under `tests/demo/golden/`), through a
+//!    temporary file renamed into place.
+//! 6. With `SKYOAUTH_DEMO_BLESS=1` ([`BLESS_VAR`]) the transcript is
 //!    written as the golden, `tests/demo/golden/<m>/<journey>.jsonl`, in
 //!    place of the comparison; the blessed file is then reviewed with
-//!    `git diff`. Any other value, or the variable set where `CI` is set,
-//!    fails the test. Otherwise the transcript is compared byte for byte
-//!    with the committed golden, and a mismatch (or a missing golden)
-//!    fails the test with a line diff. There is no skip: unset variables
-//!    mean "compare", and the journey always runs (layout §1.2, "never
-//!    pass vacuously").
+//!    `git diff`. Any other value, or the variable set where `CI` or
+//!    `GITHUB_ACTIONS` is present (with any value, empty included), fails
+//!    the test. Otherwise the
+//!    transcript is compared byte for byte with the golden, and a mismatch
+//!    (or a missing golden) fails the test with a line diff of the two
+//!    checked texts. There is no skip: unset variables mean "compare", and
+//!    the journey always runs (layout §1.2, "never pass vacuously").
+//!
+//! The two-run test ([`assert_identical`]) checks both transcripts against
+//! both runs' secrets before it prints a diff.
 //!
 //! nextest runs each test in its own process, in parallel: each journey
 //! writes only its own file, and only its golden test writes (the two-run
 //! test writes nothing), so no two tests share a file (§2).
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -70,6 +85,9 @@ pub(super) const BLESS_VAR: &str = "SKYOAUTH_DEMO_BLESS";
 pub(super) const MAX_COLUMNS: usize = 120;
 /// Characters of a chapter's text (the checker's `MAX_CHAPTER_CHARS`).
 pub(super) const MAX_CHAPTER_CHARS: usize = 80;
+/// Bytes of a serialized record, its line feed not counted (the checker's
+/// `MAX_RECORD_BYTES`).
+pub(super) const MAX_RECORD_BYTES: usize = 16384;
 
 /// A record type of the transcript format (the checker's `TYPES`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,7 +236,14 @@ impl Transcript {
         if let Err(problem) = text_problem(kind, &text, step, self.journey) {
             panic!("the {} record at step {step}: {problem}", kind.as_str());
         }
-        self.records.push(Record { step, kind, text });
+        let record = Record { step, kind, text };
+        if line(&record).len() > MAX_RECORD_BYTES {
+            panic!(
+                "the {} record at step {step}: record longer than {MAX_RECORD_BYTES} bytes",
+                kind.as_str()
+            );
+        }
+        self.records.push(record);
     }
 }
 
@@ -250,7 +275,11 @@ fn text_problem(kind: Kind, text: &str, step: u64, journey: &Journey) -> Result<
             return Err("a character that is not printable ASCII".into());
         }
         if line.len() > MAX_COLUMNS {
-            return Err(format!("a line over {MAX_COLUMNS} characters"));
+            return Err(format!(
+                "text line {} is {} characters, over the {MAX_COLUMNS}-column cap",
+                index + 1,
+                line.len()
+            ));
         }
     }
     match (kind, step) {
@@ -331,7 +360,8 @@ pub(super) fn count(n: i64) -> String {
     decimal(u64::try_from(n).expect("a count is never negative"))
 }
 
-/// Parses `bytes` back into records and checks the format: each line the
+/// Parses `bytes` back into records and checks the format: each line at
+/// most [`MAX_RECORD_BYTES`] bytes and the
 /// canonical serialization of `{"step":N,"type":T,"text":S}` (no other
 /// key), steps `0..n` with no gap, the journey's chapter at step 0 and no
 /// other chapter, every text as [`Transcript`] allows it, and a final line
@@ -347,6 +377,12 @@ pub(super) fn check_format(journey: &Journey, bytes: &str) -> Result<Vec<Record>
     };
     for (index, raw) in body.split('\n').enumerate() {
         let number = index + 1;
+        if raw.len() > MAX_RECORD_BYTES {
+            problems.push(format!(
+                "line {number}: record longer than {MAX_RECORD_BYTES} bytes"
+            ));
+            continue;
+        }
         let Some(record) = parse_line(raw) else {
             problems.push(format!(
                 "line {number}: not a record {{\"step\":N,\"type\":T,\"text\":S}}"
@@ -402,8 +438,8 @@ impl Mode {
     /// one where `CI` is set.
     pub(super) fn from_env() -> Self {
         Self {
-            out: out_dir(),
-            bless: bless(),
+            out: out_dir(&|name| env::var_os(name)),
+            bless: bless(&|name| env::var_os(name)),
         }
     }
 }
@@ -423,7 +459,18 @@ pub(super) fn finish(transcript: &Transcript, secrets: &Secrets) {
 }
 
 /// [`finish`] with the golden at `golden` (shown as `shown`) and the mode
-/// given: the runner's own tests pass a scratch golden.
+/// given: the runner's own tests pass a scratch golden. The golden lies in
+/// `<tree>/<m>/`, `<tree>` its golden tree (`tests/demo/golden` for a
+/// journey).
+///
+/// Order, so that nothing unchecked is written or printed and the golden is
+/// never written outside a bless: this run's transcript is checked; an
+/// `SKYOAUTH_DEMO_OUT` that overlaps the golden tree is refused
+/// ([`refuse_overlap`]); the golden is read and checked like a transcript
+/// ([`validate`], against the same secrets) before anything is written;
+/// then the copy is written (to a temporary file renamed into place, so
+/// never through a link); then the golden is written (bless) or compared,
+/// and only checked text reaches the diff.
 pub(super) fn finish_with(
     transcript: &Transcript,
     secrets: &Secrets,
@@ -432,28 +479,31 @@ pub(super) fn finish_with(
     mode: &Mode,
 ) {
     let journey = transcript.journey();
-    let bytes = checked(transcript, secrets);
-    if let Some(dir) = &mode.out {
-        let dir = dir.join(journey.milestone_dir());
+    let bytes = checked(transcript, &[secrets]);
+    if let Some(out) = &mode.out {
+        refuse_overlap(out, journey, golden, shown);
+    }
+    let expected = if mode.bless {
+        None
+    } else {
+        Some(read_golden(journey, golden, shown, secrets))
+    };
+    if let Some(out) = &mode.out {
+        let dir = out.join(journey.milestone_dir());
         fs::create_dir_all(&dir).unwrap_or_else(|err| {
             panic!("{OUT_VAR}: cannot create the milestone directory: {err}")
         });
-        fs::write(dir.join(journey.file_name()), &bytes)
+        let partial = dir.join(format!(".{}.partial", journey.file_name()));
+        fs::write(&partial, &bytes)
+            .and_then(|()| fs::rename(&partial, dir.join(journey.file_name())))
             .unwrap_or_else(|err| panic!("{OUT_VAR}: cannot write the transcript: {err}"));
     }
-    if mode.bless {
+    let Some(expected) = expected else {
         let parent = golden.parent().unwrap();
         fs::create_dir_all(parent).unwrap();
         fs::write(golden, &bytes).unwrap();
         eprintln!("{BLESS_VAR}=1: wrote {shown}; review it with git diff");
         return;
-    }
-    let expected = match fs::read_to_string(golden) {
-        Ok(expected) => expected,
-        Err(err) => panic!(
-            "no readable golden transcript {shown} ({err}); write it with {BLESS_VAR}=1 \
-             (scripts/demo/README.md, \"Journeys and golden transcripts\") and review it"
-        ),
     };
     assert!(
         expected == bytes,
@@ -464,47 +514,170 @@ pub(super) fn finish_with(
     );
 }
 
+/// The golden at `golden`, once it passed the format and redaction checks
+/// of a transcript of `journey`; panics otherwise, naming each problem by
+/// its line or step and rule (`golden line N: ...`, `golden step N: ...`),
+/// never with its text, and without a diff.
+fn read_golden(journey: &Journey, golden: &Path, shown: &str, secrets: &Secrets) -> String {
+    let expected = match fs::read_to_string(golden) {
+        Ok(expected) => expected,
+        Err(err) => panic!(
+            "no readable golden transcript {shown} ({err}); write it with {BLESS_VAR}=1 \
+             (scripts/demo/README.md, \"Journeys and golden transcripts\") and review it"
+        ),
+    };
+    match validate(journey, &expected, &[secrets]) {
+        Ok(()) => expected,
+        Err(Refusal::Format(problems)) => panic!(
+            "the golden {shown} is not in the checker's format, so no diff is printed; if this \
+             run is right, rerun with {BLESS_VAR}=1 and review the change:\n{}",
+            prefixed("golden", &problems)
+        ),
+        Err(Refusal::Leaks(problems)) => panic!(
+            "the golden {shown} holds what a transcript must never show, so no diff is printed:\n{}",
+            prefixed("golden", &problems)
+        ),
+    }
+}
+
+/// Refuses an `SKYOAUTH_DEMO_OUT` directory `out` whose copy could touch
+/// the golden tree of `golden` (`<tree>/<m>/<file>`), all paths resolved
+/// (symlinks, `..`, relative paths): `out` inside the tree or holding it,
+/// the copy's milestone directory or file resolving into it, or the
+/// copy's file a hard link of the golden. Runs before anything is written.
+fn refuse_overlap(out: &Path, journey: &Journey, golden: &Path, shown: &str) {
+    let refuse = |what: &str| -> ! {
+        panic!(
+            "{OUT_VAR} overlaps the golden tree of {shown} ({what}): name a directory apart \
+             from it; nothing was written"
+        )
+    };
+    let tree = golden
+        .parent()
+        .and_then(Path::parent)
+        .expect("a golden lies in <tree>/<milestone>/");
+    let tree = fs::canonicalize(tree)
+        .unwrap_or_else(|err| panic!("the golden tree of {shown} cannot be resolved: {err}"));
+    let overlaps = |path: &Path| path.starts_with(&tree) || tree.starts_with(path);
+    let dir =
+        fs::canonicalize(out).unwrap_or_else(|err| panic!("{OUT_VAR} cannot be resolved: {err}"));
+    if overlaps(&dir) {
+        refuse("the directory");
+    }
+    let milestone = out.join(journey.milestone_dir());
+    if fs::canonicalize(&milestone).is_ok_and(|path| overlaps(&path)) {
+        refuse("its milestone directory");
+    }
+    let file = milestone.join(journey.file_name());
+    if fs::canonicalize(&file).is_ok_and(|path| overlaps(&path)) {
+        refuse("the copy's file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(copy), Ok(original)) = (fs::metadata(&file), fs::metadata(golden))
+            && copy.dev() == original.dev()
+            && copy.ino() == original.ino()
+        {
+            refuse("the copy's file is a hard link of the golden");
+        }
+    }
+}
+
 /// The two-run comparison of §6.6: both transcripts pass the format and
-/// redaction checks and are byte-identical.
-pub(super) fn assert_identical(first: &Transcript, second: &Transcript, secrets: &Secrets) {
-    let first_bytes = checked(first, secrets);
-    let second_bytes = checked(second, secrets);
+/// redaction checks, each against every run's secrets (`secrets`), before
+/// anything is printed, and are byte-identical.
+pub(super) fn assert_identical(first: &Transcript, second: &Transcript, secrets: &[&Secrets]) {
+    let id = first.journey().id;
+    let mut texts = Vec::new();
+    for (who, transcript) in [("first run", first), ("second run", second)] {
+        let bytes = transcript.to_jsonl();
+        match validate(transcript.journey(), &bytes, secrets) {
+            Ok(()) => texts.push(bytes),
+            Err(Refusal::Format(problems)) => panic!(
+                "two runs of {id}: the {who}'s transcript is not in the checker's format, so no \
+                 diff is printed:\n{}",
+                prefixed(who, &problems)
+            ),
+            Err(Refusal::Leaks(problems)) => panic!(
+                "two runs of {id}: the {who}'s transcript holds what it must never show, so no \
+                 diff is printed:\n{}",
+                prefixed(who, &problems)
+            ),
+        }
+    }
     assert!(
-        first_bytes == second_bytes,
-        "two runs of {} gave different transcripts (- first run, + second run):\n{}",
-        first.journey().id,
-        diff(&first_bytes, &second_bytes)
+        texts[0] == texts[1],
+        "two runs of {id} gave different transcripts (- first run, + second run):\n{}",
+        diff(&texts[0], &texts[1])
     );
+}
+
+/// Why a text may not be written or printed: its format problems (then no
+/// redaction check ran), or what it holds that it must never show. Each
+/// message names a line or step and a rule, never the text.
+enum Refusal {
+    Format(Vec<String>),
+    Leaks(Vec<String>),
+}
+
+/// The format check of a transcript of `journey`, then the redaction check
+/// against each of `secrets` (each problem once).
+fn validate(journey: &Journey, bytes: &str, secrets: &[&Secrets]) -> Result<(), Refusal> {
+    let records = check_format(journey, bytes).map_err(Refusal::Format)?;
+    let raw: Vec<&str> = bytes.lines().collect();
+    let mut leaks: Vec<String> = Vec::new();
+    for secrets in secrets {
+        for leak in redaction::check(&records, &raw, secrets) {
+            if !leaks.contains(&leak) {
+                leaks.push(leak);
+            }
+        }
+    }
+    if leaks.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal::Leaks(leaks))
+    }
+}
+
+fn prefixed(who: &str, problems: &[String]) -> String {
+    problems
+        .iter()
+        .map(|problem| format!("{who} {problem}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The serialized transcript, once it passed the format and redaction
 /// checks; panics with their messages otherwise (which never repeat a
 /// record's text).
-fn checked(transcript: &Transcript, secrets: &Secrets) -> String {
+fn checked(transcript: &Transcript, secrets: &[&Secrets]) -> String {
     let journey = transcript.journey();
     let bytes = transcript.to_jsonl();
-    let records = match check_format(journey, &bytes) {
-        Ok(records) => records,
-        Err(problems) => panic!(
+    match validate(journey, &bytes, secrets) {
+        Ok(()) => bytes,
+        Err(Refusal::Format(problems)) => panic!(
             "the transcript of {} is not in the checker's format:\n{}",
             journey.id,
             problems.join("\n")
         ),
-    };
-    let raw: Vec<&str> = bytes.lines().collect();
-    let leaks = redaction::check(&records, &raw, secrets);
-    assert!(
-        leaks.is_empty(),
-        "the transcript of {} holds what it must never show (nothing was written):\n{}",
-        journey.id,
-        leaks.join("\n")
-    );
-    bytes
+        Err(Refusal::Leaks(problems)) => panic!(
+            "the transcript of {} holds what it must never show (nothing was written):\n{}",
+            journey.id,
+            problems.join("\n")
+        ),
+    }
 }
 
-/// The directory of `SKYOAUTH_DEMO_OUT`, when it is set.
-fn out_dir() -> Option<PathBuf> {
-    let value = env::var_os(OUT_VAR)?;
+/// How the runner reads an environment variable: the process environment
+/// in a journey, a table in the runner's own tests.
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// The directory of `SKYOAUTH_DEMO_OUT`, when it is set; panics when it is
+/// set but empty or names no existing directory.
+fn out_dir(lookup: Lookup<'_>) -> Option<PathBuf> {
+    let value = lookup(OUT_VAR)?;
     assert!(
         !value.is_empty(),
         "{OUT_VAR} is set but empty: unset it, or name an existing directory"
@@ -518,15 +691,17 @@ fn out_dir() -> Option<PathBuf> {
 }
 
 /// Whether `SKYOAUTH_DEMO_BLESS=1` is set; any other value fails, and so
-/// does blessing where `CI` is set (a CI run compares, it never blesses).
-fn bless() -> bool {
-    let Some(value) = env::var_os(BLESS_VAR) else {
+/// does blessing where `CI` or `GITHUB_ACTIONS` is present, with any value,
+/// empty included (a CI run compares, it never blesses).
+fn bless(lookup: Lookup<'_>) -> bool {
+    let Some(value) = lookup(BLESS_VAR) else {
         return false;
     };
     assert!(value == "1", "{BLESS_VAR} must be unset or exactly 1");
     assert!(
-        env::var_os("CI").is_none_or(|ci| ci.is_empty()),
-        "{BLESS_VAR}=1 where CI is set: a CI run compares with the golden, it never writes it"
+        lookup("CI").is_none() && lookup("GITHUB_ACTIONS").is_none(),
+        "{BLESS_VAR}=1 where CI is set (CI or GITHUB_ACTIONS is present): a CI run compares \
+         with the golden, it never writes it"
     );
     true
 }
@@ -692,6 +867,15 @@ fn the_diff_names_the_changed_lines() {
 /// parallel tests share none).
 #[cfg(test)]
 fn scratch(test: &str) -> (Transcript, PathBuf) {
+    let (transcript, _, golden) = scratch_tree(test);
+    (transcript, golden)
+}
+
+/// [`scratch`] with its directory: `<dir>/golden/m1a/m1a-99.jsonl` is the
+/// golden (not written), `<dir>/golden` its golden tree, as
+/// `tests/demo/golden` is for a journey; `<dir>` is emptied first.
+#[cfg(test)]
+fn scratch_tree(test: &str) -> (Transcript, PathBuf, PathBuf) {
     static JOURNEY: Journey = Journey {
         milestone: "M1a",
         id: "M1a-99",
@@ -700,11 +884,26 @@ fn scratch(test: &str) -> (Transcript, PathBuf) {
     let mut transcript = Transcript::new(&JOURNEY);
     transcript.caption("A caption");
     transcript.output(&["applied"]);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-runner");
-    fs::create_dir_all(&dir).unwrap();
-    let golden = dir.join(format!("{test}.jsonl"));
-    let _ = fs::remove_file(&golden);
-    (transcript, golden)
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("demo-runner")
+        .join(test);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("golden").join("m1a")).unwrap();
+    let golden = dir.join("golden").join("m1a").join("m1a-99.jsonl");
+    (transcript, dir, golden)
+}
+
+/// The message of the panic `f` raised, or `None` when it returned.
+#[cfg(test)]
+pub(super) fn panic_message(f: impl FnOnce()) -> Option<String> {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+    Some(
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]
@@ -754,5 +953,402 @@ fn differing_runs_fail() {
     let mut second = Transcript::new(first.journey());
     second.caption("A caption");
     second.output(&["pending"]);
-    assert_identical(&first, &second, &Secrets::new());
+    assert_identical(&first, &second, &[&Secrets::new()]);
+}
+
+/// Finding 1 of the review of #260: an OUT directory that is, holds or
+/// lies in the golden tree, or whose destination aliases the golden, is
+/// refused before anything is written, and the golden stays as it was.
+#[cfg(unix)]
+#[test]
+fn an_out_directory_overlapping_the_goldens_is_refused_before_any_write() {
+    let (transcript, dir, golden) =
+        scratch_tree("an_out_directory_overlapping_the_goldens_is_refused_before_any_write");
+    let root = golden.parent().unwrap().parent().unwrap().to_owned();
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    // A relative path from the current directory to the golden tree.
+    let cwd = env::current_dir().unwrap();
+    let mut relative = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        relative.push("..");
+    }
+    relative.push(root.strip_prefix("/").unwrap());
+    std::os::unix::fs::symlink(&root, work.join("tree-link")).unwrap();
+    // The two spellings below name a directory holding the golden tree
+    // that holds no milestone directory of its own, so only the resolved
+    // OUT directory itself shows the overlap.
+    std::os::unix::fs::symlink(&dir, work.join("holder-link")).unwrap();
+    fs::create_dir_all(work.join("milestone-link")).unwrap();
+    std::os::unix::fs::symlink(root.join("m1a"), work.join("milestone-link").join("m1a")).unwrap();
+    fs::create_dir_all(work.join("file-link").join("m1a")).unwrap();
+    fs::create_dir_all(work.join("hard-link").join("m1a")).unwrap();
+    let mismatching = transcript.to_jsonl().replace("applied", "pending");
+    let cases: [(&str, PathBuf, bool); 12] = [
+        ("the golden tree", root.clone(), false),
+        (
+            "a symlink to the golden tree",
+            work.join("tree-link"),
+            false,
+        ),
+        ("a path through ..", root.join("m1a").join(".."), false),
+        ("a relative path", relative, false),
+        (
+            "a directory inside the golden tree",
+            root.join("m1a"),
+            false,
+        ),
+        ("a directory holding the golden tree", dir.clone(), false),
+        (
+            "a symlink to a directory holding the golden tree",
+            work.join("holder-link"),
+            false,
+        ),
+        (
+            "a path through .. to a directory holding the golden tree",
+            work.join(".."),
+            false,
+        ),
+        (
+            "a milestone directory linked into the goldens",
+            work.join("milestone-link"),
+            false,
+        ),
+        (
+            "a destination file linked to the golden",
+            work.join("file-link"),
+            false,
+        ),
+        (
+            "a destination file hard-linked to the golden",
+            work.join("hard-link"),
+            false,
+        ),
+        ("the golden tree, blessing", root.clone(), true),
+    ];
+    let mut wrong = Vec::new();
+    for (label, out, bless) in cases {
+        fs::write(&golden, &mismatching).unwrap();
+        let dest = work.join("file-link").join("m1a").join("m1a-99.jsonl");
+        let _ = fs::remove_file(&dest);
+        std::os::unix::fs::symlink(&golden, &dest).unwrap();
+        let dest = work.join("hard-link").join("m1a").join("m1a-99.jsonl");
+        let _ = fs::remove_file(&dest);
+        fs::hard_link(&golden, &dest).unwrap();
+        let mode = Mode {
+            out: Some(out),
+            bless,
+        };
+        let message = panic_message(|| {
+            finish_with(&transcript, &Secrets::new(), &golden, "scratch", &mode);
+        });
+        let kept = fs::read_to_string(&golden).unwrap() == mismatching;
+        match message {
+            Some(message) if message.contains("overlaps the golden") && kept => {}
+            Some(message) => wrong.push(format!(
+                "{label}: failed otherwise (golden kept: {kept}): {}",
+                message.lines().next().unwrap_or_default()
+            )),
+            None => wrong.push(format!("{label}: passed (golden kept: {kept})")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An OUT directory apart from the goldens gets the copy, and the
+/// comparison still fails on a mismatch.
+#[test]
+fn an_out_directory_apart_from_the_goldens_gets_the_copy() {
+    let (transcript, dir, golden) =
+        scratch_tree("an_out_directory_apart_from_the_goldens_gets_the_copy");
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let mismatching = transcript.to_jsonl().replace("applied", "pending");
+    fs::write(&golden, &mismatching).unwrap();
+    let mode = Mode {
+        out: Some(out.clone()),
+        bless: false,
+    };
+    let message = panic_message(|| {
+        finish_with(&transcript, &Secrets::new(), &golden, "scratch", &mode);
+    })
+    .expect("a mismatch passed");
+    assert!(
+        message.contains("differs from its golden scratch"),
+        "{message}"
+    );
+    assert!(
+        fs::read_to_string(out.join("m1a").join("m1a-99.jsonl")).unwrap() == transcript.to_jsonl()
+    );
+    assert!(fs::read_to_string(&golden).unwrap() == mismatching);
+}
+
+/// Finding 3: a golden that holds a secret, or is not in the format, is
+/// reported by rule and position; none of its text is printed.
+#[test]
+fn a_golden_holding_a_secret_is_reported_without_its_text() {
+    let (transcript, golden) = scratch("a_golden_holding_a_secret_is_reported_without_its_text");
+    let secret = "golden-s3cr3t-0001";
+    let mut secrets = Secrets::new();
+    secrets.add("a test secret", secret);
+    let jwt = [
+        "ey",
+        "JhbGciOiJFUzI1NiJ9.",
+        "eyJzdWIiOiJ3bGQifQ.",
+        "c2lnbmF0dXJl",
+    ]
+    .concat();
+    let bytes = transcript.to_jsonl();
+    let cases = [
+        (
+            "a registered value",
+            bytes.replace("applied", &format!("applied {secret}")),
+            "golden step 2: the value of a test secret",
+            secret.to_owned(),
+        ),
+        (
+            "a secret shape",
+            bytes.replace("applied", &format!("applied {jwt}")),
+            "golden step 2: JWT-shaped string",
+            jwt.clone(),
+        ),
+        (
+            "a fourth key",
+            bytes.replace("\"applied\"}", &format!("\"applied\",\"x\":\"{secret}\"}}")),
+            "golden line 3:",
+            secret.to_owned(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, content, expected, value) in cases {
+        fs::write(&golden, &content).unwrap();
+        let message = panic_message(|| {
+            finish_with(&transcript, &secrets, &golden, "scratch", &COMPARE);
+        })
+        .unwrap_or_default();
+        // The records' texts: "A caption" and "applied" are in both.
+        let printed = message.contains("A caption") || message.contains("applied");
+        if !message.contains(expected) || message.contains(&value) || printed {
+            wrong.push(format!(
+                "{label}: names it: {}, prints the value: {}, prints a record: {printed}",
+                message.contains(expected),
+                message.contains(&value),
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Finding 3: the second run's transcript is checked against that run's
+/// own secrets before any diff prints it.
+#[test]
+fn a_second_run_holding_its_own_secret_is_reported_without_its_text() {
+    let (first, _) = scratch("a_second_run_holding_its_own_secret_is_reported_without_its_text");
+    let secret = "second-run-s3cr3t-02";
+    let first_secrets = Secrets::new();
+    let mut second_secrets = Secrets::new();
+    second_secrets.add("the second run's database", secret);
+    let mut second = Transcript::new(first.journey());
+    second.caption("A caption");
+    second.output(&[format!("applied {secret}")]);
+    // As the journey's two-run test calls it: with both runs' secrets.
+    let message = panic_message(|| {
+        assert_identical(&first, &second, &[&first_secrets, &second_secrets]);
+    })
+    .expect("two different runs passed");
+    assert!(!message.contains(secret), "the secret was printed");
+    assert!(
+        message.contains("second run step 2: the value of the second run's database"),
+        "{message}"
+    );
+}
+
+/// A lookup of the variables `vars` (name, value), as the environment
+/// would answer.
+#[cfg(test)]
+fn table<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| OsString::from(value))
+    }
+}
+
+/// A label, the variables set, and the expected panic message part.
+#[cfg(test)]
+type EnvCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+/// Finding 5 and D3/D4 of the review of #260: blessing needs exactly `1`,
+/// and is refused where `CI` is present (empty included) or
+/// `GITHUB_ACTIONS` is present.
+#[test]
+fn blessing_is_refused_in_ci_and_needs_exactly_one() {
+    assert!(bless(&table(&[(BLESS_VAR, "1")])));
+    assert!(!bless(&table(&[])));
+    assert!(!bless(&table(&[("CI", ""), ("GITHUB_ACTIONS", "true")])));
+    let refused: [EnvCase<'_>; 6] = [
+        (
+            "CI empty",
+            &[(BLESS_VAR, "1"), ("CI", "")],
+            "where CI is set",
+        ),
+        (
+            "CI true",
+            &[(BLESS_VAR, "1"), ("CI", "true")],
+            "where CI is set",
+        ),
+        (
+            "GITHUB_ACTIONS true",
+            &[(BLESS_VAR, "1"), ("GITHUB_ACTIONS", "true")],
+            "where CI is set",
+        ),
+        (
+            "GITHUB_ACTIONS empty",
+            &[(BLESS_VAR, "1"), ("GITHUB_ACTIONS", "")],
+            "where CI is set",
+        ),
+        (
+            "a value but 1",
+            &[(BLESS_VAR, "yes")],
+            "must be unset or exactly 1",
+        ),
+        (
+            "an empty value",
+            &[(BLESS_VAR, "")],
+            "must be unset or exactly 1",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, vars, expected) in refused {
+        let message = panic_message(|| {
+            bless(&table(vars));
+        });
+        if !message.as_deref().is_some_and(|m| m.contains(expected)) {
+            wrong.push(format!("{label}: {message:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// D3: `SKYOAUTH_DEMO_OUT` set but empty, or naming no directory, is
+/// refused; unset means no copy.
+#[test]
+fn an_empty_or_missing_out_directory_is_refused() {
+    let (_, dir, golden) = scratch_tree("an_empty_or_missing_out_directory_is_refused");
+    assert!(out_dir(&table(&[])).is_none());
+    let here = dir.to_str().unwrap();
+    assert!(out_dir(&table(&[(OUT_VAR, here)])) == Some(dir.clone()));
+    let missing = dir.join("missing");
+    let file = golden.to_str().unwrap();
+    fs::write(&golden, "x").unwrap();
+    let refused: [(&str, &str, &str); 3] = [
+        ("empty", "", "set but empty"),
+        (
+            "missing",
+            missing.to_str().unwrap(),
+            "does not name an existing directory",
+        ),
+        ("a file", file, "does not name an existing directory"),
+    ];
+    let mut wrong = Vec::new();
+    for (label, value, expected) in refused {
+        let message = panic_message(|| {
+            out_dir(&table(&[(OUT_VAR, value)]));
+        });
+        if !message.as_deref().is_some_and(|m| m.contains(expected)) {
+            wrong.push(format!("{label}: {message:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// D3: a transcript that fails the redaction check is not copied to
+/// `SKYOAUTH_DEMO_OUT`, compared or blessed: the test fails and no file is
+/// written (the golden stays as it was).
+#[test]
+fn a_leaking_transcript_writes_nothing() {
+    let (_, dir, golden) = scratch_tree("a_leaking_transcript_writes_nothing");
+    let secret = "leaking-s3cr3t-0003";
+    let mut secrets = Secrets::new();
+    secrets.add("a test secret", secret);
+    let (clean, _) = scratch("a_leaking_transcript_writes_nothing_clean");
+    let mut leaking = Transcript::new(clean.journey());
+    leaking.caption("A caption");
+    leaking.output(&[format!("applied {secret}")]);
+    fs::write(&golden, clean.to_jsonl()).unwrap();
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    for bless in [false, true] {
+        let mode = Mode {
+            out: Some(out.clone()),
+            bless,
+        };
+        let message = panic_message(|| {
+            finish_with(&leaking, &secrets, &golden, "scratch", &mode);
+        })
+        .expect("a leaking transcript passed");
+        assert!(
+            message.contains("step 2: the value of a test secret"),
+            "{message}"
+        );
+        assert!(!message.contains(secret), "the secret was printed");
+        assert!(
+            fs::read_dir(&out).unwrap().next().is_none(),
+            "bless {bless}: something was written to the OUT directory"
+        );
+        assert!(fs::read_to_string(&golden).unwrap() == clean.to_jsonl());
+    }
+}
+
+/// Item 4 and D6 of the review of #260: a record is at most 16384 bytes
+/// as serialized (the checker's `MAX_RECORD_BYTES`): the format check
+/// refuses a longer one, and the emitter never writes one.
+#[test]
+fn a_record_over_the_byte_cap_is_refused() {
+    static JOURNEY: Journey = Journey {
+        milestone: "M1a",
+        id: "M1a-99",
+        title: "a cap test",
+    };
+    // Lines of 100 characters, as the Node test's, and one shorter line,
+    // to `bytes` bytes as serialized.
+    let lines_of = |bytes: usize| {
+        let frame = "{\"step\":1,\"type\":\"output\",\"text\":\"\"}".len();
+        let full = (bytes - frame - 1) / 102;
+        let mut lines = vec!["y".repeat(100); full];
+        lines.push("y".repeat(bytes - frame - full * 102));
+        lines
+    };
+    let mut wrong = Vec::new();
+    for (bytes, accepted) in [(16_384, true), (16_385, false)] {
+        let mut transcript = Transcript::new(&JOURNEY);
+        let lines = lines_of(bytes);
+        let emitted = panic_message(|| transcript.output(&lines));
+        let line = transcript.to_jsonl().lines().nth(1).map(str::len);
+        let chapter = transcript.to_jsonl();
+        let record = {
+            let mut t = Transcript::new(&JOURNEY);
+            t.records.push(Record {
+                step: 1,
+                kind: Kind::Output,
+                text: lines.join("\n"),
+            });
+            t.to_jsonl()
+        };
+        let size = record.lines().nth(1).unwrap().len();
+        assert!(size == bytes, "the test built {size} bytes, not {bytes}");
+        let checked = check_format(&JOURNEY, &record);
+        match (accepted, emitted, checked) {
+            (true, None, Ok(_)) if line == Some(bytes) => {}
+            (false, Some(m), Err(problems))
+                if m.contains("record longer than 16384 bytes")
+                    && problems == ["line 2: record longer than 16384 bytes"]
+                    && chapter.lines().count() == 1 => {}
+            (_, emitted, checked) => wrong.push(format!(
+                "{bytes} bytes: emitter {emitted:?}, format check {:?}",
+                checked.err()
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

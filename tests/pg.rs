@@ -2,8 +2,10 @@
 //! (docs/testing/conformance-layout.md §1.1), run by the `scenarios-pg` CI
 //! job as `cargo nextest run -p skyoauth-scenarios --test pg`.
 //!
-//! Every test needs `SKYOAUTH_IT_DATABASE_URL` and fails without it
-//! ([`skyoauth_scenarios::pg::TestDb`]). The two binary tests of
+//! Every test that uses a database needs `SKYOAUTH_IT_DATABASE_URL` and
+//! fails without it ([`skyoauth_scenarios::pg::TestDb`]); the tests that
+//! use none (several harness tests, most `demo::runner` and
+//! `demo::redaction` tests) run without it, and the job always sets it. The two binary tests of
 //! `harness::local_client_round_trip` also need `SKYOAUTH_OPERATOR_BIN`, the
 //! absolute path of the built `skyoauth-operator`, and fail loudly without
 //! it. Modules come from the layer
@@ -13,7 +15,10 @@
 //! (layout §3). `security::grant_fixture` is a helper module of the A38 and
 //! A53 tests (its `github_policy` also of the A26, A29 and A43 tests and of
 //! `security::selection_fixture`), `security::selection_fixture` one of the
-//! A02, A25 and A50 tests, and `security::egress_fixture` one of every test
+//! A02, A25 and A50 tests, `security::source_rows` (the expected row of a
+//! trust-source write and a stored source's unchanged mutable columns) one
+//! of the A54 tests and of `demo::m1a_9`, and `security::egress_fixture`
+//! one of every test
 //! that writes trust sources through the bare registry writers (A02, A22,
 //! A24, A25, A26, A29, A37, A38, A43, A50, A53 and A54). The egress fixture
 //! bootstraps the instance, or adopts one the test bootstrapped, and writes
@@ -124,6 +129,8 @@ mod security {
     mod grant_fixture;
     #[path = "selection_fixture.rs"]
     mod selection_fixture;
+    #[path = "source_rows.rs"]
+    pub(crate) mod source_rows;
     #[path = "wire_fixture.rs"]
     pub(crate) mod wire_fixture;
 }

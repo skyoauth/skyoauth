@@ -1,5 +1,9 @@
 # LF in the files the CI scripts hash or compare line by line (matrix_sha256
-# of spec lines, the layout §2 table, the registry TOML), on every checkout.
+# of spec lines, the layout §2 table, the registry TOML, the demo golden
+# transcripts compared byte for byte, the transcript checker whose
+# declarations tests/demo/redaction.rs pins by digest), on every checkout.
 docs/** text=auto eol=lf
 tests/conformance/** text=auto eol=lf
 scripts/ci/** text=auto eol=lf
+tests/demo/** text=auto eol=lf
+scripts/demo/** text=auto eol=lf
