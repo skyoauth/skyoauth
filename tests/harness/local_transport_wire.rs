@@ -394,3 +394,37 @@ async fn the_golden_exchange_is_the_services() {
     server.stop().await;
     db.drop([pool]).await;
 }
+
+/// The golden `status_policy_only` reply, which no step of the exchange
+/// reaches: on a fresh database holding only a policy row of its
+/// `instance_id` (the state the service's first start leaves), a transport
+/// with the fixture's clock answers the golden `status_empty` line with
+/// it, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_golden_policy_only_status_is_the_services() {
+    let fixture = fixture();
+    let exchange = &fixture["exchange"];
+    let replies = list(&fixture, "golden_replies");
+    let reply = case(replies, "status_policy_only");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    sqlx::query("INSERT INTO instance_security_policy (instance_id) VALUES ($1)")
+        .bind(text(&reply["values"], "instance_id"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let server = Server::start(
+        &pool,
+        exchange["id_seed"].as_u64().unwrap(),
+        exchange["now_micros"].as_u64().unwrap(),
+    )
+    .await;
+    let request = text(
+        case(list(&fixture, "golden_requests"), "status_empty"),
+        "line",
+    );
+    let received = server.exchange(request.as_bytes().to_vec()).await;
+    assert_eq!(String::from_utf8(received).unwrap(), text(reply, "line"));
+    server.stop().await;
+    db.drop([pool]).await;
+}
