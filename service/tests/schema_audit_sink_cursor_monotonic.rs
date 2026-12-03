@@ -19,14 +19,21 @@
 //! for nor sees an append that has not committed. The row is never deleted
 //! or truncated, in either replication mode.
 //!
-//! Every refusal is checked for its code, its message and the function
-//! that raised it, and the row is read back unchanged.
+//! Every refusal is checked for its code, its message (the migration's
+//! own text) and the function that raised it, by its identifier, never by
+//! PostgreSQL's wording, which `lc_messages` translates; the row is read
+//! back unchanged.
 //!
-//! The missing head row cannot be reached through the guards: the head is
-//! a singleton seeded by `0002`, and `audit_chain_head_no_delete` and
-//! `_no_truncate` are `ENABLE ALWAYS`. The tests reach it as the table
-//! owner, in a transaction that disables the delete guard, deletes the row
+//! A missing head row, and a cursor above an existing head, cannot be
+//! reached through the guards: the head is a singleton seeded by `0002`
+//! that only advances by one (`audit_chain_head_advance`), and
+//! `audit_chain_head_no_delete` and `_no_truncate` are `ENABLE ALWAYS`.
+//! The tests reach them as the table owner, in a transaction that disables
+//! the head's delete or advance guard, deletes the row or lowers the head,
 //! and is always rolled back.
+//!
+//! The function names the head with the schema the migration ran in; one
+//! test migrates into a schema whose quoted name needs `%I` and holds `$$`.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`); each
 //! test creates and drops its own database. The replica-role test needs
@@ -65,11 +72,26 @@ const NO_HEAD: &str = "BEGIN;
     ALTER TABLE public.audit_chain_head DISABLE TRIGGER audit_chain_head_no_delete;
     DELETE FROM public.audit_chain_head; ";
 
+/// The head [`LOWER_HEAD`] lowers it to.
+const LOWERED: i64 = 3;
+
+/// Opens a transaction in which the audit chain head is at [`LOWERED`],
+/// below [`HEAD`]: the table owner disables the head's advance guard and
+/// sets it back. The transaction is always rolled back.
+const LOWER_HEAD: &str = r"BEGIN;
+    ALTER TABLE public.audit_chain_head DISABLE TRIGGER audit_chain_head_advance;
+    UPDATE public.audit_chain_head SET sequence = 3,
+        head_hash = '\x0303030303030303030303030303030303030303030303030303030303030303'; ";
+
+/// A schema whose name only a quoted identifier keeps (upper case, a
+/// space) and that holds `$$`, as in `schema_foundation.rs`.
+const ODD_SCHEMA: &str = "Audit $$2026";
+
 /// A migrated database with the audit chain at [`HEAD`].
 async fn migrated() -> (TestDb, PgPool) {
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    persistence::migrate(&pool).await.unwrap();
+    migrate(&pool).await;
     let mut conn = pool.acquire().await.unwrap();
     for sequence in 1..=HEAD {
         append(&mut conn, sequence).await;
@@ -77,6 +99,10 @@ async fn migrated() -> (TestDb, PgPool) {
     assert_eq!(head(&mut conn).await, Some(HEAD));
     drop(conn);
     (db, pool)
+}
+
+async fn migrate(pool: &PgPool) {
+    persistence::migrate(pool).await.unwrap();
 }
 
 /// Appends event `sequence` and advances the head to it, committed. Its
@@ -88,11 +114,11 @@ async fn append(conn: &mut PgConnection, sequence: i64) {
 }
 
 /// Appends event `sequence` and advances the head to it in the current
-/// transaction.
+/// transaction, in the session's current schema (never under a shadow).
 async fn append_uncommitted(conn: &mut PgConnection, sequence: i64) {
     let prev_hash = (sequence > 1).then(|| event_hash(sequence - 1));
     sqlx::query(
-        "INSERT INTO public.audit_event
+        "INSERT INTO audit_event
              (id, sequence, prev_hash, timestamp, actor, action, object_id, outcome)
          VALUES ($1, $2, $3, now(), 'adm_1', 'tenant.update', 'ten_a', 'success')",
     )
@@ -102,7 +128,7 @@ async fn append_uncommitted(conn: &mut PgConnection, sequence: i64) {
     .execute(&mut *conn)
     .await
     .unwrap();
-    sqlx::query("UPDATE public.audit_chain_head SET sequence = $1, head_hash = $2")
+    sqlx::query("UPDATE audit_chain_head SET sequence = $1, head_hash = $2")
         .bind(sequence)
         .bind(event_hash(sequence))
         .execute(&mut *conn)
@@ -236,8 +262,10 @@ async fn put(conn: &mut PgConnection, sequence: i64, digest: Option<u8>) {
     assert_eq!(state(conn).await, expected(sequence, digest));
 }
 
-/// `err` is the trigger's refusal: `SK001`, `message`, raised by the
-/// function at a `RAISE`.
+/// `err` is the trigger's refusal: `SK001` and `message`, the migration's
+/// own text, raised in the function. The error's context (`PG_DIAG_CONTEXT`)
+/// is PostgreSQL's wording, which `lc_messages` translates, so only the
+/// function's identifier, `<name>()`, is looked for in it.
 #[track_caller]
 fn assert_trigger_error(err: &sqlx::Error, message: &str, case: &str) {
     let database = err
@@ -251,9 +279,7 @@ fn assert_trigger_error(err: &sqlx::Error, message: &str, case: &str) {
     );
     let context = pg.r#where().unwrap_or_default();
     assert!(
-        context.starts_with("PL/pgSQL function ")
-            && context.contains(&format!("{FUNCTION}() line "))
-            && context.ends_with(" at RAISE"),
+        context.contains(&format!("{FUNCTION}()")),
         "{case}: {context}"
     );
 }
@@ -358,16 +384,47 @@ async fn check_a_missing_head_refuses_every_move(conn: &mut PgConnection) {
     run(&mut *conn, "ROLLBACK").await;
     // The rollback restored the head and the guard.
     assert_eq!(head(conn).await, Some(HEAD));
-    let enabled: String = sqlx::query_scalar(
+    assert_eq!(head_guard(conn, "audit_chain_head_no_delete").await, "A");
+    assert_eq!(state(conn).await, expected(3, Some(A)));
+}
+
+/// Case 3, a cursor above an existing head: the head bound applies to a
+/// decrease too. With the head lowered to [`LOWERED`] below a cursor at
+/// [`HEAD`], a decrease that stays above the head is refused with the head
+/// rule whatever the digest does, a changed one included; a decrease under
+/// the same digest to below the head is refused with the decrease rule; a
+/// decrease with a changed digest to exactly the head passes. Needs the
+/// table owner.
+async fn check_the_head_bounds_a_decrease(conn: &mut PgConnection) {
+    put(conn, HEAD, Some(A)).await;
+    for (set, message) in [
+        (to(LOWERED + 1, Some(B)), past_head(LOWERED + 1)),
+        (to(LOWERED + 1, None), past_head(LOWERED + 1)),
+        (to_keeping_digest(LOWERED + 1), past_head(LOWERED + 1)),
+        (to(LOWERED - 1, Some(A)), moved_back(HEAD, LOWERED - 1)),
+    ] {
+        refused(conn, &format!("{LOWER_HEAD}{}", update(&set)), &message).await;
+    }
+    run(&mut *conn, LOWER_HEAD).await;
+    assert_eq!(head(conn).await, Some(LOWERED));
+    passes(conn, &to(LOWERED, Some(B)), expected(LOWERED, Some(B))).await;
+    run(&mut *conn, "ROLLBACK").await;
+    // The rollback restored the head, the guard and the cursor.
+    assert_eq!(head(conn).await, Some(HEAD));
+    assert_eq!(head_guard(conn, "audit_chain_head_advance").await, "A");
+    assert_eq!(state(conn).await, expected(HEAD, Some(A)));
+}
+
+/// `tgenabled` of the head's guard `name`.
+async fn head_guard(conn: &mut PgConnection, name: &str) -> String {
+    sqlx::query_scalar(
         "SELECT tgenabled::text FROM pg_trigger
-         WHERE tgname = 'audit_chain_head_no_delete'
-           AND tgrelid = 'public.audit_chain_head'::regclass",
+         WHERE tgname = $1 AND tgrelid = 'public.audit_chain_head'::regclass",
     )
+    .bind(name)
     .fetch_one(&mut *conn)
     .await
-    .unwrap();
-    assert_eq!(enabled, "A");
-    assert_eq!(state(conn).await, expected(3, Some(A)));
+    .unwrap()
 }
 
 /// Case 7: a decrease that changes the digest passes: to another digest,
@@ -391,27 +448,68 @@ async fn check_an_unchanged_sequence_passes(conn: &mut PgConnection) {
     lease_updates(conn, 3).await;
 }
 
+/// The lease expiry an acquire in [`lease_updates`] sets,
+/// 2100-01-01T00:00:00Z, in Unix seconds; a renewal moves it a minute on.
+const LEASE_EXPIRY: i64 = 4_102_444_800;
+
+/// The lease as `(lease_owner, lease_expires_at in Unix seconds)`.
+async fn lease(conn: &mut PgConnection) -> (Option<String>, Option<i64>) {
+    sqlx::query_as(
+        "SELECT lease_owner, extract(epoch FROM lease_expires_at)::bigint FROM audit_sink_cursor",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+}
+
 /// Updates shaped as the forwarder's lease acquire, renewal and release
-/// (`service/src/audit_sink/cursor.rs`), and others that leave
-/// `acked_sequence` at `at` (the cursor is there, under [`A`]): the same
-/// value written again, a touch of `updated_at` and a re-key of the
-/// digest. Each passes; the cursor ends at `at` under [`B`] with no lease.
+/// (`service/src/audit_sink/cursor.rs`, with fixed expiries in place of
+/// `now()` plus the TTL), and others that leave `acked_sequence` at `at`
+/// (the cursor is there, under [`A`], with no lease): the same value
+/// written again, a touch of `updated_at` and a re-key of the digest. Each
+/// passes and takes effect: the lease is held after the acquire, extended
+/// by the renewal and cleared by the release, and the cursor ends at `at`
+/// under [`B`].
 async fn lease_updates(conn: &mut PgConnection, at: i64) {
+    assert_eq!(lease(conn).await, (None, None));
+    let owner = Some("fwd_1".to_string());
+    run(
+        &mut *conn,
+        &update(&format!(
+            "lease_owner = 'fwd_1', lease_expires_at = to_timestamp({LEASE_EXPIRY})"
+        )),
+    )
+    .await;
+    assert_eq!(lease(conn).await, (owner.clone(), Some(LEASE_EXPIRY)));
+    run(
+        &mut *conn,
+        &format!(
+            "{} WHERE lease_owner = 'fwd_1'",
+            update(&format!(
+                "lease_expires_at = to_timestamp({})",
+                LEASE_EXPIRY + 60
+            ))
+        ),
+    )
+    .await;
+    assert_eq!(lease(conn).await, (owner, Some(LEASE_EXPIRY + 60)));
     for set in [
-        "lease_owner = 'fwd_1', lease_expires_at = now() + interval '30 seconds'".to_string(),
-        "lease_expires_at = now() + interval '60 seconds'".to_string(),
         format!("acked_sequence = {at}, updated_at = now()"),
         "acked_sequence = acked_sequence, acked_hash = acked_hash".to_string(),
         format!("config_digest = {}", bytes32(B)),
-        "lease_owner = NULL, lease_expires_at = NULL".to_string(),
     ] {
         run(&mut *conn, &update(&set)).await;
     }
-    let lease: Option<String> = sqlx::query_scalar("SELECT lease_owner FROM audit_sink_cursor")
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
-    assert_eq!(lease, None);
+    assert_eq!(state(conn).await, expected(at, Some(B)));
+    run(
+        &mut *conn,
+        &format!(
+            "{} WHERE lease_owner = 'fwd_1'",
+            update("lease_owner = NULL, lease_expires_at = NULL")
+        ),
+    )
+    .await;
+    assert_eq!(lease(conn).await, (None, None));
     assert_eq!(state(conn).await, expected(at, Some(B)));
 }
 
@@ -422,6 +520,7 @@ async fn check_every_rule(conn: &mut PgConnection, owner: bool) {
     check_same_digest_decrease_is_refused(conn).await;
     check_the_head_bounds_the_cursor(conn).await;
     if owner {
+        check_the_head_bounds_a_decrease(conn).await;
         check_a_missing_head_refuses_every_move(conn).await;
     }
     check_a_changed_digest_allows_a_decrease(conn).await;
@@ -489,8 +588,14 @@ async fn catalog_pins_the_monotonic_trigger_and_its_function() {
     );
     assert!(!definer);
     assert_eq!(source.matches("audit_chain_head").count(), 1, "{source}");
+    let schema: String = sqlx::query_scalar("SELECT quote_ident(current_schema())")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(
-        source.matches(" public.audit_chain_head ").count(),
+        source
+            .matches(&format!(" {schema}.audit_chain_head ")[..])
+            .count(),
         1,
         "{source}"
     );
@@ -549,6 +654,69 @@ async fn a_missing_head_row_refuses_every_move_of_the_cursor() {
     db.drop([pool]).await;
 }
 
+/// Case 3, a cursor above an existing head: a decrease that stays above it
+/// is refused, a changed digest notwithstanding; one to the head passes.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_cursor_above_the_head_may_only_come_down_to_it() {
+    let (db, pool) = migrated().await;
+    let mut conn = pool.acquire().await.unwrap();
+    check_the_head_bounds_a_decrease(&mut conn).await;
+    drop(conn);
+    db.drop([pool]).await;
+}
+
+/// Migrated into [`ODD_SCHEMA`], the function names that schema's head,
+/// quoted, and the rule reads it there (the database has no table in
+/// `public`): a move to the head passes, one past it and a decrease under
+/// the same digest are refused.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_rule_reads_the_head_of_the_schema_it_was_migrated_into() {
+    let db = TestDb::create().await;
+    let admin = db.pool().await;
+    let quoted = format!("\"{ODD_SCHEMA}\"");
+    run(&admin, &format!("CREATE SCHEMA {quoted}")).await;
+    let pool = db.pool_with_search_path(&quoted).await;
+    migrate(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(schema, ODD_SCHEMA);
+    let public: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(public, 0);
+    let source: String = sqlx::query_scalar(
+        "SELECT p.prosrc FROM pg_proc p
+         WHERE p.pronamespace = to_regnamespace(quote_ident(current_schema()))
+           AND p.proname = $1",
+    )
+    .bind(FUNCTION)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(source.matches("audit_chain_head").count(), 1, "{source}");
+    assert_eq!(
+        source
+            .matches(&format!(" {quoted}.audit_chain_head ")[..])
+            .count(),
+        1,
+        "{source}"
+    );
+    append(&mut conn, 1).await;
+    append(&mut conn, 2).await;
+    passes(&mut conn, &to(2, None), expected(2, None)).await;
+    refused(&mut conn, &update(&to(3, None)), &past_head(3)).await;
+    refused(&mut conn, &update(&to(1, None)), &moved_back(2, 1)).await;
+    drop(conn);
+    db.drop([admin, pool]).await;
+}
+
 /// Case 7: a decrease that comes with a changed digest passes.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -589,15 +757,8 @@ async fn an_update_that_keeps_the_sequence_reads_no_table() {
     for set in [to(1, Some(A)), to(4, Some(B))] {
         let before = row(&mut writer).await;
         let err = try_run(&mut writer, &update(&set)).await.expect_err(&set);
-        let database = err.as_database_error().unwrap();
-        assert_eq!(
-            (database.code().as_deref(), database.message()),
-            (
-                Some("42501"),
-                "permission denied for table audit_chain_head"
-            ),
-            "{set}"
-        );
+        let code = err.as_database_error().and_then(|e| e.code());
+        assert_eq!(code.as_deref(), Some("42501"), "{set}: {err}");
         assert_eq!(row(&mut writer).await, before, "{set}");
     }
     writer.close().await.unwrap();
