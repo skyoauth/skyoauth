@@ -2648,9 +2648,11 @@ proposal's picks are listed there under "D6b as implemented".
   the forwarder, as the superuser and as the runtime role of the grants
   step. The catalog tests `every_table_guards_truncate_and_each_delete_guard_is_pinned`
   (`schema_registry_guards.rs`) and the range-check catalog tests of
-  `schema_registry_shape.rs` list the new guards and checks. The
-  conformance tests of the monotonic trigger, crash and resend, two
-  forwarders and a digest mismatch belong to the test session.
+  `schema_registry_shape.rs` list the new guards and checks.
+  `schema_audit_sink_cursor_monotonic.rs` is the conformance test of the
+  monotonic trigger and of the delete and truncate guards. The conformance
+  tests of crash and resend, two forwarders and a digest mismatch belong to
+  the test session.
 
 ## Limits
 

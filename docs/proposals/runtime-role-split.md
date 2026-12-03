@@ -965,13 +965,23 @@ transaction, rolled back after them, so that a check that fails in the
 database (SQLSTATE 42501 on a `_sqlx_migrations` that a schema created
 ahead of the checked one holds, say) does not abort the transaction. At
 the end of the check transaction the session is read again, after a
-refusal of the checks too, and must still be the pinned one, else `SessionMoved` replaces the checks' result (kept after
-review: the hook reads it at connect time, before the checks, so only
-this read catches a change during them, such as a schema created ahead
-of the checked one in the `search_path`, which the role check would
-otherwise report as a schema missing the grants file's tables). The
-hook sets nothing:
-through a pooler in transaction mode, which R7 allows for the runtime
+refusal of the checks too, and must still be the pinned one, else
+`SessionMoved` replaces the checks' result (kept after review: the hook
+reads it at connect time, before the checks, so only this read catches a
+change during them, such as a schema created ahead of the checked one in
+the `search_path`, which the role check would otherwise report as a
+schema missing the grants file's tables). That read resolves the schema
+anew: it reads `current_schema()` through a join with
+`pg_catalog.pg_namespace` in the same statement, because inside a
+transaction a statement that only calls `current_schema()` takes in no
+catalog change other sessions committed, and would return the schema as
+of the checks' last catalog access (checked on PostgreSQL 16, below).
+Opening `pg_namespace` takes them in, when the statement is parsed, and
+when it runs again prepared by locking `pg_namespace`, which takes in
+nothing if the transaction holds that lock already; it holds none then,
+since the read after `BEGIN` opens no relation and the checks' locks go
+with their savepoint. The hook sets nothing: through
+a pooler in transaction mode, which R7 allows for the runtime
 URL, a session-level `SET search_path` would apply to whichever server
 connection ran it and could leak to the pooler's other clients, while the
 assertion only reads.
@@ -980,9 +990,14 @@ What it does not cover: the checks run once, at start, and the hook once
 per new connection. A connection already open whose `search_path`
 resolves differently later (a schema created ahead of the checked one,
 such as one named after the login) selects the new schema from its next
-transaction on (checked on PostgreSQL 16: `current_schema()` keeps the
-old schema within the open transaction and returns the new one in the
-next), and nothing compares it then; behind a
+statement that opens a relation on, inside an open transaction too, and
+nothing compares it then (checked on PostgreSQL 16, with the schema
+created by another session while a transaction was open: a following
+`SELECT current_schema()` alone still returned the old schema, a
+statement that read `pg_catalog.pg_class` already saw the new one, even
+in its own `current_schema()` call, and so did every statement after it;
+the invalidation is taken in when a relation is opened and locked, and
+at the start of each transaction); behind a
 transaction-mode pooler, the server connection a later transaction lands
 on is not the one the hook read (all of them share the role's and the
 database's stored settings). A later `ALTER ROLE`, `ALTER DATABASE` or
@@ -1071,7 +1086,13 @@ on that schema passes, so the refusal is the move, not the checks; added
 with the audit sink's D6c). Unit tests
 of the helper that builds a login's URL cover a base URL whose query
 carries `user` and `password`, and one without a host (a socket
-directory in `?host=`). Each test creates a
+directory in `?host=`). A database unit test in `start_checks.rs`
+(`the_read_at_the_end_of_the_checks_resolves_the_schema_again`) covers
+the read at the end on its own: a schema created ahead of the pinned one
+by another session after a read of `pg_namespace` in a rolled-back
+savepoint, with the read's statement already prepared on the connection,
+is the schema it finds; with `current_schema()` alone it finds the old
+one. Each test creates a
 runtime role of its own database, as the last residual risk above
 requires. The server tests of `cli.rs` and `shutdown.rs` were adapted:
 the R7 WARN test now runs the server without a database, with a

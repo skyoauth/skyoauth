@@ -701,7 +701,7 @@ async fn the_start_checks_refuse_a_session_with_a_replica_replication_role() {
     );
     assert!(
         err.to_string()
-            .starts_with("a database connection runs with session_replication_role = replica,"),
+            .starts_with("a database connection runs with session_replication_role = replica; the server requires origin:"),
         "{err}"
     );
     runtime.drop().await;
@@ -954,9 +954,11 @@ fn the_login_url_of_a_socket_url_without_a_host_puts_the_credentials_in_the_quer
     assert_eq!(options.get_database(), Some("db"));
 }
 
-/// A check that fails in the database aborts the check transaction, so the
-/// session cannot be read again at its end: the check's own error is the
-/// refusal. Here the runtime role lacks `SELECT` on `_sqlx_migrations`.
+/// A check that fails in the database, with the session unchanged, is
+/// refused with its own error: it fails in the savepoint the checks run in,
+/// which is rolled back, so the session is read again at the end of the
+/// check transaction, is still the pinned one, and the check's error is
+/// the refusal. Here the runtime role lacks `SELECT` on `_sqlx_migrations`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_check_that_fails_in_the_database_is_refused_with_its_own_error() {
