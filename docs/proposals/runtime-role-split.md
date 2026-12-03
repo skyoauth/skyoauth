@@ -1,13 +1,13 @@
 # Proposal: separate migrate and runtime database roles (T10.1 follow-up)
 
 Status: Ruled (the user, 2026-11-27, relayed by the lead): R3, R4a's
-refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a and 3 of
-the rollout (section 6) are implemented; PRs 2b, 4 and 5 are not.
+refusal, R6, R7a and Q-roles as recommended, with R8. PRs 1, 2a, 2b and 3 of
+the rollout (section 6) are implemented; PRs 4 and 5 are not.
 Drafted as a plan, revised 2026-11-26 after review. As drafted, this
 text changed no code, no migration, no contract and no test, added no
 dependency and served no endpoint; what PR 1 implemented, and where it
-differs from the plan, is under "PR 1 as implemented" and "PR 3 as
-implemented" in section 6. Each choice is labelled
+differs from the plan, is under "PR 1 as implemented", "PR 2b as built"
+and "PR 3 as implemented" in section 6. Each choice is labelled
 **lead pick** (an implementation choice open to ordinary review) or, where
 it was an open user question (it changes a deployment contract or a
 ruling), **ruled by the user, 2026-11-27, as recommended**; the list is
@@ -433,14 +433,18 @@ root and migrations READMEs; the test session owns `service/tests/*`,
   `create_login_role` (`service/tests/common/mod.rs:128`,
   `tests/src/pg.rs:187`).
 - **The harness.** Both harnesses (kept in step, as `tests/src/pg.rs:53-58`
-  requires) apply the grants file when they build the template, to a
-  cluster-wide `NOLOGIN` group role of the harness's own name, created if
-  absent under the template advisory lock (`TEMPLATE_LOCK_KEY`,
-  `tests/src/pg.rs`; the review saw 2 of 30 concurrent unlocked creates
-  fail with `23505`); the template digest covers the grants file.
-  `TestDb::runtime_pool()` returns a pool of a fresh, inheriting login role
-  that is a member of it. That needs `CREATEROLE` for every database test,
-  which CI's superuser has; the root `README.md` test-role table says so.
+  requires) give each test database its own runtime role,
+  `<database>_runtime`, `NOLOGIN`: `TestDb::runtime_role()` creates it on
+  first use, runs `check_runtime_role` and `apply_runtime_privileges` (as
+  `migrate` does) on that database, and the role is dropped after the
+  database. The template holds no runtime grants. (The first plan, one
+  cluster-wide group role granted in the template, with the template
+  digest covering the grants file, fails R8: the role holds privileges in
+  every copy, so `check_role` refuses it with `OtherDatabase`; "PR 2b as
+  built".) `TestDb::runtime_pool()` returns a pool of a fresh, inheriting
+  login role that is a member of it. That needs `CREATEROLE` for the tests
+  that use it, which CI's superuser has; the root `README.md` test-role
+  table says so.
 - **Tests the PRs commit to:**
   - completeness: every table of the schema is classified in the grants
     file (a table a later migration adds without an entry fails);
@@ -484,19 +488,21 @@ root and migrations READMEs; the test session owns `service/tests/*`,
        (#235) run as the runtime role, with the guards, not a missing
        privilege, refusing an enabled and an impersonation grant.
      - **PR 2b**, right after PR 2a and before PR 4: the harness change
-       above (both harnesses apply the grants file to the cluster-wide
-       `NOLOGIN` role under `TEMPLATE_LOCK_KEY`, and the template digest
-       covers the grants file); `TestDb::runtime_pool()`; the root README
-       test-role table for it; each writer of section 4 run once as the
-       runtime role, which catches an entry of the grants file that loses
-       an `UPDATE` column a writer needs (PR 2a's tests take their
-       expectation from the same table, so such an entry passes them: the
-       review's J01 and J06); the temporary-table shadow tests rerun as
-       the runtime role; and a catalog check that no function of the
-       schema is `SECURITY DEFINER`.
+       above (both harnesses give each test database its own `NOLOGIN`
+       runtime role, `<database>_runtime`, with the grants file applied to
+       it in that database only; the template holds no runtime grants);
+       `TestDb::runtime_pool()`; the root README test-role table for it;
+       each writer of section 4 run once as the runtime role, which
+       catches an entry of the grants file that loses an `UPDATE` column a
+       writer needs (PR 2a's tests take their expectation from the same
+       table, so such an entry passes them: the review's J01 and J06); the
+       temporary-table shadow tests rerun as the runtime role; and a
+       catalog check that no function of the current schema is
+       `SECURITY DEFINER`.
        Tracked from the review of PR 2a: J04, an entry that gains an
        `UPDATE` column no writer needs (`actor_principal_kind` on
-       `service_grant`), passes PR 2a's tests for the same reason.
+       `service_grant`), passes PR 2a's tests for the same reason; PR 2b
+       adds a test that kills it (see "PR 2b as built").
   3. **coding (implemented; see "PR 3 as implemented"):** R8's checks as a
      library function, not wired to the server, with unit and database
      tests. The grants file's verify block (step 4) is removed: R2 step 4
@@ -562,6 +568,111 @@ The tests of PR 2 that need a runtime role are not part of it; it adds the
 completeness test (an ignored database unit test that needs only
 `CREATEDB`), the config unit tests, and the `cli.rs` and `redaction.rs`
 tests without a database.
+
+**PR 2b as built.** Test and harness code only; no production code,
+migration or grants file change (the one change under `service/src` is a
+unit test, in `runtime_privileges.rs`'s `#[cfg(test)]` module).
+
+- *The harnesses* (`tests/src/pg.rs`, `service/tests/common/mod.rs`,
+  kept in step) differ from the plan above: the runtime role is one per
+  test database, not one cluster-wide group role. `TestDb::runtime_role()`
+  creates `<database>_runtime`, `NOLOGIN`, on first use, applies the grants
+  file to it in that database with `check_runtime_role` and
+  `apply_runtime_privileges` (as `migrate` does), and the role is dropped
+  after the database; `TestDb::runtime_pool()` returns a pool of a fresh
+  login that inherits it. The template holds no runtime grants and its
+  name does not cover the grants file. A shared group role failed R8
+  (#247): granted in the template, it holds privileges in every copy, so
+  `check_role` refuses it, and every login that inherits it, with
+  `OtherDatabase` in the copies, their sibling databases and a rebuilt
+  template. With one role per database, R8's `check_role` (#247's
+  `start_checks.rs`, run on a scratch checkout of #247 with these
+  harnesses) accepts each copy's role by name and each runtime login as
+  `CurrentUser`, in two sibling copies and after the template was dropped
+  and rebuilt, and still refuses a control role that holds a privilege in
+  a sibling (`OtherDatabase`); the runtime-role tests pass there with
+  #247's role check inside the grants transaction. The root `README.md`
+  test-role table lists the tests that need `CREATEROLE` for it.
+- *Each writer of section 4 once as the runtime role*, one test per
+  writer family, named `*_runtime_role`: `admin_workload.rs` (its 20
+  writes), `admin_service_grant.rs` (its 15), `admin_egress.rs`,
+  `source_approval.rs` (direct, gated, approve, cancel, reject, and a
+  restoration), `keyset_approval.rs` (the keyset and version writers, gated
+  and not), `operation_approval.rs` (the toggle: approve, reject, cancel,
+  single-actor), `registry_bootstrap.rs`, `registry_operator.rs` (role
+  binding updates, credential revocation, identity disable, the operator
+  lookup's locks), `registry_assertion.rs` (consumption, and `SELECT` on
+  `consumed_assertion` refused) and `registry_trust.rs` (the tests-only
+  binding writers and the grant list writers, the binding removal and a
+  grant insert inside `REPEATABLE READ`, so that F5's lock-only
+  `UPDATE (grant_id)` is needed).
+- *The temporary-table shadow tests rerun as the runtime role*:
+  `audit_chain_guards_ignore_the_runtime_roles_search_path` and
+  `update_guards_ignore_a_temporary_jsonb_type_of_the_runtime_role`
+  (`schema_foundation.rs`) and
+  `grant_binding_check_ignores_the_runtime_roles_search_path`
+  (`schema_trust_binding_grant.rs`), sharing the bodies of the ad-hoc
+  role tests. The `jsonb` rerun differs: the runtime role holds no
+  `UPDATE` on `secret_namespace`, so that update fails with `42501` before
+  any guard; the permitted updates apply and an update without a revision
+  bump is refused by the guards (`SK001`).
+- *Catalog checks* (`runtime_privileges.rs`):
+  `no_function_of_the_schema_is_security_definer`, and
+  `the_harness_runtime_login_holds_exactly_the_grants_file` (also: the
+  role is the database's own and reaches no other database); in the
+  scenarios, `harness::pg_runtime_role` (each sibling copy's role reaches
+  only its own database and no template, a fresh copy has no ACL entry
+  that names a role but the owner, a second grants step changes nothing,
+  the role is dropped with its database, and the runtime login inherits
+  it and is named by no ACL entry anywhere in the cluster). "Names a
+  role" is read from `pg_shdepend` (`deptype` `a`, one row for each object
+  and role an ACL names) joined with the ACL columns of the catalogs that
+  hold one, so a sequence, function, type, default privilege or the
+  database's own `CONNECT` and `TEMP` is found too, and so is a predefined
+  role, which is pinned and has no `pg_shdepend` row; a test creates a
+  login and a predefined grantee of each kind and, with the old scan,
+  misses four of eight. A template database's own ACL is read directly,
+  because PostgreSQL does not copy it into a clone and its dependency row
+  has no database. Known limit: the `SECURITY DEFINER` check reads the functions of
+  the current schema only; a function in another schema is not seen (R5
+  covers the schema the migrations create).
+- *J04*: `the_runtime_role_updates_only_columns_a_writer_sets`
+  (`admin_service_grant.rs`) revokes each granted `UPDATE` column of
+  `service_identity` and `service_grant` from the group in turn, runs that
+  table's update writer as the runtime role, and requires `42501`; and
+  requires the granted list to be the writer's. It kills J04. The other
+  tables are covered by a pin: the grants file's privilege table is the
+  only source that R8's role check (step 4) and the runtime-role tests
+  compare the database with, so an entry that gained a column passed them all (the
+  review of PR 2b reproduced this with `recovery_state.bootstrap_closed`
+  and `admin_role_binding.role`, among other tables).
+  `the_grants_file_updates_exactly_the_columns_of_section_4` (a unit test
+  in `runtime_privileges.rs`, no database) holds section 4's `UPDATE`
+  columns for all 28 tables, written out in the test, and compares each
+  entry with them; widening an entry now takes a second edit. The two
+  gains above and a column on an `UPDATE`-less table fail it.
+- *Mutants*, each applied alone to the grants file and run against the
+  PR 2b tests (as a superuser, PostgreSQL 16.15): of 145 one-step
+  narrowings (each `UPDATE` column removed, each `SELECT`, `INSERT` and
+  `DELETE` turned off), 141 fail a test, among them every `UPDATE` column
+  of the J01 and J06 kind and F5's lock-only `grant_id` (failed only by
+  the `REPEATABLE READ` steps of `registry_trust.rs`). Four survive, as
+  expected: `UPDATE` on `single_actor_mode`, `audit_sink_config_digest` and
+  `audit_sink_validated_at` of `instance_security_policy`, granted for
+  F2's mirror, which has no writer yet; and `SELECT` on
+  `_sqlx_migrations`, granted for R8, which nothing reads yet. J04 and the
+  same mutant on `service_identity` fail the knockout test; a function of
+  a migration switched to `SECURITY DEFINER` fails the catalog check; the
+  service harness without its grants step fails each runtime-role test
+  run against it. The sweep ran with the first, cluster-wide group role;
+  the switch to one role per database changes the role's name, not what it
+  holds in the test's database, and the J04 mutant, the harness mutant and
+  a sample of the sweep were rerun with it, with the same results.
+- *Remaining.* PR 3 (R8's checks as a library function) and PR 4 (R8's
+  negatives, and R13) can use `runtime_pool` for their runtime role. The
+  writers that do not exist yet (F2's mirror, `principal_binding` and
+  `consumed_assertion` deletes) add their runtime-role test with their
+  grant.
 
 **PR 3 as implemented.** R8's checks are
 `service/src/persistence/start_checks.rs`: `check_schema(conn)` and

@@ -1141,6 +1141,130 @@ fn recovery_key(seed: &[u8; 32]) -> [u8; 32] {
     SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
 
+/// Every trust source write applies as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. With the gate off, a create and an update apply at
+/// once, and so do the bare trust writers of the tests; with it on, a
+/// create and an update are pending (the operation row) until approved
+/// (the approve operation, the write, the consumed operation), and a
+/// cancel and a reject revoke one. Each locks the egress entry `FOR SHARE`,
+/// the source `FOR NO KEY UPDATE` and the policy row, so a grants file
+/// entry that lost one of the 15 `UPDATE` columns of `trust_source`, an
+/// `UPDATE` column of `administrative_operation` or the column a lock needs
+/// fails it with SQLSTATE 42501. The chain then verifies as the runtime
+/// role too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn every_source_write_applies_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let created = applied(
+        submit_create(
+            &runtime,
+            "key_trust",
+            "op_rt_1",
+            true,
+            &oidc("src_rt_1", DISCOVERY),
+        )
+        .await,
+    );
+    let updated = applied(
+        submit_update(
+            &runtime,
+            "key_trust",
+            "op_rt_2",
+            true,
+            (&created.id, created.revision),
+            &renamed(&created, "rt-renamed"),
+        )
+        .await,
+    );
+    assert_eq!((updated.name.as_str(), updated.revision), ("rt-renamed", 2));
+    let direct = direct_create(&runtime, &oidc("src_rt_2", DISCOVERY_2)).await;
+    let direct = direct_update(
+        &runtime,
+        &direct.id,
+        direct.revision,
+        &renamed(&direct, "rt-direct"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct.revision, 2);
+
+    set_policy(&pool, true, false).await;
+    let clock = TestClock::new(at(10));
+    let op = pending(submit_create(&runtime, "key_trust", "op_rt_3", true, &k8s("src_rt_3")).await);
+    let prepared = prepare(&runtime, "key_sec1", "op_rt_3").await.unwrap();
+    let row = applied_source(approve(&runtime, "key_sec1", &prepared, &echo(&op), &*clock).await);
+    assert_eq!(row.id, "src_rt_3");
+    let op = pending(
+        submit_update(
+            &runtime,
+            "key_trust",
+            "op_rt_4",
+            true,
+            (&updated.id, updated.revision),
+            &renamed(&updated, "rt-approved"),
+        )
+        .await,
+    );
+    let prepared = prepare(&runtime, "key_sec2", "op_rt_4").await.unwrap();
+    let row = applied_source(approve(&runtime, "key_sec2", &prepared, &echo(&op), &*clock).await);
+    assert_eq!((row.name.as_str(), row.revision), ("rt-approved", 3));
+    for (cancel, key, op, outcome) in [
+        (true, "key_trust", "op_rt_5", "cancelled"),
+        (false, "key_sec1", "op_rt_6", "rejected"),
+    ] {
+        pending(
+            submit_create(
+                &runtime,
+                "key_trust",
+                op,
+                true,
+                &uploaded(&format!("src_{op}")),
+            )
+            .await,
+        );
+        revoke(&runtime, cancel, key, TEN_A, op).await.unwrap();
+        assert_eq!(operation(&pool, op).await.outcome, outcome);
+    }
+    assert_eq!(operation(&pool, "op_rt_3").await.outcome, "applied");
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A break-glass restoration applies as the runtime role (section 4;
+/// PR 2b): the challenge issue (an operation row), and the restore, which
+/// locks the recovery state and the credentials `FOR NO KEY UPDATE`,
+/// consumes the challenge, revokes every credential, rotates the recovery
+/// key, enrolls the new operator and marks the challenge restored. A
+/// grants file entry that lost an `UPDATE` column of `recovery_state`,
+/// `admin_credential` or `administrative_operation` that it sets fails it
+/// with SQLSTATE 42501. The chain then verifies as the runtime role too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_restoration_applies_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let before = get_recovery_state(&pool).await.unwrap().unwrap();
+    restore(&runtime).await;
+    let after = get_recovery_state(&pool).await.unwrap().unwrap();
+    assert_eq!(after.recovery_key_epoch, before.recovery_key_epoch + 1);
+    assert_eq!(
+        after.recovery_public_key.as_slice(),
+        recovery_key(&NEW_RECOVERY_SEED).as_slice()
+    );
+    let unrevoked: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM admin_credential WHERE revoked_at IS NULL ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unrevoked, ["crd_new"]);
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
 /// A gated create is a pending operation until a distinct
 /// `security_admin` approves it: the request writes its
 /// `administrative_operation.create` event and the operation, whose plan

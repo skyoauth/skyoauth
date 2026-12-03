@@ -1890,6 +1890,7 @@ describe('summarize', () => {
         'skyoauth-scenarios::pg tests/pg.rs ',
         'skyoauth-scenarios::pg tests/harness/local_client_round_trip.rs harness::local_client_round_trip::',
         'skyoauth-scenarios::pg tests/harness/local_transport_wire.rs harness::local_transport_wire::',
+        'skyoauth-scenarios::pg tests/harness/pg_runtime_role.rs harness::pg_runtime_role::',
         'skyoauth-scenarios::pg tests/harness/pg_teardown.rs harness::pg_teardown::',
         'skyoauth-scenarios::pg tests/harness/public_identity_fixture.rs harness::public_identity_fixture::',
         'skyoauth-scenarios::pg tests/harness/recovery_challenge_fixture.rs harness::recovery_challenge_fixture::',

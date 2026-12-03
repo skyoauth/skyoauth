@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use common::TestDb;
 use skyoauth_service::persistence::{self, PgPool};
-use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
+use sqlx::{
+    AssertSqlSafe, Connection, Executor, PgConnection, Postgres, postgres::PgConnectOptions,
+};
 
 const TENANTS: &str = "INSERT INTO tenant VALUES
     ('ten_a', 'a', 'ns_a', 'enabled'), ('ten_b', 'b', 'ns_b', 'enabled')";
@@ -1119,8 +1121,30 @@ async fn audit_chain_guards_ignore_the_callers_search_path() {
     .execute(&pool)
     .await
     .unwrap();
+    audit_chain_shadow(&pool, &role, &connect).await;
+    db.drop([pool]).await;
+}
 
-    let mut writer = PgConnection::connect_with(&connect).await.unwrap();
+/// The same shadowing attempts as
+/// [`audit_chain_guards_ignore_the_callers_search_path`], made by the
+/// runtime role of `docs/proposals/runtime-role-split.md` (PR 2b), which
+/// holds only the grants file's privileges: it may create temporary tables
+/// and holds `INSERT` on `audit_event` and `UPDATE (sequence, head_hash)` on
+/// `audit_chain_head`, and the guards refuse it all the same.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn audit_chain_guards_ignore_the_runtime_roles_search_path() {
+    let (mut db, pool) = migrated().await;
+    let (role, connect) = db.runtime_login().await;
+    audit_chain_shadow(&pool, &role, &connect).await;
+    db.drop([pool]).await;
+}
+
+/// Shadows the chain table as the login `role`, which is not the owner,
+/// and checks that the guards see the real tables; then appends one event
+/// with an empty search_path.
+async fn audit_chain_shadow(pool: &PgPool, role: &str, connect: &PgConnectOptions) {
+    let mut writer = PgConnection::connect_with(connect).await.unwrap();
     let superuser: bool =
         sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
             .fetch_one(&mut writer)
@@ -1177,11 +1201,11 @@ async fn audit_chain_guards_ignore_the_callers_search_path() {
     )
     .await;
     writer.close().await.unwrap();
-    assert_eq!(head(&pool).await, (0, None));
-    assert_eq!(count(&pool, "SELECT count(*) FROM audit_event").await, 0);
+    assert_eq!(head(pool).await, (0, None));
+    assert_eq!(count(pool, "SELECT count(*) FROM audit_event").await, 0);
 
     // An empty search_path, as logical-replication apply and pg_dump set.
-    let mut writer = PgConnection::connect_with(&connect).await.unwrap();
+    let mut writer = PgConnection::connect_with(connect).await.unwrap();
     run(
         &mut writer,
         r"SET search_path = '';
@@ -1193,8 +1217,7 @@ async fn audit_chain_guards_ignore_the_callers_search_path() {
     )
     .await;
     writer.close().await.unwrap();
-    assert_eq!(head(&pool).await, (1, Some(vec![1])));
-    db.drop([pool]).await;
+    assert_eq!(head(pool).await, (1, Some(vec![1])));
 }
 
 /// Seeds one row in each table with an update guard and returns a login role
@@ -1251,6 +1274,72 @@ async fn update_guards_ignore_a_temporary_jsonb_type() {
         count(
             &pool,
             "SELECT count(*) FROM tenant WHERE secret_namespace = 'ns_a' AND name = 'x'"
+        )
+        .await,
+        1
+    );
+    db.drop([pool]).await;
+}
+
+/// The runtime role of `docs/proposals/runtime-role-split.md` (PR 2b) may
+/// create temporary tables too. With a temporary `jsonb` created before any
+/// guard is compiled in its session, the guards of the three tables still
+/// use the built-in type: the updates the grants file allows apply, an
+/// update without a revision bump is refused by the guard (`SK001`), and an
+/// immutable column is refused before any guard runs (`42501`).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn update_guards_ignore_a_temporary_jsonb_type_of_the_runtime_role() {
+    let (mut db, pool) = migrated().await;
+    run(&pool, TENANTS).await;
+    run(&pool, POLICY).await;
+    run(
+        &pool,
+        "INSERT INTO egress_allowlist_entry VALUES
+             ('egr_1', 'jwks', 'https://keys.example:443/', 'enabled')",
+    )
+    .await;
+    let (_, connect) = db.runtime_login().await;
+    let mut writer = PgConnection::connect_with(&connect).await.unwrap();
+    run(&mut writer, "CREATE TEMP TABLE jsonb (x int)").await;
+    run(
+        &mut writer,
+        "UPDATE tenant SET name = 'x', revision = revision + 1 WHERE id = 'ten_a';
+         UPDATE instance_security_policy
+             SET widening_second_approver = NOT widening_second_approver,
+                 revision = revision + 1;
+         UPDATE egress_allowlist_entry SET status = 'disabled', revision = revision + 1",
+    )
+    .await;
+    assert_rejected(
+        &mut writer,
+        "SK001 UPDATE tenant SET name = 'y' WHERE id = 'ten_a'
+         SK001 UPDATE egress_allowlist_entry SET status = 'enabled'
+         42501 UPDATE tenant SET secret_namespace = 'ns_z', revision = revision + 1 WHERE id = 'ten_a'",
+    )
+    .await;
+    writer.close().await.unwrap();
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM tenant
+             WHERE id = 'ten_a' AND secret_namespace = 'ns_a' AND name = 'x' AND revision = 2"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM egress_allowlist_entry WHERE status = 'disabled' AND revision = 2"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM instance_security_policy WHERE revision = 2"
         )
         .await,
         1

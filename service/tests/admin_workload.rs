@@ -1128,6 +1128,31 @@ async fn every_write_applies_for_its_role_with_its_event() {
     db.drop([pool]).await;
 }
 
+/// Every write of the list above succeeds as the runtime role of
+/// `docs/proposals/runtime-role-split.md` (section 4; PR 2b): a login
+/// that inherits the test database's own runtime role, which holds only
+/// the grants file's privileges. A grants file entry that lost an `UPDATE` column a
+/// write sets, the `SELECT` its `RETURNING` reads, or the `UPDATE` column
+/// its row locks need (the tenant `FOR SHARE`, the audit chain head `FOR
+/// UPDATE`) fails it with SQLSTATE 42501. The chain then verifies as the
+/// runtime role too.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn every_write_applies_as_the_runtime_role() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let ids = SequentialIds::with_seed(41);
+    for write in WRITES {
+        let count = event_count(&pool).await;
+        run(&runtime, &ids, write, write.key(), Revision::Current)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?} as the runtime role: {err:?}"));
+        assert_eq!(event_count(&pool).await, count + 1, "{write:?}");
+    }
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
 /// The bootstrapped `security_admin` performs an instance write, and is no
 /// `trust_admin`.
 #[tokio::test]

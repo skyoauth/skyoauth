@@ -19,7 +19,11 @@
 //! only for naming existing columns and for listing `revision` where the
 //! table has one (the ignored unit test): a list that drops a column a
 //! writer updates passes here, and is caught only by running the writers as
-//! the runtime role (PR 2b of the proposal).
+//! the runtime role (PR 2b of the proposal: the `*_runtime_role` tests of
+//! the writers' own files, through `TestDb::runtime_pool`). Two catalog
+//! tests here belong to PR 2b too: no function of the schema is
+//! `SECURITY DEFINER`, and the harness's runtime login holds exactly the
+//! grants file.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`), with
 //! `CREATEROLE`: each creates and drops its own database and its own
@@ -318,6 +322,83 @@ async fn the_grants_step_gives_the_runtime_role_exactly_the_grants_file() {
     assert_privileges_are_the_grants_file(&pool, &runtime_role).await;
     assert_privileges_are_the_grants_file(&pool, &login).await;
     db.drop([pool, login_pool]).await;
+}
+
+/// No function or procedure of the schema is `SECURITY DEFINER`
+/// (`docs/proposals/runtime-role-split.md`, section 5; PR 2b): a definer
+/// function would run with the owner's privileges, so the runtime role
+/// could reach through it what the grants file withholds. The guards are
+/// `SECURITY INVOKER` and resolve their tables through a pinned
+/// `search_path` instead. Known limit: it reads the functions of the
+/// current schema only, which is where the migrations create them, so a
+/// definer function in another schema is not seen.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn no_function_of_the_schema_is_security_definer() {
+    let (db, pool, _) = migrated_with_runtime_role().await;
+    let functions: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT p.oid::regprocedure::text, p.prosecdef FROM pg_proc p
+         WHERE p.pronamespace = to_regnamespace(quote_ident(current_schema()))
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // The migrations create the guard and chain functions here; an empty
+    // list would mean the query looked in the wrong schema.
+    assert!(functions.len() >= 10, "{functions:?}");
+    let definers: Vec<&str> = functions
+        .iter()
+        .filter(|(_, definer)| *definer)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(definers.is_empty(), "SECURITY DEFINER: {definers:?}");
+    db.drop([pool]).await;
+}
+
+/// The runtime role the harness gives every PR 2b test
+/// (`TestDb::runtime_pool`, `common/mod.rs`) holds exactly the grants
+/// file's privileges, through its inheriting login, and passes the
+/// runtime role check; so a writer test that passes as it shows the grants
+/// file is enough for that writer. It is the test database's own role and
+/// holds privileges in no other database.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_harness_runtime_login_holds_exactly_the_grants_file() {
+    let (mut db, pool, _) = migrated_with_runtime_role().await;
+    let (login, _) = db.runtime_login().await;
+    let (tables, _) = assert_privileges_are_the_grants_file(&pool, &login).await;
+    assert_eq!(tables, grants_file_entries().len());
+    check_runtime_role(&pool, &login).await.unwrap();
+    let group = db.runtime_role_name();
+    check_runtime_role(&pool, &group).await.unwrap();
+    let (inherit, login_ok, member): (bool, bool, bool) = sqlx::query_as(
+        "SELECT r.rolinherit, r.rolcanlogin, pg_has_role(r.rolname, $2, 'USAGE')
+         FROM pg_roles r WHERE r.rolname = $1",
+    )
+    .bind(&login)
+    .bind(&group)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(inherit && login_ok && member, "{login} of {group}");
+    // One role per test database, reaching no other database of the
+    // cluster (`pg_shdepend`), which R8 refuses.
+    let (database, reached): (String, Vec<String>) = sqlx::query_as(
+        "SELECT current_database()::text, ARRAY(
+             SELECT d.datname::text FROM pg_database d
+             WHERE d.datdba = to_regrole($1) OR EXISTS (
+                 SELECT FROM pg_shdepend sd
+                 WHERE sd.refclassid = 'pg_authid'::regclass
+                   AND sd.refobjid = to_regrole($1) AND sd.dbid = d.oid))",
+    )
+    .bind(&group)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(group, format!("{database}_runtime"));
+    assert_eq!(reached, [database]);
+    db.drop([pool]).await;
 }
 
 /// The columns each `skyoauth_reject_immutable_change` trigger of the
