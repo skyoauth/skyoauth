@@ -827,8 +827,11 @@ after the encode and fails otherwise (6.5, "As built").
   `milestones=(tests/demo/golden/*/)`, under the same `shopt`, to
   `render.mjs --milestone`, and with no directory says so and renders
   nothing. The render and verify steps run `if: ${{ !cancelled() }}`; the
-  verify step has `id: verify` and no `continue-on-error`, and the upload
-  runs `if: ${{ !cancelled() && steps.verify.outcome == 'success' }}`, so
+  verify step has `id: verify` and no `continue-on-error` (so a failed
+  check fails the job; the upload's gate does not need that, since a
+  step's `outcome` is its result before `continue-on-error` applies), and
+  the upload runs `if: ${{ !cancelled() && steps.verify.outcome ==
+  'success' }}`, so
   an artifact is uploaded only after a passing `sha256sum --strict -c`
   (`!cancelled()` keeps it after a failed render or e2e test, whose
   verified outputs are still uploaded); the upload adds `*.milestone.json`.
@@ -844,14 +847,19 @@ after the encode and fails otherwise (6.5, "As built").
   steps, each in one shape (`if: ${{ !cancelled() }}`, `shell: bash`, only
   `DEMO_KEEP_RAW` in `env:`, a `run: |` block: no `working-directory`,
   folded block or other shell), with one exact whole command (nothing
-  chained to it: no `|| true`, `; true` or trailing `&`), no `cd`, `pushd`
-  or `popd`, and positive allow-lists on its variables (`milestones` is
+  chained to it: no `|| true`, `; true` or trailing `&`), which is also
+  the script's last command, after none ending in `||`, `&&` or `|` (so no
+  `true ||` line before it, no `if false; then ... fi` or uncalled
+  function around it), no here-document (`<<`) in the script, no `cd`,
+  `pushd` or `popd`, and positive allow-lists on its variables (`milestones` is
   only ever the one glob and its expansions, so `--milestone` names only
   `tests/demo/golden/*/`); `scripts/demo/sample` named nowhere in
   `demo.yml` but as the sample transcript; the verify step exactly and the
   upload gated on its outcome; the upload globs exactly; the triggers with
-  nothing under or after `workflow_dispatch:`; the actions at any major tag
-  (`@v<N>`, so a Dependabot bump passes; `@main` or a SHA fails); and the
+  nothing under or after `workflow_dispatch:`, blank lines or not; every
+  `uses:` an action of GitHub's own at a major tag, `actions/<name>@v<N>`
+  (so a Dependabot bump passes; `@main`, a SHA, `@v7.1`, no ref, another
+  owner, a local or a docker action fails); and the
   timeout of 6.5, computed when the test runs, so a golden directory that
   cannot be timed fails those tests, not the whole file.
 - **A milestone PR** adds `tests/demo/golden/<m>/` (its `milestone.json`

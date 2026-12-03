@@ -168,7 +168,9 @@ jobs:
           node scripts/demo/render.mjs --milestone "${milestones[@]}" --out "$RUNNER_TEMP/demo" --commit "$commit" "${secret_files[@]}"
 
       # Runs whatever rendered (a failed render still publishes the others,
-      # §6.10); never continue-on-error, since the upload depends on it.
+      # §6.10). Never continue-on-error: a failed check must fail the job.
+      # (The upload's gate on steps.verify.outcome would hold either way:
+      # outcome is the result before continue-on-error applies.)
       - name: Verify the checksums
         id: verify
         if: ${{ !cancelled() }}

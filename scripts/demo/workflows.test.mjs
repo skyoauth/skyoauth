@@ -16,17 +16,18 @@
 // caption names, from the approved expression only; the check and the
 // renders against the committed test keys, each render step in one approved
 // shape (`if: ${{ !cancelled() }}`, `shell: bash`, DEMO_KEEP_RAW only, a
-// `run: |` block, no `cd`) running one approved whole command, with
-// nothing chained to it; the milestones
+// `run: |` block, no `cd`, no here-document) running one approved whole
+// command as its last, with nothing chained to it; the milestones
 // rendered only from tests/demo/golden/*/ (a positive allow-list), never
 // the sample milestone (scripts/demo/sample/m1a: invented, but its id is
 // M1a, so a render would publish an invented m1a.mp4; proposal 6.7); the
 // checksum verification `if: ${{ !cancelled() }}` (never
 // continue-on-error) and the video upload only after it passed, with the
 // approved globs; a raw-recording upload only on failure (its own
-// artifact name, 3 days, no error when empty); actions at any major tag
-// (`@v<N>`); the job's timeout-minutes from the 6.5 rule over the
-// committed golden milestones; and it is not wired into ci.yml.
+// artifact name, 3 days, no error when empty); every action GitHub's own
+// at a major tag (`actions/<name>@v<N>`); the job's timeout-minutes from
+// the 6.5 rule over the committed golden milestones; and it is not wired
+// into ci.yml.
 //
 // The workflows are read as text with strict line patterns (the layout
 // ci.yml uses: two-space indents, block lists), not with a YAML library;
@@ -116,16 +117,30 @@ export function runScript(step) {
 const words = (command) => command.trim().split(/\s+/).join(' ');
 
 // The whole commands of `script` (commands(): continuation lines joined, a
-// trailing comment dropped) that match `re`: there is at least one, and
-// each is exactly `approved`, word for word. So no argument can be added,
-// dropped, moved or replaced, and nothing can be chained to it (`|| true`,
-// a trailing `&`, `; true`) to hide its failure or detach it.
+// trailing comment dropped, blank ones skipped) that match `re`: there is at
+// least one, and each is exactly `approved`, word for word. So no argument
+// can be added, dropped, moved or replaced, and nothing can be chained to it
+// (`|| true`, a trailing `&`, `; true`) to hide its failure or detach it.
+// It is also the script's last command, so nothing after it can close a
+// block that skips it (`if false; then ... fi`, a function never called),
+// and the command before it does not end in `||`, `&&` or `|` (bash would
+// join the two: `true ||` on the line before skips it).
 function onlyCommand(script, re, approved) {
-  const found = commands(script.split('\n'))
+  const all = commands(script.split('\n'))
     .map((c) => c.replace(/(^|\s)#.*$/, ''))
-    .filter((c) => re.test(c));
-  return found.length > 0 && found.every((c) => words(c) === approved);
+    .filter((c) => c.trim() !== '');
+  const found = all.filter((c) => re.test(c));
+  return (
+    found.length > 0 &&
+    found.every((c) => words(c) === approved) &&
+    words(all.at(-1)) === approved &&
+    !(all.length > 1 && /(?:\|\||&&|\|&?)\s*$/.test(all.at(-2)))
+  );
 }
+
+// A here-document or here-string (`<<`) in `script`: an unterminated one
+// would take every later line, the approved command included, as its text.
+const hereDocument = (script) => /<</.test(script);
 
 // A positive allow-list on a shell variable: once every allowed form is
 // removed from `script`, the name is no longer there as a word (so it is
@@ -162,8 +177,12 @@ const COMMIT_READ = 'commit=$(<"$RUNNER_TEMP/demo-commit")';
 // caption take it from this one expression, through `with:` and `env:`,
 // never spliced into a script.
 export const COMMIT_EXPRESSION = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}";
-// Actions are pinned by major tag (`@v7`), as in ci.yml: any `@v<N>` is
-// accepted, so a Dependabot bump passes, and nothing else (`@main`, a SHA).
+// Every action of demo.yml is GitHub's own (`actions/<name>`), pinned by
+// major tag (`@v7`), as in ci.yml: any `@v<N>` is accepted, so a Dependabot
+// bump passes, and nothing else (`@main`, a SHA, `@v7.1`, no ref, another
+// owner, a local or docker action). majorTag writes the tag as `@v<N>` for
+// the exact step comparisons.
+export const ACTION = /^actions\/[a-z-]+@v[0-9]+$/;
 const majorTag = (text) => text.replace(/^( *(?:- )?uses: actions\/[a-z-]+)@v[0-9]+$/gm, '$1@v<N>');
 const CHECKOUT_STEP = ['      - uses: actions/checkout@v<N>', '        with:', `          ref: ${COMMIT_EXPRESSION}`, '          persist-credentials: false', ''].join('\n');
 const COMMIT_STEP = [
@@ -213,7 +232,8 @@ function checkMilestoneProblems(job) {
   const shopt = lines.indexOf('shopt -s nullglob dotglob');
   if (shopt < 0 || shopt > lines.indexOf(GOLDEN_GLOB)) out.push(at('does not set nullglob and dotglob before its glob (no golden directory must pass nothing, not the pattern)'));
   if (!oneLine(script, GOLDEN_GLOB) || !onlyUses(script, 'milestones', MILESTONE_USES)) out.push(at('does not take its golden milestones from tests/demo/golden/*/ alone'));
-  if (!onlyCommand(script, /check-milestone/, CHECK_MILESTONE)) out.push(at(`does not run exactly: ${CHECK_MILESTONE}`));
+  if (!onlyCommand(script, /check-milestone/, CHECK_MILESTONE)) out.push(at(`does not run exactly, as its last command: ${CHECK_MILESTONE}`));
+  if (hereDocument(script)) out.push(at('has a here-document (<<), which could swallow the command'));
   if (
     !oneLine(script, KEYS_FIND) ||
     !onlyUses(script, 'keys', [KEYS_FIND, '"${keys[@]}"', '${#keys[@]}']) ||
@@ -320,8 +340,11 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
     const body = m[3].split('\n').filter(Boolean).map((l) => l.trim());
     if (m[2].trim() !== '' || body.length !== 1 || body[0] !== 'contents: read') out.push(`demo.yml has a permissions block other than contents: read: ${JSON.stringify(m[0])}`);
   }
-  if (!/^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {4}paths:\n {6}- scripts\/demo\/\*\*\n {6}- tests\/demo\/\*\*\n {6}- \.github\/workflows\/demo\.yml\n {2}workflow_dispatch:\n(?! )/m.test(`${text}\n`)) {
+  if (!/^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {4}paths:\n {6}- scripts\/demo\/\*\*\n {6}- tests\/demo\/\*\*\n {6}- \.github\/workflows\/demo\.yml\n {2}workflow_dispatch:\n(?!(?:[ \t]*\n)*[ \t])/m.test(`${text}\n`)) {
     out.push('demo.yml triggers are not push to main, pull_request on its paths and workflow_dispatch');
+  }
+  for (const m of text.matchAll(/^ *(?:- )?uses:(.*)$/gm)) {
+    if (!ACTION.test(m[1].trim())) out.push(`demo.yml uses an action that is not actions/<name>@v<N>: ${JSON.stringify(m[1].trim())}`);
   }
   const all = jobs(text);
   if (all.size === 0) out.push('demo.yml has no jobs');
@@ -407,7 +430,8 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
     if (!new RegExp(`^ {6}- name: ${name}\\n {8}if: \\$\\{\\{ !cancelled\\(\\) \\}\\}\\n {8}shell: bash\\n {8}env:\\n {10}DEMO_KEEP_RAW: \\$\\{\\{ runner\\.temp \\}\\}/demo-raw\\n {8}run: \\|\\n(?:(?: {10}.*)?\\n)*$`).test(`${st.trimEnd()}\n`)) {
       out.push(at('is not exactly if: ${{ !cancelled() }}, shell: bash, env DEMO_KEEP_RAW alone and a run: | block'));
     }
-    if (!onlyCommand(script, /render\.mjs/, approved)) out.push(at(`does not run exactly: ${approved}`));
+    if (!onlyCommand(script, /render\.mjs/, approved)) out.push(at(`does not run exactly, as its last command: ${approved}`));
+    if (hereDocument(script)) out.push(at('has a here-document (<<), which could swallow the command'));
     if (!withKeys(name, /^ {10}node scripts\/demo\/render\.mjs /) || !oneLine(script, SECRET_FILES_READ) || !onlyUses(script, 'secret_files', [SECRET_FILES_READ, '"${secret_files[@]}"'])) {
       out.push(at('renders without the test keys'));
     }
@@ -430,9 +454,11 @@ export function demoProblems(demo, { goldenRoot = GOLDEN } = {}) {
   // Verify whatever rendered, whether or not the e2e test or a render
   // failed (6.7), and upload only after that check passed: the Verify step
   // exactly (its id, !cancelled(), in the output directory, never
-  // continue-on-error), and the upload gated on its outcome.
+  // continue-on-error, which would leave the job green after a failed
+  // check), and the upload gated on its outcome (which continue-on-error
+  // would not change: outcome is the result before it applies).
   const verify = step('Verify the checksums');
-  if (/^ {8}continue-on-error:/m.test(verify)) out.push('demo.yml step "Verify the checksums" continues on error: a failed check would not stop the upload');
+  if (/^ {8}continue-on-error:/m.test(verify)) out.push('demo.yml step "Verify the checksums" continues on error: a failed check would not fail the job');
   if (verify.trimEnd() !== VERIFY_STEP.trimEnd()) out.push('demo.yml does not verify SHA256SUMS exactly as approved (id: verify, if: ${{ !cancelled() }}, in the output directory)');
   if (!/^ {8}if: \$\{\{ !cancelled\(\) && steps\.verify\.outcome == 'success' \}\}$/m.test(step('Upload the videos'))) {
     out.push("demo.yml step \"Upload the videos\" does not run only after a passing checksum check (if: ${{ !cancelled() && steps.verify.outcome == 'success' }})");
@@ -536,12 +562,16 @@ describe('the wiring checks catch their mutants', () => {
     ['milestone check with a directory appended', inCiStep('          secret_files=()\n', '          secret_files=()\n          milestones+=(scripts/demo/sample)\n'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
     ['milestone check with the goldens emptied', inCiStep('          secret_files=()\n', '          secret_files=()\n          milestones=()\n'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
     ['milestone check with the goldens read from a list', inCiStep('milestones=(tests/demo/golden/*/)', 'mapfile -t milestones < list'), /golden milestones from tests\/demo\/golden\/\*\/ alone/],
-    ['milestone check without the sample', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' "${milestones[@]}"'), /does not run exactly: node scripts\/demo\/transcript\.mjs check-milestone/],
+    ['milestone check without the sample', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' "${milestones[@]}"'), /does not run exactly, as its last command: node scripts\/demo\/transcript\.mjs check-milestone/],
     ['milestone check without the goldens', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' scripts/demo/sample/m1a'), /does not run exactly/],
     ['milestone check without the keys', inCiStep('check-milestone "${secret_files[@]}" ', 'check-milestone '), /does not run exactly/],
     ['milestone check keys after &&', inCiStep('check-milestone "${secret_files[@]}" scripts/demo/sample/m1a "${milestones[@]}"', 'check-milestone scripts/demo/sample/m1a "${milestones[@]}" && echo "${secret_files[@]}"'), /does not run exactly/],
     ['milestone check failure hidden', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"\n', ' scripts/demo/sample/m1a "${milestones[@]}" || true\n'), /does not run exactly/],
     ['milestone check in the background', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"\n', ' scripts/demo/sample/m1a "${milestones[@]}" &\n'), /does not run exactly/],
+    ['milestone check after true ||', inCiStep('          node scripts/demo/transcript.mjs check-milestone', '          true ||\n          node scripts/demo/transcript.mjs check-milestone'), /does not run exactly, as its last command/],
+    ['milestone check inside if false', inCiStep(/( {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n)/, '          if false; then\n$1          fi\n'), /does not run exactly, as its last command/],
+    ['milestone check in an uncalled function', inCiStep(/( {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n)/, '          check() {\n$1          }\n'), /does not run exactly, as its last command/],
+    ['milestone check in a here-document', inCiStep('          node scripts/demo/transcript.mjs check-milestone', "          cat > /dev/null <<'EOF'\n          node scripts/demo/transcript.mjs check-milestone"), /has a here-document/],
     ['milestone check with an extra argument', inCiStep(' scripts/demo/sample/m1a "${milestones[@]}"', ' scripts/demo/sample/m1a "${milestones[@]}" --secret-env HOME'), /does not run exactly/],
     ['a second milestone check, without keys', inCiStep('          node scripts/demo/transcript.mjs check-milestone', '          node scripts/demo/transcript.mjs check-milestone scripts/demo/sample/m1a\n          node scripts/demo/transcript.mjs check-milestone'), /does not run exactly/],
     ['milestone check with no keys listed', inCiStep("-name '*.test-key.json'", "-name '*.nothing'"), /"Check the milestones" .* every \*\.test-key\.json/],
@@ -580,6 +610,8 @@ describe('the wiring checks catch their mutants', () => {
     ['wider trigger', (t) => t.replace('  pull_request:\n    paths:\n', '  pull_request:\n    branches: ["**"]\n    paths:\n'), /triggers/],
     ['inputs under workflow_dispatch', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n    inputs:\n      milestone:\n        type: string\n'), /triggers/],
     ['a trigger after workflow_dispatch', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
+    ['inputs after a blank line', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\n    inputs:\n      milestone:\n        type: string\n'), /triggers/],
+    ['a trigger after blank lines', (t) => t.replace('  workflow_dispatch:\n', '  workflow_dispatch:\n\n  \n  schedule:\n    - cron: "0 3 * * *"\n'), /triggers/],
     ['no test keys listed', (t) => t.replace("find tests/conformance/fixtures -type f -name '*.test-key.json'", "find tests/conformance/fixtures -type f -name '*.nothing'"), /every \*\.test-key\.json/],
     ['no keys is not a failure', (t) => t.replace(/(if \[ "\$\{#keys\[@\]\}" -eq 0 \]; then\n(?: {12}.*\n)*) {12}exit 1\n/, '$1            true\n'), /failing when there is none/],
     ['check without keys', (t) => t.replace('transcript.mjs check "${secret_files[@]}" ', 'transcript.mjs check '), /checks the transcripts without the test keys/],
@@ -621,6 +653,16 @@ describe('the wiring checks catch their mutants', () => {
     ['milestone render in the background', inStep('Render the milestones', ' "${secret_files[@]}"\n', ' "${secret_files[@]}" &\n'), /"Render the milestones" does not run exactly/],
     ['sample render failure hidden', inStep('Render the sample', ' "${secret_files[@]}"\n', ' "${secret_files[@]}" || true\n'), /"Render the sample" does not run exactly/],
     ['sample render followed by true', inStep('Render the sample', ' "${secret_files[@]}"\n', ' "${secret_files[@]}"; true\n'), /"Render the sample" does not run exactly/],
+    // The approved command must be the last one, and not joined to the one
+    // before: each of these skips it while it still reads as approved.
+    ['milestone render after true ||', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          true ||\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly, as its last command/],
+    ['milestone render after false &&', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          false &&\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly, as its last command/],
+    ['milestone render after a pipe', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          echo |\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly, as its last command/],
+    ['milestone render inside if false', inStep('Render the milestones', /( {10}node scripts\/demo\/render\.mjs --milestone .*\n)/, '          if false; then\n$1          fi\n'), /"Render the milestones" does not run exactly, as its last command/],
+    ['milestone render in an uncalled function', inStep('Render the milestones', /( {10}node scripts\/demo\/render\.mjs --milestone .*\n)/, '          render() {\n$1          }\n'), /"Render the milestones" does not run exactly, as its last command/],
+    ['milestone render in a here-document', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', "          cat > /dev/null <<'EOF'\n          node scripts/demo/render.mjs --milestone"), /"Render the milestones" has a here-document/],
+    ['sample render after true ||', inStep('Render the sample', '          node scripts/demo/render.mjs', '          true ||\n          node scripts/demo/render.mjs'), /"Render the sample" does not run exactly, as its last command/],
+    ['sample render inside if false', inStep('Render the sample', /( {10}node scripts\/demo\/render\.mjs .*\n)/, '          if false; then\n$1          fi\n'), /"Render the sample" does not run exactly, as its last command/],
     ['a second render command in the milestone step', inStep('Render the milestones', '          node scripts/demo/render.mjs --milestone', '          node scripts/demo/render.mjs --milestone tests/demo/golden/m1a --out "$RUNNER_TEMP/demo"\n          node scripts/demo/render.mjs --milestone'), /"Render the milestones" does not run exactly/],
     ['milestone render in a third step', (t) => t.replace('      - name: Verify the checksums\n', '      - name: Render more\n        shell: bash\n        run: node scripts/demo/render.mjs --milestone tests/demo/golden/m1a/ --out "$RUNNER_TEMP/demo"\n\n      - name: Verify the checksums\n'), /runs render\.mjs outside the steps/],
     ['milestone render step renamed', (t) => t.replace('      - name: Render the milestones\n', '      - name: Render the golden milestones\n'), /has 0 "Render the milestones" steps|runs render\.mjs outside the steps/],
@@ -645,6 +687,15 @@ describe('the wiring checks catch their mutants', () => {
     ['checkout of a branch', (t) => t.replace('actions/checkout@v7', 'actions/checkout@main'), /does not check out exactly the commit it names/],
     ['checkout of a commit of the action', (t) => t.replace('actions/checkout@v7', 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683'), /does not check out exactly the commit it names/],
     ['checkout of a minor tag', (t) => t.replace('actions/checkout@v7', 'actions/checkout@v7.1'), /does not check out exactly the commit it names/],
+    // Every action (3): GitHub's own, at a major tag.
+    ['setup-node from a branch', (t) => t.replace('actions/setup-node@v7', 'actions/setup-node@main'), /uses an action that is not actions\/<name>@v<N>: "actions\/setup-node@main"/],
+    ['setup-node with no ref', (t) => t.replace('actions/setup-node@v7', 'actions/setup-node'), /uses an action that is not actions\/<name>@v<N>/],
+    ['setup-node at a commit', (t) => t.replace('actions/setup-node@v7', 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020'), /uses an action that is not actions\/<name>@v<N>/],
+    ['setup-node at a minor tag', (t) => t.replace('actions/setup-node@v7', 'actions/setup-node@v7.1'), /uses an action that is not actions\/<name>@v<N>/],
+    ['setup-node of another owner', (t) => t.replace('actions/setup-node@v7', 'someone/setup-node@v7'), /uses an action that is not actions\/<name>@v<N>/],
+    ['a local action', (t) => t.replace('actions/setup-node@v7', './.github/actions/setup'), /uses an action that is not actions\/<name>@v<N>/],
+    ['a docker action', (t) => t.replace('actions/setup-node@v7', 'docker://node:24'), /uses an action that is not actions\/<name>@v<N>/],
+    ['video upload from a branch', inStep('Upload the videos', 'actions/upload-artifact@v7', 'actions/upload-artifact@main'), /uses an action that is not actions\/<name>@v<N>: "actions\/upload-artifact@main"/],
     ['checkout with persisted credentials', (t) => t.replace('          persist-credentials: false\n', '          persist-credentials: true\n'), /does not check out exactly the commit it names/],
     ['a second checkout', (t) => t.replace('      - name: Name the rendered commit\n', '      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n\n      - name: Name the rendered commit\n'), /does not check out exactly the commit it names/],
     ['commit from github.sha alone', (t) => t.replace(`          COMMIT_SHA: ${COMMIT_EXPRESSION}\n`, '          COMMIT_SHA: ${{ github.sha }}\n'), /does not name the rendered commit exactly as approved/],
@@ -757,6 +808,16 @@ describe('the wiring checks catch their mutants', () => {
     assert.equal(bumped.split('@v12').length - 1, 4, 'checkout, setup-node and both uploads were bumped');
     assert.notEqual(bumped, DEMO);
     assert.deepEqual(demoProblems(bumped), []);
+  });
+
+  it('demo.yml and ci.yml: a comment or blank line after the approved command is not a finding', () => {
+    const tail = (t, re) => t.replace(re, '$1          # the last command\n\n');
+    const demo = tail(DEMO, /( {10}node scripts\/demo\/render\.mjs --milestone .*\n)/);
+    const ci = tail(CI, /( {10}node scripts\/demo\/transcript\.mjs check-milestone .*\n)/);
+    assert.notEqual(demo, DEMO);
+    assert.notEqual(ci, CI);
+    assert.deepEqual(demoProblems(demo), []);
+    assert.deepEqual(ciProblems(ci), []);
   });
 
   it('commands joins shell continuation lines into one command', () => {
