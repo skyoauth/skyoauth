@@ -1,0 +1,379 @@
+//! The runtime role's privileges: the refusals `migrate` applies to the
+//! runtime role before migrating, and the grants step it runs after the
+//! migrations (`docs/proposals/runtime-role-split.md`, R2, R3 and section 4).
+//!
+//! Both run only when `SKYOAUTH_DATABASE_MIGRATE_URL` is set, on the migrate
+//! role's connection, for the runtime group role named by
+//! `SKYOAUTH_DATABASE_RUNTIME_ROLE` ([`MigrateConfig`](super::MigrateConfig)).
+//! The grants live in `runtime_privileges.sql` next to this file, which is
+//! not a migration: it is embedded here, re-applied on every run, and keeps
+//! deployment role names out of the checksummed migrations.
+
+use std::fmt;
+
+use sqlx::{Connection, PgPool};
+
+use super::config::RUNTIME_ROLE_VAR;
+
+/// The grants step, run in one transaction: a dedicated transaction-level
+/// advisory lock; a check that every table of the schema is classified and
+/// that the migrate role owns every table, sequence and function; `REVOKE
+/// ALL` on every table and sequence from the runtime role and from
+/// `PUBLIC`, then the grants; and a check of the runtime role's resulting
+/// table and column privileges against the grants (see the file).
+const RUNTIME_PRIVILEGES_SQL: &str = include_str!("runtime_privileges.sql");
+
+/// Why `migrate` refuses the runtime role before migrating.
+#[derive(Debug)]
+pub enum RuntimeRoleError {
+    /// No role of that name exists.
+    NotFound,
+    /// The runtime role is the role `migrate` connects as.
+    IsMigrateRole,
+    /// The runtime role is a superuser, or a member of one.
+    Superuser,
+    /// The runtime role has `CREATEROLE`, or is a member of a role that
+    /// has it (on PostgreSQL 15 it could grant itself the owner's role).
+    CreateRole,
+    /// The runtime role is a member of the migrate role, so it has, or can
+    /// take with `SET ROLE`, the owner's privileges.
+    MemberOfMigrateRole,
+    /// The check itself failed.
+    Database(sqlx::Error),
+}
+
+impl fmt::Display for RuntimeRoleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let problem = match self {
+            Self::NotFound => {
+                "names a role that does not exist; create it first \
+                               (a NOLOGIN group role)"
+            }
+            Self::IsMigrateRole => {
+                "names the role of the migrate URL; the runtime \
+                                    role must be a separate role that owns nothing"
+            }
+            Self::Superuser => "names a superuser or a member of one",
+            Self::CreateRole => "names a role with CREATEROLE or a member of one",
+            Self::MemberOfMigrateRole => "names a member of the migrate URL's role",
+            Self::Database(err) => {
+                return write!(f, "cannot check {RUNTIME_ROLE_VAR}: {err}");
+            }
+        };
+        write!(f, "{RUNTIME_ROLE_VAR} {problem}; nothing was migrated")
+    }
+}
+
+impl std::error::Error for RuntimeRoleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for RuntimeRoleError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err)
+    }
+}
+
+/// The refusals of R3, in the order they are reported. "Member" is
+/// `pg_has_role(…, 'MEMBER')`, which also counts a membership without
+/// `INHERIT` that `SET ROLE` can still use; a role is a member of itself,
+/// and a superuser of every role.
+const CHECK_RUNTIME_ROLE: &str = "\
+    SELECT r.oid = m.oid AS is_migrate_role, \
+        EXISTS (SELECT FROM pg_catalog.pg_roles AS s \
+            WHERE s.rolsuper AND pg_catalog.pg_has_role(r.oid, s.oid, 'MEMBER')) AS superuser, \
+        EXISTS (SELECT FROM pg_catalog.pg_roles AS c \
+            WHERE c.rolcreaterole AND pg_catalog.pg_has_role(r.oid, c.oid, 'MEMBER')) AS createrole, \
+        pg_catalog.pg_has_role(r.oid, m.oid, 'MEMBER') AS member_of_migrate_role \
+    FROM pg_catalog.pg_roles AS r, pg_catalog.pg_roles AS m \
+    WHERE r.rolname = $1 AND m.rolname = current_user";
+
+/// Refuses a runtime role that does not exist, is the migrate role (the
+/// role `pool` connects as), is a superuser, has `CREATEROLE`, or is a
+/// member of the migrate role, or of a role that is a superuser or has
+/// `CREATEROLE`. `migrate` calls it before migrating.
+pub async fn check_runtime_role(pool: &PgPool, runtime_role: &str) -> Result<(), RuntimeRoleError> {
+    let row: Option<(bool, bool, bool, bool)> = sqlx::query_as(CHECK_RUNTIME_ROLE)
+        .bind(runtime_role)
+        .fetch_optional(pool)
+        .await?;
+    match row {
+        None => Err(RuntimeRoleError::NotFound),
+        Some((true, ..)) => Err(RuntimeRoleError::IsMigrateRole),
+        Some((_, true, ..)) => Err(RuntimeRoleError::Superuser),
+        Some((_, _, true, _)) => Err(RuntimeRoleError::CreateRole),
+        Some((.., true)) => Err(RuntimeRoleError::MemberOfMigrateRole),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Applies the grants step to `runtime_role` in one transaction, on the
+/// migrate role's connection. It fails, and grants nothing, when a table of
+/// the schema has no entry in the grants file, when the migrate role does
+/// not own (or have the privileges of the owner of) every table, sequence
+/// and function of the schema, or when the runtime role's resulting
+/// privileges differ from the grants file. `migrate` calls it after the
+/// migrations, on every run.
+pub async fn apply_runtime_privileges(
+    pool: &PgPool,
+    runtime_role: &str,
+) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_catalog.set_config('skyoauth.runtime_role', $1, true)")
+        .bind(runtime_role)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(RUNTIME_PRIVILEGES_SQL)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    /// One entry of the grants file's privilege table.
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        select: bool,
+        insert: bool,
+        delete: bool,
+        update: Vec<String>,
+    }
+
+    /// The privilege table of the grants file, parsed from its
+    /// `$expected$` literal.
+    fn grants_file_entries() -> BTreeMap<String, Entry> {
+        let (_, rest) = RUNTIME_PRIVILEGES_SQL
+            .split_once("$expected$\n")
+            .expect("the grants file has an $expected$ literal");
+        let (json, _) = rest
+            .split_once("\n$expected$")
+            .expect("the $expected$ literal is closed");
+        serde_json::from_str(json).expect("the privilege table is JSON")
+    }
+
+    /// The tables of section 4 of the proposal.
+    const CLASSIFIED: [&str; 28] = [
+        "_sqlx_migrations",
+        "admin_credential",
+        "admin_identity",
+        "admin_role_binding",
+        "administrative_operation",
+        "audience_tenant_assignment",
+        "audit_chain_head",
+        "audit_event",
+        "consumed_assertion",
+        "egress_allowlist_entry",
+        "instance_security_policy",
+        "principal",
+        "principal_binding",
+        "recovery_state",
+        "resource_action",
+        "resource_server",
+        "resource_server_checker",
+        "resource_server_checker_tenant",
+        "schema_info",
+        "service_grant",
+        "service_grant_binding",
+        "service_grant_resource_server",
+        "service_identity",
+        "service_identity_resource_server",
+        "tenant",
+        "trust_keyset",
+        "trust_keyset_version",
+        "trust_source",
+    ];
+
+    #[test]
+    fn the_grants_file_classifies_the_tables_of_section_4() {
+        let entries = grants_file_entries();
+        let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+        assert_eq!(names, CLASSIFIED);
+    }
+
+    /// The "Must not hold" list of section 4, and F6.
+    #[test]
+    fn the_grants_file_grants_nothing_section_4_rules_out() {
+        let entries = grants_file_entries();
+        let audit_event = &entries["audit_event"];
+        assert!(audit_event.update.is_empty() && !audit_event.delete);
+        let head = &entries["audit_chain_head"];
+        assert!(!head.insert && !head.delete);
+        assert_eq!(head.update, ["sequence", "head_hash"]);
+        let consumed = &entries["consumed_assertion"];
+        assert_eq!(
+            consumed,
+            &Entry {
+                select: false,
+                insert: true,
+                delete: false,
+                update: Vec::new()
+            }
+        );
+        let nothing = Entry {
+            select: false,
+            insert: false,
+            delete: false,
+            update: Vec::new(),
+        };
+        assert_eq!(entries["schema_info"], nothing);
+        assert_eq!(
+            entries["_sqlx_migrations"],
+            Entry {
+                select: true,
+                ..nothing
+            }
+        );
+        // DELETE only on the list tables, whose rows the 0006 guards do not
+        // keep (F6: not on principal_binding, service_grant or
+        // consumed_assertion until a writer exists).
+        let deletable: BTreeSet<&str> = entries
+            .iter()
+            .filter(|(_, entry)| entry.delete)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            deletable,
+            BTreeSet::from([
+                "resource_server_checker_tenant",
+                "service_grant_binding",
+                "service_grant_resource_server",
+                "service_identity_resource_server",
+            ])
+        );
+        // Every other table but the two above gets SELECT and INSERT.
+        for (name, entry) in &entries {
+            if !["schema_info", "_sqlx_migrations", "audit_chain_head"].contains(&name.as_str()) {
+                assert!(entry.insert, "{name}");
+            }
+            if !["schema_info", "consumed_assertion"].contains(&name.as_str()) {
+                assert!(entry.select, "{name}");
+            }
+        }
+        assert_eq!(entries["service_grant_binding"].update, ["grant_id"]);
+    }
+
+    #[test]
+    fn runtime_role_refusals_name_the_variable_and_no_value() {
+        for err in [
+            RuntimeRoleError::NotFound,
+            RuntimeRoleError::IsMigrateRole,
+            RuntimeRoleError::Superuser,
+            RuntimeRoleError::CreateRole,
+            RuntimeRoleError::MemberOfMigrateRole,
+        ] {
+            let message = err.to_string();
+            assert!(
+                message.starts_with("SKYOAUTH_DATABASE_RUNTIME_ROLE "),
+                "{message}"
+            );
+            assert!(message.ends_with("; nothing was migrated"), "{message}");
+        }
+    }
+
+    /// Every table of the migrated schema has an entry in the grants file,
+    /// and every entry names a table of it: a migration that adds a table
+    /// without an entry fails here (and fails the grants step). Each
+    /// `UPDATE` column exists, and `revision` is listed wherever a table
+    /// with one gets `UPDATE`. Needs only `CREATEDB`.
+    #[tokio::test]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn every_table_of_the_schema_is_classified_in_the_grants_file() {
+        use std::{str::FromStr, time::Duration};
+
+        use sqlx::{AssertSqlSafe, PgConnection, postgres::PgConnectOptions};
+
+        use crate::persistence::{DatabaseConfig, connect, migrate};
+
+        let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty())
+            .expect("SKYOAUTH_IT_DATABASE_URL must be set to run this database test");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let name = format!("skyoauth_test_{}_grants_{nanos}", std::process::id());
+        let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+        // The name is digits and underscores.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        let connect_options = PgConnectOptions::from_str(&admin_url)
+            .unwrap()
+            .database(&name);
+        let config =
+            DatabaseConfig::new(connect_options, None, 2, Duration::from_secs(10)).unwrap();
+        let pool = connect(&config).await.unwrap();
+        let checked = pool.clone();
+        let result = async move {
+            let pool = checked;
+            migrate(&pool).await.unwrap();
+            let columns: Vec<(String, String)> = sqlx::query_as(
+                "SELECT c.relname::text, a.attname::text \
+                 FROM pg_catalog.pg_class AS c \
+                 JOIN pg_catalog.pg_attribute AS a \
+                   ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+                 WHERE c.relnamespace = to_regnamespace(current_schema()) \
+                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let mut schema: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (table, column) in columns {
+                schema.entry(table).or_default().insert(column);
+            }
+            let entries = grants_file_entries();
+            let classified: BTreeSet<&String> = entries.keys().collect();
+            let tables: BTreeSet<&String> = schema.keys().collect();
+            assert_eq!(
+                tables.difference(&classified).collect::<Vec<_>>(),
+                Vec::<&&String>::new(),
+                "tables of the schema without an entry in the grants file"
+            );
+            assert_eq!(
+                classified.difference(&tables).collect::<Vec<_>>(),
+                Vec::<&&String>::new(),
+                "entries of the grants file that name no table of the schema"
+            );
+            for (table, entry) in &entries {
+                let columns = &schema[table];
+                for column in &entry.update {
+                    assert!(columns.contains(column), "{table}.{column}");
+                }
+                if !entry.update.is_empty() && columns.contains("revision") {
+                    assert!(entry.update.iter().any(|c| c == "revision"), "{table}");
+                }
+            }
+        };
+        // Drop the database whether or not the checks passed.
+        let outcome = tokio::spawn(result).await;
+        pool.close().await;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic.into_panic());
+        }
+    }
+}

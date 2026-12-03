@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use skyoauth_service::persistence::{self, DatabaseConfig};
+use skyoauth_service::persistence::{self, MIGRATE_URL_VAR, MigrateConfig};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -33,7 +33,10 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
 const USAGE: &str = "usage: skyoauth-service [migrate]
 
   (no command)  serve HTTP on $SKYOAUTH_ADDR (default 127.0.0.1:8080)
-  migrate       apply pending database migrations from $SKYOAUTH_DATABASE_URL, then exit";
+  migrate       apply pending database migrations, then exit: with
+                $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
+                role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
+                it, with $SKYOAUTH_DATABASE_URL, granting nothing";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -64,6 +67,14 @@ async fn main() -> ExitCode {
 }
 
 async fn serve() -> std::io::Result<()> {
+    // Only `migrate` reads the migrate URL; the server should not carry the
+    // owner's credential (runtime-role proposal, R7).
+    if std::env::var_os(MIGRATE_URL_VAR).is_some_and(|url| !url.is_empty()) {
+        tracing::warn!(
+            "{MIGRATE_URL_VAR} is set in the server's environment; only migrate reads it, \
+             so remove the migrate role's credential from the server's environment"
+        );
+    }
     let shutdown = shutdown_signal()?;
     let addr = std::env::var("SKYOAUTH_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(&addr).await?;
@@ -75,16 +86,49 @@ async fn serve() -> std::io::Result<()> {
 
 /// Applies pending migrations. This is the only path that changes the
 /// schema; the server does not migrate on start.
+///
+/// With the migrate URL set, the runtime role is checked before migrating
+/// and granted its privileges after; without it, `migrate` runs as the one
+/// role of the deployment and grants nothing ([`MigrateConfig`]).
 async fn migrate() -> Result<(), String> {
-    let config = DatabaseConfig::from_env().map_err(|err| err.to_string())?;
-    tracing::info!(database = ?config, "connecting");
-    let pool = persistence::connect(&config)
+    let config = MigrateConfig::from_env().map_err(|err| err.to_string())?;
+    let runtime_role = config.runtime_role();
+    if runtime_role.is_none() {
+        tracing::warn!(
+            "{MIGRATE_URL_VAR} is not set: migrating with SKYOAUTH_DATABASE_URL and \
+             granting nothing; the deployment has one database role, so the guard \
+             triggers are a tripwire only"
+        );
+    }
+    tracing::info!(database = ?config.database(), "connecting");
+    let pool = persistence::connect(config.database())
         .await
         .map_err(|err| format!("cannot connect to the database: {err}"))?;
-    let result = persistence::migrate(&pool).await;
+    let result = migrate_and_grant(&pool, runtime_role).await;
     pool.close().await;
-    result.map_err(|err| format!("migration failed: {err}"))?;
+    result?;
     let version = persistence::MIGRATOR.iter().map(|m| m.version).max();
     tracing::info!(version, "database schema is up to date");
+    Ok(())
+}
+
+async fn migrate_and_grant(
+    pool: &persistence::PgPool,
+    runtime_role: Option<&str>,
+) -> Result<(), String> {
+    if let Some(role) = runtime_role {
+        persistence::check_runtime_role(pool, role)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    persistence::migrate(pool)
+        .await
+        .map_err(|err| format!("migration failed: {err}"))?;
+    if let Some(role) = runtime_role {
+        persistence::apply_runtime_privileges(pool, role)
+            .await
+            .map_err(|err| format!("granting the runtime role its privileges failed: {err}"))?;
+        tracing::info!(runtime_role = role, "runtime role privileges applied");
+    }
     Ok(())
 }

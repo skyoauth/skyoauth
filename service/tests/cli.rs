@@ -225,3 +225,241 @@ fn migrate_rejects_a_fragment_without_printing_it() {
     );
     assert_rejected_at_trace(&url, "has a '#' fragment", &[HEAD, TAIL]);
 }
+
+// ---------------------------------------------------------------------------
+// Runtime-role split, PR 1 (`docs/proposals/runtime-role-split.md`, R3, R4,
+// R4a and R7). Added by the coding session; everything below this line
+// belongs to that change. None of these tests needs a database: the
+// connections go to port 1 or 2 on loopback, which refuse them.
+// ---------------------------------------------------------------------------
+
+/// Letters, so they cannot match timestamp digits or a port.
+const MIGRATE_SECRET: &str = "Mg-pxqzw";
+const RUNTIME_SECRET: &str = "Rt-kvjnh";
+
+/// [`run`] with none of the split's variables, nor `PGHOSTADDR`, inherited.
+fn run_split(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
+    command
+        .args(args)
+        .env_remove("SKYOAUTH_DATABASE_URL")
+        .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
+        .env_remove("SKYOAUTH_DATABASE_RUNTIME_ROLE")
+        .env_remove("PGHOSTADDR")
+        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "info");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn split_migrate_url() -> String {
+    format!("postgres://migrator:{MIGRATE_SECRET}@127.0.0.1:1/skyoauth")
+}
+
+fn split_runtime_url() -> String {
+    format!("postgres://runtime:{RUNTIME_SECRET}@127.0.0.1:2/skyoauth")
+}
+
+fn assert_no_split_secret(text: &str) {
+    for secret in [MIGRATE_SECRET, RUNTIME_SECRET, "postgres://"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+const ONE_ROLE_WARNING: &str = "the guard triggers are a tripwire only";
+
+#[test]
+fn migrate_with_two_urls_connects_with_the_migrate_url() {
+    let (migrate, runtime) = (split_migrate_url(), split_runtime_url());
+    let output = run_split(
+        &["migrate"],
+        &[
+            ("SKYOAUTH_DATABASE_MIGRATE_URL", &migrate),
+            ("SKYOAUTH_DATABASE_URL", &runtime),
+            ("SKYOAUTH_DATABASE_RUNTIME_ROLE", "skyoauth_runtime"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = output_without_timestamps(&output);
+    assert!(text.contains("cannot connect to the database"), "{text}");
+    assert!(text.contains("purpose: migrate,"), "{text}");
+    assert!(text.contains("username: \"migrator\""), "{text}");
+    assert!(text.contains("port: 1,"), "{text}");
+    assert!(!text.contains("\"runtime\""), "{text}");
+    assert!(!text.contains(ONE_ROLE_WARNING), "{text}");
+    assert_no_split_secret(&text);
+}
+
+#[test]
+fn migrate_without_the_migrate_url_falls_back_to_the_runtime_url_and_warns() {
+    let runtime = split_runtime_url();
+    for env in [
+        &[("SKYOAUTH_DATABASE_URL", runtime.as_str())][..],
+        &[
+            ("SKYOAUTH_DATABASE_URL", runtime.as_str()),
+            ("SKYOAUTH_DATABASE_MIGRATE_URL", ""),
+            // Not read without the migrate URL.
+            ("SKYOAUTH_DATABASE_RUNTIME_ROLE", "skyoauth_runtime"),
+        ][..],
+    ] {
+        let output = run_split(&["migrate"], env);
+        assert_eq!(output.status.code(), Some(1), "{env:?}");
+        let text = output_without_timestamps(&output);
+        let warning = text
+            .lines()
+            .find(|line| line.contains(ONE_ROLE_WARNING))
+            .unwrap_or_else(|| panic!("no one-role WARN: {text}"));
+        assert!(warning.contains("WARN"), "{warning}");
+        assert!(
+            warning.contains("SKYOAUTH_DATABASE_MIGRATE_URL is not set"),
+            "{warning}"
+        );
+        assert!(text.contains("purpose: migrate,"), "{text}");
+        assert!(text.contains("username: \"runtime\""), "{text}");
+        assert!(text.contains("cannot connect to the database"), "{text}");
+        assert_no_split_secret(&text);
+    }
+}
+
+#[test]
+fn migrate_with_the_migrate_url_and_no_runtime_role_is_refused_before_connecting() {
+    let (migrate, runtime) = (split_migrate_url(), split_runtime_url());
+    for env in [
+        &[("SKYOAUTH_DATABASE_MIGRATE_URL", migrate.as_str())][..],
+        &[
+            ("SKYOAUTH_DATABASE_MIGRATE_URL", migrate.as_str()),
+            ("SKYOAUTH_DATABASE_URL", &runtime),
+            ("SKYOAUTH_DATABASE_RUNTIME_ROLE", ""),
+        ][..],
+    ] {
+        let output = run_split(&["migrate"], env);
+        assert_eq!(output.status.code(), Some(1), "{env:?}");
+        let text = output_without_timestamps(&output);
+        assert!(
+            text.contains("SKYOAUTH_DATABASE_RUNTIME_ROLE is not set"),
+            "{text}"
+        );
+        assert!(!text.contains("connecting"), "{text}");
+        assert!(!text.contains(ONE_ROLE_WARNING), "{text}");
+        assert_no_split_secret(&text);
+    }
+}
+
+#[test]
+fn migrate_refuses_pghostaddr_when_both_urls_are_set() {
+    let (migrate, runtime) = (split_migrate_url(), split_runtime_url());
+    let output = run_split(
+        &["migrate"],
+        &[
+            ("SKYOAUTH_DATABASE_MIGRATE_URL", &migrate),
+            ("SKYOAUTH_DATABASE_URL", &runtime),
+            ("SKYOAUTH_DATABASE_RUNTIME_ROLE", "skyoauth_runtime"),
+            ("PGHOSTADDR", "127.0.0.1"),
+            ("RUST_LOG", "trace"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = output_without_timestamps(&output);
+    assert!(text.contains("PGHOSTADDR is set while both"), "{text}");
+    assert!(!text.contains("connecting"), "{text}");
+    assert_no_split_secret(&text);
+    // With the fallback alone, PGHOSTADDR keeps working as documented.
+    let output = run_split(
+        &["migrate"],
+        &[
+            ("SKYOAUTH_DATABASE_URL", &runtime),
+            ("PGHOSTADDR", "127.0.0.1"),
+        ],
+    );
+    let text = output_without_timestamps(&output);
+    assert!(text.contains("cannot connect to the database"), "{text}");
+    assert!(!text.contains("PGHOSTADDR is set"), "{text}");
+}
+
+#[test]
+fn migrate_url_errors_name_the_migrate_variable_and_print_none_of_the_url() {
+    let runtime = split_runtime_url();
+    for (url, message) in [
+        (
+            format!("postgres://migrator:40417?{MIGRATE_SECRET}@127.0.0.1:1/skyoauth"),
+            "SKYOAUTH_DATABASE_MIGRATE_URL has a character that must be percent-encoded",
+        ),
+        (
+            format!("postgres://migrator@127.0.0.1:1/skyoauth?sslpassword={MIGRATE_SECRET}"),
+            "SKYOAUTH_DATABASE_MIGRATE_URL has a query parameter that is not supported",
+        ),
+        (
+            format!("mysql://migrator:{MIGRATE_SECRET}@127.0.0.1:1/skyoauth"),
+            "SKYOAUTH_DATABASE_MIGRATE_URL is not a valid postgres://",
+        ),
+    ] {
+        let output = run_split(
+            &["migrate"],
+            &[
+                ("SKYOAUTH_DATABASE_MIGRATE_URL", &url),
+                ("SKYOAUTH_DATABASE_URL", &runtime),
+                ("SKYOAUTH_DATABASE_RUNTIME_ROLE", "skyoauth_runtime"),
+                ("RUST_LOG", "trace"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{url}");
+        let text = output_without_timestamps(&output);
+        assert!(text.contains(message), "{url}: {text}");
+        assert!(!text.contains("connecting"), "{url}: {text}");
+        for secret in [MIGRATE_SECRET, RUNTIME_SECRET, "migrator", "40417"] {
+            assert!(!text.contains(secret), "{url}: {secret} in {text}");
+        }
+    }
+}
+
+/// Starts the server on an ephemeral port with `env`, collects its log
+/// lines up to the `listening` line, and stops it.
+fn server_start_lines(env: &[(&str, &str)]) -> String {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
+    command
+        .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
+        .env("SKYOAUTH_ADDR", "127.0.0.1:0")
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut lines = String::new();
+    while !lines.contains("listening") {
+        let read = stdout.read_line(&mut lines);
+        if !matches!(read, Ok(n) if n > 0) {
+            let _ = child.kill();
+            panic!("the server exited early: {lines}");
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    lines
+}
+
+#[test]
+fn the_server_warns_when_the_migrate_url_is_in_its_environment() {
+    let migrate = split_migrate_url();
+    let lines = server_start_lines(&[("SKYOAUTH_DATABASE_MIGRATE_URL", &migrate)]);
+    let warning = lines
+        .lines()
+        .find(|line| line.contains("SKYOAUTH_DATABASE_MIGRATE_URL is set in the server's"))
+        .unwrap_or_else(|| panic!("no WARN: {lines}"));
+    assert!(warning.contains("WARN"), "{warning}");
+    assert_no_split_secret(&strip_timestamps(&lines));
+    for env in [&[][..], &[("SKYOAUTH_DATABASE_MIGRATE_URL", "")][..]] {
+        let lines = server_start_lines(env);
+        assert!(!lines.contains("SKYOAUTH_DATABASE_MIGRATE_URL"), "{lines}");
+    }
+}

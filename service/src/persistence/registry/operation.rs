@@ -82,9 +82,12 @@
 //! [`RegistryError::NotFound`], which the service reports as
 //! `PolicyUnavailable` (D18). A role that takes the row `FOR SHARE` needs
 //! `SELECT` on `instance_security_policy` and `UPDATE` on one of its
-//! columns; the proposal's grant is `UPDATE (instance_id)`, a column
-//! `instance_security_policy_immutable` keeps unchangeable (migrations
-//! README, "What 0005 adds", "Privileges").
+//! columns. The second-approver proposal's grant is `UPDATE (instance_id)`,
+//! a column `instance_security_policy_immutable` keeps unchangeable
+//! (migrations README, "What 0005 adds", "Privileges"), but the runtime
+//! role holds `UPDATE (widening_second_approver)` anyway, since it also
+//! runs the toggle, so the lock-only grant closes nothing and is not
+//! issued (runtime-role proposal, section 4 and F1).
 //!
 //! `set_widening_second_approver` (crate-private) is the toggle's
 //! compare-and-set of `widening_second_approver` on the revision, the one

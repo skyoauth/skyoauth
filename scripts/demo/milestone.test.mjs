@@ -10,7 +10,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -959,6 +960,61 @@ describe('the directory is looked up as given (round 3, review finding a)', () =
   });
 });
 
+// Invisible format characters and line/paragraph separators (refused in
+// transcript text, escaped in printed names), as [character, U+ code].
+const INVISIBLE = [0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff].map((cp) => [String.fromCodePoint(cp), cp.toString(16).toUpperCase().padStart(4, '0')]);
+
+describe('invisible characters in chapter titles and printed names', () => {
+  it('a chapter title holding one is refused with the control message', () => {
+    for (const [ch, code] of INVISIBLE) {
+      assert.deepEqual(errorsOf(journey(`M1a-1: SAMPLE ti${ch}tle`, ['caption', 'c'])), [{ line: 1, message: `control or bidirectional character U+${code} in "text"` }], code);
+    }
+  });
+
+  it('check-milestone refuses one in a journey\'s chapter title, at its file and line', () => {
+    const lines = sampleLines('m1a-2.jsonl');
+    const chapter = JSON.parse(lines[0]);
+    lines[0] = line(0, 'chapter', chapter.text.replace(' ', ' \u200b'));
+    const dir = milestone({ 'm1a-2.jsonl': `${lines.join('\n')}\n` });
+    assert.deepEqual(problemsOf(dir), ['m1a-2.jsonl:1: control or bidirectional character U+200B in "text"']);
+  });
+
+  it('printableName escapes each one, and leaves visible blanks (NBSP, U+3000) as they are', () => {
+    for (const [ch, code] of INVISIBLE) assert.equal(printableName(`a${ch}b`), `a<U+${code}>b`, code);
+    assert.equal(printableName('a\u00a0b\u3000c'), 'a\u00a0b\u3000c');
+  });
+
+  it('check prints a path holding one escaped', () => {
+    const parent = join(TMP, 'zw\u200bsp\u2028x');
+    mkdirSync(parent);
+    const r = cliRun(['check', join(parent, 'missing.jsonl')]);
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(`${printableName(parent)}/missing.jsonl: cannot read: ENOENT`), r.stderr);
+    assert.ok(printableName(parent).endsWith('zw<U+200B>sp<U+2028>x'));
+    assert.ok(!/[\u200b\u2028]/.test(r.stdout + r.stderr), JSON.stringify(r.stderr));
+  });
+});
+
+describe('printed names: astral code points and lone surrogates', () => {
+  it('printableName prints an astral code point whole and a lone surrogate as its code unit', () => {
+    assert.equal(printableName(`a${String.fromCodePoint(0xe0001)}b`), 'a<U+E0001>b');
+    assert.equal(printableName(`a${String.fromCharCode(0xd800)}b${String.fromCharCode(0xdfff)}`), 'a<U+D800>b<U+DFFF>');
+    // A pair is a visible astral character, not two surrogates.
+    assert.equal(printableName(`a${String.fromCodePoint(0x1f600)}b`), `a${String.fromCodePoint(0x1f600)}b`);
+  });
+
+  it('checkMilestone names a directory holding a lone surrogate (as the API can pass it) escaped', () => {
+    const bad = join(TMP, `lone${String.fromCharCode(0xd800)}`);
+    assert.deepEqual(checkMilestone(bad).problems, [{ path: join(TMP, 'lone<U+D800>'), line: null, message: 'cannot read: ENOENT' }]);
+  });
+
+  it('a lone surrogate cannot reach the CLI: the argument arrives as U+FFFD, which is visible and printed as is', () => {
+    const r = cliRun(['check', join(TMP, `nope${String.fromCharCode(0xd800)}x.jsonl`)]);
+    assert.equal(r.status, 1);
+    assert.equal(r.stderr, `${join(TMP, `nope${String.fromCodePoint(0xfffd)}x.jsonl`)}: cannot read: ENOENT\n`);
+  });
+});
+
 describe('secret labels never print a configured value (round 4, P1)', () => {
   const SEED = 'seed-value-0001';
   const SECRET = 'hunter2-not-real-77';
@@ -1065,13 +1121,52 @@ describe('the directory name follows the OS through a link (round 4, P2)', () =>
 });
 
 describe('the manifest is read up to its cap only (round 4, P3a)', () => {
+  // Runs `body` with node:fs readSync and readFileSync wrapped to count
+  // the bytes they return (transcript.mjs's named imports of node:fs
+  // follow syncBuiltinESMExports); returns the count. A readSync made by
+  // readFileSync itself is not counted twice.
+  const countingReads = (body) => {
+    const { readSync, readFileSync: readWhole } = fs;
+    let read = 0;
+    let inWhole = false;
+    fs.readSync = (...args) => {
+      const got = readSync(...args);
+      if (!inWhole) read += got;
+      return got;
+    };
+    fs.readFileSync = (...args) => {
+      inWhole = true;
+      try {
+        const got = readWhole(...args);
+        read += got.length;
+        return got;
+      } finally {
+        inWhole = false;
+      }
+    };
+    syncBuiltinESMExports();
+    try {
+      body();
+    } finally {
+      fs.readSync = readSync;
+      fs.readFileSync = readWhole;
+      syncBuiltinESMExports();
+    }
+    return read;
+  };
+
   it('a manifest that grows after the size check is refused as too large, without reading it whole', () => {
     const dir = mkdtempSync(join(TMP, 'grow-'));
     const file = join(dir, 'milestone.json');
     writeFileSync(file, '{}');
-    // 3 GiB after the fstat: readFileSync(fd) would try to read it whole.
-    const grow = () => truncateSync(file, 3 * 2 ** 30);
-    assert.throws(() => readNoFollow(file, MAX_MANIFEST_BYTES, { beforeRead: grow }), (e) => e.code === 'too large');
+    // 32 MiB past the cap after the fstat (sparse). A reverted bound is
+    // seen in the bytes read, counted below, not by letting it read or
+    // allocate gigabytes: readFileSync(fd) would read all 32 MiB.
+    const GROWN = MAX_MANIFEST_BYTES + 32 * 2 ** 20;
+    const read = countingReads(() =>
+      assert.throws(() => readNoFollow(file, MAX_MANIFEST_BYTES, { beforeRead: () => truncateSync(file, GROWN) }), (e) => e.code === 'too large'),
+    );
+    assert.ok(read > 0 && read <= MAX_MANIFEST_BYTES + 1, `read ${read} bytes of a ${GROWN}-byte file`);
     // One byte over the cap after the fstat.
     writeFileSync(file, '{}');
     assert.throws(() => readNoFollow(file, 10, { beforeRead: () => writeFileSync(file, 'x'.repeat(11)) }), (e) => e.code === 'too large');
@@ -1383,5 +1478,43 @@ describe('every kind of bad entry shares the budget (round 4c, item 5)', () => {
     assert.equal(p.filter((x) => x.endsWith(': cannot read: ENOENT')).length, MAX_REPORTED_ENTRIES);
     assert.equal(p.at(-1), `${dir}: ... and 5 ${GENERIC}`);
     assert.equal(p.length, MAX_REPORTED_ENTRIES + 1);
+  });
+});
+
+describe('a --secret-env error never prints a value configured after it (follow-up to #225)', () => {
+  const usage = (args, env) => {
+    const err = [];
+    const status = main(args, { env, out: () => {}, error: (s) => err.push(s) });
+    return { status, stderr: err.join('\n') };
+  };
+  const LATER = 'later-value-not-real-77';
+
+  it('every --secret-env value is read before an error names a variable', () => {
+    // The first name holds the second variable's value.
+    const r = usage(['check', '--secret-env', LATER, '--secret-env', 'B', SAMPLE], { B: LATER });
+    assert.equal(r.status, 2, r.stderr);
+    assert.ok(r.stderr.startsWith('transcript: --secret-env #1: the variable is unset or empty\n'), r.stderr);
+    assert.ok(!r.stderr.includes(LATER), r.stderr);
+    const s = usage(['check', '--secret-env', LATER, '--secret-env', 'B', SAMPLE], { B: LATER, [LATER]: 'short' });
+    assert.ok(s.stderr.startsWith('transcript: --secret-env #1: the value is shorter than 8 characters and would match ordinary text\n'), s.stderr);
+    assert.ok(!s.stderr.includes(LATER), s.stderr);
+    // secretsFromEnv alone reads every value first too.
+    assert.throws(() => secretsFromEnv([LATER, 'B'], { B: LATER }), (e) => e.message === '--secret-env #1: the variable is unset or empty');
+  });
+
+  it('the --secret-file values are loaded before a --secret-env error is raised', () => {
+    const dir = mkdtempSync(join(TMP, 'env-later-'));
+    const file = join(dir, 'k.json');
+    writeFileSync(file, JSON.stringify({ seed: LATER }));
+    const r = usage(['check', '--secret-env', LATER, '--secret-file', file, SAMPLE], {});
+    assert.equal(r.status, 2, r.stderr);
+    assert.ok(r.stderr.startsWith('transcript: --secret-env #1: the variable is unset or empty\n'), r.stderr);
+    assert.ok(!r.stderr.includes(LATER), r.stderr);
+    // A name that matches nothing keeps its readable name.
+    assert.ok(usage(['check', '--secret-env', 'PLAIN_NAME', '--secret-file', file, SAMPLE], {}).stderr.startsWith('transcript: --secret-env PLAIN_NAME: the variable is unset or empty\n'));
+    // A --secret-file error is raised as the files load, before the
+    // deferred --secret-env error.
+    const f = usage(['check', '--secret-env', 'PLAIN_NAME', '--secret-file', join(dir, 'missing.json'), SAMPLE], {});
+    assert.ok(f.stderr.startsWith(`transcript: --secret-file ${join(dir, 'missing.json')}: cannot read: ENOENT\n`), f.stderr);
   });
 });

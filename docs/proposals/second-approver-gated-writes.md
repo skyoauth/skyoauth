@@ -1090,9 +1090,11 @@ SELECT ... FROM administrative_operation
 Privileges: the policy row `FOR SHARE` needs `SELECT` on
 `instance_security_policy` and `UPDATE` on one of its columns; grant
 `UPDATE (instance_id)`, the column `instance_security_policy_immutable`
-keeps unchangeable, as `0010` and `0011` prescribe for their tables (the
-grant takes effect once the migrate and runtime roles split, a T10.1
-follow-up).
+keeps unchangeable, as `0010` and `0011` prescribe for their tables. The
+role split does not make that grant take effect: the one runtime role
+also runs the toggle and holds `UPDATE (widening_second_approver)` anyway
+(see the [runtime-role proposal](runtime-role-split.md), section 4 and
+F1).
 
 ## Lock order (declaration)
 
