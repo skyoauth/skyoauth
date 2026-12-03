@@ -32,9 +32,15 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(60);
 use common::TestDb;
 use runtime_server::{
     RuntimeDb, Server, all_output, login_url, run, server_command, spawn_until_listening,
+    url_with_login,
 };
-use skyoauth_service::persistence::{DatabaseConfig, PgPool, connect_runtime};
-use sqlx::{Connection, PgConnection, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
+use skyoauth_service::persistence::{
+    DatabaseConfig, PgPool, SessionMoved, StartError, connect_runtime, open_runtime,
+};
+use sqlx::{
+    AssertSqlSafe, Connection, PgConnection, Postgres, pool::PoolConnection,
+    postgres::PgConnectOptions,
+};
 
 /// The address in the `listening` line, such as `127.0.0.1:40417`.
 fn listening_addr(lines: &str) -> String {
@@ -86,9 +92,7 @@ async fn the_server_starts_as_a_runtime_login_on_a_migrated_schema() {
     assert!(passed.contains("schema=public"), "{passed}");
     assert!(!lines.contains("WARN"), "{lines}");
     assert!(lines.contains("purpose: runtime,"), "{lines}");
-    let url = url::Url::parse(&runtime.url).unwrap();
-    let password = url.password().unwrap();
-    assert!(!lines.contains(password), "{lines}");
+    assert!(!lines.contains(&runtime.password), "{lines}");
 
     let response = get_healthz(&listening_addr(&lines));
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
@@ -394,6 +398,12 @@ async fn lock_migrations_table(runtime: &RuntimeDb) -> PgConnection {
 /// check runs inside a transaction that began before the waiting query.
 /// Reads `pg_locks`, which every role may read.
 async fn wait_for_blocked_check(pool: &PgPool, server: &mut Server) -> bool {
+    wait_for_lock_wait(pool, || server.try_wait().unwrap().is_none()).await
+}
+
+/// [`wait_for_blocked_check`] for a check that `running` says is still
+/// running.
+async fn wait_for_lock_wait(pool: &PgPool, mut running: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     loop {
         let blocked: Option<bool> = sqlx::query_scalar(
@@ -409,10 +419,7 @@ async fn wait_for_blocked_check(pool: &PgPool, server: &mut Server) -> bool {
         if let Some(in_transaction) = blocked {
             return in_transaction;
         }
-        assert!(
-            server.try_wait().unwrap().is_none(),
-            "the server exited before it waited on the lock"
-        );
+        assert!(running(), "the check ended before it waited on the lock");
         assert!(
             start.elapsed() < EXIT_DEADLINE,
             "the server's check never waited on the lock"
@@ -623,5 +630,300 @@ async fn the_runtime_pool_refuses_a_connection_with_a_replica_replication_role()
     assert!(matches!(err, sqlx::Error::PoolTimedOut), "{err:?}");
     drop(held);
     pool.close().await;
+    runtime.drop().await;
+}
+
+/// The runtime pool's configuration for `runtime`'s login: at most two
+/// connections, and a 30 s acquire timeout, the start checks' deadline.
+fn runtime_config(runtime: &RuntimeDb) -> DatabaseConfig {
+    runtime_config_within(runtime, Duration::from_secs(30))
+}
+
+/// [`runtime_config`] with `timeout` as the acquire timeout.
+fn runtime_config_within(runtime: &RuntimeDb, timeout: Duration) -> DatabaseConfig {
+    let connect: PgConnectOptions = runtime.url.parse().unwrap();
+    DatabaseConfig::new(connect, None, 2, timeout).unwrap()
+}
+
+/// Asserts that `err` refuses a session that selects the schema named after
+/// `login`, not `public`, the pinned one.
+fn assert_moved_to_the_login_schema(err: &StartError, login: &str) {
+    match err {
+        StartError::SessionMoved(SessionMoved::Schema { expected, found }) => {
+            assert_eq!(expected.as_deref(), Some("public"), "{err}");
+            assert_eq!(found.as_deref(), Some(login), "{err}");
+        }
+        other => panic!("not a moved session: {other}"),
+    }
+}
+
+/// SQL that creates a schema named after `login`, which `$user` puts first
+/// in the login's default `search_path`, with `USAGE` for it, and in it a
+/// `_sqlx_migrations` table that the login may not read.
+fn login_schema_with_an_unreadable_migrations_table(login: &str) -> String {
+    format!(
+        "CREATE SCHEMA {login}; GRANT USAGE ON SCHEMA {login} TO {login}; \
+         CREATE TABLE {login}._sqlx_migrations \
+             (version bigint PRIMARY KEY, success boolean, checksum bytea)"
+    )
+}
+
+/// A login whose sessions start with `session_replication_role = replica`,
+/// from a stored role setting made before the start: the start checks read
+/// the session as their transaction begins and refuse it there, with the
+/// runtime pool's message, before the schema and role checks run, so a lock
+/// on `_sqlx_migrations`, which the schema check would wait on, does not
+/// hold the refusal back. Needs `SET` on the parameter for the role of
+/// `SKYOAUTH_IT_DATABASE_URL`, as the replica-role tests do.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_start_checks_refuse_a_session_with_a_replica_replication_role() {
+    let runtime = RuntimeDb::create().await;
+    run(
+        &runtime.pool,
+        &format!(
+            "ALTER ROLE {} SET session_replication_role = replica",
+            runtime.login
+        ),
+    )
+    .await;
+    let lock = lock_migrations_table(&runtime).await;
+    let err = connect_runtime(&runtime_config(&runtime))
+        .await
+        .unwrap_err();
+    lock.close().await.unwrap();
+    assert!(
+        matches!(
+            &err,
+            StartError::SessionMoved(SessionMoved::ReplicationRole { found }) if found == "replica"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("a database connection runs with session_replication_role = replica; the server requires origin:"),
+        "{err}"
+    );
+    runtime.drop().await;
+}
+
+/// A session whose current schema changes while the start checks run is
+/// refused: here a schema named after the login, which `$user` puts first
+/// in the default `search_path`, is created while the schema check waits on
+/// a lock on `_sqlx_migrations`. The session read at the end of the check
+/// transaction finds the new schema and refuses it, whatever the role check
+/// found in it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_session_whose_schema_changes_during_the_start_checks_is_refused() {
+    let runtime = RuntimeDb::create().await;
+    let lock = lock_migrations_table(&runtime).await;
+    let config = runtime_config(&runtime);
+    let check = tokio::spawn(async move { connect_runtime(&config).await.map(|(pool, _)| pool) });
+    let in_transaction = wait_for_lock_wait(&runtime.pool, || !check.is_finished()).await;
+    assert!(
+        in_transaction,
+        "the schema check waits outside a transaction"
+    );
+    let login = &runtime.login;
+    run(
+        &runtime.pool,
+        &format!("CREATE SCHEMA {login}; GRANT USAGE ON SCHEMA {login} TO {login}"),
+    )
+    .await;
+    lock.close().await.unwrap();
+    let err = check.await.unwrap().unwrap_err();
+    assert_moved_to_the_login_schema(&err, login);
+    runtime.drop().await;
+}
+
+/// As above, with a `_sqlx_migrations` in the new schema that the login may
+/// not read: the waiting query of the schema check resolves the name again
+/// once the lock is released, finds that table and fails (SQLSTATE 42501).
+/// The checks run in a savepoint, so the transaction survives that error,
+/// the session read at its end finds the new schema, and the refusal is a
+/// moved session, not the check's error naming `public`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_session_that_moves_while_a_check_fails_in_the_database_is_refused_as_moved() {
+    let runtime = RuntimeDb::create().await;
+    let lock = lock_migrations_table(&runtime).await;
+    let config = runtime_config(&runtime);
+    let check = tokio::spawn(async move { connect_runtime(&config).await.map(|(pool, _)| pool) });
+    assert!(wait_for_lock_wait(&runtime.pool, || !check.is_finished()).await);
+    let login = &runtime.login;
+    run(
+        &runtime.pool,
+        &login_schema_with_an_unreadable_migrations_table(login),
+    )
+    .await;
+    lock.close().await.unwrap();
+    let err = check.await.unwrap().unwrap_err();
+    assert_moved_to_the_login_schema(&err, login);
+    runtime.drop().await;
+}
+
+/// A session that moves between the pool's first connection, whose session
+/// is pinned, and the start checks is refused by the read that begins the
+/// check transaction, before any check runs: here the schema named after
+/// the login is created after `open_runtime`, with a `_sqlx_migrations`
+/// that the login may not read, locked by another session. A check that
+/// ran would wait on that lock until the deadline.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_session_that_moved_before_the_start_checks_is_refused_before_they_run() {
+    let runtime = RuntimeDb::create().await;
+    let config = runtime_config_within(&runtime, Duration::from_secs(5));
+    let pool = open_runtime(&config).await.unwrap();
+    let login = &runtime.login;
+    run(
+        &runtime.pool,
+        &login_schema_with_an_unreadable_migrations_table(login),
+    )
+    .await;
+    let mut lock = PgConnection::connect(&runtime.db.database_url())
+        .await
+        .unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "BEGIN; LOCK TABLE {login}._sqlx_migrations IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut lock)
+    .await
+    .unwrap();
+    let err = pool.check().await.unwrap_err();
+    assert_moved_to_the_login_schema(&err, login);
+    lock.close().await.unwrap();
+    pool.pool().close().await;
+    runtime.drop().await;
+}
+
+/// The pinned session's `session_replication_role` must be `origin`, even
+/// when the connection the checks run on has `origin`: here the pool's
+/// first connection is opened with a stored `replica` setting, which is
+/// pinned, then the setting is reset and that connection terminated, so the
+/// checks run on a new connection with `origin`, and are refused with the
+/// pinned value. Needs `SET` on the parameter, as the replica-role tests do.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection() {
+    let runtime = RuntimeDb::create().await;
+    let login = &runtime.login;
+    run(
+        &runtime.pool,
+        &format!("ALTER ROLE {login} SET session_replication_role = replica"),
+    )
+    .await;
+    let pool = open_runtime(&runtime_config(&runtime)).await.unwrap();
+    run(
+        &runtime.pool,
+        &format!("ALTER ROLE {login} RESET session_replication_role"),
+    )
+    .await;
+    // Terminates the pool's connection and waits until it is gone.
+    let start = Instant::now();
+    loop {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(pg_catalog.pg_terminate_backend(pid)) \
+             FROM pg_catalog.pg_stat_activity \
+             WHERE usename = $1 AND datname = current_database()",
+        )
+        .bind(login)
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap();
+        if left == 0 {
+            break;
+        }
+        assert!(start.elapsed() < EXIT_DEADLINE, "the connection stays");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let err = pool.check().await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            StartError::SessionMoved(SessionMoved::ReplicationRole { found }) if found == "replica"
+        ),
+        "{err}"
+    );
+    // The pool's connections now have `origin`.
+    let found: String =
+        sqlx::query_scalar("SELECT pg_catalog.current_setting('session_replication_role')")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(found, "origin");
+    pool.pool().close().await;
+    runtime.drop().await;
+}
+
+/// The URL `login_url` builds names the login and its password once, as
+/// sqlx reads them: `user` and `password` query pairs of the base URL,
+/// which sqlx applies after the user information, are removed (matched on
+/// their decoded key, as sqlx matches them), and the other pairs are kept.
+#[test]
+fn the_login_url_replaces_the_credentials_of_the_query() {
+    let url = url_with_login(
+        "postgres://admin:secret@127.0.0.1:5432/db?user=admin&sslmode=disable&password=secret&us%65r=other",
+        "login",
+        "0123abcd",
+    );
+    assert_eq!(
+        url,
+        "postgres://login:0123abcd@127.0.0.1:5432/db?sslmode=disable"
+    );
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert_eq!(options.get_username(), "login");
+}
+
+/// A URL with no host, such as one that names a Unix socket directory in
+/// its query, cannot carry user information: the login and its password go
+/// in the query instead, replacing any there.
+#[test]
+fn the_login_url_of_a_socket_url_without_a_host_puts_the_credentials_in_the_query() {
+    let url = url_with_login(
+        "postgres:///db?host=/run/postgresql&user=admin&password=secret",
+        "login",
+        "0123abcd",
+    );
+    assert_eq!(
+        url,
+        "postgres:///db?host=/run/postgresql&user=login&password=0123abcd"
+    );
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert_eq!(options.get_username(), "login");
+    assert_eq!(
+        options.get_socket().map(|path| path.to_str().unwrap()),
+        Some("/run/postgresql")
+    );
+    assert_eq!(options.get_database(), Some("db"));
+}
+
+/// A check that fails in the database, with the session unchanged, is
+/// refused with its own error: it fails in the savepoint the checks run in,
+/// which is rolled back, so the session is read again at the end of the
+/// check transaction, is still the pinned one, and the check's error is
+/// the refusal. Here the runtime role lacks `SELECT` on `_sqlx_migrations`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_check_that_fails_in_the_database_is_refused_with_its_own_error() {
+    let runtime = RuntimeDb::create().await;
+    run(
+        &runtime.pool,
+        &format!(
+            "REVOKE SELECT ON _sqlx_migrations FROM {}",
+            runtime.runtime_role
+        ),
+    )
+    .await;
+    let err = connect_runtime(&runtime_config(&runtime))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("cannot check the database schema: "),
+        "{err}"
+    );
+    assert!(err.contains("permission denied"), "{err}");
+    assert!(err.contains("(checked in schema public,"), "{err}");
     runtime.drop().await;
 }

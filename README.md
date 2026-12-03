@@ -151,7 +151,13 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   schema than `migrate` ran on is not fixed by running `migrate`). Every
   later connection of the server's pool must select the same schema, run
   as the same role (`current_user`) and have `session_replication_role`
-  `origin`; one that does not is refused and logged. These are checked
+  `origin`; one that does not is refused and logged. The checked
+  connection's session is read when the check transaction begins (one
+  whose `session_replication_role` is not `origin` is refused there) and
+  again at its end, after a refused check too (the checks run in a
+  savepoint, so one that fails in the database leaves the transaction
+  usable): a session that changed during the checks, such as a schema
+  created ahead of the checked one, is refused. These are checked
   once per connection: a setting, grant or failover that changes things
   later is caught only by what a new connection compares. So the server
   starts only on a migrated schema, as a login of the runtime role, never
@@ -159,7 +165,27 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
   transaction mode. Waiting for the lock has no timeout yet (follow-up).
-  The runtime URL may go through such a pooler. The server's environment
+  The supported way to put the runtime URL behind such a pooler is a
+  pooler that tracks protocol-level named prepared statements (reportedly
+  PgBouncer 1.21 or later with `max_prepared_statements` above 0; not
+  confirmed here, no PgBouncer was tested). sqlx 0.9 runs every query made
+  with `query`, `query_as` or `query_scalar` as a prepared statement, with
+  or without bound parameters (only `raw_sql` and a plain `&str` use the
+  simple protocol), the start checks' and the pool's after-connect read
+  included. With its default statement cache sqlx names each statement
+  (`sqlx_s_1`, `sqlx_s_2`, …, numbered per client connection) and binds it
+  again in later transactions without preparing it again, so a pooler
+  that does not track the names makes queries fail by the server
+  connection a transaction lands on: `prepared statement "sqlx_s_1" does
+  not exist` (SQLSTATE 26000) on one that never prepared it, `prepared
+  statement "sqlx_s_1" already exists` (42P05) on one where another client
+  connection prepared that name. `statement-cache-capacity=0` in the URL
+  is not a verified alternative and may be unreliable: sqlx then prepares
+  the unnamed statement for each query, but sends its `Parse` and its
+  `Bind` in two round trips, each ended by `Sync`, and outside a
+  transaction (the after-connect read of every new connection runs outside
+  one) a pooler in transaction mode may send the `Bind` to another server
+  connection, which lacks the statement. The server's environment
   should not carry the migrate URL: the server logs a WARN at start when
   `SKYOAUTH_DATABASE_MIGRATE_URL` is set there.
 - The single-role fallback is for `migrate` only: the server refuses to
@@ -238,8 +264,8 @@ tests that need a superuser themselves (the last row):
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
 | `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `serve_start.rs` and `shutdown.rs` among them, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
-| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`; the `pg` scenarios do not need it |
-| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind |
+| `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
+| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
 | superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
 ### Audit sink
