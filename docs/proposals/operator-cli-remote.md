@@ -4,7 +4,11 @@ Status: proposal, revised after the lead's review of 2026-12-03 ("not ready
 as written": S9a ready with conditions, S9b blocked on contract gaps and on
 S4 to S7, S9c needs a user decision). No code, dependency or test change in
 this PR. Its one contract change is the instance-identity read (below,
-[Instance binding](#instance-binding)), made on the lead's ruling. It
+[Instance binding](#instance-binding)), made on the lead's ruling: the
+public-api §7.1 row and OQ-API-16, and the tasks matrix rows and a tasks
+§13 line. It also amends the test-certificate wording of
+[the D6 audit sink forwarder proposal](audit-sink-forwarder.md) to the
+one fixture form both share (Tests, below). It
 follows [operator-cli-online.md](operator-cli-online.md) (D2), which lists
 "the D3 provisioning client: the remote private mTLS client (S9), TLS to
 the admin listener (D5), any admin API call" as outside D2, and keeps the
@@ -15,7 +19,9 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
 
 - **Lead rulings, 2026-12-03** (on review of this proposal, relayed): the
   fifteen findings of the review and their rulings, applied below and
-  marked "(lead, 2026-12-03)". They are the lead's, not the user's.
+  marked "(lead, 2026-12-03)", and the delta review's rulings N1 to N14
+  (marked with their number where they change a rule). They are the
+  lead's, not the user's.
 - **User decisions this proposal needs** (the lead takes them to the user;
   see [Open questions](#open-questions)): the new `rustls` edge of
   `operator/` (it widens the trust surface; the lead recommends approval),
@@ -46,9 +52,15 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
 - Tasks §13 D5: the admin listener is in-process rustls only, the peer
   identity is set only by the acceptor, and the certificate chain anchor
   must equal the credential's `trust_anchor_ref`. The router is served
-  nowhere between S4 and S6. Reading tasks §13 with the service's
-  `admin_http` module docs (lead, 2026-12-03): S6 is the rustls handshake
-  and the chain check, S7 serves the listener.
+  nowhere between S4 and S6.
+- **S6 versus S7: the sources disagree.** The lead's reading (2026-12-03)
+  is that S6 is the rustls handshake and the chain check and S7 serves the
+  listener. The service's `admin_http` module docs (`mod.rs`, "Served
+  nowhere", and `peer.rs`), `tests/security/a22_wire.rs` and
+  `tests/security/a49_wire.rs` say instead that the router is served once
+  the S6 acceptor lands (a22_wire also names S7 as the canonicalization of
+  the presented key). This proposal follows the lead's reading; the other
+  texts need a follow-up amendment, not made here.
 - T13.10: test remote mTLS configuration, offline challenge signing,
   instance binding and redaction; the operator key stays outside the pod.
 - `operator/` must not depend on `skyoauth-service`, and (lead) not on
@@ -70,8 +82,9 @@ A `remote` command family in the existing binary, built on a library
    `remote status` (the instance-identity read), as the vertical slice.
    Ready with the conditions of this revision (lead, 2026-12-03); it needs
    the user's decision on the `rustls` edge first.
-2. **S9b, reads and writes** of the routes S4 to S6 expose, each a thin
-   command over one route. **Blocked** (lead, 2026-12-03) on: the
+2. **S9b, reads and writes** of the routes the S4 write router and S5 add
+   (S6 and S7 then put them on the wire), each a thin command over one
+   route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4, now in the contract); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
    and S7, the listener being served.
@@ -99,8 +112,8 @@ CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     [--total-wait SECONDS] [--idle-wait SECONDS] [--json] [--verbose]
 ```
 
-The S9b families and their exact flags follow the routes as S4 to S6 define
-them; the shapes above are the pattern **(pick)**. D1's rules hold: flags
+The S9b families and their exact flags follow the routes as S4 and S5
+define them; the shapes above are the pattern **(pick)**. D1's rules hold: flags
 only, each `--flag VALUE` once, no configuration file, no environment, no
 default endpoint, help only where a command or a flag is expected. Every
 command, `remote status` included, requires `--instance-id`.
@@ -122,19 +135,24 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 - **Lock file:** one edge line, ` "rustls",` in the `skyoauth-operator`
   entry's `dependencies`, and no new locked package (`rustls` 0.23.46 is
   locked already, for the service's `tokio-rustls`).
-- **Closure growth** of `skyoauth-operator` (normal and build edges,
-  every target), checked offline with `cargo tree` in a scratch copy of the
-  workspace with the line above added: 11 packages, `rustls`,
-  `rustls-pki-types`, `rustls-webpki`, `ring`, `untrusted`, `once_cell`,
-  `getrandom` 0.2.17, `cc`, `find-msvc-tools` and `shlex` (the last three
-  build-time only, for `ring`'s C and assembly) and `wasi` (target-only),
-  plus 10 Windows crates (`windows-sys` 0.52.0, `windows-targets` 0.52.6
-  and its eight `windows_*` target crates). On a Linux build 10 of the 11
-  are compiled, no `wasi` and no Windows crate.
+- **Closure growth** of `skyoauth-operator`, normal and build edges,
+  checked offline with `cargo tree` in a scratch copy of the workspace with
+  the line above added. **On x86_64 Linux** (`--target
+  x86_64-unknown-linux-gnu`): 11 packages, `rustls`, `rustls-pki-types`,
+  `rustls-webpki`, `ring`, `untrusted`, `once_cell`, `getrandom` 0.2.17,
+  `libc` (which the operator does not build on x86_64 Linux today), and
+  `cc`, `find-msvc-tools` and `shlex` (build-time only, for `ring`'s C and
+  assembly). **Over every target** (`--target all`): the same 11 less
+  `libc` (already in the all-target closure, through `cpufeatures`) plus
+  `wasi`, and 10 Windows crates (`windows-sys` 0.52.0, `windows-targets`
+  0.52.6 and its eight `windows_*` target crates).
 - **Features:** `std` is already enabled on the locked `rustls` by the
   service's `tokio-rustls` (`cargo tree -e features`), so a `--workspace`
   build's features do not change; a build of the operator alone gets
-  exactly `ring`, `std` and `tls12` (no `logging`, no `aws-lc-rs`).
+  exactly `ring`, `std` and `tls12` (no `logging`, no `aws-lc-rs`). It also
+  turns on `zeroize`'s `alloc` feature in that build (through
+  `rustls-pki-types`), so the operator manifest's comment that its
+  `zeroize` is "Without `alloc`" must be amended with the edge.
 - **Pin test**, as the service pins `tokio-rustls`
   (`service/tests/ungated_writes_private.rs`,
   `the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only`):
@@ -215,10 +233,19 @@ loaded as follows, every step before any connection:
    wipe it). A PEM decoding error is mapped to fixed text and never
    formatted: `pki_types::pem::Error` can hold a line of the input, the
    key's base64 included.
-4. The algorithm: the key's public key (`SigningKey::public_key()`) must
-   be Ed25519 or ECDSA P-256, checked with the operator's own
-   `public_identity_of_spki` (the accepted algorithms of tasks §13,
-   "Canonical public identity"); any other key is refused (exit 1).
+4. The algorithm (lead, 2026-12-03, N1): the key is loaded with
+   `rustls::crypto::ring::sign::any_eddsa_type`, else `any_ecdsa_type`
+   (never `any_supported_type`, which tries RSA first), and its public key
+   (`SigningKey::public_key()`; `None` is refused) must equal, byte for
+   byte, one of the two accepted forms of tasks §13, "Canonical public
+   identity": Ed25519, the 12 bytes `302a300506032b6570032100` then the
+   32-byte key (44 bytes in all); or P-256, the 26 bytes
+   `3059301306072a8648ce3d020106082a8648ce3d030107034200` then a 65-byte
+   point whose first byte is `04` (91 bytes in all). Any other key is
+   refused (exit 1); `any_ecdsa_type` also loads a P-384 key, which only
+   this comparison refuses. The operator's `public_identity_of_spki` is not
+   enough here: it checks the size and computes the hash, not the
+   algorithm.
 5. `CertifiedKey::keys_match()`: the end-entity certificate's public key
    must be the key's; a mismatch is refused (exit 1).
 6. The owned `PrivateKeyDer` is wiped explicitly (`Zeroize`; it has no
@@ -251,9 +278,12 @@ the [tasks §2 endpoint matrix](../skyoauth-tasks.md#endpoint-matrix):
 
 | Method | Path | Who | Response |
 | ------ | ---- | --- | -------- |
-| `GET` | `/admin/v1/instance-identity` | a usable credential with any enabled role binding, instance or tenant (API-002 still checks a role) | exactly `{"instance_id":"<UUIDv7>"}` (identity-registry IR-057), `no-store`; changes no row |
+| `GET` | `/admin/v1/instance-identity` | a usable credential with any enabled role binding, instance or tenant; a binding on a disabled tenant does not count (API-002 still checks a role) | exactly `{"instance_id":"<UUIDv7>"}` (identity-registry IR-057), `no-store`; changes no row |
 
-S9b is blocked until S4 serves it.
+The contract records it as public-api OQ-API-16 (Decided, lead decision,
+2026-12-03), with a line in tasks §13 and the tasks matrix's tenant row
+amended (tenant roles call no instance path but this one). S9b is blocked
+until S4 serves it (open question 6).
 
 **First use** (lead, 2026-12-03). The expected `instance_id` comes from the
 operator's bootstrap records: D2's `bootstrap` prints it and tells the
@@ -263,14 +293,17 @@ records **(pick)**. It is never learnt by trust on first use: `remote
 status` requires `--instance-id` like every other command, and does not
 offer the value it read as the one to use.
 
-**One connection** (lead, 2026-12-03, item 2). Every command opens its
-connection and sends the instance-identity read first. A write command then
-sends, on the **same** connection, exactly one more request: the write,
-with `Connection: close`. The two are sequential, never pipelined: no byte
-of the write is handed to the TLS writer before the read's response has
-been read in full, parsed and its `instance_id` compared, byte for byte,
-with `--instance-id`. A mismatch is a refusal with nothing sent: exit 1. A
-command that needs a second connection (`approve` and `cancel`, below)
+**One connection** (lead, 2026-12-03, item 2). Every connection a command
+opens sends the instance-identity read first. A connection that carries a
+write sends, on the **same** connection, exactly one more request: the
+write, with `Connection: close`. The requests of a connection are
+sequential, never pipelined: no byte of the next request is handed to the
+TLS writer before the previous response has been read in full and parsed,
+and no byte of the write before the `instance_id` was compared, byte for
+byte, with `--instance-id`. A mismatch is a refusal, and the write is
+never sent: exit 1. A command that needs a second connection (`approve`
+and `cancel`, below, whose first connection carries the instance read and
+the operation read)
 repeats the instance read on it and requires the server's end-entity
 certificate to be byte-equal to the one recorded on the first; a
 different certificate is exit 6 before any byte of the write is sent.
@@ -302,13 +335,16 @@ and the user's call (open question 5).
   `Expect`, no `Transfer-Encoding`, no `Accept-Encoding`, no cookie, no
   proxy, no redirect.
 - **Path values** (`{tenant}`, `{id}`, `{operation}` and the like, and the
-  `after` cursor) must match the D1 ID grammar of tasks §13: a prefix of 3
-  or 4 lowercase ASCII letters, `_`, and 26 characters of
-  `0123456789abcdefghjkmnpqrstvwxyz`. The client checks the syntax only,
-  never which prefix (identity-registry IR-023: clients must not rely on a
-  prefix). Such a value needs no percent-encoding; anything else is a
-  usage error (exit 2) and nothing is built. `--instance-id` must be a
-  lowercase hyphenated UUID (IR-057), exit 2 otherwise.
+  `after` cursor) pass an allowlist, not an ID grammar (lead, 2026-12-03,
+  N2; identity-registry IR-023 and IR-024: clients must not parse IDs or
+  rely on a prefix or a length): 1 to 128 bytes, each of `0-9`, `a-z`, `_`
+  or `-`. So no `.`, `/`, `%`, `?`, `#`, CR or LF can reach the request
+  line, and the value needs no percent-encoding. Anything else is a usage
+  error (exit 2) and nothing is built; whether a value that passes names
+  anything is the server's to say (400 `invalid_request` or 404
+  `not_found`). `--instance-id` must be a lowercase hyphenated UUID
+  (IR-057), exit 2 otherwise; it is compared byte for byte, never parsed
+  further.
 - **Arguments** are read with `std::env::args_os`; a non-UTF-8 argument is
   exit 2 (never a panic, which `std::env::args` would give).
 - **JSON bodies** are encoded by the client's codec (below): fixed member
@@ -317,11 +353,19 @@ and the user's call (open question 5).
   lowercase digits for another control character, everything else as
   UTF-8), as D2's `wire.rs` does. `--body FILE` is read as D1 reads an
   artifact (a regular file, size checked first, at most 64 KiB **(pick)**)
-  and must be valid UTF-8 JSON of the route's request shape; the client
-  re-encodes it in the canonical form, so the bytes sent are the codec's.
-- **Lists** always send a small `limit` (50 **(pick)**), never relying on
-  the server's default; the router's `limit` and `after` are inferred in
-  S4 (`service/src/admin_http/mod.rs`, "Routes").
+  and must be valid UTF-8 JSON of the route's request shape. **(pick,
+  N7)** The client re-encodes the members its codec models in the
+  canonical form; a member the route defines as free-form JSON is passed
+  through verbatim after a strict syntax check (RFC 8259, valid UTF-8, no
+  duplicate member name at any depth, a depth cap of 32, no byte outside
+  the value), so the client never rewrites what it does not model.
+  Whether S4's write routes have such members is open question 6.
+- **Lists** always send a `limit` set per route **(pick, N3)**: 8 for the
+  operation lists (each entry carries its plan) and 50 for every other
+  list, never the server's default, with the 1 MiB list cap below. The
+  router's `limit` and `after` are inferred in S4
+  (`service/src/admin_http/mod.rs`, "Routes"); that 8 operations fit in
+  1 MiB depends on S4's page bound for a plan, open question 6.
 
 **Responses: the grammar** (lead, 2026-12-03, item 9). Anything else is
 malformed: exit 5 after a write was sent, exit 6 after a read.
@@ -330,7 +374,9 @@ malformed: exit 5 after a write was sent, exit 6 after a read.
   printable ASCII, SP or HTAB; the whole line at most 256 bytes (the
   status-line cap; the earlier draft's "request-line cap" was wrong).
   `HTTP/1.0` and every other version are refused. A 1xx status (`100`
-  included; the client sends no `Expect`) and every 3xx are refused.
+  included; the client sends no `Expect`), every 3xx (`304` included) and
+  `204` are refused: every admin response has a body (open question 6:
+  S4 and S7 must never answer 204 or 304).
 - **Header fields:** `name ":" OWS value OWS CRLF`; the name a token,
   compared case-insensitively; the value visible ASCII, SP and HTAB. No
   obs-fold (a line that begins with SP or HTAB is refused), no bare LF, no
@@ -341,17 +387,21 @@ malformed: exit 5 after a write was sent, exit 6 after a read.
   exactly once, `application/json` with no parameter (compared
   case-insensitively).
 - **Refused:** any `Transfer-Encoding`, any `Content-Encoding`, a second
-  `Content-Type` or `Content-Length`, `Connection: close` on the response
-  to the instance read of a write command (the write could not follow on
-  the same connection: exit 6, nothing written). Other fields are ignored.
-- **Body:** exactly `Content-Length` bytes. After the instance read's
-  body, no further plaintext may be buffered before the write is sent.
-  After the last response's body, the client reads to the end of the
-  stream within the idle wait: any byte after the body is malformed; the
-  end, with or without a TLS `close_notify`, is accepted, since
-  `Content-Length` already delimited the body **(pick)**. An end of stream
-  before the header block or the body is complete is an incomplete
-  response.
+  `Content-Type` or `Content-Length`, and `Connection: close` on the
+  response to any request that is not the connection's last: the instance
+  read of a write command, and the instance read and the operation read
+  on the first connection of `approve` and `cancel` (a request meant to
+  follow on the same connection could not: exit 6, and the write is never
+  sent). Other fields are ignored.
+- **Body:** exactly `Content-Length` bytes. After a response that is not
+  the connection's last, no further plaintext may be buffered before the
+  next request is sent. After the last response's body (lead, 2026-12-03,
+  N12), the client looks only at bytes it has already received: any such
+  byte after the body is malformed; it does **not** wait for the end of the
+  stream or a TLS `close_notify`, so a peer that keeps the connection open
+  after a complete response is not a failure; `Content-Length` already
+  delimited the body. An end of stream before the header block or the body
+  is complete is an incomplete response.
 - **Caps per route (pick):** the instance-identity read 1 KiB; an error
   body 256 bytes (the longest catalogue body is under 50); a single object
   read and a write's 2xx body 64 KiB; an operation read (the plan in
@@ -368,11 +418,15 @@ encoder and parser per route shape, like D2's `operator/src/local/wire.rs`:
 the members of the route's success in the service's order, or the single
 `error` member; no whitespace, only the escapes the service's writer uses,
 integers in their shortest form. It is pinned by golden fixtures shared
-with the service: request bytes and response bodies captured from the real
-router, in a new `tests/conformance/fixtures/_wire/` catalogue **(pick:
-`admin_http.v1.json`)**, read by the `operator` target and by a harness
-module of the `pg` target, as `_wire/local_transport.v1.json` is (the
-fixture and its harness are the test work of S9a and S4, not of this PR).
+with the service, in a new `tests/conformance/fixtures/_wire/` catalogue
+**(pick: `admin_http.v1.json`)**, read by the `operator` target and by a
+harness module of the `pg` target, as `_wire/local_transport.v1.json` is.
+**Order** (lead, 2026-12-03, N6): the router does not serve the
+instance-identity route yet, so S9a pins hand-made bodies (the
+instance-identity body, the catalogue's refusal bodies) and their request
+bytes, and S4's harness must then make the real router's bytes match the
+committed fixture; nothing in S9a is captured from a router. (The fixture
+and its harness are the test work of S9a and S4, not of this PR.)
 A refusal body must be exactly `{"error":"<code>"}` with a code of
 [`_wire/errors.v1.json`](../../tests/conformance/fixtures/_wire/errors.v1.json)
 and that code's one status. A 2xx body with an unknown member, a missing
@@ -383,7 +437,9 @@ have committed; the client cannot say what), after a read exit 6.
 
 (lead, 2026-12-03, item 8) **(pick: names and defaults as D2's)**
 `--total-wait SECONDS` and `--idle-wait SECONDS`, whole seconds over zero,
-defaults 100 and 10.
+defaults 100 and 10. **The defaults are placeholders until S7** (lead,
+2026-12-03, N12): D2's defaults fit the local transport's limits, and the
+listener's own deadlines are not defined yet; S7 fixes them.
 
 - `--total-wait` is a **total deadline for the whole command**, from
   before the name is resolved to the last byte read, across both
@@ -396,17 +452,23 @@ defaults 100 and 10.
   process. Each resolved address is tried in order with
   `TcpStream::connect_timeout` for the time left.
 
-A phase fails when it gets no answer, a malformed answer, or its wait runs
-out; a refusal of the closed catalogue is exit 1 in every phase (below).
+A phase fails when it gets no answer, a malformed or cut-off answer, a
+status or code outside the catalogue or a mismatched pair, or its wait
+runs out. An answer of the closed catalogue is not a failure of the phase:
+after any read (the instance read and the operation read included) every
+catalogue error, `server_error` 500 and `auth_unavailable` 503 included,
+is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
+([Exit codes](#exit-codes)).
 
 | Phase | Exit when it fails |
 | ----- | ------------------ |
 | resolve, connect, handshake, the client checks | 6 |
-| the instance read (sent or not), its comparison aside | 6 |
-| `instance_id` mismatch | 1 |
+| the instance read or an operation read (sent or not); the write is never sent | 6 |
+| `instance_id` mismatch; the write is never sent | 1 |
 | a read command's request, sent or not | 6 |
 | a write, before any of its bytes is handed to the socket | 6 |
 | a write, once any of its bytes was handed to the socket (`write_tls` returned more than zero for a record that carries it), until its response is parsed | 5 |
+| after a complete, parsed response to the write: nothing more is awaited | (the write's result) |
 
 ### Exit codes
 
@@ -416,11 +478,11 @@ out; a refusal of the closed catalogue is exit 1 in every phase (below).
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write; after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the ID grammar, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a key source not supported in M1a, and every `remote` command on a platform where the file key source is refused (Windows, if the user takes the recommendation), before any file is read, as D2's Q7. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a key source not supported in M1a, and every `remote` command on a platform where the file key source is refused (Windows, if the user takes the recommendation), before any file is read, as D2's Q7. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
-| 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or the instance read failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). The same command may be run again. |
+| 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or a read before the write failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). Not a catalogue error after a read: that, 500 and 503 included, is 1. The same command may be run again. |
 
 **Hints** (D2 style; each refusal that can hide an earlier success adds its
 sentence every time, since a command cannot know whether it is a retry):
@@ -441,9 +503,14 @@ of a create, and not a second pending operation. As D2 (ruling 1), after
 exit 5 the command prints, on standard error, what to run, and never runs
 it itself; one write per invocation, never repeated:
 
-- **Updates** (a PATCH or disable with an expected revision): read the
-  object. Still at the expected revision: not applied, the same write may
-  be repeated. Past it with the values the write sent: treat as committed,
+- **Updates** (a PATCH or disable with an expected revision): first, for
+  an update the server may have gated (a binding or grant update that is
+  not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
+  rule"), list the open operations as for gated writes below; an open
+  operation for this update means do not repeat it (lead, 2026-12-03,
+  N10). Then read the object. Still at the expected revision: not
+  applied, the same write may be repeated. Past it with the values the
+  write sent: treat as committed,
   do not repeat. Past it with other values: another write intervened; do
   not repeat blindly, review.
 - **Creates** (a POST whose ID the server generates): find the object by
@@ -493,7 +560,8 @@ and role-grant gating, tasks §13)
   base64url of SHA-256, pinned by a shared fixture) and requires it to
   equal both the read's `request_digest` and `--request-digest`, and the
   read's expected revision to equal `--expected-revision`. Any mismatch is
-  exit 1 with nothing sent. Only then does it open the second connection
+  exit 1, and the approve (or cancel) is never sent. Only then does it
+  open the second connection
   (instance read, same end-entity certificate, then the approve with
   `Connection: close`). `cancel` does the same without showing the plan
   in full.
@@ -556,17 +624,30 @@ Windows keystores in CI need their own setup).
 - **A local rustls acceptor in the test**, `rustls::ServerConnection` over
   a `std` socket (no new dependency), that requires and records the client
   certificate, checks the SNI, and records every byte received.
-- **Fixtures** (the lead's ruling of 2026-12-03 on the fixture convention):
-  committed test-only fixtures under the `*.test-key.json` convention
-  (conformance layout §1.3), shared with the D6 audit sink forwarder (the
-  D6 audit sink forwarder proposal, #237) under
-  `tests/conformance/fixtures/_tls/`: a JSON envelope holding the PEM of
-  the CA, the server and client chains and the keys (Ed25519 and P-256),
-  with validity windows as the reviewer suggested; no `rcgen`.
+- **Fixtures, one form** (the lead's rulings of 2026-12-03 on the fixture
+  convention, N9): a JSON envelope holding the PEM, committed as a
+  test-only key file named by the `*.test-key.json` convention under
+  `tests/conformance/fixtures/` (the convention and the anchor any future
+  secret-scanning allow-list must use,
+  `tests/conformance/fixtures/**/*.test-key.json`, are in
+  [the conformance layout](../testing/conformance-layout.md)), in
+  `_tls/` **(pick: `_tls/tls.test-key.json`)**, shared with the D6 audit
+  sink forwarder ([audit-sink-forwarder.md](audit-sink-forwarder.md),
+  "Test certificates", amended in this change to the same form). It holds
+  the CA, the server and client chains and their keys (Ed25519 and P-256),
+  the wrong-CA, wrong-name, P-384 and RSA variants, and these **validity
+  windows**: the CA and every good leaf from 2026-01-01T00:00:00Z to
+  2126-01-01T00:00:00Z; the expired leaf from 2026-01-01T00:00:00Z to
+  2026-02-01T00:00:00Z; the not-yet-valid leaf from 2125-01-01T00:00:00Z to
+  2126-01-01T00:00:00Z. Tests fix the time at 2026-06-01T00:00:00Z through
+  rustls's `time_provider` (the client's and the test acceptor's), so no
+  result depends on the day a test runs. No `rcgen`.
 - **TLS:** wrong CA, wrong name, an expired and a not-yet-valid server
-  certificate, a TLS 1.1 offer, a server that asks for no client
-  certificate, an ALPN other than `http/1.1` and none: each exit 6 with no
-  request byte received. A server offering a ticket: the second connection
+  certificate, a server that asks for no client certificate, an ALPN other
+  than `http/1.1` and none: each exit 6 with no request byte received. A
+  TLS 1.1 server cannot be built with rustls, so that case replays canned
+  bytes (a recorded TLS 1.1 ServerHello) from a plain socket (N14): exit
+  6. A server offering a ticket: the second connection
   of an `approve` sends no resumption and no early data. A different
   end-entity certificate on the second connection: exit 6, no write byte
   received. A server alert after the client's handshake flight: exit 6.
@@ -574,16 +655,28 @@ Windows keystores in CI need their own setup).
   was answered, on the same connection, never pipelined; a mismatch is
   exit 1 with no write byte received; `Connection: close` on the read's
   response is exit 6.
-- **Key loading:** mode 0644 and 0640, another owner, a symbolic link, over
-  4 KiB: exit 3 with no connection; an RSA key, a P-384 key, an
-  `EC PRIVATE KEY` section, two sections, text outside the section, a key
-  not matching the certificate: exit 1 with no connection; the key buffer
-  and the owned DER wiped (a unit test over the wrapper, as for the seed).
+- **Key loading:** the fixture's PEM is copied to a temporary file of mode
+  0600 (git does not keep the mode) before each case (N14). Modes 0644,
+  0640, 0400 and 0700, another owner, a symbolic link, over 4 KiB: exit 3
+  with no connection. An RSA key, a P-384 key (`any_ecdsa_type` loads it,
+  so this case turns red if the byte comparison of step 4 is replaced by
+  `public_identity_of_spki` or dropped), an `EC PRIVATE KEY` section, two
+  sections, text outside the section, a key not matching the certificate:
+  exit 1 with no connection. The key buffer and the owned DER wiped (a
+  unit test over the wrapper, as for the seed). The "another owner" case
+  needs root: the test session must add it to the `ci-root` filterset of
+  `.github/workflows/ci.yml` (and the list in `.config/nextest.toml`'s
+  comment), as `cli::sign::seed_file_protection_on_unix` is; this proposal
+  does not edit CI.
 - **HTTP grammar:** each cap; a chunked response; `Content-Encoding`; a
   duplicate and a missing `Content-Length`; a duplicate `Content-Type`; a
-  `text/plain` type; obs-fold; a bare LF; a 100, a 101 and a 302; a
-  truncated body; bytes after the body; header names in mixed case
-  accepted.
+  `text/plain` type; obs-fold; a bare LF; a 100, a 101, a 204, a 302 and a
+  304; a truncated body; bytes after the body; header names in mixed case
+  accepted; `Connection: close` on the instance read and on approve's
+  operation read; a server that keeps the connection open after a
+  complete write response (the command ends at once with the response's
+  exit code, without waiting for the end of the stream); the `limit`
+  sent on each list (8 for operations, 50 otherwise).
 - **Codec:** every golden response of the shared fixture parses to its
   value; a 2xx write body with an unknown member exits 5, a read's exits 6;
   every catalogue code with its status exits 1; a code outside the
@@ -624,8 +717,9 @@ Windows keystores in CI need their own setup).
 The first four go to the user (the lead takes them; lead, 2026-12-03).
 
 1. **User decision: the `rustls` edge** of `operator/` (the exact line,
-   one lock edge, no new package, 11 packages plus 10 Windows crates in the
-   closure). It widens the trust surface; the lead recommends approval.
+   one lock edge, no new package; 11 packages on x86_64 Linux, and over
+   every target 11 plus 10 Windows crates). It widens the trust surface;
+   the lead recommends approval.
 2. **User decision: Windows key-file protection until S9c.** Options:
    (a) refuse the file key source on Windows in S9a (exit 2, as D2's online
    commands) until a Windows adapter exists; (b) accept it with no
@@ -640,22 +734,41 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
    FFI or new crate ([S9c](#s9c-the-signer-seam)).
 4. **User decision on the lead interim: the exit code of a pending gated
    write.** Interim: 0, with `result: pending, not applied: ...` and
-   `"result":"pending"`. The alternative is a code of its own; the D1/D2
-   table has no free meaning for it, so it would be a new code.
+   `"result":"pending"`. The trade-off (lead, 2026-12-03, N8): with 0, a
+   script that checks only `$?` treats a pending role grant or credential
+   enrollment as done, although nothing changed until a distinct
+   `security_admin` approves; the alternative, a code of its own, needs a
+   new code (the D1/D2 table has no free meaning for it) and breaks D2's
+   "every exit code within 0 to 6" assertion in the `operator` target and
+   the binary journey, which would have to move to 0 to 7.
 5. **A hand-written HTTP client versus a crate** (the lead's call; a crate
    is a new dependency and goes to the user).
-6. **Contract and S4 to S7 gaps S9b needs:** the instance-identity route
-   served (S4); the shape of a gated write's pending response; a contract
-   row for the operation cancel route (public-api §7.1 has the approve
-   rows only); where each write route carries its expected revision
-   (`If-Match` or a body member); the list parameters (`limit`, `after`,
-   inferred in S4); and S7's guarantees (`Content-Length`, HTTP/1.1, ALPN
-   `http/1.1`, keep-alive after a read).
-7. **The role requirement of the instance-identity read:** written as any
-   enabled role binding, so API-002's role check still runs; an operator
-   with no binding gets 403. The ruling said "every authenticated
-   operator"; whether a binding-less credential should also read it is the
-   lead's call.
+6. **Contract and S4 to S7 gaps S9b needs:**
+   - the instance-identity route served (S4). Serving it breaks
+     `tests/security/a22_wire.rs`'s `targets()`, which asserts three
+     targets per path from `ADMIN_ROUTES` (a list and two single reads),
+     and it needs an "any enabled role binding" authorization (a binding
+     on a disabled tenant not counting) that the registry's role checks do
+     not offer yet (N5);
+   - the shape of a gated write's pending response;
+   - a contract row for the operation cancel route (public-api §7.1 has
+     the approve rows only);
+   - where each write route carries its expected revision (`If-Match` or
+     a body member);
+   - the list parameters (`limit`, `after`, inferred in S4) and the list
+     cap: S4's page bound for a plan, so that 8 operations fit in 1 MiB
+     (N3);
+   - whether a write route has free-form members that `--body FILE`
+     passes through verbatim (N7);
+   - S7's guarantees: `Content-Length` on every response, HTTP/1.1 only,
+     ALPN `http/1.1`, keep-alive after a request without `Connection:
+     close`, the listener's deadlines (which replace the placeholder wait
+     defaults), and that S4 and S7 never answer 204 or 304 (N11).
+7. **Decided** (lead, 2026-12-03): **the role requirement of the
+   instance-identity read** is a usable credential plus any enabled role
+   binding, instance or tenant; a binding on a disabled tenant does not
+   count; API-002's role check still runs, so an operator with no counting
+   binding gets 403 (public-api OQ-API-16).
 8. **The identity the `remote` commands show** (`adm_*`, credential ID)
    after the instance check: follows the route set, waits for S4.
 9. **Whether S9a may land before S7** against a test acceptor only. It
@@ -666,7 +779,11 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 
 - Nothing was built or run for this proposal but the docs check and an
   offline `cargo tree` in a scratch copy of the workspace (the closure
-  figures and the feature set above).
+  figures for x86_64 Linux and every target, and the feature sets above,
+  `zeroize`'s `alloc` included).
+- The two accepted public key forms of key loading step 4 were taken from
+  the lead's ruling and the DER of the two algorithm identifiers, not
+  checked against rustls's output for a real key.
 - That `ring` 0.17.14 builds in the macOS and Windows legs: not tried.
 - rustls API names (`Resumption::disabled`, `enable_early_data`,
   `CertifiedKey::keys_match`, `pki_types::pem`'s slice parser and its
