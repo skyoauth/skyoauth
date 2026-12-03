@@ -343,12 +343,29 @@ const stringLiterals = (src) => lex(src).literals;
 
 // Whether a `cfg(...)` predicate holds in the root step's build: Linux on
 // x86_64 (unix), `--all-features`, a test build. Any other predicate
-// throws, to be classified here by hand.
+// throws, to be classified here by hand. `cfg_attr(P, Q)`, no predicate of
+// Rust's, is the cfg a cfg_attr applies (attribute): where P does not hold
+// the attribute is discarded and Q is not read; where it does, Q.
 function cfgOn(expr) {
   const tokens = expr.match(/\w+|"[^"]*"|[(),=]/g) ?? [];
   let k = 0;
   const parse = () => {
     const name = tokens[k++];
+    if (name === 'cfg_attr') {
+      assert.equal(tokens[k++], '(', `cfg(${expr})`);
+      const guard = parse();
+      assert.equal(tokens[k++], ',', `cfg(${expr})`);
+      let value = true;
+      if (guard) value = parse();
+      else {
+        for (let depth = 0; k < tokens.length && (depth > 0 || tokens[k] !== ')'); k++) {
+          if (tokens[k] === '(') depth++;
+          else if (tokens[k] === ')') depth--;
+        }
+      }
+      assert.equal(tokens[k++], ')', `cfg(${expr})`);
+      return value;
+    }
     if (['any', 'all', 'not'].includes(name)) {
       assert.equal(tokens[k++], '(', `cfg(${expr})`);
       const args = [];
@@ -423,7 +440,8 @@ const macroCalls = cached((file) => {
 // top-level arguments, split at the commas outside nested lists and string
 // literals (`allow(dead_code, clippy::x)` is one attribute, `allow`).
 // `cfg` is a `cfg`'s predicate, or that of the `cfg`s a `cfg_attr` applies:
-// `cfg_attr(P, cfg(Q))` is `cfg(any(not(P), all(Q)))`.
+// `cfg_attr(P, cfg(Q))` is `cfg_attr(P, all(Q))`, which cfgOn reads as Q
+// where P holds and as no cfg where it does not.
 const COUNTED_TESTS = ['test', 'tokio::test'];
 const GENERATING = /test|^(rstest|case|values|fixture|template|apply|proptest|quickcheck|serial|parallel)$/;
 const ATTRIBUTE_PATH = /^(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*/;
@@ -462,7 +480,7 @@ function attribute(text, inner, line) {
     applied = rest.map(pathOf);
     if (applied.some((p) => COUNTED_TESTS.includes(p) || generating(p))) generator = true;
     const cfgs = rest.map((r) => attribute(r, inner, line).cfg).filter((c) => c !== null);
-    if (cfgs.length) cfg = `any(not(${predicate}), all(${cfgs.join(', ')}))`;
+    if (cfgs.length) cfg = `cfg_attr(${predicate}, all(${cfgs.join(', ')}))`;
   }
   return {
     text,
@@ -503,17 +521,20 @@ const fileAttributes = cached((file) => {
 // Whether a cfg predicate names `test` as a condition that holds: the bare
 // word `test`, not under a `not(...)` (an odd number of them), and not a
 // string or a key's value (`feature = "test-support"`). Code under it is
-// test code; under `cfg(not(test))` it is not.
+// test code; under `cfg(not(test))` it is not. The guard of a
+// `cfg_attr(P, Q)` (cfgOn) is read as negated: it is `any(not(P), Q)`.
 function cfgNamesTest(expr) {
   const tokens = expr.match(/\w+|"(?:[^"\\]|\\.)*"|[(),=]/g) ?? [];
   let k = 0;
   let found = false;
   const parse = (negated) => {
     const name = tokens[k++];
-    if (['any', 'all', 'not'].includes(name) && tokens[k] === '(') {
+    if (['any', 'all', 'not', 'cfg_attr'].includes(name) && tokens[k] === '(') {
       k++;
+      let guard = name === 'cfg_attr';
       while (k < tokens.length && tokens[k] !== ')') {
-        parse(name === 'not' ? !negated : negated);
+        parse(name === 'not' || guard ? !negated : negated);
+        guard = false;
         if (tokens[k] === ',') k++;
       }
       k++;
@@ -703,8 +724,9 @@ function moduleFiles(root) {
 // and of the inline modules around it (their inner `#![cfg]` too), those
 // modules' path (`a::b::`), its visibility as written (`pub`,
 // `pub(crate)`, `pub(super)`, `pub(in ...)`, `pub(self)` or none; reachOf
-// reads it), and the `impl` or `trait` block it is in, if any: { kind: 'impl', trait, type }
-// (whether it implements a trait, and the implementing type's name)
+// reads it), and the `impl` or `trait` block it is in, if any: { kind: 'impl', trait, type, qualified }
+// (whether it implements a trait, the implementing type's name, and
+// whether that is written with a path, `super::Type`)
 // or { kind: 'trait', visibility, mods }.
 // Its inline modules: { path, start, end, from, cfgs }, their 0-based lines
 // (the `mod NAME {` and its closing `}`; `from`, its first attribute's).
@@ -797,7 +819,8 @@ const scopes = cached((file) => {
             inherent = inherent.slice(j + 1).trimStart();
           }
           const target = (forAt ? header.slice(forAt.index + forAt[0].length) : inherent).replace(/^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)*/, '');
-          owner = { kind: 'impl', trait: forAt !== null, type: /^(?:[A-Za-z_]\w*\s*::\s*)*([A-Za-z_]\w*)/.exec(target)?.[1] ?? null };
+          const typed = /^(?:[A-Za-z_]\w*\s*::\s*)*([A-Za-z_]\w*)/.exec(target);
+          owner = { kind: 'impl', trait: forAt !== null, type: typed?.[1] ?? null, qualified: typed?.[0].includes('::') ?? false };
         }
         stack.push({ indent: block[1].length, path: top.path, cfgs: [...itemCfgs], owner });
         skip = opens;
@@ -1003,7 +1026,10 @@ function unitInSelection(bin, path, file, unit) {
 // each method of a trait impl whose type's name the code of one of them
 // holds (a `Drop`, `PartialEq`, `Deref` or `Display` impl runs with no
 // call of it by name), or `Self` in a method of an impl of that type (a
-// constructor written `-> Self { Self }`). A private helper of a selection
+// constructor written `-> Self { Self }`; by name too, unless each impl
+// names, with no path, a type its own module declares, and the modules
+// differ: two types then, as of two sibling modules' `Guard`s; an imported
+// or a path-named type may be the other's). A private helper of a selection
 // that a `pub` function of it calls is reached so, as a test outside the
 // selections can call that function. A unit that code reaches without
 // naming it or its type (through a trait object, a generic bound or a
@@ -1018,6 +1044,11 @@ function reachedFromOutside(bin, scope) {
     }
   }
   const reached = new Set(units.filter(({ file, path, unit }) => !unitInSelection(bin, path, file, unit)));
+  // The module that declares the type the impl of a unit's method names:
+  // its own, when the impl names it with no path and the module declares a
+  // type of that name; else null (imported, or a path: any module's).
+  const declaredIn = ({ file, path, unit }) =>
+    !unit.fn.owner.qualified && scopes(file).types.get(unit.fn.owner.type)?.some((t) => t.mods === unit.mods) ? `${path}${unit.mods}` : null;
   for (let grew = true; grew; ) {
     grew = false;
     for (const u of units) {
@@ -1025,7 +1056,7 @@ function reachedFromOutside(bin, scope) {
       const name = new RegExp(`\\b${u.unit.name}\\b`);
       const owner = u.unit.fn?.owner;
       const type = owner?.trait && owner.type ? new RegExp(`\\b${owner.type}\\b`) : null;
-      const names = (r) => type?.test(r.unit.body) || (type && r.unit.fn?.owner?.type === owner.type && /\bSelf\b/.test(r.unit.body));
+      const names = (r) => type?.test(r.unit.body) || (type && r.unit.fn?.owner?.type === owner.type && /\bSelf\b/.test(r.unit.body) && !(declaredIn(r) && declaredIn(u) && declaredIn(r) !== declaredIn(u)));
       if ([...reached].some((r) => name.test(r.unit.body) || names(r))) {
         reached.add(u);
         grew = true;
@@ -2906,10 +2937,25 @@ describe('the workspace\'s Rust sources', () => {
     const drop = `impl Drop for Guard {\n    fn drop(&mut self) {\n        if ${branch} {}\n    }\n}\n`;
     const armed = (vis) => `struct Guard;\nimpl Guard {\n    ${vis}fn armed() -> Self {\n        Self\n    }\n}\n${drop}`;
     const generic = `struct Guard<F>(F);\nimpl<F: Fn() -> bool> Guard<F> {\n    pub fn armed(f: F) -> Self {\n        Self(f)\n    }\n}\n${drop.replace('impl Drop for Guard', 'impl<F> Drop for Guard<F>')}`;
-    for (const text of [armed('pub '), generic]) {
+    // #251 review: a type is told apart by the module that declares it
+    // where both impls name one declared in their own module; an impl of
+    // an imported type (`use super::Guard`) or of a path (`impl
+    // super::Guard`) may name the other's, and does.
+    const indented = (text) => text.replace(/^(?=.)/gm, '    ');
+    const armedIn = (impl = 'Guard') => `impl ${impl} {\n    pub fn armed() -> Self {\n        Self\n    }\n}\n`;
+    const siblings = `mod a {\n${indented(`struct Guard;\n${armedIn()}`)}}\nmod b {\n${indented(`struct Guard;\n${drop}`)}}\n`;
+    for (const text of [
+      armed('pub '),
+      generic,
+      `mod a {\n${indented(`struct Guard;\n${armedIn()}${drop}`)}}\nmod b {\n    struct Guard;\n}\n`,
+      `struct Guard;\n${drop}mod a {\n${indented(`use super::Guard;\n${armedIn()}`)}}\n`,
+      `struct Guard;\n${drop}mod a {\n${indented(`struct Guard;\n${armedIn('super::Guard')}`)}}\n`,
+    ]) {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn drop\)/, text));
     }
-    for (const text of [armed(''), `struct Guard;\n${drop}struct Other;\nimpl Other {\n    pub fn armed() -> Self {\n        Self\n    }\n}\n`, `struct Guard;\nstruct SelfCheck;\nimpl Guard {\n    pub fn check(_: SelfCheck) {}\n}\n${drop}`]) {
+    // The same with the other `Guard` in a module file of its own.
+    withSources({ [lp]: `${read(lp)}\nmod extra;\nstruct Guard;\n${drop}`, 'operator/tests/local_path/extra.rs': `struct Guard;\n${armedIn()}` }, () => assert.deepEqual(rootOnlyProblems(), []));
+    for (const text of [armed(''), siblings, `struct Guard;\n${drop}struct Other;\nimpl Other {\n    pub fn armed() -> Self {\n        Self\n    }\n}\n`, `struct Guard;\nstruct SelfCheck;\nimpl Guard {\n    pub fn check(_: SelfCheck) {}\n}\n${drop}`]) {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
     }
   });
@@ -2932,9 +2978,9 @@ describe('the workspace\'s Rust sources', () => {
     withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(windows)]\nmod local_path;') }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the four selections \(fn of\)/));
   });
 
-  // Review of #241, R3: `#[cfg_attr(P, cfg(Q))]` is `#[cfg(any(not(P),
-  // Q))]` (nested too), on a test, an inline module (inner), a module file
-  // and a helper.
+  // Review of #241, R3: `#[cfg_attr(P, cfg(Q))]` is `#[cfg(Q)]` where P
+  // holds and nothing where it does not (nested too), on a test, an inline
+  // module (inner), a module file and a helper.
   test('a cfg that a cfg_attr applies is evaluated', () => {
     const lp = 'operator/tests/local_path/mod.rs';
     const count = () => sourceTests('skyoauth-operator::operator', 'local_path::').length;
@@ -2946,9 +2992,23 @@ describe('the workspace\'s Rust sources', () => {
       ['#[cfg_attr(unix, allow(dead_code), cfg(target_os = "linux"), cfg(windows))]\n#[test]\nfn w() {}\n', base],
       ['#[cfg_attr(unix, cfg_attr(unix, cfg(windows)))]\n#[test]\nfn w() {}\n', base],
       ['mod other {\n    #![cfg_attr(\n        unix,\n        cfg(windows)\n    )]\n    #[test]\n    fn w() {}\n}\n', base],
+      // #251 review: a guard that does not hold discards the attribute, so
+      // what it would apply is not evaluated (an unclassified predicate
+      // there is no error); under a guard that holds it still throws.
+      ['#[cfg_attr(windows, cfg(target_env = "msvc"))]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg_attr(unix, cfg_attr(windows, cfg(target_env = "msvc")))]\n#[test]\nfn w() {}\n', base + 1],
     ]) {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.equal(count(), want, text));
     }
+    for (const attr of ['#[cfg_attr(unix, cfg(target_env = "msvc"))]', '#[cfg_attr(unix, cfg_attr(unix, cfg(target_env = "msvc")))]']) {
+      withSources({ [lp]: `${read(lp)}\n${attr}\n#[test]\nfn w() {}\n` }, () => assert.throws(count, /target_env = "msvc" is not classified/, attr));
+    }
+    // Test code wherever the guard holds (cfgNamesTest reads the guard as
+    // negated): `cfg_attr(unix, cfg(test))` is, `cfg_attr(test, cfg(unix))`
+    // is not.
+    assert.ok(cfgNamesTest(attribute('cfg_attr(unix, cfg(test))', false, 0).cfg));
+    assert.ok(!cfgNamesTest(attribute('cfg_attr(test, cfg(unix))', false, 0).cfg));
+    assert.ok(cfgNamesTest(attribute('cfg_attr(windows, cfg_attr(unix, cfg(test)))', false, 0).cfg));
     const root = 'operator/tests/operator.rs';
     withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg_attr(unix, cfg(windows))]\nmod local_path;') }, () => assert.equal(count(), 0));
     const helper = (attr) => `${attr}\nfn helper() -> bool {\n    rustix::process::geteuid().as_raw() == 0\n}\n`;
