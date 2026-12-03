@@ -263,7 +263,7 @@ mod tests {
     }
 
     /// The tables of section 4 of the proposal.
-    const CLASSIFIED: [&str; 28] = [
+    const CLASSIFIED: [&str; 29] = [
         "_sqlx_migrations",
         "admin_credential",
         "admin_identity",
@@ -272,6 +272,7 @@ mod tests {
         "audience_tenant_assignment",
         "audit_chain_head",
         "audit_event",
+        "audit_sink_cursor",
         "consumed_assertion",
         "egress_allowlist_entry",
         "instance_security_policy",
@@ -353,9 +354,22 @@ mod tests {
                 "service_identity_resource_server",
             ])
         );
-        // Every other table but the two above gets SELECT and INSERT.
+        // The audit sink cursor: seeded by its migration, never inserted
+        // or deleted by the runtime role (D6 proposal, "The cursor, the
+        // lease and replicas").
+        let cursor = &entries["audit_sink_cursor"];
+        assert!(cursor.select && !cursor.insert && !cursor.delete);
+        // Every table gets INSERT but these four, and SELECT but the two
+        // of the second list.
         for (name, entry) in &entries {
-            if !["schema_info", "_sqlx_migrations", "audit_chain_head"].contains(&name.as_str()) {
+            if ![
+                "schema_info",
+                "_sqlx_migrations",
+                "audit_chain_head",
+                "audit_sink_cursor",
+            ]
+            .contains(&name.as_str())
+            {
                 assert!(entry.insert, "{name}");
             }
             if !["schema_info", "consumed_assertion"].contains(&name.as_str()) {
@@ -375,7 +389,7 @@ mod tests {
     /// `service_grant_binding`'s `grant_id` is the lock-only grant of F5.
     #[test]
     fn the_grants_file_updates_exactly_the_columns_of_section_4() {
-        let pinned: [(&str, &[&str]); 28] = [
+        let pinned: [(&str, &[&str]); 29] = [
             ("_sqlx_migrations", &[]),
             ("admin_credential", &["status", "revoked_at"]),
             ("admin_identity", &["status"]),
@@ -402,6 +416,17 @@ mod tests {
             ),
             ("audit_chain_head", &["sequence", "head_hash"]),
             ("audit_event", &[]),
+            (
+                "audit_sink_cursor",
+                &[
+                    "acked_sequence",
+                    "acked_hash",
+                    "config_digest",
+                    "lease_owner",
+                    "lease_expires_at",
+                    "updated_at",
+                ],
+            ),
             ("consumed_assertion", &[]),
             ("egress_allowlist_entry", &["status", "revision"]),
             (

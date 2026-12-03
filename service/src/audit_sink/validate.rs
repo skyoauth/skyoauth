@@ -26,9 +26,9 @@ use tokio_rustls::{
 use super::config::{Name, SinkConfig};
 
 /// The deadline of DNS resolution, connect and handshake together.
-const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// The deadline of the `close_notify` exchange.
-const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The step of a connection to the sink that failed. This is all a failure
 /// reports: never the text of the underlying `rustls` or I/O error, which
@@ -166,7 +166,7 @@ async fn validate_with(
 }
 
 /// Resolves, connects and completes the handshake, all within `limit`.
-async fn connect(
+pub(super) async fn connect(
     config: &SinkConfig,
     client_config: Arc<ClientConfig>,
     limit: Duration,
@@ -201,7 +201,7 @@ async fn connect(
 }
 
 /// The `close_notify` exchange (see [`validate()`]), within `limit`.
-async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), StepKind> {
+pub(super) async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), StepKind> {
     // 1. Anything the sink already sent (data, its close_notify, an alert)
     //    before ours means it is closing or misbehaving.
     if let Some(early) = poll_read_once(&mut tls).await {
@@ -236,7 +236,7 @@ async fn close(mut tls: TlsStream<TcpStream>, limit: Duration) -> Result<(), Ste
 }
 
 /// Polls one read without waiting: `None` when nothing has arrived.
-async fn poll_read_once(tls: &mut TlsStream<TcpStream>) -> Option<io::Result<usize>> {
+pub(super) async fn poll_read_once(tls: &mut TlsStream<TcpStream>) -> Option<io::Result<usize>> {
     let mut byte = [0u8; 1];
     poll_fn(|cx| {
         let mut buffer = ReadBuf::new(&mut byte);
@@ -273,7 +273,7 @@ fn handshake_step(error: &io::Error) -> StepKind {
 }
 
 /// The step kind of a failed read after the handshake.
-fn read_step(error: &io::Error) -> StepKind {
+pub(super) fn read_step(error: &io::Error) -> StepKind {
     match rustls_error(error) {
         Some(rustls::Error::AlertReceived(_)) => StepKind::PeerAlert,
         Some(_) => StepKind::Protocol,

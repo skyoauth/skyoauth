@@ -345,6 +345,19 @@ impl AuditEvent {
         Ok(event_hash(self.prev_hash.as_ref(), &self.envelope()?))
     }
 
+    /// The event's `timestamp` as the envelope writes it: RFC 3339 in UTC
+    /// with six fractional digits and `Z` (see the module docs). The same
+    /// encode error as [`envelope`](Self::envelope) for a time outside the
+    /// years `0000` to `9999`. The audit sink's frames carry it as their
+    /// syslog `TIMESTAMP` (`crate::audit_sink`).
+    pub(crate) fn rfc3339_timestamp(&self) -> Result<String, RegistryError> {
+        let microseconds = microseconds_since_epoch(self.timestamp)?;
+        if !in_envelope_years(microseconds) {
+            return Err(encode_error(YEAR_OUT_OF_RANGE).into());
+        }
+        Ok(rfc3339_microseconds(microseconds))
+    }
+
     fn fields(&self) -> Fields<'_> {
         Fields {
             id: &self.id,
@@ -716,6 +729,65 @@ impl StoredEvent {
         .ok()?;
         Some(event_hash(prev_hash.as_ref(), &envelope))
     }
+
+    /// The event with its recomputed hash, or `None` when the writer could
+    /// not have written it (see [`recompute`](Self::recompute)).
+    fn into_event(self) -> Option<AuditEvent> {
+        let hash = self.recompute()?;
+        let prev_hash = match self.prev_hash {
+            None => None,
+            Some(bytes) => Some(digest(bytes)?),
+        };
+        Some(AuditEvent {
+            prev_hash,
+            timestamp: time_of_microseconds(self.timestamp_us)?,
+            actor: AuditActor::from_canonical_json(&self.actor)?,
+            id: self.id,
+            tenant_id: self.tenant_id,
+            sequence: self.sequence,
+            action: self.action,
+            object_id: self.object_id,
+            previous_revision: self.previous_revision,
+            new_revision: self.new_revision,
+            outcome: self.outcome,
+            hash,
+        })
+    }
+}
+
+/// The events after a sequence, in order, for the audit sink forwarder.
+const READ_EVENTS_AFTER: &str = concat!(
+    "SELECT ",
+    event_columns!(),
+    " FROM audit_event WHERE sequence > $1 ORDER BY sequence LIMIT $2"
+);
+
+/// Reads up to `limit` events with a `sequence` above `after`, in sequence
+/// order, with a plain read (no row lock), for the audit sink forwarder
+/// (`crate::audit_sink`; D6 proposal, "Reading and forwarding"). Each is
+/// the stored event with its hash recomputed from its columns and its
+/// stored `prev_hash`, exactly as [`verify_audit_chain`] recomputes it, or
+/// `Err(sequence)` for a row the writer could not have written
+/// ([`ChainBreak::Unencodable`]): the forwarder stalls before it. It checks
+/// no link and no gap: an append commits its sequence strictly after its
+/// predecessor's, so a committed read sees no gap (the proposal's "Order").
+pub(crate) async fn read_events_after(
+    connection: &mut PgConnection,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<Result<AuditEvent, i64>>, RegistryError> {
+    let rows = sqlx::query(READ_EVENTS_AFTER)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?;
+    let mut events = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let stored = StoredEvent::from_row(row)?;
+        let sequence = stored.sequence;
+        events.push(stored.into_event().ok_or(sequence));
+    }
+    Ok(events)
 }
 
 /// Why [`verify_audit_chain`] found the chain broken.

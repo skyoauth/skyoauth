@@ -1,9 +1,10 @@
 # Proposal: the D6 audit sink forwarder (syslog over TLS)
 
-Status: proposal, revised twice after review (#237). D6a is implemented
-(see "D6a as implemented"); D6b is for the lead's confirmation; D6d is
-pending a ruling ("Changing the sink"). Written for the M1a gate's "append-only external audit sink"
-(tasks section 13, D6, ruled by the user, 2026-11-27, relayed by the lead).
+Status: proposal, revised twice after review (#237). D6a and D6b are
+implemented (see "D6a as implemented" and "D6b as implemented"); D6c waits
+for T10.1 PR 5; D6d is pending a ruling ("Changing the sink"). Written for
+the M1a gate's "append-only external audit sink" (tasks section 13, D6,
+ruled by the user, 2026-11-27, relayed by the lead).
 Every choice not in a ruling or a contract is labelled **(pick)** and is an
 implementation choice that the lead or the user may change.
 
@@ -400,8 +401,8 @@ client (the operator remote client proposal, #238, "Tests"). No
    step kinds and redaction, the `tokio-rustls` client use (so the manifest
    comment "No code uses it yet" and tasks section 13's TLS dependency note
    are updated in this PR). No table. Needs slice 1.
-3. **D6b (coding): framing, `audit_sink_cursor` (migration `0012`), grants
-   entries, the lease, the forwarding loop.** It forwards **nothing until S8
+3. **D6b (coding, implemented): framing, `audit_sink_cursor` (migration
+   `0012`), grants entries, the lease, the forwarding loop.** It forwards **nothing until S8
    writes `audit_sink_config_digest`**; its tests seed the digest by SQL. Unit
    tests for its own code; the conformance tests of crash and resend, two
    forwarders, digest mismatch, the monotonic trigger and the receiver rules
@@ -448,6 +449,108 @@ server yet. Where it settles what the text above leaves open (each a
   tests only), as the test session's acceptor (slice 1) is not on main;
   they read the committed fixture set at run time and fix both clocks at
   its `clock`.
+
+### D6b as implemented
+
+`service/src/audit_sink` (`frame.rs`, `cursor.rs`, `forward.rs`), migration
+`0012_audit_sink_cursor.sql`, the grants file entry and
+`persistence::registry::read_events_after`; a library with a test entry
+point (`Forwarder::run_once`) and a loop (`Forwarder::run`), not called by
+the server (D6c). Where it settles what the text above leaves open, or
+departs from it (each a **pick**):
+
+- **Message.** MSG is the envelope's canonical text with `hash` and
+  `prev_hash` appended as its last two members, in that order, so the
+  object is not itself in JCS member order: dropping the two members and
+  re-canonicalizing gives the envelope back byte for byte, as "Wire
+  format" asks of a receiver. TIMESTAMP is the envelope's own text (six
+  fractional digits and `Z`, which RFC 5424's TIME-SECFRAC allows).
+- **The hash sent** is the one `read_events_after` recomputes from the
+  stored row with the chain's own envelope and hash code, as
+  `verify_audit_chain` does; it is not read from the next event's
+  `prev_hash`. No second chain is kept.
+- **The 8 KiB limit** covers the whole frame, octet count and space
+  included (stricter than RFC 5425's message size). An unencodable row
+  (`ChainBreak::Unencodable`: a non-canonical actor or a hash column that
+  is not 32 bytes included) and a frame over the limit both stall: the
+  events before it in the batch are sent first, then every cycle stalls
+  before it, and `audit_sink.stalled` names its `sequence` and the reason
+  (`unencodable` or `frame_too_large`) at the first cycle and every 60 s.
+- **The table** adds, beyond the DDL above: `lease_owner <> ''`, a check
+  that a lease has an owner and an expiry or neither
+  (`audit_sink_cursor_lease_check`, so a lease with no expiry cannot hold
+  forever), and the `0007` range checks on `lease_expires_at` and
+  `updated_at` (the migrations convention that every `timestamptz` column
+  has one, which `schema_registry_shape.rs` checks). The delete and
+  truncate guards use the `0006` functions `skyoauth_reject_delete()` and
+  `skyoauth_reject_truncate()`, since the row is updated.
+- **The monotonic trigger** checks only an update that changes
+  `acked_sequence`; a lease acquire, renewal or release reads no table. A
+  missing head row refuses the change. The head bound applies to a
+  decrease too.
+- **The advance** adds `(config_digest IS NULL OR config_digest = $own)` to
+  the `WHERE` of "Advance" above, as the acquire has it, so a cursor
+  re-keyed under another digest between the acquire and the advance is not
+  overwritten. The acquire returns `acked_sequence` and `acked_hash`, and
+  sets no `updated_at` (as written above). When it returns no row, the same
+  transaction reads the cursor's and the policy row's digests to tell the
+  cases apart: no policy row or a `NULL` digest (`NotMirrored`: a warning,
+  not a failure, and the steady state until S8), a different policy digest
+  (`DigestMismatch`), a cursor advanced under another digest
+  (`SinkChanged`), or a lease held by a matching replica (`Busy`).
+- **Transactions.** Each of the three is `READ COMMITTED` with
+  `statement_timeout` and `lock_timeout` of 5 s and an
+  `idle_in_transaction_session_timeout` of 10 s, set with `set_config(...,
+  true)`. The read step is a transaction too (for its timeouts), with a
+  plain read of the head and of the batch, no row lock.
+- **Deadlines.** The 60 s covers the whole cycle, from before the acquire
+  to the advance; each network step gets the smaller of its own deadline
+  and what remains. A timeout fails the cycle with `timeout` and drops the
+  connection.
+- **Watching the read side** is a non-blocking poll before each frame is
+  written and again before our `close_notify` (the `close_notify` exchange
+  is D6a's `validate` code, reused).
+- **`SinkStatus`** has `configured`, `validated`, `last_ok_sequence` (the
+  cursor's `acked_sequence` as last seen, also when another replica
+  advanced it), `lag_events` and `lag_seconds` (the text's `lag`, in events
+  and in seconds as `delivery_failed` reports it: the head minus the cursor,
+  and the age of the oldest unconfirmed event, as of the last read; after a
+  batch that leaves events, the seconds stay the read's until the next
+  read) and `consecutive_failures`. A failed batch, a stall, a digest
+  mismatch, a changed sink and a store failure count as failures; a
+  confirmed batch or nothing to send resets the count; `NotMirrored`,
+  `Busy` and a lost lease leave it. The forwarder publishes it on a
+  `tokio::sync::watch` channel. `validated` is reported as given: whether a
+  forwarder runs for a sink that failed validation is D6c's choice.
+- **Alerts** are `tracing` events with an `alert` field:
+  `audit_sink.delivery_failed` (every failed batch, with the step, the lag
+  and the failure count), `audit_sink.outage_head` (the head's sequence and
+  hash at an outage's first failed batch and every 60 s during it),
+  `audit_sink.cursor_link_mismatch` (each batch whose first `prev_hash` is
+  not the cursor's `acked_hash`; forwarding goes on),
+  `audit_sink.stalled`, `audit_sink.digest_mismatch`,
+  `audit_sink.sink_changed`, `audit_sink.not_mirrored` (each at the first
+  cycle of the condition and every 60 s while it lasts),
+  `audit_sink.lease_lost` and `audit_sink.store_failed` (the SQLSTATE
+  only). None carries an endpoint, a name or event content.
+- **Backoff.** After the `n`th failure in a row: 1 s doubled `n - 1`
+  times, capped at 60 s, then a uniform draw between half of it and all of
+  it from `getrandom`, never below 1 s. Only a failed batch and a store
+  failure back off; a cycle that leaves events to send is followed at once,
+  and any other waits the 2 s poll. A timeout of the whole cycle logs no
+  `outage_head` (the head is not known to the timed-out step).
+- **Lease owner**: 16 bytes of `getrandom` in hex, one per `Forwarder`. At
+  shutdown `run` drops a cycle in progress (its batch is sent again) and
+  releases the lease.
+- **Code outside the new files.** D6a's `validate.rs` exports its connect,
+  close and read helpers to the module (`pub(super)`, no other change), and
+  its test acceptor records the data a client sends and gained
+  `Acceptors`, several connections in turn, each in a task of its own with
+  a 2 s hold. `persistence::registry` gained the crate-private
+  `read_events_after` and `AuditEvent::rfc3339_timestamp`; the forwarder's
+  database unit tests append their events through
+  `registry::test_support::append_audit_event` (listed in
+  `service/tests/ungated_writes_private.rs`).
 
 ## Reconciliation
 

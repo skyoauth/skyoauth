@@ -50,6 +50,7 @@ DECLARE
   "egress_allowlist_entry":           {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "audit_chain_head":                 {"select": true,  "insert": false, "delete": false, "update": ["sequence", "head_hash"]},
   "audit_event":                      {"select": true,  "insert": true,  "delete": false, "update": []},
+  "audit_sink_cursor":                {"select": true,  "insert": false, "delete": false, "update": ["acked_sequence", "acked_hash", "config_digest", "lease_owner", "lease_expires_at", "updated_at"]},
   "resource_server":                  {"select": true,  "insert": true,  "delete": false, "update": ["name", "allowed_profiles", "scopes", "constraint_versions", "status", "revision"]},
   "audience_tenant_assignment":       {"select": true,  "insert": true,  "delete": false, "update": ["allowed_profiles", "allowed_scopes", "constraint_versions", "status", "revision"]},
   "resource_server_checker":          {"select": true,  "insert": true,  "delete": false, "update": ["public_mtls_identity", "status", "revision"]},

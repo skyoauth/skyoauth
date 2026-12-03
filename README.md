@@ -214,9 +214,10 @@ tests that need a superuser themselves (the last row):
 
 The external audit sink is a syslog-over-TLS receiver, set in deployment
 configuration ([audit sink proposal](docs/proposals/audit-sink-forwarder.md)).
-The configuration, its digest and its startup validation are implemented
-(`skyoauth_service::audit_sink`); the forwarder and its wiring into the
-server are later slices, so the server does not read these variables yet.
+The configuration, its digest, its startup validation and the forwarder
+are implemented (`skyoauth_service::audit_sink`); the forwarder's wiring
+into the server is a later slice, so the server does not read these
+variables yet.
 
 | Variable                               | Meaning                                                                                                                                       |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -247,6 +248,18 @@ server are later slices, so the server does not read these variables yet.
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.
+- The forwarder sends each audit event as one RFC 5424 message,
+  `<110>1 TIMESTAMP - skyoauth - audit - MSG`, in RFC 5425 octet-counted
+  framing, at most 8 KiB per frame. MSG is the event's IR-056 envelope as
+  JSON with its `hash` and `prev_hash` (lowercase hex) added. It sends a
+  batch per TLS connection and counts the batch delivered only after the
+  sink answered our `close_notify` with its own and closed cleanly, so a
+  sink may receive an event more than once: it deduplicates by
+  `(sequence, hash)` and alerts on a gap, a fork or a broken link (the
+  proposal's "Receiver rules"). Its position is the table
+  `audit_sink_cursor` (migration `0012`), and it forwards nothing until the
+  instance policy row holds this configuration's digest, which the startup
+  mirror (S8) will write.
 
 ## Operator
 

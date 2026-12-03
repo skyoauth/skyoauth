@@ -324,6 +324,13 @@ async fn every_table_guards_truncate_and_each_delete_guard_is_pinned() {
             .map(|t| trigger(t, "no_delete", reject, DELETE)),
         )
         .chain([
+            // The cursor of 0012: updated in place, never deleted.
+            trigger(
+                "audit_sink_cursor",
+                "no_delete",
+                "skyoauth_reject_delete",
+                DELETE,
+            ),
             trigger("schema_info", "append_only", reject, UPDATE_OR_DELETE),
             trigger("audit_event", "append_only", reject, UPDATE_OR_DELETE),
             trigger(

@@ -34,12 +34,12 @@ not a migration.
   in place, and a database created from an earlier text is recreated, not
   migrated (sqlx records each applied migration's checksum, so `migrate`
   refuses it). The forward-only rule applies from the first tagged release
-  (date set by the maintainer). The sections for `0001` to `0011` still
+  (date set by the maintainer). The sections for `0001` to `0012` still
   call those files frozen and record errata outside them: the rule when
   each was written, not a bar to a pre-beta amendment. Their "Upgrade
   precondition" items describe upgrades between pre-beta versions, which
   are not supported: every tagged release will already contain `0001` to
-  `0011`. They stay as written, and the tested ones stay tested, as the
+  `0012`. They stay as written, and the tested ones stay tested, as the
   pattern for migrations added after the first tagged release, whose items
   become the upgrade contract.
 - **Contiguous versions:** `0001_…`, `0002_…`, and so on. A unit test checks
@@ -2561,6 +2561,96 @@ validates no existing row. Choices marked "(inferred)" are its own.
   runtime role holds `UPDATE (status, revision)` on the entries for the
   egress allowlist writer, so that is not how it is granted (see "Function
   and privileges" above and the runtime-role proposal, F1).
+
+## What 0012 adds
+
+`0012_audit_sink_cursor.sql` adds the audit sink forwarder's cursor and
+lease: one table, `audit_sink_cursor`, one row seeded by the migration, one
+function, `skyoauth_audit_sink_cursor_monotonic()`, and three triggers
+(tasks section 13 D6; slice D6b of
+[the audit sink proposal](../../docs/proposals/audit-sink-forwarder.md),
+"The cursor, the lease and replicas"). It changes no existing table, column,
+constraint or trigger. Choices marked "(inferred)" are its own; the
+proposal's picks are listed there under "D6b as implemented".
+
+- **Table.** A single row (`one boolean PRIMARY KEY DEFAULT true
+  CHECK (one)`): `acked_sequence` (`bigint`, at least 0: the highest
+  sequence the sink confirmed), `acked_hash` (the IR-056 hash of the event
+  at `acked_sequence`, 32 bytes, `NULL` exactly when `acked_sequence` is
+  0), `config_digest` (the sink configuration digest the cursor was last
+  advanced under, 32 bytes, `NULL` before the first advance),
+  `lease_owner` (`text COLLATE "C"`, non-empty, inferred),
+  `lease_expires_at` and `updated_at` (`timestamptz`, `updated_at` not
+  null). Two checks the proposal does not list: a lease has an owner and an
+  expiry or neither (`audit_sink_cursor_lease_check`, inferred: an owner
+  without an expiry would hold the lease until released), and both
+  `timestamptz` columns have the `0007` range checks,
+  `audit_sink_cursor_lease_expires_at_range_check` and
+  `audit_sink_cursor_updated_at_range_check`, with the same two literals
+  ("What 0007 adds": every `timestamptz` column has one).
+- **Seed.** The migration inserts the row at `acked_sequence` 0, with no
+  hash, no digest, no lease and `updated_at = now()`. The runtime role gets
+  no `INSERT`, so it cannot add a second row (the primary key refuses one
+  anyway) or recreate a deleted one.
+- **Guards.** `audit_sink_cursor_no_delete` (`BEFORE DELETE … FOR EACH
+  ROW`, `skyoauth_reject_delete()`) and `audit_sink_cursor_no_truncate`
+  (`BEFORE TRUNCATE … FOR EACH STATEMENT`, `skyoauth_reject_truncate()`),
+  the `0006` functions, since the row is updated and the `0001` function's
+  message would call it append-only. Both raise `SK001` and are
+  `ENABLE ALWAYS`.
+- **The monotonic trigger.** `audit_sink_cursor_monotonic`, `BEFORE UPDATE
+  … FOR EACH ROW`, `ENABLE ALWAYS`, refuses with `SK001` an update that
+  changes `acked_sequence`:
+  - to a value above the audit chain head's `sequence` (a missing head row
+    refuses too). The head is read with a plain schema-qualified `SELECT`,
+    no row lock, so the forwarder never waits on the appenders' head lock;
+  - to a lower value while `config_digest` stays the same (`IS NOT
+    DISTINCT FROM`): the one decrease allowed is the reset that comes with a
+    new sink configuration (the handover of "Changing the sink", D6d,
+    pending its ruling).
+
+  An update that leaves `acked_sequence` as it is (a lease acquire,
+  renewal or release) is not checked and reads no table (inferred). It
+  does not check `acked_hash` against the chain: only the receiver's
+  checks can tell a cursor edited by a role that holds `UPDATE` on it.
+- **Function.** It reads `audit_chain_head`, so it is created as the
+  `0011` function is: the schema is resolved by `current_schema()`, the
+  table is named with its schema, the body is passed as a quoted literal
+  (`%L`), and its `search_path` is pinned to `pg_catalog, pg_temp`, as the
+  proposal says. It runs with the caller's privileges (`SECURITY
+  INVOKER`); the runtime role holds `SELECT` on `audit_chain_head`.
+- **Privileges** (the grants file, `runtime_privileges.sql`; runtime-role
+  proposal, section 4): `SELECT`, and `UPDATE` on `acked_sequence`,
+  `acked_hash`, `config_digest`, `lease_owner`, `lease_expires_at` and
+  `updated_at`; no `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER` or
+  `REFERENCES`. A role that holds `UPDATE` on the cursor can advance it
+  past events the sink never stored, or edit its hash: the forwarder alerts
+  on a hash that does not link and keeps forwarding, and only the
+  receiver's gap check catches a cursor moved ahead (the proposal's
+  "Receiver rules").
+- **The lease** is the service's: three short `READ COMMITTED`
+  transactions per batch (acquire or renew, read, compare-and-set
+  advance), each with its own `statement_timeout`, `lock_timeout` and
+  `idle_in_transaction_session_timeout`, and every acquire and advance
+  compares the forwarder's configuration digest with the policy row's
+  `audit_sink_config_digest` and the cursor's `config_digest` in its
+  `WHERE` (`skyoauth_service::audit_sink`, "Digest gating"). Until S8's
+  mirror writes the policy row's digest, nothing is acquired or forwarded.
+- **Locks on existing tables.** None. Checked with `pg_locks` in a
+  transaction that applies `0012` to a `0011` database (PostgreSQL 16.15):
+  the only relations locked are `audit_sink_cursor` and its primary key
+  index. The function names `audit_chain_head` only in its body, which
+  PostgreSQL resolves when the trigger runs.
+- **Upgrade precondition.** None: a new table, seeded in the migration.
+- **Tests.** The forwarder's unit tests in
+  `service/src/audit_sink/forward.rs` exercise the lease, the digest
+  gating, the compare-and-set advance and the trigger's head bound through
+  the forwarder, as the superuser and as the runtime role of the grants
+  step. The catalog tests `every_table_guards_truncate_and_each_delete_guard_is_pinned`
+  (`schema_registry_guards.rs`) and the range-check catalog tests of
+  `schema_registry_shape.rs` list the new guards and checks. The
+  conformance tests of the monotonic trigger, crash and resend, two
+  forwarders and a digest mismatch belong to the test session.
 
 ## Limits
 

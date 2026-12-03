@@ -122,7 +122,7 @@ pub(super) enum Behaviour {
 }
 
 /// What the acceptor saw.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Report {
     /// The handshake completed.
     pub(super) handshake: bool,
@@ -130,12 +130,28 @@ pub(super) struct Report {
     pub(super) client_certificate: bool,
     /// The client's `close_notify` arrived.
     pub(super) client_close_notify: bool,
+    /// The application data the client sent before its `close_notify`.
+    pub(super) data: Vec<u8>,
 }
 
 /// A running acceptor; dropping it stops it.
 pub(super) struct Acceptor {
     pub(super) address: SocketAddr,
     task: Option<JoinHandle<Report>>,
+}
+
+/// How long [`Behaviour::Stall`] and [`Behaviour::NeverReplyToClose`] hold
+/// a connection of an [`Acceptor`].
+const HOLD: Duration = Duration::from_secs(60);
+
+/// How long they hold one of [`Acceptors`], so that its report arrives.
+const SHORT_HOLD: Duration = Duration::from_secs(2);
+
+/// A running acceptor of several connections in turn, one per behaviour;
+/// dropping it stops it.
+pub(super) struct Acceptors {
+    pub(super) address: SocketAddr,
+    task: Option<JoinHandle<Vec<Report>>>,
 }
 
 impl Acceptor {
@@ -148,39 +164,12 @@ impl Acceptor {
         client_ca: Option<&str>,
         behaviour: Behaviour,
     ) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let builder = ServerConfig::builder_with_details(provider.clone(), fixture.clock())
-            .with_safe_default_protocol_versions()
-            .unwrap();
-        let builder = match client_ca {
-            None => builder.with_no_client_auth(),
-            Some(ca) => {
-                let mut roots = RootCertStore::empty();
-                roots
-                    .add(
-                        CertificateDer::from_pem_slice(fixture.certificate(ca).as_bytes()).unwrap(),
-                    )
-                    .unwrap();
-                let verifier =
-                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-                        .build()
-                        .unwrap();
-                builder.with_client_cert_verifier(verifier)
-            }
-        };
-        let config = builder
-            .with_single_cert(
-                vec![
-                    CertificateDer::from_pem_slice(fixture.certificate(server).as_bytes()).unwrap(),
-                ],
-                PrivateKeyDer::from_pem_slice(fixture.private_key(server).as_bytes()).unwrap(),
-            )
-            .unwrap();
+        let config = server_config(fixture, server, client_ca);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            serve(tcp, Arc::new(config), behaviour).await
+            serve(tcp, config, behaviour, HOLD).await
         });
         Self {
             address,
@@ -206,11 +195,90 @@ impl Drop for Acceptor {
     }
 }
 
-async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, behaviour: Behaviour) -> Report {
+impl Acceptors {
+    /// As [`Acceptor::start`] without a client CA, but accepts one
+    /// connection per behaviour, in turn, each served in a task of its own,
+    /// and holds a stalled or silent connection for 2 seconds only.
+    pub(super) async fn start(fixture: &Fixture, server: &str, behaviours: Vec<Behaviour>) -> Self {
+        let config = server_config(fixture, server, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut served = Vec::new();
+            for behaviour in behaviours {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let config = Arc::clone(&config);
+                served.push(tokio::spawn(serve(tcp, config, behaviour, SHORT_HOLD)));
+            }
+            let mut reports = Vec::new();
+            for task in served {
+                reports.push(task.await.unwrap());
+            }
+            reports
+        });
+        Self {
+            address,
+            task: Some(task),
+        }
+    }
+
+    /// Waits for every connection to finish.
+    pub(super) async fn reports(mut self) -> Vec<Report> {
+        let task = self.task.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the acceptor finishes")
+            .expect("the acceptor does not panic")
+    }
+}
+
+impl Drop for Acceptors {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// The server configuration with the fixture's `server` certificate and
+/// key, requiring a client certificate that chains to `client_ca` if given.
+fn server_config(fixture: &Fixture, server: &str, client_ca: Option<&str>) -> Arc<ServerConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_details(provider.clone(), fixture.clock())
+        .with_safe_default_protocol_versions()
+        .unwrap();
+    let builder = match client_ca {
+        None => builder.with_no_client_auth(),
+        Some(ca) => {
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from_pem_slice(fixture.certificate(ca).as_bytes()).unwrap())
+                .unwrap();
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        }
+    };
+    let config = builder
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(fixture.certificate(server).as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(fixture.private_key(server).as_bytes()).unwrap(),
+        )
+        .unwrap();
+    Arc::new(config)
+}
+
+async fn serve(
+    mut tcp: TcpStream,
+    config: Arc<ServerConfig>,
+    behaviour: Behaviour,
+    hold: Duration,
+) -> Report {
     let mut report = Report::default();
     match behaviour {
         Behaviour::Stall => {
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::time::sleep(hold).await;
             return report;
         }
         Behaviour::CloseInHandshake => {
@@ -229,7 +297,10 @@ async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, behaviour: Behavio
     }
     report.handshake = true;
     report.client_certificate = conn.peer_certificates().is_some();
-    if wait_for_close_notify(&mut conn, &mut tcp).await.is_err() {
+    if wait_for_close_notify(&mut conn, &mut tcp, &mut report.data)
+        .await
+        .is_err()
+    {
         read_to_end(&mut tcp).await;
         return report;
     }
@@ -237,7 +308,7 @@ async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, behaviour: Behavio
     read_to_end(&mut tcp).await;
     match behaviour {
         Behaviour::NeverReplyToClose => {
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::time::sleep(hold).await;
         }
         Behaviour::NoCloseNotify => {
             let _ = tcp.shutdown().await;
@@ -320,14 +391,19 @@ async fn handshake(
     flush(conn, tcp).await
 }
 
-/// Reads until the client's `close_notify` arrives.
-async fn wait_for_close_notify(conn: &mut ServerConnection, tcp: &mut TcpStream) -> io::Result<()> {
+/// Reads until the client's `close_notify` arrives, keeping the
+/// application data before it in `data`.
+async fn wait_for_close_notify(
+    conn: &mut ServerConnection,
+    tcp: &mut TcpStream,
+    data: &mut Vec<u8>,
+) -> io::Result<()> {
     use std::io::Read as _;
     let mut buffer = [0u8; 512];
     loop {
         match conn.reader().read(&mut buffer) {
             Ok(0) => return Ok(()),
-            Ok(_) => {}
+            Ok(n) => data.extend_from_slice(&buffer[..n]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if !receive(conn, tcp).await? {
                     return Err(io::ErrorKind::UnexpectedEof.into());
