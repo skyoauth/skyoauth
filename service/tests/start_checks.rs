@@ -3,22 +3,30 @@
 //! `check_role`, and the grants step of `migrate`, which runs `check_role`
 //! on the runtime role before it commits (R2 step 4).
 //!
-//! One positive test per refusal class that can be set up here, the
-//! warnings and the clean accept; the negative suite with the exact
-//! messages of every class is PR 4 of the proposal. `MAINTAIN` and
-//! `pg_maintain` exist from PostgreSQL 17 on: their two tests return at
-//! once on an older server.
+//! One test per refusal class that can be set up here, the warnings and the
+//! clean accept (PR 3), and R8's negatives of PR 4: the refusal paths PR 3's
+//! tests did not reach (`TRUNCATE`, `TRIGGER` and `REFERENCES` by every
+//! route, missing `DELETE` and `UPDATE`, sequences, the routes through a
+//! membership without `INHERIT`, column-level `PUBLIC` grants, and the
+//! `ROLE ALL` stored settings), each asserting the exact violations.
+//! `MAINTAIN` and `pg_maintain` exist from PostgreSQL 17 on: their two
+//! tests return at once on an older server, and
+//! `maintain_is_asked_only_from_postgresql_17_on` runs its refusal half on
+//! 17 or later only (on an older server it shows the check never asks).
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`), with
 //! `CREATEROLE`: each creates and drops its own databases and roles. A role
 //! that is not a superuser makes itself a member of a role it created when
 //! a test gives that role an object (`ALTER … OWNER` needs `SET ROLE` to
-//! the new owner). The two stored-setting tests also need `SET` on
-//! `session_replication_role` (the privilege of the replica-role tests).
-//! Five need a superuser, to grant membership in
+//! the new owner). The three stored-setting tests that commit a setting
+//! (for a role, a role in the test's database, or every role in it) also
+//! need `SET` on `session_replication_role` (the privilege of the
+//! replica-role tests). Six need a superuser, to grant membership in
 //! `pg_execute_server_program` and `pg_write_server_files`, `SET` on
 //! `session_replication_role` to another role (two tests), to create a
-//! `SUPERUSER` role, and (PostgreSQL 17 or later only) to grant
+//! `SUPERUSER` role, to store a setting for every role in every database
+//! (`ALTER ROLE ALL SET`, in a transaction that is never committed), and
+//! (PostgreSQL 17 or later only) to grant
 //! `pg_maintain`: without one they print a notice and pass, or fail when
 //! `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set (as CI sets it). The notice shows
 //! only with nextest's `--no-capture` or `--success-output`.
@@ -621,6 +629,22 @@ async fn the_role_check_refuses_a_public_grant() {
     db.drop([pool]).await;
 }
 
+/// The columns of `table` (of the schema), quoted as the role check quotes
+/// them, in table order; never empty.
+async fn table_columns(pool: &PgPool, table: &str) -> Vec<String> {
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I', attname) FROM pg_catalog.pg_attribute \
+         WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped \
+         ORDER BY attnum",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(!columns.is_empty(), "{table} has no columns");
+    columns
+}
+
 /// A missing `SELECT` (listed for every column of `tenant`) is refused,
 /// column by column, in table order.
 #[tokio::test]
@@ -632,15 +656,7 @@ async fn the_role_check_refuses_a_missing_select() {
         &format!("REVOKE SELECT ON tenant FROM {runtime_role}"),
     )
     .await;
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT format('%I', attname) FROM pg_catalog.pg_attribute \
-         WHERE attrelid = 'tenant'::regclass AND attnum > 0 AND NOT attisdropped \
-         ORDER BY attnum",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert!(!columns.is_empty());
+    let columns = table_columns(&pool, "tenant").await;
     assert_eq!(
         violations(&pool, &runtime_role).await,
         [RoleViolation::Missing {
@@ -913,6 +929,86 @@ async fn an_empty_schema_first_in_the_search_path_is_refused_by_both_checks() {
     );
     assert_eq!(problems.len(), persistence::MIGRATOR.iter().count());
     drop(conn);
+    db.drop([pool, login_pool]).await;
+}
+
+/// A role that does not exist is refused by name as `NotFound`, and with
+/// nothing else: no other row of the check has a role to report.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_role_check_refuses_a_role_that_does_not_exist() {
+    let (db, pool, _) = granted().await;
+    // Roles are cluster-wide; `TestDb` names its roles `<database>_role<n>`,
+    // so this name is no role of any test.
+    let absent = format!("{}_absent", database_name(&pool).await);
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = $1)")
+            .bind(&absent)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!exists, "{absent} exists");
+    let found = violations(&pool, &absent).await;
+    assert_eq!(
+        found,
+        [RoleViolation::NotFound {
+            role: absent.clone()
+        }]
+    );
+    assert_eq!(
+        found[0].to_string(),
+        format!("role {absent} does not exist; create it first")
+    );
+    db.drop([pool]).await;
+}
+
+/// A login with `USAGE` on no schema of its `search_path` has no
+/// `current_schema()`: the role check refuses it as `NoSchema`, and with
+/// nothing else (it compares no table). The test revokes `USAGE` on the
+/// schema the migrations use from `PUBLIC` and from the runtime role (the
+/// grants step grants it when the migrate role holds the grant option), in
+/// the test's own database, dropped with it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_login_with_usage_on_no_schema_is_refused_as_no_schema() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (login, connect) = db.create_login_role().await;
+    run(
+        &pool,
+        &format!(
+            "GRANT {rt} TO {login}; \
+             REVOKE USAGE ON SCHEMA {schema} FROM PUBLIC, {rt}"
+        ),
+    )
+    .await;
+    let login_pool = pool_for(connect).await;
+    let selected: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&login_pool)
+        .await
+        .unwrap();
+    assert_eq!(selected, None, "{login} still selects a schema");
+    let found = match check(&login_pool, RoleSubject::CurrentUser).await {
+        Err(RoleCheckError::Violations(violations)) => violations,
+        other => panic!("the login must be refused: {other:?}"),
+    };
+    assert_eq!(
+        found,
+        [RoleViolation::NoSchema {
+            role: login.clone()
+        }]
+    );
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "no schema is selected for role {login}: it has USAGE on no schema of its \
+             search_path; grant it USAGE on the application schema"
+        )
+    );
     db.drop([pool, login_pool]).await;
 }
 
@@ -1345,6 +1441,786 @@ async fn the_probe_refusal_names_the_login_and_the_role_it_ran_as() {
         std::panic::resume_unwind(panic.into_panic());
     }
     db.drop([pool, login_pool]).await;
+}
+
+// ---------------------------------------------------------------------------
+// R8's negatives (PR 4 of the proposal): the refusal paths that PR 3's tests
+// did not reach, each with the exact violations.
+// ---------------------------------------------------------------------------
+
+/// [`RoleViolation::Extra`]: on the table when `columns` is empty.
+fn extra(role: &str, privilege: &str, table: &str, columns: &[&str]) -> RoleViolation {
+    RoleViolation::Extra {
+        role: role.into(),
+        privilege: privilege.into(),
+        table: table.into(),
+        columns: columns.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// [`RoleViolation::Missing`]: on the table when `columns` is empty.
+fn missing(role: &str, privilege: &str, table: &str, columns: &[&str]) -> RoleViolation {
+    RoleViolation::Missing {
+        role: role.into(),
+        privilege: privilege.into(),
+        table: table.into(),
+        columns: columns.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// [`RoleViolation::PublicGrant`]: on the table when `columns` is empty.
+fn public_grant(privilege: &str, table: &str, columns: &[&str]) -> RoleViolation {
+    RoleViolation::PublicGrant {
+        privilege: privilege.into(),
+        table: table.into(),
+        columns: columns.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// A new `NOLOGIN` role that `runtime_role` becomes a member of without
+/// `INHERIT`: what the member holds is not the runtime role's own privilege
+/// (`has_*_privilege` of the runtime role does not count it), but `SET ROLE`
+/// reaches it, so the role check must look at every role in _R_ to see it.
+/// The runtime role's own grants are unchanged. The membership is asserted
+/// to be one `SET ROLE` reaches and whose privileges are not inherited
+/// (`pg_has_role` `MEMBER` but not `USAGE`, on every version), and from
+/// PostgreSQL 16 on to be granted with `INHERIT FALSE` (`pg_auth_members`).
+async fn non_inheriting_member(db: &mut TestDb, pool: &PgPool, runtime_role: &str) -> String {
+    let member = db.create_role("NOLOGIN").await;
+    // From PostgreSQL 16 on a membership keeps the INHERIT of the member at
+    // the time of the grant; on 15 it follows the attribute.
+    run(
+        pool,
+        &format!(
+            "ALTER ROLE {runtime_role} NOINHERIT; \
+             GRANT {member} TO {runtime_role}"
+        ),
+    )
+    .await;
+    let (reaches, inherits): (bool, bool) = sqlx::query_as(
+        "SELECT pg_catalog.pg_has_role($1, $2, 'MEMBER'), \
+                pg_catalog.pg_has_role($1, $2, 'USAGE')",
+    )
+    .bind(runtime_role)
+    .bind(&member)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (reaches, inherits),
+        (true, false),
+        "{runtime_role} must be a member of {member} without inheriting its privileges"
+    );
+    if server_version_num(pool).await >= 160_000 {
+        let inherit_option: bool = sqlx::query_scalar(
+            "SELECT m.inherit_option FROM pg_catalog.pg_auth_members AS m \
+             WHERE m.roleid = to_regrole($2) AND m.member = to_regrole($1)",
+        )
+        .bind(runtime_role)
+        .bind(&member)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            !inherit_option,
+            "{runtime_role}'s membership in {member} is granted WITH INHERIT TRUE"
+        );
+    }
+    member
+}
+
+/// The name of the database `pool` connects to.
+async fn database_name(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// `TRUNCATE`, `TRIGGER` and `REFERENCES`, which the grants file gives no
+/// table, are refused on tables it gives other privileges to and on one it
+/// gives nothing: granted to the runtime role (`REFERENCES` also on one
+/// column only, which `has_table_privilege` does not see), to `PUBLIC`
+/// (refused also as a `PUBLIC` grant), and to a role the runtime role is a
+/// member of without `INHERIT`. The grants step revokes the first two
+/// routes, and is refused, rolled back, for the third, which it cannot
+/// revoke.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn truncate_trigger_and_references_are_refused_by_every_route() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    run(
+        &pool,
+        &format!(
+            "GRANT TRUNCATE ON tenant TO {rt}; \
+             GRANT TRIGGER ON service_grant TO {rt}; \
+             GRANT REFERENCES ON schema_info TO {rt}; \
+             GRANT REFERENCES (id) ON audit_event TO {rt}"
+        ),
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(
+        found,
+        [
+            extra(rt, "REFERENCES", "audit_event", &[]),
+            extra(rt, "REFERENCES", "schema_info", &[]),
+            extra(rt, "TRIGGER", "service_grant", &[]),
+            extra(rt, "TRUNCATE", "tenant", &[]),
+        ]
+    );
+    assert_eq!(
+        found[3].to_string(),
+        format!(
+            "role {rt} has TRUNCATE on tenant (directly, through PUBLIC or through a role it \
+             is a member of), which the grants file does not list; revoke it"
+        )
+    );
+    assert_eq!(
+        apply_runtime_privileges(&pool, rt).await.unwrap(),
+        RoleReport::default()
+    );
+
+    run(
+        &pool,
+        "GRANT TRUNCATE ON audit_event TO PUBLIC; \
+         GRANT TRIGGER ON tenant TO PUBLIC; \
+         GRANT REFERENCES ON service_grant_binding TO PUBLIC",
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(
+        found,
+        [
+            extra(rt, "REFERENCES", "service_grant_binding", &[]),
+            extra(rt, "TRIGGER", "tenant", &[]),
+            extra(rt, "TRUNCATE", "audit_event", &[]),
+            public_grant("REFERENCES", "service_grant_binding", &[]),
+            public_grant("TRIGGER", "tenant", &[]),
+            public_grant("TRUNCATE", "audit_event", &[]),
+        ]
+    );
+    assert_eq!(
+        found[5].to_string(),
+        "PUBLIC holds TRUNCATE on audit_event, so every role can use it; revoke it (REVOKE \
+         TRUNCATE ON audit_event FROM PUBLIC)"
+    );
+    assert_eq!(
+        apply_runtime_privileges(&pool, rt).await.unwrap(),
+        RoleReport::default()
+    );
+
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
+    run(
+        &pool,
+        &format!(
+            "GRANT TRUNCATE ON trust_source TO {member}; \
+             GRANT TRIGGER ON consumed_assertion TO {member}; \
+             GRANT REFERENCES (tenant_id) ON principal TO {member}"
+        ),
+    )
+    .await;
+    let through_member = [
+        extra(rt, "REFERENCES", "principal", &[]),
+        extra(rt, "TRIGGER", "consumed_assertion", &[]),
+        extra(rt, "TRUNCATE", "trust_source", &[]),
+    ];
+    assert_eq!(violations(&pool, rt).await, through_member);
+    assert_eq!(
+        refused(apply_runtime_privileges(&pool, rt).await),
+        through_member
+    );
+    db.drop([pool]).await;
+}
+
+/// `DELETE` on tables whose entry does not list it, held through a
+/// membership without `INHERIT`, is refused like any extra table-level
+/// privilege, and the grants step, which cannot revoke it, is refused. A
+/// `DELETE` the grants file lists, held by that member role only, is still
+/// missing: the runtime role itself must hold it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_delete_held_through_a_membership_is_refused() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
+    run(
+        &pool,
+        &format!(
+            "GRANT DELETE ON audit_event, tenant TO {member}; \
+             REVOKE DELETE ON service_grant FROM {rt}; \
+             GRANT DELETE ON service_grant TO {member}"
+        ),
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(
+        found,
+        [
+            extra(rt, "DELETE", "audit_event", &[]),
+            extra(rt, "DELETE", "tenant", &[]),
+            missing(rt, "DELETE", "service_grant", &[]),
+        ]
+    );
+    // The grants step grants the listed DELETE again; the member's stay.
+    assert_eq!(
+        refused(apply_runtime_privileges(&pool, rt).await),
+        found[..2]
+    );
+    db.drop([pool]).await;
+}
+
+/// A `DELETE` missing on each table whose entry lists it, an `UPDATE`
+/// missing on listed columns, and a missing `INSERT`, are refused, each with
+/// its table and columns in table order and the step that restores it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_missing_delete_update_or_insert_is_refused_with_its_columns() {
+    let (db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    // The tables the grants file gives DELETE (its unit tests pin the set).
+    let deletable = [
+        "resource_server_checker_tenant",
+        "service_grant",
+        "service_grant_binding",
+        "service_grant_resource_server",
+        "service_identity_resource_server",
+    ];
+    run(
+        &pool,
+        &format!("REVOKE DELETE ON {} FROM {rt}", deletable.join(", ")),
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    let expected: Vec<RoleViolation> = deletable
+        .iter()
+        .map(|table| missing(rt, "DELETE", table, &[]))
+        .collect();
+    assert_eq!(found, expected);
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "role {rt} lacks DELETE on resource_server_checker_tenant, which the grants file \
+             lists; rerun `skyoauth-service migrate`"
+        )
+    );
+    apply_runtime_privileges(&pool, rt).await.unwrap();
+
+    run(
+        &pool,
+        &format!("REVOKE UPDATE (revision, name) ON tenant FROM {rt}"),
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(
+        found,
+        [missing(rt, "UPDATE", "tenant", &["name", "revision"])]
+    );
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "role {rt} lacks UPDATE on tenant.name, tenant.revision, which the grants file \
+             lists; rerun `skyoauth-service migrate`"
+        )
+    );
+    apply_runtime_privileges(&pool, rt).await.unwrap();
+
+    run(&pool, &format!("REVOKE INSERT ON principal FROM {rt}")).await;
+    let columns = table_columns(&pool, "principal").await;
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+    assert_eq!(
+        violations(&pool, rt).await,
+        [missing(rt, "INSERT", "principal", &columns)]
+    );
+    db.drop([pool]).await;
+}
+
+/// The migrations create no sequence; a sequence of the schema (here one the
+/// table owner creates) is refused with every privilege on it the runtime
+/// role can reach: `USAGE`, `SELECT` and `UPDATE`, each alone, granted to
+/// the runtime role, to `PUBLIC`, and to a role it is a member of without
+/// `INHERIT`, which the grants step cannot revoke. A sequence the runtime
+/// role owns is refused as an owned object too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn sequence_privileges_and_ownership_are_refused() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    run(&pool, "CREATE SEQUENCE check_sequence").await;
+    // An unprivileged sequence passes.
+    check(&pool, RoleSubject::Named(rt)).await.unwrap();
+    let on_sequence = |privileges: &[&str]| RoleViolation::SequencePrivilege {
+        role: rt.into(),
+        sequence: "check_sequence".into(),
+        privileges: privileges.iter().map(ToString::to_string).collect(),
+    };
+    for privilege in ["USAGE", "SELECT", "UPDATE"] {
+        for grantee in [rt, "PUBLIC"] {
+            run(
+                &pool,
+                &format!("GRANT {privilege} ON SEQUENCE check_sequence TO {grantee}"),
+            )
+            .await;
+            assert_eq!(
+                violations(&pool, rt).await,
+                [on_sequence(&[privilege])],
+                "{privilege} to {grantee}"
+            );
+            run(
+                &pool,
+                &format!("REVOKE {privilege} ON SEQUENCE check_sequence FROM {grantee}"),
+            )
+            .await;
+        }
+    }
+    run(
+        &pool,
+        &format!("GRANT USAGE, SELECT, UPDATE ON SEQUENCE check_sequence TO {rt}"),
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(found, [on_sequence(&["SELECT", "UPDATE", "USAGE"])]);
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "role {rt} has SELECT, UPDATE, USAGE on sequence check_sequence, which the grants \
+             file does not grant; revoke it"
+        )
+    );
+    // The grants step revokes the runtime role's own.
+    apply_runtime_privileges(&pool, rt).await.unwrap();
+
+    // Each privilege alone through a membership without INHERIT, which the
+    // grants step cannot revoke.
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
+    for privilege in ["USAGE", "SELECT", "UPDATE"] {
+        run(
+            &pool,
+            &format!("GRANT {privilege} ON SEQUENCE check_sequence TO {member}"),
+        )
+        .await;
+        assert_eq!(
+            violations(&pool, rt).await,
+            [on_sequence(&[privilege])],
+            "{privilege} through {member}"
+        );
+        assert_eq!(
+            refused(apply_runtime_privileges(&pool, rt).await),
+            [on_sequence(&[privilege])],
+            "{privilege} through {member}"
+        );
+        run(
+            &pool,
+            &format!("REVOKE {privilege} ON SEQUENCE check_sequence FROM {member}"),
+        )
+        .await;
+    }
+    run(&pool, &format!("REVOKE {member} FROM {rt}")).await;
+    check(&pool, RoleSubject::Named(rt)).await.unwrap();
+
+    // The owner gives the sequence to the runtime role: the test role must
+    // be able to SET ROLE to it, and the new owner needs CREATE on the
+    // schema for that only. Neither adds to the runtime role's R.
+    run(
+        &pool,
+        &format!(
+            "GRANT {rt} TO CURRENT_USER; \
+             GRANT CREATE ON SCHEMA public TO {rt}; \
+             ALTER SEQUENCE check_sequence OWNER TO {rt}; \
+             REVOKE CREATE ON SCHEMA public FROM {rt}"
+        ),
+    )
+    .await;
+    assert_eq!(
+        violations(&pool, rt).await,
+        [
+            RoleViolation::OwnsObjects {
+                role: rt.into(),
+                through: rt.into(),
+                objects: vec!["check_sequence".into()],
+            },
+            on_sequence(&["SELECT", "UPDATE", "USAGE"]),
+        ]
+    );
+    db.drop([pool]).await;
+}
+
+/// `CREATE` on the schema held through a membership without `INHERIT` is
+/// refused, naming the member role it is granted to; the grants step, which
+/// does not revoke it, is refused.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn create_on_the_schema_through_a_membership_is_refused() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
+    run(&pool, &format!("GRANT CREATE ON SCHEMA public TO {member}")).await;
+    let expected = [RoleViolation::CreateOnSchema {
+        role: rt.into(),
+        schema: "public".into(),
+        via: vec![member.clone()],
+    }];
+    let found = violations(&pool, rt).await;
+    assert_eq!(found, expected);
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "role {rt} has CREATE on schema public (granted to {member}); revoke it (REVOKE \
+             CREATE ON SCHEMA public FROM {member})"
+        )
+    );
+    assert_eq!(refused(apply_runtime_privileges(&pool, rt).await), expected);
+    db.drop([pool]).await;
+}
+
+/// A role the runtime role is a member of without `INHERIT` that holds
+/// `CONNECT`, `TEMPORARY` or `CREATE` on another database (that database's
+/// ACL), a privilege on a table there (`pg_shdepend`), or owns another
+/// database, is refused, naming the member role and that database; the
+/// grants step is refused too.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn privileges_in_another_database_through_a_membership_are_refused() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
+    let other_db = TestDb::create().await;
+    let other_pool = other_db.pool().await;
+    let other_name = database_name(&other_pool).await;
+    let expected = [RoleViolation::OtherDatabase {
+        role: rt.into(),
+        through: member.clone(),
+        database: other_name.clone(),
+    }];
+    for privilege in ["CONNECT", "TEMPORARY", "CREATE"] {
+        run(
+            &pool,
+            &format!("GRANT {privilege} ON DATABASE {other_name} TO {member}"),
+        )
+        .await;
+        assert_eq!(violations(&pool, rt).await, expected, "{privilege}");
+        // The grants step revokes nothing in another database: it is
+        // refused while the member holds it.
+        assert_eq!(
+            refused(apply_runtime_privileges(&pool, rt).await),
+            expected,
+            "{privilege}"
+        );
+        run(
+            &pool,
+            &format!("REVOKE {privilege} ON DATABASE {other_name} FROM {member}"),
+        )
+        .await;
+    }
+    check(&pool, RoleSubject::Named(rt)).await.unwrap();
+    run(
+        &other_pool,
+        &format!("CREATE TABLE elsewhere (id int); GRANT SELECT ON elsewhere TO {member}"),
+    )
+    .await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(found, expected);
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "role {member} (role {rt} is a member of it) owns objects or holds privileges in \
+             database {other_name}; a runtime role serves one database: use a role of its own \
+             for each instance, or remove them (REASSIGN OWNED, DROP OWNED in that database)"
+        )
+    );
+    assert_eq!(refused(apply_runtime_privileges(&pool, rt).await), expected);
+    run(&other_pool, "DROP TABLE elsewhere").await;
+    check(&pool, RoleSubject::Named(rt)).await.unwrap();
+    other_db.drop([other_pool]).await;
+    // Owning a database whose ACL was never set (null `datacl`: the owner
+    // is named only by `datdba`; a GRANT would write the owner into the
+    // ACL). The test role gives it away (it must be able to SET ROLE to the
+    // new owner) and can still drop it as a member of its owner.
+    let owned_db = TestDb::create().await;
+    let owned_pool = owned_db.pool().await;
+    let owned_name = database_name(&owned_pool).await;
+    let acl_set: bool = sqlx::query_scalar(
+        "SELECT datacl IS NOT NULL FROM pg_catalog.pg_database WHERE datname = $1",
+    )
+    .bind(&owned_name)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!acl_set, "{owned_name} has an ACL");
+    run(
+        &pool,
+        &format!(
+            "GRANT {member} TO CURRENT_USER; \
+             ALTER DATABASE {owned_name} OWNER TO {member}"
+        ),
+    )
+    .await;
+    let owns = [RoleViolation::OtherDatabase {
+        role: rt.into(),
+        through: member.clone(),
+        database: owned_name,
+    }];
+    assert_eq!(violations(&pool, rt).await, owns);
+    assert_eq!(refused(apply_runtime_privileges(&pool, rt).await), owns);
+    // The owned database goes first: the role cannot be dropped while it
+    // owns it.
+    owned_db.drop([owned_pool]).await;
+    db.drop([pool]).await;
+}
+
+/// Column-level `PUBLIC` grants are refused as `PUBLIC` grants on those
+/// columns: an `UPDATE` of a column the grants file lists for the runtime
+/// role (no extra privilege, but every role can use it), an `UPDATE` it does
+/// not list, and a `REFERENCES` (an extra table-level privilege for the
+/// runtime role).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn column_level_public_grants_are_refused() {
+    let (db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    run(&pool, "GRANT UPDATE (status) ON tenant TO PUBLIC").await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(found, [public_grant("UPDATE", "tenant", &["status"])]);
+    assert_eq!(
+        found[0].to_string(),
+        "PUBLIC holds UPDATE on tenant.status, so every role can use it; revoke it (REVOKE \
+         UPDATE ON tenant FROM PUBLIC)"
+    );
+    run(
+        &pool,
+        "GRANT UPDATE (tenant_id, id) ON audit_event TO PUBLIC; \
+         GRANT REFERENCES (tenant_id) ON principal TO PUBLIC",
+    )
+    .await;
+    assert_eq!(
+        violations(&pool, rt).await,
+        [
+            extra(rt, "REFERENCES", "principal", &[]),
+            extra(rt, "UPDATE", "audit_event", &["id", "tenant_id"]),
+            public_grant("REFERENCES", "principal", &["tenant_id"]),
+            public_grant("UPDATE", "audit_event", &["id", "tenant_id"]),
+            public_grant("UPDATE", "tenant", &["status"]),
+        ]
+    );
+    db.drop([pool]).await;
+}
+
+/// `MAINTAIN` exists from PostgreSQL 17 on. Before 17 `has_table_privilege(…,
+/// 'MAINTAIN')` is an error, so the role check must not evaluate it: here it
+/// is shown to be an error on this server, and the checks by name and as a
+/// login, which evaluate the comparison for every table, pass. From 17 on
+/// (that half runs only on PostgreSQL 17 or later, as CI's 17.12) a
+/// `MAINTAIN` held through a membership without `INHERIT` is refused, by the
+/// role check and by the grants step, which cannot revoke it; the direct and
+/// `PUBLIC` grants are `the_role_check_refuses_maintain_from_postgresql_17_on`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn maintain_is_asked_only_from_postgresql_17_on() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    if server_version_num(&pool).await < 170_000 {
+        let err = sqlx::query("SELECT has_table_privilege(current_user, 'tenant', 'MAINTAIN')")
+            .execute(&pool)
+            .await
+            .expect_err("MAINTAIN is not a privilege before PostgreSQL 17");
+        let code = err
+            .as_database_error()
+            .and_then(|err| err.code())
+            .map(|code| code.into_owned());
+        assert_eq!(code.as_deref(), Some("22023"), "{err}");
+        check(&pool, RoleSubject::Named(rt)).await.unwrap();
+        let (login, connect) = db.create_login_role().await;
+        run(&pool, &format!("GRANT {rt} TO {login}")).await;
+        let login_pool = pool_for(connect).await;
+        check(&login_pool, RoleSubject::CurrentUser).await.unwrap();
+        db.drop([pool, login_pool]).await;
+        return;
+    }
+    // PostgreSQL 17 or later only.
+    let member = non_inheriting_member(&mut db, &pool, rt).await;
+    run(&pool, &format!("GRANT MAINTAIN ON audit_event TO {member}")).await;
+    let expected = [extra(rt, "MAINTAIN", "audit_event", &[])];
+    assert_eq!(violations(&pool, rt).await, expected);
+    // The grants step does not revoke the member's grant: it is refused.
+    assert_eq!(refused(apply_runtime_privileges(&pool, rt).await), expected);
+    db.drop([pool]).await;
+}
+
+/// A stored setting for every role in the test's database (`ALTER ROLE ALL
+/// IN DATABASE`, the same `pg_db_role_setting` row as `ALTER DATABASE …
+/// SET`), scoped to that database and dropped with it: a login's session
+/// then runs in replica mode and is refused as `current_user`, and the
+/// runtime role is refused by name, the message naming `ALTER DATABASE …
+/// RESET`, which removes it. Storing it needs the database's ownership and
+/// `SET` on the parameter (the replica-role tests' privilege) or a
+/// superuser.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stored_replica_setting_for_every_role_in_the_database_is_refused() {
+    let (mut db, pool, runtime_role) = granted().await;
+    let rt = runtime_role.as_str();
+    let database = database_name(&pool).await;
+    let value = "replica";
+    let (login, connect) = db.create_login_role().await;
+    run(
+        &pool,
+        &format!(
+            "GRANT {rt} TO {login}; \
+             ALTER ROLE ALL IN DATABASE {database} SET session_replication_role = {value}"
+        ),
+    )
+    .await;
+    let login_pool = pool_for(connect.clone()).await;
+    let found = match check(&login_pool, RoleSubject::CurrentUser).await {
+        Err(RoleCheckError::Violations(violations)) => violations,
+        other => panic!("the login must be refused: {other:?}"),
+    };
+    assert_eq!(
+        found,
+        [RoleViolation::ReplicationRoleSetting {
+            role: login.clone(),
+            value: value.into(),
+            source: None,
+        }]
+    );
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "the session of role {login} runs with session_replication_role = {value}, which \
+             turns off the foreign keys; remove the setting that sets it (ALTER ROLE {login} \
+             RESET session_replication_role, or the database's)"
+        )
+    );
+    login_pool.close().await;
+    let found = violations(&pool, rt).await;
+    assert_eq!(
+        found,
+        [RoleViolation::ReplicationRoleSetting {
+            role: rt.into(),
+            value: value.into(),
+            source: Some(format!("DATABASE {database}")),
+        }]
+    );
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "the sessions of role {rt} get session_replication_role = {value} from a stored \
+             setting, which turns off the foreign keys; remove it (ALTER DATABASE {database} \
+             RESET session_replication_role)"
+        )
+    );
+    run(
+        &pool,
+        &format!("ALTER DATABASE {database} RESET session_replication_role"),
+    )
+    .await;
+    check(&pool, RoleSubject::Named(rt)).await.unwrap();
+    let login_pool = pool_for(connect).await;
+    check(&login_pool, RoleSubject::CurrentUser).await.unwrap();
+    db.drop([pool, login_pool]).await;
+}
+
+/// The `session_replication_role` entries stored for every role in every
+/// database (`pg_db_role_setting` with neither role nor database), as
+/// `session_replication_role=<value>`, sorted: the key compared exactly
+/// (PostgreSQL stores a parameter's canonical name), not with `LIKE`, whose
+/// `_` matches any character.
+const STORED_FOR_EVERY_ROLE_EVERYWHERE: &str = "\
+    SELECT coalesce(array_agg(c.cfg ORDER BY c.cfg), '{}'::text[]) \
+    FROM pg_catalog.pg_db_role_setting AS rs, unnest(rs.setconfig) AS c(cfg) \
+    WHERE rs.setrole = 0 AND rs.setdatabase = 0 \
+      AND split_part(c.cfg, '=', 1) = 'session_replication_role'";
+
+/// A stored setting for every role in every database (`ALTER ROLE ALL SET`,
+/// `pg_db_role_setting` with neither role nor database) is refused by name,
+/// the message naming `ALTER ROLE ALL RESET`. That setting is cluster-wide:
+/// committed, it would be the default of every new session of every
+/// concurrently running test (where no role or database setting overrides
+/// it), and the role check would refuse every role by name. It is
+/// therefore made in a transaction that is never committed, and the check
+/// runs inside it (in a savepoint), where the uncommitted row is visible.
+/// Another session's view of the stored entry is read before the
+/// transaction, while it is open and after it, and must not change:
+/// absent, or an `origin` the cluster stores itself, stays as it was. A
+/// failed test's transaction ends with its connection. The role check
+/// refuses a stored value other than `origin` (`local` too), so on a
+/// cluster that already stores one there every grants step is refused; the
+/// test fails first, reporting the stored value. The session-value refusal of `RoleSubject::CurrentUser`,
+/// which needs a committed setting and a new session, is the same row for
+/// every source and is tested with the role and database forms above.
+/// Storing a setting for all databases needs a superuser.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name() {
+    let (db, pool, runtime_role) = migrated_with_runtime_role().await;
+    if !superuser_or_notice(&pool, "an ALTER ROLE ALL SET setting").await {
+        db.drop([pool]).await;
+        return;
+    }
+    let rt = runtime_role.as_str();
+    let stored = || async {
+        sqlx::query_scalar::<_, Vec<String>>(STORED_FOR_EVERY_ROLE_EVERYWHERE)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+    assert!(
+        before
+            .iter()
+            .all(|cfg| cfg.eq_ignore_ascii_case("session_replication_role=origin")),
+        "this cluster stores {before:?} for every role in every database (ALTER ROLE ALL \
+         SET); the role check refuses a stored session_replication_role other than origin, \
+         so it refuses every grants step here; remove it (ALTER ROLE ALL RESET \
+         session_replication_role) or store origin before running the database tests"
+    );
+    assert_eq!(
+        apply_runtime_privileges(&pool, rt).await.unwrap(),
+        RoleReport::default()
+    );
+    let value = "replica";
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "ALTER ROLE ALL SET session_replication_role = {value}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let found = match check_role(&mut tx, RoleSubject::Named(rt)).await {
+        Err(RoleCheckError::Violations(violations)) => violations,
+        other => panic!("{rt} must be refused: {other:?}"),
+    };
+    // Not committed: another session sees what was stored before.
+    let during = stored().await;
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        during, before,
+        "another session saw the uncommitted setting"
+    );
+    assert_eq!(
+        found,
+        [RoleViolation::ReplicationRoleSetting {
+            role: rt.into(),
+            value: value.into(),
+            source: Some("ROLE ALL".into()),
+        }]
+    );
+    assert_eq!(
+        found[0].to_string(),
+        format!(
+            "the sessions of role {rt} get session_replication_role = {value} from a stored \
+             setting, which turns off the foreign keys; remove it (ALTER ROLE ALL RESET \
+             session_replication_role)"
+        )
+    );
+    assert_eq!(
+        stored().await,
+        before,
+        "the setting outlived its transaction"
+    );
+    check(&pool, RoleSubject::Named(rt)).await.unwrap();
+    db.drop([pool]).await;
 }
 
 // ---------------------------------------------------------------------------

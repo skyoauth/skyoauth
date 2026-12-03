@@ -23,7 +23,8 @@
 //! the writers' own files, through `TestDb::runtime_pool`). Two catalog
 //! tests here belong to PR 2b too: no function of the schema is
 //! `SECURITY DEFINER`, and the harness's runtime login holds exactly the
-//! grants file.
+//! grants file. One belongs to PR 4 (R13): the grants step leaves its
+//! pooled connection's own `skyoauth.runtime_role` as it found it.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`), with
 //! `CREATEROLE`: each creates and drops its own database and its own
@@ -868,6 +869,79 @@ async fn the_grants_step_refuses_a_schema_the_grants_file_does_not_classify() {
         "{err}"
     );
     db.drop([pool]).await;
+}
+
+/// The backend and the value of `skyoauth.runtime_role` of the one
+/// connection of `pool`.
+async fn runtime_role_setting(pool: &PgPool) -> (i32, Option<String>) {
+    sqlx::query_as(
+        "SELECT pg_catalog.pg_backend_pid(), \
+         pg_catalog.current_setting('skyoauth.runtime_role', true)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// R13 (`docs/proposals/runtime-role-split.md`, rollout item 4): the grants
+/// step passes the runtime role to the grants file in the
+/// transaction-local `skyoauth.runtime_role`, which ends with the
+/// transaction and restores the session's own value, so a pooled
+/// connection that ran the step neither carries the runtime role's name
+/// into its next use nor loses a value its session had set: after a
+/// committed step, after one the role check refused (rolled back) and
+/// after one the grants file's own check failed (`P0001`), the session
+/// value set first (`prior`) is back. The pool has one connection, so each
+/// read is on the connection that ran the step (its backend is compared
+/// too). A session-level value (`set_config(…, false)`) would leave the
+/// role's name after the commit; a step that cleared the setting (`RESET`,
+/// or an empty value) would leave none.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_grants_step_leaves_no_runtime_role_setting_on_its_connection() {
+    const PRIOR: &str = "prior";
+    let (mut db, pool, runtime_role) = migrated_with_runtime_role().await;
+    let one = pool_for(db.connect_options(), 1).await;
+    sqlx::query("SELECT pg_catalog.set_config('skyoauth.runtime_role', $1, false)")
+        .bind(PRIOR)
+        .execute(&one)
+        .await
+        .unwrap();
+    let (backend, before) = runtime_role_setting(&one).await;
+    assert_eq!(before.as_deref(), Some(PRIOR));
+    assert_ne!(runtime_role, PRIOR);
+
+    apply_runtime_privileges(&one, &runtime_role).await.unwrap();
+    let (after, setting) = runtime_role_setting(&one).await;
+    assert_eq!(after, backend, "the pool replaced its connection");
+    assert_eq!(setting.as_deref(), Some(PRIOR), "after a committed step");
+
+    let writer = db.create_role("NOLOGIN").await;
+    run(
+        &pool,
+        &format!(
+            "GRANT DELETE ON tenant TO {writer}; \
+             GRANT {writer} TO {runtime_role}"
+        ),
+    )
+    .await;
+    let err = apply_runtime_privileges(&one, &runtime_role)
+        .await
+        .expect_err("an inherited DELETE on tenant must refuse the step");
+    assert!(matches!(err, GrantsStepError::Refused(_)), "{err}");
+    let (after, setting) = runtime_role_setting(&one).await;
+    assert_eq!(after, backend, "the pool replaced its connection");
+    assert_eq!(setting.as_deref(), Some(PRIOR), "after a refused step");
+
+    run(&pool, "CREATE TABLE unlisted (id text)").await;
+    let err = apply_runtime_privileges(&one, &runtime_role)
+        .await
+        .expect_err("a table without an entry must fail the step");
+    assert_eq!(sqlstate(err.database_error().unwrap()), "P0001", "{err}");
+    let (after, setting) = runtime_role_setting(&one).await;
+    assert_eq!(after, backend, "the pool replaced its connection");
+    assert_eq!(setting.as_deref(), Some(PRIOR), "after a failed step");
+    db.drop([pool, one]).await;
 }
 
 // ---------------------------------------------------------------------------
