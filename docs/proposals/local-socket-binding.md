@@ -539,7 +539,7 @@ operator together, never one without the other, ahead of slice 1.
 ### Service
 
 - `READ_STATUS` (`recovery.rs`:700-737) also reads the policy row's
-  `instance_id`, in the same one statement and snapshot, with no lock (a
+  `instance_id`, in the same one statement and snapshot, with no lock (an
   uncorrelated scalar subselect `(SELECT p.instance_id FROM
   instance_security_policy p)`: one row at most,
   `instance_security_policy_single_row`, `0002_foundation.sql`:156; a

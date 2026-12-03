@@ -54,19 +54,18 @@
 //! [`IdGenerator`] is the interface a write path takes. **Its one
 //! production caller is the server's start**: `serve()` passes a
 //! [`RandomIds`] to the policy mirror (`persistence::registry::mirror`) for
-//! the IDs of its audit events, and the sink task one for those of its
-//! validation records. Otherwise the registry writers still take caller-supplied
+//! the IDs of its audit events, the sink task one for those of its
+//! validation records, and the local transport one for the IDs of its
+//! bootstrap and recovery (`crate::local_transport`, "Served by
+//! `serve()`"). Otherwise the registry writers still take caller-supplied
 //! IDs (migrations README, "Rust registry surface"), and the audited
 //! workload and egress allowlist writes of [`crate::admin`], which take a
-//! `&dyn IdGenerator` for every ID they create, have no endpoint yet, and
-//! the local transport, which takes one for the IDs of its bootstrap and
-//! recovery, is served nowhere (`crate::local_transport`, "Not done here").
+//! `&dyn IdGenerator` for every ID they create, have no endpoint yet.
 //!
 //! The production generator is [`RandomIds`]: each ID's 16 bytes come from
 //! the operating system's CSPRNG through `getrandom::fill` (`getrandom`
-//! 0.4.3, tasks §13, "ID randomness"), then [`encode_id`]. Nothing in the
-//! service constructs it yet, since no write path that takes a generator
-//! is served. Tests use the deterministic generator
+//! 0.4.3, tasks §13, "ID randomness"), then [`encode_id`]. The server's
+//! start alone constructs it. Tests use the deterministic generator
 //! `test_support::SequentialIds`, compiled only with the `test-support`
 //! feature.
 //!

@@ -26,7 +26,8 @@ const RECONCILE: &str = "run skyoauth-operator status --reconcile bootstrap with
 
 /// What a `conflict` adds to its message.
 const AFTER_A_RETRY: &str = "if an earlier bootstrap may have committed, run status \
-                             --reconcile bootstrap with the same flags";
+                             --reconcile bootstrap with the same flags; or the instance ID \
+                             may not be the one status prints";
 
 pub fn run(flags: &Bootstrap) -> Outcome {
     match bootstrap(flags) {
