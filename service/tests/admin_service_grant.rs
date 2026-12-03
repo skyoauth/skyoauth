@@ -1412,10 +1412,14 @@ async fn a_stale_or_replayed_write_is_refused() {
 
 /// An impersonation grant is never updated (`0009`) nor deleted (`0006`),
 /// an enabled grant is not deleted, and a grant create needs a binding:
-/// each is the registry's `Guard`, writing nothing and taking no ID,
-/// whatever the gate (on here, so a check after the gate would give
-/// `SecondApproverRequired`). An enabled impersonation input is gated like
-/// any other create, then refused by the database.
+/// each is the registry's `Guard`, writing nothing and taking no ID. The
+/// update, disable and delete guards are checked on the stored row before
+/// the gate, so they hold with the gate on or off. The empty-binding check
+/// of a create comes after the gate and the tenant check, so a gated create
+/// with the gate on gives `SecondApproverRequired` first: the test checks
+/// it with the gate off, and for a dormant create (never gated) in both. An
+/// enabled impersonation input is gated like any other create, then refused
+/// by the database.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_grant_guards_refuse_before_the_gate() {

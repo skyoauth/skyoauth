@@ -1199,9 +1199,12 @@ writes the versions of one keyset only (`keyset.rs:215-224`). Under
   expired and revoked operations stay, with their public plans, readable
   by auditors.
 - Not covered here, though the same machinery applies: binding and grant
-  writes and deletes (tasks:151-152; A37); and the parent keyset's create
+  writes and deletes (tasks:151-152; A37), and the parent keyset's create
   and re-enable, a widening keyset write under the ruling whose kinds this
-  proposal does not define; neither has a service write path yet. The
+  proposal does not define. The grant writes have a service write path since
+  S3b (`crate::admin::workload`): a widening grant write follows the egress
+  interim, `SecondApproverRequired` with the toggle on (single-actor mode
+  applies it), until a grant operation kind exists. The
   egress entry writer (`crate::admin::egress`), whose create, enabled or
   disabled, and enable are widening-class (IR-052, IR-152; tasks:148; a
   disabled create by analogy with Q3), takes request steps 3 and 4 and the
