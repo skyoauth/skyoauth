@@ -24,8 +24,10 @@ a contract are labelled **(pick)**.
 - `operator/` must not depend on `skyoauth-service`, and (lead) not on
   `tokio-rustls`. Shared formats are reimplemented and pinned by shared
   fixtures.
-- D1/D2 exit codes 0 to 6, and the rule that an outcome-unknown write exits 5
-  and is reconciled by reading, never by replaying blindly.
+- D1/D2 exit codes ([operator-cli-online.md](operator-cli-online.md), "Exit
+  codes"): 0 success, 1 refused, 2 usage, 3 I/O, 4 `verify-challenge` only,
+  5 the outcome of a write is unknown (reconcile by reading, never replay
+  blindly), 6 nothing was changed (the request was not sent).
 
 ## Scope
 
@@ -48,7 +50,7 @@ test acceptor.
 
 **TLS stack (pick): `rustls` 0.23 directly, synchronous.** The operator has no
 async runtime (its local transport is a blocking `std` socket with a
-watchdog thread). `rustls::ClientConnection` over a `std::net::TcpStream` in
+bounded wait). `rustls::ClientConnection` over a `std::net::TcpStream` in
 a `StreamOwned` needs no `tokio` and no `tokio-rustls`. The `ring` provider
 and TLS 1.2 and 1.3 only, as the service. `rustls` 0.23.46 and
 `rustls-pki-types` are already in the lock file, so the change is one new
@@ -68,8 +70,8 @@ not interpret it, the server compares it.
 **Client credential.** `--cert` (a PEM chain) and `--key`. S9a supports a
 PKCS#8 PEM private key **file** only, read once, zeroized after the
 `rustls` signing key is built, with a refusal on Unix when the file is
-readable by group or others (mode check), the same rule as the seed file in
-the offline commands. Any other source (PKCS#11, macOS Keychain, Windows CNG)
+readable by group or others (mode 0600 exactly, the effective user as owner), the same rule as the
+seed file in the offline commands. Any other source (PKCS#11, macOS Keychain, Windows CNG)
 is S9c, behind rustls's `ResolvesClientCert` and `SigningKey` seam, and an
 unavailable or unsupported one exits 1 with the platform named and **never**
 falls back to a file or exports the key (ADR-013 item 6).
@@ -91,16 +93,19 @@ configuration file): `--endpoint host:port`, `--ca`, `--cert`, `--key`,
 **Instance binding.** Every command first reads the instance security
 policy and compares its `instance_id` with `--instance-id` (required for a
 write) before it sends the write, so a request cannot reach the wrong
-installation through a reused hostname. A mismatch exits 3 and nothing is
+installation through a reused hostname. A mismatch is a refusal before anything is sent: exit 1, nothing
 written. `remote status` prints the `instance_id` for first use.
 
 **Writes and the unknown outcome.** Every write carries the expected
 `revision` the API requires (`If-Match` or the body field, as the route's
 contract says) so a replay cannot apply twice. After a write is sent, any
 failure to read the response exits 5 (outcome unknown, reconcile by reading
-the object), exactly as D2's `Failure::IoAfterCommit`. A refusal with a
-body maps to the existing codes (1 usage, 2 refused by the server, 3
-nothing changed, 4 unavailable). The server's error JSON is printed only as
+the object), as D2 does. A failure before the first byte of the request (resolve,
+connect, handshake, a refused certificate) exits 6, nothing changed. A
+refusal the server answers with its closed error set exits 1; a bad flag
+is exit 2; an unreadable key, certificate or CA file is exit 3 (D1's I/O).
+The mapping of each server error code to exit 1 or 6 follows D2's table
+when the routes exist. The server's error JSON is printed only as
 its stable `error` code and `request_id`, never as free text or any
 identifier it echoes (redaction below).
 
@@ -118,7 +123,7 @@ or body. The private key never reaches a log, an error or a `Debug`.
 - Mutual TLS required: a server that does not ask for a client certificate is
   refused by the client (**pick**: the client treats a handshake without a
   certificate request as failure for a credentialed command).
-- Wrong CA, wrong name, expired certificate, TLS 1.1 offer: all exit 4 with
+- Wrong CA, wrong name, expired certificate, TLS 1.1 offer: all exit 6 with
   no byte of the request sent (checked by the acceptor).
 - Key hygiene: a key file with mode 0644 is refused before any connection;
   the key bytes appear in no output, stderr, `Debug` or panic message
@@ -126,9 +131,9 @@ or body. The private key never reaches a log, an error or a `Debug`.
   zeroized (a unit test over the wrapper, as for the seed).
 - HTTP: every cap, a chunked response, a duplicate `Content-Length`, a
   response without one, a truncated body, a hung server (a deadline, as the
-  local transport's watchdog), a redirect.
+  local transport's bounded wait), a redirect.
 - The unknown-outcome path: close after the request, exit 5; close before it,
-  exit 4 with nothing sent.
+  exit 6 with nothing sent.
 - Per-platform: the `operator` job runs on ubuntu, macOS and Windows; the
   file-mode refusal is Unix only and Windows documents the ACL rule it
   checks instead (open question 3).
