@@ -20,17 +20,24 @@ cd ../..
 
 node scripts/demo/transcript.mjs check scripts/demo/sample/sample.transcript.jsonl
 node scripts/demo/transcript.mjs check-milestone scripts/demo/sample/m1a
-node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out scripts/demo/out
+node scripts/demo/render.mjs scripts/demo/sample/sample.transcript.jsonl --out "$(mktemp -d)" [--commit <sha>]
+node scripts/demo/render.mjs --milestone tests/demo/golden/<m>... --out <dir> [--commit <sha>]
 
-node --test scripts/demo/transcript.test.mjs scripts/demo/milestone.test.mjs scripts/demo/timing.test.mjs scripts/demo/vtt.test.mjs scripts/demo/workflows.test.mjs
+node --test scripts/demo/transcript.test.mjs scripts/demo/milestone.test.mjs scripts/demo/timing.test.mjs scripts/demo/vtt.test.mjs scripts/demo/render.test.mjs scripts/demo/workflows.test.mjs
 node --test scripts/demo/render.e2e.test.mjs   # needs Chromium and ffmpeg; fails without them
 ```
 
 `render.mjs` reads the transcript once and uses that snapshot for
 validation, playback, the captions, the copy and its checksum. It writes
 `<name>.mp4` (H.264, yuv420p, 1280x720, 30 fps, no audio,
-faststart), `<name>.vtt`, a byte copy `<name>.transcript.jsonl` and
-`SHA256SUMS`. A missing ffmpeg, ffprobe or browser is an error, never a skip.
+faststart), `<name>.vtt` and a byte copy `<name>.transcript.jsonl`, and adds
+their lines to `SHA256SUMS`. It never replaces a file: rendering the same
+transcript again into the same `--out` fails (use a fresh directory, or
+remove the old files and their `SHA256SUMS` lines). `<name>` is the file
+name without `.jsonl` and `.transcript`, and must be plain (letters, digits,
+`.`, `_` and `-`, not first `.` or `-`) and match no secret rule or value.
+A milestone render (`--milestone`, below) writes per milestone. A missing
+ffmpeg, ffprobe or browser is an error, never a skip.
 Both commands take `--secret-env NAME` and `--secret-file PATH`
 (repeatable): a record holding the value of that environment variable, or
 any string under a `seed`, `private_key`, `secret` or `password` key of that
@@ -277,8 +284,8 @@ the quiet end, the same measurement gave -17 to +15 ms (12 renders), and 35
 of 35 runs passed.
 
 Set `DEMO_KEEP_RAW=<dir>` to keep the raw recording of a failed
-render; a copy that fails is reported on stderr and never replaces the
-render's own error, and a render that failed before the browser wrote a
+render, in `<dir>/<name>/` (`<dir>/<m>/` for a milestone); a copy that
+fails is reported on stderr and never replaces the render's own error, and a render that failed before the browser wrote a
 recording reports that nothing was kept. `demo.yml` sets it and, when a step fails, uploads the
 recordings as `demo-raw-recordings-N` (3 days). `render.e2e.test.mjs` checks that frame 0 is the player
 (title bar and terminal), runs the cut on clips generated with ffmpeg
@@ -332,7 +339,8 @@ below):
 A `chapter` record, `{"step":0,"type":"chapter","text":"M1a-2: Recover the
 operator"}`, is a journey's title: one line of at most 80 code points, a
 journey id (`M1a-2`, matching `^M[1-5][ab]?-[1-9][0-9]*$`), a colon, a space
-and a title; no `allow` marker. Its text is transcript text: every rule
+and a title, not ending in a backslash (ffmpeg 6.1.1 would join the next
+line of the mp4's chapter metadata to it, below); no `allow` marker. Its text is transcript text: every rule
 above and the `--secret-env` and `--secret-file` values apply to it. In a
 single file (`check`) there is at most one, and only as the first record, at
 step 0. The sample transcript holds none.
@@ -515,17 +523,104 @@ Linux only.
 a joined stream: it opens with a chapter at step 0 and allows a chapter at
 a later step; `check` never uses it.
 
-Not built yet (section 6 of
-[the proposal](../../docs/proposals/demo-walkthroughs.md#6-chapters-and-one-video-per-milestone-design-not-built)):
-the milestone render (`render.mjs --milestone`, `--commit`, which writes the
-opening caption and the chapters VTT, and the mp4 chapters), staged
-publication with one merged `SHA256SUMS`, and the CI steps that run
-`check-milestone`. `render.mjs` renders single transcripts only: after the
-transcript check, its `refuseChapters` guard refuses a transcript that
-holds a `chapter` record, before any tool runs; it writes no chapters VTT
-and no opening. The sample milestone is invented but its id is `M1a`: it is
-never rendered into a published directory (once the milestone render
-exists, only its e2e test renders it).
+## Rendering a milestone
+
+`render.mjs --milestone <dir>... --out <dir> [--commit <sha>]` renders each
+milestone directory (built in chapters PR 3, section 6.11 of
+[the proposal](../../docs/proposals/demo-walkthroughs.md#6-chapters-and-one-video-per-milestone)).
+The CI steps that run it are not built yet (PR 4); the sample milestone is
+rendered only by `render.e2e.test.mjs`, into its own temporary directory,
+never into a published one (its id is `M1a`, but it is invented).
+
+- **The check.** Each directory is checked by `checkMilestone` with every
+  rule, the same `--secret-env` and `--secret-file` values, and the same
+  names in its messages (`argumentLabel`: `<argument N>` for a path that
+  matches a secret rule or value), before any tool runs. A failed check is
+  reported with `check-milestone`'s messages. That one read is what is
+  played and published: the joined stream it validated and the manifest
+  bytes it parsed.
+- **The outputs**, named from the lower case of the validated milestone id
+  `<m>`, never from a path: `<m>.mp4` (with one chapter per journey),
+  `<m>.vtt` (captions), `<m>.chapters.vtt` (chapters), `<m>.transcript.jsonl`
+  (the joined stream exactly, steps renumbered, no opening record) and
+  `<m>.milestone.json` (a byte copy of the manifest), and their lines in
+  `SHA256SUMS`. A single transcript writes no manifest; one with a chapter
+  record at its step 0 has that one chapter in its mp4 and writes
+  `<name>.chapters.vtt` too (a stream with a chapter always has a chapters
+  VTT), one with no chapter writes none.
+- **The opening caption.** `--commit` takes 7 to 12 lower-case hex digits
+  (anything else is a usage error, exit 2, and the value is not printed).
+  The video then opens with `<milestone id> at commit <sha>` for
+  `OPENING_MS` (3000 ms) before step 0, or, for a single transcript, the
+  fixed `Demo walk-through at commit <sha>` (never a path). It shifts no
+  step, has the `opening` captions cue and is in no published transcript:
+  it is generated at render time. It is checked as played, with every rule
+  and the secret values: alone (a 10-digit all-numeric commit is a Unix
+  time and is refused) and in a pair window with the stream's first record,
+  as a two-record transcript (the first record as a note at step 1, its
+  allow marker kept), so a value split over the commit and step 0 is
+  refused (`the opening caption (--commit): hex run of 96 or more digits
+  (signature-sized) across the records on the opening caption - step 0
+  (texts joined)`).
+- **The mp4 chapters.** An ffmpeg `FFMETADATA1` file of one `[CHAPTER]` per
+  chapter cue (`TIMEBASE=1/1000`, `START`, `END`, `title`, with `\`, `=`, `;`
+  and `#` escaped by a backslash, and no global tag) is a second input,
+  with `-map_metadata 1 -map_metadata:s -1 -map_chapters 1` in place of
+  `-map_metadata -1` (`:s -1` drops the recording's stream metadata, such
+  as a stream title or handler name, which `-map_metadata 1` alone let
+  through to the mp4's track). The cut is an output `-ss`, and ffmpeg moves
+  the chapters it copies by the output's start: without a correction every
+  chapter came out early by the cut (0.840 s on a test clip). The metadata
+  input therefore carries `-itsoffset <cut>`, and the chapters keep the
+  timeline's times. The mp4 has one video stream and one data stream (the
+  chapter text track), no audio, the container's brand tags and the
+  muxer's own stream tags only. Two encodes with the bitexact flags were
+  byte-identical, and the frame at the cut is unchanged by the second input.
+  **Checked with ffmpeg 6.1.1 only**: another version (the CI runner's, say)
+  may shift chapters or read the metadata file differently, so every render
+  checks its result: after the encode, ffprobe's chapters must equal
+  `timing.chapterCues` of the played stream (as many, each start and end to
+  the millisecond, each title), or the render fails and publishes nothing
+  (the e2e test also compares them with the chapters VTT, titles holding
+  each of `\ = ; #`). A title cannot end in a backslash: ffmpeg 6.1.1's
+  metadata reader joins the next line to a line that ends in one, even an
+  escaped one, and the render exited 0 with the first title lost; the
+  checker refuses such a chapter and `escapeFfmetadata` refuses it too.
+- **Staged publication.** For each render: a pre-check of its output names
+  only (none may exist in `--out`, a dangling link included) and of
+  `SHA256SUMS`, which must parse strictly (`<64 lower-case hex>  <name>`
+  lines, a plain name, sorted by name, none twice, a final line feed; at
+  most 1 MiB; a link or a directory is refused) and list none of them; other
+  files are not looked at. The render goes into a fresh `.staging-XXXXXX`
+  directory inside `--out`; each file is then linked in (never replacing
+  one: a name that appeared since the pre-check fails) and its staged copy
+  unlinked, and `SHA256SUMS`, read again strictly, is rewritten as its old
+  lines plus the new ones, sorted, through a temporary file in the staging
+  directory and a rename. On any failure the files already linked in are
+  removed, `SHA256SUMS` is left as it was and the staging directory is
+  deleted, so a failed render leaves nothing that could make a later
+  pre-check fail. `SHA256SUMS` has one writer at a time: two renders into
+  one `--out` at once are not supported (the later rename would drop the
+  other's lines).
+- **Signals are not handled.** A render killed by a signal (Ctrl-C, a
+  cancelled CI job) leaves its `<out>/.staging-XXXXXX` directory and its raw
+  recording directory (`$TMPDIR/skyoauth-demo-raw-XXXXXX`) behind, and, if
+  it was killed while publishing, the files already linked in without their
+  `SHA256SUMS` lines (remove them before rendering again). A leftover
+  staging directory is ignored: the pre-check looks only at the render's
+  own output names and `SHA256SUMS`, and `demo.yml`'s upload globs
+  (`*.mp4`, `*.vtt`, `*.transcript.jsonl`, `SHA256SUMS` directly in the
+  output directory) do not reach into it.
+- **Failures.** With several directories every one is rendered, a failed
+  one does not stop the next, and the run ends with exit 1 and
+  `render: N of M milestone(s) failed: <dir>, ...`.
+- **Deadlines.** The playback's `page.evaluate` is raced against the
+  timeline's length plus 60 s (`PLAYBACK_SLACK_MS`); at the deadline the
+  render fails with `the playback did not finish within ...` and the browser
+  is closed. Every ffmpeg and ffprobe call is killed with SIGKILL after
+  `TOOL_TIMEOUT_MS` (120 s), or for a call on the recording (the duration
+  probe, blackdetect, the frame checks, the encode) 120 s plus four times
+  the timeline's length.
 
 ## Never committed
 

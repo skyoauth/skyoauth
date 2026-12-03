@@ -31,8 +31,8 @@
   body.playing #screen { visibility: visible; }
   /* Repainted every frame of the black lead-in but its last
      LEAD_IN_QUIET_MS, in two shades the renderer's blackdetect counts as
-     black, so the recording receives black frames however late it starts.
-     Hidden once playback starts. */
+     black, so the recording receives black frames however late within
+     the lead-in it starts. Hidden once playback starts. */
   #tick { position: absolute; left: 0; top: 0; width: 4px; height: 4px; }
   #tick.a { background: #000000; }
   #tick.b { background: #030303; }
