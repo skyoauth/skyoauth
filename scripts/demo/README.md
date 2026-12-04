@@ -85,24 +85,39 @@ holds a configured value the same way (`test-key file #N`, `property #N`,
 
 The mirror also refuses pieces of a registered value that this checker
 does not look for (its own forms, in `Secrets::add` of
-`tests/demo/redaction.rs`; this checker is unchanged). For an even-length
-hex value of at most 256 digits (a recovery seed, an operator key's seed,
-a signature) it registers every window of 32 hex digits, in either case,
-and every window of 22 characters of the value's base64 and base64url, so
-that a signature printed as two labelled halves or as four quarters on
-four lines, or a seed printed as two labelled halves, is refused; and for
-every value, its bytes in decimal as Rust's `Debug` prints a byte array
-(`[81, 81, ...]`), with and without the brackets. A message names the
-value's label, or `<secret N>` when the label holds a piece, never the
-piece. Not cut into windows: a value that is not hex (a token, a password,
-a PEM key: its windows would hold text that is no secret, a JWT's header,
-the ASN.1 header every key of one type shares, the public key an EC
-private key holds and its certificate shows), a longer hex value, and the
-machine-specific values. Still not found, by the mirror either: a piece
-shorter than a window (a quarter of a 32-byte seed is 16 digits); a value
-split by more than line breaks and fixed-size windows can catch; a value in
-another encoding (decimal one byte per line as `{:#?}` prints it, octal,
-base32, escaped bytes).
+`tests/demo/redaction.rs`, for a journey's values and the committed test
+keys; this checker is unchanged). For an even-length hex value of at most
+256 digits (a recovery seed, an operator key's seed, a signature) it
+registers every window of 32 hex digits, in either case, and every window
+of 21 characters of the base64 and base64url of the value's bytes from
+offset 0, 1 and 2, so that a signature printed as two labelled halves or
+as four quarters on four lines, or a seed printed as two labelled halves,
+is refused, whether a piece is cut from the whole value's encoding or
+encoded alone (a piece of 16 bytes or more encoded alone shares its first
+21 characters with the encoding from its offset modulo 3). For each such
+value it also registers its bytes in decimal as Rust's `Debug` prints a
+byte array (`[81, 81, ...]`), with and without the brackets, and, for a
+value of 16 to 128 bytes, every run of 16 of its bytes without brackets
+(half a seed printed as `{:?}` of its slice). A message names the value's
+label, or `<secret N>` when the label holds a piece, never the piece. Not
+cut into windows: a value that is not hex (a token, a password, a PEM key:
+its windows would hold text that is no secret, a JWT's header, the ASN.1
+header every key of one type shares, the public key an EC private key
+holds and its certificate shows) and a longer hex value. A hex value that
+embeds public data (the hex of a seed followed by its public key) is cut
+all the same, so its public part is refused too, which is why a PEM key is
+not cut; no journey registers such a value. The machine-specific values
+(the database URL's parts, the directories, the host name) get no
+fragment forms at all, neither windows nor decimal lists. Still not found,
+by the mirror either: a piece shorter than a window (a quarter of a
+32-byte seed is 16 hex digits, 11 base64 characters, 8 bytes in decimal;
+fewer than 16 bytes encoded alone or in decimal); a 16-byte run in decimal
+of a value of more than 128 bytes; a PEM value's DER bytes in decimal (its
+decimal form is its text bytes); a hex value's text bytes in decimal (its
+decimal form is the bytes it encodes, not its digits); a value split by
+more than line breaks and fixed-size windows can catch; a value in another
+encoding (decimal one byte per line as `{:#?}` prints it, octal, base32,
+escaped bytes).
 
 ```bash
 cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
@@ -296,8 +311,8 @@ Rust runner has no marker): two 43-character base64url keys on adjacent
 indented lines (joined, they read as one 86-character run), and a
 capitalised word at the end of a line followed by an indented 88-digit hex
 value (the word and the digits make a base64url run). (The Rust mirror also finds pieces of 32
-hex digits or 22 base64 characters of a registered hex value, and its bytes
-in decimal, in a journey's transcript; see "Journeys and golden
+hex digits or 21 base64 characters of a registered hex value, and its bytes
+or 16 of them in decimal, in a journey's transcript; see "Journeys and golden
 transcripts".) A review still reads every golden
 transcript.
 

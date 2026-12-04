@@ -74,16 +74,23 @@
 //!
 //! - for an even-length hex value of at most 256 digits (a recovery seed,
 //!   an operator key's seed, a signature), every window of 32 hex digits
-//!   (128 bits) in either case, and every window of 22 characters (132
-//!   bits) of its bytes in base64 (padded; the unpadded form's windows are
-//!   among them) and base64url: a half or a quarter of a signature, or a
-//!   half of a seed, printed with a label or prose between the pieces
-//!   (`seed_hi: ...` and `seed_lo: ...`, `part 2 of 4: ...`). A value
-//!   shorter than a window has none (no value of 8 to 31 characters);
-//! - for every value, its bytes (those it encodes when it is hex, else its
-//!   own) in decimal as Rust's `Debug` prints a byte array, a byte slice or
-//!   a `Vec<u8>` (`[81, 81, ...]`), and that list without its brackets (in
-//!   prose, or at the start of a longer array).
+//!   (128 bits) in either case, and every window of 21 characters (126
+//!   bits) of its bytes from offset 0, 1 and 2 in base64 (padded; the
+//!   unpadded form's windows are among them) and base64url: a half or a
+//!   quarter of a signature, or a half of a seed, printed with a label or
+//!   prose between the pieces (`seed_hi: ...` and `seed_lo: ...`, `part 2
+//!   of 4: ...`), as a piece of the whole value's encoding or encoded alone
+//!   (base64 aligns every three bytes: a piece of 16 bytes or more encoded
+//!   alone shares its first 21 characters with the encoding from its offset
+//!   modulo 3). A value shorter than a window has none (no value of 8 to 31
+//!   characters);
+//! - for every such value, its bytes (those it encodes when it is hex,
+//!   else its own) in decimal as Rust's `Debug` prints a byte array, a byte
+//!   slice or a `Vec<u8>` (`[81, 81, ...]`), and that list without its
+//!   brackets (in prose, or at the start of a longer array); and, for a
+//!   value of 16 to 128 bytes, every run of 16 of them as a list without
+//!   brackets (half a seed printed as `{:?}` of its slice: 17 runs for a
+//!   32-byte seed, 113 for 128 bytes).
 //!
 //! A piece is labelled like its value: a message names the value's label,
 //! or `<secret N>` when the label holds a piece, never the piece. Not cut
@@ -91,13 +98,24 @@
 //! PEM block: its windows would hold text that is no secret, such as the
 //! header of a JWT, the ASN.1 header every key of one type shares, or the
 //! public key an EC private key holds and its certificate shows); a hex
-//! value of more than 256 digits; and the machine-specific values below
-//! (refused to keep a transcript independent of the machine, not as
-//! secrets; the two-run and golden comparisons catch them anyway). Still
-//! not found: a piece shorter than a window (a quarter of a 32-byte seed, 16
-//! digits; 21 base64 characters or fewer); a value split by more than line
-//! breaks and fixed-size windows can catch; a value in another encoding
-//! (decimal one byte per line as `{:#?}` prints it, or without the
+//! value of more than 256 digits. A hex value that embeds public data (the
+//! hex of a seed followed by its public key) is cut into windows all the
+//! same, so its public part is refused too, which is why a PEM key is not
+//! cut; no journey registers such a value. The machine-specific values below
+//! ([`Secrets::for_database`]) get no fragment forms at all, neither
+//! windows nor decimal lists (they are refused to keep a transcript
+//! independent of the machine, not as secrets; the two-run and golden
+//! comparisons catch them anyway). Still not found: a piece shorter than a
+//! window (a quarter of a 32-byte seed: 16 hex digits, 11 base64
+//! characters, 8 bytes in decimal; 31 hex digits or 20 base64 characters
+//! of the whole encoding; fewer than 16 bytes encoded alone or in
+//! decimal); a 16-byte run in decimal of a value of more than 128 bytes (a
+//! PEM key of more than 128 characters is found in decimal only whole); a
+//! PEM value's DER bytes in decimal (its decimal form is its text bytes);
+//! a hex value's text bytes in decimal (its decimal form is the bytes it
+//! encodes, not the ASCII codes of its digits); a value split by more than
+//! line breaks and fixed-size windows can catch; a value in another
+//! encoding (decimal one byte per line as `{:#?}` prints it, or without the
 //! comma-space separator, octal, `b"..."` escapes, base32); the pieces of a
 //! value that is not hex.
 //!
@@ -302,7 +320,8 @@ impl Secrets {
     }
 
     /// A machine-specific `value`: checked only when it has at least
-    /// [`MIN_SECRET_LENGTH`] characters (the module docs).
+    /// [`MIN_SECRET_LENGTH`] characters, as given, with no variants and no
+    /// fragment forms (the module docs).
     fn add_machine(&mut self, label: &str, value: &str) {
         if value.len() >= MIN_SECRET_LENGTH {
             self.entries
@@ -1312,12 +1331,19 @@ fn variants(value: &str) -> Vec<String> {
 const HEX_WINDOW: usize = 32;
 
 /// The length of the base64 and base64url windows of [`fragment_forms`]:
-/// 22 characters, 132 bits.
-const BASE64_WINDOW: usize = 22;
+/// 21 characters, 126 bits, the characters a 16-byte piece encoded alone
+/// shares with the encoding of the value's bytes from the piece's offset
+/// modulo 3 (its 22nd character also holds the next byte's bits, or none).
+const BASE64_WINDOW: usize = 21;
+
+/// The length of the decimal runs of [`fragment_forms`]: 16 bytes, a
+/// quarter of an Ed25519 signature or half a seed.
+const DECIMAL_RUN: usize = 16;
 
 /// The longest hex value [`fragment_forms`] takes windows of: 256 digits
 /// (128 bytes, twice an Ed25519 signature), so that a value has a bounded
-/// number of forms. A longer value is no seed or signature.
+/// number of forms. A longer value is no seed or signature. A value of more
+/// than half as many bytes has no decimal runs either.
 const MAX_WINDOWED_HEX: usize = 256;
 
 /// The forms [`Secrets::add`] registers on top of the checker's
@@ -1326,15 +1352,21 @@ const MAX_WINDOWED_HEX: usize = 256;
 /// - the value's bytes (those it encodes when it is an even-length hex
 ///   value, else its own) in decimal as Rust's `Debug` prints a byte array,
 ///   a byte slice or a `Vec<u8>` (`[81, 81, ...]`), and that list without
-///   its brackets (in prose, or as the start of a longer array);
+///   its brackets (in prose, or as the start of a longer array); and, when
+///   there are [`DECIMAL_RUN`] to `MAX_WINDOWED_HEX / 2` bytes, every run of
+///   [`DECIMAL_RUN`] of them as a list without brackets (half a seed printed
+///   as `{:?}` of its slice);
 /// - for an even-length hex value of at most [`MAX_WINDOWED_HEX`] digits,
 ///   every window of [`HEX_WINDOW`] digits of it in either case, and every
-///   window of [`BASE64_WINDOW`] characters of its bytes in base64 (padded;
-///   the windows of the unpadded form are among them) and base64url: a half
-///   or a quarter of a signature, or a half of a seed, printed on its own.
-///   A value shorter than a window has none (no hex value of 8 to 31
-///   characters has a window), and one of exactly a window's length has
-///   itself, already a form.
+///   window of [`BASE64_WINDOW`] characters of its bytes from offset 0, 1
+///   and 2 in base64 (padded; the windows of the unpadded form are among
+///   them) and base64url: a half or a quarter of a signature, or a half of
+///   a seed, printed on its own, as a piece of the whole value's encoding
+///   or encoded alone (a piece from offset `k` encoded alone shares its
+///   first [`BASE64_WINDOW`] characters, for 16 bytes, with the encoding
+///   from offset `k % 3`). A value shorter than a window has none (no hex
+///   value of 8 to 31 characters has a window), and one of exactly a hex
+///   window's length has itself, already a form.
 ///
 /// A value that is not hex (a token, a password, a path, a PEM block) has
 /// no windows: its windows would be text a transcript may hold (the header
@@ -1347,22 +1379,28 @@ fn fragment_forms(value: &str) -> Vec<String> {
     } else {
         value.as_bytes().to_vec()
     };
-    let list = bytes
+    let decimals: Vec<String> = bytes
         .iter()
         .map(|&b| super::runner::decimal(u64::from(b)))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect();
+    let list = decimals.join(", ");
     let mut forms = vec![format!("[{list}]")];
     if list.len() >= MIN_SECRET_LENGTH {
         forms.push(list);
     }
+    if bytes.len() <= MAX_WINDOWED_HEX / 2 {
+        forms.extend(decimals.windows(DECIMAL_RUN).map(|run| run.join(", ")));
+    }
     if hex && value.len() <= MAX_WINDOWED_HEX {
-        for (text, size) in [
+        let mut texts = vec![
             (value.to_ascii_lowercase(), HEX_WINDOW),
             (value.to_ascii_uppercase(), HEX_WINDOW),
-            (base64(&bytes, STANDARD, true), BASE64_WINDOW),
-            (base64(&bytes, URL_SAFE, false), BASE64_WINDOW),
-        ] {
+        ];
+        for offset in 0..bytes.len().min(3) {
+            texts.push((base64(&bytes[offset..], STANDARD, true), BASE64_WINDOW));
+            texts.push((base64(&bytes[offset..], URL_SAFE, false), BASE64_WINDOW));
+        }
+        for (text, size) in texts {
             forms.extend(
                 text.as_bytes()
                     .windows(size)
@@ -2182,8 +2220,9 @@ fn a_value_printed_in_four_quarters_is_refused() {
 /// Leak 3: a value's bytes printed in decimal as Rust's `Debug` prints a
 /// byte array or a `Vec<u8>` (`[81, 81, ...]`), or that list without its
 /// brackets in prose, are refused as its label: a committed seed, an
-/// operator key's seed of one repeated byte, a signature, and a value that
-/// is not hex (its UTF-8 bytes).
+/// operator key's seed of one repeated byte, a signature, and values that
+/// are not hex (their UTF-8 bytes), one of fewer than 16 bytes, which has
+/// no 16-byte run.
 #[test]
 fn a_value_printed_as_decimal_bytes_is_refused() {
     let mut secrets = journey_secrets();
@@ -2191,6 +2230,8 @@ fn a_value_printed_as_decimal_bytes_is_refused() {
     secrets.add("an operator key's seed", &operator);
     let token = "golden-s3cr3t-0001-token";
     secrets.add("a test secret", token);
+    let short = "pw-s3cr3t-12";
+    secrets.add("a short secret", short);
     let (sig, seed) = (sample_signature(), recovery_seed());
     let listed = |bytes: &[u8]| format!("{bytes:?}");
     let bare = |bytes: &[u8]| {
@@ -2198,7 +2239,7 @@ fn a_value_printed_as_decimal_bytes_is_refused() {
         list[1..list.len() - 1].to_owned()
     };
     let seed_bytes: [u8; 32] = unhex(&seed).try_into().unwrap();
-    let cases: [(&str, &str, String); 6] = [
+    let cases: [(&str, &str, String); 8] = [
         (RECOVERY_SEED, &seed, format!("seed: {seed_bytes:?}")),
         (
             "an operator key's seed",
@@ -2228,6 +2269,16 @@ fn a_value_printed_as_decimal_bytes_is_refused() {
             token,
             format!("body: {:?}", token.as_bytes().to_vec()),
         ),
+        (
+            "a short secret",
+            short,
+            format!("password: {:?}", short.as_bytes()),
+        ),
+        (
+            "a short secret",
+            short,
+            format!("password bytes {} in decimal", bare(short.as_bytes())),
+        ),
     ];
     let mut wrong = Vec::new();
     for (case, (label, value, text)) in cases.iter().enumerate() {
@@ -2235,6 +2286,216 @@ fn a_value_printed_as_decimal_bytes_is_refused() {
             wrong.push(format!("case {case}: {why}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each `(label, value, texts)` case that [`fragment_refusal`] does not
+/// refuse as it should, with the reason.
+#[cfg(test)]
+fn unrefused(secrets: &Secrets, cases: &[(&str, &str, Vec<String>)]) -> Vec<String> {
+    cases
+        .iter()
+        .enumerate()
+        .filter_map(|(case, (label, value, texts))| {
+            fragment_refusal(texts, secrets, label, value).map(|why| format!("case {case}: {why}"))
+        })
+        .collect()
+}
+
+/// Item 1 of the review of the windows: a piece of a value's bytes encoded
+/// alone in base64 (padded and not) or base64url is refused although its
+/// text is mostly no piece of the whole value's encoding (base64 aligns
+/// every three bytes, and the piece's last characters differ): a 16-byte
+/// half of a seed, the 32-byte second half of a signature and each 16-byte
+/// quarter of a signature (the first and the last are also pieces of the
+/// whole encoding), each in its own record.
+#[test]
+fn a_piece_encoded_alone_is_refused() {
+    let secrets = journey_secrets();
+    let (sig, seed) = (sample_signature(), recovery_seed());
+    let (sig_bytes, seed_bytes) = (unhex(&sig), unhex(&seed));
+    let pieces: [(&str, &str, &[u8]); 7] = [
+        (RECOVERY_SEED, &seed, &seed_bytes[..16]),
+        (RECOVERY_SEED, &seed, &seed_bytes[16..]),
+        ("the signature", &sig, &sig_bytes[32..]),
+        ("the signature", &sig, &sig_bytes[..16]),
+        ("the signature", &sig, &sig_bytes[16..32]),
+        ("the signature", &sig, &sig_bytes[32..48]),
+        ("the signature", &sig, &sig_bytes[48..]),
+    ];
+    let mut cases = Vec::new();
+    for (label, value, piece) in pieces {
+        let padded = base64(piece, STANDARD, true);
+        for text in [
+            padded.clone(),
+            padded.trim_end_matches('=').to_owned(),
+            base64(piece, URL_SAFE, false),
+        ] {
+            cases.push((label, value, vec![format!("a piece: {text}")]));
+        }
+    }
+    let wrong = unrefused(&secrets, &cases);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A 64-byte value whose base64url has a `-` or `_` in every 21 characters
+/// at any offset and of any piece encoded alone (two `0xff` bytes in every
+/// eight: sixteen one bits hold a whole six-bit character), so that its
+/// base64url pieces are no base64 text.
+#[cfg(test)]
+fn url_heavy_value() -> String {
+    let bytes: Vec<u8> = (0u8..64)
+        .map(|i| {
+            if i % 8 < 2 {
+                0xff
+            } else {
+                i.wrapping_mul(29).wrapping_add(5)
+            }
+        })
+        .collect();
+    hex_lower(&bytes)
+}
+
+/// The base64url windows are needed: a value's base64url pieces that hold
+/// a `-` or `_` in every window (no base64 window can match them), from
+/// the whole encoding and encoded alone, are refused.
+#[test]
+fn a_base64url_piece_with_url_characters_is_refused() {
+    let mut secrets = journey_secrets();
+    let value = url_heavy_value();
+    secrets.add("a url-heavy value", &value);
+    let bytes = unhex(&value);
+    let url = base64(&bytes, URL_SAFE, false);
+    let texts = [
+        url[..21].to_owned(),
+        url[30..52].to_owned(),
+        url[url.len() - 23..].to_owned(),
+        base64(&bytes[16..32], URL_SAFE, false),
+        base64(&bytes[33..49], URL_SAFE, false),
+        base64(&bytes[32..], URL_SAFE, false),
+    ];
+    let mut cases = Vec::new();
+    for text in texts {
+        let chars: Vec<char> = text.chars().collect();
+        assert!(
+            chars
+                .windows(21)
+                .all(|w| w.contains(&'-') || w.contains(&'_')),
+            "{text}"
+        );
+        cases.push((
+            "a url-heavy value",
+            value.as_str(),
+            vec![format!("piece: {text}")],
+        ));
+    }
+    let wrong = unrefused(&secrets, &cases);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A hex value registered in upper case is refused in lower-case and
+/// upper-case 32-digit pieces: the windows are taken of both cases.
+#[test]
+fn an_upper_case_hex_value_is_refused_in_either_case_pieces() {
+    let mut secrets = journey_secrets();
+    let value = url_heavy_value().to_ascii_uppercase();
+    secrets.add("an upper-case value", &value);
+    let lower = value.to_ascii_lowercase();
+    let cases: Vec<(&str, &str, Vec<String>)> = [
+        &lower[..32],
+        &lower[40..72],
+        &lower[96..],
+        &value[..32],
+        &value[96..],
+    ]
+    .into_iter()
+    .map(|piece| {
+        (
+            "an upper-case value",
+            value.as_str(),
+            vec![format!("piece: {piece}")],
+        )
+    })
+    .collect();
+    let wrong = unrefused(&secrets, &cases);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Item 3: each piece is checked alone, from the start, the middle and the
+/// end of a seed and a signature, in hex of either case, base64 and
+/// base64url: one character shorter than a window passes, a window and
+/// one character more are refused as the value's label.
+#[test]
+fn each_piece_at_a_window_length_is_refused_alone() {
+    let secrets = journey_secrets();
+    let (sig, seed) = (sample_signature(), recovery_seed());
+    let mut refused = Vec::new();
+    let mut wrong = Vec::new();
+    for (label, value) in [(RECOVERY_SEED, &seed), ("the signature", &sig)] {
+        let bytes = unhex(value);
+        for (text, window) in [
+            (value.to_ascii_lowercase(), 32),
+            (value.to_ascii_uppercase(), 32),
+            (base64(&bytes, STANDARD, true), 21),
+            (base64(&bytes, URL_SAFE, false), 21),
+        ] {
+            for len in [window - 1, window, window + 1] {
+                for start in [0, (text.len() - len) / 2, text.len() - len] {
+                    let piece = format!("a piece: {}", &text[start..start + len]);
+                    if len < window {
+                        let found = check(&after_a_chapter(&[&piece]), &[], &secrets);
+                        if !found.is_empty() {
+                            wrong.push(format!("{piece}: {found:?}"));
+                        }
+                    } else {
+                        refused.push((label, value.as_str(), vec![piece]));
+                    }
+                }
+            }
+        }
+    }
+    wrong.extend(unrefused(&secrets, &refused));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Item 2: half a value's bytes in decimal (`{:?}` of a 16-byte half of a
+/// seed or a 32-byte half of a signature), in one record, both halves in
+/// separate records and labelled halves in one record, are refused: every
+/// run of 16 bytes is a form.
+#[test]
+fn a_value_printed_in_decimal_halves_is_refused() {
+    let secrets = journey_secrets();
+    let (sig, seed) = (sample_signature(), recovery_seed());
+    let (sig_bytes, seed_bytes) = (unhex(&sig), unhex(&seed));
+    let (lo, hi) = (&seed_bytes[..16], &seed_bytes[16..]);
+    let cases: Vec<(&str, &str, Vec<String>)> = vec![
+        (RECOVERY_SEED, &seed, vec![format!("seed[..16]: {lo:?}")]),
+        (RECOVERY_SEED, &seed, vec![format!("seed[16..]: {hi:?}")]),
+        (
+            RECOVERY_SEED,
+            &seed,
+            vec![format!("{lo:?}"), format!("{hi:?}")],
+        ),
+        (
+            RECOVERY_SEED,
+            &seed,
+            vec![format!("seed_hi: {lo:?}\nseed_lo: {hi:?}")],
+        ),
+        (
+            "the signature",
+            &sig,
+            vec![
+                format!("first half: {:?}", &sig_bytes[..32]),
+                format!("second half: {:?}", &sig_bytes[32..]),
+            ],
+        ),
+        (
+            "the signature",
+            &sig,
+            vec![format!("a quarter: {:?}", &sig_bytes[40..56])],
+        ),
+    ];
+    let wrong = unrefused(&secrets, &cases);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -2253,35 +2514,42 @@ fn labelled_pieces(text: &str, size: usize) -> String {
 
 /// The negatives of the fragment forms, with every committed test key, a
 /// signature and an operator key's seed registered: a value printed in
-/// labelled pieces one character shorter than a window (31 hex digits, 21
+/// labelled pieces one character shorter than a window (31 hex digits, 20
+/// base64 or base64url characters), 15 bytes of a value encoded alone (20
 /// base64 or base64url characters), a 32-digit hex string and a
-/// 22-character base64 string of another value, and decimal lists that are
-/// not a registered value's (one byte changed, the first 31 bytes) pass.
+/// 21-character base64url string of another value, and decimal lists that
+/// hold no 16-byte run of a registered value (a byte in every 16 changed,
+/// 15 bytes at the start or in the middle) pass.
 #[test]
 fn pieces_shorter_than_a_window_and_other_values_pass() {
     let mut secrets = journey_secrets();
     let operator = [0x51u8; 32];
     secrets.add("an operator key's seed", &hex_lower(&operator));
     let (sig, seed) = (sample_signature(), recovery_seed());
-    let seed_bytes = unhex(&seed);
+    let (sig_bytes, seed_bytes) = (unhex(&sig), unhex(&seed));
     let other: Vec<u8> = (0u8..64)
         .map(|i| i.wrapping_mul(53).wrapping_add(7))
         .collect();
     let mut changed = seed_bytes.clone();
-    changed[31] = changed[31].wrapping_add(1);
     let mut operator_changed = operator.to_vec();
-    operator_changed[31] = 0x52;
+    for i in [15, 30] {
+        changed[i] = changed[i].wrapping_add(1);
+        operator_changed[i] = 0x52;
+    }
     let cases = [
         labelled_pieces(&sig, 31),
         labelled_pieces(&seed.to_ascii_uppercase(), 31),
-        labelled_pieces(&base64(&seed_bytes, STANDARD, true), 21),
-        labelled_pieces(&base64(&unhex(&sig), URL_SAFE, false), 21),
+        labelled_pieces(&base64(&seed_bytes, STANDARD, true), 20),
+        labelled_pieces(&base64(&sig_bytes, URL_SAFE, false), 20),
+        format!("15 bytes: {}", base64(&seed_bytes[1..16], STANDARD, true)),
+        format!("15 bytes: {}", base64(&sig_bytes[17..32], URL_SAFE, false)),
         format!("another value: {}", &hex_lower(&other)[..32]),
-        format!("another value: {}", &base64(&other, URL_SAFE, false)[..22]),
+        format!("another value: {}", &base64(&other, URL_SAFE, false)[..21]),
         format!("seed: {changed:?}"),
         format!("seed: {operator_changed:?}"),
-        format!("the first bytes: {:?}", &seed_bytes[..31]),
-        format!("the first bytes: {:?}", &operator[..31]),
+        format!("the first bytes: {:?}", &seed_bytes[..15]),
+        format!("the first bytes: {:?}", &operator[..15]),
+        format!("some bytes: {:?}", &sig_bytes[20..35]),
     ];
     let mut wrong = Vec::new();
     for (case, text) in cases.iter().enumerate() {
@@ -2358,7 +2626,8 @@ fn a_label_or_file_name_holding_a_fragment_is_never_printed() {
 
 /// A machine-specific value gets no fragment forms (the module docs): a
 /// host name of 64 hex digits (a container's ID) is refused whole, and its
-/// 32-digit half and its bytes in decimal pass.
+/// 32-digit half, its bytes in decimal, 16 of its bytes in decimal and 16
+/// of them encoded alone in base64url pass.
 #[test]
 fn a_machine_value_has_no_fragment_forms() {
     let host = sample_signature()[..64].to_owned();
@@ -2373,6 +2642,11 @@ fn a_machine_value_has_no_fragment_forms() {
         ),
         (format!("on {}", &host[..32]), vec![]),
         (format!("on {:?}", unhex(&host)), vec![]),
+        (format!("on {:?}", &unhex(&host)[..16]), vec![]),
+        (
+            format!("on {}", base64(&unhex(&host)[1..17], URL_SAFE, false)),
+            vec![],
+        ),
     ] {
         let found = check(&after_a_chapter(&[&text]), &[], &secrets);
         if found != expected {
@@ -2391,19 +2665,49 @@ fn is_decimal_list(form: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b", []".contains(&b))
 }
 
+/// The decimal lists a value of `bytes` should get, built with `Debug`:
+/// the bytes with and without brackets, and every run of 16 of them
+/// without brackets when there are at most 128.
+#[cfg(test)]
+fn expected_lists(bytes: &[u8]) -> BTreeSet<String> {
+    let bare = |b: &[u8]| {
+        let list = format!("{b:?}");
+        list[1..list.len() - 1].to_owned()
+    };
+    let mut lists = BTreeSet::from([format!("{bytes:?}"), bare(bytes)]);
+    if bytes.len() <= 128 {
+        lists.extend(bytes.windows(16).map(bare));
+    }
+    lists
+}
+
 /// The number of forms of a value is bounded: a hex value or another value
-/// of 8 to 320 characters gets its two decimal lists and, only when it is
-/// an even-length hex value of 32 to 256 characters, windows, at most 800
-/// forms in all; a value of 8 to 31 characters gets no window. The
-/// committed test keys' values stay under the same bound.
+/// of 8 to 320 characters gets its decimal lists (two, and its 16-byte runs
+/// when it has 17 to 128 bytes) and, only when it is an even-length hex
+/// value of 32 to 256 characters, windows, at most [`BOUND`] forms in all;
+/// a value of 8 to 31 characters gets no window. The committed test keys'
+/// values stay under the same bound.
+/// The most forms a value may have: a 256-digit hex value has 1259 here
+/// (225 hex windows in each case, 452 base64 and 449 base64url windows,
+/// those that hold no `+`, `/`, `-` or `_` counted once, 113 decimal runs,
+/// two lists and the checker's forms); with no window shared it would have
+/// about 1470. The largest committed test key has 182.
+#[cfg(test)]
+const BOUND: usize = 1500;
+
 #[test]
 fn the_fragment_forms_of_a_value_are_bounded() {
-    const BOUND: usize = 800;
     let mut wrong = Vec::new();
     for len in MIN_SECRET_LENGTH..=320 {
-        let hex: String = (0..len)
-            .map(|i| char::from(b"0123456789abcdef"[(i * 7 + 3) % 16]))
+        let bytes: Vec<u8> = (0..len.div_ceil(2))
+            .map(|i| {
+                u8::try_from(i % 256)
+                    .unwrap()
+                    .wrapping_mul(37)
+                    .wrapping_add(11)
+            })
             .collect();
+        let hex = hex_lower(&bytes)[..len].to_owned();
         let text: String = (0..len)
             .map(|i| char::from(b'g' + u8::try_from(i % 20).unwrap()))
             .collect();
@@ -2416,12 +2720,38 @@ fn the_fragment_forms_of_a_value_are_bounded() {
             let lists = extra.iter().filter(|f| is_decimal_list(f)).count();
             let windows = extra.len() - lists;
             let should_window = is_hex && (32..=256).contains(&len);
-            if lists != 2 || forms.len() > BOUND || (windows > 0) != should_window {
+            let decoded = if is_hex {
+                unhex(&value)
+            } else {
+                value.as_bytes().to_vec()
+            };
+            if lists != expected_lists(&decoded).len()
+                || forms.len() > BOUND
+                || (windows > 0) != should_window
+            {
                 wrong.push(format!(
                     "{len} characters, hex {is_hex}: {} forms, {lists} lists, {windows} windows",
                     forms.len()
                 ));
             }
+        }
+    }
+    let long: Vec<u8> = (0u8..128)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    for (value, lists) in [(recovery_seed(), 19), (hex_lower(&long), 115)] {
+        let mut secrets = Secrets::new();
+        secrets.add("a value", &value);
+        let found = secrets.entries[0]
+            .1
+            .iter()
+            .filter(|f| is_decimal_list(f))
+            .count();
+        if found != lists {
+            let len = value.len();
+            wrong.push(format!(
+                "{len} hex digits: {found} decimal lists, not {lists}"
+            ));
         }
     }
     let mut secrets = Secrets::new();
