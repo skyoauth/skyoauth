@@ -595,8 +595,9 @@ pub(crate) use trust::{
     update_trust_source,
 };
 pub use trust::{
-    get_trust_keyset, get_trust_keyset_version, get_trust_source, list_trust_keyset_versions,
-    list_trust_keysets, list_trust_sources,
+    PolicyKeyCounts, count_keyset_versions_by_policy_key, get_trust_keyset,
+    get_trust_keyset_version, get_trust_source, list_trust_keyset_versions, list_trust_keysets,
+    list_trust_sources,
 };
 
 use sqlx::{FromRow, Row, postgres::PgRow};

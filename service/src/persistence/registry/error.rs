@@ -181,6 +181,7 @@ pub const KNOWN_CONSTRAINTS: &[&str] = &[
     "instance_security_policy_instance_id_octet_length_check",
     "instance_security_policy_pkey",
     "instance_security_policy_revision_check",
+    "instance_security_policy_signature_algorithm_policy_check",
     "principal_binding_claim_match_policy_check",
     "principal_binding_generic_production_predicates_check",
     "principal_binding_github_production_predicates_check",

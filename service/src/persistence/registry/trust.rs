@@ -1,9 +1,14 @@
 //! Trust keysets, their versions and trust sources (`0004`). All three are
 //! tenant-owned, so every read and update names the tenant.
 
-use std::time::SystemTime;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::SystemTime,
+};
 
-use sqlx::{FromRow, PgExecutor, Row, postgres::PgRow, types::Json};
+use sqlx::{FromRow, PgExecutor, PgPool, Row, postgres::PgRow, types::Json};
+
+use crate::{algorithm_policy::PolicyKey, jwk::parse_stored};
 
 use super::{
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError, Status,
@@ -325,6 +330,80 @@ pub(crate) async fn update_trust_keyset_version<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+/// How many enabled keyset versions, of every tenant, hold a key on each
+/// signature algorithm policy key: the objects the start's WARN counts per
+/// flagged key (`docs/proposals/signature-algorithm-policy.md`, section 4;
+/// slice 1a counts keyset versions only, credentials and checkers have no
+/// stored algorithm yet).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyKeyCounts {
+    /// Per policy key, the enabled versions with at least one key on it; a
+    /// key with none is absent.
+    pub versions: BTreeMap<PolicyKey, u64>,
+    /// Enabled versions whose stored `public_jwks` does not parse
+    /// ([`parse_stored`]): counted on no key.
+    pub unreadable: u64,
+}
+
+impl PolicyKeyCounts {
+    /// The enabled versions with a key on `key`.
+    pub fn versions_on(&self, key: PolicyKey) -> u64 {
+        self.versions.get(&key).copied().unwrap_or(0)
+    }
+}
+
+/// The page size of [`count_keyset_versions_by_policy_key`] (inferred).
+const COUNT_PAGE: i64 = 100;
+
+/// Counts the enabled keyset versions of every tenant on each policy key
+/// ([`PolicyKeyCounts`]), deriving each stored key's policy key from the
+/// key itself ([`PublicKey::policy_key`](crate::jwk::PublicKey::policy_key):
+/// the curve, or the RSA modulus size). Reads the versions by ID in pages
+/// of 100, each page a statement of its own, so the count is not
+/// one snapshot (inferred: it feeds a log line only). Takes no lock and
+/// writes nothing.
+///
+/// # Errors
+///
+/// [`RegistryError`] of a read; an unreadable stored set is counted, not
+/// an error.
+pub async fn count_keyset_versions_by_policy_key(
+    pool: &PgPool,
+) -> Result<PolicyKeyCounts, RegistryError> {
+    let mut counts = PolicyKeyCounts::default();
+    let mut after: Option<String> = None;
+    loop {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, public_jwks::text FROM trust_keyset_version \
+             WHERE status = 'enabled' AND ($1::text IS NULL OR id > $1 COLLATE \"C\") \
+             ORDER BY id COLLATE \"C\" LIMIT $2",
+        )
+        .bind(after.as_deref())
+        .bind(COUNT_PAGE)
+        .fetch_all(pool)
+        .await?;
+        for (_, public_jwks) in &rows {
+            match parse_stored(public_jwks) {
+                Ok(stored) => {
+                    let keys: BTreeSet<PolicyKey> = stored
+                        .keys()
+                        .iter()
+                        .map(|jwk| jwk.key().policy_key())
+                        .collect();
+                    for key in keys {
+                        *counts.versions.entry(key).or_default() += 1;
+                    }
+                }
+                Err(_) => counts.unreadable += 1,
+            }
+        }
+        if rows.len() < usize::try_from(COUNT_PAGE).unwrap_or(usize::MAX) {
+            return Ok(counts);
+        }
+        after = rows.last().map(|(id, _)| id.clone());
+    }
 }
 
 /// Creates a trust source at revision 1. The database checks that the
