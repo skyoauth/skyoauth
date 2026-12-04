@@ -48,7 +48,7 @@
         "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character",
         "a submitted value that breaks a syntax or value rule, whatever the stored state: a column check or not-null violation, a reserved actor ID, a missing required predicate, a malformed public key identity, a keyset upload the upload checks refuse, a private member in provenance, the destination of an egress create or a trust source write that fails the destination rule, an algorithm name outside the known set that a trust source create names or a trust source update adds"
       ],
-      "notes": "A value the request did not submit (a stored plan's or a stored row's) is the stored state's: 409, not 400. The status depends on the request's bytes only, so it is no oracle about the store."
+      "notes": "A value the request did not submit (a stored plan's or a stored row's) is the stored state's: 409, not 400. The status of a 400 depends on the request's bytes whatever the stored state, except that a trust source update checks only the destinations it changes and the algorithm names it adds to the row it read after authorization."
     },
     "stale_revision": {
       "http_status": 409,

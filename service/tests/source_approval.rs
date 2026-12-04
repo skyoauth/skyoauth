@@ -85,6 +85,8 @@ const ALLOWED: &[Algorithm] = DEFAULT_ALLOWED_ALGORITHMS;
 const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 /// Another enabled `oidc_discovery` entry.
 const DISCOVERY_2: &str = "https://issuer2.example/.well-known/openid-configuration";
+/// A destination that no egress entry lists.
+const UNLISTED_DISCOVERY: &str = "https://unlisted.example/.well-known/openid-configuration";
 /// A disabled `oidc_discovery` entry.
 const DISCOVERY_OFF: &str = "https://disabled.example/.well-known/openid-configuration";
 /// An enabled `token_review` entry.
@@ -2377,6 +2379,26 @@ async fn an_update_refuses_only_an_added_unknown_algorithm_name() {
         }
         assert_eq!(snapshot(&pool).await, before);
     }
+
+    // The names are checked before any egress entry lock: an update that adds
+    // an unknown name and also moves the discovery URL to a destination with
+    // no egress entry is the name's 400, not the destination's 409.
+    set_policy(&pool, true, false).await;
+    let before = snapshot(&pool).await;
+    let mut both = changes(&source);
+    both.algorithms = algorithms(&["RS256", "none"]);
+    both.discovery_url = Some(UNLISTED_DISCOVERY.into());
+    refused_unknown(
+        direct_update(&pool, "src_1", 1, &both).await,
+        "added name and unlisted destination, direct",
+    );
+    for key in ["key_trust", "key_both"] {
+        refused_unknown(
+            submit_update(&pool, key, "op_x", true, ("src_1", 1), &both).await,
+            "added name and unlisted destination, requested",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
 
     // An unknown name the stored row holds is echoed, never refused.
     set_policy(&pool, true, false).await;

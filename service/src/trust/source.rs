@@ -134,7 +134,8 @@
 //!   another writer, so a disable-only update, which echoes every other
 //!   member, stays possible. An empty name is left to the
 //!   `skyoauth_string_list` domain and keeps its refusal (inferred: the
-//!   existing check, first). The database checks only that the names are
+//!   existing refusal, which comes from the statement, after this check
+//!   on an update as on a create). The database checks only that the names are
 //!   non-empty strings (`0004`); the bare registry writers check nothing
 //!   more.
 //!
