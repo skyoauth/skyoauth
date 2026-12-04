@@ -61,7 +61,9 @@
 //! each other; when the holder rolls back, both wake together and race
 //! again. In an experiment of 200 rounds per run (a holder, then two
 //! queued waiters R0 and R1, the holder rolling back), R0 won 110 to 127
-//! times and R1 73 to 90 times, over three runs. So no record names the
+//! times and R1 73 to 90 times, over three runs on one machine; the bias
+//! varies between machines (a reviewer measured the opposite one), and
+//! only that both win some rounds matters. So no record names the
 //! winner of a race (not its index, not a digest-key version written by
 //! it); the one named order is the staged one of steps 2 and 3, with one
 //! waiter, which is deterministic by construction.
@@ -69,7 +71,14 @@
 //! No record holds a backend PID, a timing, the output of
 //! `pg_blocking_pids` or any value of the database URL. Nothing sleeps:
 //! the only wait is [`rep::wait_until_blocked`]'s bounded poll, and the
-//! staged consumes run under twice [`rep::DEADLINE`].
+//! staged consumes run under twice [`rep::DEADLINE`]. The wait is checked,
+//! not trusted: once the second replica is seen blocked, an observation
+//! (printed nowhere) asserts that the first replica's backend is its only
+//! blocker and that its consume has not returned. A mutant that drops the
+//! wait and ends the first transaction at once is killed by those two
+//! assertions, and, less surely, by the golden alone; deleting the wait
+//! and both assertions still survives, as the second replica then gets the
+//! same outcome either way, so the assertions are the guard, not a proof.
 //!
 //! Every ID comes from one `SequentialIds` (seed 0), every time from the
 //! fixed clock of `security::consume_fixture`, and every replay key from
@@ -96,6 +105,7 @@ use skyoauth_service::persistence::{
     },
 };
 use sqlx::Connection;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
@@ -170,9 +180,13 @@ fn expect(
 #[track_caller]
 fn one_row_line(what: &str, rows: &[Row], new: &NewConsumedAssertion, writer: &str) -> String {
     assert!(
-        rows == [stored(new)],
-        "{what}: the key has {} rows, where only {writer}'s was expected",
+        rows.len() == 1,
+        "{what}: the key has {} rows, where exactly one was expected",
         rows.len()
+    );
+    assert!(
+        rows == [stored(new)],
+        "{what}: the key's one row is not {writer}'s"
     );
     format!("1 row for the key, {writer}'s")
 }
@@ -206,8 +220,27 @@ async fn staged(
         &registry::consume_assertion(&mut *transaction, first).await,
         Consumption::Consumed,
     );
+    // Set when the second replica's consume returns: the wait below is real
+    // only if the consume is still pending once it has been seen blocked.
+    let second_done = AtomicBool::new(false);
     let end = async {
         rep::wait_until_blocked(observer, &[second_pid], first_pid).await;
+        // Observed, never printed: the second replica is blocked by the
+        // first replica alone, and its consume has not returned.
+        let blockers: Vec<i32> = sqlx::query_scalar("SELECT unnest(pg_blocking_pids($1))")
+            .bind(second_pid)
+            .fetch_all(observer)
+            .await
+            .unwrap();
+        assert!(
+            blockers == [first_pid],
+            "the second replica is blocked by {} backends, where only the first replica's was expected",
+            blockers.len()
+        );
+        assert!(
+            !second_done.load(Ordering::SeqCst),
+            "the second replica's consume returned while the first replica still held the key"
+        );
         if commit {
             transaction.commit().await.unwrap();
         } else {
@@ -215,7 +248,14 @@ async fn staged(
         }
     };
     let (waited, ()) = tokio::time::timeout(2 * rep::DEADLINE, async {
-        tokio::join!(registry::consume_assertion(second_pool, second), end)
+        tokio::join!(
+            async {
+                let outcome = registry::consume_assertion(second_pool, second).await;
+                second_done.store(true, Ordering::SeqCst);
+                outcome
+            },
+            end
+        )
     })
     .await
     .unwrap_or_else(|_| panic!("the staged consume did not end in time"));
@@ -477,9 +517,13 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
         let label = format!("proof {}", runner::decimal(from + u64::from(round)));
         let key = key_rows(pool, &tenant, &row.id, &new.replay_key_digest).await;
         assert!(
-            key == [stored(&new)],
+            key.len() == 1,
             "{label}: the key has {} rows, where exactly one was expected",
             key.len()
+        );
+        assert!(
+            key == [stored(&new)],
+            "{label}: the key's one row is not the proof's own"
         );
         lines.push(format!(
             "{label}: Consumed {}, Replay {}; rows for the key: {}; issuances: {}",
