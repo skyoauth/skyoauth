@@ -306,17 +306,18 @@ statement "no new crate" holds only for this PR. Implementing the plan needs:
 does health, `migrate` and the deployment-local socket (served by `serve()`
 since slice 1 of [the binding slice](local-socket-binding.md)) and nothing
 else, the admin router is served nowhere
-until S6 (tasks §13, D5), and there is no operator binary. At library level
+until S6 (tasks §13, D5). The operator binary has its online commands
+(D2), which reach only that socket, and no admin commands yet. At library level
 several M1a journeys run today in the scenarios, as follows (a stage marked
 `planned` lists partial tests that count for nothing in the report).
 
 | Journey | Library level today | Served or on the wire | Unblocked by |
 | --- | --- | --- | --- |
-| M1a-1 | pieces only: the audited workload writes (the S3b service identity and grant writes included) and the egress writer | none | S3c, S4 writes, S5, S6, S7, S9 and the workstation binary (the binding path is served since slice 1 of the binding slice) |
+| M1a-1 | pieces only: the audited workload writes (the S3b service identity and grant writes included) and the egress writer | the bootstrap, on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines; the rest of the journey is not served | S3c, S4 writes, S5, S6, S7, S9 and the workstation binary's admin commands (its online socket commands exist; `--socket` defaults to the service's path since slice 2 of the binding slice) |
 | M1a-2 | write side: A29 (implemented), A49 and A43 (partial), the `a49_wire` reads | the admin read router with an already-verified peer | S4 writes, S5, S6 |
 | M1a-3 | A25 and A50 (implemented); the S3b grant writes | none | S4 routes for the grant writes, S6 |
 | M1a-4 | A48, A04, A05 (partial tests) | the S4a reads only | S4 approve and cancel, S5, S6, S7 |
-| M1a-5 | A32 (partial tests), the operator signer, the local transport codec and library | the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines; there is no operator binary | C2, C3, C4, S7 |
+| M1a-5 | A32 (partial tests), the operator signer, the local transport codec and library | the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines, or through the operator binary's online commands (`--socket` defaults to the service's path since slice 2) | C2, C3, C4, S7 |
 | M1a-6 (partial) | A22 (and `a22_wire`), A32 and A48 negatives | the admin read router with a verified peer | S4 to S7 |
 | M1a-7 (partial) | audit events written at library level (A29, A32); no audit read exists | no sink; the router serves only the four operation GETs | the D6 forwarder, an audit read |
 | M1a-8 | A24 (implemented) | none | none beyond the journey script |

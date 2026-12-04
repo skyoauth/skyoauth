@@ -19,8 +19,17 @@ pub fn fixtures_dir() -> PathBuf {
 }
 
 /// The socket path fixture under `_wire/`, read by `local_path` (Unix
-/// only) and listed by `local_wire`.
+/// only) and by `cli::online::parse` (its `default_socket_path`), and
+/// listed by `local_wire`.
 pub const SOCKET_PATH_FIXTURE: &str = "socket_path.v1.json";
+
+/// The socket path fixture, parsed.
+pub fn socket_path_fixture() -> Value {
+    let path = fixtures_dir().join("_wire").join(SOCKET_PATH_FIXTURE);
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
 
 /// The fixture file `name` under `_recovery/`, parsed.
 pub fn recovery_fixture(name: &str) -> Value {

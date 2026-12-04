@@ -6,6 +6,9 @@
 //! (`tests/harness/socket_path_fixture.rs`), so the client's copy of the
 //! service's rules cannot drift from them.
 //!
+//! - the fixture's constants: the crate's, and its `default_socket_path`,
+//!   a path the client can check (the binary's `--socket` default is
+//!   compared with it by `cli::online::parse`);
 //! - every case of the fixture: its tree built in a fresh case root under
 //!   the system's temporary directory, its path checked, the outcome
 //!   compared; the cases a process that is not root cannot build (an entry
@@ -44,7 +47,7 @@ use skyoauth_operator::local::{
     SOCKET_MODE, SocketExpectations, Timeouts, check_socket,
 };
 
-use crate::support::{SOCKET_PATH_FIXTURE, fixtures_dir, list, text};
+use crate::support::{list, socket_path_fixture, text};
 
 /// The service UID of the cases when the test runs as root: any UID but
 /// root's.
@@ -96,14 +99,6 @@ const KERNEL_MAX_SYMLINKS: u64 = 32;
 /// not the outcome's bind: see the fixture's description). Pinned, so the
 /// list cannot grow silently; the harness pins the same list.
 const SERVICE_EXPECTED_CASES: [&str; 1] = ["regular_file_in_a_shared_directory"];
-
-/// The fixture, parsed.
-pub fn socket_path_fixture() -> Value {
-    let path = fixtures_dir().join("_wire").join(SOCKET_PATH_FIXTURE);
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
-}
 
 /// A fresh private directory under the system's temporary directory, its
 /// symbolic links resolved (the fixture's `case_root`: macOS's lives under
@@ -520,6 +515,17 @@ fn socket_path_fixture_envelope_matches_the_crate() {
         limits[platform],
         u64::try_from(MAX_SOCKET_PATH_BYTES).unwrap()
     );
+    // The default socket path of the service and of the binary's
+    // `--socket` (compared with the binary's by `cli::online::parse`, and
+    // with the service's by the `pg` target's harness): a path the client
+    // can check, absolute, naming a file, within every platform's limit.
+    let default = text(&fixture, "default_socket_path");
+    assert_eq!(default, "/run/skyoauth/local.sock");
+    assert!(
+        default.starts_with('/') && !default.ends_with('/'),
+        "{default}"
+    );
+    assert!(default.len() <= MAX_SOCKET_PATH_BYTES, "{default}");
     // The outcomes, in the fixture's order, are exactly the classes here,
     // each with its service bind result.
     let outcomes: Vec<&str> = list(&fixture, "outcomes")
@@ -571,6 +577,7 @@ fn every_socket_path_member_and_case_is_covered() {
             "socket_mode",
             "max_symlinks",
             "max_socket_path_bytes",
+            "default_socket_path",
             "roles",
             "trust",
             "case_root",
