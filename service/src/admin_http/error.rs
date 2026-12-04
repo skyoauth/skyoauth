@@ -134,9 +134,12 @@ impl AdminHttpError {
     pub const NOT_FOUND: Self = Self::of(ErrorCode::NotFound);
     /// A malformed request.
     pub const INVALID_REQUEST: Self = Self::of(ErrorCode::InvalidRequest);
-    /// An unavailable store without `Retry-After`: also a write whose
-    /// `COMMIT` failed, whose outcome is unknown (see the module docs of
-    /// [`crate::admin_http`], "Writes").
+    /// 503 `auth_unavailable` without `Retry-After`, the response of an
+    /// unavailable store. The write layer answers it itself for a write
+    /// whose `COMMIT` failed with no SQLSTATE, whose outcome is unknown; a
+    /// `COMMIT` that failed with a SQLSTATE maps through [`from_registry`]
+    /// instead, which gives this same value for class 08 and `57P0x` (see
+    /// the module docs of [`crate::admin_http`], "Writes").
     pub const AUTH_UNAVAILABLE: Self = Self::of(ErrorCode::AuthUnavailable);
 
     const fn of(code: ErrorCode) -> Self {

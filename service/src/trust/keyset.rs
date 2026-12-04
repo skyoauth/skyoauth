@@ -33,11 +33,15 @@
 //!   T13.8, T11.6, T10.4 and T10.2). [`submit_create_version`] and
 //!   [`submit_enable_version`] put this module's widening writes through
 //!   it (see "The gate").
-//! - **No endpoint.** Nothing calls these functions yet, and they must not
-//!   be wired to any endpoint before the request layer exists (generated
-//!   IDs, T10.2; the raw body bound; the role of each endpoint, T13.2,
-//!   T13.3). An endpoint calls the `submit_*` functions, never the ungated
-//!   ones.
+//! - **Endpoints.** No route requests a keyset version write yet:
+//!   nothing calls [`submit_create_version`], [`submit_enable_version`] or
+//!   [`disable_version`] outside tests. The approve routes of S4-1
+//!   (`POST /admin/v1/tenants/{tenant}/operations/{operation}/approve`, on
+//!   the request layer of [`crate::admin_http`]) apply a pending create or
+//!   enable through [`crate::operation::approve_operation`], which calls
+//!   this module's `apply_*` steps; the admin router is served nowhere
+//!   until S7 wires its listener (D5). A route that requests these writes
+//!   calls the `submit_*` functions, never the ungated ones.
 //! - **Ungated writes.** `create_version` and `enable_version` take
 //!   effect at once on one operator's authority: with
 //!   `widening_second_approver` on, they would apply a widening write

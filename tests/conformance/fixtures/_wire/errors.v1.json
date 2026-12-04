@@ -26,9 +26,10 @@
       "applies_when": [
         "a usable credential has no binding of the role and scope the request needs: one value for every cause (another role, another scope, a disabled binding or operator)",
         "a principal kind the path does not reach (PrincipalKindNotAllowed; IR-043)",
-        "an approval by the requester itself (SelfApproval) or by a credential without the role"
+        "an approval by the requester itself (SelfApproval) or by a credential without the role",
+        "a reject by the requester itself, and a cancel by another operator than the requester on the instance path (an instance security_admin may read the operation there anyway)"
       ],
-      "notes": "Decided before any target is read: a refused caller learns nothing of the target, not even whether it exists."
+      "notes": "Decided before any target is read: a refused caller learns nothing of the target, not even whether it exists. The exceptions are SelfApproval, a reject by the requester and another operator's cancel on the instance path: those are decided after the operation's actor_id is read, and nothing leaks, since only an instance security_admin, who may read the operation anyway, reaches them."
     },
     "not_found": {
       "http_status": 404,
@@ -36,6 +37,7 @@
       "retry_after": "never",
       "applies_when": [
         "the target object does not exist, or exists outside the caller's scope: the same bytes for both",
+        "an approve, cancel or reject of an operation on a path that does not hold it (an instance operation on a tenant path, another tenant's operation), and a cancel by another operator than the requester on a tenant path, so that one trust_admin learns nothing of another's operations",
         "an unknown path or method under the router (HEAD included), when the request has a peer"
       ],
       "notes": "Never says whether another tenant's object exists."
@@ -45,9 +47,10 @@
       "origin": "reused",
       "retry_after": "never",
       "applies_when": [
-        "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character",
+        "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character, a write's path segment with a NUL character",
         "a write with a query (a write takes none), or whose Content-Type is not exactly application/json (application/merge-patch+json and every other application/*+json included; public-api API-157)",
-        "a malformed write body: over its bound on the raw bytes (64 KiB; 128 KiB for a keyset version upload; 400, not 413), not one JSON value, a NUL character in any string or member name, an unknown, read-only or repeated member, a missing member (a nullable one the contract does not name optional included) or a value of the wrong type (public-api API-157, API-161)",
+        "a malformed write body: over its bound on the raw bytes (64 KiB; 128 KiB for a keyset version upload; 400, not 413), not one JSON object, a NUL character in any string or member name, an unknown, read-only or repeated member, a missing member (a nullable one the contract does not name optional included) or a value of the wrong type (public-api API-157, API-161)",
+        "an approve whose request_digest is not canonical unpadded base64url of exactly 32 bytes (43 characters), a cancel or reject whose body is not exactly {}",
         "a submitted value that breaks a syntax or value rule, whatever the stored state: a column check or not-null violation, a reserved actor ID, a missing required predicate, a malformed public key identity, a keyset upload the upload checks refuse, a private member in provenance, the destination of an egress create or a trust source write that fails the destination rule, an algorithm name outside the known set that a trust source create names or a trust source update adds"
       ],
       "notes": "A value the request did not submit (a stored plan's or a stored row's) is the stored state's: 409, not 400. The status of a 400 depends on the request's bytes whatever the stored state, except that a trust source update checks only the destinations it changes and the algorithm names it adds to the row it read after authorization."
@@ -57,7 +60,7 @@
       "origin": "proposed",
       "retry_after": "never",
       "applies_when": [
-        "the expected revision of an update, disable or approval no longer matches the stored one: read the target again"
+        "the expected revision of an update, disable, toggle or approval no longer matches the stored one: read the target again"
       ]
     },
     "conflict": {
@@ -96,7 +99,7 @@
       "origin": "proposed",
       "retry_after": "never",
       "applies_when": [
-        "a well-formed write that widens, without the acknowledge_widening the server's rule asks for (a gated trust, keyset, source or egress write, or an approval)"
+        "a well-formed write that widens, without the acknowledge_widening the server's rule asks for (a gated trust, keyset, source or egress write, a widening toggle set to false, or an approval)"
       ],
       "notes": "422 only for this case (the second-approver proposal, section 10)."
     },
@@ -118,7 +121,7 @@
       "applies_when": [
         "the store or another dependency is unavailable before COMMIT: an I/O or TLS failure, pool timeout or closure, SQLSTATE class 08 or 53, 57P01 to 57P05, the validation worker unavailable (no Retry-After)",
         "a retryable failure: a serialization failure or deadlock (40001, 40P01), before or at COMMIT, a lock or statement timeout (55P03, 57014), a busy validation worker, no instance security policy row (effectively unreachable after authorization): with Retry-After: 1",
-        "a write whose COMMIT failed at the connection, with no SQLSTATE (an I/O failure, a closed connection), after its call succeeded: the outcome is unknown (no Retry-After). A COMMIT that fails with a SQLSTATE was answered and rolled back, and maps as the same error before COMMIT (public-api API-162)"
+        "a write whose COMMIT failed, after its call succeeded, with no SQLSTATE (an I/O failure, a closed connection) or with one of class 08 or 57P0x: the outcome is unknown (no Retry-After). A COMMIT that fails with any other SQLSTATE was answered and rolled back, and maps as the same error before COMMIT through the same mapping (public-api API-162)"
       ],
       "notes": "Retry-After: 1 is present when a retry of the whole request may succeed (the second-approver proposal's mapping). A client cannot tell a 503 without Retry-After at COMMIT from one before it, so after every 503 without Retry-After to a write it reads before writing again: an update reads the object by its ID; a create, whose ID the server generates and the client does not know, finds the object by its natural key (public-api API-162)."
     }

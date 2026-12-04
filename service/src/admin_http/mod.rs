@@ -1,8 +1,9 @@
 //! The admin HTTP layer (slice S4 of M1a, dependency-free part): the admin
 //! router with the operation reads of D4, the typed peer identity of D5,
-//! the request layer of the writes (S4-0), and the mapping of every admin
-//! error family to a status and a stable body (tasks section 13, "M1a lead
-//! decisions"; design section 14).
+//! the request layer of the writes (S4-0), the approve, cancel and reject
+//! of a pending operation and the widening toggle (S4-1), and the mapping
+//! of every admin error family to a status and a stable body (tasks
+//! section 13, "M1a lead decisions"; design section 14).
 //!
 //! It is a module of its own, beside [`crate::admin`], not inside it:
 //! [`crate::admin`] is the transport-free service layer (authorized,
@@ -21,25 +22,31 @@
 //! mistake on a plaintext listener it authorizes no one: every handler
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
-//! would be 401. Its routes are the operation reads only ([`ADMIN_ROUTES`]):
+//! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]) and
+//! the writes of S4-1 ([`ADMIN_WRITE_ROUTES`]):
 //!
-//! | Method | Path | Readers |
-//! | ------ | ---- | ------- |
-//! | `GET` | `/admin/v1/operations/{operation}` | instance `security_admin` |
-//! | `GET` | `/admin/v1/operations` | instance `security_admin` |
-//! | `GET` | `/admin/v1/tenants/{tenant}/operations/{operation}` | instance `security_admin`, the tenant's `auditor`, the requesting `trust_admin` |
-//! | `GET` | `/admin/v1/tenants/{tenant}/operations` | the same; a `trust_admin` lists its own only |
+//! | Method | Path | Callers | Success |
+//! | ------ | ---- | ------- | ------- |
+//! | `GET` | `/admin/v1/operations/{operation}` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/operations` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/tenants/{tenant}/operations/{operation}` | instance `security_admin`, the tenant's `auditor`, the requesting `trust_admin` | 200 |
+//! | `GET` | `/admin/v1/tenants/{tenant}/operations` | the same; a `trust_admin` lists its own only | 200 |
+//! | `POST` | `/admin/v1/operations/{operation}/approve` | instance `security_admin`, not the requester | 200 |
+//! | `POST` | `/admin/v1/operations/{operation}/cancel` | the requester (an instance `security_admin`) | 200 |
+//! | `POST` | `/admin/v1/operations/{operation}/reject` | instance `security_admin`, not the requester | 200 |
+//! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/approve` | instance `security_admin`, not the requester | 200 |
+//! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/cancel` | the requester (the tenant's `trust_admin`) | 200 |
+//! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/reject` | instance `security_admin`, not the requester | 200 |
+//! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
 //!
-//! No write is exposed ([`ADMIN_WRITE_ROUTES`] is empty): none of the
-//! twenty-three audited writes of [`crate::admin`] (the twenty workload
-//! writes of S3a and the three egress allowlist writes of S2a), not the
-//! checker writes ([`crate::admin`], "Not done here"), not the tenant
-//! create, which needs the IR-034 generator, and not the approve, cancel,
-//! reject or gated trust writes of [`crate::operation`] and
-//! [`crate::trust`]. Later slices add their routes in [`admin_router`] (it
-//! says where) and in [`ADMIN_WRITE_ROUTES`], each on the request layer of
-//! "Writes" below and with its error family's mapping below, which are
-//! ready for them.
+//! No other write is exposed: none of the twenty-three audited writes of
+//! [`crate::admin`] (the twenty workload writes of S3a and the three egress
+//! allowlist writes of S2a), not the checker writes ([`crate::admin`], "Not
+//! done here"), not the tenant create, which needs the IR-034 generator,
+//! and not the gated trust writes of [`crate::trust`]; the policy's `GET`
+//! is not served either. Later slices add their routes in [`admin_router`]
+//! (it says where) and in [`ADMIN_WRITE_ROUTES`], each on the request layer
+//! of "Writes" below and with its error family's mapping below.
 //!
 //! # Routes
 //!
@@ -61,7 +68,8 @@
 //! `next` is set when the page is full. `plan` is the canonical text the
 //! digest preimage embeds, as a string (D29: a plan integer may exceed
 //! 2^53), `expires_at` the preimage's integer microseconds, and
-//! `request_digest` the stored 32 bytes in unpadded base64url (inferred, as
+//! `request_digest` the stored 32 bytes in canonical unpadded base64url (43
+//! characters; inferred, as
 //! the second-approver proposal, section 2), so a client recomputes the
 //! digest from the response alone. A list takes `limit` (default
 //! [`operations::DEFAULT_PAGE_SIZE`], clamped to `1..=500` as every
@@ -82,10 +90,11 @@
 //! # Writes
 //!
 //! The request layer every write route is built on (S4-0; the contract's
-//! write conventions, public-api section 7.1). No route uses it yet; the
-//! unit tests run it on test-only routes that the production router does
-//! not have. A write route has one method, `POST`, `PATCH`, `PUT` or
-//! `DELETE`; its other methods, `HEAD` included, are the fallback's.
+//! write conventions, public-api section 7.1). The routes of S4-1 use it;
+//! the unit tests also run it on test-only routes that the production
+//! router does not have. A write route has one method, `POST`, `PATCH`,
+//! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
+//! fallback's.
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -97,7 +106,8 @@
 //! `charset` allowed; not `application/merge-patch+json` or another
 //! `application/*+json`, which `axum`'s `Json` would take), and no query
 //! (a write takes no query parameter: any query component, an empty one
-//! included, is refused). The body is one JSON value whose type refuses
+//! included, is refused). The body is one JSON object (not an array, which
+//! `serde` would read into a struct by position) whose type refuses
 //! unknown members at every level (`#[serde(deny_unknown_fields)]`), a
 //! read-only one included; a NUL character in any string or member name, a
 //! member named twice in one object, a missing member and a value of the
@@ -114,7 +124,9 @@
 //! extractor before the body extractor, so a plain one would refuse a
 //! malformed segment with its own 400 `text/plain` before the peer is
 //! checked. The handler maps it with `parameter` (in `write`), after the
-//! peer: 401 without one, then 400 `invalid_request`. An update names the
+//! peer: 401 without one, then 400 `invalid_request`; a decoded segment
+//! with a NUL character (`%00`), which no stored ID holds and PostgreSQL
+//! cannot take as text, is 400 too (`no_nul` in `write`). An update names the
 //! revision it expects as the body member `expected_revision` (an
 //! integer), never as an `If-Match` header: the one request header a file
 //! of this module reads is `Content-Type` (in `write`). A `PATCH` replaces
@@ -134,17 +146,20 @@
 //! [`DEFAULT_ALLOWED_ALGORITHMS`], OQ-TP-3). `COMMIT` on `Ok`, `ROLLBACK` on
 //! any error, which maps through its family's function below and, when it
 //! is a 5xx, is logged with its `Debug` only. A `COMMIT` that fails with a
-//! SQLSTATE was answered by the server, which rolled back: it maps as the
-//! same error in any other step would (a deferred constraint as its
-//! family). A `40001` or `40P01` (serialization failure, deadlock), in any
-//! step or at `COMMIT`, is therefore 503 with `Retry-After: 1`; the server
-//! does not retry it. A `COMMIT` that fails at the connection, with no
-//! SQLSTATE (an
-//! I/O failure, a closed connection), is 503 without `Retry-After`: the
-//! outcome is unknown. A client cannot tell it from another 503 without
-//! `Retry-After`, so after any of them to a write it reads before it
-//! writes again (an update reads the object; a create, whose ID it does
-//! not know, finds it by its natural key).
+//! SQLSTATE maps through
+//! [`from_registry`] as the same error in any other step would (a deferred
+//! constraint as its family). A `40001` or `40P01` (serialization failure,
+//! deadlock), in any step or at `COMMIT`, is therefore 503 with
+//! `Retry-After: 1`; the server does not retry it. Only a `COMMIT` that
+//! fails with no SQLSTATE (an I/O failure, a closed connection), answered
+//! by the write layer itself, or with a SQLSTATE of class `08` or `57P0x`,
+//! which [`from_registry`] maps so, is 503 without `Retry-After`, an
+//! unknown outcome; any other SQLSTATE at `COMMIT` is the server's answer
+//! that it rolled back. A client cannot tell an unknown outcome from
+//! another 503 without `Retry-After`, so after any of them to a write it
+//! reads before it writes again (an update reads the object; a create,
+//! whose ID it does not know, finds it by its natural key; an approve,
+//! cancel or reject reads the operation).
 //!
 //! **The response** (`Written` in `write`): an applied create is 201 and an
 //! applied update 200, `{"result":"applied","object":{...}}`, the object
@@ -154,6 +169,66 @@
 //! it); a write that a second approver must approve is 202,
 //! `{"result":"pending","operation":{...}}`, and changes no target object.
 //! Never 204 or 304.
+//!
+//! # Approve, cancel and reject
+//!
+//! [`crate::operation`]'s [`approve_operation`](crate::operation::approve_operation),
+//! [`cancel_operation`](crate::operation::cancel_operation) and
+//! [`reject_operation`](crate::operation::reject_operation), each on the
+//! instance path (an instance operation) and on a tenant's (that tenant's
+//! operations), in `approvals`. Who may do what, and every refusal, is the
+//! library's: see its module docs.
+//!
+//! **The approve** takes `{"request_digest":"<base64url>",
+//! "expected_revision":<integer>}`, both required and nothing else: the
+//! digest and the revision the operation reads return, echoed (a digest
+//! that is not canonical unpadded base64url of exactly 32 bytes is 400). It
+//! authenticates the peer's credential on the pool (401), calls
+//! [`prepare_approval`](crate::operation::prepare_approval) outside any
+//! transaction (a keyset create's projection is parsed in full there, on
+//! the Stage A pool, with no lock held),
+//! and then runs the write: `BEGIN ISOLATION LEVEL READ COMMITTED`, the
+//! credential again, three IDs (the approve's operation, its event and the
+//! applied write's event), `approve_operation` with the state's clock, and
+//! `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
+//! `{"result":"applied","operation_id":"<the approved operation>",
+//! "object":{...}}`, the object the approval applied (see "Objects").
+//!
+//! **The cancel and the reject** take exactly `{}`, two IDs (the revoking
+//! operation and its event), and answer 200 `{"id":"<the operation>",
+//! "outcome":"cancelled"}` or `"rejected"`. Only its requester cancels an
+//! operation; another operator's cancel is 404 on a tenant path (one
+//! `trust_admin` learns nothing of another's operations) and 403 on the
+//! instance path, where the caller may read it anyway. An instance
+//! `security_admin` other than the requester rejects.
+//!
+//! # The widening toggle
+//!
+//! `PATCH /admin/v1/instance-security-policy` (in `policy`) takes
+//! `{"widening_second_approver":<bool>,"expected_revision":<integer>}` and
+//! the optional `acknowledge_widening`, which setting it to false needs
+//! (422 without it); any other member, the policy's other columns
+//! included, is 400. It runs
+//! [`submit_widening_toggle`](crate::operation::submit_widening_toggle)
+//! with two IDs: under `single_actor_mode` the toggle applies at once, 200
+//! `{"result":"applied","object":<the policy>}`; otherwise it is a pending
+//! `instance_security_policy_update` operation, 202
+//! `{"result":"pending","operation":{...}}`, the operation as the reads
+//! return it (read back in the write's transaction), which another
+//! instance `security_admin` approves. The policy's `GET` is a later
+//! slice's.
+//!
+//! # Objects
+//!
+//! An object body (in `objects`) is built member by member from the
+//! library's row: every column of the row but the ones named here, each
+//! time as whole microseconds since the Unix epoch (a time an `i64` cannot
+//! hold is 500), each enum as its stored name. A keyset version leaves out
+//! its key set (`public_jwks`: the `fingerprint` names it); the policy
+//! leaves out the audit sink's digest and validation time (deployment
+//! configuration, not the toggle's). A source names its CA bundle and
+//! reviewer credential by reference, as its row does. Every object carries
+//! its `revision`.
 //!
 //! # Errors
 //!
@@ -199,13 +274,14 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a write's path segment with a NUL | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
-//! | (request) | a write body over its bound, not one JSON value, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
+//! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
+//! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
-//! | (write) | a peer that names no usable credential | 401 | `unauthenticated` |
-//! | (write) | `COMMIT` failed at the connection, no SQLSTATE (outcome unknown) | 503 | `auth_unavailable` |
-//! | (write) | `COMMIT` failed with a SQLSTATE (rolled back) | as [`RegistryError`](crate::persistence::registry::RegistryError): `40001`, `40P01` 503 + `Retry-After: 1` | |
+//! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too) | 401 | `unauthenticated` |
+//! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
+//! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; any other as its row | |
 //! | [`IdError`](crate::ids::IdError) | `SourceFailed`, `Exhausted` | 500 | `server_error` (D1: writes nothing) |
 //! | [`IdentityError`](crate::identity::IdentityError) | every variant | 400 | `invalid_request` |
 //! | [`RegistryError`](crate::persistence::registry::RegistryError) | `NotFound` | 404 | `not_found` |
@@ -229,8 +305,8 @@
 //! | | `PolicyUnavailable` (effectively unreachable: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |
-//! | [`ApprovalError`](crate::operation::ApprovalError) | `Unauthorized`, `SelfApproval` | 403 | `forbidden` |
-//! | | `NotFound` | 404 | `not_found` |
+//! | [`ApprovalError`](crate::operation::ApprovalError) (the approve, cancel, reject and toggle routes; an object body's `UnreadableTimestamp` and the 202's read-back as `Registry(_)`) | `Unauthorized` (a cancel of another operator's operation on the instance path included), `SelfApproval` (a reject by the requester included) | 403 | `forbidden` |
+//! | | `NotFound` (an operation outside the path, and a cancel of another operator's operation on a tenant path) | 404 | `not_found` |
 //! | | `NotApprovable(_)` (every reason) | 409 | `not_approvable` |
 //! | | `EchoMismatch`, `RequesterNotAuthorized` | 409 | `conflict` |
 //! | | `StaleRevision` | 409 | `stale_revision` |
@@ -303,9 +379,12 @@
 //! it to [`ErrorCode::ALL`], [`ErrorCode::status`] and
 //! [`RETRY_AFTER_SECONDS`].
 
+mod approvals;
 mod error;
+mod objects;
 mod operations;
 mod peer;
+mod policy;
 mod write;
 
 use std::sync::Arc;
@@ -315,7 +394,7 @@ use axum::{
     http::{HeaderValue, Method, header},
     middleware::map_response,
     response::Response,
-    routing::get,
+    routing::{get, patch, post},
 };
 
 pub use error::{
@@ -351,10 +430,33 @@ pub const ADMIN_ROUTES: [&str; 4] = [
     TENANT_OPERATION,
 ];
 
-/// Every write route of [`admin_router`], with its one method: none yet
-/// (see the module docs, "Writes"). Each later write route is listed here,
-/// not in [`ADMIN_ROUTES`], which stays the reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 0] = [];
+/// `POST`: approve one pending instance operation.
+pub const INSTANCE_APPROVE: &str = "/admin/v1/operations/{operation}/approve";
+/// `POST`: cancel one pending instance operation (its requester).
+pub const INSTANCE_CANCEL: &str = "/admin/v1/operations/{operation}/cancel";
+/// `POST`: reject one pending instance operation (another approver).
+pub const INSTANCE_REJECT: &str = "/admin/v1/operations/{operation}/reject";
+/// `POST`: approve one pending operation of `{tenant}`.
+pub const TENANT_APPROVE: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/approve";
+/// `POST`: cancel one pending operation of `{tenant}` (its requester).
+pub const TENANT_CANCEL: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/cancel";
+/// `POST`: reject one pending operation of `{tenant}` (another approver).
+pub const TENANT_REJECT: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/reject";
+/// `PATCH`: the widening toggle of the instance security policy.
+pub const INSTANCE_SECURITY_POLICY: &str = "/admin/v1/instance-security-policy";
+
+/// Every write route of [`admin_router`], with its one method (see the
+/// module docs, "Writes"). Each later write route is listed here, not in
+/// [`ADMIN_ROUTES`], which stays the reads'.
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 7] = [
+    (Method::POST, INSTANCE_APPROVE),
+    (Method::POST, INSTANCE_CANCEL),
+    (Method::POST, INSTANCE_REJECT),
+    (Method::POST, TENANT_APPROVE),
+    (Method::POST, TENANT_CANCEL),
+    (Method::POST, TENANT_REJECT),
+    (Method::PATCH, INSTANCE_SECURITY_POLICY),
+];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
 /// now", a write's time), the ID generator of the writes and the allowed
@@ -363,15 +465,7 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 0] = [];
 pub struct AdminState {
     pool: PgPool,
     clock: Arc<dyn Clock + Send>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first write route (S4-1) reads it")
-    )]
     ids: Arc<dyn IdGenerator>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first write route (S4-1) reads it")
-    )]
     allowed: &'static [Algorithm],
 }
 
@@ -396,10 +490,10 @@ impl AdminState {
     }
 }
 
-/// The admin router (see the module docs): the operation reads of D4, and
-/// no write yet. Never merged into [`crate::app`]; served nowhere until
-/// the rustls acceptor lands (D5). A route's `HEAD` is the fallback's, not
-/// its `GET` handler's.
+/// The admin router (see the module docs): the operation reads of D4 and
+/// the writes of [`ADMIN_WRITE_ROUTES`]. Never merged into [`crate::app`];
+/// served nowhere until the rustls acceptor lands (D5). A route's `HEAD` is
+/// the fallback's, not its `GET` handler's.
 pub fn admin_router(state: AdminState) -> Router {
     // Later slices add their write routes to `routes()`, each listed in
     // ADMIN_WRITE_ROUTES and the module docs, its handler taking an
@@ -423,6 +517,13 @@ fn routes() -> Router<AdminState> {
             get(operations::list_tenant).head(unknown),
         )
         .route(TENANT_OPERATION, get(operations::read_tenant).head(unknown))
+        .route(INSTANCE_APPROVE, post(approvals::approve_instance))
+        .route(INSTANCE_CANCEL, post(approvals::cancel_instance))
+        .route(INSTANCE_REJECT, post(approvals::reject_instance))
+        .route(TENANT_APPROVE, post(approvals::approve_tenant))
+        .route(TENANT_CANCEL, post(approvals::cancel_tenant))
+        .route(TENANT_REJECT, post(approvals::reject_tenant))
+        .route(INSTANCE_SECURITY_POLICY, patch(policy::toggle))
 }
 
 /// `routes` with the fallbacks, the state and the `no-store` layer: the
@@ -581,19 +682,22 @@ mod tests {
         let unknown = [
             (Method::GET, "/admin"),
             (Method::GET, "/admin/v1/tenants/ten_a"),
-            (Method::POST, "/admin/v1/operations/op_1/approve"),
+            (Method::GET, "/admin/v1/operations/op_1/approve"),
+            (
+                Method::PUT,
+                "/admin/v1/tenants/ten_a/operations/op_1/cancel",
+            ),
+            (Method::GET, "/admin/v1/instance-security-policy"),
+            (Method::POST, "/admin/v1/instance-security-policy"),
+            (Method::POST, "/admin/v1/operations/op_1/revoke"),
             (Method::POST, "/admin/v1/operations"),
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
             (Method::PATCH, "/admin/v1/tenants/ten_a/operations"),
         ];
-        let heads = ADMIN_ROUTES.map(|route| {
-            (
-                Method::HEAD,
-                route
-                    .replace("{tenant}", "ten_a")
-                    .replace("{operation}", "op_1"),
-            )
-        });
+        let heads = ADMIN_ROUTES
+            .into_iter()
+            .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
+            .map(|route| (Method::HEAD, filled(route)));
         for (method, path) in heads {
             // The `GET` handler would reach the store, which this pool never
             // connects to (a 503); the fallback answers 404 before it.
