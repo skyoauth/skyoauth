@@ -31,7 +31,7 @@ draft cited `39feb25`, and every citation was read again at `3faff46`.
     `ed25519-dalek`"; small-order keys refused at verify, and small-order,
     non-canonical and undecodable keys at every enrollment point (the user,
     2026-11-24). The raw 32-byte encoding is a lead pick (2026-11-21,
-    provisional; identity-registry :624-627).
+    provisional; identity-registry :626-629).
   - Key validity (ADR-013 item 7; the user, 2026-11-24, applied to every
     enrolled key by the lead, 2026-11-27): Ed25519 keys canonical,
     decodable and not of small order; P-256 points below the field prime
@@ -50,7 +50,7 @@ draft cited `39feb25`, and every citation was read again at `3faff46`.
     ruling (the user, 2026-11-24: turning `widening_second_approver` off
     "MUST carry `acknowledge_widening`, whatever the current value, with or
     without a second approver and under `single_actor_mode` too",
-    identity-registry :490-494; public-api API-156, :520).
+    identity-registry :492-496; public-api API-156, :520).
   - D3 widening rule (tasks :1034): "A write is widening if it can make
     some request succeed that failed before."
   - Pre-beta migration exception (the user, 2026-11-23;
@@ -82,7 +82,7 @@ kinds take theirs from elsewhere:
 | Surface | Accepted today | Authority |
 | --- | --- | --- |
 | Enrolled mTLS identities (operator credentials, checkers, the admin peer) | Ed25519, ECDSA P-256, one DER form each | user ruling, 2026-11-27 (tasks :1028) |
-| Recovery key | Ed25519 only, raw 32 bytes | ADR-013 item 7 ("Ed25519 via `ed25519-dalek`", ratified directionally; key checks the user, 2026-11-24); the 32-byte encoding a lead pick, 2026-11-21, provisional (identity-registry :276-282, :624-627) |
+| Recovery key | Ed25519 only, raw 32 bytes | ADR-013 item 7 ("Ed25519 via `ed25519-dalek`", ratified directionally; key checks the user, 2026-11-24); the 32-byte encoding a lead pick, 2026-11-21, provisional (identity-registry :276-282, :626-629) |
 | Uploaded JWK keysets (`uploaded_jwks` sources) | `RS256`, `PS256`, `ES256` (P-256), `ES384`, `ES512`, `EdDSA` (Ed25519) | provisional lead decision; OQ-TP-3 open (`key.rs`:80-90; token-profiles :365-367) |
 | `oidc_discovery` sources | the issuer's published keys, fetched and cached by T11.2/T11.8 (not built); the source's `algorithms` list must be present (`0004`:250-253) | the same open set (inferred) |
 | `kubernetes_token_review` sources | no local signature check: the cluster's TokenReview API verifies; no `algorithms` member (`0004`:250-253) | design §5.4 |
@@ -113,8 +113,8 @@ kinds take theirs from elsewhere:
 3. **The admin handshake:** `AdminPeer::from_peer_spki`
    (`service/src/admin_http/peer.rs`:39-58) derives the peer identity the
    same way; not yet called (no rustls acceptor until S6, :45-47).
-4. **Online operator credential writers:** take the identity string from
-   their caller (identity-registry :774-779); not served.
+4. **Online operator credential writers:** take the DER key and derive the
+   identity (identity-registry §7.3 "Checkers", :777-783); not served.
 5. **Recovery key** (bootstrap, the restore plan's new key at issue and
    at restore, and the current key at verification):
    `recovery_key` (`service/src/persistence/registry/recovery.rs`
@@ -169,7 +169,7 @@ kinds take theirs from elsewhere:
     key's algorithm is derivable (`PublicJwk::algorithm`, `key.rs`:318-320).
 11. **Audit:** the envelope has no free detail member
     (`service/src/persistence/registry/events.rs`:294-311; IR-056,
-    identity-registry :555-560); actions are a closed list
+    identity-registry :557-562); actions are a closed list
     (`event_actions.rs`, e.g. :94-98, :136-145). No event records an
     algorithm.
 12. **Admin API:** four operation reads only, served nowhere
@@ -320,11 +320,11 @@ reads; enforcing the row gives one value per instance. The precedent is
   `service/src/operation/toggle.rs`:67-79), and a `FOR SHARE` taken
   before it would be upgraded, so two concurrent toggle approvals could
   deadlock (`40P01`, retried). The README says a trust source approval
-  "takes no policy row" (`service/migrations/README.md`:3976-3977); that
+  "takes no policy row" (`service/migrations/README.md`:4000-4001); that
   sentence changes;
 - the local socket: bootstrap reads the column from the row it already
   locks `FOR UPDATE` before its `0005` writes
-  (`service/migrations/README.md`:3433-3434, :3462-3464), and always
+  (`service/migrations/README.md`:3449-3450, :3478-3480), and always
   finds it, since both listeners accept only after the start's mirror
   has committed (`service/src/main.rs`:132-137, :214-216) and the mirror
   inserts a missing row with the configured value (`mirror.rs`:110-113);
@@ -447,7 +447,7 @@ start refuses (exit 1, naming the variable, before the database, as
 - **Audit:** one new action, `instance_security_policy.change_algorithms`
   (pick, O3's one event per concern), actor `system`, `object_id` the
   `instance_id`, previous and new revision equal. Its `<resource>` is the
-  audited entity, as IR-059 requires (identity-registry :630-636). Order
+  audited entity, as IR-059 requires (identity-registry :632-638). Order
   (pick): after `change_sink` and `mirror`, which `sync` appends in that
   order today (`mirror.rs`:377-382); the mirror proposal's O3 gains the
   name and the order. Like `mirror`, it cannot say what changed (no
@@ -477,7 +477,7 @@ without acknowledgement.
 The two precedents conflict: a deployment setting that weakens a gate
 needs no acknowledgement today (`SKYOAUTH_SINGLE_ACTOR_MODE`,
 `README.md`:337-339), while the online toggle-off ruling needs
-`acknowledge_widening` (identity-registry :490-494). Options:
+`acknowledge_widening` (identity-registry :492-496). Options:
 
 | Option | Widening | Actor in the audit event | Cost |
 | --- | --- | --- | --- |
@@ -631,10 +631,9 @@ by the audit event, the WARN line and the listing.
   classifies the key in `check_accepted_key` (:552-577); a sibling
   returns the algorithm with the hash, and the existing function keeps
   its signature. Checker create and rotation: from the request's DER.
-  Bootstrap: the local transport derives it from `credential_spki` and
-  passes it to `bootstrap_instance`, which takes the identity string
-  today (identity-registry :775-780). Restore: it enrolls from the plan's
-  hash alone (`recovery.rs`:2133-2141), so the issue records the
+  Bootstrap: from the DER key, which `bootstrap_instance` takes and
+  derives the identity from itself (identity-registry §7.3 "Checkers",
+  :777-783). Restore: it enrolls from the plan's hash alone (`recovery.rs`:2133-2141), so the issue records the
   algorithm on the operation row and the restore copies it (section 5,
   "Restore").
 
@@ -739,7 +738,7 @@ even with every key `allowed`:
 
 - **The identity ruling:** narrowing inside it; refusing `p256` or
   `ed25519` for identities is the user's own choice through the
-  deployment, but the ruling's text (identity-registry §7.3, :762-767:
+  deployment, but the ruling's text (identity-registry §7.3, :764-769:
   "MUST accept only Ed25519 ... and ECDSA P-256"; design :808; tasks
   :1028) then needs a sentence that a deployment policy may refuse
   either. A contract the user confirmed, so the amendment is user-gated
@@ -922,9 +921,9 @@ Each slice changes these with its code (section 7; not edited here):
   `ResourceServerChecker(...)` (:217-218), `AdminCredential(...)` (:377),
   `AdministrativeOperation(...)` (:381-385) and
   `InstanceSecurityPolicy(...)` (:240-241);
-- identity-registry: §7.3 (:758-780, the amendment, slice 2a) and its
-  `ResourceServerChecker(...)` model (:750-751); the policy row's column
-  list (:475-477) and IR-053; IR-059 (:630-679), its list of inferred
+- identity-registry: §7.3 (:760-786, the amendment, slice 2a) and its
+  `ResourceServerChecker(...)` model (:752-753); the policy row's column
+  list (:477-479) and IR-053; IR-059 (:632-681), its list of inferred
   names, with `change_algorithms` and the four `use_flagged_algorithm`
   actions;
 - `service/src/persistence/registry/recovery.rs` module docs: the
@@ -943,9 +942,11 @@ Each slice changes these with its code (section 7; not edited here):
   configuration that is read-only online gains the policy);
 - public-api :449 (the read-only member), a row for
   `/admin/v1/signature-algorithms` and API-156 (if W2); no `warnings`
-  member and no new error code, so `_wire/errors.v1.json`,
-  `docs/contracts/errors-retry.md` and the planned
-  `_wire/admin_http.v1.json` are unchanged (section 4, section 5);
+  member and no new error code, so `docs/contracts/errors-retry.md` and
+  the planned `_wire/admin_http.v1.json` are unchanged (section 4,
+  section 5); `_wire/errors.v1.json` changes in slice 0 only in the
+  `applies_when` and `notes` text of `invalid_request` (the algorithm name
+  clause and the set-difference caveat), not in a code or a status;
 - `service/src/persistence/registry/event_actions.rs` (five actions);
 - `service/src/admin_http/error.rs`: `from_source_write` and
   `from_approval`'s exhaustive match for the new `SourceWriteError`

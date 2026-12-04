@@ -652,7 +652,8 @@ async fn apply_enable(
 }
 
 /// Step 5 of a trust source create's approve: the create's steps from the
-/// plan (D26): the syntax of its destinations again, each entry
+/// plan (D26): the syntax of its destinations again, its algorithm names
+/// (a name outside the known set is [`ApprovalError::Source`]), each entry
 /// `FOR SHARE` and the insert. The tenant is the operation's; a plan that
 /// names another is [`ApprovalError::PlanIntegrity`] (inferred: the
 /// request writes the operation in the source's tenant, so another value

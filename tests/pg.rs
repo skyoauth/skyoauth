@@ -30,7 +30,7 @@
 //! and A49 wire tests and of `demo::m1a_6`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 wire tests and
-//! of `demo::m1a_6`: every table's rows and the audit chain head, which a
+//! of `demo::m1a_6` and `demo::m1a_5`: every table's rows and the audit chain head, which a
 //! refusal must leave as they were. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
@@ -85,7 +85,11 @@
 //! its `SKYOAUTH_DEMO_BLESS=1` rewrite), `demo::redaction`, the redaction
 //! check every transcript passes before it is written (the rules of
 //! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
-//! journey, today `demo::m1a_6` (M1a-6, fail closed: a missing role, a
+//! journey, today `demo::m1a_5` (M1a-5, recovery: the service's local
+//! transport on a private socket as raw JSON lines, the `skyoauth-operator`
+//! library as the workstation that checks and signs the challenge, the
+//! restore and its replay refused; Linux on x86_64, aarch64 and riscv64
+//! only), `demo::m1a_6` (M1a-6, fail closed: a missing role, a
 //! token or claim in place of a registered credential, a closed bootstrap),
 //! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
@@ -190,6 +194,18 @@ mod harness {
 }
 
 mod demo {
+    // M1a-5 binds the service's local transport on a socket: the same
+    // targets as `harness::local_client_round_trip`, above.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "m1a_5.rs"]
+    mod m1a_5;
     #[path = "m1a_6.rs"]
     mod m1a_6;
     #[path = "m1a_8.rs"]

@@ -211,9 +211,9 @@ CREATE TABLE trust_source (
     -- allowlist names at least one (inferred).
     audiences                      skyoauth_string_list NOT NULL
         CHECK (jsonb_array_length(audiences) > 0),
-    -- The algorithm allowlist (design section 5.4); the value set is open
-    -- (OQ-TP-3), so only non-empty names are checked, and at least one
-    -- (inferred).
+    -- The algorithm allowlist (design section 5.4): non-empty names, at
+    -- least one (inferred); the service also refuses a name it adds outside
+    -- its known set, which is provisional (OQ-TP-3).
     algorithms                     skyoauth_string_list
         CHECK (jsonb_array_length(algorithms) > 0),
     -- Evidence bounds (T11.1); no shape is specified (inferred: a JSON

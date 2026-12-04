@@ -262,12 +262,15 @@
 //!   deployment operator's tooling does, and bootstrap checks it, or its
 //!   equality with an adopted policy row).
 //! - `credential_spki` is the DER `SubjectPublicKeyInfo` of the operator's
-//!   mTLS key; the transport derives `public_identity` from it with
+//!   mTLS key; `public_identity` is derived from it with
 //!   [`canonical_public_identity`](crate::identity::canonical_public_identity),
-//!   never from a client-supplied identity string, so it accepts only a
-//!   valid Ed25519 or ECDSA P-256 key in its one `SubjectPublicKeyInfo`
-//!   form ([`crate::identity`], "One form per accepted algorithm" and "Key
-//!   validity").
+//!   never from a client-supplied identity string, so the transport accepts
+//!   only a valid Ed25519 or ECDSA P-256 key in its one
+//!   `SubjectPublicKeyInfo` form ([`crate::identity`], "One form per
+//!   accepted algorithm" and "Key validity"), refusing any other with
+//!   `invalid_request` before the registry call. A bootstrap passes the DER
+//!   key to the registry, which derives the identity itself; an issue
+//!   derives it here and puts it in the plan.
 //! - `issue_challenge` builds the closed eight-member plan: the instance
 //!   and the key epoch from the recovery state read in the same
 //!   transaction (the issue reads it again `FOR SHARE` and refuses a plan
@@ -293,7 +296,9 @@
 //!   2048 bytes; no space and no control character, U+0000 to U+001F and
 //!   U+007F to U+009F, the C1 controls included: exactly what
 //!   `admin_credential_trust_anchor_ref_no_space_check` refuses under the
-//!   `C` collation) before the issue too, whose plan only the restore
+//!   `C` collation) with the registry's own check,
+//!   [`is_valid_trust_anchor_ref`](crate::persistence::registry::is_valid_trust_anchor_ref),
+//!   before the issue too, whose plan only the restore
 //!   stores in a credential, so no challenge is issued that no restore
 //!   could use.
 //! - For the same reason an issue whose replacement key a credential
