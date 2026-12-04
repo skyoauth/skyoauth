@@ -22,12 +22,15 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   marked "(lead, 2026-12-03)", and the delta review's rulings N1 to N14
   (marked with their number where they change a rule). They are the
   lead's, not the user's.
-- **User decisions this proposal needs** (the lead takes them to the user;
-  see [Open questions](#open-questions)): the new `rustls` edge of
-  `operator/` (it widens the trust surface; the lead recommends approval),
-  the protection of a key file on Windows, real OS and hardware signer
-  adapters for S9c, and the exit code of a pending gated write (a lead
-  interim until then).
+- **User decisions on this proposal** (the user, 2026-12-04, relayed by
+  the lead; see [Open questions](#open-questions)): the new `rustls` edge
+  of `operator/` is approved for S9a; the file key source on Windows is
+  accepted until S9c with no protection checked, the residual documented
+  and the help warning of it (option (b); inferred, until the lead
+  confirms the reading with the user), so every `remote` command runs on
+  Windows. Still open for the user: real OS and hardware signer adapters
+  for S9c, and the exit code of a pending gated write (a lead interim
+  until then).
 - **Earlier rulings it keeps:** ADR-013 item 6; tasks §13 D1, D5 and "TLS
   dependency"; the D2 exit codes and reconcile rulings of 2026-11-27
   ([D2, Rulings](operator-cli-online.md#rulings)); the user's D3 widening
@@ -80,8 +83,9 @@ A `remote` command family in the existing binary, built on a library
 1. **S9a, transport**: configuration, key loading, the TLS client, the
    HTTP/1.1 client, the instance binding, redaction, and one read command,
    `remote status` (the instance-identity read), as the vertical slice.
-   Ready with the conditions of this revision (lead, 2026-12-03); it needs
-   the user's decision on the `rustls` edge first.
+   Ready with the conditions of this revision (lead, 2026-12-03); the
+   user approved the `rustls` edge for it (2026-12-04, relayed by the
+   lead).
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
    (S6 and S7 then put them on the wire), each a thin command over one
    route. **Blocked** (lead, 2026-12-03) on: the
@@ -164,9 +168,10 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 - **User decision** (lead, 2026-12-03): a new direct dependency edge of
   `operator/` widens the workstation client's trust surface (ring's C and
   assembly, a TLS stack, the PEM decoder), so it goes to the user. The
-  lead recommends approval: ADR-013 item 6 allows it (`rustls` is not a
+  lead recommended approval: ADR-013 item 6 allows it (`rustls` is not a
   server, database or native-OAuth dependency), it adds no locked package,
-  and it is the stack the service's listener uses.
+  and it is the stack the service's listener uses. **Decided** (the user,
+  2026-12-04, relayed by the lead): approved for S9a.
 - Whether `ring` builds in all three `native-3os` legs (Windows needs the
   C toolchain the leg already has) is checked in S9a.
 
@@ -478,7 +483,7 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write; after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a key source not supported in M1a, and every `remote` command on a platform where the file key source is refused (Windows, if the user takes the recommendation), before any file is read, as D2's Q7. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. The file key source is accepted on Windows (option (b), inferred), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -703,9 +708,11 @@ Windows keystores in CI need their own setup).
   URL-safe, padded and unpadded (the PEM body is the standard form); also
   the endpoint, `--server-name` and every path given.
 - **Per platform:** the `operator` job runs on ubuntu, macOS and Windows;
-  the owner and mode refusal is Unix only; the Windows leg checks the exit
-  2 of every `remote` command with no file read (if the recommendation is
-  taken), and that the TLS client builds and passes its in-memory tests.
+  the owner and mode refusal is Unix only. The Windows leg runs the
+  `remote` commands against the test acceptor with the file key source
+  (option (b), inferred): the key file is read with no protection check,
+  the help's residual warning is asserted (pick), and the TLS client builds and
+  passes its in-memory tests; the owner and mode cases do not run there.
 - **Pin test** of the `rustls` line and lock entry (above).
 
 ## Not in S9
@@ -727,7 +734,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 2. **User decision: Windows key-file protection until S9c.** **Decided**
    (the user, 2026-12-04, relayed by the lead): accepted until S9c, that
    is the file key source on Windows with no protection checked, read as
-   option (b) (inferred). Options:
+   option (b) (inferred, until the lead confirms with the user). Its
+   consequences: no `remote` command exits 2 on Windows for its platform
+   (Exit codes), and the Windows `operator` CI leg runs the `remote`
+   commands (Tests, "Per platform"). Options:
    (a) refuse the file key source on Windows in S9a (exit 2, as D2's online
    commands) until a Windows adapter exists; (b) accept it with no
    protection checked, the residual documented and the help warning of it,

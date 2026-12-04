@@ -334,7 +334,7 @@ The sink-changed record that IR-053 sent "first ... to the old sink" is
 the external sink's, not a row write, and is outside this proposal. Since
 the user's ruling on D6d (2026-12-04, relayed by the lead), IR-053 makes
 the `change_sink` event above that record, sent as the first event of the
-new sink's stream, with a best-effort drain of the old one.
+new sink's stream; the old sink is drained, best-effort, only when the deployment supplies its settings (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`).
 
 ### 7. The S2a and S8 split
 

@@ -295,9 +295,9 @@ IR-053, OQ-TM-12 and tasks section 3 amended to it. D6b is safe
 without it: it forwards only under one digest (above) and refuses and alerts
 when the cursor was advanced under another.
 
-The contract says a change "first emits a sink-changed event to the old
-sink, plus an audit event". The old sink's settings are gone at the restart
-that applies the change. Two options, written honestly:
+The contract, as amended by the ruling, says: "The sink-changed record is the `instance_security_policy.change_sink` event (IR-059) written by the mirror's digest change", "the new sink's stream MUST start with that event", and "Only when the deployment supplies the previous sink's settings (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`) is the old sink drained, best-effort, so it may never receive that event" (IR-053).
+Before the ruling it said a change "first emits a sink-changed event to the old sink, plus an audit event"; the options below answer that text.
+The old sink's settings are gone at the restart that applies the change. Two options, written honestly:
 
 **Option (i): keep the previous settings for one restart.**
 - The deployment supplies the new settings and, for one restart, the
