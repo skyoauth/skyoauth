@@ -134,6 +134,10 @@ impl AdminHttpError {
     pub const NOT_FOUND: Self = Self::of(ErrorCode::NotFound);
     /// A malformed request.
     pub const INVALID_REQUEST: Self = Self::of(ErrorCode::InvalidRequest);
+    /// An unavailable store without `Retry-After`: also a write whose
+    /// `COMMIT` failed, whose outcome is unknown (see the module docs of
+    /// [`crate::admin_http`], "Writes").
+    pub const AUTH_UNAVAILABLE: Self = Self::of(ErrorCode::AuthUnavailable);
 
     const fn of(code: ErrorCode) -> Self {
         Self { code, retry: false }
@@ -1062,6 +1066,7 @@ mod tests {
         assert_eq!(seen(AdminHttpError::UNAUTHENTICATED), UNAUTHENTICATED);
         assert_eq!(seen(AdminHttpError::NOT_FOUND), NOT_FOUND);
         assert_eq!(seen(AdminHttpError::INVALID_REQUEST), INVALID);
+        assert_eq!(seen(AdminHttpError::AUTH_UNAVAILABLE), UNAVAILABLE);
     }
 
     /// Every not-found of every family is one response, byte for byte.
