@@ -19,7 +19,8 @@
 //!   create and a widening update applied at once or pending, a
 //!   disable-only update applied at once as not widening. Each authorizes
 //!   the operator, checks the source's egress destinations against the
-//!   egress allowlist and, when the write is applied, writes the row and
+//!   egress allowlist and the algorithm names it adds against the known
+//!   set and, when the write is applied, writes the row and
 //!   appends its audit event, in the caller's transaction. See the
 //!   [`source`] module for the rules, the lock order and what is not done
 //!   here.
@@ -52,6 +53,6 @@ pub use keyset::{
     submit_create_version, submit_enable_version, validate_upload,
 };
 pub use source::{
-    DISCOVERY_URL, SourceAudit, SourceWriteError, TOKEN_REVIEW_ENDPOINT, submit_create_source,
-    submit_update_source,
+    ALGORITHMS, AlgorithmNameReason, DISCOVERY_URL, SourceAudit, SourceWriteError,
+    TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_update_source,
 };

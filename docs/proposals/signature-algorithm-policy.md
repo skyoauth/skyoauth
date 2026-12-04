@@ -942,9 +942,11 @@ Each slice changes these with its code (section 7; not edited here):
   configuration that is read-only online gains the policy);
 - public-api :449 (the read-only member), a row for
   `/admin/v1/signature-algorithms` and API-156 (if W2); no `warnings`
-  member and no new error code, so `_wire/errors.v1.json`,
-  `docs/contracts/errors-retry.md` and the planned
-  `_wire/admin_http.v1.json` are unchanged (section 4, section 5);
+  member and no new error code, so `docs/contracts/errors-retry.md` and
+  the planned `_wire/admin_http.v1.json` are unchanged (section 4,
+  section 5); `_wire/errors.v1.json` changes in slice 0 only in the
+  `applies_when` and `notes` text of `invalid_request` (the algorithm name
+  clause and the set-difference caveat), not in a code or a status;
 - `service/src/persistence/registry/event_actions.rs` (five actions);
 - `service/src/admin_http/error.rs`: `from_source_write` and
   `from_approval`'s exhaustive match for the new `SourceWriteError`

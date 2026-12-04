@@ -35,6 +35,7 @@ use common::TestDb;
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use skyoauth_service::{
+    admin_http::{AdminHttpError, from_approval, from_source_write},
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{
         Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, DigestEnvelope,
@@ -84,6 +85,8 @@ const ALLOWED: &[Algorithm] = DEFAULT_ALLOWED_ALGORITHMS;
 const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 /// Another enabled `oidc_discovery` entry.
 const DISCOVERY_2: &str = "https://issuer2.example/.well-known/openid-configuration";
+/// A destination that no egress entry lists.
+const UNLISTED_DISCOVERY: &str = "https://unlisted.example/.well-known/openid-configuration";
 /// A disabled `oidc_discovery` entry.
 const DISCOVERY_OFF: &str = "https://disabled.example/.well-known/openid-configuration";
 /// An enabled `token_review` entry.
@@ -2229,6 +2232,329 @@ async fn destinations_must_be_in_canonical_form() {
     }
     assert_eq!(clock.samples(), 0);
     assert_eq!(source_row(&pool, "src_1").await, None);
+    db.drop([pool]).await;
+}
+
+/// The refusal of an algorithm name outside the known set: the member,
+/// never the name.
+const UNKNOWN_ALGORITHM: &str = "AlgorithmName { member: \"algorithms\", reason: Unknown }";
+
+/// The JWS names the service knows (`jwk::KNOWN_ALGORITHMS`; provisional,
+/// OQ-TP-3).
+const KNOWN_NAMES: [&str; 6] = ["RS256", "PS256", "ES256", "ES384", "ES512", "EdDSA"];
+
+/// `names` as an `algorithms` list.
+fn algorithms(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|&name| name.into()).collect())
+}
+
+/// The status and code of a wire error.
+fn wire(err: &AdminHttpError) -> (u16, &'static str) {
+    (err.status().as_u16(), err.code().as_str())
+}
+
+/// `result` is the refusal of an unknown algorithm name, 400
+/// `invalid_request` on the wire: the requester submitted the name.
+#[track_caller]
+fn refused_unknown<T: Debug>(result: Result<T, SourceWriteError>, case: &str) {
+    let err = result.expect_err(case);
+    assert_eq!(format!("{err:?}"), UNKNOWN_ALGORITHM, "{case}");
+    assert_eq!(
+        wire(&from_source_write(&err)),
+        (400, "invalid_request"),
+        "{case}"
+    );
+}
+
+/// Algorithm names (slice 0 of
+/// `docs/proposals/signature-algorithm-policy.md`, F1; ADR-005 item 8): a
+/// create that names an algorithm outside the known JWS names (`none`, a
+/// symmetric `HS256`, another spelling of a known name) is refused before
+/// any statement, direct or requested, by an authorized requester or not,
+/// whatever the mode, naming the member only; nothing is written. Every
+/// known name is accepted, alone and together.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_refuses_an_unknown_algorithm_name() {
+    let (db, pool) = seeded().await;
+    let unknown: [&[&str]; 7] = [
+        &["none"],
+        &["HS256"],
+        &["RS256", "HS256"],
+        &["es256"],
+        &["EdDSA", "Ed25519"],
+        &["RS256 "],
+        &["ES256", "None"],
+    ];
+    for (widening, single_actor) in [(true, false), (true, true), (false, false)] {
+        set_policy(&pool, widening, single_actor).await;
+        let before = snapshot(&pool).await;
+        for names in unknown {
+            for template in [oidc("src_1", DISCOVERY), uploaded("src_1")] {
+                let new = NewTrustSource {
+                    algorithms: algorithms(names),
+                    ..template
+                };
+                let case = format!("{widening} {single_actor} {names:?} {:?}", new.kind);
+                let mut tx = pool.begin().await.unwrap();
+                let direct = create_source(&mut tx, "key_trust", &new, &audit("evt_d")).await;
+                tx.rollback().await.unwrap();
+                refused_unknown(direct, &case);
+                for key in ["key_trust", "key_both", "key_sec1"] {
+                    refused_unknown(submit_create(&pool, key, "op_x", true, &new).await, &case);
+                }
+            }
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    // The policy is (false, false) now: a create applies at once.
+    for (index, name) in KNOWN_NAMES.into_iter().enumerate() {
+        let new = NewTrustSource {
+            algorithms: algorithms(&[name]),
+            ..oidc(&format!("src_k{index}"), DISCOVERY)
+        };
+        assert_eq!(direct_create(&pool, &new).await.algorithms, new.algorithms);
+    }
+    let all = NewTrustSource {
+        algorithms: algorithms(&KNOWN_NAMES),
+        ..uploaded("src_all")
+    };
+    let created = applied(submit_create(&pool, "key_trust", "op_all", true, &all).await);
+    assert_eq!(created.algorithms, all.algorithms);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An update is checked only for the names it adds to the stored list
+/// (F6; the proposal's "Per trust source kind"): an added unknown name is
+/// refused once the stored row is read, direct or requested, pending or
+/// applied at once, a disable that also adds one included, and nothing is
+/// written. A name the stored row already holds is never refused, also an
+/// unknown one stored before the check (here by the bare registry
+/// writer): a disable-only update, a re-enable and its approval, a rename,
+/// an update that adds a known name beside it or reorders the list all
+/// apply. A name dropped and then added again is added.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_update_refuses_only_an_added_unknown_algorithm_name() {
+    let (db, pool) = seeded().await;
+    let source = direct_create(&pool, &oidc("src_1", DISCOVERY)).await;
+    assert_eq!(source.algorithms, algorithms(&["RS256"]));
+    let legacy = registry::test_support::create_trust_source(
+        &pool,
+        &NewTrustSource {
+            algorithms: algorithms(&["RS256", "none"]),
+            ..oidc("src_0", DISCOVERY_2)
+        },
+    )
+    .await
+    .unwrap();
+
+    // Added unknown names, on a source that holds only known ones.
+    let added: [&[&str]; 5] = [
+        &["RS256", "HS256"],
+        &["none"],
+        &["HS256", "RS256"],
+        &["RS256", "rs256"],
+        &["RS256", "RS256", "none"],
+    ];
+    for (widening, single_actor) in [(true, false), (false, false)] {
+        set_policy(&pool, widening, single_actor).await;
+        let before = snapshot(&pool).await;
+        for names in added {
+            let mut add = changes(&source);
+            add.algorithms = algorithms(names);
+            let mut disable_and_add = add.clone();
+            disable_and_add.status = Status::Disabled;
+            for update in [add, disable_and_add] {
+                let case = format!("{widening} {names:?} {:?}", update.status);
+                refused_unknown(direct_update(&pool, "src_1", 1, &update).await, &case);
+                for key in ["key_trust", "key_both"] {
+                    refused_unknown(
+                        submit_update(&pool, key, "op_x", true, ("src_1", 1), &update).await,
+                        &case,
+                    );
+                }
+            }
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
+
+    // The names are checked before any egress entry lock: an update that adds
+    // an unknown name and also moves the discovery URL to a destination with
+    // no egress entry is the name's 400, not the destination's 409.
+    set_policy(&pool, true, false).await;
+    let before = snapshot(&pool).await;
+    let mut both = changes(&source);
+    both.algorithms = algorithms(&["RS256", "none"]);
+    both.discovery_url = Some(UNLISTED_DISCOVERY.into());
+    refused_unknown(
+        direct_update(&pool, "src_1", 1, &both).await,
+        "added name and unlisted destination, direct",
+    );
+    for key in ["key_trust", "key_both"] {
+        refused_unknown(
+            submit_update(&pool, key, "op_x", true, ("src_1", 1), &both).await,
+            "added name and unlisted destination, requested",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // An unknown name the stored row holds is echoed, never refused.
+    set_policy(&pool, true, false).await;
+    let disabled = applied(
+        submit_update(
+            &pool,
+            "key_trust",
+            "op_1",
+            false,
+            ("src_0", legacy.revision),
+            &with_status(&legacy, Status::Disabled),
+        )
+        .await,
+    );
+    assert_eq!(disabled.status, Status::Disabled);
+    assert_eq!(disabled.algorithms, algorithms(&["RS256", "none"]));
+    assert_eq!(last_event(&pool).await.7, "success");
+    let request = pending(
+        submit_update(
+            &pool,
+            "key_trust",
+            "op_2",
+            true,
+            ("src_0", disabled.revision),
+            &with_status(&disabled, Status::Enabled),
+        )
+        .await,
+    );
+    let prepared = prepare(&pool, "key_sec1", "op_2").await.unwrap();
+    let clock = TestClock::new(at(10));
+    let enabled =
+        applied_source(approve(&pool, "key_sec1", &prepared, &echo(&request), &*clock).await);
+    assert_eq!(enabled.status, Status::Enabled);
+    assert_eq!(enabled.algorithms, algorithms(&["RS256", "none"]));
+    set_policy(&pool, false, false).await;
+    let named = applied(
+        submit_update(
+            &pool,
+            "key_trust",
+            "op_3",
+            true,
+            ("src_0", enabled.revision),
+            &renamed(&enabled, "legacy"),
+        )
+        .await,
+    );
+    assert_eq!(named.algorithms, algorithms(&["RS256", "none"]));
+    let mut known_added = changes(&named);
+    known_added.algorithms = algorithms(&["RS256", "none", "ES256"]);
+    let known_added = applied(
+        submit_update(
+            &pool,
+            "key_trust",
+            "op_4",
+            true,
+            ("src_0", named.revision),
+            &known_added,
+        )
+        .await,
+    );
+    let mut reordered = changes(&known_added);
+    reordered.algorithms = algorithms(&["none", "ES256", "RS256"]);
+    let reordered = direct_update(&pool, "src_0", known_added.revision, &reordered)
+        .await
+        .unwrap();
+    assert_eq!(
+        reordered.algorithms,
+        algorithms(&["none", "ES256", "RS256"])
+    );
+
+    // Beside a stored unknown name, another unknown one is still added.
+    let before = snapshot(&pool).await;
+    let mut another = changes(&reordered);
+    another.algorithms = algorithms(&["none", "ES256", "RS256", "HS256"]);
+    refused_unknown(
+        direct_update(&pool, "src_0", reordered.revision, &another).await,
+        "another",
+    );
+    refused_unknown(
+        submit_update(
+            &pool,
+            "key_trust",
+            "op_x",
+            true,
+            ("src_0", reordered.revision),
+            &another,
+        )
+        .await,
+        "another",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    // Dropped, then added again: added.
+    let mut dropped = changes(&reordered);
+    dropped.algorithms = algorithms(&["ES256", "RS256"]);
+    let dropped = direct_update(&pool, "src_0", reordered.revision, &dropped)
+        .await
+        .unwrap();
+    let mut again = changes(&dropped);
+    again.algorithms = algorithms(&["ES256", "RS256", "none"]);
+    refused_unknown(
+        direct_update(&pool, "src_0", dropped.revision, &again).await,
+        "again",
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// At the approval, a stored plan's names are checked again, a create's
+/// all of them and an update's those it adds to the row locked at the
+/// operation's revision: a create plan that names an unknown algorithm and
+/// an update plan that adds one (plans the request would never have
+/// written) are refused, 409 `not_approvable` on the wire (the approver
+/// submitted neither), write nothing and leave the operation pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_approval_refuses_a_plan_that_adds_an_unknown_algorithm_name() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, true, false).await;
+    let source = direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    let mut add = changes(&source);
+    add.algorithms = algorithms(&["RS256", "HS256"]);
+    let create = NewTrustSource {
+        algorithms: algorithms(&["none"]),
+        ..oidc("src_1", DISCOVERY)
+    };
+    let clock = TestClock::new(at(10));
+    for (id, kind, expected_revision, plan) in [
+        ("op_c", CREATE, 0, create_plan(&create)),
+        (
+            "op_u",
+            UPDATE,
+            1,
+            update_plan("src_0", &add, &["algorithms"]),
+        ),
+    ] {
+        let echo = insert_raw(&pool, &raw(id, kind, expected_revision, plan, None)).await;
+        let prepared = prepare(&pool, "key_sec1", id).await.unwrap();
+        let before = snapshot(&pool).await;
+        let err = approve(&pool, "key_sec1", &prepared, &echo, &*clock)
+            .await
+            .expect_err(id);
+        assert_eq!(
+            format!("{err:?}"),
+            format!("Source({UNKNOWN_ALGORITHM})"),
+            "{id}"
+        );
+        assert_eq!(wire(&from_approval(&err)), (409, "not_approvable"), "{id}");
+        assert_eq!(snapshot(&pool).await, before, "{id}");
+        assert_eq!(operation(&pool, id).await.outcome, "pending", "{id}");
+    }
+    assert_eq!(clock.samples(), 0);
+    assert_eq!(source_row(&pool, "src_1").await, None);
+    assert_eq!(
+        source_row(&pool, "src_0").await.unwrap().algorithms,
+        algorithms(&["RS256"])
+    );
     db.drop([pool]).await;
 }
 
