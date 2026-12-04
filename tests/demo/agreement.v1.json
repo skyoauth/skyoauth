@@ -1,5 +1,5 @@
 {
-  "about": "Boundary cases run through both transcript checks, scripts/demo/transcript.mjs (transcript.test.mjs) and its Rust mirror (tests/demo/redaction.rs, demo::redaction::rust_and_node_agree_on_the_shared_boundaries). A line is the concatenation of its parts; a part {\"repeat\": s, \"times\": n} is s written n times. A case with `secret_file` checks the transcript against the values of that --secret-file (Node: secretsFromFile; Rust: Secrets::add_test_key_file), written under its name. `refused` lists every expected problem by line and a text both checks' messages contain.",
+  "about": "Boundary cases run through both transcript checks, scripts/demo/transcript.mjs (transcript.test.mjs) and its Rust mirror (tests/demo/redaction.rs, demo::redaction::rust_and_node_agree_on_the_shared_boundaries). A line is the concatenation of its parts; a part {\"repeat\": s, \"times\": n} is s written n times. A case with `secret_file` checks the transcript against the values of that --secret-file (Node: secretsFromFile; Rust: Secrets::add_test_key_file), written under its name. `refused` lists every expected problem by line (for a problem across records, the line of the last record, where the Node checker reports it) and a text both checks' messages contain.",
   "transcripts": [
     {
       "name": "an output record of 16384 bytes (160 lines of 100 characters and one of 28, as Node's 200 lines of 100)",
@@ -207,6 +207,172 @@
         ]
       ],
       "refused": []
+    },
+    {
+      "name": "a hex run of 128 digits over two lines, the second indented by 10 spaces (the unindented form)",
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"signature: ",
+          {
+            "repeat": "0123456789abcdef",
+            "times": 4
+          },
+          "\\n          ",
+          {
+            "repeat": "fedcba9876543210",
+            "times": 4
+          },
+          "\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "hex run of 96 or more digits (signature-sized)"
+        }
+      ]
+    },
+    {
+      "name": "a hex run of 128 digits over two adjacent records, the second record holding an indented line (the unindented form of a pair)",
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"sig: ",
+          {
+            "repeat": "0123456789abcdef",
+            "times": 3
+          },
+          "\"}"
+        ],
+        [
+          "{\"step\":2,\"type\":\"output\",\"text\":\"",
+          {
+            "repeat": "fedcba9876543210",
+            "times": 2
+          },
+          "\\n          ",
+          {
+            "repeat": "0123456789abcdef",
+            "times": 3
+          },
+          "\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 3,
+          "rule": "hex run of 96 or more digits (signature-sized)"
+        }
+      ]
+    },
+    {
+      "name": "two 48-digit hex values side by side on an indented line (spaces other than indentation are kept)",
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"digests:",
+          "\\n          ",
+          {
+            "repeat": "0123456789abcdef",
+            "times": 3
+          },
+          " ",
+          {
+            "repeat": "fedcba9876543210",
+            "times": 3
+          },
+          "\"}"
+        ]
+      ],
+      "refused": []
+    },
+    {
+      "name": "two 64-digit hex values on adjacent indented lines, no allow marker",
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"public keys:",
+          "\\n          ",
+          {
+            "repeat": "0123456789abcdef",
+            "times": 4
+          },
+          "\\n          ",
+          {
+            "repeat": "fedcba9876543210",
+            "times": 4
+          },
+          "\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "hex run of 96 or more digits (signature-sized)"
+        }
+      ]
+    },
+    {
+      "name": "a mixed base64url run of 86 characters over two indented lines of 43",
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"sig:",
+          "\\n          ",
+          {
+            "repeat": "Ab9_",
+            "times": 10
+          },
+          "Ab9",
+          "\\n          ",
+          {
+            "repeat": "Zz8-",
+            "times": 10
+          },
+          "Zz8",
+          "\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "base64url run of 86 or more characters (signature-sized)"
+        }
+      ]
+    },
+    {
+      "name": "a secret-file value wrapped over an indented line",
+      "secret_file": {
+        "name": "wrap.test-key.json",
+        "content": "{\"keys\":[{\"seed\":\"wrapped-seed-value-0042\"}]}"
+      },
+      "lines": [
+        [
+          "{\"step\":0,\"type\":\"chapter\",\"text\":\"M1a-99: agreement\"}"
+        ],
+        [
+          "{\"step\":1,\"type\":\"output\",\"text\":\"seed: wrapped-seed-",
+          "\\n          ",
+          "value-0042\"}"
+        ]
+      ],
+      "refused": [
+        {
+          "line": 2,
+          "rule": "the value of wrap.test-key.json keys[0].seed"
+        }
+      ]
     }
   ],
   "duplicate_secret_file": {

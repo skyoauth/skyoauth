@@ -199,10 +199,15 @@ Refused in each line of a record's text:
   date is allowed.
 
 Refused in a record's text, in that text with its line feeds removed (and
-with them replaced by spaces), in each pair of adjacent records of any type,
-and in each run of three or more consecutive `output` and `note` records
-(texts concatenated directly, and joined with spaces); these joined forms
-are what the allow marker below and the Authorization rule refer to:
+with them replaced by spaces, and unindented: each run of spaces after a
+line feed removed with the line feed, so a value printed over indented
+continuation lines, as the journeys print a reply, is joined whole; other
+spaces are kept), in each pair of adjacent records of any type, and in each
+run of three or more consecutive `output` and `note` records (texts
+concatenated directly, joined with spaces, and each unindented then
+concatenated directly; a record's own leading spaces are kept); these
+joined forms are what the allow marker below and the Authorization rule
+refer to:
 
 - a PEM header (`-----BEGIN ...-----`);
 - a JWT-shaped string (`eyJ...` with two more dot-separated segments);
@@ -248,9 +253,10 @@ are what the allow marker below and the Authorization rule refer to:
 - `--secret-env` and `--secret-file` values.
 
 `"allow":"hex-across-lines"` lifts only the hex rule, only from the joined
-forms that hold the marked record, for output such as two bare public keys
-on adjacent lines. The hex rule still applies to each line, every other
-rule still applies, and secret values are refused with the marker too.
+forms that hold the marked record (the unindented ones too), for output
+such as two bare public keys on adjacent lines, indented or not. The hex
+rule still applies to each line, every other rule still applies, and secret
+values are refused with the marker too.
 Within a run of `output` and `note` records that holds marked records, each
 stretch of three or more unmarked records between them is checked as its
 own joined form, so a signature split over them is still refused (shorter
@@ -259,9 +265,10 @@ stretches are already covered as pairs).
 This is a check for known shapes and known values, not a proof that a
 transcript holds no secret. Not found: a credential of another shape; a
 64-digit key or seed that is not a fixture's; a value split by anything but
-line breaks and record boundaries (spaces, other characters, a different
-encoding); a value split over three or more records unless they are all
-`output` or `note`. A review still reads every golden
+line breaks, the spaces that indent the line after one, and record
+boundaries (other spaces, a record's own leading spaces, other characters,
+a different encoding); a value split over three or more records unless
+they are all `output` or `note`. A review still reads every golden
 transcript.
 
 ## Timing and determinism

@@ -29,11 +29,13 @@
 // line longer than the cap; a missing final line feed; and
 // the SECRET_RULES (PEM blocks, JWT-shaped strings, Bearer credentials,
 // signature-sized hex and base64url runs) and the values of --secret-env
-// variables and --secret-file keys, each also across line breaks and
-// adjacent records (validateTranscript says exactly which joined forms).
+// variables and --secret-file keys, each also across line breaks (with or
+// without the indentation of the next line) and adjacent records
+// (validateTranscript says exactly which joined forms).
 // It is a check for known shapes and known values, not a proof that a
 // transcript holds no secret: a credential of another shape, or one split
-// by more than line breaks and record boundaries, is not found.
+// by more than line breaks, the indentation after them and record
+// boundaries, is not found.
 //
 // Errors are printed as file:line: message; a message names the rule, or
 // the expected field, type or JSON position, and never repeats the record's
@@ -74,12 +76,12 @@ export const MIN_SECRET_LENGTH = 8;
 // Allow markers: the optional fourth field `allow` of a record. The only one
 // is "hex-across-lines": it lifts the signature-sized hex rule from the
 // joined forms (below) that hold this record (never from a stretch of
-// unmarked records beside it), for output such as two 64-digit
-// public keys on adjacent lines, which joined look like one 128-digit
-// signature and cannot be told apart from one. Every other rule still
-// applies to the record and to its joined forms, the hex rule still applies
-// to each of its lines, and --secret-env and --secret-file values are
-// refused everywhere.
+// unmarked records beside it), the unindented ones included, for output
+// such as two 64-digit public keys on adjacent lines, indented or not,
+// which joined look like one 128-digit signature and cannot be told apart
+// from one. Every other rule still applies to the record and to its joined
+// forms, the hex rule still applies to each of its lines, and --secret-env
+// and --secret-file values are refused everywhere.
 export const ALLOW_MARKERS = ['hex-across-lines'];
 
 // Secret rules. Each is a regular expression or a test function, applied to
@@ -484,14 +486,19 @@ function pemVariants(value) {
 // applied to these forms, so a value wrapped over lines or split over
 // records is still found:
 //   1. each record's text;
-//   2. each multi-line record's text with its line feeds removed, and with
-//      each line feed replaced by a space;
+//   2. each multi-line record's text with its line feeds removed, with
+//      each line feed replaced by a space, and unindented (each run of
+//      spaces that follows a line feed removed, then the line feeds:
+//      `unindented`), so a value printed over indented continuation lines,
+//      as the journeys print a reply, is joined whole (spaces elsewhere are
+//      kept);
 //   3. each pair of adjacent records (any types), each run of three or
 //      more consecutive output and note records, and, within such a run
 //      that holds allow-marked records, each stretch of three or more
 //      unmarked records: their texts, each with its line feeds removed,
-//      concatenated directly, and the same texts (line feeds replaced by
-//      spaces) joined with a space.
+//      concatenated directly; the same texts (line feeds replaced by
+//      spaces) joined with a space; and the texts, each unindented,
+//      concatenated directly (a record's own leading spaces are kept).
 // A rule found in a form is not reported again for a larger form that
 // holds the same record. The timestamp rules apply to each line only.
 //
@@ -784,8 +791,16 @@ function journeyIdOfFile(name) {
   return m ? `M${m[1]}` : null;
 }
 
-// Forms 1 and 2: each record, then its unwrapped text. `onHit(entry, rule,
-// where)` reports and marks.
+// A text with each run of spaces that follows a line feed removed, then
+// its line feeds removed: the lines of a value printed over indented
+// continuation lines, joined whole. Spaces anywhere else are kept, so two
+// values side by side on one line stay apart.
+function unindented(text) {
+  return text.replace(/\n +/g, '\n').replaceAll('\n', '');
+}
+
+// Forms 1 and 2: each record, then its unwrapped text (direct, spaced and
+// unindented). `onHit(entry, rule, where)` reports and marks.
 function checkRecordForms(entries, rules, onHit) {
   for (const e of entries) {
     for (const rule of rules) {
@@ -794,7 +809,7 @@ function checkRecordForms(entries, rules, onHit) {
       }
     }
     if (!e.text.includes('\n')) continue;
-    const forms = [e.text.replaceAll('\n', ''), e.text.replaceAll('\n', ' ')];
+    const forms = [e.text.replaceAll('\n', ''), e.text.replaceAll('\n', ' '), unindented(e.text)];
     for (const rule of rules) {
       if (e.fired.has(rule.name) || (rule.marker && e.allow === rule.marker)) continue;
       if (forms.some((f) => hits(rule, f, true))) onHit(e, rule, 'in "text" with its line breaks removed');
@@ -826,18 +841,20 @@ function recordWindows(entries) {
   return windows;
 }
 
-// Applies every rule to each group's joined texts (direct and with a
-// space), skipping a rule that a record of the group already fired, and a
-// marker-lifted rule when a record of the group carries the marker.
+// Applies every rule to each group's joined texts (direct, with a space,
+// and each unindented then direct), skipping a rule that a record of the
+// group already fired, and a marker-lifted rule when a record of the group
+// carries the marker.
 // `onHit(group, rule)` reports and marks.
 function checkGroups(groups, rules, onHit) {
   for (const group of groups) {
     const direct = group.map((e) => e.text.replaceAll('\n', '')).join('');
     const spaced = group.map((e) => e.text.replaceAll('\n', ' ')).join(' ');
+    const flush = group.map((e) => unindented(e.text)).join('');
     for (const rule of rules) {
       if (group.some((e) => e.fired.has(rule.name))) continue;
       if (rule.marker && group.some((e) => e.allow === rule.marker)) continue;
-      if (hits(rule, direct, true) || hits(rule, spaced, true)) onHit(group, rule);
+      if (hits(rule, direct, true) || hits(rule, spaced, true) || hits(rule, flush, true)) onHit(group, rule);
     }
   }
 }
