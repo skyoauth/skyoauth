@@ -16,16 +16,23 @@
 //! implementation choices that ordinary review can change, and a change to
 //! a user ruling goes back to the user.
 //!
-//! # Not wired
+//! # Wired to the admin router, served nowhere
 //!
-//! Nothing calls these functions yet: no endpoint, and nothing at startup.
-//! No endpoint lands before the request layer exists (generated IDs, T10.2;
-//! the raw body bound; NUL rejection; the role of each endpoint; T13.3).
-//! The one exception is the read path ([`read_operation`],
-//! [`list_operations`]; Q1, D22, D29, and D4 of the M1a lead decisions),
-//! whose `GET` endpoints the admin router of [`crate::admin_http`] serves;
-//! that router itself is served nowhere until the rustls acceptor lands
-//! (D5).
+//! The admin write routes of S4-1
+//! ([`crate::admin_http::ADMIN_WRITE_ROUTES`], on the request layer of
+//! [`crate::admin_http`]) call these functions:
+//! `POST /admin/v1/operations/{operation}/approve` and
+//! `POST /admin/v1/tenants/{tenant}/operations/{operation}/approve` call
+//! [`prepare_approval`], then [`approve_operation`]; their `/cancel` twins
+//! call [`cancel_operation`] and their `/reject` twins
+//! [`reject_operation`]; `PATCH /admin/v1/instance-security-policy` calls
+//! [`submit_widening_toggle`]. The router's `GET` routes call the read
+//! path ([`read_operation`], [`list_operations`]; Q1, D22, D29, and D4 of
+//! the M1a lead decisions). Nothing calls them at startup, and no
+//! route calls the gated requests of [`crate::trust`] yet. The admin
+//! router itself is served nowhere until S7 wires its listener (D5): `main`
+//! does not name it.
+//!
 //! [`OperationKind`] has the toggle, the two keyset kinds
 //! (`trust_keyset_version_create`, `_enable`) and the two trust source
 //! kinds (`trust_source_create`, `_update`); any other stored kind is

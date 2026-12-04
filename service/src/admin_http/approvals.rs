@@ -31,7 +31,8 @@ use crate::operation::{
 };
 
 /// The body of an approve: the pending operation's `request_digest`
-/// (unpadded base64url of its 32 bytes, as the operation reads return it)
+/// (canonical unpadded base64url of its 32 bytes, 43 characters, as the
+/// operation reads return it)
 /// and `expected_revision`, both required, nothing else.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

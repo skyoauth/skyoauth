@@ -5,8 +5,10 @@
 //! locks and the toggle's compare-and-set, and the two locked operator
 //! lookups of a request and an approval. The service flow
 //! ([`crate::operation`]: the digest, the approve, cancel and reject, and
-//! the toggle of `widening_second_approver`) calls them; the gated trust
-//! writes (`submit_*`) come later, and no endpoint is wired.
+//! the toggle of `widening_second_approver`) and the gated trust writes
+//! (`submit_*`) call them; the admin write routes of S4-1
+//! ([`crate::admin_http`]) reach them through that flow, and that router
+//! is served nowhere until S7 wires its listener (D5).
 //!
 //! # Operation rows
 //!

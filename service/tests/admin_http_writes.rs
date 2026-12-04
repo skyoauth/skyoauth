@@ -6,9 +6,11 @@
 //! wrong digest, a moved revision, a self-approval and an operation outside
 //! the path; the cancel and reject twins, with the 404 of a tenant path and
 //! the 403 of the instance path; the widening toggle applied under
-//! `single_actor_mode` (200) or pending (202), and its acknowledgement; and
-//! 401 for a credential that authenticates no one on every route, with
-//! nothing written by any refusal.
+//! `single_actor_mode` (200) or pending (202), and its acknowledgement,
+//! checked after the authorization and whatever the current value; an
+//! expired operation, which may still be cancelled or rejected but not
+//! approved; and 401 for a credential that authenticates no one on every
+//! route, with nothing written by any refusal.
 //!
 //! The operators, tenants, keyset, egress entry and policy row are seeded
 //! with plain SQL; the pending keyset and source operations come from the
@@ -101,19 +103,28 @@ fn object(value: Value) -> JsonObject {
     }
 }
 
-/// The server's clock: one hour after `T0`.
-struct FixedClock;
+/// The server's clock: fixed, this many microseconds after `T0`.
+struct FixedClock(u64);
 
 impl Clock for FixedClock {
     fn now(&self) -> SystemTime {
-        at(HOUR)
+        at(self.0)
     }
 }
 
-/// The admin router on `pool`, with the fixed clock and sequential IDs.
+/// The admin router on `pool`, with the clock one hour after `T0` and
+/// sequential IDs.
 fn router(pool: &PgPool) -> Router {
-    let state = AdminState::new(pool.clone(), Arc::new(FixedClock))
+    let state = AdminState::new(pool.clone(), Arc::new(FixedClock(HOUR)))
         .with_ids(Arc::new(SequentialIds::new()));
+    admin_router(state)
+}
+
+/// As [`router`], with the clock `micros` after `T0` and IDs seeded with
+/// `micros`, so they never repeat those of [`router`] on the same database.
+fn router_at(pool: &PgPool, micros: u64) -> Router {
+    let state = AdminState::new(pool.clone(), Arc::new(FixedClock(micros)))
+        .with_ids(Arc::new(SequentialIds::with_seed(micros)));
     admin_router(state)
 }
 
@@ -416,6 +427,7 @@ fn status_of(code: &str) -> StatusCode {
         "forbidden" => StatusCode::FORBIDDEN,
         "not_found" => StatusCode::NOT_FOUND,
         "conflict" | "stale_revision" | "not_approvable" => StatusCode::CONFLICT,
+        "widening_not_acknowledged" => StatusCode::UNPROCESSABLE_ENTITY,
         other => panic!("no status for {other}"),
     }
 }
@@ -923,6 +935,145 @@ async fn cancel_and_reject_of_an_instance_operation() {
     );
     assert_eq!(outcome(&pool, first).await, "rejected");
     assert_eq!(outcome(&pool, second).await, "cancelled");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// With the server's clock at `T0` plus 25 hours, past the 24-hour lifetime
+/// of every operation (the tenant ones requested at `T0`, the toggles at
+/// `T0` plus one hour): the approve is 409 `not_approvable` and writes
+/// nothing, on the instance and the tenant path; the cancel by the
+/// requester and the reject by another `security_admin` are 200, each on
+/// its own operation.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_expired_operation_may_be_cancelled_or_rejected_not_approved() {
+    let (db, pool) = seeded().await;
+    let now = router(&pool);
+    let mut toggles = Vec::new();
+    for _ in 0..3 {
+        let pending = patch(
+            &now,
+            KEY_SEC1,
+            r#"{"widening_second_approver":true,"expected_revision":1}"#,
+        )
+        .await;
+        assert_eq!(pending.status, StatusCode::ACCEPTED, "{:?}", pending.body);
+        assert_eq!(pending.body["operation"]["expires_at"], micros(HOUR + DAY));
+        toggles.push(pending.body["operation"].clone());
+    }
+    let approvable = pending_version(&pool, "op_a", "tkv_a").await;
+    pending_version(&pool, "op_c", "tkv_c").await;
+    pending_version(&pool, "op_r", "tkv_r").await;
+    assert_eq!(approvable.expires_at, at(DAY));
+
+    let later = router_at(&pool, HOUR + DAY);
+    // Expired at the server's clock: the open lists hold none of them.
+    for (key, uri) in [(KEY_SEC1, OP_I), (KEY_SEC1, OP_A)] {
+        let list = send(&later, Some(key), Method::GET, uri, "").await;
+        assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
+        assert_eq!(list.body["operations"], json!([]), "{uri}");
+    }
+    let before = snapshot(&pool).await;
+    let expired = toggles[0]["id"].as_str().unwrap();
+    for (key, uri, body) in [
+        (
+            KEY_SEC2,
+            format!("{OP_I}/{expired}/approve"),
+            echo_with(toggles[0]["request_digest"].as_str().unwrap(), 1),
+        ),
+        (KEY_SEC1, format!("{OP_A}/op_a/approve"), echo(&approvable)),
+    ] {
+        assert_error(
+            &post(&later, key, &uri, &body).await,
+            StatusCode::CONFLICT,
+            "not_approvable",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    let (cancel, reject) = (
+        toggles[1]["id"].as_str().unwrap(),
+        toggles[2]["id"].as_str().unwrap(),
+    );
+    for (key, path, id, action, revoked) in [
+        (KEY_SEC1, OP_I, cancel, "cancel", "cancelled"),
+        (KEY_SEC2, OP_I, reject, "reject", "rejected"),
+        (KEY_TRUST, OP_A, "op_c", "cancel", "cancelled"),
+        (KEY_SEC1, OP_A, "op_r", "reject", "rejected"),
+    ] {
+        let uri = format!("{path}/{id}/{action}");
+        let answer = post(&later, key, &uri, "{}").await;
+        assert_eq!(answer.status, StatusCode::OK, "{uri}: {:?}", answer.body);
+        assert_eq!(answer.body, json!({"id": id, "outcome": revoked}));
+        assert_eq!(outcome(&pool, id).await, revoked);
+    }
+    assert_eq!(outcome(&pool, expired).await, "pending");
+    assert_eq!(outcome(&pool, "op_a").await, "pending");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The acknowledgement of the toggle, as the code decides it (the module
+/// docs of `skyoauth_service::operation`, "The toggle"): every request that
+/// sets `widening_second_approver` to false needs `acknowledge_widening`,
+/// whatever the current value, so a false to false request without it is
+/// 422 too; the check comes after the authorization, so a caller without
+/// instance `security_admin` is 403, never 422; and it holds under
+/// `single_actor_mode` (422). None of them writes anything; with the
+/// acknowledgement, the one actor applies the false to false request at
+/// once (200, the next revision).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    // Already off (a write of the flag advances the revision).
+    sqlx::query(
+        "UPDATE instance_security_policy \
+         SET widening_second_approver = false, revision = revision + 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let off = r#"{"widening_second_approver":false,"expected_revision":2}"#;
+    let off_no =
+        r#"{"widening_second_approver":false,"expected_revision":2,"acknowledge_widening":false}"#;
+    let refusals = [
+        (KEY_SEC1, off, "widening_not_acknowledged"),
+        (KEY_SEC1, off_no, "widening_not_acknowledged"),
+        (KEY_TRUST, off, "forbidden"),
+        (KEY_AUD, off, "forbidden"),
+        (KEY_UNKNOWN, off, "unauthenticated"),
+    ];
+    let before = snapshot(&pool).await;
+    for (key, body, code) in refusals {
+        assert_error(&patch(&router, key, body).await, status_of(code), code);
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    sqlx::query("UPDATE instance_security_policy SET single_actor_mode = true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (key, body, code) in refusals {
+        assert_error(&patch(&router, key, body).await, status_of(code), code);
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    let applied = patch(
+        &router,
+        KEY_SEC1,
+        r#"{"widening_second_approver":false,"expected_revision":2,"acknowledge_widening":true}"#,
+    )
+    .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+    assert_eq!(
+        applied.body,
+        json!({"result": "applied", "object": {
+            "instance_id": INSTANCE_ID, "widening_second_approver": false,
+            "single_actor_mode": true, "revision": 3,
+        }})
+    );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

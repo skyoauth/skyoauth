@@ -68,7 +68,8 @@
 //! `next` is set when the page is full. `plan` is the canonical text the
 //! digest preimage embeds, as a string (D29: a plan integer may exceed
 //! 2^53), `expires_at` the preimage's integer microseconds, and
-//! `request_digest` the stored 32 bytes in unpadded base64url (inferred, as
+//! `request_digest` the stored 32 bytes in canonical unpadded base64url (43
+//! characters; inferred, as
 //! the second-approver proposal, section 2), so a client recomputes the
 //! digest from the response alone. A list takes `limit` (default
 //! [`operations::DEFAULT_PAGE_SIZE`], clamped to `1..=500` as every

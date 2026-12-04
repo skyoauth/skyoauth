@@ -29,7 +29,7 @@
         "an approval by the requester itself (SelfApproval) or by a credential without the role",
         "a reject by the requester itself, and a cancel by another operator than the requester on the instance path (an instance security_admin may read the operation there anyway)"
       ],
-      "notes": "Decided before any target is read: a refused caller learns nothing of the target, not even whether it exists."
+      "notes": "Decided before any target is read: a refused caller learns nothing of the target, not even whether it exists. The exceptions are SelfApproval, a reject by the requester and another operator's cancel on the instance path: those are decided after the operation's actor_id is read, and nothing leaks, since only an instance security_admin, who may read the operation anyway, reaches them."
     },
     "not_found": {
       "http_status": 404,
@@ -50,7 +50,7 @@
         "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character, a write's path segment with a NUL character",
         "a write with a query (a write takes none), or whose Content-Type is not exactly application/json (application/merge-patch+json and every other application/*+json included; public-api API-157)",
         "a malformed write body: over its bound on the raw bytes (64 KiB; 128 KiB for a keyset version upload; 400, not 413), not one JSON object, a NUL character in any string or member name, an unknown, read-only or repeated member, a missing member (a nullable one the contract does not name optional included) or a value of the wrong type (public-api API-157, API-161)",
-        "an approve whose request_digest is not unpadded base64url of exactly 32 bytes, a cancel or reject whose body is not exactly {}",
+        "an approve whose request_digest is not canonical unpadded base64url of exactly 32 bytes (43 characters), a cancel or reject whose body is not exactly {}",
         "a submitted value that breaks a syntax or value rule, whatever the stored state: a column check or not-null violation, a reserved actor ID, a missing required predicate, a malformed public key identity, a keyset upload the upload checks refuse, a private member in provenance, the destination of an egress create or a trust source write that fails the destination rule, an algorithm name outside the known set that a trust source create names or a trust source update adds"
       ],
       "notes": "A value the request did not submit (a stored plan's or a stored row's) is the stored state's: 409, not 400. The status of a 400 depends on the request's bytes whatever the stored state, except that a trust source update checks only the destinations it changes and the algorithm names it adds to the row it read after authorization."

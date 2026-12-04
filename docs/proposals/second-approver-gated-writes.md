@@ -275,8 +275,8 @@ of those, and free-form operator JSON
 returns the plan member for member and the digest can be recomputed from
 the stored row exactly (`jsonb` keeps neither key order nor number
 spelling). No new dependency: `sha2` and `serde_json` are already in
-`service/Cargo.toml`. On the wire the digest is unpadded base64url
-(inferred).
+`service/Cargo.toml`. On the wire the digest is canonical unpadded
+base64url, 43 characters (inferred).
 
 **Binding an approval to the request** (D6): the approver's body carries
 `request_digest` and `expected_revision` (tasks:149). Under the row lock
