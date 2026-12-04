@@ -22,6 +22,15 @@ merged (`8663ed7`): the `RandomIds` entry of section 1 and the order in
 `serve()` of section 3 are corrected to `main` at `8663ed7`, and their
 line numbers refer to it.
 
+Slice 2 (the operator) is implemented in its own PR, 2026-12-03: the
+binary's `--socket` defaults to `/run/skyoauth/local.sock`, its help
+states it and the `root-only` limit, and the shared fixture's new member
+`default_socket_path` is checked on the parse by the `operator` target.
+Its check against the service's `DEFAULT_SOCKET_PATH` in the `pg`
+target's `socket_path_fixture` harness needs slice 1 (#268) and an edit
+of that harness, a protected file, so it is left to that PR or a
+follow-up (not verified here).
+
 ## Who decided what
 
 - **User rulings that stay as they are** (2026-11-27, relayed by the
@@ -934,14 +943,21 @@ it):
   "before anything is served" (slice 1).
 - `README.md`: the variable table (:69-75) gains `SKYOAUTH_LOCAL_SOCKET`;
   the quick start (:23-24); the start's refusals (:131-147); the
-  operator paragraph (:396-404: the default path, slice 2); the CI
+  operator paragraph (:396-404: the default path, slice 2, done); the CI
   paragraph (:458-473: a fifth root selection, slice 1-root; :477-481:
   the server tests that start serving).
 - `docs/proposals/operator-cli-online.md`: "Where the commands run"
   (:63-68: no longer "served nowhere"), "Not in D2" (:364-365), "The
   socket flags" (:108-115), the exit-2 row (:225) and ruling 5
   (:483-484), each to say what slice 2 changes (amended in this PR to
-  name it); with slice 0, :142-145, :297-301 and :341-343 (section 6).
+  name it; slice 2 made those changes, with the `SOCKET is:` line of
+  "Commands" and the `root-only` limit beside `--trust-ancestors`); with
+  slice 0, :142-145, :297-301 and :341-343 (section 6).
+- `tests/conformance/fixtures/_wire/socket_path.v1.json` (slice 2): the
+  member `default_socket_path`, edited in place (version 1), read by
+  `operator/tests/local_path` and `operator/tests/cli/online/parse/`;
+  `tests/harness/socket_path_fixture.rs` compares it with the service's
+  constant once slice 1 is on `main`.
 - `docs/proposals/demo-walkthroughs.md`: M1a-1's "Needs" (:65, "the
   local-transport binding path") and its "Unblocked by" (:240, "the
   binding path"); M1a-5's "Needs" (:69) and its "Unblocked by" (:244);

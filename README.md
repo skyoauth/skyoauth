@@ -455,7 +455,9 @@ checked) and the exit codes are in
 [the operator CLI proposal](docs/proposals/operator-cli-artifacts.md).
 Those offline commands read no socket. Five online commands do: they talk
 to the service over its deployment-local Unix socket, on the service's host
-(not on Windows). `bootstrap`, `issue-challenge` (which writes the
+(not on Windows): `--service-uid` names the service's UID, and `--socket`
+the socket's path, by default `/run/skyoauth/local.sock`, the service's
+default. `bootstrap`, `issue-challenge` (which writes the
 challenge to a new `--out`) and `restore` write, each with one request
 that is never repeated: a write whose outcome is unknown exits 5 with the
 command that reconciles it (for `issue-challenge`, which cannot be

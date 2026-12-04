@@ -41,7 +41,10 @@
 //! runs the online `preview` and `status` (docs/proposals/operator-cli-online.md,
 //! slice 1), on Unix against a fake service at a socket in a fresh
 //! temporary directory (`cli::online::unix`). Portable, with its Unix-only
-//! cases gated.
+//! cases gated. `cli::online::parse` compiles the binary's command line
+//! parser (`args.rs`) and checks the socket flags on the parse alone, no
+//! command run: without `--socket` the socket is the `default_socket_path`
+//! of `socket_path.v1.json`.
 //!
 //! Portable but for `local_exchange`, `local_path` and `cli::online::unix`:
 //! no network or database, no socket but theirs, and no clock (a time is always injected) but in
