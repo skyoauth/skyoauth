@@ -440,6 +440,103 @@ async fn a_stop_removes_the_socket_after_its_open_requests() {
     runtime.drop().await;
 }
 
+/// The socket is served only after the mirror committed. On a database
+/// with no policy row, a transaction of the owner holds the policy table
+/// `IN EXCLUSIVE MODE`, so the mirror waits; a `status` sent once the
+/// socket is bound (its read takes no lock that waits on this one) gets no
+/// reply while the mirror waits. Released, the mirror commits, and the
+/// reply names the row the mirror created.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_socket_answers_only_after_the_mirror_commits() {
+    let runtime = RuntimeDb::create().await;
+    assert_eq!(policy_row(&runtime.pool).await, None);
+    let dir = TempDir::new();
+    let path = dir.socket();
+
+    let mut holder = PgConnection::connect(&runtime.db.database_url())
+        .await
+        .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE instance_security_policy IN EXCLUSIVE MODE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let mut server = {
+        let mut command = command(&runtime.url, &path);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        Server::spawn(command)
+    };
+    // The socket is bound before the mirror starts, and the mirror waits
+    // on this test's lock: from then on the socket accepts into its
+    // backlog.
+    let start = Instant::now();
+    while !fs::symlink_metadata(&path).is_ok_and(|socket| socket.file_type().is_socket())
+        || waiting_on(&runtime.pool, holder_pid).await == 0
+    {
+        assert!(server.try_wait().unwrap().is_none(), "the server exited");
+        assert!(
+            start.elapsed() < EXIT_DEADLINE,
+            "the socket was not bound or the mirror never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut stream = StdStream::connect(&path).unwrap();
+    stream.set_write_timeout(Some(CLIENT_WAIT)).unwrap();
+    let mut line = serde_json::to_vec(&status_request(None)).unwrap();
+    line.push(b'\n');
+    stream.write_all(&line).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut first = [0_u8; 1];
+    let silent = stream.read(&mut first);
+    assert!(
+        silent.as_ref().is_err_and(|err| matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )),
+        "the socket answered while the mirror waited: {silent:?}"
+    );
+    assert!(server.try_wait().unwrap().is_none(), "the server exited");
+    assert_eq!(waiting_on(&runtime.pool, holder_pid).await, 1);
+    assert_eq!(policy_row(&runtime.pool).await, None);
+
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    holder.close().await.unwrap();
+    stream.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let body = reply
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("no newline: {reply:?}"));
+    let status: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(status.get("error"), None, "{status}");
+    assert_eq!(
+        status["instance_id"],
+        policy_instance(&runtime.pool).await.as_str(),
+        "{status}"
+    );
+
+    sigterm(server.id());
+    let output = server.wait_with_output_within(Duration::from_secs(30));
+    let text = all_output(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let created = text
+        .find("instance security policy row created")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(created < text.find("listening").unwrap(), "{text}");
+    runtime.drop().await;
+}
+
 /// An HTTP address the server cannot listen on refuses the start (exit 1)
 /// after the socket was bound and before the mirror writes: the bound
 /// socket's listener is dropped, so the path holds nothing and the lock

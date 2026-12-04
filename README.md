@@ -176,16 +176,22 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   is not absolute, names a directory or is longer than 107 bytes is
   refused there, exit 1. After the start checks pass, the server logs the
   path (INFO) and binds the socket, before the HTTP listener; it refuses
-  to start, exit 1, when the socket's directory is missing or writable by
-  its group or others (sticky or not, as the operator's client refuses it:
-  give the socket a directory of its own, owned by the service's user or
-  root, mode 0755 or narrower), or when another process holds or listens
-  on the socket. A socket left by a server that stopped uncleanly is
-  replaced. The lock file beside it (`local.sock.lock`) is kept. When the
-  HTTP listener cannot bind, the socket is removed before the server
-  exits. At a SIGTERM or Ctrl-C the socket is removed and its open
-  requests are given up to 10 seconds to finish before the pool closes; a
-  stop while the socket is being bound exits 0 without serving.
+  to start, exit 1, when the socket's directory is missing, is a symbolic
+  link, is owned by a user other than the service's and root, or is
+  writable by its group or others (sticky or not, as the operator's client
+  refuses it: give the socket a directory of its own, owned by the
+  service's user or root, mode 0755 or narrower); when a directory above
+  it is writable by its group or others without the sticky bit, or is
+  owned by a user other than root and the service's; when the path holds
+  anything but a socket of the service's user (a file, a directory, a
+  symbolic link, another user's socket, each left in place), or the lock
+  path beside it anything but its lock file; or when another process
+  holds or listens on the socket. A socket left by a server that stopped
+  uncleanly is replaced. The lock file beside it (`local.sock.lock`) is
+  kept. When the HTTP listener cannot bind, the socket is removed before
+  the server exits. At a SIGTERM or Ctrl-C the socket is removed and its
+  open requests are given up to 10 seconds to finish before the pool
+  closes; a stop while the socket is being bound exits 0 without serving.
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
   transaction mode. Waiting for the lock has no timeout yet (follow-up).
