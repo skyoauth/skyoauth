@@ -349,7 +349,8 @@ the external sink's, not a row write, and is outside this proposal.
   inserts the row before bootstrap (`conformance-layout.md:96`). Neither is
   an UPDATE. The test helpers that UPDATE mirrored columns are listed
   under "Tests"; the stand-in is to be replaced by the mirror (same item;
-  the second PR does not replace it, see "S8 implemented").
+  the second PR does not replace it, see "S8 implemented"; a later PR
+  does, see "Conformance").
 
 ## Tests
 
@@ -757,11 +758,27 @@ time. Neither step is gated, and neither is a widening:
 
 - No periodic reconcile while running (section 3, last bullet).
 - The conformance stand-in `seed_policy` is not replaced:
-  `conformance-layout.md` is not edited here.
+  `conformance-layout.md` is not edited here. Superseded by a later PR,
+  see "Conformance".
 - IR-053's sentence that a mirror write keeps the revision is still for a
   later contract PR (see "Reconciliation").
 - No egress-allowlist mirror: the startup mirror writes only
   `single_actor_mode` and the sink columns.
+
+### Conformance
+
+A later PR (the lead's decision "(a)") replaces the stand-in: the A48
+tests (`tests/security/a48.rs`) write the policy row with `mirror::sync`
+itself, on the runtime role, before bootstrap, which adopts the row it
+inserted, and again for a restart. No SQL-seeded variant is left, since
+no A48 test needs a state the mirror cannot produce (the validation time
+`seed_policy` wrote, or its fixed `instance_id`). Three A48 tests repeat
+cases of "Service (S8)" on A48's fixture: a pending toggle survives a
+re-sync, the mode a toggle runs in after a restart, and a mirror write
+that keeps the revision while an operator toggle still bumps it and a
+stale pending toggle is `StaleRevision` at its approval. They are partial
+tests of A48's planned M1a stage, no claim. `conformance-layout.md` §1.3
+lists no stand-in now.
 
 ## Reconciliation
 
@@ -789,7 +806,8 @@ IR-053 and `conformance-layout.md` remain.
   landed in #193 without it), with one sentence that a mirror write keeps
   the row's revision;
 - `docs/testing/conformance-layout.md:96`, when the mirror replaces
-  `seed_policy`;
+  `seed_policy`: done (§1.3, "Deployment-configuration stand-ins"; see
+  "Conformance");
 - `docs/contracts/identity-registry.md`, section 5.2, "Adopting the policy
   row" (:263-269), which said "The startup path does not exist yet" and
   that a row bootstrap inserts takes the column defaults "until the IR-053
