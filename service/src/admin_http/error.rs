@@ -14,7 +14,7 @@ use crate::identity::IdentityError;
 use crate::ids::IdError;
 use crate::operation::{ApprovalError, NotApprovableReason, OperationReadError};
 use crate::persistence::registry::{InvariantKind, RegistryError};
-use crate::trust::{KeysetWriteError, SourceWriteError};
+use crate::trust::{AlgorithmNameReason, KeysetWriteError, SourceWriteError};
 
 /// The `Retry-After` of a retryable 503, in seconds (inferred: one
 /// second, well inside the 300 s bound of ERR-047).
@@ -347,7 +347,11 @@ pub fn from_keyset_write(err: &KeysetWriteError) -> AdminHttpError {
 pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
     match err {
         SourceWriteError::Unauthorized => code(ErrorCode::Forbidden),
-        SourceWriteError::InvalidDestination { .. } => code(ErrorCode::InvalidRequest),
+        SourceWriteError::InvalidDestination { .. }
+        | SourceWriteError::AlgorithmName {
+            reason: AlgorithmNameReason::Unknown,
+            ..
+        } => code(ErrorCode::InvalidRequest),
         SourceWriteError::EgressNotAllowed { .. } => code(ErrorCode::Conflict),
         SourceWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         SourceWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
@@ -396,8 +400,9 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// [`ApprovalError`]: the approve, cancel, reject and toggle. A refusal
 /// of the stored plan's values, which a direct write gives as 400 (an
 /// upload the plan's algorithms refuse, a private member in the plan's
-/// provenance, a destination that is not canonical, a check or not-null
-/// constraint), is 409 `not_approvable` here: the approver submitted none
+/// provenance, a destination that is not canonical, an algorithm name a
+/// source may not add, a check or not-null constraint), is 409
+/// `not_approvable` here: the approver submitted none
 /// of them, and no retry of the approve can succeed.
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
     match err {
@@ -423,9 +428,9 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         ApprovalError::Keyset(
             KeysetWriteError::Upload(_) | KeysetWriteError::PrivateMemberInProvenance,
         )
-        | ApprovalError::Source(SourceWriteError::InvalidDestination { .. }) => {
-            code(ErrorCode::NotApprovable)
-        }
+        | ApprovalError::Source(
+            SourceWriteError::InvalidDestination { .. } | SourceWriteError::AlgorithmName { .. },
+        ) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
         | ApprovalError::Registry(err) => from_applied_registry(err),
@@ -895,6 +900,13 @@ mod tests {
                 },
                 CONFLICT,
             ),
+            (
+                SourceWriteError::AlgorithmName {
+                    member: "algorithms",
+                    reason: AlgorithmNameReason::Unknown,
+                },
+                INVALID,
+            ),
             (SourceWriteError::UnsupportedIsolation, SERVER),
             (SourceWriteError::WideningNotAcknowledged, WIDENING),
             (SourceWriteError::PolicyUnavailable, RETRY),
@@ -908,7 +920,7 @@ mod tests {
     #[test]
     fn the_keyset_and_source_tables() {
         check(from_keyset_write, keyset_rows(), 13);
-        check(from_source_write, source_rows(), 7);
+        check(from_source_write, source_rows(), 8);
     }
 
     #[test]
@@ -962,7 +974,8 @@ mod tests {
         }));
         rows.extend(source_rows().into_iter().map(|(err, expected)| {
             let expected = match &err {
-                SourceWriteError::InvalidDestination { .. } => NOT_APPROVABLE,
+                SourceWriteError::InvalidDestination { .. }
+                | SourceWriteError::AlgorithmName { .. } => NOT_APPROVABLE,
                 _ => expected,
             };
             (ApprovalError::Source(err), expected)
@@ -1017,6 +1030,17 @@ mod tests {
                 member: "discovery_url"
             })),
             INVALID
+        );
+        // An algorithm name: 400 at the request, 409 at the approval of a
+        // stored plan.
+        let unknown = || SourceWriteError::AlgorithmName {
+            member: "algorithms",
+            reason: AlgorithmNameReason::Unknown,
+        };
+        assert_eq!(seen(from_source_write(&unknown())), INVALID);
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Source(unknown()))),
+            NOT_APPROVABLE
         );
     }
 

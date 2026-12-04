@@ -209,7 +209,7 @@
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `PlanIntegrity`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
-//! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)` (the stored plan's values) | 409 | `not_approvable` |
+//! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)`, `Source(AlgorithmName)` (the stored plan's values) | 409 | `not_approvable` |
 //! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)` and `Source(_)` (D7: the constraints run at approve only) | 409 | `not_approvable` |
 //! | | any other `Keyset(_)`, `Source(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
@@ -221,7 +221,7 @@
 //! | | `ValidationBusy`, `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Registry(_)` | as [`RegistryError`](crate::persistence::registry::RegistryError) | |
 //! | [`SourceWriteError`](crate::trust::SourceWriteError) | `Unauthorized` | 403 | `forbidden` |
-//! | | `InvalidDestination` | 400 | `invalid_request` |
+//! | | `InvalidDestination`, `AlgorithmName` (reason `Unknown`) | 400 | `invalid_request` |
 //! | | `EgressNotAllowed` | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |

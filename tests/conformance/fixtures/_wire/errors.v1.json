@@ -47,9 +47,9 @@
       "applies_when": [
         "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character",
         "a malformed write body: over its bound on the raw bytes (64 KiB; 128 KiB for a keyset version upload; 400, not 413), not application/json, not one JSON value, a NUL character in any string or member name, an unknown, read-only or repeated member, a missing member or a value of the wrong type (public-api API-157, API-161)",
-        "a submitted value that breaks a syntax or value rule, whatever the stored state: a column check or not-null violation, a reserved actor ID, a missing required predicate, a malformed public key identity, a keyset upload the upload checks refuse, a private member in provenance, the destination of an egress create or a trust source write that fails the destination rule"
+        "a submitted value that breaks a syntax or value rule, whatever the stored state: a column check or not-null violation, a reserved actor ID, a missing required predicate, a malformed public key identity, a keyset upload the upload checks refuse, a private member in provenance, the destination of an egress create or a trust source write that fails the destination rule, an algorithm name outside the known set that a trust source create names or a trust source update adds"
       ],
-      "notes": "A value the request did not submit (a stored plan's or a stored row's) is the stored state's: 409, not 400. The status depends on the request's bytes only, so it is no oracle about the store."
+      "notes": "A value the request did not submit (a stored plan's or a stored row's) is the stored state's: 409, not 400. The status of a 400 depends on the request's bytes whatever the stored state, except that a trust source update checks only the destinations it changes and the algorithm names it adds to the row it read after authorization."
     },
     "stale_revision": {
       "http_status": 409,
@@ -79,7 +79,7 @@
       "retry_after": "never",
       "applies_when": [
         "the operation is consumed, revoked, expired or not of the flow",
-        "the stored plan fails a check at approval: a keyset upload, a private member in provenance, a source destination, or a column constraint, which run at approve only (D7)"
+        "the stored plan fails a check at approval: a keyset upload, a private member in provenance, a source destination, a source algorithm name the plan names or adds outside the known set, or a column constraint, which run at approve only (D7)"
       ]
     },
     "tenant_disabled": {
