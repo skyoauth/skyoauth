@@ -1731,6 +1731,8 @@ fn every_wire_fixture_file_and_case_is_covered() {
 /// service's first start leaves, Q7 of
 /// `docs/proposals/local-socket-binding.md`), the reply to the golden
 /// `status_empty` request, which `service/tests/local_transport.rs`
-/// (`status_reports_the_policy_rows_instance_before_bootstrap`) checks
-/// byte for byte against the transport.
+/// (`status_reports_the_policy_rows_instance_before_bootstrap`) and the
+/// `pg` target's `tests/harness/local_transport_wire.rs`
+/// (`the_golden_policy_only_status_is_the_services`) check byte for byte
+/// against the transport.
 const OUTSIDE_THE_EXCHANGE: [&str; 1] = ["status_policy_only"];

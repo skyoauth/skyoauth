@@ -1435,7 +1435,8 @@ const ISSUE_AFTER_A_RETRY: &str = "; if a restore of an earlier challenge for th
                                    key may have committed, run status --reconcile restore on \
                                    the original response";
 const BOOTSTRAP_AFTER_A_RETRY: &str = "; if an earlier bootstrap may have committed, run status \
-                                       --reconcile bootstrap with the same flags";
+                                       --reconcile bootstrap with the same flags; or the \
+                                       instance ID may not be the one status prints";
 
 /// The ends of the successes of the writes.
 const BOOTSTRAP_OK: &str = "result: ok; the bootstrap committed; keep this output: \
@@ -1919,7 +1920,8 @@ fn the_reissue_and_retry_texts_are_exact() {
             1,
             format!(
                 "{conflict}if an earlier bootstrap may have committed, run status --reconcile \
-                 bootstrap with the same flags\n"
+                 bootstrap with the same flags; or the instance ID may not be the one status \
+                 prints\n"
             ),
         ),
         (

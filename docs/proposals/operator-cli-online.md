@@ -63,12 +63,12 @@ recovery seed. The artifacts carry the recovery between the two:
 No online command reads a seed file or takes a private key (proposed): the
 recovery private key never reaches the host. How the binary reaches a
 socket inside a pod is the user's open question; D2 assumes a shell where
-the socket path is visible (`pods/exec`, OQ-TM-9). Nothing binds the socket
-yet: the service's `local_transport` is "served nowhere" (its module docs,
-"Not done here"), so D2 is testable against the harness only until the
-binding slice lands (proposed in
-[local-socket-binding.md](local-socket-binding.md): the service serves the
-socket from `serve()`, its slice 1).
+the socket path is visible (`pods/exec`, OQ-TM-9). The service serves the
+socket from `serve()`, at the path of `SKYOAUTH_LOCAL_SOCKET` (default
+`/run/skyoauth/local.sock`), since slice 1 of
+[the binding slice](local-socket-binding.md); before it, the service's
+`local_transport` was served nowhere, and D2 was tested against the
+harness only.
 
 Since the binding slice's slice 2 (ruling 5, as amended), `--socket` is
 optional: without it the commands use `/run/skyoauth/local.sock`, the
@@ -117,12 +117,14 @@ SocketExpectations, Timeouts)` and checks the path before every connect
 
 - `--socket PATH`, default `/run/skyoauth/local.sock`, the service's
   default (ruling 5, as amended; the binding slice's slice 2). It was
-  required with no default until then, when the service had no socket
-  path setting. The binary's default and the service's are compared
-  through the fixture `socket_path.v1.json`'s `default_socket_path`: the
-  `operator` target on the parse alone, no command run
-  (`cli::online::parse`), the `pg` target against the service's constant.
-  Checked with the client's rules: at most 107 bytes on Linux and 103 on macOS
+  required with no default until then: when D2 was ruled the service had
+  no socket path setting, and its `SKYOAUTH_LOCAL_SOCKET` came with the
+  binding slice's slice 1. The binary's default and the service's are
+  compared through the fixture `socket_path.v1.json`'s
+  `default_socket_path`: the `operator` target on the parse alone, no
+  command run (`cli::online::parse`), the `pg` target against the
+  service's constant. Checked with the client's rules: at most 107 bytes
+  on Linux and 103 on macOS
   (`MAX_SOCKET_PATH_BYTES`), a relative path joined to the working
   directory once, every directory on the way owned by a trusted UID and
   not writable by others, the socket's own directory private (not even
@@ -314,7 +316,9 @@ committed, run status --reconcile restore on the original response`; a
 for this replacement key may have committed, run status --reconcile
 restore on the original response`. A `conflict` from `bootstrap` adds `if
 an earlier bootstrap may have committed, run status --reconcile bootstrap
-with the same flags`. A command cannot know whether it is a retry, so each
+with the same flags; or the instance ID may not be the one status prints`
+(a `conflict` also answers an instance ID that is not the service's while
+bootstrap is open, "Idempotence"). A command cannot know whether it is a retry, so each
 adds its sentence to every such refusal.
 
 `status --reconcile bootstrap` prints `BootstrapVerdict::of`: `matches
@@ -397,7 +401,9 @@ As D1 (proposed where D1 did not decide it):
   recovery key pair; deriving the recovery public key from a seed file is
   not a command in D1 or D2.
 - The binding subcommand and any service-side change: the service's
-  socket path setting and its startup or subcommand path.
+  socket path setting and its startup or subcommand path (since done by
+  slice 1 of [the binding slice](local-socket-binding.md): the setting
+  `SKYOAUTH_LOCAL_SOCKET`, served from `serve()`, no subcommand).
 - The syslog-over-TLS forwarder (tasks §13, D6).
 - A bridge to a socket inside a pod (`Connector` allows one later; the
   user's question stays open), and non-Unix transports (named pipes).
@@ -558,7 +564,10 @@ Two lead-approved amendments during slice 2 review (not the user's rulings):
   an earlier bootstrap may have committed, run status --reconcile
   bootstrap with the same flags`, as lead ruling (c) does for a
   `not_restorable` from `restore` and a `conflict` from `issue-challenge`
-  (Unknown outcomes and reconciling).
+  (Unknown outcomes and reconciling). Since Q7 of
+  [the binding slice](local-socket-binding.md) (the instance ID is the
+  one `status` prints), it ends `; or the instance ID may not be the one
+  status prints`.
 
 The lead accepted both on review of slice 2; neither is a ruling of the
 user.
