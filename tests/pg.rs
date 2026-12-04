@@ -17,7 +17,10 @@
 //! `security::selection_fixture`), `security::selection_fixture` one of the
 //! A02, A25 and A50 tests, `security::source_rows` (the expected row of a
 //! trust-source write and a stored source's unchanged mutable columns) one
-//! of the A54 tests and of `demo::m1a_9`, and `security::egress_fixture`
+//! of the A54 tests and of `demo::m1a_9`, `security::consume_fixture` (the
+//! `single_use` source, the consumed proofs, their stored rows and the
+//! winners of a race) one of the A24 tests and of `demo::m1a_8`, and
+//! `security::egress_fixture`
 //! one of every test
 //! that writes trust sources through the bare registry writers (A02, A22,
 //! A24, A25, A26, A29, A37, A38, A43, A50, A53 and A54). The egress fixture
@@ -83,9 +86,11 @@
 //! check every transcript passes before it is written (the rules of
 //! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
 //! journey, today `demo::m1a_6` (M1a-6, fail closed: a missing role, a
-//! token or claim in place of a registered credential, a closed bootstrap)
-//! and `demo::m1a_9` (M1a-9, `single_use` refused; its test recovery key
-//! and control source are shared with `demo::m1a_6`). A journey's
+//! token or claim in place of a registered credential, a closed bootstrap),
+//! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
+//! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
+//! refused; its test recovery key is shared with `demo::m1a_6` and
+//! `demo::m1a_8`, its control source with `demo::m1a_6`). A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
 //! matches `a\d\d_`, and the registry does not list them.
@@ -129,6 +134,8 @@ mod security {
     mod a53;
     #[path = "a54.rs"]
     mod a54;
+    #[path = "consume_fixture.rs"]
+    pub(crate) mod consume_fixture;
     #[path = "egress_fixture.rs"]
     mod egress_fixture;
     #[path = "grant_fixture.rs"]
@@ -185,6 +192,8 @@ mod harness {
 mod demo {
     #[path = "m1a_6.rs"]
     mod m1a_6;
+    #[path = "m1a_8.rs"]
+    mod m1a_8;
     #[path = "m1a_9.rs"]
     mod m1a_9;
     #[path = "redaction.rs"]
