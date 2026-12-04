@@ -2509,6 +2509,12 @@ async fn malformed_requests_are_refused_before_the_store() {
     issue(&|r| r["trust_anchor_ref"] = json!("a\u{85}b"));
     issue(&|r| r["trust_anchor_ref"] = json!("a\u{9f}"));
     issue(&|r| r["credential_spki"] = json!(""));
+    // The replacement's key is checked as bootstrap's is, before the
+    // registry derives the plan's identity from it: an identity string, not
+    // DER, and a small-order Ed25519 point.
+    issue(&|r| r["credential_spki"] = json!(identity_of(2)));
+    issue(&|r| r["credential_spki"] = json!(hex(b"not der")));
+    issue(&|r| r["credential_spki"] = json!(format!("{ED25519_SPKI_PREFIX}{}", hex(&weak))));
     issue(&|r| r["ttl"] = json!(900));
     for mut line in lines {
         line.push(b'\n');
@@ -4104,8 +4110,10 @@ async fn requests_are_serialized_per_transport() {
 }
 
 /// An issue for a key that a credential already has, live or revoked, is
-/// `conflict` before anything is written: the restore could never enroll
-/// it (the credential key is unique).
+/// `conflict` and writes nothing: the restore could never enroll it (the
+/// credential key is unique). The transport looks up the identity the
+/// registry derived into the plan, and rolls the issue back; the plan of an
+/// issue that goes through carries that derived identity.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_issue_for_a_registered_key_is_a_conflict() {
@@ -4144,6 +4152,14 @@ async fn an_issue_for_a_registered_key_is_a_conflict() {
         .call(issue_request(3, &public_key(&THIRD_SEED)))
         .await;
     assert!(reply["challenge"].is_string(), "{reply}");
+    let stored: String = sqlx::query_scalar(
+        "SELECT immutable_plan ->> 'public_identity' FROM administrative_operation WHERE id = $1",
+    )
+    .bind(reply["operation_id"].as_str().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, identity_of(3));
     server.stop().await;
     db.drop([pool]).await;
 }

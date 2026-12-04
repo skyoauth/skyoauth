@@ -112,17 +112,17 @@ kinds take theirs from elsewhere:
 
 1. **Operator credential enrollment through the deployment-local
    socket** (bootstrap, and the replacement credential of a restore):
-   `credential_identity` derives the identity from the request's DER
-   (`service/src/local_transport/ops.rs`:103-106) with
-   `canonical_public_identity` (`service/src/identity.rs`:272), whose
-   algorithm check is `check_accepted_key` (:556-581) and whose refusal is
-   `IdentityError::UnsupportedKey`, "the public key is not an accepted
-   Ed25519 or P-256 key" (:237). The wire answers `invalid_request` for any
-   key refusal (`service/src/local_transport/mod.rs`:496). At
-   `issue_challenge` the DER is in hand and the derived identity goes into
-   the closed eight-member plan (:264-276); `restore` enrolls the plan's
-   identity, "never the request's" (:288-291), so the registry's restore
-   sees only `spki-sha256:<hex>`, never the key or its algorithm.
+   the transport checks the request's DER (`credential_key`,
+   `service/src/local_transport/ops.rs`:103-106) and the registry derives
+   the identity with `canonical_public_identity` (`service/src/identity.rs`
+   :272), whose algorithm check is `check_accepted_key` (:556-581) and
+   whose refusal is `IdentityError::UnsupportedKey`, "the public key is not
+   an accepted Ed25519 or P-256 key" (:237). The wire answers
+   `invalid_request` for any key refusal (`local_transport/mod.rs`:496).
+   `issue_recovery_challenge` takes the DER (`ChallengeIssue`) and adds the
+   derived identity to the closed eight-member plan (:264-276); `restore`
+   enrolls the plan's identity, "never the request's" (:288-291), so the
+   registry's restore sees only `spki-sha256:<hex>`, never the key or its algorithm.
 2. **Checker enrollment and key rotation:** `create_resource_server_checker`
    (`service/src/admin/workload.rs`:1104-1111) and
    `update_resource_server_checker` (:1169-1180) call the same function.
@@ -138,8 +138,8 @@ kinds take theirs from elsewhere:
 5. **Recovery key** (bootstrap, the restore plan's new key at issue and
    at restore, and the current key at verification):
    `recovery_key` (`service/src/persistence/registry/recovery.rs`
-   :1305-1317: 32 bytes, decodes, canonical re-encoding, `is_weak`), called
-   at :1478 and in `verify_signature` (:1323-1334, `verify_strict`); module
+   :1417-1429: 32 bytes, decodes, canonical re-encoding, `is_weak`), called
+   at :1590 and in `verify_signature` (:1435-1446, `verify_strict`); module
    docs :84-97. The operator side repeats the checks
    (`operator/src/recovery/key.rs`:70-84) and signs and verifies with
    Ed25519 (`operator/src/recovery/sign.rs`:381-400).
@@ -264,7 +264,7 @@ in the code at `06eaed0`:
    source's fetched keys (T11.2, T11.8, not built) would pass the same
    parser (inferred).
 5. **Elsewhere:** the recovery key is Ed25519 only (`recovery.rs`
-   :1305-1317); the remote operator client (S9, proposed) takes Ed25519
+   :1417-1429); the remote operator client (S9, proposed) takes Ed25519
    and P-256 client keys only; the database TLS (`sqlx`, `tls-rustls`) is
    not examined (item 15). No other `service/src` or `operator/src` code
    handles an RSA key (searched).
@@ -293,7 +293,7 @@ proposals.
 - **F3. Enrolled identities do not record their algorithm** (item 10), so
   no listing of "credentials on P-256" is possible from the database, and
   a restore enrolls its replacement from the plan's hash alone
-  (`recovery.rs`:2144-2152).
+  (`recovery.rs`:2288-2296).
 - **F4. The algorithm sets differ by surface** (table above): flagging
   "P-256" means `ES256` keyset keys and P-256 identities; the audit sink's
   TLS is governed by nothing.
@@ -354,8 +354,8 @@ fixes "Ed25519 via `ed25519-dalek`" for the recovery check, so the policy
 cannot narrow it without changing that ruling; `ed25519 = flagged` or
 `refused` applies to keysets and identities only, and the bootstrap
 recovery key, the plan's `new_recovery_public_key` and the current key at
-verification keep exactly today's checks (`recovery.rs`:1305-1317,
-:1323-1334). A start WARN says so whenever `ed25519` is not `allowed`.
+verification keep exactly today's checks (`recovery.rs`:1417-1429,
+:1435-1446). A start WARN says so whenever `ed25519` is not `allowed`.
 Ed25519 is accepted for the first alpha release; the recovery key must
 eventually move to ML-DSA or a hybrid scheme (tasks T13.11), and that
 move has no date yet (when: U7, open). Which scheme, the revisit of
@@ -760,7 +760,7 @@ until an exporter exists; U6 does not rule out the listing of slice 3,
   its signature. Checker create and rotation: from the request's DER.
   Bootstrap: from the DER key, which `bootstrap_instance` takes and
   derives the identity from itself (identity-registry §7.3 "Checkers",
-  :790-794). Restore: it enrolls from the plan's hash alone (`recovery.rs`:2144-2152), so the issue records the
+  :790-794). Restore: it enrolls from the plan's hash alone (`recovery.rs`:2288-2296), so the issue records the
   algorithm on the operation row and the restore copies it (section 5,
   "Restore").
 
@@ -822,7 +822,7 @@ established connection; the second is refused (L7).
 ### Restore: the replacement key's algorithm
 
 The registry's restore enrolls the replacement from the plan's identity
-hash alone (`recovery.rs`:2144-2152; section 1, item 1), and the plan is
+hash alone (`recovery.rs`:2288-2296; section 1, item 1), and the plan is
 closed at eight members, covered by the request digest and by the signed
 message `M` (`recovery.rs`:66-72, :141-146; `local_transport/mod.rs`
 :271-276), so the algorithm cannot be added to the plan without changing

@@ -41,19 +41,21 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use skyoauth_service::{
+    identity::{IdentityError, canonical_public_identity},
     operation::{DIGEST_PREFIX, DigestEnvelope},
     persistence::{
         self, PgPool,
         registry::{
             self, AdminRole, AdminRoleBindingChanges, AuditActor, AuthorizedOperator,
-            BootstrapRequest, ChainVerdict, ChallengeError, DEFAULT_CHALLENGE_TTL, InvariantKind,
-            IssueChallenge, JsonObject, MAX_CHALLENGE_TTL, MIN_CHALLENGE_TTL, NewAdminCredential,
-            NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, NewPrincipal, NewTenant,
-            NotRestorableReason, OPERATOR_RESTORATION, OperatorRequest, OperatorScope,
-            PrincipalKind, RecoveryChallenge, RecoveryPreview, RecoveryState, RegistryError,
-            RestoreError, RestoreRequest, Restored, SignedRecoveryResponse, Status,
-            bootstrap_instance, get_recovery_state, issue_recovery_challenge,
-            preview_recovery_response, restore_operator, verify_audit_chain,
+            BootstrapRequest, ChainVerdict, ChallengeError, ChallengeIssue, DEFAULT_CHALLENGE_TTL,
+            InvariantKind, IssueChallenge, IssueInput, JsonObject, MAX_CHALLENGE_TTL,
+            MIN_CHALLENGE_TTL, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
+            NewAuditEvent, NewPrincipal, NewTenant, NotRestorableReason, OPERATOR_RESTORATION,
+            OperatorRequest, OperatorScope, PrincipalKind, RecoveryChallenge, RecoveryPreview,
+            RecoveryState, RegistryError, RestoreError, RestoreRequest, Restored,
+            SignedRecoveryResponse, Status, bootstrap_instance, get_recovery_state,
+            issue_recovery_challenge, preview_recovery_response, restore_operator,
+            verify_audit_chain,
         },
     },
 };
@@ -368,7 +370,7 @@ async fn issued() -> (TestDb, PgPool) {
 
 async fn issue_on(
     pool: &PgPool,
-    request: &IssueChallenge<'_>,
+    request: &impl IssueInput,
 ) -> Result<RecoveryChallenge, ChallengeError> {
     let mut transaction = pool.begin().await.unwrap();
     let issued = issue_recovery_challenge(&mut transaction, request).await;
@@ -4446,5 +4448,303 @@ async fn a_create_colliding_with_the_replacement_waits_for_the_restore_first() {
             other => panic!("expected AlreadyExists {constraint}: {other:?}"),
         }
     }
+    db.drop([pool]).await;
+}
+
+// The issue from the replacement's DER key (S5b-i): the registry derives
+// the plan's `public_identity` itself, as bootstrap derives the first
+// operator's.
+
+/// The DER `SubjectPublicKeyInfo` prefix of an Ed25519 key (RFC 8410); the
+/// key's 32 bytes follow.
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The DER `SubjectPublicKeyInfo` of the replacement's mTLS key: the
+/// Ed25519 key [`THIRD_KEY`], a valid point.
+fn replacement_spki() -> Vec<u8> {
+    [&ED25519_SPKI_PREFIX[..], &THIRD_KEY[..]].concat()
+}
+
+/// [`good_plan`] without its `public_identity`: the plan a
+/// [`ChallengeIssue`] takes, to which the registry adds the identity.
+fn plan_without_identity() -> JsonObject {
+    let mut plan = good_plan();
+    plan.remove("public_identity").unwrap();
+    plan
+}
+
+fn der_issue_request<'a>(
+    id: &'a str,
+    audit: &'a str,
+    plan: &'a JsonObject,
+    der: &'a [u8],
+) -> ChallengeIssue<'a> {
+    ChallengeIssue {
+        operation_id: id,
+        kind: OPERATOR_RESTORATION,
+        plan,
+        credential_public_key_der: der,
+        ttl: DEFAULT_CHALLENGE_TTL,
+        now: issue_time(),
+        audit_event_id: audit,
+    }
+}
+
+/// `result` is the encode error that wraps the identity derivation's
+/// `expected`.
+#[track_caller]
+fn assert_issue_key<T: Debug>(
+    result: Result<T, ChallengeError>,
+    expected: IdentityError,
+    key: &[u8],
+) {
+    match result {
+        Err(ChallengeError::Store(RegistryError::Other(sqlx::Error::Encode(err)))) => {
+            assert_eq!(
+                err.downcast_ref::<IdentityError>(),
+                Some(&expected),
+                "{key:?}"
+            );
+        }
+        other => panic!("{key:?}: expected {expected:?}: {other:?}"),
+    }
+}
+
+/// An issue from the DER key stores the plan with the identity
+/// `canonical_public_identity` derives from the whole key, and the `M` it
+/// returns, the stored request digest and the challenge hash are those of
+/// that plan; the rest of the caller's plan is stored as given.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_issue_from_the_der_key_stores_the_derived_identity() {
+    let (db, pool) = bootstrapped().await;
+    let der = replacement_spki();
+    let derived = canonical_public_identity(&der).unwrap();
+    assert!(derived.starts_with("spki-sha256:"), "{derived}");
+    let plan = plan_without_identity();
+    let challenge = issue_on(
+        &pool,
+        &der_issue_request("op_1", "aud_issue_1", &plan, &der),
+    )
+    .await
+    .unwrap();
+
+    let mut expected = good_plan();
+    expected.insert("public_identity".into(), json!(derived));
+    let stored = pool_operation(&pool, "op_1").await;
+    assert_eq!(stored.immutable_plan, Value::Object(expected.clone()));
+    let (digest, hash) = library("op_1", 1, &expected).unwrap();
+    assert_eq!(
+        (stored.request_digest, stored.challenge_hash),
+        (digest, Some(hash))
+    );
+    let (_, message) = encode("op_1", 1, micros(expires()), &expected).unwrap();
+    assert_eq!(challenge.challenge, message);
+    assert_eq!(
+        stored_challenge(&mut pool.acquire().await.unwrap(), "op_1").await,
+        Some(message)
+    );
+    db.drop([pool]).await;
+}
+
+/// A replacement key that is not one accepted DER `SubjectPublicKeyInfo`
+/// (empty, truncated, BER, trailing bytes, not an SPKI, another algorithm,
+/// a small-order point) is refused with the identity derivation's own
+/// typed error, as bootstrap refuses it, before any statement: in a
+/// transaction already aborted, where every statement fails, the error is
+/// still the key's (a good key reaches a statement there). A plan that
+/// brings an identity of its own, and a trust anchor the shared check
+/// refuses, are refused as well. Nothing is written, and the same
+/// transaction then issues.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_issue_refuses_a_bad_replacement_key_before_any_statement() {
+    let (db, pool) = bootstrapped().await;
+    let der = replacement_spki();
+    let mut long_length = vec![0x30, 0x81, 0x2a];
+    long_length.extend_from_slice(&der[2..]);
+    let mut trailing = der.clone();
+    trailing.push(0);
+    let mut octets = vec![0x04, 0x20];
+    octets.extend_from_slice(&THIRD_KEY);
+    // The X25519 OID (1.3.101.110): well-formed, not an accepted algorithm.
+    let mut x25519 = der.clone();
+    x25519[8] = 0x6e;
+    let small_order = [&ED25519_SPKI_PREFIX[..], &IDENTITY[..]].concat();
+    let bad_keys = [
+        (&[][..], IdentityError::Empty),
+        (&der[..43], IdentityError::Truncated),
+        (&long_length[..], IdentityError::NotDer),
+        (&trailing[..], IdentityError::TrailingBytes),
+        (&octets[..], IdentityError::NotSpki),
+        (&x25519[..], IdentityError::UnsupportedKey),
+        (&small_order[..], IdentityError::UnsupportedKey),
+    ];
+    let plan = plan_without_identity();
+    // The good key's savepoint fails on the aborted transaction, which
+    // leaves this connection unfit for reuse: it closes, not returns.
+    let mut connection = pool.acquire().await.unwrap();
+    connection.close_on_drop();
+
+    let mut aborted = connection.begin().await.unwrap();
+    sqlx::query("SELECT 1 / 0")
+        .execute(&mut *aborted)
+        .await
+        .unwrap_err();
+    for (key, expected) in bad_keys {
+        assert_issue_key(
+            issue_recovery_challenge(
+                &mut aborted,
+                &der_issue_request("op_bad", "aud_bad", &plan, key),
+            )
+            .await,
+            expected,
+            key,
+        );
+    }
+    match issue_recovery_challenge(
+        &mut aborted,
+        &der_issue_request("op_bad", "aud_bad", &plan, &der),
+    )
+    .await
+    {
+        Err(ChallengeError::Store(RegistryError::Other(err))) => {
+            assert_eq!(sqlstate(&err), "25P02");
+        }
+        other => panic!("a good key reaches a statement: {other:?}"),
+    }
+    drop(aborted);
+    drop(connection);
+
+    let mut transaction = pool.begin().await.unwrap();
+    let before = snapshot(&mut transaction).await;
+    for (key, expected) in bad_keys {
+        assert_issue_key(
+            issue_recovery_challenge(
+                &mut transaction,
+                &der_issue_request("op_bad", "aud_bad", &plan, key),
+            )
+            .await,
+            expected,
+            key,
+        );
+    }
+    // A plan with an identity of its own, the derived one included: the
+    // registry derives it, never takes it.
+    let derived = canonical_public_identity(&der).unwrap();
+    for identity in [json!(derived), json!("spki-sha256:new"), json!(null)] {
+        let mut own = plan_without_identity();
+        own.insert("public_identity".into(), identity);
+        assert_issue_encode(
+            issue_recovery_challenge(
+                &mut transaction,
+                &der_issue_request("op_bad", "aud_bad", &own, &der),
+            )
+            .await,
+            "plan has a public_identity; the registry derives it from the credential key",
+        );
+    }
+    // The trust anchor goes through the shared check, as at bootstrap.
+    for anchor in ["", "operator ca", "operator\tca", "operator\u{85}ca"] {
+        let mut bad = plan_without_identity();
+        bad.insert("trust_anchor_ref".into(), json!(anchor));
+        assert_issue_encode(
+            issue_recovery_challenge(
+                &mut transaction,
+                &der_issue_request("op_bad", "aud_bad", &bad, &der),
+            )
+            .await,
+            ANCHOR_REFUSED,
+        );
+    }
+    assert_eq!(snapshot(&mut transaction).await, before);
+    // Still usable: the good key issues in the same transaction.
+    issue_recovery_challenge(
+        &mut transaction,
+        &der_issue_request("op_1", "aud_issue_1", &plan, &der),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let stored = pool_operation(&pool, "op_1").await;
+    assert_eq!(stored.immutable_plan["public_identity"], json!(derived));
+    db.drop([pool]).await;
+}
+
+/// The whole flow with the identity derived at the issue: issued from the
+/// DER key, `M` signed with the recovery key, restored. The replacement's
+/// credential carries the derived identity, copied from the plan as
+/// signed, and authorizes as the `security_admin`; the first operator's
+/// does not, and no other identity string does.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_challenge_issued_from_the_der_key_restores_the_derived_identity() {
+    let (db, pool) = bootstrapped().await;
+    let der = replacement_spki();
+    let derived = canonical_public_identity(&der).unwrap();
+    let plan = plan_without_identity();
+    let challenge = issue_on(
+        &pool,
+        &der_issue_request("op_1", "aud_issue_1", &plan, &der),
+    )
+    .await
+    .unwrap();
+    let signature = sign(&SEED, &challenge.challenge);
+    let restored = restore_with(&pool, "op_1", &signature, &restore_request())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            &restored.admin_id[..],
+            &restored.credential_id[..],
+            &restored.binding_id[..],
+            &restored.revoked_credential_ids[..],
+            restored.recovery_key_epoch,
+        ),
+        (
+            "adm_new",
+            "crd_new",
+            "rb_new",
+            &["crd_first".to_owned()][..],
+            2
+        )
+    );
+    let credential = registry::get_admin_credential(&pool, "crd_new")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            &credential.admin_id[..],
+            &credential.public_identity[..],
+            &credential.trust_anchor_ref[..],
+            credential.status,
+            credential.revoked_at,
+        ),
+        (
+            "adm_new",
+            &derived[..],
+            "deployment/operator-ca",
+            Status::Enabled,
+            None
+        )
+    );
+    assert_eq!(
+        authorize_security_admin(&pool, &derived).await,
+        Some(AuthorizedOperator {
+            admin_id: "adm_new".into(),
+            credential_id: "crd_new".into(),
+            binding_id: "rb_new".into(),
+            role: AdminRole::SecurityAdmin,
+        })
+    );
+    for key in ["spki-sha256:first", "spki-sha256:new"] {
+        assert_eq!(authorize_security_admin(&pool, key).await, None, "{key}");
+    }
+    assert_eq!(
+        verify(&pool).await,
+        ChainVerdict::Intact { last_sequence: 4 }
+    );
     db.drop([pool]).await;
 }

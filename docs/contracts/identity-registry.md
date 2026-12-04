@@ -792,8 +792,8 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   (`create_admin_credential`) take the DER key and call
   `canonical_public_identity` themselves, so no caller passes an identity
   string (S5); a restoration's replacement is enrolled with the identity of
-  the signed plan, which the deployment-local transport derives from the DER
-  key when it issues the challenge. `AdminPeer::from_peer_spki` is called
+  the signed plan, which `issue_recovery_challenge` derives from the DER key
+  it takes and writes into the plan. `AdminPeer::from_peer_spki` is called
   only by tests, since no acceptor builds the peer yet (S6 adds the
   acceptor).
 
