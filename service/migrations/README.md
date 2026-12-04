@@ -932,8 +932,8 @@ below. A database created from an earlier `0005` is recreated.
   as at enrollment, and the server derives the identity (identity-registry
   section 7.3). `bootstrap_instance` and `create_admin_credential` take the
   DER key and call the function themselves (S5); a restoration enrolls the
-  identity of its signed plan, which the deployment-local transport derives
-  with the function when it issues the challenge; authentication (S7) calls
+  identity of its signed plan, which `issue_recovery_challenge` derives
+  with the function from the DER key it takes; authentication (S7) calls
   it at the handshake. The digests
   `request_digest`, `challenge_hash` and `replay_key_digest` are `bytea` of
   32 to 64 bytes, and the recovery public key is 1 to 8192 bytes. Every ID,
@@ -3514,22 +3514,22 @@ commits after an `Err` commits none of its rows; the caller still rolls
 back on `Err`. Inserts are plain, and a taken key is the insert's `23505`,
 `AlreadyExists` naming the constraint. `get_recovery_state` reads the one
 `recovery_state` row, if any. `issue_recovery_challenge` takes the closed
-kind `operator_restoration`, a closed plan object of exactly eight members
-(a string `instance_id`, an integer `recovery_key_epoch` that is an `i64`,
-the replacement's strings `admin_id`, `credential_id`, `binding_id`,
-`public_identity` and `trust_anchor_ref`, and its `new_recovery_public_key`
-as 64 lowercase hexadecimal digits), refusing a reserved `admin_id`, an
-empty or over-2048-byte `public_identity`, a `trust_anchor_ref` that
-`is_valid_trust_anchor_ref` refuses (the same check as bootstrap's), and a
-new key that fails bootstrap's key checks, and a TTL of `MIN_CHALLENGE_TTL` (1
-second) to `MAX_CHALLENGE_TTL` (15 minutes; `DEFAULT_CHALLENGE_TTL` is 5;
-OQ-LT-17). The plan's `public_identity` is an identity string, not a DER
-key: the issue checks only its 1-to-2048-byte bounds, beside the
-`trust_anchor_ref` check, stores it in the plan as given, and the restore
-enrolls it as signed (`insert_admin_credential`). The deployment-local
-transport derives it from the replacement's DER key with
-`canonical_public_identity` before it calls the issue; the issue step does
-not take the DER key itself yet, which is planned for a later slice. It
+kind `operator_restoration`, the replacement's DER SubjectPublicKeyInfo
+and a closed plan object of seven members (`ChallengeIssue`: a string
+`instance_id`, an integer `recovery_key_epoch` that is an `i64`, the
+replacement's strings `admin_id`, `credential_id`, `binding_id` and
+`trust_anchor_ref`, and its `new_recovery_public_key` as 64 lowercase
+hexadecimal digits). It derives the eighth member, `public_identity`, from
+the DER key with `canonical_public_identity`, as bootstrap does, refusing a
+key the function refuses (its `IdentityError` as an encode error, first)
+and a plan that has a `public_identity` already; then a reserved
+`admin_id`, a `trust_anchor_ref` that `is_valid_trust_anchor_ref` refuses
+(the same check as bootstrap's), a new key that fails bootstrap's key
+checks, and a TTL outside the range from `MIN_CHALLENGE_TTL` (1 second)
+to `MAX_CHALLENGE_TTL` (15 minutes; `DEFAULT_CHALLENGE_TTL` is 5; OQ-LT-17).
+The restore enrolls the signed plan's identity (`insert_admin_credential`),
+so it is derived once. The sealed `IssueInput` has one other input, the
+test-support `IssueChallenge` (eight members, a 1-to-2048-byte string). It
 reads `recovery_state` `FOR SHARE` and refuses with
 `NotIssuable` when there is none, when its `bootstrap_closed` is false, when
 the plan names another instance or epoch, or when the new key is the
