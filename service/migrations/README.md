@@ -761,6 +761,14 @@ The database does not enforce these rules; the service must:
   for every writer, the bare registry functions and raw SQL included
   ("What 0011 adds"). The syntax rule has no database backstop: only the
   service checks it;
+- refuse a `trust_source.algorithms` name outside the JWS names the
+  service knows (`skyoauth_service::jwk::KNOWN_ALGORITHMS`, provisional,
+  OQ-TP-3), such as `none` or `HS256` (ADR-005 item 8). The same write path
+  checks every name of a create and each name an update adds to the
+  stored list, never one the stored row holds (slice 0 of
+  `docs/proposals/signature-algorithm-policy.md`). The database checks only
+  that the names are non-empty; the `0004` comment on the column says so
+  since its pre-beta amendment;
 - resolve `ca_bundle_ref` and `reviewer_credential_ref` only within the
   tenant's secret namespace (IR-034);
 - check that a binding's template fits its source (ADR-016 item 4), review

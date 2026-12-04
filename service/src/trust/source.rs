@@ -114,9 +114,32 @@
 //!   importer does not exist yet. An entry written another way (SQL, the
 //!   bare registry writer of the tests) is not checked, and entries are
 //!   matched byte for byte, so a non-canonical entry matches no source.
+//! - **Algorithm names.** Each name in `algorithms` must be a JWS name the
+//!   service knows: one of [`KNOWN_ALGORITHMS`], as
+//!   [`Algorithm::from_name`] parses it, byte for byte (slice 0 of
+//!   `docs/proposals/signature-algorithm-policy.md`, its finding F1). So
+//!   `none` and a symmetric `HS256` are refused, as ADR-005 item 8 rejects
+//!   `alg=none` and weak algorithm substitution, and so is any other
+//!   spelling (`es256`, a trailing space). The known set is provisional
+//!   (lead decision, 2026-11-21; OQ-TP-3 open), and so is this narrowing. A
+//!   refused name is [`SourceWriteError::AlgorithmName`] naming the member,
+//!   with [`AlgorithmNameReason::Unknown`]. A create checks every name,
+//!   after the syntax of its destinations and before any statement. An
+//!   update checks only a name it adds, one the stored list does not hold
+//!   (the set difference of the new list over the stored one: the
+//!   proposal's pick, its question L8 to the lead), after it has read the
+//!   stored row, after the syntax of its changed destinations and before any egress entry lock (the
+//!   proposal's finding F6 and "Per trust source kind"). A name the stored
+//!   row holds is never refused, also one stored before this check or by
+//!   another writer, so a disable-only update, which echoes every other
+//!   member, stays possible. An empty name is left to the
+//!   `skyoauth_string_list` domain and keeps its refusal (inferred: the
+//!   existing check, first). The database checks only that the names are
+//!   non-empty strings (`0004`); the bare registry writers check nothing
+//!   more.
 //!
-//! No error's `Display` or `Debug` contains a destination: errors name the
-//! member, never its value.
+//! No error's `Display` or `Debug` contains a destination or an algorithm
+//! name: errors name the member, never its value.
 //!
 //! # The gate
 //!
@@ -143,7 +166,8 @@
 //!   changes nothing on an enabled source.
 //!
 //! Before any statement a request refuses what D27 pre-validates: the
-//! syntax of a create's destinations, then the plainly typed `CHECK`s of
+//! syntax of a create's destinations and its algorithm names (see
+//! "Rules"), then the plainly typed `CHECK`s of
 //! `0003` and `0004` (a non-empty `id`, `name`, `exact_issuer`,
 //! `cluster_id`, `ca_bundle_ref`, `ca_fingerprint` and
 //! `reviewer_credential_ref`; non-empty `audiences` and `algorithms` of
@@ -199,9 +223,10 @@
 //!
 //! The approval ([`crate::operation::approve_operation`]) reruns the write
 //! from the locked plan under the approval's locks: for a create, the
-//! syntax, the entries and the insert; for an update, the stored row
-//! `FOR NO KEY UPDATE` at the operation's expected revision, then the
-//! changed destinations, their entries and the compare-and-set. It refuses
+//! syntax, the algorithm names, the entries and the insert; for an update,
+//! the stored row `FOR NO KEY UPDATE` at the operation's expected revision,
+//! then the changed destinations' syntax, the names the plan adds to that
+//! row's list, the entries and the compare-and-set. It refuses
 //! with `PlanIntegrity` a create plan whose tenant is not the operation's,
 //! and an update plan whose `changed` is not what its changes change on the
 //! stored row (both inferred). It does not classify again: the expected
@@ -399,6 +424,7 @@
 //!   but they still write a non-canonical destination that an enabled
 //!   entry lists with exactly that value.
 //!
+//! [`KNOWN_ALGORITHMS`]: crate::jwk::KNOWN_ALGORITHMS
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`InvariantKind::EgressEntryEnabled`]: crate::persistence::registry::InvariantKind::EgressEntryEnabled
 //! [`OperatorScope::Tenant`]: crate::persistence::registry::OperatorScope::Tenant
@@ -414,6 +440,7 @@ use super::write::{
     authorize_widening_write, in_savepoint, lock_policy_shared, require_acknowledged,
     require_read_committed, widening_mode,
 };
+use crate::jwk::Algorithm;
 use crate::operation::{
     Gated, OUTCOME_SUCCESS, OperationKind, PendingRequest, Requester, Submission, UnstampedEvent,
     insert_pending,
@@ -430,6 +457,10 @@ pub const DISCOVERY_URL: &str = "discovery_url";
 /// The member name of a trust source's TokenReview endpoint, as errors name
 /// it.
 pub const TOKEN_REVIEW_ENDPOINT: &str = "token_review_endpoint";
+
+/// The member name of a trust source's algorithm allowlist, as errors name
+/// it.
+pub const ALGORITHMS: &str = "algorithms";
 
 /// The audit action of `create_source` (identity-registry IR-059).
 const CREATE_ACTION: &str = "trust_source.create";
@@ -505,6 +536,15 @@ pub enum SourceWriteError {
         /// The member's name, never its value.
         member: &'static str,
     },
+    /// The member, [`ALGORITHMS`], names an algorithm that a create may not
+    /// name and an update may not add (see the module docs, "Rules",
+    /// "Algorithm names").
+    AlgorithmName {
+        /// The member's name, never the algorithm's.
+        member: &'static str,
+        /// Why the name is refused.
+        reason: AlgorithmNameReason,
+    },
     /// The caller's transaction does not run at `READ COMMITTED` (see the
     /// module docs, "Isolation"). Not retryable as is: the caller retries
     /// in a `READ COMMITTED` transaction.
@@ -538,6 +578,13 @@ impl fmt::Display for SourceWriteError {
             Self::EgressNotAllowed { member } => write!(
                 f,
                 "trust source {member} matches no enabled egress allowlist entry of its purpose"
+            ),
+            Self::AlgorithmName {
+                member,
+                reason: AlgorithmNameReason::Unknown,
+            } => write!(
+                f,
+                "trust source {member} names an algorithm outside the known set"
             ),
             Self::UnsupportedIsolation => {
                 f.write_str("trust source writes run only at READ COMMITTED")
@@ -580,6 +627,21 @@ impl WriteError for SourceWriteError {
 impl GatedWriteError for SourceWriteError {
     const WIDENING_NOT_ACKNOWLEDGED: Self = Self::WideningNotAcknowledged;
     const POLICY_UNAVAILABLE: Self = Self::PolicyUnavailable;
+}
+
+/// Why [`SourceWriteError::AlgorithmName`] refuses a name.
+///
+/// The enum is `#[non_exhaustive]`: the signature algorithm policy
+/// (`docs/proposals/signature-algorithm-policy.md`, slice 2) is to add a
+/// reason for a known name the deployment refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AlgorithmNameReason {
+    /// Not one of the JWS names the service knows
+    /// ([`KNOWN_ALGORITHMS`](crate::jwk::KNOWN_ALGORITHMS), parsed by
+    /// [`Algorithm::from_name`]): `none`, a symmetric `HS256` or any other
+    /// spelling.
+    Unknown,
 }
 
 /// A member to check: its name, the purpose of the entries that may match
@@ -685,6 +747,32 @@ fn hex(digit: u8) -> Option<u8> {
         .and_then(|value| u8::try_from(value).ok())
 }
 
+/// Checks the names of `algorithms` that `stored` does not hold (see the
+/// module docs, "Rules", "Algorithm names"): a create passes `None`, so
+/// every name is checked; an update passes the stored list, so only an
+/// added name is. Each must be a name [`Algorithm::from_name`] parses. An
+/// empty name is left to the `skyoauth_string_list` domain, whose refusal
+/// it keeps (D27 at a request, the database otherwise).
+fn check_algorithm_names(
+    algorithms: Option<&[String]>,
+    stored: Option<&[String]>,
+) -> Result<(), SourceWriteError> {
+    let added = algorithms
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| !name.is_empty())
+        .filter(|name| !stored.is_some_and(|stored| stored.contains(name)));
+    for name in added {
+        if Algorithm::from_name(name).is_none() {
+            return Err(SourceWriteError::AlgorithmName {
+                member: ALGORITHMS,
+                reason: AlgorithmNameReason::Unknown,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The new value of a member, when it differs byte-wise from the stored one.
 fn changed<'a>(new: &'a Option<String>, stored: Option<&str>) -> Option<&'a str> {
     new.as_deref().filter(|new| Some(*new) != stored)
@@ -746,8 +834,8 @@ async fn append_stamped(
     Ok(())
 }
 
-/// The syntax of each member of a create that is set (see the module docs,
-/// "Rules"), before any statement.
+/// The syntax of each destination of a create that is set, then every
+/// algorithm name (see the module docs, "Rules"), before any statement.
 fn check_create_syntax(new: &NewTrustSource) -> Result<(), SourceWriteError> {
     let destinations = destinations(
         new.discovery_url.as_deref(),
@@ -756,7 +844,7 @@ fn check_create_syntax(new: &NewTrustSource) -> Result<(), SourceWriteError> {
     for destination in &destinations {
         check_syntax(*destination)?;
     }
-    Ok(())
+    check_algorithm_names(new.algorithms.as_deref(), None)
 }
 
 /// A refusal of the `0003`/`0004` `CHECK` named `constraint`, as the
@@ -838,8 +926,9 @@ fn check_typed(members: &TypedMembers<'_>) -> Result<(), SourceWriteError> {
 }
 
 /// The pure checks of a gated create, before any statement: the syntax of
-/// its destinations, then D27 ([`check_typed`]). A destination is left to
-/// the syntax rules, which refuse an empty one (inferred).
+/// its destinations and its algorithm names, then D27 ([`check_typed`]). A
+/// destination is left to the syntax rules, which refuse an empty one
+/// (inferred).
 fn check_create_request(new: &NewTrustSource) -> Result<(), SourceWriteError> {
     check_create_syntax(new)?;
     check_typed(&TypedMembers {
@@ -858,8 +947,9 @@ fn check_create_request(new: &NewTrustSource) -> Result<(), SourceWriteError> {
 }
 
 /// The pure checks of a gated update, before any statement: D27
-/// ([`check_typed`]) on its changes. The destinations are checked once the
-/// stored row says which changed (see the module docs, "Rules").
+/// ([`check_typed`]) on its changes. The destinations and the algorithm
+/// names are checked once the stored row says which changed or which are
+/// added (see the module docs, "Rules").
 fn check_update_request(changes: &TrustSourceChanges) -> Result<(), SourceWriteError> {
     check_typed(&TypedMembers {
         id: None,
@@ -878,8 +968,9 @@ fn check_update_request(changes: &TrustSourceChanges) -> Result<(), SourceWriteE
 
 /// The post-authorization steps of a create (D26): steps 3 and 4, by
 /// `requester`, whom the caller authorized: the syntax of the destinations
-/// (again, for the approve, whose plan no request checked in this
-/// transaction), each entry `FOR SHARE` and the insert. Returns the row and
+/// and the algorithm names (again, for the approve, whose plan no request
+/// checked in this transaction), each entry `FOR SHARE` and the insert.
+/// Returns the row and
 /// its `trust_source.create` event, unstamped; the caller appends it.
 pub(crate) async fn apply_create_source(
     transaction: &mut Transaction<'_, Postgres>,
@@ -946,8 +1037,9 @@ async fn create_steps(
 /// "Request"): a widening write, enabled or disabled, for the `trust_admin`
 /// of `new.tenant_id` whose credential has `submission.public_identity`.
 ///
-/// Before any statement: the syntax of its destinations and D27. Then, in
-/// a savepoint, only under `READ COMMITTED`: the requester's rows
+/// Before any statement: the syntax of its destinations, its algorithm
+/// names and D27. Then, in a savepoint, only under `READ COMMITTED`: the
+/// requester's rows
 /// `FOR SHARE` (with its instance `security_admin` binding, if any; Q4),
 /// `acknowledge_widening` ([`SourceWriteError::WideningNotAcknowledged`]),
 /// the policy row `FOR SHARE` ([`SourceWriteError::PolicyUnavailable`]),
@@ -1046,9 +1138,10 @@ pub(crate) async fn lock_source(
 }
 
 /// Step 3 of an update of `stored`: each destination of `changes` that
-/// differs byte-wise from the stored one, its syntax and then its entry
-/// `FOR SHARE`, enabled. A gated update's pending request runs exactly
-/// this (D7).
+/// differs byte-wise from the stored one, its syntax; each algorithm name
+/// that the stored list does not hold; then each changed destination's
+/// entry `FOR SHARE`, enabled. A gated update's pending request runs
+/// exactly this (D7).
 async fn check_update(
     transaction: &mut Transaction<'_, Postgres>,
     stored: &TrustSource,
@@ -1064,6 +1157,7 @@ async fn check_update(
     for destination in &destinations {
         check_syntax(*destination)?;
     }
+    check_algorithm_names(changes.algorithms.as_deref(), stored.algorithms.as_deref())?;
     check_egress(transaction, &destinations).await
 }
 
@@ -1146,9 +1240,10 @@ pub(crate) fn classify_source_update(
 /// Replaces the mutable columns of the trust source `id` of `tenant_id` at
 /// `expected_revision` with `changes` for the operator whose credential has
 /// `public_identity`, after the IR-152 egress check of each of
-/// `discovery_url` and `token_review_endpoint` that changes, and appends
-/// its `trust_source.update` event last, in `transaction` (see the module
-/// docs). A member left unchanged is not checked. Runs only under
+/// `discovery_url` and `token_review_endpoint` that changes and the check
+/// of each algorithm name it adds, and appends its `trust_source.update`
+/// event last, in `transaction` (see the module docs). A member or name
+/// left unchanged is not checked. Runs only under
 /// `READ COMMITTED`. The caller commits on `Ok` and rolls back on `Err`,
 /// promptly: until then the source row is locked `FOR UPDATE`, and every
 /// `principal_binding` or `consumed_assertion` insert that references the
@@ -1212,7 +1307,8 @@ async fn update_steps(
 ///   [`SourceWriteError::PolicyUnavailable`]; then the mode, as
 ///   [`submit_create_source`]'s: applied at once with `success_widening` or
 ///   `success_single_actor`, or the update's checks (each changed
-///   destination's syntax and entry) and a pending `trust_source_update`
+///   destination's syntax, each added algorithm name, each changed
+///   destination's entry) and a pending `trust_source_update`
 ///   operation at the stored revision, whose plan holds the changes and
 ///   the names of the members they change. The source is not written.
 ///
@@ -1765,6 +1861,128 @@ mod tests {
         );
     }
 
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&name| name.into()).collect()
+    }
+
+    #[track_caller]
+    fn unknown(result: Result<(), SourceWriteError>) {
+        assert!(
+            matches!(
+                result,
+                Err(SourceWriteError::AlgorithmName {
+                    member: ALGORITHMS,
+                    reason: AlgorithmNameReason::Unknown,
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Algorithm names: every known JWS name passes; any other name a
+    /// create names or an update adds is refused, naming the member only;
+    /// a name the stored list holds is never refused; an empty one is the
+    /// domain's.
+    #[test]
+    fn algorithm_names_are_checked_where_added() {
+        let known = crate::jwk::KNOWN_ALGORITHMS.map(Algorithm::name);
+        assert_eq!(
+            known,
+            ["RS256", "PS256", "ES256", "ES384", "ES512", "EdDSA"]
+        );
+        assert!(check_algorithm_names(Some(&names(&known)), None).is_ok());
+        assert!(check_algorithm_names(None, None).is_ok());
+        assert!(check_algorithm_names(Some(&[]), None).is_ok());
+        for refused in [
+            &["none"][..],
+            &["None"],
+            &["HS256"],
+            &["HS384"],
+            &["HS512"],
+            &["RS256", "HS256"],
+            &["es256"],
+            &["ES256 "],
+            &[" EdDSA"],
+            &["Ed25519"],
+            &["RS512"],
+            &["RS256\0"],
+        ] {
+            let list = names(refused);
+            unknown(check_algorithm_names(Some(&list), None));
+            // Added beside a known stored list.
+            unknown(check_algorithm_names(Some(&list), Some(&names(&known))));
+            // Already stored: echoed, also reordered or repeated.
+            assert!(check_algorithm_names(Some(&list), Some(&list)).is_ok());
+            let mut echoed = list.clone();
+            echoed.reverse();
+            echoed.extend(list.clone());
+            assert!(check_algorithm_names(Some(&echoed), Some(&list)).is_ok());
+            // Beside another stored unknown name: still added.
+            unknown(check_algorithm_names(
+                Some(
+                    &names(&["unknown"])
+                        .into_iter()
+                        .chain(list)
+                        .collect::<Vec<_>>(),
+                ),
+                Some(&names(&["unknown"])),
+            ));
+            for text in [
+                SourceWriteError::AlgorithmName {
+                    member: ALGORITHMS,
+                    reason: AlgorithmNameReason::Unknown,
+                }
+                .to_string(),
+                format!(
+                    "{:?}",
+                    check_algorithm_names(Some(&names(refused)), None).unwrap_err()
+                ),
+            ] {
+                for name in refused.iter().filter(|name| !known.contains(name)) {
+                    assert!(!text.contains(name), "{text}");
+                }
+            }
+        }
+        // A name the stored list lacks, one dropped earlier included, is
+        // added.
+        unknown(check_algorithm_names(
+            Some(&names(&["RS256", "none"])),
+            Some(&names(&["RS256"])),
+        ));
+        // An empty name is the `skyoauth_string_list` domain's.
+        assert!(check_algorithm_names(Some(&names(&[""])), None).is_ok());
+        assert!(check_algorithm_names(Some(&names(&["ES256", ""])), None).is_ok());
+        unknown(check_algorithm_names(Some(&names(&["", "none"])), None));
+    }
+
+    /// A create checks its algorithm names with its destinations, before
+    /// D27; an update request leaves them to the stored row.
+    #[test]
+    fn a_create_request_checks_its_algorithm_names() {
+        let mut new = k8s_new();
+        new.algorithms = Some(names(&["none"]));
+        unknown(check_create_syntax(&new));
+        unknown(check_create_request(&new));
+        // After the destinations' syntax, before D27.
+        new.token_review_endpoint = Some(String::new());
+        assert!(matches!(
+            check_create_request(&new),
+            Err(SourceWriteError::InvalidDestination {
+                member: TOKEN_REVIEW_ENDPOINT
+            })
+        ));
+        let mut new = k8s_new();
+        new.algorithms = Some(names(&["HS256"]));
+        new.name.clear();
+        unknown(check_create_request(&new));
+        // An update request checks no name: the stored row decides which
+        // are added.
+        let source = stored(Status::Enabled);
+        let mut changes = same(&source);
+        changes.algorithms = Some(names(&["none"]));
+        assert_eq!(constraint(check_update_request(&changes)), None);
+    }
+
     #[test]
     fn errors_print_fixed_text() {
         for (err, text) in [
@@ -1778,6 +1996,13 @@ mod tests {
                 },
                 "trust source token_review_endpoint matches no enabled egress allowlist entry \
                  of its purpose",
+            ),
+            (
+                SourceWriteError::AlgorithmName {
+                    member: ALGORITHMS,
+                    reason: AlgorithmNameReason::Unknown,
+                },
+                "trust source algorithms names an algorithm outside the known set",
             ),
             (
                 SourceWriteError::UnsupportedIsolation,
