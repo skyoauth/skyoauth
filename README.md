@@ -41,7 +41,7 @@ reports less than CI, which runs them. To measure what CI measures, point
 the test binaries:
 
 ```bash
-SKYOAUTH_IT_DATABASE_URL=postgres://skyoauth:skyoauth@localhost:5432/skyoauth \
+SKYOAUTH_IT_DATABASE_URL=postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_pg_db_1 \
   cargo coverage -- --include-ignored
 ```
 
@@ -278,7 +278,7 @@ server's locale must be a UTF-8 one or C/POSIX; the privileges each test needs
 are in the table below) and include ignored tests:
 
 ```bash
-export SKYOAUTH_IT_DATABASE_URL=postgres://skyoauth:skyoauth@localhost:5432/skyoauth
+export SKYOAUTH_IT_DATABASE_URL=postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_pg_db_1
 cargo nextest run --workspace --exclude skyoauth-scenarios --all-features --run-ignored all
 # or: cargo test --workspace --exclude skyoauth-scenarios --all-features -- --include-ignored
 # conformance scenarios of the `pg` environment (never ignored, need the variable):

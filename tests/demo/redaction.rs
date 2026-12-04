@@ -1828,7 +1828,8 @@ async fn for_database_refuses_the_run_specific_values() {
         let runtime_role = db.runtime_role_name();
         // Each value with the label of its own entry: a value is also
         // refused through another one that it holds (a database name holds
-        // the user `skyoauth` of the CI URL), so only its own entry shows
+        // the user `skyoauth` of a URL that names the project, as the CI
+        // URL did before its rename), so only its own entry shows
         // that it is registered. The label is compared as registered, not
         // as `check` prints it (`<secret N>` when it holds a value).
         let values = [
