@@ -116,41 +116,31 @@ cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
   `--secret-file`, as CI does. A golden is always written by the runner,
   never by hand. `milestone.json`, the journey order, is committed by
   hand.
-- **The word `skyoauth` is refused in CI.** The `scenarios-pg` job's
-  `SKYOAUTH_IT_DATABASE_URL` is
-  `postgres://skyoauth:skyoauth@localhost:5432/skyoauth`, and the
-  redaction (`Secrets::add_database_url` in `tests/demo/redaction.rs`)
-  registers the URL's user, its percent-decoded password and its database
-  name each alone, as machine-specific values. `skyoauth` has 8
-  characters, exactly the minimum (`MIN_SECRET_LENGTH`), so all three are
-  registered, and any record that contains the word fails the journey's
-  tests: `skyoauth-operator status` in a `command` is refused as "the value
-  of the database URL's user", "... password" and "... database". The same
-  holds locally with that URL, and with any URL whose user, password or
-  database is `skyoauth` (a role `skyo_nonsuper` with the password
-  `skyoauth` still refuses it, through the password). The Node checker
-  does not see the URL, so `check-milestone` alone would not catch it. A
-  journey's captions, commands, output and notes must therefore not
-  contain `skyoauth`, in any spelling the record holds (`skyoauth-operator`,
-  `skyoauth_scn_...`).
-  *Planned, for when M1a-5 lands* (its commands name the service
-  `skyoauth-operator`): rename the CI database's user, password and
-  database name to values that are not a part of the project's names
-  (each still at least 8 characters, so that each stays checked). The
-  rename touches, together: in `.github/workflows/ci.yml`, the
-  `SKYOAUTH_IT_DATABASE_URL` of the `rust-coverage`, `service-nextest` and
-  `scenarios-pg` jobs and the `POSTGRES_USER`, `POSTGRES_PASSWORD` and
-  `POSTGRES_DB` of their `postgres` service containers, and the
-  `pg_isready -h 127.0.0.1 -U skyoauth -d skyoauth` health command of
-  each (`scripts/ci/publish-badges.test.mjs` requires
-  the coverage job's URL to equal `service-nextest`'s); the local setup in
-  the root `README.md` (the two `SKYOAUTH_IT_DATABASE_URL` examples); and
-  the comment in `for_database_refuses_the_run_specific_values` that cites
-  the CI user. The test databases' and templates' names
-  (`skyoauth_scn_...`, `skyoauth_scn_tpl_...` in `tests/src/pg.rs`, also
-  matched by prefix in `tests/harness/pg_runtime_role.rs`) need no change:
-  each name is registered whole, and only a record that holds a whole
-  name is refused through it.
+- **The word `skyoauth` is refused wherever the database URL holds it.**
+  The CI jobs' `SKYOAUTH_IT_DATABASE_URL` is
+  `postgres://ci_pg_user:ci_pg_secret_1@localhost:5432/ci_pg_db_1`: its
+  user, password and database name are not a part of the project's names
+  (each is at least 8 characters, so each stays checked), so a journey may
+  name `skyoauth-operator`. The redaction (`Secrets::add_database_url` in
+  `tests/demo/redaction.rs`) registers the URL's user, its percent-decoded
+  password and its database name each alone, as machine-specific values,
+  and `skyoauth` has 8 characters, exactly the minimum
+  (`MIN_SECRET_LENGTH`). So with any URL whose user, password or database
+  is `skyoauth` (the URL the root `README.md` used to show, and a role
+  `skyo_nonsuper` with the password `skyoauth`), any record that contains
+  the word fails the journey's tests: `skyoauth-operator status` in a
+  `command` is refused as "the value of the database URL's user",
+  "... password" or "... database". The Node checker does not see the URL,
+  so `check-milestone` alone would not catch it. A journey run against such
+  a URL locally must use a URL without the word, as CI does. The test
+  databases' and templates' names (`skyoauth_scn_...`, `skyoauth_scn_tpl_...`
+  in `tests/src/pg.rs`, also matched by prefix in
+  `tests/harness/pg_runtime_role.rs`) need no change: each name is
+  registered whole, and only a record that holds a whole name is refused
+  through it. The three CI jobs' URLs, their `postgres` service
+  containers and `pg_isready` health commands change together
+  (`scripts/ci/publish-badges.test.mjs` requires the coverage job's URL to
+  equal `service-nextest`'s).
 
 ## Transcript format
 
