@@ -1,4 +1,4 @@
-//! A49, the wire half of the cross-tenant probe: the admin read router of
+//! A49, the wire half of the cross-tenant probe: the admin router of
 //! slice S4 (`skyoauth_service::admin_http::admin_router`) answers a
 //! probe of another tenant's operations exactly as it answers a probe of
 //! something that does not exist (tasks §8; T10.2; identity-registry
@@ -8,9 +8,19 @@
 //! `planned`, with no stamp.** They are registered on that planned stage,
 //! beside the generated-ID tests of [`super::a49`], so they are no evidence
 //! for it: the reporter lists their results as not counted. The stage's
-//! export and reapply half (T10.5, T14.8) is not built and stays open, and
-//! no write route exists yet (`admin_http`, "Served nowhere"), so only the
-//! four operation reads are probed here.
+//! export and reapply half (T10.5, T14.8) is not built and stays open. The
+//! four operation reads are probed here in full; the S4-1 write routes
+//! (`admin_http`, served nowhere yet) only for what an answer tells of
+//! another tenant: all seven (approve, cancel and reject on the instance
+//! path and a tenant's, and the toggle's `PATCH`) for the one 401 of a
+//! request without a usable peer, and the six approve, cancel and reject
+//! routes for a cross-tenant operation answered as a missing one, writing
+//! nothing. The toggle names no tenant or operation, so it has no
+//! cross-tenant probe. The full write semantics (an approve that applies,
+//! the toggle's 200 and 202 and its acknowledgement, stale revisions and
+//! echoes, expiry, a second revocation, the request layer's 400s) are the
+//! service tests' (`service/tests/admin_http_writes.rs`, the unit tests of
+//! `admin_http`), which claim no scenario.
 //!
 //! **What they prove, and what they do not.** They drive the router with
 //! `tower::ServiceExt::oneshot` through
@@ -18,7 +28,10 @@
 //! which hands the router an *already-verified* peer identity, taken as
 //! given. So they prove tenant isolation of the read endpoints by the
 //! registry's authorization and the reads' scoping
-//! (`operation::read_operation`, `operation::list_operations`), not the
+//! (`operation::read_operation`, `operation::list_operations`), and of the
+//! approve, cancel and reject routes by the approval library's scope checks
+//! (`operation::prepare_approval`, `operation::cancel_operation`,
+//! `operation::reject_operation`), not the
 //! mTLS leg: no TLS handshake runs and no certificate chain is verified
 //! (slices S5 to S7; the router is served nowhere until S6). The keys are
 //! canonical identities (`spki-sha256:<hex>`) that [`key`] computes from
@@ -38,9 +51,21 @@
 //! cursor `after` is the last ID of the previous page, a plain ID bound to
 //! no tenant.
 //!
+//! **The write rules these tests follow** (module docs of `admin_http`,
+//! "Approve, cancel and reject", and of `operation`): no peer is 401 before
+//! the path or body is read, and so is a peer whose key names no usable
+//! credential. Only the requester cancels, on its operation's path (a
+//! tenant's `trust_admin`, the instance `security_admin` for an instance
+//! operation); an instance `security_admin` other than the requester
+//! approves or rejects. A role the route needs is checked before any
+//! operation is read (403 `forbidden`); then an operation outside the
+//! path, a missing one, and on a tenant path another operator's for a
+//! cancel, are the one 404 `not_found`. A path segment with a NUL is 400,
+//! from the request's bytes.
+//!
 //! **The wire values come from the catalogue.** The status,
 //! `Content-Type`, `Cache-Control`, the absence of `Retry-After` and the
-//! body bytes of every 403 and 404 are read from
+//! body bytes of every 401, 403, 404 and 500 are read from
 //! `tests/conformance/fixtures/_wire/errors.v1.json` by the shared
 //! [`super::wire_fixture`] ([`WireError`](super::wire_fixture::WireError)),
 //! never typed here; the body is also parsed and must hold the shape's
@@ -55,7 +80,10 @@
 //! `auditor` of `ten_b`; and the operations of [`OPS`], each written with
 //! the bare operation-row writer after its `administrative_operation.create`
 //! event. Each tenant's plans carry a marker of their tenant, so a body that
-//! leaked another tenant's plan would show it.
+//! leaked another tenant's plan would show it. The plans are no real plan
+//! of their kind, so no approve applies here. The cross-tenant write test
+//! adds the two rows of [`CROSS`]. A write that must leave the database as
+//! it was is checked against the whole of it ([`super::ledger`]).
 //!
 //! - **Positive** (`a49_pos_each_reader_reads_its_own_tenants_operations`):
 //!   every reader reads, single and listed, exactly the operations the
@@ -93,6 +121,26 @@
 //!   cursor is accepted, as any string is (it is an ID, not a token): the
 //!   page after it is the page after a missing ID at the same place, so it
 //!   tells nothing of the other tenant.
+//! - **A write without a usable peer is one 401, whatever it names**
+//!   (`a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names`):
+//!   every route of `ADMIN_WRITE_ROUTES`, on `ten_a`'s, `ten_b`'s and an
+//!   unknown tenant's path, naming either tenant's operation, the
+//!   instance's or a missing one, with no peer (a well-formed body, and
+//!   `[]`) or a key that names no credential, gets the 401 of a read
+//!   without a peer, byte for byte, and writes nothing. The control: a
+//!   usable credential gets its 403 or 404 there, not the 401.
+//! - **A write to another tenant's operation is the answer to a missing
+//!   one**
+//!   (`a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing_one`):
+//!   each tenant's `trust_admin`'s approve, cancel and reject on its own
+//!   path, and the instance `security_admin`'s on both tenants' paths and
+//!   the instance path, of the operations outside the path (the [`CROSS`]
+//!   row the caller requested in the other tenant included), get the very
+//!   answer to a missing ID (404, or the 403 decided before any read), with
+//!   no trace of the other tenant, and the database is unchanged. The
+//!   controls: each caller cancels or rejects its own operations on its own
+//!   path (200, read back), the rows no control revoked stay `pending`, and
+//!   an approve on a row's own path reaches the row (not the 404).
 //!
 //! # Not covered here
 //!
@@ -100,26 +148,36 @@
 //!   canonicalization by the server): S6 for the handshake and the chain, S7
 //!   for the canonicalization, S5 for enrolment and credential state (the
 //!   lead's split; tasks §13 does not say).
-//! - Writes: the router exposes none, so no cross-tenant write probe goes
-//!   over the wire; the typed write probe is [`super::a49`]'s
+//! - The other writes: the router exposes no write of an object yet (none
+//!   of `admin`'s audited writes, none of `trust`'s gated ones), so no
+//!   cross-tenant probe of one goes over the wire; the typed write probe is
+//!   [`super::a49`]'s
 //!   (`a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one`).
+//! - Of the S4-1 routes, everything but what an answer tells of another
+//!   tenant (see above): an approve that applies (the fixture's plans are
+//!   no real plans), the toggle's own behaviour, and the routes' other
+//!   refusals are the service tests'.
 //! - Export and reapply (T10.5, T14.8): not built.
 //! - The exchange rejecting names instead of generated IDs: A49's M2
 //!   stage (T21.1).
 //! - Timing: the same bytes do not show the same latency; no test measures
 //!   it.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Router,
-    http::{StatusCode, header},
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
 };
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router},
+    admin_http::{
+        ADMIN_WRITE_ROUTES, AdminState, INSTANCE_SECURITY_POLICY, TENANT_CANCEL, admin_router,
+        test_support::with_admin_peer,
+    },
     persistence::{
         PgPool,
         registry::{
@@ -129,6 +187,9 @@ use skyoauth_service::{
     },
 };
 
+use tower::ServiceExt;
+
+use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{
     Answer, FixedClock, SeededOperation, assert_wire_error, at, get_with, key, seed_operation,
     wire_error,
@@ -328,6 +389,53 @@ impl Fixture {
     /// `GET uri` with the verified peer of `seed`.
     async fn get(&self, seed: u8, uri: &str) -> Answer {
         get_with(&self.router, Some(&key(seed)), uri, &[]).await
+    }
+
+    /// `method uri` with `body` and `Content-Type: application/json`, with
+    /// the verified peer `peer` when given (the fake acceptor's).
+    async fn send(&self, peer: Option<&str>, method: &Method, uri: &str, body: &str) -> Answer {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        if let Some(peer) = peer {
+            request = with_admin_peer(request, peer);
+        }
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        Answer {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// The `request_digest` the reads return for each of `rows`, read by
+    /// the instance `security_admin` on the row's own path.
+    async fn digests(&self, rows: &[&Op]) -> BTreeMap<&'static str, String> {
+        let mut digests = BTreeMap::new();
+        for row in rows {
+            let uri = match row.tenant {
+                Some(tenant) => op_uri(tenant, row.id),
+                None => instance_op_uri(row.id),
+            };
+            let json = self.assert_ok(&self.get(SEC, &uri).await, &uri);
+            let digest = json["request_digest"].as_str().unwrap().to_owned();
+            digests.insert(row.id, digest);
+        }
+        digests
+    }
+
+    /// The outcome of the operation at `uri` (a single read's) as the
+    /// instance `security_admin` reads it; the single read returns an
+    /// operation in any state.
+    async fn outcome(&self, uri: &str) -> String {
+        let json = self.assert_ok(&self.get(SEC, uri).await, uri);
+        json["outcome"].as_str().unwrap().to_owned()
     }
 
     /// `answer` is a 200 JSON body with the catalogue's `Cache-Control`.
@@ -1005,5 +1113,382 @@ async fn a49_neg_own_list_shows_nothing_of_the_other_tenant() {
         assert_eq!(answer, whole, "ten_b's trust_admin GET {uri}");
         assert_no_trace_of(&answer, "ten_a", "ten_b's trust_admin");
     }
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The write routes
+
+/// A key no credential has: a verified peer that authenticates no one.
+const UNENROLLED: u8 = 0x4f;
+
+/// 32 zero bytes in unpadded base64url: the approve echo of an ID that no
+/// readable row has.
+const ZERO_DIGEST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The two rows the cross-tenant write test seeds besides [`OPS`] (the read
+/// tests' views stay [`OPS`]'s): an operation of each tenant whose
+/// requester is the *other* tenant's `trust_admin`, a row the schema
+/// allows (as `op_a9`, a `ten_a` row by the instance's operator, shows), as
+/// a requester who once held a binding in that tenant would leave. On its
+/// own tenant's path its requester is the caller of a cancel, so only the
+/// path's tenant refuses it: a cancel that skipped that check alone would
+/// take effect.
+const CROSS: [Op; 2] = [
+    Op {
+        id: "op_xa",
+        tenant: Some("ten_a"),
+        actor: "adm_trust_b",
+        kind: "trust_source_create",
+    },
+    Op {
+        id: "op_xb",
+        tenant: Some("ten_b"),
+        actor: "adm_trust_a",
+        kind: "trust_source_create",
+    },
+];
+
+/// The rows of [`OPS`] a path's reads show: every one but the `approve`
+/// row and the instance row of a tenant kind.
+fn readable_ops() -> Vec<&'static Op> {
+    OPS.iter()
+        .filter(|op| op.kind != "approve" && op.id != "op_ix")
+        .collect()
+}
+
+/// The write route `route` with `tenant` and `operation` filled in (the
+/// toggle's has neither).
+fn write_uri(route: &str, tenant: &str, operation: &str) -> String {
+    route
+        .replace("{tenant}", tenant)
+        .replace("{operation}", operation)
+}
+
+/// A well-formed body for `route`: an approve's echo of `digest` at
+/// revision 1 (every seeded row's), exactly `{}` for a cancel or a reject,
+/// and the toggle's widening request, which needs no acknowledgement.
+fn write_body(route: &str, digest: &str) -> String {
+    if route.ends_with("/approve") {
+        json!({"request_digest": digest, "expected_revision": 1}).to_string()
+    } else if route.ends_with("/cancel") || route.ends_with("/reject") {
+        "{}".to_owned()
+    } else {
+        assert_eq!(
+            route, INSTANCE_SECURITY_POLICY,
+            "a write route with no body here"
+        );
+        json!({"widening_second_approver": true, "expected_revision": 1}).to_string()
+    }
+}
+
+/// The IDs that are no operation of `path` (`None`: the instance path) for
+/// an approve, cancel or reject: [`foreign_ids`], less its NUL-suffixed
+/// variants, which a write refuses from the request's bytes alone (400,
+/// `no_nul` in `admin_http`), and less the rows of `path` itself (the
+/// `approve` row on `ten_a`'s, the instance row of a tenant kind on the
+/// instance path), whose refusals by kind or self-approval are no part of
+/// this property; plus the [`CROSS`] rows of the other paths.
+fn foreign_write_ids(path: Option<&str>, own: &str) -> Vec<String> {
+    let mut ids: Vec<String> = foreign_ids(path, own)
+        .into_iter()
+        .filter(|id| !id.ends_with("%00"))
+        .filter(|id| !OPS.iter().any(|op| op.id == id && op.tenant == path))
+        .collect();
+    ids.extend(
+        CROSS
+            .iter()
+            .filter(|op| op.tenant != path)
+            .map(|op| op.id.to_owned()),
+    );
+    ids
+}
+
+/// Without a usable peer, every write route of the router
+/// (`ADMIN_WRITE_ROUTES`: approve, cancel and reject on the instance path
+/// and on a tenant's, and the toggle's `PATCH`) is one 401
+/// `unauthenticated`, byte for byte the 401 of a read without a peer,
+/// whatever the path names: `ten_a`, `ten_b` or a tenant that does not
+/// exist, either tenant's operation, the instance's or a missing one. So
+/// for no peer with a well-formed body and with `[]` (the peer is checked
+/// before the body is read), and for a verified peer whose key names no
+/// credential, with a well-formed body (`admin_http`, "401 versus 403":
+/// the two 401s are the same bytes). None of them writes anything. The
+/// control: `ten_a`'s `trust_admin`, a usable credential, sending the same
+/// requests gets the 403 or 404 of its authority, not the 401, and writes
+/// nothing either.
+#[tokio::test]
+async fn a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names() {
+    let fixture = fixture().await;
+    let unauthenticated = wire_error("unauthenticated");
+    let digests = fixture.digests(&readable_ops()).await;
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        for id in ["op_a1", "op_b1", "op_i1", "op_missing"] {
+            let digest = digests.get(id).map_or(ZERO_DIGEST, String::as_str);
+            for (method, route) in &ADMIN_WRITE_ROUTES {
+                let uri = write_uri(route, tenant, id);
+                let body = write_body(route, digest);
+                for (who, peer, body) in [
+                    ("no peer", None, body.as_str()),
+                    ("no peer", None, "[]"),
+                    (
+                        "an unenrolled key",
+                        Some(unenrolled.as_str()),
+                        body.as_str(),
+                    ),
+                ] {
+                    let what = format!("{method} {uri} {body} with {who}");
+                    let answer = fixture.send(peer, method, &uri, body).await;
+                    assert_wire_error(&answer, &unauthenticated, &what);
+                    assert_eq!(answer, reference, "{what}: not the 401 of a read");
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(probed, 3 * 4 * ADMIN_WRITE_ROUTES.len() * 3);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a write without a usable peer", &before, &after);
+
+    // The control: a usable credential is not 401 on any of the routes.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (method, route) in &ADMIN_WRITE_ROUTES {
+        for id in ["op_b1", "op_missing"] {
+            let uri = write_uri(route, "ten_a", id);
+            let body = write_body(route, ZERO_DIGEST);
+            let answer = fixture.send(Some(&key(TRUST_A)), method, &uri, &body).await;
+            // Its own path's cancel reads the operation (404 outside it);
+            // every other route refuses its role before any read (403).
+            let expected = if *route == TENANT_CANCEL {
+                &not_found
+            } else {
+                &forbidden
+            };
+            let what = format!("ten_a's trust_admin {method} {uri}");
+            assert_wire_error(&answer, expected, &what);
+        }
+    }
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+/// On a path the caller may act on, an approve, a cancel or a reject of an
+/// operation outside that path is the answer to a missing operation, byte
+/// for byte, and writes nothing: another tenant's operations (the
+/// [`CROSS`] row whose requester is the caller included), the instance's,
+/// an instance row of a tenant kind, case, padded and near-miss variants of
+/// the other tenant's and the caller's own IDs, and IDs of other tables
+/// ([`foreign_write_ids`]); an approve echoes the real digest of a real
+/// row. The answer is the 404 `not_found` where the caller's role is
+/// checked and the operation then read: `ten_a`'s and `ten_b`'s
+/// `trust_admin`'s cancel on its own tenant's path, and the instance
+/// `security_admin`'s approve and reject on each tenant's path and its
+/// approve, reject and cancel on the instance path. Where the role is
+/// refused before any read (a `trust_admin`'s approve and reject, the
+/// instance `security_admin`'s cancel on a tenant path) it is the same 403
+/// `forbidden` for both. No answer holds a trace of the other tenant
+/// ([`traces_of`]), and the whole database is as it was ([`ledger`]).
+///
+/// The controls: each caller acts on its own operation on its own path
+/// (the requester's cancel, another `security_admin`'s reject, the
+/// instance requester's cancel: 200, read back as `cancelled` or
+/// `rejected`), the [`CROSS`] rows are rejected on their own tenant's
+/// path, and the rows no control revoked stay `pending`. An approve that
+/// applies needs a real plan of its kind, which the fixture's plans are
+/// not (the service tests, `service/tests/admin_http_writes.rs`, apply
+/// one), so its control is only that the approve of a row on the row's own
+/// path (`op_b1`, `op_a1`, `op_xb`) is not the 404: it reaches the row,
+/// and refuses its plan with the 500 `server_error` of a plan that is not
+/// its kind's, writing nothing (the database is compared again).
+#[tokio::test]
+async fn a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing_one() {
+    let fixture = fixture().await;
+    for op in &CROSS {
+        seed_op(&fixture.pool, op).await;
+    }
+    let mut rows = readable_ops();
+    rows.extend(&CROSS);
+    let digests = fixture.digests(&rows).await;
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let codes = [("forbidden", &forbidden), ("not_found", &not_found)];
+    let expected = |code: &str| codes.iter().find(|(name, _)| *name == code).unwrap().1;
+    // (who, seed, path (None: the instance path), an ID it reads there,
+    // [(action, the code of a missing and of a foreign operation)])
+    let trust_admin = [
+        ("cancel", "not_found"),
+        ("approve", "forbidden"),
+        ("reject", "forbidden"),
+    ];
+    let security_admin = [
+        ("approve", "not_found"),
+        ("reject", "not_found"),
+        ("cancel", "forbidden"),
+    ];
+    let probes = [
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            Some("ten_a"),
+            "op_a1",
+            trust_admin,
+        ),
+        (
+            "ten_b's trust_admin",
+            TRUST_B,
+            Some("ten_b"),
+            "op_b1",
+            trust_admin,
+        ),
+        (
+            "the security_admin",
+            SEC,
+            Some("ten_a"),
+            "op_a1",
+            security_admin,
+        ),
+        (
+            "the security_admin",
+            SEC,
+            Some("ten_b"),
+            "op_b1",
+            security_admin,
+        ),
+        (
+            "the security_admin",
+            SEC,
+            None,
+            "op_i1",
+            [
+                ("approve", "not_found"),
+                ("reject", "not_found"),
+                ("cancel", "not_found"),
+            ],
+        ),
+    ];
+    let before = ledger(&fixture.pool).await;
+    let mut probed = 0;
+    for (who, seed, path, own, actions) in probes {
+        let others: &[&str] = match path {
+            Some("ten_a") => &["ten_b"],
+            Some(_) => &["ten_a"],
+            None => &["ten_a", "ten_b"],
+        };
+        for (action, code) in actions {
+            let uri_of = |id: &str| match path {
+                Some(tenant) => format!("{}/{action}", op_uri(tenant, id)),
+                None => format!("{}/{action}", instance_op_uri(id)),
+            };
+            let body_of = |id: &str| {
+                let digest = digests.get(id).map_or(ZERO_DIGEST, String::as_str);
+                write_body(&uri_of(id), digest)
+            };
+            let reference_uri = uri_of("op_missing");
+            let reference = fixture
+                .send(
+                    Some(&key(seed)),
+                    &Method::POST,
+                    &reference_uri,
+                    &body_of("op_missing"),
+                )
+                .await;
+            let what = format!("{who} POST {reference_uri}");
+            assert_wire_error(&reference, expected(code), &what);
+            for id in foreign_write_ids(path, own) {
+                let uri = uri_of(&id);
+                let what = format!("{who} POST {uri}");
+                let answer = fixture
+                    .send(Some(&key(seed)), &Method::POST, &uri, &body_of(&id))
+                    .await;
+                assert_wire_error(&answer, expected(code), &what);
+                assert_eq!(answer, reference, "{what}: not the answer to a missing ID");
+                for other in others {
+                    assert_no_trace_of(&answer, other, &what);
+                }
+                probed += 1;
+            }
+        }
+    }
+    assert!(probed > 300, "{probed}");
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a write to another tenant's operation", &before, &after);
+
+    // The approve on a row's own path reaches the row: not the 404, but the
+    // 500 of a plan that is not its kind's, which writes nothing either.
+    let server_error = wire_error("server_error");
+    for (path, id) in [("ten_b", "op_b1"), ("ten_a", "op_a1"), ("ten_b", "op_xb")] {
+        let uri = format!("{}/approve", op_uri(path, id));
+        let answer = fixture
+            .send(
+                Some(&key(SEC)),
+                &Method::POST,
+                &uri,
+                &write_body(&uri, &digests[id]),
+            )
+            .await;
+        assert_wire_error(
+            &answer,
+            &server_error,
+            &format!("the security_admin POST {uri}"),
+        );
+    }
+    let approved = ledger(&fixture.pool).await;
+    assert_unchanged("an approve that reaches its row", &after, &approved);
+
+    // The controls: each caller revokes its own operations on its own path.
+    let revoked = |id: &str, outcome: &str| json!({"id": id, "outcome": outcome});
+    for (seed, tenant, id, action, outcome, other) in [
+        (TRUST_A, "ten_a", "op_a1", "cancel", "cancelled", "ten_b"),
+        (SEC, "ten_a", "op_a2", "reject", "rejected", "ten_b"),
+        (SEC, "ten_a", "op_xa", "reject", "rejected", "ten_b"),
+        (TRUST_B, "ten_b", "op_b1", "cancel", "cancelled", "ten_a"),
+        (SEC, "ten_b", "op_xb", "reject", "rejected", "ten_a"),
+    ] {
+        let uri = format!("{}/{action}", op_uri(tenant, id));
+        let answer = fixture
+            .send(Some(&key(seed)), &Method::POST, &uri, "{}")
+            .await;
+        assert_eq!(
+            fixture.assert_ok(&answer, &uri),
+            revoked(id, outcome),
+            "{uri}"
+        );
+        assert_no_trace_of(&answer, other, &uri);
+        assert_eq!(fixture.outcome(&op_uri(tenant, id)).await, outcome, "{uri}");
+    }
+    // The instance operation's requester cancels it on the instance path.
+    let uri = format!("{}/cancel", instance_op_uri("op_i1"));
+    let answer = fixture
+        .send(Some(&key(SEC)), &Method::POST, &uri, "{}")
+        .await;
+    assert_eq!(
+        fixture.assert_ok(&answer, &uri),
+        revoked("op_i1", "cancelled")
+    );
+    // What no control revoked is still pending: `ten_a`'s `op_c1`, read by
+    // its requester, and `ten_b`'s `op_b2`, read by its auditor.
+    fixture
+        .assert_reads(
+            TRUST_A,
+            &op_uri("ten_a", "op_c1"),
+            "op_c1",
+            "ten_a's trust_admin",
+        )
+        .await;
+    fixture
+        .assert_reads(AUD_B, &op_uri("ten_b", "op_b2"), "op_b2", "ten_b's auditor")
+        .await;
     fixture.drop().await;
 }
