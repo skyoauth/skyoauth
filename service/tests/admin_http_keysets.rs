@@ -1,0 +1,942 @@
+//! The keyset version routes of the admin router (S4-3) on a real database,
+//! driven with `tower::ServiceExt::oneshot` through the tests' fake
+//! acceptor (`admin_http::test_support::with_admin_peer`): the create, pending
+//! under the gate (202) and applied when the gate allows it (201), with the
+//! tenant and the keyset from the path; the enable, gated, and the disable,
+//! never gated; the acknowledgement (422), an upload the checks refuse and an
+//! empty window (400), a moved revision (409), an unknown tenant (403) and an
+//! unknown keyset or version, or a version on another keyset's path (404),
+//! each refusal writing nothing; and the audit chain intact after the writes.
+//!
+//! The operators, tenants, keysets and policy row are seeded with plain SQL;
+//! every version comes from the routes.
+//!
+//! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
+//! `common/mod.rs`); each creates and drops its own database. They are
+//! registry tests, not conformance scenarios.
+//!
+//! No test name here may match the scenario pattern
+//! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
+
+mod common;
+
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+};
+use common::TestDb;
+use serde_json::{Value, json};
+use skyoauth_service::{
+    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    ids::test_support::SequentialIds,
+    operation::Clock,
+    persistence::{
+        self, PgPool,
+        registry::{ChainVerdict, verify_audit_chain},
+    },
+};
+use tower::ServiceExt;
+
+const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
+const T0: u64 = 1_790_000_000_123_456;
+/// One hour in microseconds: the server's clock is `T0` plus this.
+const HOUR: u64 = 3_600_000_000;
+
+/// `ten_a`'s `trust_admin`.
+const KEY_TRUST: &str = "spki-sha256:trust";
+/// `ten_a`'s `trust_admin` who is also an instance `security_admin`: the
+/// one actor of `single_actor_mode`.
+const KEY_BOTH: &str = "spki-sha256:both";
+/// `ten_b`'s `trust_admin`.
+const KEY_TRUST_B: &str = "spki-sha256:trust_b";
+/// An instance `security_admin` without a tenant role: the approver.
+const KEY_SEC: &str = "spki-sha256:sec";
+/// `ten_a`'s `auditor`.
+const KEY_AUD: &str = "spki-sha256:aud";
+/// No credential has it.
+const KEY_UNKNOWN: &str = "spki-sha256:unknown";
+/// A disabled credential of `ten_a`'s `trust_admin`.
+const KEY_OFF: &str = "spki-sha256:off";
+
+// The RFC 7517 appendix A.1 P-256 key (A) and a second P-256 key (B), as
+// `service/tests/trust_keyset_version.rs`, and the RFC 7517 appendix A.1
+// RSA modulus.
+const A_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+const A_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
+const A_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
+const B_X: &str = "60KU-t7I0SkALarT8sfRB5iNa5QkWCUlbefzbW7OlQw";
+const B_Y: &str = "AB530pP2cpYhadpS5FNwg9m8w4UgWFlJJkxIxFl_MPk";
+const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
+
+const VERSIONS_A: &str = "/admin/v1/tenants/ten_a/keysets/ks_1/versions";
+const OP_A: &str = "/admin/v1/tenants/ten_a/operations";
+
+fn at(micros: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_micros(T0 + micros)
+}
+
+fn micros(micros: u64) -> i64 {
+    i64::try_from(T0 + micros).unwrap()
+}
+
+/// The server's clock: one hour after `T0`.
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> SystemTime {
+        at(HOUR)
+    }
+}
+
+fn router(pool: &PgPool) -> Router {
+    let state = AdminState::new(pool.clone(), Arc::new(FixedClock))
+        .with_ids(Arc::new(SequentialIds::new()));
+    admin_router(state)
+}
+
+/// The seeded database (plain SQL): the policy row (revision 1,
+/// `widening_second_approver` on, `single_actor_mode` off), the tenants
+/// `ten_a` (keysets `ks_1` and `ks_2`) and `ten_b` (keyset `ks_b`), and the
+/// operators of the `KEY_*` constants, each with one credential.
+async fn seeded() -> (TestDb, PgPool) {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    persistence::migrate(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO instance_security_policy \
+           (instance_id, widening_second_approver, single_actor_mode) VALUES ($1, true, false)",
+    )
+    .bind(INSTANCE_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO tenant (id, name, secret_namespace, status) VALUES \
+           ('ten_a', 'Tenant A', 'ns_a', 'enabled'), \
+           ('ten_b', 'Tenant B', 'ns_b', 'enabled'); \
+         INSERT INTO trust_keyset (id, tenant_id, name, status) VALUES \
+           ('ks_1', 'ten_a', 'keyset-1', 'enabled'), \
+           ('ks_2', 'ten_a', 'keyset-2', 'enabled'), \
+           ('ks_b', 'ten_b', 'keyset-b', 'enabled');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (on, a) = ("enabled", Some("ten_a"));
+    for (admin, key, credential_status, role, tenant) in [
+        ("adm_trust", KEY_TRUST, on, "trust_admin", a),
+        ("adm_both", KEY_BOTH, on, "trust_admin", a),
+        ("adm_trust_b", KEY_TRUST_B, on, "trust_admin", Some("ten_b")),
+        ("adm_sec", KEY_SEC, on, "security_admin", None),
+        ("adm_aud", KEY_AUD, on, "auditor", a),
+        ("adm_off", KEY_OFF, "disabled", "trust_admin", a),
+    ] {
+        sqlx::query(
+            "INSERT INTO admin_identity (id, status, created_at) \
+             VALUES ($1, 'enabled', timestamptz 'epoch' + $2 * interval '1 microsecond')",
+        )
+        .bind(admin)
+        .bind(micros(0))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO admin_credential \
+               (id, admin_id, public_identity, trust_anchor_ref, status) \
+             VALUES ($1, $2, $3, 'deployment/operator-ca', $4)",
+        )
+        .bind(format!("crd_{admin}"))
+        .bind(admin)
+        .bind(key)
+        .bind(credential_status)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+             VALUES ($1, $2, $3, $4, 'enabled')",
+        )
+        .bind(format!("rb_{admin}"))
+        .bind(admin)
+        .bind(role)
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+         VALUES ('rb_adm_both_sec', 'adm_both', 'security_admin', NULL, 'enabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    (db, pool)
+}
+
+/// A response: its status, `Retry-After` and JSON body.
+#[derive(Debug)]
+struct Answer {
+    status: StatusCode,
+    body: Value,
+}
+
+/// `body` sent by `key` (no peer when `None`) to `method uri`.
+async fn send(router: &Router, key: Option<&str>, method: Method, uri: &str, body: &str) -> Answer {
+    let mut request = Request::builder()
+        .method(&method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    if let Some(key) = key {
+        request = with_admin_peer(request, key);
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store",
+        "{uri}"
+    );
+    assert!(response.headers().get(header::RETRY_AFTER).is_none());
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    Answer {
+        status,
+        body: serde_json::from_slice(&bytes).unwrap(),
+    }
+}
+
+async fn post(router: &Router, key: &str, uri: &str, body: &Value) -> Answer {
+    send(router, Some(key), Method::POST, uri, &body.to_string()).await
+}
+
+async fn patch(router: &Router, key: &str, uri: &str, body: &Value) -> Answer {
+    send(router, Some(key), Method::PATCH, uri, &body.to_string()).await
+}
+
+#[track_caller]
+fn assert_error(answer: &Answer, status: StatusCode, code: &str) {
+    assert_eq!(answer.status, status, "{:?}", answer.body);
+    assert_eq!(answer.body, json!({ "error": code }));
+}
+
+fn p256(kid: &str, x: &str, y: &str) -> Value {
+    json!({"kty": "EC", "kid": kid, "crv": "P-256", "x": x, "y": y})
+}
+
+/// A create body: key A as `kid`, from `T0`, no expiry, `status`, with
+/// the acknowledgement.
+fn create(kid: &str, status: &str) -> Value {
+    json!({
+        "public_jwks": {"keys": [p256(kid, A_X, A_Y)]},
+        "effective_at": micros(0),
+        "expires_at": null,
+        "status": status,
+        "provenance": {"supplied_by": "operator", "via": ["upload"]},
+        "acknowledge_widening": true,
+    })
+}
+
+/// `body` with `name` set to `value` (`Value::Null` is kept as `null`).
+fn with(mut body: Value, name: &str, value: Value) -> Value {
+    body[name] = value;
+    body
+}
+
+/// `body` without `name`.
+fn without(mut body: Value, name: &str) -> Value {
+    body.as_object_mut().unwrap().remove(name);
+    body
+}
+
+fn version_uri(keyset: &str, version: &str) -> String {
+    format!("/admin/v1/tenants/ten_a/keysets/{keyset}/versions/{version}")
+}
+
+fn status(status: &str, expected_revision: i64, acknowledge: Option<bool>) -> Value {
+    let mut body = json!({"status": status, "expected_revision": expected_revision});
+    if let Some(acknowledge) = acknowledge {
+        body["acknowledge_widening"] = json!(acknowledge);
+    }
+    body
+}
+
+/// What the writes changed: the operation rows, the audit events and the
+/// keyset versions.
+async fn snapshot(pool: &PgPool) -> Vec<String> {
+    let mut rows = Vec::new();
+    for statement in [
+        "SELECT id || ':' || outcome || ':' || revision FROM administrative_operation ORDER BY id",
+        "SELECT id || ':' || action || ':' || outcome FROM audit_event ORDER BY id",
+        "SELECT id || ':' || tenant_id || ':' || keyset_id || ':' || status || ':' || revision \
+           FROM trust_keyset_version ORDER BY id",
+    ] {
+        let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
+        rows.push(statement.to_owned());
+        rows.extend(found);
+    }
+    rows
+}
+
+/// The last audit event: its actor, action, object and outcome.
+async fn last_event(pool: &PgPool) -> (String, String, String, String) {
+    sqlx::query_as(
+        "SELECT actor, action, object_id, outcome FROM audit_event \
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn stored(pool: &PgPool, id: &str) -> (String, String, String, i64) {
+    sqlx::query_as(
+        "SELECT tenant_id, keyset_id, status, revision FROM trust_keyset_version WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn versions(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM trust_keyset_version")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn assert_chain_intact(pool: &PgPool) {
+    let mut connection = pool.acquire().await.unwrap();
+    let verdict = verify_audit_chain(&mut connection).await.unwrap();
+    assert!(
+        matches!(verdict, ChainVerdict::Intact { .. }),
+        "{verdict:?}"
+    );
+}
+
+/// The policy row set to the two flags: the operator-owned
+/// `widening_second_approver` advances the revision, the mirrored
+/// `single_actor_mode` keeps it (the row's trigger), so one statement each,
+/// and only when the value changes.
+async fn set_policy(pool: &PgPool, widening_second_approver: bool, single_actor_mode: bool) {
+    sqlx::query(
+        "UPDATE instance_security_policy \
+         SET widening_second_approver = $1, revision = revision + 1 \
+         WHERE widening_second_approver <> $1",
+    )
+    .bind(widening_second_approver)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE instance_security_policy SET single_actor_mode = $1 \
+         WHERE single_actor_mode <> $1",
+    )
+    .bind(single_actor_mode)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The members of an applied version's body, in order.
+const VERSION_MEMBERS: [&str; 9] = [
+    "effective_at",
+    "expires_at",
+    "fingerprint",
+    "id",
+    "keyset_id",
+    "provenance",
+    "revision",
+    "status",
+    "tenant_id",
+];
+
+#[track_caller]
+fn assert_version(object: &Value, keyset: &str, status: &str, revision: i64) {
+    let members: Vec<&str> = object
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(members, VERSION_MEMBERS);
+    assert!(object["id"].as_str().unwrap().starts_with("kver_"));
+    assert_eq!(object["tenant_id"], "ten_a");
+    assert_eq!(object["keyset_id"], keyset);
+    assert_eq!(object["status"], status);
+    assert_eq!(object["revision"], revision);
+    assert!(object["fingerprint"].is_string());
+}
+
+/// Under the gate (`widening_second_approver` on, no single actor), a
+/// create is a pending `trust_keyset_version_create` operation (202) of the
+/// path's tenant, with no version written; without the acknowledgement it
+/// is 422; an instance `security_admin` approves it on the tenant's path,
+/// which writes the version the plan names in the path's keyset.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_under_the_gate_is_pending_until_approved() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let before = snapshot(&pool).await;
+    for body in [
+        without(create("k1", "enabled"), "acknowledge_widening"),
+        with(
+            create("k1", "enabled"),
+            "acknowledge_widening",
+            json!(false),
+        ),
+        without(create("k1", "disabled"), "acknowledge_widening"),
+    ] {
+        assert_error(
+            &post(&router, KEY_TRUST, VERSIONS_A, &body).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    let pending = post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await;
+    assert_eq!(pending.status, StatusCode::ACCEPTED, "{:?}", pending.body);
+    assert_eq!(pending.body["result"], "pending");
+    let operation = &pending.body["operation"];
+    let members: Vec<&str> = operation
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        [
+            "actor_id",
+            "expected_revision",
+            "expires_at",
+            "id",
+            "kind",
+            "outcome",
+            "plan",
+            "request_digest",
+            "revision",
+            "tenant_id",
+        ]
+    );
+    assert_eq!(operation["tenant_id"], "ten_a");
+    assert_eq!(operation["actor_id"], "adm_trust");
+    assert_eq!(operation["kind"], "trust_keyset_version_create");
+    assert_eq!(operation["expected_revision"], 0);
+    assert_eq!(operation["outcome"], "pending");
+    let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
+    assert_eq!(plan["keyset_id"], "ks_1");
+    let version_id = plan["version_id"].as_str().unwrap().to_owned();
+    assert!(version_id.starts_with("kver_"), "{version_id}");
+    assert_eq!(versions(&pool).await, 0);
+    let id = operation["id"].as_str().unwrap().to_owned();
+    let (actor, action, object, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object.as_str(), outcome.as_str()),
+        ("administrative_operation.create", id.as_str(), "success")
+    );
+    assert!(actor.contains("adm_trust"), "{actor}");
+    // The operation read returns the same body.
+    let read = send(
+        &router,
+        Some(KEY_SEC),
+        Method::GET,
+        &format!("{OP_A}/{id}"),
+        "",
+    )
+    .await;
+    assert_eq!(&read.body, operation);
+
+    let echo = json!({
+        "request_digest": operation["request_digest"],
+        "expected_revision": operation["expected_revision"],
+    });
+    let approved = post(&router, KEY_SEC, &format!("{OP_A}/{id}/approve"), &echo).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    assert_version(&approved.body["object"], "ks_1", "enabled", 1);
+    assert_eq!(approved.body["object"]["id"], version_id.as_str());
+    assert_eq!(
+        stored(&pool, &version_id).await,
+        ("ten_a".into(), "ks_1".into(), "enabled".into(), 1)
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The create applies at once when the gate allows it: 201 with the version
+/// (no key set), stored in the path's tenant and keyset, its event's outcome
+/// `success_single_actor` (one actor who is also an instance
+/// `security_admin`) or `success_widening` (`widening_second_approver`
+/// off). Under `single_actor_mode` a requester without `security_admin`
+/// still goes pending. A create whose window overlaps an enabled version's
+/// with another key for the same `kid` is 409.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_applies_at_once_when_the_gate_allows_it() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, true, true).await;
+    let single = post(&router, KEY_BOTH, VERSIONS_A, &create("k1", "enabled")).await;
+    assert_eq!(single.status, StatusCode::CREATED, "{:?}", single.body);
+    assert_eq!(single.body["result"], "applied");
+    let object = &single.body["object"];
+    assert_version(object, "ks_1", "enabled", 1);
+    assert_eq!(object["effective_at"], micros(0));
+    assert_eq!(object["expires_at"], Value::Null);
+    assert_eq!(
+        object["provenance"],
+        json!({"supplied_by": "operator", "via": ["upload"]})
+    );
+    let id = object["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        stored(&pool, &id).await,
+        ("ten_a".into(), "ks_1".into(), "enabled".into(), 1)
+    );
+    let (_, action, object_id, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object_id.as_str(), outcome.as_str()),
+        (
+            "trust_keyset_version.create",
+            id.as_str(),
+            "success_single_actor"
+        )
+    );
+    let mut body = create("k2", "enabled");
+    body["public_jwks"] = json!({"keys": [p256("k2", B_X, B_Y)]});
+    let pending = post(&router, KEY_TRUST, VERSIONS_A, &body).await;
+    assert_eq!(pending.status, StatusCode::ACCEPTED, "{:?}", pending.body);
+
+    set_policy(&pool, false, false).await;
+    let body = with(
+        create("k3", "disabled"),
+        "expires_at",
+        json!(micros(2 * HOUR)),
+    );
+    let widening = post(
+        &router,
+        KEY_TRUST,
+        "/admin/v1/tenants/ten_a/keysets/ks_2/versions",
+        &body,
+    )
+    .await;
+    assert_eq!(widening.status, StatusCode::CREATED, "{:?}", widening.body);
+    let object = &widening.body["object"];
+    assert_version(object, "ks_2", "disabled", 1);
+    assert_eq!(object["expires_at"], micros(2 * HOUR));
+    let id = object["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        stored(&pool, &id).await,
+        ("ten_a".into(), "ks_2".into(), "disabled".into(), 1)
+    );
+    let (_, action, _, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), outcome.as_str()),
+        ("trust_keyset_version.create", "success_widening")
+    );
+
+    // Key B under `k1`, enabled, in a window that intersects the first
+    // version's.
+    let before = snapshot(&pool).await;
+    let mut overlap = create("k1", "enabled");
+    overlap["public_jwks"] = json!({"keys": [p256("k1", B_X, B_Y)]});
+    assert_error(
+        &post(&router, KEY_TRUST, VERSIONS_A, &overlap).await,
+        StatusCode::CONFLICT,
+        "conflict",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Every refusal of a create, under the gate and with it off, writes
+/// nothing: an upload the checks refuse (a private member, no key, an
+/// algorithm outside the interim allowed list, a `kid` twice), a private
+/// member in the provenance, an empty or out-of-range window, a tenant or
+/// keyset in the body (400); a keyset missing from the path's tenant (404);
+/// a tenant the caller holds no `trust_admin` binding on, an unknown tenant
+/// included, and a caller without the role (403); a credential that
+/// authenticates no one (401).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn every_refused_create_writes_nothing() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let rsa = |alg: &str| json!({"keys": [{"kty": "RSA", "kid": "r1", "alg": alg, "n": RSA_N, "e": "AQAB"}]});
+    let invalid = [
+        with(
+            create("k1", "enabled"),
+            "public_jwks",
+            json!({"keys": [{"kty": "EC", "kid": "k1", "crv": "P-256", "x": A_X, "y": A_Y, "d": A_D}]}),
+        ),
+        with(create("k1", "enabled"), "public_jwks", json!({"keys": []})),
+        with(create("k1", "enabled"), "public_jwks", json!({})),
+        with(
+            create("k1", "enabled"),
+            "public_jwks",
+            json!({"keys": [p256("k1", A_X, A_Y), p256("k1", B_X, B_Y)]}),
+        ),
+        // Outside `DEFAULT_ALLOWED_ALGORITHMS`, the interim allowed list.
+        with(create("k1", "enabled"), "public_jwks", rsa("RS384")),
+        with(create("k1", "enabled"), "public_jwks", rsa("HS256")),
+        with(create("k1", "enabled"), "public_jwks", rsa("none")),
+        with(
+            create("k1", "enabled"),
+            "provenance",
+            json!({"supplied_by": "operator", "copy": [{"d": A_D}]}),
+        ),
+        with(create("k1", "enabled"), "expires_at", json!(micros(0))),
+        with(create("k1", "enabled"), "expires_at", json!(micros(0) - 1)),
+        with(create("k1", "enabled"), "effective_at", json!(i64::MAX)),
+        with(create("k1", "enabled"), "effective_at", json!(i64::MIN)),
+        with(create("k1", "enabled"), "tenant_id", json!("ten_a")),
+        with(create("k1", "enabled"), "keyset_id", json!("ks_1")),
+        with(create("k1", "enabled"), "id", json!("kver_mine")),
+        with(create("k1", "enabled"), "status", json!("pending")),
+        with(create("k1", "enabled"), "status", Value::Null),
+    ];
+    let forbidden = [
+        (KEY_TRUST, "/admin/v1/tenants/ten_b/keysets/ks_b/versions"),
+        (KEY_TRUST, "/admin/v1/tenants/ten_b/keysets/ks_1/versions"),
+        (KEY_TRUST, "/admin/v1/tenants/ten_x/keysets/ks_1/versions"),
+        (KEY_TRUST_B, VERSIONS_A),
+        (KEY_SEC, VERSIONS_A),
+        (KEY_AUD, VERSIONS_A),
+    ];
+    let not_found = [
+        "/admin/v1/tenants/ten_a/keysets/ks_b/versions",
+        "/admin/v1/tenants/ten_a/keysets/ks_x/versions",
+    ];
+    for (widening, single) in [(true, false), (false, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
+        for body in &invalid {
+            for key in [KEY_TRUST, KEY_BOTH] {
+                assert_error(
+                    &post(&router, key, VERSIONS_A, body).await,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                );
+            }
+        }
+        for (key, uri) in forbidden {
+            assert_error(
+                &post(&router, key, uri, &create("k1", "enabled")).await,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            );
+        }
+        for uri in not_found {
+            assert_error(
+                &post(&router, KEY_TRUST, uri, &create("k1", "enabled")).await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            );
+        }
+        for key in [Some(KEY_UNKNOWN), Some(KEY_OFF), None] {
+            for body in [create("k1", "enabled"), invalid[0].clone()] {
+                let answer = send(&router, key, Method::POST, VERSIONS_A, &body.to_string()).await;
+                assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+            }
+        }
+        assert_eq!(snapshot(&pool).await, before, "{widening} {single}");
+    }
+    // The same create, valid, applies (the gate off): the refusals above
+    // were the request's.
+    set_policy(&pool, false, false).await;
+    let applied = post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await;
+    assert_eq!(applied.status, StatusCode::CREATED, "{:?}", applied.body);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The create's body bound is the upload's, 128 KiB on the raw bytes, not
+/// the 64 KiB of the other writes: a body of exactly 128 KiB applies (201),
+/// one byte more is 400 and writes nothing. The padding is JSON whitespace
+/// after the object.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_create_body_is_bounded_at_128_kib_on_the_route() {
+    const LIMIT: usize = 128 * 1024;
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let padded = |length: usize| {
+        let mut body = create("k1", "enabled").to_string();
+        body.push_str(&" ".repeat(length - body.len()));
+        body
+    };
+    let before = snapshot(&pool).await;
+    let over = send(
+        &router,
+        Some(KEY_TRUST),
+        Method::POST,
+        VERSIONS_A,
+        &padded(LIMIT + 1),
+    )
+    .await;
+    assert_error(&over, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_eq!(snapshot(&pool).await, before);
+    // Key A twice, so in two keysets.
+    for (length, uri) in [
+        (64 * 1024 + 1, VERSIONS_A),
+        (LIMIT, "/admin/v1/tenants/ten_a/keysets/ks_2/versions"),
+    ] {
+        let applied = send(&router, Some(KEY_TRUST), Method::POST, uri, &padded(length)).await;
+        assert_eq!(
+            applied.status,
+            StatusCode::CREATED,
+            "{length} {:?}",
+            applied.body
+        );
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The enable is gated and the disable is not: with the gate on, a disable
+/// without the acknowledgement applies at once (200, `success`), an enable
+/// without it is 422 and with it pending (202, the version unchanged); a
+/// moved revision is 409; a version missing from the tenant, or not on the
+/// path's keyset, is 404; another tenant and a caller without the role are
+/// 403; under `single_actor_mode` the one actor's enable applies (200).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_enable_is_gated_and_the_disable_is_not() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let first = post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.body);
+    let first = first.body["object"]["id"].as_str().unwrap().to_owned();
+    let mut body = create("k2", "disabled");
+    body["public_jwks"] = json!({"keys": [p256("k2", B_X, B_Y)]});
+    let second = post(&router, KEY_TRUST, VERSIONS_A, &body).await;
+    assert_eq!(second.status, StatusCode::CREATED, "{:?}", second.body);
+    let second = second.body["object"]["id"].as_str().unwrap().to_owned();
+    set_policy(&pool, true, false).await;
+    let (first_uri, second_uri) = (version_uri("ks_1", &first), version_uri("ks_1", &second));
+
+    let before = snapshot(&pool).await;
+    for (key, uri, body, status, code) in [
+        (
+            KEY_TRUST,
+            &second_uri,
+            status("enabled", 1, None),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        ),
+        (
+            KEY_TRUST,
+            &second_uri,
+            status("enabled", 1, Some(false)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            status("disabled", 2, None),
+            StatusCode::CONFLICT,
+            "stale_revision",
+        ),
+        (
+            KEY_TRUST,
+            &second_uri,
+            status("enabled", 7, Some(true)),
+            StatusCode::CONFLICT,
+            "stale_revision",
+        ),
+        (
+            KEY_TRUST,
+            &version_uri("ks_1", "kver_missing"),
+            status("disabled", 1, None),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            KEY_TRUST,
+            &version_uri("ks_1", "kver_missing"),
+            status("enabled", 1, Some(true)),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        // Another keyset's path: after the library call authorized the
+        // caller, rolled back.
+        (
+            KEY_TRUST,
+            &version_uri("ks_2", &first),
+            status("disabled", 1, None),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            KEY_TRUST,
+            &version_uri("ks_2", &second),
+            status("enabled", 1, Some(true)),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            KEY_TRUST,
+            &version_uri("ks_x", &first),
+            status("disabled", 1, None),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            KEY_TRUST,
+            &format!("/admin/v1/tenants/ten_b/keysets/ks_1/versions/{first}"),
+            status("disabled", 1, None),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_TRUST,
+            &format!("/admin/v1/tenants/ten_x/keysets/ks_1/versions/{first}"),
+            status("disabled", 1, None),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_TRUST_B,
+            &first_uri,
+            status("disabled", 1, None),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_SEC,
+            &second_uri,
+            status("enabled", 1, Some(true)),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_AUD,
+            &first_uri,
+            status("disabled", 1, None),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            json!({"status": "disabled", "expected_revision": 1, "expires_at": null}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            json!({"status": "retired", "expected_revision": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_UNKNOWN,
+            &first_uri,
+            status("disabled", 1, None),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+        ),
+        (
+            KEY_OFF,
+            &second_uri,
+            status("enabled", 1, Some(true)),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+        ),
+    ] {
+        let answer = patch(&router, key, uri, &body).await;
+        assert_eq!(
+            (answer.status, &answer.body),
+            (status, &json!({ "error": code })),
+            "{key} {uri} {body}"
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The disable: never gated, no acknowledgement needed.
+    let disabled = patch(&router, KEY_TRUST, &first_uri, &status("disabled", 1, None)).await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.body);
+    assert_eq!(disabled.body["result"], "applied");
+    assert_version(&disabled.body["object"], "ks_1", "disabled", 2);
+    assert_eq!(
+        stored(&pool, &first).await,
+        ("ten_a".into(), "ks_1".into(), "disabled".into(), 2)
+    );
+    let (_, action, object_id, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object_id.as_str(), outcome.as_str()),
+        ("trust_keyset_version.disable", first.as_str(), "success")
+    );
+
+    // The enable: pending under the gate.
+    let pending = patch(
+        &router,
+        KEY_TRUST,
+        &second_uri,
+        &status("enabled", 1, Some(true)),
+    )
+    .await;
+    assert_eq!(pending.status, StatusCode::ACCEPTED, "{:?}", pending.body);
+    let operation = &pending.body["operation"];
+    assert_eq!(operation["kind"], "trust_keyset_version_enable");
+    assert_eq!(operation["tenant_id"], "ten_a");
+    assert_eq!(operation["expected_revision"], 1);
+    let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
+    assert_eq!(plan["version_id"], second.as_str());
+    assert_eq!(plan["keyset_id"], "ks_1");
+    assert_eq!(
+        stored(&pool, &second).await,
+        ("ten_a".into(), "ks_1".into(), "disabled".into(), 1)
+    );
+
+    // Under `single_actor_mode`, the one actor's enable applies at once.
+    set_policy(&pool, true, true).await;
+    let enabled = patch(
+        &router,
+        KEY_BOTH,
+        &first_uri,
+        &status("enabled", 2, Some(true)),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{:?}", enabled.body);
+    assert_version(&enabled.body["object"], "ks_1", "enabled", 3);
+    let (_, action, _, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), outcome.as_str()),
+        ("trust_keyset_version.enable", "success_single_actor")
+    );
+    // A disable under `single_actor_mode` is the plain `success`.
+    let disabled = patch(&router, KEY_TRUST, &first_uri, &status("disabled", 3, None)).await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.body);
+    let (_, action, _, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), outcome.as_str()),
+        ("trust_keyset_version.disable", "success")
+    );
+
+    // The pending enable, approved on the tenant's path.
+    let id = operation["id"].as_str().unwrap();
+    let echo = json!({
+        "request_digest": operation["request_digest"],
+        "expected_revision": operation["expected_revision"],
+    });
+    let approved = post(&router, KEY_SEC, &format!("{OP_A}/{id}/approve"), &echo).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    assert_version(&approved.body["object"], "ks_1", "enabled", 2);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}

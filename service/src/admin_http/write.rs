@@ -4,8 +4,9 @@
 //! [`required`], the path check [`no_nul`], the credential check
 //! [`authenticate`], the transaction helper [`run_write`] and the response
 //! envelope [`Written`]. The routes of S4-1 (approve, cancel, reject, the
-//! policy toggle) are their first production callers; the items only a
-//! later slice calls carry an `expect(dead_code)` that names it.
+//! policy toggle) and S4-3 (the keyset version writes) are their production
+//! callers; the items only a later slice calls carry an `expect(dead_code)`
+//! that names it.
 
 use std::{collections::BTreeSet, fmt, pin::Pin, time::SystemTime};
 
@@ -193,13 +194,6 @@ pub(super) fn no_nul<'a>(
 /// would read it as `None`; `null` is `None` and a value is `Some`. A
 /// member the contract names optional keeps `serde`'s default (as
 /// `acknowledge_widening`, `#[serde(default)]`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the first body with a nullable member (S4-2) is the caller"
-    )
-)]
 pub(super) fn required<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -305,10 +299,8 @@ pub(super) struct WriteCall<'a, const N: usize> {
         )
     )]
     pub(super) generator: &'a dyn IdGenerator,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the keyset version writes (S4-3) read it")
-    )]
+    /// The state's allowed algorithm set, the one a keyset version upload
+    /// was validated against before the transaction.
     pub(super) allowed: &'static [Algorithm],
     /// The state's clock, read once after the IDs.
     pub(super) now: SystemTime,
@@ -495,10 +487,6 @@ fn commit_failed(err: sqlx::Error) -> AdminHttpError {
 /// `{"result":"pending","operation":<P>}`. Never 204 or 304.
 #[derive(Debug)]
 pub(super) enum Written<O, P> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first create route (S4-2) builds it")
-    )]
     Created(O),
     Updated(O),
     Pending(P),
@@ -1398,6 +1386,10 @@ mod tests {
             "{}"
         } else if route == crate::admin_http::INSTANCE_SECURITY_POLICY {
             r#"{"widening_second_approver":true,"expected_revision":1}"#
+        } else if route == crate::admin_http::KEYSET_VERSIONS {
+            r#"{"public_jwks":{"keys":[{"kty":"EC","kid":"k1","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]},"effective_at":0,"expires_at":null,"status":"enabled","provenance":{}}"#
+        } else if route == crate::admin_http::KEYSET_VERSION {
+            r#"{"status":"disabled","expected_revision":1}"#
         } else {
             panic!("no valid body for {route}")
         }
@@ -1414,7 +1406,12 @@ mod tests {
             let path = filled(route);
             let mut refused = vec![format!("{path}?x=1"), format!("{path}?")];
             refused.extend(with_malformed_segment(route));
-            for (segment, with_nul) in [("op_1", "op%001"), ("ten_a", "ten%00a")] {
+            for (segment, with_nul) in [
+                ("op_1", "op%001"),
+                ("ten_a", "ten%00a"),
+                ("xkeyset", "xkey%00set"),
+                ("xversion", "xver%00sion"),
+            ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));
                 }

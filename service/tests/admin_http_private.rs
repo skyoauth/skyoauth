@@ -294,6 +294,7 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "operations.rs",
         "approvals.rs",
         "policy.rs",
+        "keysets.rs",
         "objects.rs",
         "mod.rs",
     ] {

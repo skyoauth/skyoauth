@@ -1,7 +1,8 @@
 //! The admin HTTP layer (slice S4 of M1a, dependency-free part): the admin
 //! router with the operation reads of D4, the typed peer identity of D5,
 //! the request layer of the writes (S4-0), the approve, cancel and reject
-//! of a pending operation and the widening toggle (S4-1), and the mapping
+//! of a pending operation and the widening toggle (S4-1), the keyset
+//! version create, enable and disable (S4-3), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -16,14 +17,15 @@
 //! # Served nowhere (D5)
 //!
 //! [`admin_router`] is never merged into the plaintext app
-//! ([`crate::app`], `127.0.0.1:8080`, API-001) and, until the in-process
-//! rustls acceptor lands (S6), nothing serves it: `main` does not name it,
+//! ([`crate::app`], `127.0.0.1:8080`, API-001) and, until the listener that
+//! wraps the rustls acceptor is wired (S7; S6 is the handshake and chain
+//! library), nothing serves it: `main` does not name it,
 //! and the plaintext app answers 404 for every `/admin` path. Even served by
 //! mistake on a plaintext listener it authorizes no one: every handler
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]) and
-//! the writes of S4-1 ([`ADMIN_WRITE_ROUTES`]):
+//! the writes of S4-1 and S4-3 ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -38,13 +40,16 @@
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/cancel` | the requester (the tenant's `trust_admin`) | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/reject` | instance `security_admin`, not the requester | 200 |
 //! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
+//! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
+//! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | enable: 200 applied, 202 pending; disable: 200 |
 //!
 //! No other write is exposed: none of the twenty-three audited writes of
 //! [`crate::admin`] (the twenty workload writes of S3a and the three egress
 //! allowlist writes of S2a), not the checker writes ([`crate::admin`], "Not
 //! done here"), not the tenant create, which needs the IR-034 generator,
-//! and not the gated trust writes of [`crate::trust`]; the policy's `GET`
-//! is not served either. Later slices add their routes in [`admin_router`]
+//! not the trust source writes of [`crate::trust`], and not a keyset
+//! parent's create or update (no writer and no operation kind yet); the
+//! policy's `GET` and every object `GET` are not served either. Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`], each on the request layer
 //! of "Writes" below and with its error family's mapping below.
 //!
@@ -90,7 +95,8 @@
 //! # Writes
 //!
 //! The request layer every write route is built on (S4-0; the contract's
-//! write conventions, public-api section 7.1). The routes of S4-1 use it;
+//! write conventions, public-api section 7.1). The routes of S4-1 and S4-3
+//! use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
@@ -218,6 +224,53 @@
 //! instance `security_admin` approves. The policy's `GET` is a later
 //! slice's.
 //!
+//! # Keyset versions
+//!
+//! In `keysets`, for the tenant's `trust_admin` only; the tenant and the
+//! keyset are the path's, never the body's (the body names neither), and
+//! the version's ID is generated. Every create and every enable is widening
+//! (the second-approver proposal, section 1): it needs
+//! `acknowledge_widening` (422 without it), and the library's gate decides
+//! whether it applies at once (`widening_second_approver` off, or
+//! `single_actor_mode` with a requester who is also an instance
+//! `security_admin`) or waits for an instance `security_admin` to approve
+//! it on the tenant's approve path.
+//!
+//! **The create** (`POST .../keysets/{keyset}/versions`) takes
+//! `{"public_jwks":{...},"effective_at":<integer>,"expires_at":<integer>|null,
+//! "status":"enabled"|"disabled","provenance":{...}}`, all required, and the
+//! optional `acknowledge_widening`, under the upload's bound,
+//! [`KEYSET_UPLOAD_BODY_LIMIT`]. The times are whole microseconds since the
+//! Unix epoch (as an operation's `expires_at`), within the range the
+//! registry stores; an `expires_at` not after `effective_at` is 400 from
+//! the request's bytes, whatever the gate. The handler authenticates the
+//! peer's credential on the pool (401), runs
+//! [`validate_upload`](crate::trust::validate_upload) of the raw set against
+//! the state's allowed algorithms on the Stage A pool, outside any
+//! transaction (a set the upload checks refuse is 400), and then the write:
+//! three IDs (the version, the operation and the event) and
+//! [`submit_create_version`](crate::trust::submit_create_version) with the
+//! same allowed set. Applied, 201 `{"result":"applied","object":<the
+//! version>}`; pending, 202 `{"result":"pending","operation":{...}}`, the
+//! operation as the reads return it.
+//!
+//! **The enable and the disable** (`PATCH .../versions/{version}`) take
+//! `{"status":"enabled"|"disabled","expected_revision":<integer>}` and the
+//! optional `acknowledge_widening`; a version's other members are
+//! immutable, so any other member is 400. `"enabled"` runs
+//! [`submit_enable_version`](crate::trust::submit_enable_version) with two
+//! IDs (200 applied or 202 pending); `"disabled"` runs
+//! [`disable_version`](crate::trust::disable_version) with one, never gated
+//! and needing no acknowledgement (200). A version that is not on the
+//! path's keyset is 404, the bytes of a missing one: the check runs after
+//! the library call, which authorized the caller for the tenant first, and
+//! a refusal rolls the write back.
+//!
+//! A tenant that does not exist is 403, as any tenant on which the caller
+//! holds no `trust_admin` binding: the library authorizes before it reads
+//! any target, so a status never says whether a tenant exists. A keyset or
+//! a version missing from the path's tenant is 404.
+//!
 //! # Objects
 //!
 //! An object body (in `objects`) is built member by member from the
@@ -278,8 +331,10 @@
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
+//! | (request) | a keyset version create's time outside the registry's range, or an `expires_at` not after its `effective_at` | 400 | `invalid_request` |
+//! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller) | 404 | `not_found` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
-//! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too) | 401 | `unauthenticated` |
+//! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
 //! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
 //! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; any other as its row | |
 //! | [`IdError`](crate::ids::IdError) | `SourceFailed`, `Exhausted` | 500 | `server_error` (D1: writes nothing) |
@@ -381,6 +436,7 @@
 
 mod approvals;
 mod error;
+mod keysets;
 mod objects;
 mod operations;
 mod peer;
@@ -444,11 +500,16 @@ pub const TENANT_CANCEL: &str = "/admin/v1/tenants/{tenant}/operations/{operatio
 pub const TENANT_REJECT: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/reject";
 /// `PATCH`: the widening toggle of the instance security policy.
 pub const INSTANCE_SECURITY_POLICY: &str = "/admin/v1/instance-security-policy";
+/// `POST`: create a version of the keyset `{keyset}` of `{tenant}`.
+pub const KEYSET_VERSIONS: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions";
+/// `PATCH`: enable or disable the version `{version}` of the keyset
+/// `{keyset}` of `{tenant}`.
+pub const KEYSET_VERSION: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}";
 
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 7] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 9] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -456,6 +517,8 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 7] = [
     (Method::POST, TENANT_CANCEL),
     (Method::POST, TENANT_REJECT),
     (Method::PATCH, INSTANCE_SECURITY_POLICY),
+    (Method::POST, KEYSET_VERSIONS),
+    (Method::PATCH, KEYSET_VERSION),
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
@@ -524,6 +587,8 @@ fn routes() -> Router<AdminState> {
         .route(TENANT_CANCEL, post(approvals::cancel_tenant))
         .route(TENANT_REJECT, post(approvals::reject_tenant))
         .route(INSTANCE_SECURITY_POLICY, patch(policy::toggle))
+        .route(KEYSET_VERSIONS, post(keysets::create))
+        .route(KEYSET_VERSION, patch(keysets::update))
 }
 
 /// `routes` with the fallbacks, the state and the `no-store` layer: the
@@ -600,6 +665,8 @@ mod tests {
         route
             .replace("{tenant}", "ten_a")
             .replace("{operation}", "op_1")
+            .replace("{keyset}", "ks_1")
+            .replace("{version}", "tkv_1")
     }
 
     const METHODS: [Method; 6] = [
@@ -693,6 +760,28 @@ mod tests {
             (Method::POST, "/admin/v1/operations"),
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
             (Method::PATCH, "/admin/v1/tenants/ten_a/operations"),
+            // The keyset parent is not served; a version takes only its own
+            // methods.
+            (Method::POST, "/admin/v1/tenants/ten_a/keysets"),
+            (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1"),
+            (Method::PATCH, "/admin/v1/tenants/ten_a/keysets/ks_1"),
+            (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1/versions"),
+            (
+                Method::PATCH,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
+            ),
+            (
+                Method::POST,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1",
+            ),
+            (
+                Method::DELETE,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1",
+            ),
+            (
+                Method::GET,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1",
+            ),
         ];
         let heads = ADMIN_ROUTES
             .into_iter()
