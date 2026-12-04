@@ -1,7 +1,7 @@
 # Proposal: serving the deployment-local socket (the binding slice)
 
-Status: Slice 0 (#266) is merged and Slice 1 (#268) is in review, as of
-2026-12-03; slices 1-root, 2 and 3 are open. Proposal, reviewed by the
+Status: Slice 0 (#266) and Slice 1 (#268) are merged, as of 2026-12-04;
+slice 2 is in review; slices 1-root and 3 are open. Proposal, reviewed by the
 lead on 2026-12-03: Q1 to Q7 are decided (see [Questions](#questions))
 and the rulings of that review are applied here; pod access stays the
 user's open question. This PR changes no code and no contract: the
@@ -23,6 +23,14 @@ merged, and no claim here depends on it unless so marked. #261 has since
 merged (`8663ed7`): the `RandomIds` entry of section 1 and the order in
 `serve()` of section 3 are corrected to `main` at `8663ed7`, and their
 line numbers refer to it.
+
+Slice 2 (the operator) is implemented in its own PR, 2026-12-03: the
+binary's `--socket` defaults to `/run/skyoauth/local.sock`, its help
+states it and the `root-only` limit, and the shared fixture's new member
+`default_socket_path` is checked on the parse by the `operator` target.
+The `pg` target's `socket_path_fixture` harness checks the same member
+against the service's `DEFAULT_SOCKET_PATH` in this PR (the test
+session's commit, since that harness is a protected file).
 
 ## Who decided what
 
@@ -936,14 +944,21 @@ it):
   "before anything is served" (slice 1).
 - `README.md`: the variable table (:69-75) gains `SKYOAUTH_LOCAL_SOCKET`;
   the quick start (:23-24); the start's refusals (:131-147); the
-  operator paragraph (:396-404: the default path, slice 2); the CI
+  operator paragraph (:396-404: the default path, slice 2, done); the CI
   paragraph (:458-473: a fifth root selection, slice 1-root; :477-481:
   the server tests that start serving).
 - `docs/proposals/operator-cli-online.md`: "Where the commands run"
   (:63-68: no longer "served nowhere"), "Not in D2" (:364-365), "The
   socket flags" (:108-115), the exit-2 row (:225) and ruling 5
   (:483-484), each to say what slice 2 changes (amended in this PR to
-  name it); with slice 0, :142-145, :297-301 and :341-343 (section 6).
+  name it; slice 2 made those changes, with the `SOCKET is:` line of
+  "Commands" and the `root-only` limit beside `--trust-ancestors`); with
+  slice 0, :142-145, :297-301 and :341-343 (section 6).
+- `tests/conformance/fixtures/_wire/socket_path.v1.json` (slice 2): the
+  member `default_socket_path`, edited in place (version 1), read by
+  `operator/tests/local_path` and `operator/tests/cli/online/parse/`;
+  `tests/harness/socket_path_fixture.rs` compares it with the service's
+  constant.
 - `docs/proposals/demo-walkthroughs.md`: M1a-1's "Needs" (:65, "the
   local-transport binding path") and its "Unblocked by" (:240, "the
   binding path"); M1a-5's "Needs" (:69) and its "Unblocked by" (:244);

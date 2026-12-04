@@ -8,6 +8,12 @@
 //! `tests/conformance/scenarios.toml` lists them (layout §3). No database
 //! is needed: the transport's pool never connects.
 //!
+//! The fixture's `default_socket_path` is the service's
+//! [`DEFAULT_SOCKET_PATH`], the path it binds when `SKYOAUTH_LOCAL_SOCKET`
+//! is unset or empty; the operator's `operator` target compares it with
+//! the binary's default `--socket` (`operator/tests/cli/online/parse/`), so
+//! the two defaults agree without a dependency between the crates.
+//!
 //! Each case's tree is built in a fresh case root, and the transport is
 //! bound at the case's path: the bind's result must be the `bind` of the
 //! case's outcome (`ok` for an accepted path, a stale socket of the service
@@ -71,7 +77,7 @@ use std::{
 use serde_json::Value;
 use skyoauth_service::{
     ids::test_support::SequentialIds,
-    local_transport::{BindError, LocalTransport, MAX_SOCKET_PATH_BYTES},
+    local_transport::{BindError, DEFAULT_SOCKET_PATH, LocalTransport, MAX_SOCKET_PATH_BYTES},
     operation::Clock,
     persistence::PgPool,
 };
@@ -591,6 +597,9 @@ fn socket_path_fixture_constants_are_the_services() {
         fixture["max_socket_path_bytes"][platform],
         u64::try_from(MAX_SOCKET_PATH_BYTES).unwrap()
     );
+    // The service's default socket path, which the operator's `--socket`
+    // defaults to as well (compared there by `operator/tests/cli/online`).
+    assert_eq!(text(&fixture, "default_socket_path"), DEFAULT_SOCKET_PATH);
     // Every outcome's bind is a result `bind_outcome` names.
     for outcome in list(&fixture, "outcomes") {
         assert!(BINDS.contains(&text(outcome, "bind")), "{outcome}");

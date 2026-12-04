@@ -325,20 +325,22 @@ statement "no new crate" holds only for this PR. Implementing the plan needs:
 does health, `migrate` and the deployment-local socket (served by `serve()`
 since slice 1 of [the binding slice](local-socket-binding.md)) and nothing
 else, the admin router is served nowhere
-until S6 (tasks §13, D5), and the `skyoauth-operator` binary exists
-(offline `verify-challenge`, `sign` and `verify-response`; `bootstrap`,
-`issue-challenge`, `preview`, `restore` and `status` on the socket) but no
-journey runs it yet. At library level
+until S6 (tasks §13, D5). The operator binary has its online commands (D2:
+`bootstrap`, `issue-challenge`, `preview`, `restore` and `status`, which reach
+only that socket; `--socket` defaults to the service's path since slice 2 of
+the binding slice) and its offline `verify-challenge`, `sign` and
+`verify-response`, and no admin commands yet; no journey runs the binary yet.
+At library level
 several M1a journeys run today in the scenarios, as follows (a stage marked
 `planned` lists partial tests that count for nothing in the report).
 
 | Journey | Library level today | Served or on the wire | Unblocked by |
 | --- | --- | --- | --- |
-| M1a-1 | pieces only: the audited workload writes (the S3b service identity and grant writes included) and the egress writer | none | S3c, S4 writes, S5, S6, S7, S9 and the workstation binary (the binding path is served since slice 1 of the binding slice) |
+| M1a-1 | pieces only: the audited workload writes (the S3b service identity and grant writes included) and the egress writer | the bootstrap, on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines; the rest of the journey is not served | S3c, S4 writes, S5, S6, S7, S9 and the workstation binary's admin commands (its online socket commands exist; `--socket` defaults to the service's path since slice 2 of the binding slice) |
 | M1a-2 | write side: A29 (implemented), A49 and A43 (partial), the `a49_wire` reads | the admin read router with an already-verified peer | S4 writes, S5, S6 |
 | M1a-3 | A25 and A50 (implemented); the S3b grant writes | none | S4 routes for the grant writes, S6 |
 | M1a-4 | A48, A04, A05 (partial tests) | the S4a reads only | S4 approve and cancel, S5, S6, S7 |
-| M1a-5 | A32 (partial tests), the operator signer, the local transport codec and library | built on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines (`demo::m1a_5`); the operator binary exists but is not shown | S7 for the served deployment; none for the binary form beyond the journey script |
+| M1a-5 | A32 (partial tests), the operator signer, the local transport codec and library | built on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines (`demo::m1a_5`); the operator binary's online commands (`--socket` defaults to the service's path since slice 2) exist but are not shown | S7 for the served deployment; none for the binary form beyond the journey script |
 | M1a-6 (partial) | A22 (and `a22_wire`), A32 and A48 negatives | the admin read router with a verified peer | S4 to S7 |
 | M1a-7 (partial) | audit events written at library level (A29, A32); no audit read exists | no sink; the router serves only the four operation GETs | the D6 forwarder, an audit read |
 | M1a-8 | A24 (implemented) | none | none beyond the journey script |
@@ -364,11 +366,20 @@ built once, against M1a-5.
 - **Test session:** the runner, the transcript format, the golden transcripts,
   the redaction check, the player, the render script, the workflows, the
   journey scripts and their captions, and the determinism check.
-- **Coding session:** the command layer a journey needs. T13.3 already
-  requires a portable workstation operator binary in M1a, so this is not an
-  unscheduled gap: **the open question is which slice delivers it** (the lead
-  will ask coding). Until it exists the M1a video shows captioned library
-  calls, which is the choice that most changes what the video looks like.
+- **Coding session:** the command layer a journey needs. T13.3 requires a
+  portable workstation operator binary in M1a, and it now exists for the
+  recovery path: offline `verify-challenge`, `sign` and `verify-response`,
+  and `bootstrap`, `issue-challenge`, `preview`, `restore` and `status` on the
+  deployment-local socket. What the M1a video shows today is the library, not
+  the binary: M1a-5 drives every registry step through the real socket as raw
+  JSON lines, with the operator library (`parse_challenge`, `check_challenge`,
+  `sign_challenge`) as the workstation signer, and captioned library calls
+  elsewhere; the binary is not shown. A binary form of a journey (its
+  commands typed at the prompt instead of captioned calls) needs a runner that
+  runs the built binary against the served socket and a transcript that
+  redacts its output; it is a follow-up per journey, not a gap in the
+  mechanism, and the admin commands the later journeys need (no admin
+  commands exist yet) are still the coding session's.
 - **Lead:** the review of this proposal, the journey lists, the approval of the
   extra dependencies and of the workflows.
 
@@ -1094,9 +1105,11 @@ Open user questions:
 
 Open to the lead (defaults given):
 
-6. Which slice delivers the portable operator binary of T13.3 (section 4), and
-   whether M1a may show library calls before it exists: **default** yes,
-   captioned.
+6. Whether M1a-5 and the later journeys move from the operator library to the
+   operator binary (section 4: the binary exists for recovery, its admin
+   commands do not yet): **default** no; library calls and raw socket lines
+   stay captioned until the admin commands exist, then each journey that can
+   gets a binary form as its slice lands.
 7. Whether a demo failure blocks a release: **default** no, it fails loudly
    (section 5).
 8. The extra dependencies of section 2 (approval at implementation time) and

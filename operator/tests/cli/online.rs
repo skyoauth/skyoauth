@@ -5,7 +5,10 @@
 //! Portable: the usage errors of the socket flags and of each command's
 //! flags (exit 2, decided before any file is read, on every platform), the
 //! help; off Unix, each online command exits 2 with its fixed text, reads
-//! no file and creates no `--out`.
+//! no file and creates no `--out`. The default of `--socket`, the fixture's
+//! `default_socket_path`, is checked on the parse alone, with no command
+//! run (`parse`): a run without `--socket` would reach for the machine's
+//! own socket at that path.
 //!
 //! Unix (`unix`): a fake service, a `UnixListener` at a socket of mode 0600
 //! in a private 0700 directory, `--service-uid` the directory's owner read
@@ -115,14 +118,17 @@ fn online_usage_errors_are_exit_2() {
         key,
     ];
     let mut cases: Vec<(Vec<&str>, String)> = vec![
-        (vec!["preview"], "--socket is required".into()),
+        // `--socket` has its default (never run here: see `parse`), but
+        // `--service-uid` has none.
+        (vec!["preview"], "--service-uid is required".into()),
         (
             vec!["preview", "--socket", "no-such-socket"],
             "--service-uid is required".into(),
         ),
+        (vec!["status"], "--service-uid is required".into()),
         (
-            vec!["status", "--service-uid", "1000"],
-            "--socket is required".into(),
+            vec!["status", "--service-uid", "1000", "--socket"],
+            "--socket needs a value".into(),
         ),
         (with_socket(&["preview"]), "--response is required".into()),
         (
@@ -293,7 +299,7 @@ fn online_usage_errors_are_exit_2() {
         }
         let mut arguments = vec![command];
         arguments.extend(flags);
-        cases.push((arguments, "--socket is required".into()));
+        cases.push((arguments, "--service-uid is required".into()));
         let mut arguments = vec![command, "--socket", "no-such-socket"];
         arguments.extend(flags);
         cases.push((arguments, "--service-uid is required".into()));
@@ -408,8 +414,15 @@ fn the_help_names_the_online_commands() {
         "skyoauth-operator status SOCKET [--challenge FILE | --response FILE]",
         "skyoauth-operator status SOCKET --reconcile restore",
         "skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID",
-        "SOCKET is: --socket PATH --service-uid UID",
+        "SOCKET is: [--socket PATH] --service-uid UID",
         "[--trust-ancestors service-or-root|root-only]",
+        // `root-only` trusts root alone with the socket's own directory,
+        // which the service UID owns at the default path unless the
+        // service is root.
+        "--trust-ancestors names the trusted UIDs:\nservice-or-root (the default: root and \
+         --service-uid) or root-only, which\ntrusts root alone with every directory, the \
+         socket's own included, so it\ncannot reach the default socket of a service that is \
+         not root (that\nsocket's directory is the service UID's).",
         "[--total-wait SECONDS] [--idle-wait SECONDS]",
         "(Unix only)",
         "--total-wait (default 100) and --idle-wait (default 10)",
@@ -446,6 +459,19 @@ fn the_help_names_the_online_commands() {
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
+    // The default of `--socket` is the fixture's, the service's default.
+    let default = crate::support::text(
+        &crate::support::socket_path_fixture(),
+        "default_socket_path",
+    )
+    .to_owned();
+    let text =
+        format!("--socket is the socket's path, default {default}\n(the service's default).");
+    assert!(help.stdout.contains(&text), "{text}: {help:?}");
+    assert!(
+        !help.stdout.contains("(required, no default)"),
+        "the --socket sentence no longer says it is required: {help:?}"
+    );
     for arguments in [
         vec!["preview", "--help"],
         vec!["preview", "--socket", "x", "-h"],
@@ -540,7 +566,28 @@ fn online_commands_exit_2_without_unix_sockets() {
         );
     }
     assert!(!std::path::Path::new(out).exists(), "--out was created");
+    // Without `--socket` the same: its default is parsed, never used.
+    for command in ["status", "preview"] {
+        let mut arguments = vec![command, "--service-uid", "1000"];
+        if command == "preview" {
+            arguments.extend(["--response", "no-such-response"]);
+        }
+        let run = online(&arguments, &[]);
+        assert_eq!(
+            run,
+            Run {
+                code: 2,
+                stdout: String::new(),
+                stderr: format!(
+                    "skyoauth-operator: {command} needs the deployment-local Unix socket, which \
+                     this platform does not have\n{HINT}"
+                ),
+            },
+            "{arguments:?}"
+        );
+    }
 }
 
+mod parse;
 #[cfg(unix)]
 mod unix;

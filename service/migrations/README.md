@@ -761,6 +761,16 @@ The database does not enforce these rules; the service must:
   for every writer, the bare registry functions and raw SQL included
   ("What 0011 adds"). The syntax rule has no database backstop: only the
   service checks it;
+- refuse a `trust_source.algorithms` name outside the JWS names the
+  service knows (`skyoauth_service::jwk::KNOWN_ALGORITHMS`, provisional,
+  OQ-TP-3), such as `none` or `HS256` (ADR-005 item 8). The same write path
+  checks every name of a create and each name an update adds to the
+  stored list, never one the stored row holds (slice 0 of
+  `docs/proposals/signature-algorithm-policy.md`). The database checks only
+  that the names are non-empty; the `0004` comment on the column says so
+  since its pre-beta amendment (2026-12, a comment-only change like the one
+  of the `0002` trigger above: it changes the checksum of `0004`, and a
+  database created from the earlier `0004` is recreated, not migrated);
 - resolve `ca_bundle_ref` and `reviewer_credential_ref` only within the
   tenant's secret namespace (IR-034);
 - check that a binding's template fits its source (ADR-016 item 4), review
@@ -3945,8 +3955,8 @@ the caller's transaction. The picks are the lead's (provisional lead pick,
   `reviewer_credential_ref` are references, never secrets), with
   destinations in canonical form; an update's also holds `changed`, the
   members that differ from the stored row. The approval reruns the write
-  from the plan under its own locks: the syntax, each entry `FOR SHARE`
-  and the insert or the compare-and-set at the operation's expected
+  from the plan under its own locks: the syntax, the algorithm names (the
+  create's, or those the update adds), each entry `FOR SHARE` and the insert or the compare-and-set at the operation's expected
   revision. `create_source` and `update_source` stay ungated and, since
   the proposal's PR 7, visible only within `trust` (`pub(super)`),
   reached by the tests as the keyset writes are (`trust::test_support`,

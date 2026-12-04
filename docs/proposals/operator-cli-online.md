@@ -2,7 +2,8 @@
 
 Status: Ruled by the lead 2026-11-27 (all eight recommendations accepted);
 slices 1 and 2 implemented: status and preview (slice 1), bootstrap,
-issue-challenge and restore (slice 2). This document changes no contract under `docs/contracts/` and no code. It
+issue-challenge and restore (slice 2); ruling 5 as amended (the default
+`--socket`) by the binding slice's slice 2. This document changes no contract under `docs/contracts/` and no code. It
 extends [the offline command line](operator-cli-artifacts.md) (D1) with the
 commands that talk to the service's deployment-local transport. "D2" here
 names this slice of the operator command line, not the entry "D2 names" of
@@ -69,6 +70,13 @@ socket from `serve()`, at the path of `SKYOAUTH_LOCAL_SOCKET` (default
 `local_transport` was served nowhere, and D2 was tested against the
 harness only.
 
+Since the binding slice's slice 2 (ruling 5, as amended), `--socket` is
+optional: without it the commands use `/run/skyoauth/local.sock`, the
+service's default path (`SKYOAUTH_LOCAL_SOCKET` unset), so on a host
+that serves the default only `--service-uid` must be given. A service
+started with another `SKYOAUTH_LOCAL_SOCKET` needs `--socket` with that
+path.
+
 ## Commands
 
 ```text
@@ -85,7 +93,7 @@ skyoauth-operator status SOCKET --reconcile restore
 skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
     --credential-spki FILE --trust-anchor REF --recovery-key HEX
 
-SOCKET is: --socket PATH --service-uid UID
+SOCKET is: [--socket PATH] --service-uid UID
     [--trust-ancestors service-or-root|root-only]
     [--total-wait SECONDS] [--idle-wait SECONDS]
 ```
@@ -107,13 +115,16 @@ All proposed; the library takes `LocalClient::new(path,
 SocketExpectations, Timeouts)` and checks the path before every connect
 (C3, `operator/src/local/path.rs`, `check_socket`):
 
-- `--socket PATH`, **required, no default**: when D2 was ruled the
-  service had no socket path setting, so there was no path to default to
-  (the service's `SKYOAUTH_LOCAL_SOCKET`, default
-  `/run/skyoauth/local.sock`, came with the binding slice's slice 1). Once
-  the binding slice's slice 2 lands, it defaults to `/run/skyoauth/local.sock`
-  (ruling 5, as amended); until then it stays required. Checked
-  with the client's rules: at most 107 bytes on Linux and 103 on macOS
+- `--socket PATH`, default `/run/skyoauth/local.sock`, the service's
+  default (ruling 5, as amended; the binding slice's slice 2). It was
+  required with no default until then: when D2 was ruled the service had
+  no socket path setting, and its `SKYOAUTH_LOCAL_SOCKET` came with the
+  binding slice's slice 1. The binary's default and the service's are
+  compared through the fixture `socket_path.v1.json`'s
+  `default_socket_path`: the `operator` target on the parse alone, no
+  command run (`cli::online::parse`), the `pg` target against the
+  service's constant. Checked with the client's rules: at most 107 bytes
+  on Linux and 103 on macOS
   (`MAX_SOCKET_PATH_BYTES`), a relative path joined to the working
   directory once, every directory on the way owned by a trusted UID and
   not writable by others, the socket's own directory private (not even
@@ -125,7 +136,10 @@ SocketExpectations, Timeouts)` and checks the path before every connect
   `pods/exec` case).
 - `--trust-ancestors`, default `service-or-root` (`AncestorTrust::
   ServiceOrRoot`, the library's own inferred pick), or `root-only` for a
-  socket that root binds for the service UID.
+  socket that root binds for the service UID. `root-only` trusts root
+  alone with every directory, the socket's own included, so it cannot
+  reach the default socket of a service that is not root, whose
+  directory (`/run/skyoauth`) the service UID owns; the help says so.
 - `--total-wait SECONDS` and `--idle-wait SECONDS`, whole seconds over
   zero, defaults 100 and 10 (`DEFAULT_TOTAL_WAIT`, `DEFAULT_IDLE_WAIT`;
   the fixture's `default_limits`: deadline 30, transaction timeout 60,
@@ -233,7 +247,7 @@ D1's table, its meanings for 0 to 4 kept exactly, extended (proposed: Q2).
 | ---- | ------- |
 | 0 | As D1. Online: the request succeeded: the bootstrap or the restore committed, the challenge was issued and `--out` written, the preview or the status was answered (whatever the reconcile verdict, Q3). |
 | 1 | As D1: refused. Online also: the service refused with a code of the closed set (`refused (<code>): …`): `forbidden`, `invalid_request`, `conflict`, `not_restorable`; after `preview` and `status`, `auth_unavailable` and `server_error` too. Its transaction was rolled back. And an input refused before anything was sent: a response artifact that is malformed or whose signature is not 64 bytes, a request over 64 KiB (`NotSent::TooLarge`). |
-| 2 | As D1: usage. Online also: a missing socket flag (`--service-uid`, and `--socket` until the binding slice's slice 2 gives it its default, ruling 5), a `--trust-ancestors` or wait out of its set, and an online command on a platform without Unix sockets (Q7). |
+| 2 | As D1: usage. Online also: a missing `--service-uid` (and, until the binding slice's slice 2 gave it its default, a missing `--socket`: ruling 5), a `--trust-ancestors` or wait out of its set, and an online command on a platform without Unix sockets (Q7). |
 | 3 | As D1: I/O. Online also: `--credential-spki`, `--challenge` or `--response` missing, unreadable or over its limit; `--out` that exists or cannot be created, written or synchronized. After a success the message says what succeeded (below). |
 | 4 | Unchanged: `verify-challenge` only; no online command exits 4. |
 | 5 | New. The outcome of a write is unknown (`CallError::Unknown` after `bootstrap`, `issue-challenge` or `restore`, `UncertainCommit` included): the service may have committed it. Do not repeat a `bootstrap` or a `restore`: reconcile first (`Retry::ReconcileFirst`); an `issue-challenge` cannot be reconciled: issue again (Q5). Also a write that committed but that no channel could say so: its output and error output both cannot be written, or an issue whose `--out` cannot be written and whose error output cannot be either. |
@@ -516,7 +530,12 @@ recommendation that was made with the question.
    `socket_flags` (`operator/src/bin/skyoauth-operator/args.rs`, its
    `required_path(SOCKET)`) and the help's "(required, no default)"
    (`args.rs`:101), and the lines above that say "required, no default"
-   (the socket flags, the exit-2 row).
+   (the socket flags, the exit-2 row). **In effect since slice 2**
+   (2026-12-03): `--socket` defaults to `/run/skyoauth/local.sock`, the
+   help states it and that `--trust-ancestors root-only` cannot reach the
+   default socket of a service that is not root, and the shared fixture's
+   `default_socket_path` pins it; `--service-uid` stays required
+   (ruling 4).
 6. **The verbatim reply for `--out`:** a small addition to `LocalClient`
    that returns the reply line verbatim together with the parsed
    `Challenge`, in the D2 implementation.

@@ -2276,11 +2276,12 @@ const rustFiles = () => {
   for (const m of /^members = \[([^\]]*)\]$/m.exec(read('Cargo.toml'))[1].match(/"[^"]+"/g).map((s) => JSON.parse(s))) walk(m);
   return out.sort();
 };
-// The .rs files no test target compiles in, each with a reason.
+// The .rs files no test target compiles in, each with a reason. The
+// operator binary's `args.rs` is not one: the operator target compiles it
+// too (`#[path]` in `cli::online::parse`), to test the parse alone.
 const OPERATOR_BIN = 'the operator binary (`test = false`): it holds no tests; the operator target runs the built binary';
 const NOT_IN_A_TARGET = {
   'service/build.rs': 'the build script: it is no test target and prints no test output',
-  'operator/src/bin/skyoauth-operator/args.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/artifact.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_bootstrap.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_issue_challenge.rs': OPERATOR_BIN,

@@ -12,12 +12,17 @@
 //! `restore` and `status`) take the socket flags ([`SocketFlags`]) and are
 //! parsed on every platform; only a Unix system runs them
 //! (`docs/proposals/operator-cli-online.md`, "Platforms").
+//!
+//! The `operator` test target compiles this file too, as a module beside
+//! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
+//! `Failure` as its parent's and nothing else of the binary: the parse of
+//! a command line is tested there without running a command.
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use skyoauth_operator::recovery::RecoveryPublicKey;
 
-use crate::Failure;
+use super::Failure;
 
 /// The text of `--help`.
 pub const HELP: &str = "\
@@ -48,7 +53,7 @@ Usage:
       --credential-spki FILE --trust-anchor REF --recovery-key HEX (Unix only)
   skyoauth-operator --help
 
-  SOCKET is: --socket PATH --service-uid UID
+  SOCKET is: [--socket PATH] --service-uid UID
       [--trust-ancestors service-or-root|root-only]
       [--total-wait SECONDS] [--idle-wait SECONDS]
 
@@ -98,12 +103,15 @@ epoch; without it the system clock is used. The clock used is printed.
 The online commands talk to the service's deployment-local Unix socket, on
 the service's host, as the service UID or root; none takes a private key,
 and each sends one request (status: and the pages of revoked IDs), never
-repeated. --socket is the socket's path (required, no default). It is
-checked before the connect: every directory on the way owned by a trusted
-UID and not writable by others, the socket's own directory private, the
-socket owned by --service-uid (required) with mode 0600 exactly.
---trust-ancestors names the trusted UIDs: service-or-root (the default:
-root and --service-uid) or root-only.
+repeated. --socket is the socket's path, default /run/skyoauth/local.sock
+(the service's default). It is checked before the connect: every directory
+on the way owned by a trusted UID and not writable by others, the socket's
+own directory private, the socket owned by --service-uid (required) with
+mode 0600 exactly. --trust-ancestors names the trusted UIDs:
+service-or-root (the default: root and --service-uid) or root-only, which
+trusts root alone with every directory, the socket's own included, so it
+cannot reach the default socket of a service that is not root (that
+socket's directory is the service UID's).
 --total-wait (default 100) and --idle-wait (default 10) are whole seconds
 over zero; the defaults fit a service with its default settings. Both
 apply to each request, not to the command: preview sends one request;
@@ -256,7 +264,7 @@ pub enum TrustAncestors {
 /// command ends once they are parsed).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct SocketFlags {
-    /// `--socket`, required.
+    /// `--socket`, default [`DEFAULT_SOCKET`].
     pub socket: PathBuf,
     /// `--service-uid`, required: the socket's expected owner.
     pub service_uid: u32,
@@ -400,6 +408,16 @@ const _: () =
 #[cfg(unix)]
 const _: () =
     assert!(DEFAULT_IDLE_WAIT_SECONDS == skyoauth_operator::local::DEFAULT_IDLE_WAIT.as_secs());
+
+/// The default of `--socket`: the service's own default socket path (its
+/// `DEFAULT_SOCKET_PATH`, used when `SKYOAUTH_LOCAL_SOCKET` is unset or
+/// empty). The operator does not depend on the service, so the two are
+/// compared through the fixture's `default_socket_path`
+/// (`tests/conformance/fixtures/_wire/socket_path.v1.json`): with this one
+/// on the parse by `operator/tests/cli/online/parse/`, with the service's
+/// by the `pg` target's harness. The help states it. Parsed, never used,
+/// off Unix.
+const DEFAULT_SOCKET: &str = "/run/skyoauth/local.sock";
 
 /// The flags of each command.
 const VERIFY_CHALLENGE_FLAGS: [&str; 7] = [
@@ -769,9 +787,12 @@ impl Given {
         }
     }
 
-    /// The socket flags, `--socket` and `--service-uid` required.
+    /// The socket flags, `--service-uid` required, `--socket`
+    /// [`DEFAULT_SOCKET`] when not given.
     fn socket_flags(&mut self) -> Result<SocketFlags, Failure> {
-        let socket = self.required_path(SOCKET)?;
+        let socket = self
+            .take(SOCKET)
+            .map_or_else(|| PathBuf::from(DEFAULT_SOCKET), PathBuf::from);
         let service_uid = self
             .text(SERVICE_UID)?
             .ok_or_else(|| usage(format!("{SERVICE_UID} is required")))?;
