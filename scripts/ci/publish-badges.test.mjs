@@ -1117,7 +1117,12 @@ describe('the rust-coverage job measures the PostgreSQL tests', () => {
     if (!cov || !nx) return ['rust-coverage or service-nextest job not found'];
     if (keyOf(cov, 'permissions') !== '    permissions:\n      contents: read\n') out.push('permissions are not exactly contents: read');
     if (!dbUrlOf(nx)) out.push('service-nextest sets no SKYOAUTH_IT_DATABASE_URL');
-    else if (dbUrlOf(cov) !== dbUrlOf(nx)) out.push('SKYOAUTH_IT_DATABASE_URL differs from service-nextest');
+    else {
+      if (dbUrlOf(cov) !== dbUrlOf(nx)) out.push('SKYOAUTH_IT_DATABASE_URL differs from service-nextest');
+      // scenarios-pg, which runs the demo journeys, uses the same URL
+      // (scripts/demo/README.md, the word `skyoauth`).
+      if (dbUrlOf(jobOf(ci, 'scenarios-pg')) !== dbUrlOf(nx)) out.push('scenarios-pg SKYOAUTH_IT_DATABASE_URL differs from service-nextest');
+    }
     const services = keyOf(cov, 'services');
     if (!/^ {6}postgres:\n/m.test(services) || services !== keyOf(nx, 'services')) out.push('services differ from service-nextest');
     const CHECK = 'Check PostgreSQL is reachable';
@@ -1159,6 +1164,7 @@ describe('the rust-coverage job measures the PostgreSQL tests', () => {
       [inCoverageJob((b) => b.replace(keyOf(b, 'services'), () => '')), CONFIG, /services differ/],
       [inCoverageJob((b) => b.replace(/^ {6}SKYOAUTH_IT_DATABASE_URL: .*\n/m, '')), CONFIG, /SKYOAUTH_IT_DATABASE_URL differs/],
       [inCoverageJob((b) => b.replace('localhost:5432', 'localhost:5433')), CONFIG, /SKYOAUTH_IT_DATABASE_URL differs/],
+      [CI.replace(jobOf(CI, 'scenarios-pg'), (b) => b.replace('ci_pg_db_1', 'ci_pg_db_2')), CONFIG, /scenarios-pg SKYOAUTH_IT_DATABASE_URL differs/],
       [inCoverageJob((b) => b.replace('--health-retries 12', '--health-retries 1')), CONFIG, /services differ/],
       [inCoverageJob((b) => b.replace(stepOf(b, 'Check PostgreSQL is reachable'), () => '')), CONFIG, /Check PostgreSQL is reachable" differs/],
       [inCoverageJob((b) => b.replace(' -- --include-ignored', '')), CONFIG, /does not end in "-- --include-ignored"/],

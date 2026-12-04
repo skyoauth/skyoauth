@@ -25,13 +25,14 @@ use super::{
 use crate::identity::canonical_public_identity;
 use crate::ids::IdKind;
 use crate::persistence::registry::{
-    BootstrapRequest, ChallengeStatus, EnrolledState, Enrollment, IssueChallenge, JsonObject,
+    ChallengeStatus, EnrolledState, Enrollment, InstanceBootstrap, IssueChallenge, JsonObject,
     OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
     PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
     PLAN_TRUST_ANCHOR_REF, RecoveryChallenge, RecoveryStatus, RestoreRequest,
     SignedRecoveryResponse, StatusQuery, bootstrap_instance, get_recovery_state,
-    is_lowercase_uuid_v7, issue_recovery_challenge, preview_recovery_response,
-    read_recovery_status, recovery_key, restore_operator, revoked_by_restoration,
+    is_lowercase_uuid_v7, is_valid_trust_anchor_ref, issue_recovery_challenge,
+    preview_recovery_response, read_recovery_status, recovery_key, restore_operator,
+    revoked_by_restoration,
 };
 
 /// Every transaction of the transport: `restore_operator` runs only at
@@ -47,9 +48,6 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
      set_config('statement_timeout', $1, true), \
      set_config('idle_in_transaction_session_timeout', $2, true)";
-
-/// The longest `trust_anchor_ref`, in bytes (`0005`).
-const MAX_TRUST_ANCHOR_REF: usize = 2048;
 
 /// Whether an issue's replacement key is already registered: a credential
 /// with that `public_identity`, revoked or not (the key is unique across
@@ -98,6 +96,15 @@ pub(super) async fn execute(shared: &Shared, request: Request, deadline: Instant
     }
 }
 
+/// The DER `SubjectPublicKeyInfo` in `hex`, if [`canonical_public_identity`]
+/// accepts it: a bootstrap passes the key itself to the registry, which
+/// derives the credential's identity from it.
+fn credential_key(hex: &str) -> Result<Vec<u8>, ErrorCode> {
+    let der = decode_hex(hex).ok_or(ErrorCode::InvalidRequest)?;
+    canonical_public_identity(&der).map_err(|_| ErrorCode::InvalidRequest)?;
+    Ok(der)
+}
+
 /// The canonical public identity of the DER `SubjectPublicKeyInfo` in
 /// `hex`, computed here, never taken from the request.
 fn credential_identity(hex: &str) -> Result<String, ErrorCode> {
@@ -105,19 +112,14 @@ fn credential_identity(hex: &str) -> Result<String, ErrorCode> {
     canonical_public_identity(&der).map_err(|_| ErrorCode::InvalidRequest)
 }
 
-/// The `0005` checks of `admin_credential.trust_anchor_ref`: 1 to 2048
-/// bytes, and none of the characters that `(trust_anchor_ref COLLATE "C")
-/// !~ '[[:space:][:cntrl:]]'` refuses. Under the `C` collation PostgreSQL's
-/// `[:space:]` is the ASCII space and U+0009 to U+000D, and `[:cntrl:]` is
-/// U+0000 to U+001F and U+007F to U+009F (the C1 controls included, U+0085
-/// say): together, the space and Unicode's `Cc` category, which is
-/// [`char::is_control`]. Other Unicode spaces (U+00A0, U+2028, U+3000) pass
-/// the database's check and this one. Checked here for the issue too, whose
-/// plan the restore stores later, so a challenge is never issued for a
-/// replacement the restore could not enroll.
+/// The registry's one format check of a `trust_anchor_ref`
+/// ([`is_valid_trust_anchor_ref`], the `0005` checks of
+/// `admin_credential.trust_anchor_ref`), refused as `invalid_request`.
+/// Checked here for the issue too, whose plan the restore stores later, so
+/// a challenge is never issued for a replacement the restore could not
+/// enroll; the registry checks the plan with the same function.
 fn check_trust_anchor_ref(value: &str) -> Result<(), ErrorCode> {
-    let bounded = (1..=MAX_TRUST_ANCHOR_REF).contains(&value.len());
-    if bounded && !value.chars().any(|c| c == ' ' || c.is_control()) {
+    if is_valid_trust_anchor_ref(value) {
         Ok(())
     } else {
         Err(ErrorCode::InvalidRequest)
@@ -274,7 +276,7 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
     if !is_lowercase_uuid_v7(&wire.instance_id) {
         return Err(ErrorCode::InvalidRequest.into());
     }
-    let public_identity = credential_identity(&wire.credential_spki)?;
+    let credential_public_key_der = credential_key(&wire.credential_spki)?;
     check_trust_anchor_ref(&wire.trust_anchor_ref)?;
     let recovery_public_key = checked_recovery_key(&wire.recovery_public_key)?;
     let admin_id = new_id(shared, IdKind::AdminIdentity)?;
@@ -287,11 +289,11 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
         let mut transaction = begin(&mut link, deadline).await?;
         within(shared, async {
             set_timeouts(shared, &mut transaction).await?;
-            let request = BootstrapRequest {
+            let request = InstanceBootstrap {
                 instance_id: &wire.instance_id,
                 admin_id: &admin_id,
                 credential_id: &credential_id,
-                public_identity: &public_identity,
+                credential_public_key_der: &credential_public_key_der,
                 trust_anchor_ref: &wire.trust_anchor_ref,
                 binding_id: &binding_id,
                 recovery_public_key: &recovery_public_key,
@@ -694,6 +696,36 @@ mod tests {
         }
     }
 
+    /// The transport refuses exactly the values the registry's shared
+    /// validator refuses, over every character to U+00A1 alone and inside
+    /// a value, and at the length bound.
+    #[test]
+    fn the_trust_anchor_check_is_the_registrys() {
+        let mut values: Vec<String> = (0..=0xa1_u32)
+            .filter_map(char::from_u32)
+            .flat_map(|c| [c.to_string(), format!("ca{c}ca")])
+            .collect();
+        values.extend(["\u{2028}", "\u{3000}", "\u{feff}", ""].map(String::from));
+        values.extend([2047, 2048, 2049].map(|length| "k".repeat(length)));
+        for value in &values {
+            assert_eq!(
+                check_trust_anchor_ref(value).is_ok(),
+                is_valid_trust_anchor_ref(value),
+                "{value:?}"
+            );
+        }
+        assert!(
+            values
+                .iter()
+                .any(|value| check_trust_anchor_ref(value).is_err())
+        );
+        assert!(
+            values
+                .iter()
+                .any(|value| check_trust_anchor_ref(value).is_ok())
+        );
+    }
+
     #[test]
     fn a_recovery_key_passes_the_registry_checks() {
         // The public key of the seed `[0x51; 32]` (`registry_recovery.rs`).
@@ -739,7 +771,11 @@ mod tests {
                 Err(ErrorCode::InvalidRequest),
                 "{bad}"
             );
+            assert_eq!(credential_key(bad), Err(ErrorCode::InvalidRequest), "{bad}");
         }
+        // A bootstrap passes the decoded key itself, which the registry
+        // derives the same identity from.
+        assert_eq!(credential_key(spki), Ok(decode_hex(spki).unwrap()));
     }
 
     #[test]

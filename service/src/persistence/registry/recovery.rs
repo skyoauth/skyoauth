@@ -147,9 +147,20 @@
 //! the new 32-byte key as 64 lowercase hexadecimal digits. A plan with any
 //! other member is refused, so the issue never stores a challenge that the
 //! workstation would not sign or that no restore could use: a reserved
-//! `admin_id`, an empty or over-2048-byte `public_identity` or
-//! `trust_anchor_ref`, and a new key refused under "Keys" are refused at
-//! the issue too. The plan is kept for the life of the row.
+//! `admin_id`, an empty or over-2048-byte `public_identity`, a
+//! `trust_anchor_ref` that
+//! [`is_valid_trust_anchor_ref`](super::is_valid_trust_anchor_ref) refuses
+//! (the one format check of every enrollment: empty, over 2048 bytes, or
+//! with a space or a control character), and a new key refused under
+//! "Keys" are refused at the issue too. The plan is kept for the life of
+//! the row.
+//!
+//! The plan's `public_identity` is a string: the registry has no DER key
+//! here and stores the signed plan's identity as given at the restore
+//! (`insert_admin_credential`). The deployment-local transport derives it
+//! from the replacement's DER key with
+//! [`canonical_public_identity`](crate::identity::canonical_public_identity)
+//! when it builds the plan; the registry checks only its bounds.
 //!
 //! # Restore
 //!
@@ -199,7 +210,8 @@
 //!    revoked before keeps its first `revoked_at`;
 //! 7. enrolls the replacement with
 //!    [`create_admin_identity`](super::create_admin_identity),
-//!    [`create_admin_credential`](super::create_admin_credential) and
+//!    `insert_admin_credential` (the plan's `public_identity` as signed; see
+//!    "The plan") and
 //!    [`create_admin_role_binding`](super::create_admin_role_binding), as
 //!    bootstrap does: an enabled identity created at `now`, an enabled
 //!    unrevoked credential and an enabled instance `security_admin`
@@ -348,7 +360,9 @@
 //!   `new_recovery_public_key` of 64 lowercase hexadecimal digits, or with
 //!   a member other than the eight; a reserved `admin_id`
 //!   ([`RegistryError::ReservedActorId`]); an empty or over-2048-byte
-//!   `public_identity` or `trust_anchor_ref`; a new key refused under
+//!   `public_identity`; a `trust_anchor_ref` that
+//!   [`is_valid_trust_anchor_ref`](super::is_valid_trust_anchor_ref)
+//!   refuses; a new key refused under
 //!   "Keys"; a `ttl` below [`MIN_CHALLENGE_TTL`] or above
 //!   [`MAX_CHALLENGE_TTL`];
 //! - all three: a `now` outside the `0007` range, or outside the years
@@ -516,11 +530,11 @@ use sqlx::{
 use super::{
     AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, JsonObject, NewAdminCredential,
     NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, RECOVERY_PUBLIC_KEY_LENGTH,
-    RegistryError, Status, append_audit_event, create_admin_credential, create_admin_identity,
-    create_admin_role_binding,
+    RegistryError, Status, append_audit_event, create_admin_identity, create_admin_role_binding,
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
-    is_reserved_actor_id, micros,
+    insert_admin_credential, is_reserved_actor_id, micros,
     model::{Origin, json, required_timestamp, since_epoch, timestamp},
+    operator::check_trust_anchor_ref,
     recovery_key_actor,
 };
 use crate::operation::{DigestEnvelope, NotCanonical};
@@ -591,7 +605,8 @@ const SUCCESS: &str = "success";
 /// The revision of a new operation row (`0005`).
 const FIRST_REVISION: i64 = 1;
 
-/// The longest `public_identity` and `trust_anchor_ref`, in bytes (`0005`).
+/// The longest `public_identity`, in bytes (`0005`); `trust_anchor_ref` has
+/// the shared check of the operator module.
 const MAX_EXACT_STRING: usize = 2048;
 
 /// The most revoked credential IDs one page holds: the local transport's
@@ -1459,11 +1474,7 @@ fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
     if !bounded(public_identity) {
         return Err(encode_error("public identity is empty or over 2048 bytes"));
     }
-    if !bounded(trust_anchor_ref) {
-        return Err(encode_error(
-            "trust anchor reference is empty or over 2048 bytes",
-        ));
-    }
+    check_trust_anchor_ref(trust_anchor_ref)?;
     recovery_key(&new_recovery_public_key).map_err(encode_error)?;
     Ok(Plan {
         instance_id,
@@ -2130,7 +2141,9 @@ async fn restore_steps(
         },
     )
     .await?;
-    let credential = create_admin_credential(
+    // The plan's identity as signed: the deployment-local transport derived
+    // it from the replacement's DER key when it built the plan.
+    let credential = insert_admin_credential(
         &mut **transaction,
         &NewAdminCredential {
             id: plan.credential_id.into(),
@@ -2563,7 +2576,7 @@ mod tests {
             ),
             (
                 PLAN_TRUST_ANCHOR_REF,
-                "trust anchor reference is empty or over 2048 bytes",
+                super::super::operator::TRUST_ANCHOR_REF_REFUSED,
             ),
         ] {
             for bad in ["", &long[..]] {
@@ -2575,6 +2588,25 @@ mod tests {
             plan.insert(name.into(), json!(longest));
             assert!(validate_issue(&issue(&plan)).is_ok(), "{name}");
         }
+        // The trust anchor's characters: the shared validator's, so a space
+        // or a control character is refused at the issue, and a Unicode
+        // space other than those passes, as the database's check does. The
+        // identity string is bounded only.
+        for bad in ["operator ca", "ca\t", "ca\u{85}"] {
+            let mut plan = good_plan();
+            plan.insert(PLAN_TRUST_ANCHOR_REF.into(), json!(bad));
+            assert_eq!(
+                encode(validate_issue(&issue(&plan))),
+                super::super::operator::TRUST_ANCHOR_REF_REFUSED,
+                "{bad:?}"
+            );
+            let mut plan = good_plan();
+            plan.insert(PLAN_PUBLIC_IDENTITY.into(), json!(bad));
+            assert!(validate_issue(&issue(&plan)).is_ok(), "{bad:?}");
+        }
+        let mut plan = good_plan();
+        plan.insert(PLAN_TRUST_ANCHOR_REF.into(), json!("ca\u{a0}\u{2028}"));
+        assert!(validate_issue(&issue(&plan)).is_ok());
         // The new key: the checks of "Keys", with their messages.
         let refused = SMALL_ORDER
             .iter()
