@@ -1,22 +1,30 @@
 # Proposal: three open rulings (S3c, D6d, pod access)
 
-Status: drafted 2026-12-04 for the lead to hand to the user. **No ruling is
-implied by this draft**: each item below is open, and a recommendation is
-a proposal, not a decision. Nothing here changes code, a contract or a
-ruling, and no task box is ticked. Labels, as in the
+Status: drafted 2026-12-04 for the lead to hand to the user. **Decided**
+(the user, 2026-12-04, relayed by the lead): all three items, each as
+recommended; the decision is recorded under each item, and the other
+text below is the draft as handed over. The contract and tasks
+amendments of R2, and the procedure of R3, are made in the documents
+they name; this file changes no code, and no task box is ticked. Labels, as in the
 [binding slice](local-socket-binding.md) and the
 [mirror proposal](mirror-revision-rule.md): **(pick)** a choice this text
 makes that no source fixes; **(inferred)** a reading no text states;
 **(not verified)** a claim not checked by running anything. Line numbers
 refer to `main` at `30cb295`.
 
-| Item | Who rules (per the sources) | Blocks |
-| --- | --- | --- |
-| R1. S3c: is adding an audience to a grant gated? | the user, through the lead (it reads the user's D3 ruling, inferred) | the S3c audience-add writer |
-| R2. D6d: the sink-change handover | the user, through the lead (`audit-sink-forwarder.md`:289-290, :913-914) | any sink change after the first forwarded batch |
-| R3. Pod access to the local socket | the user (tasks :1045) | a documented Kubernetes bootstrap and recovery path |
+| Item | Who rules (per the sources) | Blocks | Decided (the user, 2026-12-04) |
+| --- | --- | --- | --- |
+| R1. S3c: is adding an audience to a grant gated? | the user, through the lead (it reads the user's D3 ruling, inferred) | the S3c audience-add writer | gated, as a grant update (option 1) |
+| R2. D6d: the sink-change handover | the user, through the lead (`audit-sink-forwarder.md`:289-290, :913-914) | any sink change after the first forwarded batch | option (ii) |
+| R3. Pod access to the local socket | the user (tasks :1045) | a documented Kubernetes bootstrap and recovery path | exec into the service container (option 1) |
 
 ## R1. S3c: an audience addition to a grant
+
+**Decided** (the user, 2026-12-04, relayed by the lead): option 1.
+Adding an audience to an existing grant is a grant update, gated as D3
+gates every grant update that is not disable-only, and IR-052 names grant
+writes; with `widening_second_approver` on it waits for a second
+approver. Recorded in tasks §13, D3.
 
 **What is decided.** Whether adding an audience (a resource server) to an
 existing grant's audience set is a "grant update that is not disable-only"
@@ -77,6 +85,18 @@ if the ruling is not quick.
 S3c's merge as a whole (unless option 3), which M1a-1 lists as needed.
 
 ## R2. D6d: the sink-change handover
+
+**Decided** (the user, 2026-12-04, relayed by the lead): option (ii).
+The sink-change event is the first event of the new sink's stream; the
+old sink is drained best-effort when `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` is
+supplied; the forwarder sends heartbeat frames (head sequence and hash).
+The contract edits are authorised and made: IR-053
+(`docs/contracts/identity-registry.md`), OQ-TM-12
+(`docs/threat-model.md`, and its copy in ADR-002), tasks §3 "Instance
+security policy", and the forwarder proposal's "Changing the sink". The
+question this draft left open, which events E receives first, is settled
+by the ruling: the change event; the events before it are not sent to E
+and stay in the database chain (inferred).
 
 **What is decided.** When the configured sink changes from D to E between
 two starts, what happens to the forwarder's cursor and lease and to the
@@ -143,6 +163,12 @@ change of a running deployment; the contract and tasks §3 wording; the
 reconciliation entries that wait on it (:881-893, :903-908).
 
 ## R3. Pod access to the local socket
+
+**Decided** (the user, 2026-12-04, relayed by the lead): option 1, exec
+into the service container, as a documented procedure; `--socket`,
+`--service-uid` and the peer check do not change. The procedure is in
+[the binding slice](local-socket-binding.md#7-pod-access), section 7, and
+tasks §13 "Pod access to the local socket" records the ruling.
 
 **What is decided.** How an operator's client reaches the deployment-local
 socket when the service runs in a Kubernetes pod, for bootstrap and

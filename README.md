@@ -487,7 +487,10 @@ Those offline commands read no socket. Five online commands do: they talk
 to the service over its deployment-local Unix socket, on the service's host
 (not on Windows): `--service-uid` names the service's UID, and `--socket`
 the socket's path, by default `/run/skyoauth/local.sock`, the service's
-default. `bootstrap`, `issue-challenge` (which writes the
+default. In a Kubernetes pod they run inside the service's container,
+reached with `kubectl exec`, with the same two flags (the procedure is
+section 7 of [the binding slice](docs/proposals/local-socket-binding.md#7-pod-access)).
+`bootstrap`, `issue-challenge` (which writes the
 challenge to a new `--out`) and `restore` write, each with one request
 that is never repeated: a write whose outcome is unknown exits 5 with the
 command that reconciles it (for `issue-challenge`, which cannot be

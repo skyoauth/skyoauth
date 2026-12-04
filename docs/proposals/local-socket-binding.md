@@ -3,8 +3,9 @@
 Status: Slice 0 (#266) and Slice 1 (#268) are merged, as of 2026-12-04;
 slice 2 is in review; slices 1-root and 3 are open. Proposal, reviewed by the
 lead on 2026-12-03: Q1 to Q7 are decided (see [Questions](#questions))
-and the rulings of that review are applied here; pod access stays the
-user's open question. This PR changes no code and no contract: the
+and the rulings of that review are applied here; pod access, the user's
+open question, is decided (the user, 2026-12-04: exec into the service
+container, section 7). This PR changes no code and no contract: the
 contract text the slices need is proposed below, for their PRs, which
 may edit `docs/contracts/` on the lead's recommendation (Q7). It is
 "the binding slice" that the
@@ -37,7 +38,8 @@ session's commit, since that harness is a protected file).
 - **User rulings that stay as they are** (2026-11-27, relayed by the
   lead; [tasks §13](../skyoauth-tasks.md#13-m1a-lead-decisions-2026-11-24),
   "Other rulings of the user"): "Pod access to the local socket" (:1045:
-  how a client reaches a socket inside a pod stays open); "Read-only socket
+  how a client reaches a socket inside a pod stayed open; decided by the
+  user on 2026-12-04, section 7); "Read-only socket
   operation" (:1040: now `status`); "Restore reply bound" (:1041);
   "Recovery artifacts" (:1043); "Runtime database role" (:1038: R8, the
   server refuses to start); "Operator publication" (:1044). This proposal
@@ -645,10 +647,27 @@ edits authorised for Q7):
   the service runs S8), :297-301 (the new verdict's lines), :341-343
   (`repeat_bootstrap` stays the only verdict that repeats).
 
-## 7. Pod access (the user's open question)
+## 7. Pod access
 
-The user's ruling "Pod access to the local socket" (tasks :1045) keeps the
-question open: how a client reaches a socket inside a pod.
+The user's ruling "Pod access to the local socket" (tasks :1045) kept the
+question open: how a client reaches a socket inside a pod. **Decided**
+(the user, 2026-12-04, relayed by the lead; R3 of
+[the open rulings](open-rulings.md)): exec into the service container.
+
+**The procedure.** An operator allowed `pods/exec` on the SkyOAuth
+namespace (which equals channel access, OQ-TM-9) opens a shell in the
+service's container, for example `kubectl exec -it <pod> -c <container>
+-- sh`, with the `skyoauth-operator` binary in the image or copied into
+the container, and runs the online commands there as the container's
+user. `--socket` keeps its default, the service's path (or the value of
+`SKYOAUTH_LOCAL_SOCKET` the service was given); `--service-uid` is the
+container's UID as `id -u` prints it in the pod (under an arbitrary-UID
+platform not the image's, section 3); the exec'd process runs as the
+service UID, so the peer check passes unchanged. Nothing in `--socket`,
+`--service-uid` or the peer check changes for it. The challenge and
+response files cross between the workstation and the container by
+whatever copy the deployment allows (`kubectl cp`, say, inferred); the
+recovery private key never enters the pod.
 
 **This proposal decides:** the default path inside the service's file
 system, the variable that overrides it, and that the service serves it.
@@ -660,7 +679,8 @@ extended.
 container the shell is in, any volume, any bridge or relay (excluded by
 D2, :367-368), or any Kubernetes manifest.
 
-Options, as context only, none picked: a shell in the service's container
+Options, as context when this proposal was written (the ruling took the
+first): a shell in the service's container
 (`pods/exec`) with the operator binary in or copied into its image; a
 sidecar sharing the socket's directory through a volume (that directory
 must still pass both sides' checks); an ephemeral debug container in the
@@ -865,8 +885,9 @@ slice: tokio's `sync` and `net` are on, and `RandomIds` and
   writable by all without the sticky bit, and `fsGroup` adds group write
   (not verified), which both sides refuse, so an init step must set its
   owner and mode; an arbitrary UID must be the one `--service-uid` names
-  (section 3, "Platforms"). A deployment matter, tied to the open
-  pod-access question.
+  (section 3, "Platforms"). A deployment matter, tied to the
+  pod-access question (decided 2026-12-04: exec into the service
+  container, section 7).
 - **Fail-closed start:** a misplaced directory stops every replica at
   deploy time (intended, Q2), and development runs need the variable.
 - **The 10-second grace** cuts a restore whose commit is in flight at
@@ -914,10 +935,10 @@ For the lead unless marked. Q1 to Q7 are decided (2026-12-03).
    service and operator together, with the contract amendments (the
    lead's recommendation authorises contract edits for it; the
    implementation PR says so).
-8. **Pod access (the user's open question, tasks :1045).** Not decided
-   and not recommended on: the options in section 7 are context only. This
-   slice does not wait on it, and the path variable leaves any answer
-   open.
+8. **Pod access (the user's open question, tasks :1045).** **Decided**
+   (the user, 2026-12-04, relayed by the lead): exec into the service
+   container, the procedure of section 7. This slice did not wait on it,
+   and the path variable fits it unchanged.
 
 ## Reconciliation
 
