@@ -136,9 +136,10 @@ cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
   so `check-milestone` alone would not catch it. A journey run locally
   must use a URL with no such component, as CI does: the matcher registers
   each complete decoded user, password and database name (and host) as one
-  value, so a URL whose component merely contains the word (a role
-  `build_skyoauth`) does not refuse it; only a component equal to
-  `skyoauth` does. The test
+  value, and a component is refused when its whole decoded value, if 8 or
+  more characters, occurs in a record: `skyoauth`, and the longer
+  components a transcript spells out, such as `skyoauth_operator` or
+  `recovery`; a role `build_skyoauth` is not refused by this rule. The test
   databases' and templates' names (`skyoauth_scn_...`, `skyoauth_scn_tpl_...`
   in `tests/src/pg.rs`, also matched by prefix in
   `tests/harness/pg_runtime_role.rs`) need no change: each name is

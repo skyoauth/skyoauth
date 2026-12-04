@@ -39,8 +39,9 @@ tour of the same behaviour for a person who will not read the tests.
 ## What a walk-through is, and is not
 
 - **Is:** a scripted, deterministic run against the service code and a private
-  PostgreSQL, whose commands (or, where no command exists yet, captioned
-  library calls), redacted outputs and captions are played back as a video.
+  PostgreSQL, whose commands (or captioned
+  library calls, where no command exists yet or a journey does not run the
+  command yet; §4, open question 6), redacted outputs and captions are played back as a video.
 - **Is not:** evidence. A conformance scenario (`tests/conformance/scenarios.toml`)
   is the only thing that gates a release; a demo that passes proves nothing the
   scenarios do not. A demo script that diverges from its scenarios is a bug in
@@ -63,7 +64,8 @@ journey can be driven through the service and operator libraries (the
 scenarios' bare registry writers, the admin read router with an
 already-verified peer, the local transport codec), with captioned library
 calls instead of commands, because the surface that would serve it is not
-built.
+built or, where it is built, because the journey does not run the command yet
+(§4, open question 6).
 
 ### M1a: workload authority, the operator and recovery
 
@@ -90,10 +92,12 @@ winner: both wait on the holder's transaction, not on each other, wake
 together when it rolls back and race again, so which one consumes is not
 deterministic (measured; the journey's module docs give the counts).
 
-M1a-5 as built (`demo::m1a_5`): every registry step (bootstrap,
-`issue_challenge`, the restore and its replay) is one raw JSON line on the
-service's `LocalTransport`, bound in a private directory on a fixed clock,
-and each reply is shown byte for byte; the workstation side is the
+M1a-5 as built (`demo::m1a_5`): every recovery operation (bootstrap,
+`issue_challenge`, the wrong-key restore, the preview, the restore and its
+replay) is one raw JSON line on the service's `LocalTransport`, bound in a
+private directory on a fixed clock, and each reply is shown byte for byte;
+who authorizes and the recovery state are library reads, and the audit
+events a read-only query; the workstation side is the
 `skyoauth-operator` library (`parse_challenge`, `check_challenge`,
 `sign_challenge` with a `SoftwareSigner` on the committed test key). The
 challenge is checked against its instance and expiry (another instance and
@@ -371,8 +375,9 @@ built once, against M1a-5.
   recovery path: offline `verify-challenge`, `sign` and `verify-response`,
   and `bootstrap`, `issue-challenge`, `preview`, `restore` and `status` on the
   deployment-local socket. What the M1a video shows today is the library, not
-  the binary: M1a-5 drives every registry step through the real socket as raw
-  JSON lines, with the operator library (`parse_challenge`, `check_challenge`,
+  the binary: M1a-5 drives every recovery operation through the real socket as
+  raw JSON lines (who authorizes and the recovery state are library reads, the
+  audit events a read-only query), with the operator library (`parse_challenge`, `check_challenge`,
   `sign_challenge`) as the workstation signer, and captioned library calls
   elsewhere; the binary is not shown. A binary form of a journey (its
   commands typed at the prompt instead of captioned calls) needs a runner that
