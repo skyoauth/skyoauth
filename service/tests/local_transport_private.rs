@@ -1,14 +1,18 @@
-//! The local bootstrap and recovery transport is served nowhere
-//! (`crate::local_transport`, "Not done here"): until a deployment step
-//! starts it, the service binds no Unix socket.
+//! The local bootstrap and recovery transport is served by the server's
+//! `serve()` only (`crate::local_transport`, "Served by `serve()`";
+//! `docs/proposals/local-socket-binding.md`, section 3): the binary's
+//! `main.rs` constructs and binds it, and nothing else of the service or of
+//! the scenario crate's library starts it; `app()`, the HTTP router, knows
+//! nothing of it.
 //!
 //! The source check reads the library's code, comments and string and
 //! character literals blanked, as `admin_http_private.rs` does:
 //! `LocalTransport`, `LocalListener` and `local_transport` are named only
 //! under `src/local_transport/`, in the service and in the scenario crate's
-//! library, and in `lib.rs`'s one `#[cfg(unix)] pub mod`; `main.rs` names
-//! none of them nor a Unix socket; and `app()` merges, nests and falls back
-//! to nothing.
+//! library, in `lib.rs`'s one `#[cfg(unix)] pub mod` and in `main.rs`;
+//! `main.rs` constructs the transport once, and names no Unix socket type
+//! nor `peer_cred` (it binds no socket but through the transport); and
+//! `app()` names none of them and merges, nests and falls back to nothing.
 //!
 //! It needs no database, so it is not `#[ignore]`d (inferred).
 
@@ -166,24 +170,27 @@ fn squeezed(text: &str) -> String {
 const TRANSPORT_NAMES: [&str; 3] = ["local_transport", "LocalTransport", "LocalListener"];
 
 #[test]
-fn the_local_transport_is_wired_nowhere() {
+fn the_local_transport_is_served_by_main_only() {
     let sources = library_sources();
-    assert!(
-        sources
-            .iter()
-            .any(|(name, _)| name == "service/src/local_transport/mod.rs"),
-        "the transport's module moved: update this test"
-    );
+    for file in ["service/src/local_transport/mod.rs", "service/src/main.rs"] {
+        assert!(
+            sources.iter().any(|(name, _)| name == file),
+            "{file} moved: update this test"
+        );
+    }
     for (name, code) in &sources {
-        if name.starts_with("service/src/local_transport/") || name == "service/src/lib.rs" {
+        if name.starts_with("service/src/local_transport/")
+            || name == "service/src/lib.rs"
+            || name == "service/src/main.rs"
+        {
             continue;
         }
         for word in TRANSPORT_NAMES {
             assert_eq!(
                 identifier_count(code, word),
                 0,
-                "{name} names `{word}`: the local transport is started nowhere \
-                 (see its module docs, \"Not done here\")"
+                "{name} names `{word}`: the local transport is started by the server's \
+                 `serve()` only (see its module docs, \"Served by `serve()`\")"
             );
         }
     }
@@ -194,22 +201,27 @@ fn the_local_transport_is_wired_nowhere() {
         assert_eq!(identifier_count(&lib, word), 0, "lib.rs names `{word}`");
     }
 
+    // `serve()` constructs the one transport and binds it; `main.rs` binds
+    // no Unix socket of its own.
     let main = read_stripped("main.rs");
-    assert!(
-        squeezed(&main).contains("skyoauth_service::app()"),
-        "{main}"
+    let main_squeezed = squeezed(&main);
+    assert!(main_squeezed.contains("skyoauth_service::app()"), "{main}");
+    assert_eq!(
+        main_squeezed.matches("LocalTransport::new(").count(),
+        1,
+        "main.rs constructs the transport once: {main}"
     );
-    for word in TRANSPORT_NAMES
-        .into_iter()
-        .chain(["UnixListener", "UnixStream", "peer_cred"])
-    {
+    for word in ["UnixListener", "UnixStream", "peer_cred"] {
         assert_eq!(identifier_count(&main, word), 0, "main.rs names `{word}`");
     }
 
-    // `app()` routes `/healthz` only: no merge, nest or fallback service
-    // could pull a transport in.
+    // `app()` routes `/healthz` only and names no transport: no merge,
+    // nest or fallback service could pull one in.
     let start = lib.find("pub fn app()").expect("lib.rs defines `app()`");
     let body = &lib[start..start + lib[start..].find("\n}").unwrap()];
+    for word in TRANSPORT_NAMES {
+        assert_eq!(identifier_count(body, word), 0, "`app()` names `{word}`");
+    }
     for word in [
         "merge",
         "nest",

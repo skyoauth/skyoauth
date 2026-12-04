@@ -268,10 +268,11 @@ T00.8–T00.17 and Gate M0):
   writer commits while bootstrap waits to insert its own is adopted the
   same way under `READ COMMITTED`, not refused as closed; under
   `REPEATABLE READ` or `SERIALIZABLE` bootstrap cannot see it and asks for
-  a retry. The startup mirror stores a lowercase hyphenated UUIDv7, since
-  a stored `instance_id` that no valid request can equal would make
-  bootstrap impossible, failing closed; and a startup insert racing a
-  bootstrap on an empty database is adopted by it, not a false closure.
+  a retry. Any writer that creates the row, the startup mirror included,
+  must store a lowercase hyphenated UUIDv7, since a stored `instance_id`
+  that no valid request can equal makes bootstrap impossible, failing
+  closed; and a startup insert racing a bootstrap on an empty database is
+  adopted by it, not a false closure.
 - **Recovery key at bootstrap.** The offline recovery public key enrolled
   at bootstrap is the raw 32-byte Ed25519 key of IR-058, and the registry
   refuses any other length before writing, and any key that does not decode

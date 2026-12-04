@@ -20,13 +20,30 @@
 //! [`restore_operator`]: crate::persistence::registry::restore_operator
 //! [`read_recovery_status`]: crate::persistence::registry::read_recovery_status
 //!
+//! # Served by `serve()`
+//!
+//! The server (`skyoauth-service` with no command) serves the transport
+//! at the path [`SOCKET_PATH_VAR`] names, [`DEFAULT_SOCKET_PATH`] when it
+//! is unset or empty (`docs/proposals/local-socket-binding.md`, sections 2
+//! and 3); no subcommand binds it. It reads the value with
+//! [`socket_path_setting`] before it connects to the database, binds the
+//! socket after the start checks, before the HTTP listener and the policy
+//! mirror, on the runtime pool with the [`SystemClock`](crate::operation::SystemClock),
+//! [`RandomIds`](crate::ids::RandomIds) and the process's effective UID as
+//! the service UID, and serves it only after the mirror committed and the
+//! audit sink's task started. A socket directory with a group or other
+//! write bit (sticky or not, which the operator's client refuses) and any
+//! [`BindError`] refuse the start, exit 1: the socket is the only path to
+//! bootstrap and recovery. The stop signal stops it with the HTTP
+//! listener, and the server waits for it before it closes the pool; an
+//! early end of its task stops the server, exit 1. [`crate::app`] knows
+//! nothing of it, and nothing else starts it; a source check
+//! (`service/tests/local_transport_private.rs`) keeps it so.
+//!
 //! # Not done here
 //!
-//! - **Served nowhere.** Like `crate::admin_http`'s router, nothing starts
-//!   it: `main` neither names this module nor has a socket path setting,
-//!   and [`crate::app`] knows nothing of it. A source check
-//!   (`service/tests/local_transport_private.rs`) keeps it so. The
-//!   subcommand or startup path that binds it is a later slice.
+//! - **No other setting.** The server serves the default [`Settings`] for
+//!   the process's effective UID; only the path is configurable.
 //! - **No client.** The workstation side, which checks and signs `M` with
 //!   the offline recovery key, is the operator crate (`skyoauth-operator`,
 //!   slice S9, T13.10); it must not depend on this crate (tasks section 13,
@@ -532,7 +549,13 @@ mod ops;
 mod socket;
 mod wire;
 
-use std::{fmt, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsStr,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     net::UnixListener,
@@ -620,6 +643,81 @@ pub const MAX_CONNECTIONS: usize = 1024;
 /// bytes on Linux, 103 on the BSDs and macOS). A longer one is
 /// [`BindError::PathTooLong`].
 pub const MAX_SOCKET_PATH_BYTES: usize = socket::SUN_PATH_BYTES - 1;
+
+/// The variable that names the socket's path for the server: an absolute
+/// native path, which need not be Unicode; unset or empty is
+/// [`DEFAULT_SOCKET_PATH`] ([`socket_path_setting`]).
+pub const SOCKET_PATH_VAR: &str = "SKYOAUTH_LOCAL_SOCKET";
+
+/// The socket's path when [`SOCKET_PATH_VAR`] is unset or empty. The
+/// deployment creates its directory, `/run/skyoauth`, owned by the service
+/// UID with mode 0700 (0755 accepted), at every boot (`/run` is emptied
+/// then); the service creates no directory.
+pub const DEFAULT_SOCKET_PATH: &str = "/run/skyoauth/local.sock";
+
+/// A value of [`SOCKET_PATH_VAR`] that [`socket_path_setting`] refuses by
+/// its form. Its text names the variable, never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketPathError {
+    /// Not an absolute path: the operator's client must give the same path
+    /// from another working directory.
+    Relative,
+    /// It ends in `/` or `/.`, or has no file name: it names a directory,
+    /// not the socket ([`BindError::InvalidPath`]).
+    Directory,
+    /// Over [`MAX_SOCKET_PATH_BYTES`] bytes ([`BindError::PathTooLong`]).
+    TooLong,
+}
+
+impl fmt::Display for SocketPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Relative => write!(f, "{SOCKET_PATH_VAR} must be an absolute path"),
+            Self::Directory => write!(
+                f,
+                "{SOCKET_PATH_VAR} names a directory (it ends in a slash, or in a slash and a \
+                 dot): it must name the socket"
+            ),
+            Self::TooLong => write!(
+                f,
+                "{SOCKET_PATH_VAR} is longer than {MAX_SOCKET_PATH_BYTES} bytes, too long for a \
+                 Unix socket address"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SocketPathError {}
+
+/// The socket's path from `value`, the value of [`SOCKET_PATH_VAR`] (`None`
+/// when unset): [`DEFAULT_SOCKET_PATH`] when unset or empty, else the value
+/// as a native path, checked by its form only, as the bind's first step
+/// checks it again (see "The socket file", step 1); the file system is not
+/// read.
+///
+/// # Errors
+///
+/// [`SocketPathError`] for a relative path, one that names a directory, and
+/// one over [`MAX_SOCKET_PATH_BYTES`] bytes.
+pub fn socket_path_setting(value: Option<&OsStr>) -> Result<PathBuf, SocketPathError> {
+    let value = match value {
+        None => return Ok(PathBuf::from(DEFAULT_SOCKET_PATH)),
+        Some(value) if value.is_empty() => return Ok(PathBuf::from(DEFAULT_SOCKET_PATH)),
+        Some(value) => value,
+    };
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Err(SocketPathError::Relative);
+    }
+    let bytes = value.as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || path.file_name().is_none() {
+        return Err(SocketPathError::Directory);
+    }
+    if bytes.len() > MAX_SOCKET_PATH_BYTES {
+        return Err(SocketPathError::TooLong);
+    }
+    Ok(path.to_path_buf())
+}
 
 /// How long [`LocalListener::serve`] waits for the open connections once
 /// its shutdown future resolves; past it the remaining connections are cut
@@ -982,6 +1080,77 @@ mod tests {
             InvalidSettings::TransactionTimeout.to_string(),
             "the local transport's transaction_timeout must be at least its statement_timeout \
              and at most 2147483647 milliseconds"
+        );
+    }
+
+    /// `SKYOAUTH_LOCAL_SOCKET` unset or empty is `/run/skyoauth/local.sock`;
+    /// an absolute value is taken as it is, Unicode or not, up to the
+    /// socket address's limit.
+    #[test]
+    fn the_socket_path_setting_defaults_and_takes_an_absolute_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        assert_eq!(SOCKET_PATH_VAR, "SKYOAUTH_LOCAL_SOCKET");
+        assert_eq!(DEFAULT_SOCKET_PATH, "/run/skyoauth/local.sock");
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                socket_path_setting(unset),
+                Ok(PathBuf::from("/run/skyoauth/local.sock"))
+            );
+        }
+        let mut longest = b"/".to_vec();
+        longest.resize(MAX_SOCKET_PATH_BYTES, b'x');
+        for value in [
+            OsStr::new("/run/skyoauth/local.sock"),
+            OsStr::new("/local.sock"),
+            OsStr::new("/run/user/1000/skyoauth/../skyoauth.sock"),
+            OsStr::from_bytes(b"/run/sky\xffoauth/local.sock"),
+            OsStr::from_bytes(&longest),
+        ] {
+            assert_eq!(socket_path_setting(Some(value)), Ok(PathBuf::from(value)));
+        }
+    }
+
+    /// A relative value, one that names a directory and one over the limit
+    /// are refused, with a text that names the variable and not the value.
+    #[test]
+    fn the_socket_path_setting_refuses_a_value_by_its_form() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut long = b"/".to_vec();
+        long.resize(MAX_SOCKET_PATH_BYTES + 1, b'x');
+        for (value, refusal) in [
+            (OsStr::new("local.sock"), SocketPathError::Relative),
+            (OsStr::new("./local.sock"), SocketPathError::Relative),
+            (
+                OsStr::new("run/skyoauth/local.sock"),
+                SocketPathError::Relative,
+            ),
+            (
+                OsStr::from_bytes(b"sky\xffoauth.sock"),
+                SocketPathError::Relative,
+            ),
+            (OsStr::new("/"), SocketPathError::Directory),
+            (OsStr::new("/run/skyoauth/"), SocketPathError::Directory),
+            (OsStr::new("/run/skyoauth/."), SocketPathError::Directory),
+            (OsStr::new("/run/skyoauth/.."), SocketPathError::Directory),
+            (OsStr::from_bytes(&long), SocketPathError::TooLong),
+        ] {
+            assert_eq!(socket_path_setting(Some(value)), Err(refusal), "{value:?}");
+        }
+        assert_eq!(
+            SocketPathError::Relative.to_string(),
+            "SKYOAUTH_LOCAL_SOCKET must be an absolute path"
+        );
+        assert_eq!(
+            SocketPathError::Directory.to_string(),
+            "SKYOAUTH_LOCAL_SOCKET names a directory (it ends in a slash, or in a slash and a \
+             dot): it must name the socket"
+        );
+        assert_eq!(
+            SocketPathError::TooLong.to_string(),
+            format!(
+                "SKYOAUTH_LOCAL_SOCKET is longer than {MAX_SOCKET_PATH_BYTES} bytes, too long \
+                 for a Unix socket address"
+            )
         );
     }
 

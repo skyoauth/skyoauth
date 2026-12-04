@@ -21,8 +21,16 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --exclude skyoauth-scenarios --all-features
 cargo coverage
 SKYOAUTH_DATABASE_URL=postgres://login:password@host:5432/skyoauth \
+SKYOAUTH_LOCAL_SOCKET="$XDG_RUNTIME_DIR/skyoauth.sock" \
   cargo run -p skyoauth-service   # listens on $SKYOAUTH_ADDR (default 127.0.0.1:8080)
 ```
+
+The server also serves the deployment-local socket of the operator's
+online commands (`bootstrap`, `status`, `issue-challenge`, `preview` and
+`restore`), at `SKYOAUTH_LOCAL_SOCKET` (default
+`/run/skyoauth/local.sock`, a directory that rarely exists on a
+workstation, so a development run names one of its own, such as
+`$XDG_RUNTIME_DIR`, mode 0700); it refuses to start when it cannot bind it.
 
 `cargo coverage` is an alias (in `.cargo/config.toml`) for `cargo llvm-cov`
 that fails if line coverage is below 85%. It needs `cargo install
@@ -73,6 +81,7 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
 | `SKYOAUTH_DATABASE_RUNTIME_ROLE`         | The runtime group role, read by `migrate` only; required, with no default, whenever `SKYOAUTH_DATABASE_MIGRATE_URL` is set                                         |
 | `SKYOAUTH_DATABASE_MAX_CONNECTIONS`      | Pool size, 1 to 100, default 10                                                                                                                                    |
 | `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` | Connection wait, 1 to 300 seconds, default 10                                                                                                                      |
+| `SKYOAUTH_LOCAL_SOCKET`                  | The deployment-local socket's path, read by the server only: absolute, naming the socket (not a directory), at most 107 bytes; unset or empty is `/run/skyoauth/local.sock` |
 
 - PostgreSQL 15 or later is required.
 - The database must use the `UTF8` encoding, and the migration role must own
@@ -137,7 +146,8 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   probes). Either refusal, or a missing or invalid
   `SKYOAUTH_DATABASE_URL`, logs an error that names the variable, the step
   to run or the privilege or role to remove, and exits 1 without
-  listening; the role check's warnings are logged as WARN lines. The
+  listening or binding the deployment-local socket; the role check's
+  warnings are logged as WARN lines. The
   checks run in one transaction, so a pooler in transaction mode keeps
   them on one server connection, and must finish within
   `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` (a check that waits on a lock,
@@ -162,6 +172,26 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   later is caught only by what a new connection compares. So the server
   starts only on a migrated schema, as a login of the runtime role, never
   as the migrate role, a table owner or a superuser.
+- `SKYOAUTH_LOCAL_SOCKET` is read before the server connects: a value that
+  is not absolute, names a directory or is longer than 107 bytes is
+  refused there, exit 1. After the start checks pass, the server logs the
+  path (INFO) and binds the socket, before the HTTP listener; it refuses
+  to start, exit 1, when the socket's directory is missing, is a symbolic
+  link, is owned by a user other than the service's and root, or is
+  writable by its group or others (sticky or not, as the operator's client
+  refuses it: give the socket a directory of its own, owned by the
+  service's user or root, mode 0755 or narrower); when a directory above
+  it is writable by its group or others without the sticky bit, or is
+  owned by a user other than root and the service's; when the path holds
+  anything but a socket of the service's user (a file, a directory, a
+  symbolic link, another user's socket, each left in place), or the lock
+  path beside it anything but its lock file; or when another process
+  holds or listens on the socket. A socket left by a server that stopped
+  uncleanly is replaced. The lock file beside it (`local.sock.lock`) is
+  kept. When the HTTP listener cannot bind, the socket is removed before
+  the server exits. At a SIGTERM or Ctrl-C the socket is removed and its
+  open requests are given up to 10 seconds to finish before the pool
+  closes; a stop while the socket is being bound exits 0 without serving.
 - Runners serialize on a session-level advisory lock, so `migrate` needs a
   direct connection, not a transaction-pooling proxy such as PgBouncer in
   transaction mode. Waiting for the lock has no timeout yet (follow-up).
@@ -263,9 +293,9 @@ tests that need a superuser themselves (the last row):
 | Test role privilege                                         | Needed by                                       |
 | ----------------------------------------------------------- | ----------------------------------------------- |
 | `CREATEDB`                                                  | every database test                             |
-| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
+| `CREATEROLE`                                                | the tests that create roles: in `service/tests`, the search-path tests, `runtime_privileges.rs` (login roles, and also `NOLOGIN` roles and a `CREATEROLE` role) and every test that runs as the runtime role (`TestDb::runtime_role`, `runtime_login` and `runtime_pool`), `policy_mirror.rs` among them, and `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs`, which start the server as a `runtime_login`; in the `pg` scenarios, A24 (`a24_neg_store_failure_never_consumes`), A25 (`a25_neg_store_failure_is_not_a_miss`) and the harness's teardown and runtime role tests. The runtime role is one per test database, `<database>_runtime`, `NOLOGIN`, with the grants file applied to it in that database only and dropped with it; the runtime pool's login inherits it |
 | `GRANT SET ON PARAMETER session_replication_role TO <role>` | the replica-role tests in `service/tests` (`migrations.rs` and the `schema_*.rs` files), which `SET session_replication_role` and fail with SQLSTATE 42501 without it, and `the_role_check_refuses_a_stored_replica_session_replication_role`, `a_role_wide_stored_replica_setting_is_refused_whatever_its_case` and `a_stored_replica_setting_for_every_role_in_the_database_is_refused` in `service/tests/start_checks.rs`, which store the setting with `ALTER ROLE … SET`, `ALTER ROLE ALL IN DATABASE … SET` and `ALTER DATABASE … SET`, and `the_runtime_pool_refuses_a_connection_with_a_replica_replication_role`, `the_start_checks_refuse_a_session_with_a_replica_replication_role` and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `service/tests/serve_start.rs`, which store it with `ALTER ROLE … SET`; the `pg` scenarios do not need it |
-| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
+| `GRANT pg_signal_backend TO <role>`                         | the `pg` scenarios: each drops its database with `DROP DATABASE … WITH (FORCE)`, which may terminate only backends of roles whose privileges the role has, unless it is in `pg_signal_backend`; a backend of another role still connected (an autovacuum worker, or a session of a test's login role) otherwise makes the drop fail with SQLSTATE 42501, which the harness retries for 5 seconds before it fails the test. In `service/tests`, the tests that hold a pool of a login role they create, the runtime-role tests (`TestDb::runtime_pool`), some of `runtime_privileges.rs` and `start_checks.rs`, and the tests of `serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`, `serve_local_socket.rs` and `shutdown.rs` whose server, a subprocess, holds a pool of one among them: one that fails can leave that role's sessions open, and a role that is not a superuser then cannot drop the database without `pg_signal_backend`, so the database is left behind; and `the_start_checks_refuse_a_pinned_replica_session_on_an_origin_connection` in `serve_start.rs`, which terminates its login's session with `pg_terminate_backend` and fails without it |
 | superuser                                                   | seven tests: `the_runtime_role_check_refuses_members_of_a_superuser_role` in `service/tests/runtime_privileges.rs`, which creates a `SUPERUSER` role, and six in `service/tests/start_checks.rs`: `the_grants_step_refuses_members_of_the_server_file_and_program_roles` (grants `pg_execute_server_program` and `pg_write_server_files`), `the_role_check_refuses_a_role_that_may_set_session_replication_role` and `the_probe_refusal_names_the_login_and_the_role_it_ran_as` (grant `SET` on the parameter to another role), `the_role_check_refuses_a_superuser_and_a_member_of_one` (creates a `SUPERUSER` role), `a_stored_replica_setting_for_every_role_everywhere_is_refused_by_name` (stores `ALTER ROLE ALL SET session_replication_role`, for every database, in a transaction it never commits) and `the_role_check_refuses_a_member_of_pg_maintain_from_postgresql_17_on` (grants `pg_maintain`; on PostgreSQL 16 or earlier it returns before it asks, so there only six need one); as a role that is not a superuser each prints a notice and passes (nextest and libtest capture a passing test's output, so the notice shows only with nextest's `--no-capture` or `--success-output`, or libtest's `--nocapture` or `--show-output`), or fails when `SKYOAUTH_IT_REQUIRE_SUPERUSER` is set to a non-empty value, as CI sets it |
 
 ### Instance security policy at start
@@ -536,7 +566,8 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   `SKYOAUTH_IT_DATABASE_URL`. They are `#[ignore]`d, so jobs without a
   database report them as ignored. The server runs its start checks on a
   database before it binds, so every test that starts it serving
-  (`serve_start.rs`, `serve_audit_sink.rs`, `shutdown.rs`) is one of them: the aarch64 job and
+  (`serve_start.rs`, `serve_audit_sink.rs`, `serve_policy_mirror.rs`,
+  `serve_local_socket.rs`, `shutdown.rs`) is one of them: the aarch64 job and
   local runs without a database no longer start the server serving; they
   run only the server tests that need no database, which end in a refusal.
 - TypeScript: formatting, lint, type check, tests and build on Node 22 and 24;

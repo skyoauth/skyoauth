@@ -1,11 +1,13 @@
 # Proposal: serving the deployment-local socket (the binding slice)
 
-Status: Proposal, reviewed by the lead on 2026-12-03: Q1 to Q7 are decided
-(see [Questions](#questions)) and the rulings of that review are applied
-here; pod access stays the user's open question. This PR changes no code
-and no contract: the contract text the slices need is proposed below, for
-their PRs, which may edit `docs/contracts/` on the lead's recommendation
-(Q7). It is "the binding slice" that the
+Status: Slice 0 (#266) is merged and Slice 1 (#268) is in review, as of
+2026-12-03; slices 1-root, 2 and 3 are open. Proposal, reviewed by the
+lead on 2026-12-03: Q1 to Q7 are decided (see [Questions](#questions))
+and the rulings of that review are applied here; pod access stays the
+user's open question. This PR changes no code and no contract: the
+contract text the slices need is proposed below, for their PRs, which
+may edit `docs/contracts/` on the lead's recommendation (Q7). It is
+"the binding slice" that the
 [online operator commands](operator-cli-online.md) leave out ("Not in D2",
 :364-365: "The binding subcommand and any service-side change: the
 service's socket path setting and its startup or subcommand path") and
@@ -539,7 +541,7 @@ operator together, never one without the other, ahead of slice 1.
 ### Service
 
 - `READ_STATUS` (`recovery.rs`:700-737) also reads the policy row's
-  `instance_id`, in the same one statement and snapshot, with no lock (a
+  `instance_id`, in the same one statement and snapshot, with no lock (an
   uncorrelated scalar subselect `(SELECT p.instance_id FROM
   instance_security_policy p)`: one row at most,
   `instance_security_policy_single_row`, `0002_foundation.sql`:156; a
