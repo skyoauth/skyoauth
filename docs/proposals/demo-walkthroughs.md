@@ -41,7 +41,7 @@ tour of the same behaviour for a person who will not read the tests.
 - **Is:** a scripted, deterministic run against the service code and a private
   PostgreSQL, whose commands (or captioned
   library calls, where no command exists yet or a journey does not run the
-  command yet; §4, open question 6), redacted outputs and captions are played back as a video.
+  command yet; §4 and open question 6 (Decisions requested)), redacted outputs and captions are played back as a video.
 - **Is not:** evidence. A conformance scenario (`tests/conformance/scenarios.toml`)
   is the only thing that gates a release; a demo that passes proves nothing the
   scenarios do not. A demo script that diverges from its scenarios is a bug in
@@ -65,7 +65,7 @@ scenarios' bare registry writers, the admin read router with an
 already-verified peer, the local transport codec), with captioned library
 calls instead of commands, because the surface that would serve it is not
 built or, where it is built, because the journey does not run the command yet
-(§4, open question 6).
+(§4 and open question 6 (Decisions requested)).
 
 ### M1a: workload authority, the operator and recovery
 
