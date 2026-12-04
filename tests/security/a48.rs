@@ -24,7 +24,9 @@
 //!
 //! The fixture is local ([`fixture`]): an instance bootstrapped through
 //! [`bootstrap_instance`] (its operator `adm_first`, instance
-//! `security_admin`, key [`FIRST`]), the tenant `ten_a`, and operators made
+//! `security_admin`, key [`FIRST`]), after a start of the server for the
+//! tests that need `single_actor_mode` ([`Policy`]), the tenant `ten_a`,
+//! and operators made
 //! with the registry's operator writers, each enabled with one credential:
 //! the requester `adm_req` (instance `security_admin`; keys [`REQ`] and
 //! [`REQ_B`], two credentials of one operator), the approvers `adm_sec`
@@ -36,15 +38,38 @@
 //! helper commits whatever the call returned, so a refusal also shows that
 //! the call's savepoint left nothing behind.
 //!
-//! Two pieces of SQL are their own, both documented where they are:
-//! [`seed_policy`], the one write, stands in for the startup mirror of
-//! deployment configuration (IR-053), which does not exist (an inferred
-//! pick, the layout's §1.3 "Deployment-configuration stand-ins":
-//! deployment-configuration state that IR-053 forbids writing online may
-//! be SQL-seeded by a scenario until the IR-053 mirror exists, and this
-//! stand-in is listed as such); and
-//! [`events`] and [`operation_ids`], read-only, since the registry lists
-//! neither audit events nor operations.
+//! `single_actor_mode` and the audit sink come from deployment
+//! configuration, which only the server's start writes into the policy
+//! row (IR-053; S8). These tests run that write itself: a start
+//! ([`start`]) is [`mirror::sync`], the startup mirror the server's
+//! `serve()` runs before it serves (`service/src/main.rs`;
+//! `docs/proposals/mirror-revision-rule.md`, "S8 implemented"), with a
+//! configuration ([`Deployment`]), on a fresh pool of the test database's
+//! runtime login (`TestDb::runtime_pool`, the server's role), closed after
+//! it as a stop would close it. The fixture's start comes before
+//! bootstrap: the mirror inserts the row with an `instance_id` of its own
+//! and its `instance_security_policy.create` event, and bootstrap adopts
+//! the row unchanged with that `instance_id` (`registry::bootstrap`,
+//! "Adopting a policy row"); a later [`start`] is a restart. The SQL
+//! stand-in `seed_policy`, which wrote the row before bootstrap while the
+//! mirror did not exist (layout §1.3, "Deployment-configuration
+//! stand-ins"), is gone, with no SQL-seeded variant left: no test here
+//! needs a state of the row the mirror cannot produce. What it wrote and
+//! the mirror does not, no test needs: the `audit_sink_validated_at` time
+//! (the mirror writes a new digest with no validation time, O4, and the
+//! sink's background validation writes the time later; nothing in the
+//! toggle or the approval reads it, and the single-actor positive now
+//! checks that it is `NULL`) and the fixed [`INSTANCE_ID`] (the tests of a
+//! mirrored row read the row's own `instance_id`). The tests that start
+//! from [`Policy::Bootstrapped`] run no start: bootstrap inserts the row
+//! itself, as it still does on a database with none. A start with
+//! `single_actor_mode` off and no sink would write the same columns; what
+//! it adds, its generated `instance_id` and its `create` event before the
+//! bootstrap event, those tests do not need.
+//!
+//! The SQL of the module is read-only, documented where it is:
+//! [`events`], [`startup_events`] and [`operation_ids`], since the
+//! registry lists neither audit events nor operations.
 //!
 //! - **Positive, a distinct approver.** With `single_actor_mode` off (as
 //!   bootstrap leaves it), a `security_admin`'s request to turn
@@ -61,13 +86,34 @@
 //!   bootstrap's operator. `single_actor_mode` and the audit sink fields
 //!   stay as they were (`a48_pos_a_distinct_security_admin_approval_applies_the_toggle`).
 //! - **Positive, single actor.** With `single_actor_mode` on in the policy
-//!   row before bootstrap ([`seed_policy`]), one `security_admin` turns the
+//!   row a start mirrored before bootstrap (a configured sink: its digest,
+//!   no validation time yet), one `security_admin` turns the
 //!   flag on and then off, each applied at once with an
 //!   `instance_security_policy.update` event of outcome
 //!   `success_single_actor` and no operation; `single_actor_mode` and the
-//!   audit sink fields stay as seeded; an operator without instance
+//!   audit sink fields stay as mirrored; an operator without instance
 //!   `security_admin` is still refused and writes nothing
 //!   (`a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once`).
+//! - **Positive, the startup mirror sets the mode.** The start before
+//!   bootstrap inserts the row with the configured `single_actor_mode` and
+//!   sink digest, no validation time, the flag off and revision 1, with
+//!   one `instance_security_policy.create` event by the system actor before
+//!   the bootstrap event, and bootstrap adopts it unchanged; one
+//!   `security_admin`'s toggle then applies at once (`success_single_actor`,
+//!   no operation). After a restart whose configuration turns the mode
+//!   off (an `instance_security_policy.mirror` event, the revision kept),
+//!   the same `security_admin`'s toggle goes pending, its self-approval is
+//!   refused, and a distinct `security_admin` applies it
+//!   (`a48_pos_the_startup_mirror_sets_single_actor_mode_and_one_admin_toggles_at_once`).
+//! - **Positive, a pending toggle across restarts.** A toggle requested at
+//!   revision N = 2 and prepared by a distinct `security_admin` stays
+//!   pending across three restarts, one that changes `single_actor_mode`
+//!   (on), one the sink's digest, one both (the mode off, no sink): each
+//!   keeps the row at N and the flag, writes only the mirrored columns and
+//!   its system events at N, and leaves the operation `pending`; the
+//!   preparation made before them then applies it, the row moves to N + 1
+//!   with the mirrored columns as the last start left them
+//!   (`a48_pos_a_pending_toggle_survives_a_mirror_resync`).
 //! - **Negative, no distinct approver.** A pending toggle that nobody else
 //!   approves never applies: the policy row and the operation stay as the
 //!   request left them through its 24-hour expiry (`PENDING_OPERATION_TTL`;
@@ -119,8 +165,22 @@
 //!   state (`SelfApproval`, not `Consumed` or `Expired`), then consumed or
 //!   expired; a reject and a cancel authorize their actor before the
 //!   lookup too (`a48_neg_refusals_come_in_the_flows_order`).
+//! - **Negative, a mirror write is no operator write.** A restart that
+//!   changes every mirrored column (the mode on, another sink) keeps the
+//!   revision, the flag and the `instance_id`, changes only
+//!   `single_actor_mode` and the sink's digest, consumes and writes no
+//!   operation, and appends only the system actor's
+//!   `instance_security_policy.change_sink` and `.mirror` events at the
+//!   kept revision; a restart with the same configuration writes nothing.
+//!   The two toggles requested before it stay pending: the mode turned on
+//!   applies neither, and the requester's self-approval is still refused.
+//!   An operator toggle, approved by a distinct `security_admin`, still
+//!   bumps the revision; a restart after it keeps the bumped revision; and
+//!   the other toggle, requested at the old revision, is `StaleRevision`
+//!   at its approval and writes nothing
+//!   (`a48_neg_a_mirror_write_never_bumps_the_revision_or_takes_a_security_admin_s_place`).
 //! - **Negative, single actor needs `security_admin`.** With
-//!   `single_actor_mode` on ([`seed_policy`]) and the toggle turned on at
+//!   `single_actor_mode` on (mirrored at the start) and the toggle turned on at
 //!   once, a gated write by a `trust_admin` of `ten_a` without instance
 //!   `security_admin` (a keyset version create, through
 //!   `skyoauth_service::trust::submit_create_version`) is not applied
@@ -203,23 +263,38 @@
 //!   `success_single_actor`), and the event times at the approve's clock
 //!   sample (D28): both positives,
 //!   `a48_neg_a_cancelled_or_rejected_toggle_never_applies` and
-//!   `a48_neg_single_actor_mode_does_not_let_a_trust_admin_write_alone`.
+//!   `a48_neg_single_actor_mode_does_not_let_a_trust_admin_write_alone`;
+//! - the startup mirror's picks (`docs/proposals/mirror-revision-rule.md`,
+//!   sections 3, 4 and 6, O3 and O4, "S8 implemented"): its event actions
+//!   (`instance_security_policy.create`, `.change_sink` and `.mirror`),
+//!   their system actor, outcome `success` and revisions (none and 1 for
+//!   the insert, the row's kept revision as both otherwise), `change_sink`
+//!   before `mirror`, the revision a mirror write keeps, and a new digest
+//!   with no validation time:
+//!   `a48_pos_the_startup_mirror_sets_single_actor_mode_and_one_admin_toggles_at_once`,
+//!   `a48_pos_a_pending_toggle_survives_a_mirror_resync`,
+//!   `a48_neg_a_mirror_write_never_bumps_the_revision_or_takes_a_security_admin_s_place`
+//!   and, for the validation time,
+//!   `a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once`.
 //!
 //! # Not expressible through the library, so not tested
 //!
 //! - **An online write to `single_actor_mode` or the audit sink fields.**
-//!   No public path writes them: there is no endpoint, the registry's one
-//!   writer of the policy row (`set_widening_second_approver`) is
-//!   crate-private, and the toggle writes only `widening_second_approver`
-//!   and the revision. The positives check that the toggle, applied at
-//!   once or approved, leaves `single_actor_mode` and the sink fields as
-//!   they were; the refusal of an online write to them needs the operator
-//!   endpoint and is pending (IR-053; T13.3, T13.8).
-//! - **`single_actor_mode` from deployment configuration.** The startup
-//!   mirror of IR-053 does not exist (bootstrap inserts the row with both
-//!   flags off), so [`seed_policy`] writes the row as that mirror would,
-//!   before bootstrap, which adopts it. The configuration, its startup
-//!   audit event and a restart are pending.
+//!   No online path writes them: there is no endpoint, the toggle's writer
+//!   of the policy row (`set_widening_second_approver`) is crate-private
+//!   and writes only `widening_second_approver` and the revision, and the
+//!   one writer of the mirrored columns is the startup mirror, which runs
+//!   at the server's start, before it serves. The positives check that the
+//!   toggle, applied at once or approved, leaves `single_actor_mode` and
+//!   the sink fields as they were; the refusal of an online write to them
+//!   needs the operator endpoint and is pending (IR-053; T13.3, T13.8).
+//! - **`single_actor_mode` from the deployment's variables.** A start here
+//!   is the library's [`mirror::sync`] given a [`Deployment`]: the
+//!   variable `SKYOAUTH_SINGLE_ACTOR_MODE`, the sink's variables, the
+//!   server binary's start and the sink's background validation (which
+//!   writes `audit_sink_validated_at`) are not driven here. They have
+//!   service tests only (`service/tests/serve_policy_mirror.rs`,
+//!   `serve_audit_sink.rs` and `policy_mirror.rs`).
 //!
 //! **Missing, so not a claim.** A48 M1a needs its row end to end on the
 //! workload chain: the full chain from an empty installation through the
@@ -245,13 +320,18 @@
 //! scenario and count for nothing (layout §1). This module is the
 //! scenario slice of A48's row: observable results only (the policy row,
 //! the operation's outcome and the audit events), with the operators and
-//! the toggle the row names.
+//! the toggle the row names. The mirror's own tests are the service tests
+//! of `service/tests/policy_mirror.rs` (S8): the new tests here repeat
+//! three of their cases (a pending toggle across a re-sync, the mode a
+//! toggle runs in after a restart, an operator toggle that still bumps)
+//! on A48's fixture and operators, through the toggle's full flow.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
+    ids::{IdGenerator, IdKind, test_support::SequentialIds},
     jwk::DEFAULT_ALLOWED_ALGORITHMS,
     operation::{
         Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, Gated,
@@ -266,12 +346,15 @@ use skyoauth_service::{
             BootstrapRequest, ChainVerdict, InstanceSecurityPolicy, NewAdminCredential,
             NewAdminIdentity, NewAdminRoleBinding, NewTenant, NewTrustKeyset, RegistryError,
             Status, TrustKeysetVersion, bootstrap_instance, lock_administrative_operation,
+            mirror::{self, Deployment, MirrorOutcome, MirroredSink},
         },
     },
     trust::{KeysetWriteError, NewKeysetVersion, submit_create_version, validate_upload},
 };
 
-/// The instance ID of every fixture: a lowercase UUIDv7 (IR-057).
+/// The instance ID of a fixture bootstrapped with no start before it
+/// ([`Policy::Bootstrapped`]): a lowercase UUIDv7 (IR-057). A mirrored row
+/// has the mirror's own.
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 
 /// The bootstrap event, which [`events`] leaves out.
@@ -314,34 +397,71 @@ impl Clock for FixedClock {
 /// The policy row the fixture starts from.
 #[derive(Clone, Copy)]
 enum Policy {
-    /// The row bootstrap inserts: both flags off, no audit sink.
+    /// No start before bootstrap: the row bootstrap inserts, both flags
+    /// off, no audit sink, with [`INSTANCE_ID`].
     Bootstrapped,
-    /// The row [`seed_policy`] writes before bootstrap, which adopts it.
-    Seeded { single_actor_mode: bool },
+    /// The row a start with `single_actor_mode` as given and the sink
+    /// [`SINK`] mirrors before bootstrap ([`start`], the event IDs of seed
+    /// 1, at [`at`]`(0)`): the configured values, no validation time, the
+    /// flag off, revision 1 and an `instance_id` of the mirror's; bootstrap
+    /// adopts it with that `instance_id`.
+    Mirrored { single_actor_mode: bool },
 }
 
-/// The policy row as the startup mirror of deployment configuration
-/// (IR-053) would write it before bootstrap: `single_actor_mode` as given,
-/// a configured and validated audit sink, revision 1. That mirror does not
-/// exist and no public API writes the row, so this is the one SQL write of
-/// the module; bootstrap then adopts the row unchanged (the lead's ruling
-/// of 2026-11-21, `registry::bootstrap`, "Adopting a policy row"). Inferred
-/// pick (layout §1.3, "Deployment-configuration stand-ins"):
-/// deployment-configuration state that IR-053 forbids writing online may
-/// be SQL-seeded by a scenario until the IR-053 mirror exists; this is
-/// that stand-in, and the layout lists it.
-async fn seed_policy(pool: &PgPool, single_actor_mode: bool) {
-    sqlx::query(
-        "INSERT INTO instance_security_policy \
-         (instance_id, single_actor_mode, audit_sink_config_digest, audit_sink_validated_at) \
-         VALUES ($1, $2, decode(repeat('5a', 32), 'hex'), \
-                 timestamptz '2026-11-01 00:00:00+00')",
+/// The configuration digests of two audit sinks a start may mirror
+/// (`SinkConfig::digest`; any 32 bytes do, since nothing here validates
+/// a sink).
+const SINK: [u8; 32] = [0x5a; 32];
+const SINK_2: [u8; 32] = [0xa5; 32];
+
+/// The bound of a start's mirror transaction (`lock_timeout` and
+/// `statement_timeout`; the server passes its acquire timeout). Nothing
+/// here waits for it: no other transaction holds the row at a start.
+const BOUND: Duration = Duration::from_secs(30);
+
+/// A start of the server whose deployment configures `single_actor_mode`
+/// and the sink whose digest is `sink` (`None`: no sink), at `now`: the
+/// startup mirror, [`mirror::sync`], as `serve()` calls it, on a pool of a
+/// fresh login of the test database's runtime role (the server's role),
+/// closed after it, with the audit event IDs of [`SequentialIds`] of
+/// `seed` ([`mirror_event_id`]). One seed per start of a test, so no two
+/// starts give the same ID.
+async fn start(
+    db: &mut TestDb,
+    single_actor_mode: bool,
+    sink: Option<[u8; 32]>,
+    seed: u64,
+    now: SystemTime,
+) -> MirrorOutcome {
+    let deployment = Deployment {
+        single_actor_mode,
+        sink: match sink {
+            None => MirroredSink::Absent,
+            Some(digest) => MirroredSink::Configured { digest },
+        },
+    };
+    let (_, runtime) = db.runtime_pool(1).await;
+    let outcome = mirror::sync(
+        &runtime,
+        &deployment,
+        &SequentialIds::with_seed(seed),
+        now,
+        BOUND,
     )
-    .bind(INSTANCE_ID)
-    .bind(single_actor_mode)
-    .execute(pool)
     .await
-    .expect("the seeded policy row");
+    .expect("the startup mirror");
+    runtime.close().await;
+    outcome
+}
+
+/// The `n`th audit event ID (from 1) of the start with `seed`.
+fn mirror_event_id(seed: u64, n: usize) -> String {
+    let ids = SequentialIds::with_seed(seed);
+    let mut id = String::new();
+    for _ in 0..n {
+        id = ids.new_id(IdKind::AuditEvent).unwrap();
+    }
+    id
 }
 
 /// One enabled operator `admin` with the credential `crd_<admin>` (`key`)
@@ -397,16 +517,21 @@ async fn credential(pool: &PgPool, id: &str, admin: &str, key: &str) {
 /// A fresh database with the instance bootstrapped from `policy`, the
 /// tenant `ten_a` and the operators of the module docs.
 async fn fixture(policy: Policy) -> (TestDb, PgPool) {
-    let db = TestDb::create().await;
+    let mut db = TestDb::create().await;
     let pool = db.pool().await;
-    if let Policy::Seeded { single_actor_mode } = policy {
-        seed_policy(&pool, single_actor_mode).await;
-    }
+    let instance_id = match policy {
+        Policy::Bootstrapped => INSTANCE_ID.to_owned(),
+        Policy::Mirrored { single_actor_mode } => {
+            let outcome = start(&mut db, single_actor_mode, Some(SINK), 1, at(0)).await;
+            assert!(outcome.created, "{outcome:?}");
+            outcome.instance_id
+        }
+    };
     let mut transaction = pool.begin().await.unwrap();
     bootstrap_instance(
         &mut transaction,
         &BootstrapRequest {
-            instance_id: INSTANCE_ID,
+            instance_id: &instance_id,
             admin_id: "adm_first",
             credential_id: "crd_first",
             public_identity: FIRST,
@@ -732,13 +857,55 @@ fn created(op: &str, micros: u64) -> Event {
     )
 }
 
-/// The events after the bootstrap event, in chain order. Read-only SQL:
-/// the registry reads no audit event back.
+/// A startup mirror's event of `action` on the policy row `instance_id`
+/// (section 6 of the mirror proposal): `id` ([`mirror_event_id`]), the
+/// system actor, `previous_revision` and `new_revision` (the row's kept
+/// revision as both, O3; none and 1 for the insert), outcome `success`.
+fn mirrored(
+    id: String,
+    action: &str,
+    instance_id: &str,
+    previous_revision: Option<i64>,
+    new_revision: i64,
+    micros: u64,
+) -> Event {
+    (
+        id,
+        AuditActor::System.canonical_json(),
+        action.into(),
+        instance_id.into(),
+        previous_revision,
+        Some(new_revision),
+        "success".into(),
+        i64::try_from(micros).unwrap(),
+    )
+}
+
+/// The events after the bootstrap event, in chain order: neither the
+/// bootstrap event nor a start's events before it ([`startup_events`]).
+/// Read-only SQL: the registry reads no audit event back.
 async fn events(pool: &PgPool) -> Vec<Event> {
     sqlx::query_as(
         "SELECT id, actor, action, object_id, previous_revision, new_revision, outcome, \
          (extract(epoch FROM timestamp) * 1000000)::bigint - $2 \
-         FROM audit_event WHERE id <> $1 ORDER BY sequence",
+         FROM audit_event \
+         WHERE sequence > (SELECT sequence FROM audit_event WHERE id = $1) ORDER BY sequence",
+    )
+    .bind(BOOTSTRAP_EVENT)
+    .bind(i64::try_from(T0).unwrap())
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The events before the bootstrap event, in chain order: those of the
+/// fixture's start. Read-only SQL, as [`events`].
+async fn startup_events(pool: &PgPool) -> Vec<Event> {
+    sqlx::query_as(
+        "SELECT id, actor, action, object_id, previous_revision, new_revision, outcome, \
+         (extract(epoch FROM timestamp) * 1000000)::bigint - $2 \
+         FROM audit_event \
+         WHERE sequence < (SELECT sequence FROM audit_event WHERE id = $1) ORDER BY sequence",
     )
     .bind(BOOTSTRAP_EVENT)
     .bind(i64::try_from(T0).unwrap())
@@ -919,15 +1086,17 @@ async fn a48_pos_a_distinct_security_admin_approval_applies_the_toggle() {
 
 #[tokio::test]
 async fn a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once() {
-    let (db, pool) = fixture(Policy::Seeded {
+    let (db, pool) = fixture(Policy::Mirrored {
         single_actor_mode: true,
     })
     .await;
     let before = policy(&pool).await;
     assert_eq!(flag(&before), (1, false));
-    let (single_actor_mode, digest, validated_at, _) = deployment(&before);
+    // As the start mirrored it: the sink's digest, and no validation time
+    // until the sink's background validation writes one (O4).
+    let (single_actor_mode, digest, validated_at, instance_id) = deployment(&before);
     assert!(single_actor_mode);
-    assert!(digest.is_some() && validated_at.is_some());
+    assert_eq!((digest, validated_at), (Some(SINK.to_vec()), None));
 
     for (revision, value) in [(1, true), (2, false)] {
         let op = format!("op_{revision}");
@@ -948,7 +1117,7 @@ async fn a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once() {
                 "evt_op_1",
                 "adm_req",
                 "instance_security_policy.update",
-                INSTANCE_ID,
+                &instance_id,
                 Some(1),
                 Some(2),
                 "success_single_actor",
@@ -958,7 +1127,7 @@ async fn a48_pos_single_actor_mode_lets_one_security_admin_toggle_at_once() {
                 "evt_op_2",
                 "adm_req",
                 "instance_security_policy.update",
-                INSTANCE_ID,
+                &instance_id,
                 Some(2),
                 Some(3),
                 "success_single_actor",
@@ -1441,7 +1610,7 @@ async fn create_version(
 
 #[tokio::test]
 async fn a48_neg_single_actor_mode_does_not_let_a_trust_admin_write_alone() {
-    let (db, pool) = fixture(Policy::Seeded {
+    let (db, pool) = fixture(Policy::Mirrored {
         single_actor_mode: true,
     })
     .await;
@@ -1636,7 +1805,7 @@ async fn a48_neg_a_toggle_off_without_the_acknowledgement_is_refused() {
 
 #[tokio::test]
 async fn a48_neg_a_single_actor_toggle_off_without_the_acknowledgement_is_refused() {
-    let (db, pool) = fixture(Policy::Seeded {
+    let (db, pool) = fixture(Policy::Mirrored {
         single_actor_mode: true,
     })
     .await;
@@ -1690,7 +1859,7 @@ async fn a48_neg_a_single_actor_toggle_off_without_the_acknowledgement_is_refuse
                 "evt_op_on",
                 "adm_req",
                 "instance_security_policy.update",
-                INSTANCE_ID,
+                &empty.0.instance_id,
                 Some(1),
                 Some(2),
                 "success_single_actor",
@@ -1700,7 +1869,7 @@ async fn a48_neg_a_single_actor_toggle_off_without_the_acknowledgement_is_refuse
                 "evt_op_off",
                 "adm_req",
                 "instance_security_policy.update",
-                INSTANCE_ID,
+                &empty.0.instance_id,
                 Some(2),
                 Some(3),
                 "success_single_actor",
@@ -1709,6 +1878,359 @@ async fn a48_neg_a_single_actor_toggle_off_without_the_acknowledgement_is_refuse
         ]
     );
     assert_eq!(operation_ids(&pool).await, Vec::<String>::new());
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_pos_the_startup_mirror_sets_single_actor_mode_and_one_admin_toggles_at_once() {
+    let (mut db, pool) = fixture(Policy::Mirrored {
+        single_actor_mode: true,
+    })
+    .await;
+    // The start inserted the row with the configuration, and bootstrap
+    // adopted it unchanged.
+    let before = policy(&pool).await;
+    let id = before.instance_id.clone();
+    assert_eq!(
+        before,
+        InstanceSecurityPolicy {
+            instance_id: id.clone(),
+            widening_second_approver: false,
+            single_actor_mode: true,
+            audit_sink_config_digest: Some(SINK.to_vec()),
+            audit_sink_validated_at: None,
+            revision: 1,
+        }
+    );
+    assert_eq!(
+        startup_events(&pool).await,
+        [mirrored(
+            mirror_event_id(1, 1),
+            "instance_security_policy.create",
+            &id,
+            None,
+            1,
+            0
+        )]
+    );
+    assert_eq!(events(&pool).await, []);
+
+    // One security_admin's toggle applies at once.
+    let Ok(Gated::Applied(row)) = request(&pool, REQ, "op_on", 1, true, at(1)).await else {
+        panic!("the toggle is not applied at once");
+    };
+    assert_eq!(row, policy(&pool).await);
+    assert_eq!(flag(&row), (2, true));
+    assert_eq!(deployment(&row), deployment(&before));
+    assert_eq!(find_operation(&pool, "op_on").await, None);
+
+    // A restart whose configuration turns single_actor_mode off: the same
+    // row at the same revision, the mode off.
+    let outcome = start(&mut db, false, Some(SINK), 2, at(2)).await;
+    assert_eq!(outcome.changed_columns(), ["single_actor_mode"]);
+    assert_eq!(
+        (
+            outcome.instance_id.as_str(),
+            outcome.revision,
+            outcome.created
+        ),
+        (id.as_str(), 2, false)
+    );
+    let restarted = policy(&pool).await;
+    assert_eq!(
+        restarted,
+        InstanceSecurityPolicy {
+            single_actor_mode: false,
+            ..row.clone()
+        }
+    );
+
+    // The same security_admin's toggle now goes pending and changes
+    // nothing, until a distinct security_admin approves it.
+    let off = pending(&pool, REQ, "op_off", 2, false, at(3)).await;
+    assert_eq!(off.expected_revision, 2);
+    assert_eq!(policy(&pool).await, restarted);
+    assert_eq!(state(&pool, "op_off").await, open());
+    refused(prepare(&pool, REQ, "op_off", at(4)).await, "SelfApproval");
+    let prepared = prepare(&pool, SEC, "op_off", at(4)).await.unwrap();
+    approve(&pool, SEC, &prepared, &off, at(5)).await.unwrap();
+    let last = policy(&pool).await;
+    assert_eq!(flag(&last), (3, false));
+    assert_eq!(deployment(&last), deployment(&restarted));
+    assert_eq!(
+        events(&pool).await,
+        [
+            event(
+                "evt_op_on",
+                "adm_req",
+                "instance_security_policy.update",
+                &id,
+                Some(1),
+                Some(2),
+                "success_single_actor",
+                1
+            ),
+            mirrored(
+                mirror_event_id(2, 1),
+                "instance_security_policy.mirror",
+                &id,
+                Some(2),
+                2,
+                2
+            ),
+            created("op_off", 3),
+            event(
+                "evt_appr_op_off",
+                "adm_sec",
+                "administrative_operation.approve",
+                "op_off",
+                Some(1),
+                Some(2),
+                "success",
+                5
+            ),
+            event(
+                "evt_write_op_off",
+                "adm_req",
+                "instance_security_policy.update",
+                &id,
+                Some(2),
+                Some(3),
+                "success",
+                5
+            ),
+        ]
+    );
+    assert_eq!(operation_ids(&pool).await, ["appr_op_off", "op_off"]);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_pos_a_pending_toggle_survives_a_mirror_resync() {
+    let (mut db, pool) = fixture(Policy::Mirrored {
+        single_actor_mode: false,
+    })
+    .await;
+    let id = policy(&pool).await.instance_id;
+    // Revision N = 2: the flag on, approved.
+    let on = pending(&pool, REQ, "op_on", 1, true, at(0)).await;
+    let prepared = prepare(&pool, SEC, "op_on", at(1)).await.unwrap();
+    approve(&pool, SEC, &prepared, &on, at(2)).await.unwrap();
+    assert_eq!(flag(&policy(&pool).await), (2, true));
+
+    // The toggle off, requested at N and prepared by a distinct
+    // security_admin; then three restarts.
+    let off = pending(&pool, REQ, "op_off", 2, false, at(3)).await;
+    assert_eq!(off.expected_revision, 2);
+    let prepared = prepare(&pool, SEC_2, "op_off", at(4)).await.unwrap();
+    for (seed, single_actor_mode, sink, changed) in [
+        (2, true, Some(SINK), &["single_actor_mode"][..]),
+        (3, true, Some(SINK_2), &["audit_sink_config_digest"][..]),
+        (
+            4,
+            false,
+            None,
+            &["single_actor_mode", "audit_sink_config_digest"][..],
+        ),
+    ] {
+        let outcome = start(&mut db, single_actor_mode, sink, seed, at(3 + seed)).await;
+        assert_eq!(outcome.changed_columns(), changed, "start {seed}");
+        assert_eq!(
+            (
+                outcome.instance_id.as_str(),
+                outcome.revision,
+                outcome.created
+            ),
+            (id.as_str(), 2, false)
+        );
+        let row = policy(&pool).await;
+        assert_eq!(flag(&row), (2, true), "start {seed}");
+        assert_eq!(
+            deployment(&row),
+            (single_actor_mode, sink.map(Vec::from), None, id.clone())
+        );
+        assert_eq!(state(&pool, "op_off").await, open(), "start {seed}");
+    }
+
+    // The approval prepared before the restarts applies it at N + 1.
+    let mirrored_columns = deployment(&policy(&pool).await);
+    let applied = approve(&pool, SEC_2, &prepared, &off, at(10))
+        .await
+        .unwrap();
+    let after = policy(&pool).await;
+    assert_eq!(applied, Applied::InstanceSecurityPolicy(after.clone()));
+    assert_eq!(flag(&after), (3, false));
+    assert_eq!(deployment(&after), mirrored_columns);
+    assert_eq!(
+        state(&pool, "op_off").await,
+        ("applied".into(), Some(at(10)), None, None)
+    );
+    let sink = "instance_security_policy.change_sink";
+    let mode = "instance_security_policy.mirror";
+    assert_eq!(
+        events(&pool).await[3..],
+        [
+            created("op_off", 3),
+            mirrored(mirror_event_id(2, 1), mode, &id, Some(2), 2, 5),
+            mirrored(mirror_event_id(3, 1), sink, &id, Some(2), 2, 6),
+            mirrored(mirror_event_id(4, 1), sink, &id, Some(2), 2, 7),
+            mirrored(mirror_event_id(4, 2), mode, &id, Some(2), 2, 7),
+            event(
+                "evt_appr_op_off",
+                "adm_sec2",
+                "administrative_operation.approve",
+                "op_off",
+                Some(1),
+                Some(2),
+                "success",
+                10
+            ),
+            event(
+                "evt_write_op_off",
+                "adm_req",
+                "instance_security_policy.update",
+                &id,
+                Some(2),
+                Some(3),
+                "success",
+                10
+            ),
+        ]
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_a_mirror_write_never_bumps_the_revision_or_takes_a_security_admin_s_place() {
+    let (mut db, pool) = fixture(Policy::Mirrored {
+        single_actor_mode: false,
+    })
+    .await;
+    let before = policy(&pool).await;
+    let id = before.instance_id.clone();
+    // Two toggles requested at revision 1, gated.
+    let op_a = pending(&pool, REQ, "op_a", 1, true, at(0)).await;
+    let op_b = pending(&pool, REQ_B, "op_b", 1, true, at(1)).await;
+
+    // A restart that changes every mirrored column.
+    let outcome = start(&mut db, true, Some(SINK_2), 2, at(2)).await;
+    assert_eq!(
+        outcome,
+        MirrorOutcome {
+            instance_id: id.clone(),
+            revision: 1,
+            created: false,
+            single_actor_mode_changed: true,
+            digest_changed: true,
+            validated_at_cleared: false,
+        }
+    );
+    // Only the mirrored columns changed: the revision, the flag and the
+    // instance_id are as they were.
+    assert_eq!(
+        policy(&pool).await,
+        InstanceSecurityPolicy {
+            single_actor_mode: true,
+            audit_sink_config_digest: Some(SINK_2.to_vec()),
+            ..before.clone()
+        }
+    );
+    // No operation consumed or written; the events are the system actor's,
+    // at the kept revision.
+    assert_eq!(state(&pool, "op_a").await, open());
+    assert_eq!(state(&pool, "op_b").await, open());
+    assert_eq!(operation_ids(&pool).await, ["op_a", "op_b"]);
+    assert_eq!(
+        events(&pool).await,
+        [
+            created("op_a", 0),
+            created("op_b", 1),
+            mirrored(
+                mirror_event_id(2, 1),
+                "instance_security_policy.change_sink",
+                &id,
+                Some(1),
+                1,
+                2
+            ),
+            mirrored(
+                mirror_event_id(2, 2),
+                "instance_security_policy.mirror",
+                &id,
+                Some(1),
+                1,
+                2
+            ),
+        ]
+    );
+    // A restart with the same configuration writes nothing.
+    let unchanged = written(&pool).await;
+    let again = start(&mut db, true, Some(SINK_2), 3, at(3)).await;
+    assert!(!again.created && again.changed_columns().is_empty());
+    assert_eq!(again.revision, 1);
+    assert_eq!(written(&pool).await, unchanged);
+
+    // The mode the mirror turned on applies neither toggle, and the
+    // requester still may not approve its own.
+    refused(prepare(&pool, REQ, "op_a", at(4)).await, "SelfApproval");
+    let prepared_a = prepare(&pool, SEC, "op_a", at(4)).await.unwrap();
+    let prepared_b = prepare(&pool, SEC_2, "op_b", at(4)).await.unwrap();
+    // An operator toggle still bumps the revision.
+    approve(&pool, SEC, &prepared_a, &op_a, at(5))
+        .await
+        .unwrap();
+    assert_eq!(flag(&policy(&pool).await), (2, true));
+    // A restart after it keeps the bumped revision.
+    let outcome = start(&mut db, false, Some(SINK_2), 4, at(6)).await;
+    assert_eq!(
+        (outcome.revision, outcome.changed_columns()),
+        (2, vec!["single_actor_mode"])
+    );
+    assert_eq!(flag(&policy(&pool).await), (2, true));
+    // The toggle requested at the old revision is stale at its approval.
+    let unchanged = written(&pool).await;
+    refused(
+        approve(&pool, SEC_2, &prepared_b, &op_b, at(7)).await,
+        "StaleRevision",
+    );
+    assert_eq!(written(&pool).await, unchanged);
+    assert_eq!(state(&pool, "op_b").await, open());
+    assert_eq!(
+        events(&pool).await[4..],
+        [
+            event(
+                "evt_appr_op_a",
+                "adm_sec",
+                "administrative_operation.approve",
+                "op_a",
+                Some(1),
+                Some(2),
+                "success",
+                5
+            ),
+            event(
+                "evt_write_op_a",
+                "adm_req",
+                "instance_security_policy.update",
+                &id,
+                Some(1),
+                Some(2),
+                "success",
+                5
+            ),
+            mirrored(
+                mirror_event_id(4, 1),
+                "instance_security_policy.mirror",
+                &id,
+                Some(2),
+                2,
+                6
+            ),
+        ]
+    );
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

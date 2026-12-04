@@ -2,7 +2,8 @@
 
 Status: proposal, revised twice after review (#237). D6a, D6b and D6c are
 implemented (see "D6a as implemented", "D6b as implemented" and "D6c as
-implemented"); D6d is pending a ruling ("Changing the sink"). Written for
+implemented"); D6d is ruled, option (ii) (the user, 2026-12-04, relayed
+by the lead; "Changing the sink"), and not built yet. Written for
 the M1a gate's "append-only external audit sink" (tasks section 13, D6,
 ruled by the user, 2026-11-27, relayed by the lead).
 Every choice not in a ruling or a contract is labelled **(pick)** and is an
@@ -22,7 +23,9 @@ tasks section 3 "Instance security policy"):
   the database; the policy row holds only `audit_sink_config_digest` and
   `audit_sink_validated_at`. A change takes effect only at restart and
   "first emits a sink-changed event to the old sink, plus an audit event"
-  (IR-053; OQ-TM-12; tasks section 3).
+  (IR-053; OQ-TM-12; tasks section 3), amended by the D6d ruling of
+  2026-12-04 to option (ii) below: the change event is the first event of
+  the new sink's stream.
 - Delivery failures raise an alert and a local append-only record (OQ-TM-12).
   A missing or failed sink never blocks emergency disable or standby
   promotion (IR-053; A19).
@@ -284,16 +287,17 @@ sending: the receiver may then see overlapping or repeated batches, so it
 orders and de-duplicates by `sequence` (rules above). The order guarantee is
 per connection and per lease holder, not global.
 
-## Changing the sink (IR-053, OQ-TM-12, tasks section 3): pending a ruling
+## Changing the sink (IR-053, OQ-TM-12, tasks section 3)
 
-**D6d, the handover, is out of the build scope of D6a to D6c.** It is
-pending a ruling (the lead takes the choice to the user). D6b is safe
+**D6d, the handover, is out of the build scope of D6a to D6c.** Decided
+(the user, 2026-12-04, relayed by the lead): **option (ii)** below, with
+IR-053, OQ-TM-12 and tasks section 3 amended to it. D6b is safe
 without it: it forwards only under one digest (above) and refuses and alerts
 when the cursor was advanced under another.
 
-The contract says a change "first emits a sink-changed event to the old
-sink, plus an audit event". The old sink's settings are gone at the restart
-that applies the change. Two options, written honestly:
+The contract, as amended by the ruling, says: "The sink-changed record is the `instance_security_policy.change_sink` event (IR-059) written by the mirror's digest change", "the new sink's stream MUST start with that event", and "Only when the deployment supplies the previous sink's settings (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`) is the old sink drained, best-effort, so it may never receive that event" (IR-053).
+Before the ruling it said a change "first emits a sink-changed event to the old sink, plus an audit event"; the options below answer that text.
+The old sink's settings are gone at the restart that applies the change. Two options, written honestly:
 
 **Option (i): keep the previous settings for one restart.**
 - The deployment supplies the new settings and, for one restart, the
@@ -352,6 +356,11 @@ the forwarder; the cost is that the old sink may not receive the notice.
 
 Recommendation: option (ii), because it removes the self-contradictions of
 (i), but the choice, and any amendment, is the user's through the lead.
+**Ruled:** option (ii) (the user, 2026-12-04, relayed by the lead); the
+amended text is in IR-053, OQ-TM-12 and tasks section 3. Not fixed by the
+ruling, so D6d's choice: the heartbeat interval and frame form, how far
+the best-effort drain goes and what records its failure, and the cursor
+step that moves the cursor to the new digest.
 
 ## Failures, alerts and redaction
 
@@ -419,9 +428,9 @@ client (the operator remote client proposal, #238, "Tests"). No
    `service/tests/schema_audit_sink_cursor_monotonic.rs`.
 4. **D6c (coding, implemented): wiring into `serve()`**, after T10.1 PR 5
    (the server pool).
-5. **D6d: the sink-change handover: not scheduled, pending the ruling of
-   "Changing the sink".** It needs S8's mirror (the change event and the
-   digest write), and is ordered with it.
+5. **D6d: the sink-change handover: not scheduled; ruled, option (ii) of
+   "Changing the sink" (the user, 2026-12-04).** It needs S8's mirror (the
+   change event and the digest write), and is ordered with it.
 
 ### D6a as implemented
 
@@ -431,7 +440,7 @@ server yet. Where it settles what the text above leaves open (each a
 
 - `SinkConfig::from_lookup` returns `Ok(None)` when no variable is set; it
   reads `SKYOAUTH_AUDIT_SINK_PREVIOUS_*` not at all (that set belongs to the
-  handover, D6d, pending its ruling). It builds the `rustls` client
+  handover, D6d, ruled 2026-12-04 and not built). It builds the `rustls` client
   configuration once, so a key of an unsupported kind or one that does not
   match the client certificate is a configuration error. The lookup
   returns OS strings (`std::env::var_os`): a file variable is a native
@@ -812,8 +821,9 @@ marked as the lead's):
   thread (D6a); dropping the task at shutdown leaves that thread to finish
   its `getaddrinfo`, and the runtime waits for it as the process exits.
 
-**Open item for the user (not ruled by the user, lead's default):**
-whether a configured sink that fails validation should fail the start
+**Item for the user, decided** (the user, 2026-12-04, relayed by the
+lead: the sink posture stays as is; open question 4): whether a
+configured sink that fails validation should fail the start
 instead of alerting and retrying. The lead's default, implemented here, is
 to alert and retry, so a sink outage never blocks a restart (IR-053;
 A19); the alternative would stop a deployment whose sink is down from
@@ -879,7 +889,7 @@ Wording and text that D6 changes or contradicts, to be updated with the
 slice that makes them stale:
 
 - tasks section 3, "Instance security policy": "sink-changed event to the
-  old sink" (change handover, above); "observed sink health is a metric and
+  old sink" (change handover, above; amended to option (ii), 2026-12-04); "observed sink health is a metric and
   health signal" (`SinkStatus` is that signal; D6c keeps it on its channel
   and in the alerts, not in `/healthz`: the slice that adds application
   state must expose it); "Still open: the sink TLS
@@ -890,7 +900,8 @@ slice that makes them stale:
 - ADR-002 item 4 (the sink requirement and "sink delivery failures", the
   lines about the sink in its item 4 and the audit of emergency disable): the
   same sink wording, unchanged by D6a and D6b; D6 adds no contradiction, but
-  the "sink-changed event to the old sink" sentence follows the ruling above.
+  the "sink-changed event to the old sink" sentence follows the ruling above
+  (amended, 2026-12-04).
 - tasks section 13, "TLS dependency", and the comment on `tokio-rustls` in
   `service/Cargo.toml` ("no code uses it", "wired at S7"): D6a uses it as a
   client (amended in D6a); tasks section 13, "D6 audit sink": "D6c wires
@@ -901,7 +912,8 @@ slice that makes them stale:
 - [runtime-role-split.md](runtime-role-split.md) section 4 and the migrations
   README: the new table, its grants and its triggers.
 - [mirror-revision-rule.md](mirror-revision-rule.md) lines 306 to 307, "the
-  sink-changed record ... is outside this proposal": it is in D6d (pending),
+  sink-changed record ... is outside this proposal": it is in D6d (ruled,
+  option (ii); that note now says so),
   ordered with S8's mirror; O4 (the validation time and the unconditional
   digest write) and section 3 (the mirror writes the differing columns at
   startup) interact with the drain (option (i), problem 2): the policy row
@@ -910,14 +922,16 @@ slice that makes them stale:
 
 ## Open questions
 
-1. **Sink change, option (i) or (ii)** (above): the lead takes the choice,
-   and any contract amendment, to the user.
+1. **Sink change, option (i) or (ii)** (above). **Decided** (the user,
+   2026-12-04, relayed by the lead): option (ii), with IR-053, OQ-TM-12
+   and tasks section 3 amended.
 2. **A19's wording** of the local record, or a file if one is wanted.
 3. **Mutual TLS** is included as optional (both or neither); drop it if the
    user wants the smallest surface.
-4. **An unvalidated sink at start** (not ruled by the user, lead's
-   default): D6c alerts and retries; failing the start is the alternative
-   ("D6c as implemented").
+4. **An unvalidated sink at start.** **Decided** (the user, 2026-12-04,
+   relayed by the lead): the sink posture stays as is; D6c alerts and
+   retries, and an unvalidated sink does not fail the start ("D6c as
+   implemented").
 5. **A configuration error at start** (resolved, the lead's ruling: the
    spec wins). The spec as written applies: "Parsing never stops the
    service", and IR-053 and A19 say a missing or failed sink never blocks
@@ -927,4 +941,4 @@ slice that makes them stale:
    at start and every 60 seconds, forwards nothing and reports the error
    in `SinkStatus` ("D6c as implemented"). Failing the start on a bad
    configuration remains an option for the user to take up, not chosen
-   here.
+   here; the user kept the sink posture as is (2026-12-04, question 4).

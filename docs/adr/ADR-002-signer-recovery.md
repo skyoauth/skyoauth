@@ -237,8 +237,11 @@ this ADR:
   database holds only `audit_sink_config_digest` and `audit_sink_validated_at`,
   and observed sink health is a metric and health signal, not a revisioned row.
   "Configured" means the endpoint is set and validated at startup. A
-  configuration change takes effect only on restart and first emits a "sink
-  changed" event to the old sink, plus an audit event. Public-signer key
+  configuration change takes effect only on restart; its audit event is the
+  "sink changed" record and the first event of the new sink's stream, with
+  periodic heartbeat frames, and with a best-effort drain of the old sink only when the
+  deployment supplies its settings (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`) (amended: the user,
+  2026-12-04, relayed by the lead; OQ-TM-12 and identity-registry IR-053). Public-signer key
   enrollment, activation and publication are refused until a sink is
   configured. Emergency disable and standby promotion are never refused: a
   sink outage or missing sink raises an alert and a local append-only record,
