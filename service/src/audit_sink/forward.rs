@@ -2201,6 +2201,53 @@ mod tests {
         db.drop().await;
     }
 
+    /// The chain head is logged at the first failed batch of an outage and
+    /// again once `repeat` has passed during it, not at every failure; a
+    /// cycle that is not a failure ends the outage, and the next failure
+    /// logs it again.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn the_outage_head_is_logged_at_the_first_failure_and_once_a_minute() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let mut behaviours = vec![Behaviour::CloseEarly; 4];
+        behaviours.extend([Behaviour::Clean, Behaviour::CloseEarly]);
+        let acceptors = Acceptors::start(&fixture, "server_localhost", behaviours).await;
+        let mut forwarder = forwarder(pool, &fixture, acceptors.address, quick());
+        policy(pool, Some(forwarder.holder.digest)).await;
+        append(pool, "success").await;
+        let heads = |logs: &str| logs.matches("alert=\"audit_sink.outage_head\"").count();
+        for _ in 0..3 {
+            assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
+        }
+        let logs = capture.logs();
+        assert_eq!(logs.matches("audit_sink.delivery_failed").count(), 3);
+        assert_eq!(heads(&logs), 1, "{logs}");
+        assert!(logs.contains("head_sequence=1 "), "{logs}");
+        // A minute later, during the same outage, again.
+        forwarder.settings.repeat = Duration::ZERO;
+        assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
+        assert_eq!(heads(&capture.logs()), 2);
+        // A confirmed batch ends the outage; the next failure starts one.
+        forwarder.settings.repeat = ALERT_REPEAT;
+        assert_eq!(
+            forwarder.run_once().await,
+            Cycle::Forwarded {
+                through: 1,
+                events: 1,
+                caught_up: true
+            }
+        );
+        append(pool, "success").await;
+        assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
+        let logs = capture.logs();
+        assert_eq!(heads(&logs), 3, "{logs}");
+        assert!(logs.contains("head_sequence=2 "), "{logs}");
+        db.drop().await;
+    }
+
     #[tokio::test]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn the_runtime_role_holds_what_the_forwarder_needs() {
@@ -2826,6 +2873,103 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(faults.attempts(), 1);
         drop(silent);
+    }
+
+    /// A kept result whose backoff has not passed is skipped: no write is
+    /// tried and it stays kept as it was. Once due, it is written; a
+    /// failed write keeps it, one more failure in a row, due again after
+    /// the backoff for that many. The injected failure touches no
+    /// database.
+    #[tokio::test]
+    async fn a_retry_not_yet_due_is_skipped() {
+        let fixture = Fixture::load();
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let mut forwarder = forwarder(&pool, &fixture, "127.0.0.1:9".parse().unwrap(), fast())
+            .recording(MirroredDigest::Changed);
+        let faults = forwarder.record_faults.clone();
+        faults.fail_next(u32::MAX);
+        let due = Instant::now() + Duration::from_secs(60);
+        forwarder.kept = Some(Kept {
+            validation: Validation::Passed(SystemTime::now()),
+            failures: 1,
+            due,
+        });
+        forwarder.record_kept().await;
+        assert_eq!(faults.attempts(), 0);
+        let kept = forwarder.kept.expect("still kept");
+        assert_eq!((kept.failures, kept.due), (1, due));
+        // Due now: written, and the failed write keeps it.
+        forwarder.kept = Some(Kept {
+            due: Instant::now(),
+            ..kept
+        });
+        let tried = Instant::now();
+        forwarder.record_kept().await;
+        assert_eq!(faults.attempts(), 1);
+        let kept = forwarder.kept.expect("still kept");
+        assert_eq!(kept.failures, 2);
+        assert!(kept.due >= tried + Duration::from_millis(100), "{kept:?}");
+    }
+
+    /// Forwarding is not gated on a kept result's write: with every write
+    /// failing, `run` tries the due result before its first cycle, then
+    /// forwards anyway; the result stays kept, is skipped while its backoff
+    /// (3 seconds here) has not passed, though cycles run every 100 ms, and
+    /// is tried again once it has.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+    async fn a_failed_retry_leaves_the_result_kept_and_the_cycle_runs() {
+        let capture = Capture::start();
+        let db = Db::create().await;
+        let pool = db.pool();
+        let fixture = Fixture::load();
+        let acceptors =
+            Acceptors::start(&fixture, "server_localhost", vec![Behaviour::Clean]).await;
+        let settings = Settings {
+            backoff_min: Duration::from_secs(3),
+            backoff_max: Duration::from_secs(3),
+            ..fast()
+        };
+        let mut forwarder = forwarder(pool, &fixture, acceptors.address, settings)
+            .recording(MirroredDigest::Changed);
+        forwarder.kept = Some(Kept {
+            validation: Validation::Passed(SystemTime::now()),
+            failures: 0,
+            due: Instant::now(),
+        });
+        let faults = forwarder.record_faults.clone();
+        faults.fail_next(u32::MAX);
+        policy(pool, Some(forwarder.holder.digest)).await;
+        append(pool, "success").await;
+        append(pool, "success").await;
+        let mut status = forwarder.subscribe();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(forwarder.run(async {
+            let _ = stopped.await;
+        }));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|status| status.last_ok_sequence == Some(2)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(faults.attempts(), 1);
+        assert!(!validated(pool).await);
+        // Idle cycles run on; the retry is not yet due.
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(faults.attempts(), 1);
+        until(|| async { faults.attempts() == 2 }).await;
+        let gaps = faults.gaps();
+        assert!(gaps[0] >= Duration::from_secs(3), "{gaps:?}");
+        stop.send(()).unwrap();
+        run.await.unwrap();
+        assert_eq!(sequences(&acceptors.reports().await[0].data), [1, 2]);
+        assert_eq!(cursor_row(pool).await.acked_sequence, 2);
+        assert!(!validated(pool).await);
+        let logs = capture.logs();
+        assert_eq!(record_failures(&logs), 2, "{logs}");
+        db.drop().await;
     }
 
     /// A task that does not end within the bound is aborted, with an
