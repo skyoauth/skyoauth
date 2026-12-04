@@ -21,7 +21,7 @@ draft cited `39feb25`, and every citation was read again at `3faff46`.
 - **User rulings this proposal touches and does not change:**
   - "Canonical public identity" (the user, 2026-11-27, relayed by the lead;
     tasks :1028; [design](../skyoauth-design.md) :808; identity-registry
-    §7.3, :758-780): enrolled public identities accept exactly Ed25519
+    §7.3, :757-779): enrolled public identities accept exactly Ed25519
     (parameters absent, 32-octet key) and ECDSA P-256 (`id-ecPublicKey`,
     `prime256v1`, 65-octet uncompressed point), "every other algorithm and
     form is refused, at enrollment and at the handshake".
@@ -178,8 +178,8 @@ kinds take theirs from elsewhere:
     (public-api :449) and is not routed.
 13. **Operator CLI:** `bootstrap --credential-spki FILE` and
     `issue-challenge --credential-spki FILE` (the restore's replacement
-    key) send the DER (`operator/src/bin/skyoauth-operator/args.rs`:37,
-    :39, :289-291; `cmd_bootstrap.rs`:45); the operator's identity helper
+    key) send the DER (`operator/src/bin/skyoauth-operator/args.rs`:42,
+    :44, :297-299; `cmd_bootstrap.rs`:45); the operator's identity helper
     computes the hash without an algorithm check
     (`operator/src/identity.rs`:7-14). The reply parser is exact: "the
     members of the request's own success in their order, or the single
@@ -273,9 +273,9 @@ verification keep exactly today's checks (`recovery.rs`:1290-1302,
 ### States
 
 - **allowed:** as today.
-- **flagged:** accepted, and warned: in the write's response, an audit
-  event, a WARN log line, a metric (once an exporter exists) and the
-  status listing (section 4).
+- **flagged:** accepted, and warned: an audit event, a WARN log line, a
+  metric (once an exporter exists) and the status listing (section 4);
+  no response body changes.
 - **refused:** new use refused with a typed error (section 5): a new
   enrollment (bootstrap; a restore's replacement, checked at issue and
   again at restore, section 5); a checker created with it or rotated to
@@ -306,25 +306,35 @@ reads; enforcing the row gives one value per instance. The precedent is
 - an enrollment or trust write reads `signature_algorithm_policy` from
   the same `FOR SHARE` read of the row it already takes, or takes one
   (checker writes take none today: one is added, after the operator rows);
-- `approve_operation` reads it again under its own lock, after step 4
-  (`approval.rs`:481-529), and checks the plan against it: the keys of a
-  keyset create (whose preparation intersected an earlier read, outside
-  any transaction, :304-318), the stored keys of a keyset enable, and the
-  names a trust source create or update adds. A narrowing between
-  preparation and approval is therefore refused, 409 `not_approvable`
-  (section 5; test: commit a narrowed row between `prepare_approval` and
-  `approve_operation`; expect that response, nothing written);
-- the local socket reads it `FOR SHARE` in its transaction, after the
-  `0005` operator rows: an issue after its `recovery_state` read (step 1,
-  `recovery.rs`:103-111), a restore after the operation row (step 3,
-  :167-183), as the approve takes it after the operation row
-  (`approval.rs`:482-528). The README's `0005` lock order (credentials,
-  `recovery_state`, the operation row; `service/migrations/README.md`
-  :2318-2321) does not name the policy row, so it gains it there. A
-  bootstrap always finds the row: both listeners accept only after the
-  start's mirror has committed (`service/src/main.rs`:132-137, :214-216),
-  and the mirror inserts a missing row with the configured value
-  (`mirror.rs`:110-113);
+- `approve_operation` reads it again under its own lock, `FOR SHARE`
+  after the operation row (step 4, `approval.rs`:481-497), in step 5 of
+  the four trust kinds only, and checks the plan against it: the keys of
+  a keyset create (whose preparation intersected an earlier read,
+  outside any transaction, :304-318), the stored keys of a keyset enable,
+  and the names a trust source create or update adds. A narrowing
+  between preparation and approval is therefore refused, 409
+  `not_approvable` (section 5; test: commit a narrowed row between
+  `prepare_approval` and `approve_operation`; expect that response,
+  nothing written). Not for the toggle: its step 5 already locks the row
+  `FOR NO KEY UPDATE` (`lock_policy_at`, :528;
+  `service/src/operation/toggle.rs`:67-79), and a `FOR SHARE` taken
+  before it would be upgraded, so two concurrent toggle approvals could
+  deadlock (`40P01`, retried). The README says a trust source approval
+  "takes no policy row" (`service/migrations/README.md`:3976-3977); that
+  sentence changes;
+- the local socket: bootstrap reads the column from the row it already
+  locks `FOR UPDATE` before its `0005` writes
+  (`service/migrations/README.md`:3433-3434, :3462-3464), and always
+  finds it, since both listeners accept only after the start's mirror
+  has committed (`service/src/main.rs`:132-137, :214-216) and the mirror
+  inserts a missing row with the configured value (`mirror.rs`:110-113);
+  an issue reads it `FOR SHARE` after its `recovery_state` read (step 1,
+  `recovery.rs`:103-111), and a restore after the operation row (step 3,
+  :167-183), as the approve does. The README already places the policy
+  row for gated keyset requests (:3856-3860) and gated trust source
+  requests (:3964-3968); its `0005` order for the recovery transactions
+  (credentials, `recovery_state`, the operation row; :2318-2321) gains
+  it;
 - the process's variable is used only by the mirror and the start
   checks.
 
@@ -354,7 +364,7 @@ list over the stored list (pick).
 | Enabled keyset versions with such keys | stay enabled and verify; listed as flagged; re-enable after a disable is refused, at the request and at approval (fixes F2) | the verifier drops those keys from `live_keys` at once; a version left with none verifies nothing (T11.7, not built) |
 | Pending keyset creates and enables | refused at approval by the re-read under the approve's lock, 409 `not_approvable`; D25's preparation-time intersection alone is not enough (F5) | same |
 | Pending trust source creates and updates | refused at approval when the plan adds a refused name, 409 `not_approvable` (F5) | same |
-| Operator credentials, checkers | keep authenticating; flagged at each handshake (S6 sees the SPKI); a re-enable is refused | refused for every new handshake by a TLS alert, and for every request on an established connection (section 5, "`blocked` on established connections"): an operator on that key is locked out until a restore enrols an allowed replacement |
+| Operator credentials, checkers | keep authenticating; flagged at each handshake (S6 sees the SPKI); a re-enable is refused | refused for every new handshake by a TLS alert, and for every request on an established connection, for both peer kinds (section 5, "`blocked` on established connections"): an operator on that key is locked out until a restore enrols an allowed replacement, a checker until it is rotated to an allowed key |
 | Outstanding recovery challenges | rechecked at restore; one without a recorded algorithm is refused (section 5) | same |
 | Recovery key | exempt | exempt |
 | Upstream tokens in flight (exchange, M2) | verified while their key is live | refused at verification |
@@ -402,17 +412,22 @@ start refuses (exit 1, naming the variable, before the database, as
   byte for byte in its canonical form, by `mirror::sync`, by W1's
   acknowledgement and in the log, and a text column stores exactly the
   bytes the service wrote, while jsonb stores a normalised value whose
-  output text the service does not choose. jsonb would be allowed (the
-  rule refuses only a nullable jsonb column not named as mirrored,
-  `0002_foundation.sql`:174-176), and the trigger's `to_jsonb()` limits
-  (:171-173) would not matter for a mirrored column, whose change keeps
-  the revision either way. It is named in the trigger's mirrored
-  arguments (`0002`:242-245), so a mirror write keeps the revision (O1)
-  and a combined write is refused (O2). Pre-beta, `0002` is amended in
-  place, as the first S8 PR did.
+  output text the service does not choose. A `NOT NULL` jsonb column
+  would be allowed (`0002_foundation.sql`:174-176), and neither limit of
+  the trigger's `to_jsonb()` diff reaches one: the first needs a value
+  that can be NULL, the second concerns `json` values (:170-173). It is
+  named in the trigger's mirrored arguments (`0002`:242-245), so a mirror
+  write keeps the revision (O1) and a combined write is refused (O2).
+  Pre-beta, `0002` is amended in place, as the first S8 PR did.
+- **Fail closed on a bad value** (pick): a `CHECK` constraint on the
+  column admits only the canonical form (the five keys in order, each
+  with one of the four states), and a reader that still cannot parse the
+  row's value (a constraint dropped by hand, say) treats it as no policy
+  at all: the start refuses, and a request that reads it is refused as a
+  missing row is (`PolicyUnavailable`), never read as all `allowed`.
 - **Migration and inserts:** in the served path the row always carries
   the configured value: the mirror inserts a missing row with it
-  (`mirror.rs`:110-113, whose text a unit test pins, :590-593), and both
+  (`mirror.rs`:110-113, whose text a unit test pins, :591-594), and both
   listeners accept only after the mirror commits (`main.rs`:132-137,
   :214-216), so bootstrap's insert (`bootstrap.rs`:271-274,
   `instance_id` only) finds the row and adopts it. The all-allowed
@@ -485,11 +500,18 @@ W1, read against the mirror rule:
   is `<event>;<from>;<to>`: `<from>` the row's canonical text, `<to>` the
   configured canonical text, and `<event>` the ID of the instance's
   latest `instance_security_policy.change_algorithms` event, or `initial`
-  while there is none. The start compares all three, byte for byte,
+  while there is none. "Latest" is the highest `sequence`, which the one
+  audit chain assigns without gaps or repeats (`audit_event.sequence`,
+  `NOT NULL UNIQUE`, `0002`:362, :418-421), never a timestamp, since
+  replicas' clocks differ. The start compares all three, byte for byte,
   inside the mirror's transaction under its lock on the row
-  (`mirror.rs`:322, :345), against the row, the configuration and the
-  latest such event (the runtime role may read `audit_event`,
-  `service/src/persistence/runtime_privileges.sql`:52). The row text
+  (`mirror.rs`:322, :345), against the row, the configuration and that
+  event (the runtime role may read `audit_event`,
+  `service/src/persistence/runtime_privileges.sql`:52; instance-scope
+  events are found through the `(tenant_id, sequence)` index, `0002`:381).
+  A refused start's error and its log line print the acknowledgement
+  that would pass, `<event>;<from>;<to>`, since no served API reads audit
+  events and the deployment has no other way to learn the event ID. The row text
   alone would not do: it would authorize any wider destination, and it
   would match again whenever the row came back to that text (a narrower
   replica narrows it back, and every wider replica still carrying the
@@ -513,6 +535,10 @@ W1, read against the mirror rule:
 - **Its limit:** the lead's brief asks for "an audited operator action";
   W1's acknowledgement is a deployment variable and its event's actor is
   `system` (U3). W2 or W3 meets it.
+- **Its cost in a rolling restart:** a stale narrower replica that
+  restarts mid-rollout narrows the row and appends a new
+  `change_algorithms` event, so the wider replicas still to restart need
+  a fresh acknowledgement (U3).
 
 ### Deployment-wide, not per tenant (pick)
 
@@ -525,28 +551,35 @@ proposed (U5).
 
 ## 4. Flagged: where the warning shows
 
-- **Admin write responses** (pick): the 2xx body of a write that accepted
-  a flagged key gains `"warnings": [{"code": "signature_algorithm_flagged",
-  "algorithm": "p256"}]`, omitted when empty. A contract change to
-  public-api for each write that takes a key.
-- **Local socket replies: never a `warnings` member** (pick). The
+No response body changes, on either transport; a flagged key is reported
+by the audit event, the WARN line and the listing.
+
+- **Admin write responses: no `warnings` member** (pick). The remote
+  client (S9) parses admin bodies exactly: "A 2xx body with an unknown
+  member, a missing member or another shape is malformed: after a write,
+  exit 5" ([operator-cli-remote](operator-cli-remote.md) :416-434), with
+  the shapes pinned by a planned `_wire/admin_http.v1.json`. A member
+  added to a write's body would make every client built before it report
+  a committed write as unknown. Adding one later needs that fixture's
+  v2 and the client's shape change first, with a mixed-version test of
+  the remote client, before S9 ships (L6).
+- **Local socket replies: no `warnings` member** (pick). The
   operator's parser accepts exactly the success's members in their order
   (`operator/src/local/wire.rs`:8-13), so an added member makes a CLI of
   today report `UnknownOutcome::Malformed`: a committed bootstrap or
-  restore would read as an unknown outcome (exit 5, `args.rs`:175-177),
+  restore would read as an unknown outcome (exit 5, `args.rs`:183-185),
   and an `issue-challenge` reply would hide the challenge `M` that
-  break-glass needs, where "issue again" (:177) gets the same unreadable
+  break-glass needs, where "issue again" (:185) gets the same unreadable
   reply, so recovery would fail exactly when it is needed. The
   conformance layout's rule settles the form of any change: "A breaking
   wire change adds `*.v2.json` and keeps v1"
   (`docs/testing/conformance-layout.md`:119). So a v1 reply stays byte
-  for byte today's whatever the policy says, and a flagged key on the
-  local socket is reported by the WARN line and the audit event only; a
-  negotiated v2 carrying `warnings` is left for later (L6).
-  Mixed-version test: with `p256 = flagged`, a CLI built from today's
-  parser bootstraps with a P-256 key, issues a challenge for a P-256
-  replacement, reads `M`, signs it and restores, each reply parsed as
-  today's, while the WARN line and the audit events are written.
+  for byte today's whatever the policy says; a negotiated v2 carrying
+  `warnings` is left for later (L6). Mixed-version test: with
+  `p256 = flagged`, a CLI built from today's parser bootstraps with a
+  P-256 key, issues a challenge for a P-256 replacement, reads `M`, signs
+  it and restores, each reply parsed as today's, while the WARN lines and
+  the restore's audit event are written.
 - **Audit:** one extra event, outcome `success`, `object_id` the object
   that now uses the flagged key, the write's tenant. IR-059 makes
   `<resource>` the audited entity, so the action is
@@ -560,8 +593,11 @@ proposed (U5).
     enabled, after the write's event (`approval.rs`:577-581; `ApprovalIds`,
     `service/src/operation/mod.rs`:424, gains one ID) and before the
     consume; the pending request writes none, since no object
-    exists yet, but its response carries `warnings`;
-  - bootstrap: after its one event, `recovery_state.create`;
+    exists yet (its WARN line still says so);
+  - bootstrap: none, the WARN line only. "Bootstrap is one event"
+    (`service/src/persistence/registry/bootstrap.rs`:46-50, a provisional
+    lead pick; migrations README :3449-3453) stays true; the bootstrapped
+    credential appears in the listing and in the start WARN count (L5);
   - restore: after its two events, `admin_identity.restore` and
     `recovery_state.rotate_key`, which a lead ruling appends "LAST"
     (`recovery.rs`:221-233), so the ruling's text changes to "last but
@@ -610,13 +646,13 @@ policy never relaxes a ruling.
 
 | Surface | Refusal | Status (pick) |
 | --- | --- | --- |
-| Identity writes (checker create, rotation and re-enable; future operator writes) | a new `AdminWriteError` variant, `AlgorithmRefused`; `canonical_public_identity` stays as it is, the policy is a separate step on the derived algorithm | 400 `algorithm_refused`, a new code (errors-retry and public-api change) |
-| The admin connection (`blocked` only, S6) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's ID | none for the handshake; 403 `forbidden` per request (pick) |
+| Identity writes (checker create, rotation and re-enable; future operator writes) | a new `AdminWriteError` variant, `AlgorithmRefused`; `canonical_public_identity` stays as it is, the policy is a separate step on the derived algorithm | 400 `invalid_request`, mapped in `from_admin_write` beside `InvalidDestination` and `PublicKey` (`admin_http/error.rs`:299, :312); no new code (below) |
+| An mTLS peer's connection, operator credential or checker (`blocked` only, S6) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's or checker's ID | none for the handshake; 403 `forbidden` per request (pick) |
 | Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:496), plus a WARN naming the reason | unchanged v1 wire |
-| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:502, :515-516) |
+| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:502, :517-518) |
 | Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
 | Keyset create or enable plan, at its approval | the same, inside `ApprovalError::Keyset` | 409 `not_approvable`, as `from_approval` maps `Upload` today (`admin_http/error.rs`:392-397, :419-424) |
-| Trust source create, or update that adds a name, direct | a new variant, `SourceWriteError::AlgorithmName { member, reason }`, `reason` `Unknown` (slice 0) or `Refused` (slice 2); like `InvalidDestination`, it names the member, never the value | 400: `invalid_request` for `Unknown`, `algorithm_refused` for `Refused` (`from_source_write`, :343-355) |
+| Trust source create, or update that adds a name, direct | a new variant, `SourceWriteError::AlgorithmName { member, reason }`, `reason` `Unknown` (slice 0) or `Refused` (slice 2); like `InvalidDestination`, it names the member, never the value | 400 `invalid_request` for both reasons, as `InvalidDestination` (`from_source_write`, :343-355, :346) |
 | Trust source create or update plan, at its approval | the same variant inside `ApprovalError::Source` | 409 `not_approvable`: `from_approval`'s match names every other variant, "so that a new one fails the build" (:428), and the new one joins `InvalidDestination` in its `not_approvable` arm (:419-424) |
 
 A direct write, and a gated write's request, refuse with 400: the
@@ -627,16 +663,33 @@ a narrowing, approving a pending keyset create, keyset enable, trust
 source create and trust source update each answers 409
 `not_approvable`, writes nothing and leaves the operation pending.
 
+**One code for a refused algorithm: `invalid_request`** (pick). Every
+key or name refusal on a direct write is `invalid_request` today: a
+keyset upload's `JwkError::AlgorithmNotAllowed` inside
+`KeysetWriteError::Upload` (:319-322), and every `IdentityError`
+(`from_identity`, :201-211). A new `algorithm_refused` code would split
+one cause across two codes by surface (a P-256 keyset refused as
+`invalid_request`, a P-256 checker key as `algorithm_refused`), and it
+would add a value to `_wire/errors.v1.json` that a remote client built
+before it reads as "a status or code outside `_wire/errors.v1.json`",
+exit 5 (operator-cli-remote :430-434, :484). A refusal body is exactly
+`{"error":"<code>"}` (:430-431), so the operator tells a policy refusal
+apart by the server's WARN line, which names the surface, the algorithm
+and the policy state, never the key. A distinct code, for every surface
+at once, can come later with its own contract change if a client needs
+to branch on it.
+
 ### `blocked` on established connections
 
 `blocked` "stops at once" only for new handshakes unless requests are
 checked too: the remote client reads and writes on one authenticated
 connection (operator-cli-remote :296-303). Proposed for slice 4 (pick):
-the admin layer checks the peer credential's stored `key_algorithm`
-against the row on every request, at the credential lookup it already
-makes, and refuses a `blocked` one; established connections are not
-torn down. Test: block the credential's algorithm between the two
-requests of one established connection; the second is refused (L7).
+the admin layer checks the peer's stored `key_algorithm` against the row
+on every request, at the lookup it already makes for that peer, the
+operator credential's or the resource server checker's, and refuses a
+`blocked` one; established connections are not torn down. Test, for
+each peer kind: block its algorithm between the two requests of one
+established connection; the second is refused (L7).
 
 ### Restore: the replacement key's algorithm
 
@@ -717,13 +770,17 @@ even with every key `allowed`:
   the approve's lock (section 2) is new code, and covers the create, a
   keyset enable and the trust source writes (F5).
 
-### Demo journeys ([demo walkthroughs](demo-walkthroughs.md) :65-78)
+### Demo journeys ([demo walkthroughs](demo-walkthroughs.md) :66-79)
 
-Under the defaults nothing changes. With `p256 = flagged`: M1a-4 (the
-gated keyset version) uses a P-256 JWK in A48
-(`tests/security/a48.rs`:1378-1404), so its transcript gains the warning
-and the `trust_keyset_version.use_flagged_algorithm` event; M1a-7 (the audit trail)
-gains the new actions. M1a-1, M1a-5 and M1a-6 use Ed25519 test keys
+Under the defaults nothing changes in what a journey shows. With
+`p256 = flagged`: M1a-4 (the gated keyset version) uses a P-256 JWK in
+A48 (`tests/security/a48.rs`:1378-1404), so its run gains a WARN line and
+the `trust_keyset_version.use_flagged_algorithm` event, its response
+bodies unchanged (section 4); M1a-7 (the audit trail) gains the new
+actions. M1a-8 (the replay primitive) also bootstraps
+(`tests/demo/m1a_8.rs`:129-130, :298-317), with the first operator's
+identity a hash string and no DER, so slice 1's new bootstrap parameter
+(the algorithm) changes its setup code, though not what it shows. M1a-1, M1a-5 and M1a-6 use Ed25519 test keys
 (`tests/security/a32.rs`:49, `tests/security/a22_wire.rs`:30,
 `tests/harness/wire_fixture_keys.rs`:20-22, `tests/demo/m1a_6.rs`:128),
 so `p256` does not touch them; flagging `ed25519` would add WARN lines
@@ -754,12 +811,13 @@ at every enrollment, a restored credential's included; refusal at each
 surface, the restore's recheck, a `NULL`-algorithm challenge always
 refused and the preview reporting both; the echo rule (an unchanged
 stored name kept, a disable-only update applied, an added one refused);
-a checker re-enable under `refused`; the flagged response member, event
-(and its place, section 4) and log line; a narrowing committed between
+a checker re-enable under `refused`; the flagged event (and its place,
+section 4; none at bootstrap) and log line, with every response body
+unchanged; a narrowing committed between
 `prepare_approval` and `approve_operation`, for a keyset create, a
 keyset enable and a trust source create and update, answering 409
-`not_approvable`; a block between two requests on one connection (slice
-4); and the local socket's mixed-version test (section 4). Registering
+`not_approvable`; a block between two requests on one connection, for an
+operator credential and for a checker (slice 4); and the local socket's mixed-version test (section 4). Registering
 them needs either a new scenario row in tasks §8 (a task and an ID the
 lead assigns) or a declared required sub-ID range under A05 or A22,
 which only A58 has today (`docs/testing/conformance-layout.md`:193): a
@@ -775,10 +833,10 @@ so it cannot ride with code.
 | Slice | What | Size (inferred) | Gate |
 | --- | --- | --- | --- |
 | 0 | Trust source `algorithms` names parsed against the six known JWS names, an unknown name refused (F1), in `check_update` against the stored list and for every name of a create (F6). The six are provisional (OQ-TP-3, `key.rs`:80-90), so this narrowing is too; refusing `none` and `HS*` only enforces ADR-005 item 8. `SourceWriteError::AlgorithmName` with `Unknown`, mapped in `from_source_write` and `from_approval`. With the `0004`:214-216 comment | 60 lines of code, 120 of tests | lead |
-| 1 | Policy type, variable, start validation, mirrored column with its `DEFAULT`, `change_algorithms` event, W1 with its bound acknowledgement; `key_algorithm` on credentials and checkers, written at every enrollment: the algorithm returned with the hash, bootstrap's parameter, the issue's `administrative_operation.credential_key_algorithm` column, the restore copying it and refusing a `NULL` one (`not_restorable`); the start WARN count; no policy refusal anywhere. With IR-053's and identity-registry's column lists, tasks §3, IR-059, the README, the recovery module docs, the mirror proposal's O3 and column table | 500 code, 800 tests, `0002`, `0003` and `0005` amended | user: U3 (widening form) |
+| 1 | Policy type, variable, start validation, mirrored column with its `DEFAULT`, `change_algorithms` event, W1 with its bound acknowledgement; `key_algorithm` on credentials and checkers, written at every enrollment: the algorithm returned with the hash, bootstrap's parameter, the issue's `administrative_operation.credential_key_algorithm` column, the restore copying it and refusing a `NULL` one (`not_restorable`); the start WARN count; no policy refusal anywhere. `runtime_privileges.sql`: the `UPDATE` column lists of `instance_security_policy` (:49) gain `signature_algorithm_policy`, for the mirror, and of `resource_server_checker` (:56) gain `key_algorithm`, since a rotation updates `public_mtls_identity` and its algorithm together; `admin_credential.key_algorithm` and `administrative_operation.credential_key_algorithm` are written by inserts only, covered by the table-level `INSERT` grants, and stay out of their `UPDATE` lists (:69, :72). With IR-053's and identity-registry's column lists, tasks §3, IR-059, the README, the recovery module docs, the mirror proposal's O3 and column table | 500 code, 800 tests, `0002`, `0003` and `0005` amended | user: U3 (widening form) |
 | 2a | The identity ruling's amendment: a deployment policy may refuse either accepted algorithm (identity-registry §7.3, design :808, tasks :1028). Docs only | docs | user: U1 |
-| 2 | Enforcement, reading the row: identity writers and re-enables, the local socket (issue and restore), keyset create and re-enable at request and approval (F2, F5), trust source writes with the added-name rule; typed errors and their 400 or 409 (errors-retry, public-api); `use_flagged_algorithm` events and WARN | 500 code, 900 tests | lead; its identity refusals after 2a |
-| 3 | The listing endpoint and the admin `warnings` member (after the S4 write router and S6); the local socket keeps v1 unchanged (section 4) | 250 code, 350 tests | lead (contracts) |
+| 2 | Enforcement, reading the row: identity writers and re-enables, the local socket (issue and restore), keyset create and re-enable at request and approval (F2, F5), trust source writes with the added-name rule; typed errors and their 400 `invalid_request` or 409 `not_approvable`, existing codes (public-api's per-route refusals); `use_flagged_algorithm` events (none at bootstrap) and WARN | 500 code, 900 tests | lead; its identity refusals after 2a |
+| 3 | The listing endpoint (after the S4 write router and S6); no response body gains a member, on either transport (section 4) | 200 code, 300 tests | lead (contracts) |
 | 4 | `blocked`: handshake refusal and per-request refusal (after S6), verifier and fetcher filter (after T11.7, T11.2) | 200 code, 400 tests | user: U2 |
 | 5 | Metrics | 50 code once an exporter exists | user: U6 |
 | W2/W3 | Operator-attributed widening | 250 code, 400 tests, after S6 | user: U3 |
@@ -809,8 +867,9 @@ For the user (U), decision-shaped:
    transition (the policy it widens from, the policy it widens to, and
    the last change's event, so it passes one start and never again),
    audited as `system` (W1, recommended now; it gates a mirror write,
-   which the mirror rule does not do), or an operator-attributed online
-   write (W2 or W3)?
+   which the mirror rule does not do, and a stale narrower replica
+   restarting mid-rollout forces a fresh acknowledgement), or an
+   operator-attributed online write (W2 or W3)?
 4. **U4. TLS:** limit the policy to enrolled keys and keysets
    (recommended), or also cover TLS: the audit sink's and the database's
    keys and certificates, the future admin listener and outbound
@@ -826,18 +885,27 @@ For the lead (L):
 - **L2.** The conformance ID or sub-ID range for the new cases.
 - **L3.** Enforce the mirrored row read under each request's lock, as
   `single_actor_mode` is, with checker writes gaining a `FOR SHARE`
-  read, `approve_operation` re-reading it under its lock, and the local
-  socket reading it after the `0005` operator rows (section 2)?
+  read, `approve_operation` re-reading it under its lock for the four
+  trust kinds only (the toggle already locks the row `FOR NO KEY
+  UPDATE`, and a `FOR SHARE` first would risk a deadlock on the
+  upgrade), and the local socket reading it after the `0005` operator
+  rows, bootstrap under its own `FOR UPDATE` (section 2)?
 - **L4.** Accept that W1 gates a mirror write, a departure from the
   mirror proposal's "Clearing a sink is not a widening", with the
   `<event>;<from>;<to>` acknowledgement of section 3?
 - **L5.** Recovery: the replacement key's algorithm as
   `administrative_operation.credential_key_algorithm`, outside the
   signed plan, in slice 1; a `NULL` one always refused with a new
-  `NotRestorableReason`; and the restore's flagged-use event after its
-  two "LAST" events, amending that ruling's text?
-- **L6.** The local socket's v1 replies never carry `warnings`; is a
-  negotiated `*.v2.json` wanted later, or are WARN and audit enough?
+  `NotRestorableReason`; the restore's flagged-use event after its
+  two "LAST" events, amending that ruling's text; and no flagged-use
+  event at bootstrap (WARN only), so that "Bootstrap is one event"
+  (`bootstrap.rs`:46-50, your provisional pick) stays as it is?
+- **L6.** No response body gains a `warnings` member: neither the local
+  socket's v1 replies nor the admin 2xx bodies, which the remote client
+  parses exactly (section 4). Is a negotiated local `*.v2.json`, or an
+  `admin_http` fixture v2 with the client's shape change and a
+  mixed-version test before S9, wanted later, or are WARN, audit and the
+  listing enough?
 - **L7.** `blocked` on an established admin connection: refuse per
   request at the credential lookup (recommended), or tear the
   connection down?
@@ -856,18 +924,28 @@ Each slice changes these with its code (section 7; not edited here):
   `InstanceSecurityPolicy(...)` (:240-241);
 - identity-registry: §7.3 (:758-780, the amendment, slice 2a) and its
   `ResourceServerChecker(...)` model (:750-751); the policy row's column
-  list (:474-476) and IR-053; IR-059 (:630-679), its list of inferred
+  list (:475-477) and IR-053; IR-059 (:630-679), its list of inferred
   names, with `change_algorithms` and the four `use_flagged_algorithm`
   actions;
 - `service/src/persistence/registry/recovery.rs` module docs: the
   issue's new column, step 5's check and the new reason, step 10's
-  "LAST" (L5); `service/migrations/README.md`, the `0005` lock order
-  (:2318-2321) gaining the policy row;
+  "LAST" (L5); `service/src/persistence/registry/bootstrap.rs`:46-50,
+  "Bootstrap is one event", unchanged (no flagged-use event at bootstrap,
+  L5); `service/migrations/README.md`, the `0005` lock order
+  (:2318-2321) gaining the policy row, the trust-source approval's
+  "it takes no policy row" (:3976-3977) becoming a `FOR SHARE` read
+  after the operation row, and bootstrap's one event (:3449-3453)
+  unchanged;
+- `service/src/persistence/runtime_privileges.sql`: the `UPDATE` column
+  lists of `instance_security_policy` (:49) and `resource_server_checker`
+  (:56), and the tests that pin those lists (slice 1);
 - design :808 (the amendment) and §7.2 (:660, the deployment
   configuration that is read-only online gains the policy);
 - public-api :449 (the read-only member), a row for
-  `/admin/v1/signature-algorithms`, the `warnings` member and API-156 (if
-  W2); `docs/contracts/errors-retry.md` (`algorithm_refused`);
+  `/admin/v1/signature-algorithms` and API-156 (if W2); no `warnings`
+  member and no new error code, so `_wire/errors.v1.json`,
+  `docs/contracts/errors-retry.md` and the planned
+  `_wire/admin_http.v1.json` are unchanged (section 4, section 5);
 - `service/src/persistence/registry/event_actions.rs` (five actions);
 - `service/src/admin_http/error.rs`: `from_source_write` and
   `from_approval`'s exhaustive match for the new `SourceWriteError`
@@ -895,9 +973,10 @@ Each slice changes these with its code (section 7; not edited here):
   the journeys, not run.
 - Which tests pin the policy row's columns or the trigger's arguments:
   found by searching for the column names, not read in full.
-- Whether reading the latest `change_algorithms` event inside the
-  mirror's transaction needs an index or more than the runtime role's
-  `SELECT` on `audit_event`: not checked.
+- The cost of reading the latest `change_algorithms` event inside the
+  mirror's transaction: the `(tenant_id, sequence)` index (`0002`:381)
+  and the runtime role's `SELECT` on `audit_event`
+  (`runtime_privileges.sql`:52) were read, the query plan was not.
 - Which TLS alert the S6 acceptor would send, and which key agreement
   groups the `ring` default offers: not built, not checked.
 - The sizes in section 7: estimates from the size of comparable modules.
