@@ -23,7 +23,8 @@
 //! The server starts a [`SinkTask`] (D6c) after its start checks when a
 //! sink is configured: it validates the sink off the startup critical path
 //! and then runs the forwarder on the runtime pool until the server's stop
-//! signal. Not here yet: the sink-change handover (D6d, pending a ruling).
+//! signal. Not here yet: the sink-change handover (D6d, ruled 2026-12-04: option (ii) of
+//! `docs/proposals/audit-sink-forwarder.md`).
 //! [`Forwarder::run_once`] is the test entry point.
 //!
 //! # Not configured is not fatal

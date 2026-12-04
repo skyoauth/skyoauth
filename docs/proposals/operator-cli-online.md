@@ -21,7 +21,8 @@ It builds on C4 (`LocalClient::status`, `RestoreVerdict`,
   `{operation_id, signature}` with `signature` hex-encoded ("Recovery
   artifacts"); a read-only operation is added to the local socket
   ("Read-only socket operation", now `status`); how a client reaches a
-  socket inside a pod stays open ("Pod access to the local socket");
+  socket inside a pod stayed open ("Pod access to the local socket"),
+  decided by the user on 2026-12-04: exec into the service container;
   `skyoauth-operator` stays `publish = false`.
 - **Lead picks and rulings, from the repository:** the D1 exit codes 0 to
   4, flags only, help only where a command or a flag is expected, exit 4
@@ -62,8 +63,13 @@ recovery seed. The artifacts carry the recovery between the two:
 
 No online command reads a seed file or takes a private key (proposed): the
 recovery private key never reaches the host. How the binary reaches a
-socket inside a pod is the user's open question; D2 assumes a shell where
-the socket path is visible (`pods/exec`, OQ-TM-9). The service serves the
+socket inside a pod was the user's open question; D2 assumes a shell where
+the socket path is visible (`pods/exec`, OQ-TM-9), and the user ruled
+exactly that (2026-12-04, relayed by the lead): in a pod, the operator
+execs into the service container and runs these commands there, with
+`--socket`, `--service-uid` and the peer check unchanged (the procedure
+is section 7 of [the binding slice](local-socket-binding.md#7-pod-access)).
+The service serves the
 socket from `serve()`, at the path of `SKYOAUTH_LOCAL_SOCKET` (default
 `/run/skyoauth/local.sock`), since slice 1 of
 [the binding slice](local-socket-binding.md); before it, the service's
@@ -406,7 +412,8 @@ As D1 (proposed where D1 did not decide it):
   `SKYOAUTH_LOCAL_SOCKET`, served from `serve()`, no subcommand).
 - The syslog-over-TLS forwarder (tasks §13, D6).
 - A bridge to a socket inside a pod (`Connector` allows one later; the
-  user's question stays open), and non-Unix transports (named pipes).
+  user ruled exec into the service container instead, 2026-12-04), and
+  non-Unix transports (named pipes).
 - Automatic retry, automatic reconcile (Q1), waiting for `settles_at`.
 - M1b's recovery-signed provider transitions (OQ-ADR012-4).
 - JSON output, a configuration file, the environment.
