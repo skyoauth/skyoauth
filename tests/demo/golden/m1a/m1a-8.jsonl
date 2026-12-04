@@ -1,4 +1,4 @@
-{"step":0,"type":"chapter","text":"M1a-8: One single-use proof, two replicas, one issuance"}
+{"step":0,"type":"chapter","text":"M1a-8: One single-use proof, two replicas, one committed consumption"}
 {"step":1,"type":"caption","text":"A single_use proof is consumed once: two replicas present it, and exactly one consumption commits"}
 {"step":2,"type":"note","text":"Captioned library calls at the registry: Consumed means the caller may issue, Replay that it denies;\nthe issuance itself is the token exchange of M2"}
 {"step":3,"type":"caption","text":"Setup: a tenant, the bootstrapped instance, an egress entry and a single_use source"}

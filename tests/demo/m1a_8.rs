@@ -1,6 +1,6 @@
 //! Demo journey M1a-8 (docs/proposals/demo-walkthroughs.md §1, M1a,
 //! optional): the replay primitive: one single-use proof, two replicas,
-//! one issuance. The viewer sees two replicas present the same proof of a
+//! one committed consumption. The viewer sees two replicas present the same proof of a
 //! `single_use` source and exactly one of them consume it, the other
 //! refused as a replay. It maps to A24's M1a stage ("consume primitive: one
 //! consumption across replica pools; replay and store failure denied
@@ -121,7 +121,7 @@ use crate::security::source_rows;
 pub(super) static JOURNEY: Journey = Journey {
     milestone: "M1a",
     id: "M1a-8",
-    title: "One single-use proof, two replicas, one issuance",
+    title: "One single-use proof, two replicas, one committed consumption",
 };
 
 /// The instance's ID, a UUIDv7 (IR-057); not shown.
