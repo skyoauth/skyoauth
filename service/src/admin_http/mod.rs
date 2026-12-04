@@ -92,20 +92,36 @@
 //! of the body is read), then the body's raw bytes up to a bound,
 //! [`WRITE_BODY_LIMIT`] (64 KiB) or a route's own ([`KEYSET_UPLOAD_BODY_LIMIT`],
 //! 128 KiB, for a keyset version upload), counted before any parse. The
-//! body is one `application/json` value whose type refuses unknown members
-//! at every level (`#[serde(deny_unknown_fields)]`), a read-only one
-//! included; a NUL character in any string or member name, a member named
-//! twice in one object, a missing member and a value of the wrong type are
-//! refused too. Each of these is 400 `invalid_request`, an oversize body
-//! included (not 413: each code has one status), and comes from the
-//! request's bytes alone, before the store. The handler's path and query
-//! parse the same way. An update names the revision it expects as the body
-//! member `expected_revision` (an integer), never as an `If-Match` header:
-//! no file of this module reads a request header (the `Content-Type` is
-//! checked by `axum`'s `Json` extractor). A `PATCH` replaces every mutable
-//! member of the object (the body names them all), not a merge. A widening
-//! write's acknowledgement is the optional boolean `acknowledge_widening`,
-//! false when absent and never implied by another member.
+//! request names exactly one `Content-Type`, whose media type is exactly
+//! `application/json` (ASCII case-insensitive, parameters such as
+//! `charset` allowed; not `application/merge-patch+json` or another
+//! `application/*+json`, which `axum`'s `Json` would take), and no query
+//! (a write takes no query parameter: any query component, an empty one
+//! included, is refused). The body is one JSON value whose type refuses
+//! unknown members at every level (`#[serde(deny_unknown_fields)]`), a
+//! read-only one included; a NUL character in any string or member name, a
+//! member named twice in one object, a missing member and a value of the
+//! wrong type are refused too. Every nullable member of a write body is
+//! required unless the contract names it optional: its `Option` takes
+//! `#[serde(deserialize_with = "required")]` (`required` in `write`), so a
+//! missing member is refused where `serde` alone would read it as `null`
+//! (a `PATCH` leaving out `ca_bundle_ref` must not clear it). Each of these
+//! is 400 `invalid_request`, an oversize body included (not 413: each code
+//! has one status), and comes from the request's bytes alone, before the
+//! store. A write handler takes its path as `Result<Path<_>,
+//! PathRejection>` (a query, were one allowed, as `Result<Query<_>,
+//! QueryRejection>`), never a plain `Path<_>`: `axum` runs the path
+//! extractor before the body extractor, so a plain one would refuse a
+//! malformed segment with its own 400 `text/plain` before the peer is
+//! checked. The handler maps it with `parameter` (in `write`), after the
+//! peer: 401 without one, then 400 `invalid_request`. An update names the
+//! revision it expects as the body member `expected_revision` (an
+//! integer), never as an `If-Match` header: the one request header a file
+//! of this module reads is `Content-Type` (in `write`). A `PATCH` replaces
+//! every mutable member of the object (the body names them all), not a
+//! merge. A widening write's acknowledgement is the optional boolean
+//! `acknowledge_widening`, false when absent and never implied by another
+//! member.
 //!
 //! **The transaction** (`run_write` in `write`): `BEGIN ISOLATION LEVEL
 //! READ COMMITTED`, stated rather than taken from the database's default
@@ -117,16 +133,27 @@
 //! one library call, with the state's allowed algorithm set (interim:
 //! [`DEFAULT_ALLOWED_ALGORITHMS`], OQ-TP-3). `COMMIT` on `Ok`, `ROLLBACK` on
 //! any error, which maps through its family's function below and, when it
-//! is a 5xx, is logged with its `Debug` only. A `COMMIT` that fails is 503
-//! without `Retry-After`: the outcome is unknown, so the client reads
-//! before it writes again. A `40001` or `40P01` (serialization failure,
-//! deadlock), in any step or at `COMMIT`, is 503 with `Retry-After: 1`; the
-//! server does not retry it.
+//! is a 5xx, is logged with its `Debug` only. A `COMMIT` that fails with a
+//! SQLSTATE was answered by the server, which rolled back: it maps as the
+//! same error in any other step would (a deferred constraint as its
+//! family). A `40001` or `40P01` (serialization failure, deadlock), in any
+//! step or at `COMMIT`, is therefore 503 with `Retry-After: 1`; the server
+//! does not retry it. A `COMMIT` that fails at the connection, with no
+//! SQLSTATE (an
+//! I/O failure, a closed connection), is 503 without `Retry-After`: the
+//! outcome is unknown. A client cannot tell it from another 503 without
+//! `Retry-After`, so after any of them to a write it reads before it
+//! writes again (an update reads the object; a create, whose ID it does
+//! not know, finds it by its natural key).
 //!
 //! **The response** (`Written` in `write`): an applied create is 201 and an
 //! applied update 200, `{"result":"applied","object":{...}}`, the object
-//! with its new `revision`; a write that a second approver must approve is
-//! 202, `{"result":"pending","operation":{...}}`. Never 204 or 304.
+//! with its new `revision`; an applied delete is 200 with the removed
+//! object as it was, at the expected revision, and no new one (as
+//! [`delete_service_grant`](crate::admin::delete_service_grant) returns
+//! it); a write that a second approver must approve is 202,
+//! `{"result":"pending","operation":{...}}`, and changes no target object.
+//! Never 204 or 304.
 //!
 //! # Errors
 //!
@@ -173,11 +200,12 @@
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
 //! | (request) | malformed path, query or cursor | 400 | `invalid_request` |
-//! | (request) | a write body over its bound, not `application/json`, not one JSON value, with a NUL, an unknown, read-only or repeated member, a missing member or a wrong type | 400 | `invalid_request` |
+//! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
+//! | (request) | a write body over its bound, not one JSON value, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (write) | a peer that names no usable credential | 401 | `unauthenticated` |
-//! | (write) | `COMMIT` failed after the call succeeded (outcome unknown) | 503 | `auth_unavailable` |
-//! | (write) | `40001`, `40P01` at `COMMIT` | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | (write) | `COMMIT` failed at the connection, no SQLSTATE (outcome unknown) | 503 | `auth_unavailable` |
+//! | (write) | `COMMIT` failed with a SQLSTATE (rolled back) | as [`RegistryError`](crate::persistence::registry::RegistryError): `40001`, `40P01` 503 + `Retry-After: 1` | |
 //! | [`IdError`](crate::ids::IdError) | `SourceFailed`, `Exhausted` | 500 | `server_error` (D1: writes nothing) |
 //! | [`IdentityError`](crate::identity::IdentityError) | every variant | 400 | `invalid_request` |
 //! | [`RegistryError`](crate::persistence::registry::RegistryError) | `NotFound` | 404 | `not_found` |

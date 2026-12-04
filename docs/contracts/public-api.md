@@ -501,34 +501,61 @@ codes and their statuses are the admin wire error catalogue's,
 - **API-157** A write's request body MUST be one `application/json` value,
   and the server MUST bound it on its raw bytes before any parse: 64 KiB,
   or 128 KiB for a keyset version upload (inferred: room for a 64 KiB key
-  set and the other members). A body that is not JSON, holds a NUL character
-  in any string or member name, names a member twice in one object, names
-  an unknown or read-only member at any level, lacks a required member or
-  gives a value of the wrong type MUST be rejected, not ignored.
-  `acknowledge_widening` is an optional boolean member, false when absent
-  and never implied by another member. A `PATCH` names every mutable member
-  of the object and replaces them all; it is not a merge patch. The server
-  checks the request's bytes (path, query and body) after the peer identity
-  and before it reads the store.
+  set and the other members). The request MUST name exactly one
+  `Content-Type`, whose media type is exactly `application/json` (compared
+  case-insensitively; parameters such as `charset` allowed); another media
+  type, `application/merge-patch+json` and every other `application/*+json`
+  included, MUST be rejected with 400 `invalid_request`. A write takes no
+  query: a request whose target has a query component (any parameter, an
+  unknown one included, or an empty query) MUST be rejected with 400
+  `invalid_request`, as the reads reject an unknown parameter. A body that
+  is not JSON, holds a NUL
+  character in any string or member name, names a member twice in one
+  object, names an unknown or read-only member at any level, lacks a
+  required member or gives a value of the wrong type MUST be rejected, not
+  ignored. Every nullable member of a write body is required unless this
+  contract names it optional: it is sent as `null` to clear it, and a body
+  that leaves it out MUST be rejected, never read as `null` (a `PATCH`
+  leaving out `ca_bundle_ref` does not clear it). `acknowledge_widening`
+  is an optional boolean member, false when absent and never implied by
+  another member. A `PATCH` names every mutable member of the object and
+  replaces them all; it is not a merge patch. The server checks the
+  request's bytes (path, query and body)
+  after the peer identity and before it reads the store: a request without
+  a verified peer is 401 `unauthenticated` whatever its path, query or
+  body, a malformed path segment included.
 - **API-158** An applied write MUST answer 201 for a create and 200 for an
   update or a delete, with the body
   `{"result":"applied","object":{...}}`, the object carrying its ID and its
-  new `revision` (IR-022). An admin write MUST NOT answer 204 or 304.
+  new `revision` (IR-022). A delete creates no revision: its object is the
+  removed object as it was before the delete, at the expected revision,
+  and its audit event records that revision as the previous one and no new
+  one (as `delete_service_grant` of `service/src/admin/workload.rs` does).
+  An admin write MUST NOT answer 204 or 304.
 - **API-159** A write that waits for a second approver MUST answer 202 with
   the body `{"result":"pending","operation":{...}}`: the pending operation,
   with its ID, `request_digest` and `expires_at`, as the operation reads
-  return it (OQ-API-14), and MUST change nothing else.
+  return it (OQ-API-14), and changes no target object until the approval
+  applies it.
 - **API-160** A write that checks a revision (API-003) MUST carry the
   revision it expects as the body member `expected_revision`, an integer,
   never in a header (no `If-Match`). A create carries none.
 - **API-161** A body over its bound MUST be rejected with 400
   `invalid_request`, not 413, so that each code keeps one status.
 - **API-162** A serialization failure or deadlock of the write's
-  transaction (SQLSTATE `40001`, `40P01`) MUST answer 503
-  `auth_unavailable` with `Retry-After: 1` (ERR-047): nothing was written,
-  and the server does not retry it itself. A `COMMIT` that fails otherwise
-  answers 503 `auth_unavailable` without `Retry-After`, as its outcome is
-  unknown: the client reads the object before it writes again.
+  transaction (SQLSTATE `40001`, `40P01`), before or at `COMMIT`, MUST
+  answer 503 `auth_unavailable` with `Retry-After: 1` (ERR-047): nothing
+  was written, and the server does not retry it itself. A `COMMIT` that
+  fails with another SQLSTATE was answered by the server, which rolled the
+  transaction back: it answers as the same error before `COMMIT` would. A
+  `COMMIT` that fails at the connection, with no SQLSTATE (an I/O failure,
+  a closed connection), answers 503 `auth_unavailable` without
+  `Retry-After`, as its outcome is unknown. A client cannot tell that 503
+  from the other 503s without `Retry-After` (an unavailable store before
+  `COMMIT`), so after every 503 without `Retry-After` to a write it reads
+  before it writes again: an update reads the object by its ID; a create,
+  whose ID the server generates and the client does not know, finds the
+  object by its natural key.
 
 ### 7.2 Approval boundaries
 

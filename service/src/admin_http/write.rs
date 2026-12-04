@@ -1,8 +1,9 @@
 //! The request layer of the admin writes (see the module docs of
 //! [`crate::admin_http`], "Writes"): the body extractor [`AdminWrite`], the
-//! transaction helper [`run_write`] and the response envelope [`Written`].
-//! No route uses them yet; the first write route (S4-1) is their first
-//! production caller.
+//! path and query mapping [`parameter`], the body member helper
+//! [`required`], the transaction helper [`run_write`] and the response
+//! envelope [`Written`]. No route uses them yet; the first write route
+//! (S4-1) is their first production caller.
 
 // Until a write route calls them, everything but the public constants is
 // used by this module's unit tests only.
@@ -15,18 +16,21 @@ use std::{collections::BTreeSet, fmt, pin::Pin, time::SystemTime};
 
 use axum::{
     Json,
-    body::{Body, to_bytes},
-    extract::{FromRequest, FromRequestParts, Request},
-    http::StatusCode,
+    body::to_bytes,
+    extract::{
+        FromRequest, FromRequestParts, Request,
+        rejection::{PathRejection, QueryRejection},
+    },
+    http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde::{
-    Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize,
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use sqlx::{Postgres, Transaction};
 
-use super::{AdminHttpError, AdminPeer, AdminState, from_registry};
+use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::{IdError, IdGenerator, IdKind};
 use crate::jwk::Algorithm;
 use crate::persistence::registry::{RegistryError, authenticate_operator};
@@ -50,14 +54,23 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// A write request's verified peer and its body, `T`, or the request's
 /// refusal: 401 `unauthenticated` without a peer, before a byte of the body
-/// is read, then 400 `invalid_request` for a body that
+/// is read, then 400 `invalid_request` for a request that
+///
+/// - has a query component (`?`, an empty one included): a write takes no
+///   query parameter;
+/// - does not name exactly one `Content-Type` whose media type is
+///   `application/json` ([`is_json_content_type`]: ASCII case-insensitive,
+///   parameters such as `; charset=utf-8` allowed, and no
+///   `application/*+json` such as `application/merge-patch+json`, whose
+///   client would mean an omitted member as "unchanged"); it is the one
+///   request header this module reads;
+///
+/// or a body that
 ///
 /// - exceeds `LIMIT` bytes ([`WRITE_BODY_LIMIT`] by default), counted on
 ///   the raw bytes as they arrive, before any parse (not 413, so the code
 ///   keeps its one status);
-/// - is not `application/json` (the `Content-Type` is checked by `axum`'s
-///   [`Json`] extractor; no code of this module reads a header) or not one
-///   JSON value;
+/// - is not one JSON value;
 /// - holds a NUL character in any string, a member name included, or names
 ///   a member twice in one object, at any depth;
 /// - does not deserialize as `T`: a missing or unknown member, or a value
@@ -65,11 +78,25 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 ///
 /// Unknown members are refused by `T` itself: every body type derives
 /// `Deserialize` with `#[serde(deny_unknown_fields)]`, at every level. A
-/// read-only member is unknown to the body type that leaves it out.
+/// read-only member is unknown to the body type that leaves it out. A
+/// missing member is refused by `T` too, a nullable one included: every
+/// `Option` member of a body type takes
+/// `#[serde(deserialize_with = "required")]` ([`required`]) unless the
+/// contract names it optional, so that an omitted member is never read as
+/// `null` (a `PATCH` that leaves out `ca_bundle_ref` must not clear it).
 ///
 /// As a [`FromRequest`] extractor it is a handler's last argument; it
 /// extracts the [`AdminPeer`] itself, so a write handler takes no separate
 /// peer argument and cannot read the body before the peer.
+///
+/// `axum` runs every other extractor of a handler (the head extractors)
+/// before this one, so a write handler takes its path as
+/// `Result<Path<_>, PathRejection>` (and a query, should one ever be
+/// allowed, as `Result<Query<_>, QueryRejection>`), never a plain
+/// `Path<_>` or `Query<_>`, which would refuse a malformed segment with
+/// its own 400 `text/plain` before the peer is checked. The handler maps
+/// the `Result` with [`parameter`], in its body, after this extractor has
+/// checked the peer: 401 without one, then 400 `invalid_request`.
 #[derive(Debug)]
 pub(super) struct AdminWrite<T, const LIMIT: usize = WRITE_BODY_LIMIT> {
     pub(super) peer: AdminPeer,
@@ -86,13 +113,15 @@ where
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, body) = request.into_parts();
         let peer = AdminPeer::from_request_parts(&mut parts, state).await?;
+        if parts.uri.query().is_some() || !is_json_content_type(&parts) {
+            return Err(AdminHttpError::INVALID_REQUEST);
+        }
         // Stops reading once the bound is passed: an oversize body is never
         // buffered whole, and never parsed.
         let Ok(bytes) = to_bytes(body, LIMIT).await else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
-        let request = Request::from_parts(parts, Body::from(bytes.clone()));
-        let Ok(Json(body)) = Json::<T>::from_request(request, state).await else {
+        let Ok(body) = serde_json::from_slice::<T>(&bytes) else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
         if !is_strict_json(&bytes) {
@@ -100,6 +129,57 @@ where
         }
         Ok(Self { peer, body })
     }
+}
+
+/// Whether the request names exactly one `Content-Type`, whose media type
+/// (before any `;`) is `application/json`, compared ASCII
+/// case-insensitively. Exact: not `axum`'s [`Json`] check, which also
+/// takes `application/*+json` (`application/merge-patch+json`,
+/// `application/problem+json`).
+fn is_json_content_type(parts: &Parts) -> bool {
+    let mut values = parts.headers.get_all(header::CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or_default().trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+/// The rejection of a path or query extractor that a write handler takes
+/// as a `Result` (see [`AdminWrite`]): [`PathRejection`] or
+/// [`QueryRejection`].
+pub(super) trait ParameterRejection {}
+
+impl ParameterRejection for PathRejection {}
+
+impl ParameterRejection for QueryRejection {}
+
+/// A write handler's path (or query), or 400 `invalid_request`: the
+/// project's JSON error body, never the extractor's own `text/plain` one.
+/// Called in the handler's body, so after [`AdminWrite`] checked the peer
+/// (see there): `let Path(id) = parameter(path)?;`.
+pub(super) fn parameter<P, R: ParameterRejection>(
+    extracted: Result<P, R>,
+) -> Result<P, AdminHttpError> {
+    extracted.map_err(|_| AdminHttpError::INVALID_REQUEST)
+}
+
+/// The `deserialize_with` of every nullable member of a write body that
+/// the contract does not name optional:
+/// `#[serde(deserialize_with = "required")]` on an `Option<T>` member. A
+/// missing member is then refused ("missing field"), where `serde` alone
+/// would read it as `None`; `null` is `None` and a value is `Some`. A
+/// member the contract names optional keeps `serde`'s default (as
+/// `acknowledge_widening`, `#[serde(default)]`).
+pub(super) fn required<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 /// Whether `bytes` are one JSON value with no NUL character in any string
@@ -203,8 +283,8 @@ pub(super) struct WriteCall<'a, const N: usize> {
 pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>;
 
 /// Runs one write: the transaction of every admin write handler, after its
-/// request was parsed (by [`AdminWrite`] and the handler's path and query,
-/// from the request's bytes alone).
+/// request was parsed (by [`AdminWrite`] and, through [`parameter`], the
+/// handler's path, from the request's bytes alone).
 ///
 /// 1. `BEGIN ISOLATION LEVEL READ COMMITTED` on the state's pool.
 /// 2. [`authenticate_operator`] in that transaction: a peer that names no
@@ -218,11 +298,16 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    `From<&E> for AdminHttpError` of `error`); a 5xx is logged with the
 ///    error's `Debug`, which holds no value of the request.
 ///
-/// A failed `COMMIT` is 503 `auth_unavailable` without `Retry-After`: the
-/// outcome is unknown, so the client reads before it writes again. A
-/// `40001` or `40P01`, from any step or from the `COMMIT`, is 503 with
-/// `Retry-After: 1` (the transaction rolled back, so a retry of the whole
-/// request may succeed); the server never retries it itself.
+/// A `COMMIT` that fails with a SQLSTATE was answered by the server, so the
+/// transaction rolled back and the outcome is known: the error maps as the
+/// same error from any other step would ([`RegistryError::from`], then its
+/// family's mapping). A `40001` or `40P01`, from any step or from the
+/// `COMMIT`, is therefore 503 with `Retry-After: 1` (a retry of the whole request
+/// may succeed); the server never retries it itself. A `COMMIT` that fails
+/// at the connection, with no SQLSTATE (an I/O failure, a closed
+/// connection), is 503 `auth_unavailable` without `Retry-After`: the
+/// outcome is unknown, so the client reads before it writes again, as
+/// after every 503 without `Retry-After` to a write (public-api API-162).
 pub(super) async fn run_write<const N: usize, T, E>(
     state: &AdminState,
     peer: &AdminPeer,
@@ -321,24 +406,20 @@ where
     mapped
 }
 
-/// A failed `COMMIT` after the call succeeded: 503 with `Retry-After` for
-/// a `40001` or `40P01` (nothing committed), else 503 without it (the
-/// outcome is unknown).
+/// A failed `COMMIT` after the call succeeded: with a SQLSTATE, the server
+/// answered and rolled back, so the error maps as [`RegistryError`] (a
+/// `40001` or `40P01` a retryable 503, a deferred constraint as its
+/// family says); without one, the connection failed and the outcome is
+/// unknown: 503 without `Retry-After`.
 fn commit_failed(err: sqlx::Error) -> AdminHttpError {
-    let err = RegistryError::from(err);
-    tracing::warn!(error = ?err, "admin write commit failed");
-    match err {
-        RegistryError::Retry(_) => from_registry(&err),
-        RegistryError::NotFound
-        | RegistryError::StaleRevision
-        | RegistryError::AlreadyExists { .. }
-        | RegistryError::Invariant { .. }
-        | RegistryError::Guard
-        | RegistryError::UnreadableTimestamp { .. }
-        | RegistryError::Other(_)
-        | RegistryError::ReservedActorId
-        | RegistryError::RequiredPredicate { .. } => AdminHttpError::AUTH_UNAVAILABLE,
+    let answered = err
+        .as_database_error()
+        .is_some_and(|database| database.code().is_some());
+    if answered {
+        return failed(&RegistryError::from(err));
     }
+    tracing::warn!(error = ?err, "admin write commit failed, outcome unknown");
+    AdminHttpError::AUTH_UNAVAILABLE
 }
 
 /// A write's success: an applied create (201), an applied update (200), or
@@ -377,8 +458,8 @@ mod tests {
 
     use axum::{
         Extension, Router,
-        body::to_bytes,
-        extract::{Path, State, rejection::PathRejection},
+        body::{Body, to_bytes},
+        extract::{Path, Query, State},
         http::{Method, header},
         routing::{patch, post},
     };
@@ -391,7 +472,9 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::admin_http::{ADMIN_WRITE_ROUTES, admin_router, finish, routes};
+    use crate::admin_http::{
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, admin_router, finish, routes,
+    };
     use crate::operation::SystemClock;
 
     /// The DER `SubjectPublicKeyInfo` of an Ed25519 key (as in `peer.rs`).
@@ -405,16 +488,20 @@ mod tests {
         AdminPeer::from_peer_spki(&ED25519_SPKI).unwrap()
     }
 
-    /// The test write routes: a create, an update with a path parameter, and
-    /// an upload with the keyset upload's bound. Test-only: the production
-    /// router has no write route yet.
+    /// The test write routes: a create, an update and a delete on one path
+    /// with a path parameter (mapped by [`parameter`]), an upload with the
+    /// keyset upload's bound, and a create beside a read (`GET` of
+    /// [`INSTANCE_OPERATIONS`]). Test-only: the production router has no
+    /// write route yet.
     const PROBES: &str = "/admin/v1/test-probes";
     const PROBE: &str = "/admin/v1/test-probes/{probe}";
     const UPLOADS: &str = "/admin/v1/test-uploads";
-    const TEST_WRITE_ROUTES: [(Method, &str); 3] = [
+    const TEST_WRITE_ROUTES: [(Method, &str); 5] = [
         (Method::POST, PROBES),
         (Method::PATCH, PROBE),
+        (Method::DELETE, PROBE),
         (Method::POST, UPLOADS),
+        (Method::POST, INSTANCE_OPERATIONS),
     ];
 
     /// A write body: `name` picks what the probe's call does (see
@@ -441,6 +528,19 @@ mod tests {
     struct Nested {
         #[expect(dead_code, reason = "only parsed")]
         value: String,
+    }
+
+    /// A body with nullable members: two that the contract would leave
+    /// required ([`required`]) and one it names optional.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NullableBody {
+        #[serde(deserialize_with = "required")]
+        discovery_url: Option<String>,
+        #[serde(deserialize_with = "required")]
+        ca_bundle_ref: Option<Nested>,
+        #[serde(default)]
+        note: Option<String>,
     }
 
     /// The upload's body: any JSON value, as a raw JWKS.
@@ -553,9 +653,7 @@ mod tests {
         write: AdminWrite<ProbeBody>,
     ) -> Result<Written<ProbeObject, PendingProbe>, AdminHttpError> {
         let AdminWrite { peer, body } = write;
-        let Ok(Path(id)) = path else {
-            return Err(AdminHttpError::INVALID_REQUEST);
-        };
+        let Path(id) = parameter(path)?;
         run_write(&state, &peer, [], |transaction, call| {
             Box::pin(async move {
                 sqlx::query("SELECT 1").execute(&mut **transaction).await?;
@@ -600,8 +698,9 @@ mod tests {
     fn test_router(state: AdminState) -> Router {
         let writes = Router::new()
             .route(PROBES, post(create_probe))
-            .route(PROBE, patch(update_probe))
-            .route(UPLOADS, post(upload));
+            .route(PROBE, patch(update_probe).delete(update_probe))
+            .route(UPLOADS, post(upload))
+            .route(INSTANCE_OPERATIONS, post(create_probe));
         finish(routes().merge(writes), state)
     }
 
@@ -739,6 +838,13 @@ mod tests {
             Some("application/x-www-form-urlencoded"),
             Some("application/jsonx"),
             Some("json"),
+            // `axum`'s `Json` takes these; a write does not (exact media
+            // type).
+            Some("application/merge-patch+json"),
+            Some("application/problem+json"),
+            Some("application/json-patch+json"),
+            Some("application/json, text/plain"),
+            Some(""),
         ] {
             let request = request(&Method::POST, "/", content_type, valid, Some(peer()));
             assert_eq!(
@@ -747,14 +853,26 @@ mod tests {
                 "{content_type:?}"
             );
         }
-        let request = request(
-            &Method::POST,
-            "/",
-            Some("application/json; charset=utf-8"),
-            valid,
-            Some(peer()),
+        for content_type in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+            "application/json ; charset=utf-8",
+            "Application/JSON",
+        ] {
+            let request = request(&Method::POST, "/", Some(content_type), valid, Some(peer()));
+            assert!(probe_body(request).await.is_ok(), "{content_type}");
+        }
+        // Two `Content-Type` headers, even both `application/json`.
+        let mut twice = json(valid);
+        twice.headers_mut().append(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
         );
-        assert!(probe_body(request).await.is_ok());
+        assert_eq!(
+            probe_body(twice).await.unwrap_err(),
+            AdminHttpError::INVALID_REQUEST
+        );
         for body in [
             "",
             " ",
@@ -905,6 +1023,106 @@ mod tests {
         assert_eq!(set.expected_revision, i64::MAX);
     }
 
+    /// A nullable member under [`required`] is refused when missing, `None`
+    /// when `null` and `Some` with a value; an optional one is `None` when
+    /// missing.
+    #[tokio::test]
+    async fn a_required_nullable_member_must_be_present() {
+        let nullable = |body: &'static str| extract::<NullableBody, WRITE_BODY_LIMIT>(json(body));
+        for body in [
+            r#"{"ca_bundle_ref":null}"#,
+            r#"{"discovery_url":null}"#,
+            r#"{"note":"n"}"#,
+            "{}",
+            r#"{"discovery_url":5,"ca_bundle_ref":null}"#,
+            r#"{"discovery_url":null,"ca_bundle_ref":{"other":"v"}}"#,
+        ] {
+            assert_eq!(
+                nullable(body).await.unwrap_err(),
+                AdminHttpError::INVALID_REQUEST,
+                "{body}"
+            );
+        }
+        let null = nullable(r#"{"discovery_url":null,"ca_bundle_ref":null}"#)
+            .await
+            .unwrap()
+            .body;
+        assert_eq!(null.discovery_url, None);
+        assert!(null.ca_bundle_ref.is_none());
+        assert_eq!(null.note, None);
+        let set = nullable(
+            r#"{"discovery_url":"https://idp.example/","ca_bundle_ref":{"value":"v"},"note":null}"#,
+        )
+        .await
+        .unwrap()
+        .body;
+        assert_eq!(set.discovery_url.as_deref(), Some("https://idp.example/"));
+        assert!(set.ca_bundle_ref.is_some());
+        assert_eq!(set.note, None);
+        // The helper alone, on `serde_json`'s own deserializer.
+        let mut empty = serde_json::Deserializer::from_str("");
+        assert!(required::<_, String>(&mut empty).is_err());
+        let mut null = serde_json::Deserializer::from_str("null");
+        assert_eq!(required::<_, String>(&mut null).unwrap(), None);
+        let mut value = serde_json::Deserializer::from_str(r#""v""#);
+        assert_eq!(
+            required::<_, String>(&mut value).unwrap().as_deref(),
+            Some("v")
+        );
+    }
+
+    /// A write takes no query: any query component, an empty one included,
+    /// is 400 with a peer and 401 without one.
+    #[tokio::test]
+    async fn a_query_is_400_after_the_peer() {
+        let valid = r#"{"name":"a","expected_revision":1}"#;
+        for uri in ["/?x=1", "/?", "/?expected_revision=1", "/?name=a&name=b"] {
+            let with_peer = request(
+                &Method::POST,
+                uri,
+                Some("application/json"),
+                valid,
+                Some(peer()),
+            );
+            assert_eq!(
+                probe_body(with_peer).await.unwrap_err(),
+                AdminHttpError::INVALID_REQUEST,
+                "{uri}"
+            );
+            let without = request(&Method::POST, uri, Some("application/json"), valid, None);
+            assert_eq!(
+                probe_body(without).await.unwrap_err(),
+                AdminHttpError::UNAUTHENTICATED,
+                "{uri}"
+            );
+        }
+    }
+
+    /// [`parameter`] maps a path and a query rejection to 400
+    /// `invalid_request` and passes a value through.
+    #[tokio::test]
+    async fn parameter_maps_both_rejections_to_400() {
+        let (mut parts, ()) = Request::builder()
+            .uri("/x?limit=a")
+            .body(())
+            .unwrap()
+            .into_parts();
+        // No route matched, so no path parameter: a `PathRejection`.
+        let path = Path::<String>::from_request_parts(&mut parts, &()).await;
+        assert_eq!(
+            parameter(path).unwrap_err(),
+            AdminHttpError::INVALID_REQUEST
+        );
+        let query = Query::<BTreeMap<String, u32>>::try_from_uri(&parts.uri);
+        assert_eq!(
+            parameter(query).unwrap_err(),
+            AdminHttpError::INVALID_REQUEST
+        );
+        let uri = "/x?limit=5".parse().unwrap();
+        let Query(query) = parameter(Query::<BTreeMap<String, u32>>::try_from_uri(&uri)).unwrap();
+        assert_eq!(query["limit"], 5);
+    }
+
     /// The bound holds while the body is still arriving: an oversize body
     /// that never ends is refused once the bound is passed, and a request
     /// without a peer before any of its body is read. Over a real
@@ -980,6 +1198,19 @@ mod tests {
             .replace('}', "")
     }
 
+    /// `route` with its last parameter a segment no `String` decodes from
+    /// (`%FF`, not UTF-8) and the others filled in; `None` without a
+    /// parameter.
+    fn with_malformed_segment(route: &str) -> Option<String> {
+        let start = route.rfind('{')?;
+        let end = start + route[start..].find('}')?;
+        Some(filled(&format!(
+            "{}%FF{}",
+            &route[..start],
+            &route[end + 1..]
+        )))
+    }
+
     async fn status_and_body(router: Router, request: Request) -> (StatusCode, String) {
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -988,50 +1219,96 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    /// Without a store: every write route and method is 401 without a
-    /// peer, whatever the body; with one, the route's method is 400 for a
-    /// malformed body and the others are 404, all before the store is
-    /// reached; an unknown path beside a route is 404.
-    async fn check_write_routes(router: impl Fn() -> Router, table: &[(Method, &str)]) {
-        for (route_method, route) in table {
+    /// What a route answers with a peer, by method: its own handler for a
+    /// write method that `writes` lists for it (`Some(true)`) and for the
+    /// `GET` of a read of [`ADMIN_ROUTES`] (`Some(false)`), the fallback
+    /// (404) for any other method (`None`). Built from both tables, so a
+    /// path that is a read and a write expects both handlers.
+    fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
+        if writes
+            .iter()
+            .any(|(write, path)| *path == route && write == method)
+        {
+            Some(true)
+        } else if ADMIN_ROUTES.contains(&route) && method == Method::GET {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Without a store: every path of a write route, with each method, is
+    /// 401 without a peer, whatever the body, the query or the path
+    /// segment; with one, a write method of the path (from `writes`) is 400
+    /// for a malformed body, a query or a malformed segment, a read's `GET`
+    /// is 400 for a malformed segment (its other cases reach the store and
+    /// are the reads' tests'), and every other method is 404, all before
+    /// the store is reached; an unknown path beside a route is 404.
+    async fn check_write_routes(router: impl Fn() -> Router, writes: &[(Method, &str)]) {
+        let mut routes: Vec<&str> = writes.iter().map(|(_, route)| *route).collect();
+        routes.sort_unstable();
+        routes.dedup();
+        for route in routes {
             let path = filled(route);
-            for method in &METHODS {
-                for (content_type, body) in malformed_bodies() {
+            let mut cases: Vec<(String, Option<&str>, Vec<u8>)> = malformed_bodies()
+                .into_iter()
+                .map(|(content_type, body)| (path.clone(), content_type, body))
+                .collect();
+            for query in ["?x=1", "?", "?expected_revision=1"] {
+                cases.push((
+                    format!("{path}{query}"),
+                    Some("application/json"),
+                    b"{}".to_vec(),
+                ));
+            }
+            let malformed = with_malformed_segment(route);
+            if let Some(malformed) = &malformed {
+                cases.push((malformed.clone(), Some("application/json"), b"{}".to_vec()));
+            }
+            for (uri, content_type, body) in cases {
+                for method in &METHODS {
                     let (status, text) = status_and_body(
                         router(),
-                        request(method, &path, content_type, body.clone(), None),
+                        request(method, &uri, content_type, body.clone(), None),
                     )
                     .await;
-                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
                     if method != Method::HEAD {
-                        assert_eq!(text, r#"{"error":"unauthenticated"}"#);
+                        assert_eq!(text, r#"{"error":"unauthenticated"}"#, "{method} {uri}");
+                    }
+                    let handler = handled_by(route, writes, method);
+                    let is_malformed = malformed.as_deref() == Some(uri.as_str());
+                    if handler == Some(false) && !is_malformed {
+                        continue;
                     }
                     let (status, text) = status_and_body(
                         router(),
-                        request(method, &path, content_type, body, Some(peer())),
+                        request(method, &uri, content_type, body.clone(), Some(peer())),
                     )
                     .await;
-                    if method == route_method {
-                        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
-                        assert_eq!(text, r#"{"error":"invalid_request"}"#);
+                    if handler.is_some() {
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+                        assert_eq!(text, r#"{"error":"invalid_request"}"#, "{method} {uri}");
                     } else {
-                        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+                        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
                     }
                 }
             }
             for unknown in [format!("{path}/x"), format!("{path}/"), path.to_uppercase()] {
-                let (status, _) = status_and_body(
-                    router(),
-                    request(
-                        route_method,
-                        &unknown,
-                        Some("application/json"),
-                        "{}",
-                        Some(peer()),
-                    ),
-                )
-                .await;
-                assert_eq!(status, StatusCode::NOT_FOUND, "{route_method} {unknown}");
+                for (method, _) in writes.iter().filter(|(_, path)| *path == route) {
+                    let (status, _) = status_and_body(
+                        router(),
+                        request(
+                            method,
+                            &unknown,
+                            Some("application/json"),
+                            "{}",
+                            Some(peer()),
+                        ),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{method} {unknown}");
+                }
             }
         }
     }
@@ -1039,10 +1316,43 @@ mod tests {
     #[tokio::test]
     async fn every_write_route_refuses_before_the_store() {
         check_write_routes(|| admin_router(state()), &ADMIN_WRITE_ROUTES).await;
-        check_write_routes(|| test_router(state()), &TEST_WRITE_ROUTES).await;
+        let test_writes: Vec<(Method, &str)> = ADMIN_WRITE_ROUTES
+            .into_iter()
+            .chain(TEST_WRITE_ROUTES)
+            .collect();
+        check_write_routes(|| test_router(state()), &test_writes).await;
+        let probe = r#"{"name":"a","expected_revision":1}"#;
+        // A well-formed body with a malformed segment or a query is 401
+        // without a peer, and 400 with one, before the store (which this
+        // pool would answer 503).
+        for (method, path) in [
+            (Method::PATCH, "/admin/v1/test-probes/%FF"),
+            (Method::DELETE, "/admin/v1/test-probes/%FF"),
+            (
+                Method::PATCH,
+                "/admin/v1/test-probes/tsrc_1?expected_revision=1",
+            ),
+            (Method::POST, "/admin/v1/test-probes?x=1"),
+            (Method::POST, "/admin/v1/test-probes?"),
+            (Method::POST, "/admin/v1/operations?limit=1"),
+        ] {
+            let (status, text) = status_and_body(
+                test_router(state()),
+                request(&method, path, Some("application/json"), probe, None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(text, r#"{"error":"unauthenticated"}"#);
+            let (status, text) = status_and_body(
+                test_router(state()),
+                request(&method, path, Some("application/json"), probe, Some(peer())),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
+            assert_eq!(text, r#"{"error":"invalid_request"}"#);
+        }
         // A well-formed body passes the request layer and reaches the store,
         // which this pool never connects to: 503, the outage.
-        let probe = r#"{"name":"a","expected_revision":1}"#;
         for (method, path, body) in [
             (Method::POST, PROBES, probe.to_owned()),
             (
@@ -1050,6 +1360,12 @@ mod tests {
                 "/admin/v1/test-probes/tsrc_1",
                 probe.to_owned(),
             ),
+            (
+                Method::DELETE,
+                "/admin/v1/test-probes/tsrc_1",
+                probe.to_owned(),
+            ),
+            (Method::POST, INSTANCE_OPERATIONS, probe.to_owned()),
             (
                 Method::POST,
                 UPLOADS,
@@ -1155,6 +1471,7 @@ mod tests {
     /// tests (see `service/tests/common/mod.rs`).
     mod database {
         use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
@@ -1478,25 +1795,54 @@ mod tests {
             db.drop().await;
         }
 
-        /// A `40001` in the call, and one at `COMMIT`, is 503 with
-        /// `Retry-After: 1`, and nothing is written; another failure of the
-        /// `COMMIT` is 503 without it.
+        /// A `40001` in the call, and one or a `40P01` at `COMMIT`, is 503
+        /// with `Retry-After: 1`, and nothing is written; another SQLSTATE
+        /// at `COMMIT` was answered by the server, which rolled back, so it
+        /// maps as the same error before `COMMIT` would: a guard is 409, an
+        /// unknown SQLSTATE or a unique violation of no known constraint
+        /// 500, never the 503 of an unknown outcome.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-        async fn a_serialization_failure_is_a_retryable_503() {
+        async fn a_failed_commit_with_a_sqlstate_maps_by_its_family() {
             let db = Db::create().await;
             let state = state_of(&db);
-            for (name, retry) in [
-                ("serialize", Some("1")),
-                ("commit-40001", Some("1")),
-                ("commit-40P01", Some("1")),
-                ("commit-P0001", None),
-                ("commit-23505", None),
+            for (name, status, retry, code) in [
+                (
+                    "serialize",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1"),
+                    "auth_unavailable",
+                ),
+                (
+                    "commit-40001",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1"),
+                    "auth_unavailable",
+                ),
+                (
+                    "commit-40P01",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1"),
+                    "auth_unavailable",
+                ),
+                ("commit-SK001", StatusCode::CONFLICT, None, "conflict"),
+                (
+                    "commit-P0001",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    "server_error",
+                ),
+                (
+                    "commit-23505",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    "server_error",
+                ),
             ] {
-                let (status, retry_after, body) = create(&state, KEY, name).await;
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                let (actual, retry_after, body) = create(&state, KEY, name).await;
+                assert_eq!(actual, status, "{name}");
                 assert_eq!(retry_after.as_deref(), retry, "{name}");
-                assert_eq!(body, error("auth_unavailable"));
+                assert_eq!(body, error(code), "{name}");
                 assert_eq!(rows(db.pool(), name).await, 0, "{name}");
             }
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM write_probe_commit")
@@ -1507,6 +1853,120 @@ mod tests {
             // The pool is still usable after each failure.
             let (status, _, _) = create(&state, KEY, "after").await;
             assert_eq!(status, StatusCode::CREATED);
+            db.drop().await;
+        }
+
+        /// An SQL error of the credential check is 500 `server_error`:
+        /// neither the 401 of a credential that is not usable nor the 503
+        /// of an outage, and nothing is written. The check's table is
+        /// renamed in the test's own database (42P01 at the check).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_credential_check_error_is_500() {
+            let db = Db::create().await;
+            sqlx::raw_sql("ALTER TABLE admin_credential RENAME TO admin_credential_renamed")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            let (status, retry, body) = create(&state_of(&db), KEY, "unchecked").await;
+            assert_eq!((status, retry), (StatusCode::INTERNAL_SERVER_ERROR, None));
+            assert_eq!(body, error("server_error"));
+            assert_eq!(rows(db.pool(), "unchecked").await, 0);
+            db.drop().await;
+        }
+
+        /// The simple-query message of sqlx's `COMMIT`: `Q`, the length
+        /// (4 + 7) and the text with its NUL.
+        const COMMIT_MESSAGE: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
+
+        /// A TCP proxy to `target` that forwards every byte both ways until
+        /// the client sends [`COMMIT_MESSAGE`], and then closes both
+        /// connections without forwarding it: the client loses its
+        /// connection at `COMMIT`, with no SQLSTATE, and the server rolls
+        /// the transaction back. Returns its port and the count of its
+        /// cuts.
+        async fn commit_cutting_proxy(target: (String, u16)) -> (u16, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cuts = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&cuts);
+            tokio::spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let target = target.clone();
+                    let cuts = Arc::clone(&counted);
+                    tokio::spawn(async move {
+                        let Ok(server) = TcpStream::connect(target).await else {
+                            return;
+                        };
+                        let (mut client_read, mut client_write) = client.into_split();
+                        let (mut server_read, mut server_write) = server.into_split();
+                        let upstream = async {
+                            let mut buffer = vec![0; 8192];
+                            // The bytes seen so far that may start the
+                            // message, across reads.
+                            let mut seen = Vec::new();
+                            loop {
+                                let read = match client_read.read(&mut buffer).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(read) => read,
+                                };
+                                seen.extend_from_slice(&buffer[..read]);
+                                if seen
+                                    .windows(COMMIT_MESSAGE.len())
+                                    .any(|window| window == COMMIT_MESSAGE)
+                                {
+                                    cuts.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                }
+                                if server_write.write_all(&buffer[..read]).await.is_err() {
+                                    return;
+                                }
+                                let keep = seen.len().saturating_sub(COMMIT_MESSAGE.len() - 1);
+                                seen.drain(..keep);
+                            }
+                        };
+                        let downstream = tokio::io::copy(&mut server_read, &mut client_write);
+                        tokio::select! {
+                            () = upstream => {}
+                            _ = downstream => {}
+                        }
+                    });
+                }
+            });
+            (port, cuts)
+        }
+
+        /// A `COMMIT` that fails at the connection, with no SQLSTATE, is 503
+        /// `auth_unavailable` without `Retry-After`: the outcome is unknown
+        /// to the client (here the server rolled back).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_connection_lost_at_commit_is_503_without_retry_after() {
+            let db = Db::create().await;
+            let options = PgConnectOptions::from_str(&db.admin_url).unwrap();
+            let target = (options.get_host().to_owned(), options.get_port());
+            let (port, cuts) = commit_cutting_proxy(target).await;
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_with(
+                    options
+                        .database(&db.name)
+                        .host("127.0.0.1")
+                        .port(port)
+                        .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+                )
+                .await
+                .unwrap();
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (status, retry, body) = create(&state, KEY, "cut").await;
+            assert_eq!((status, retry), (StatusCode::SERVICE_UNAVAILABLE, None));
+            assert_eq!(body, error("auth_unavailable"));
+            // The write reached `COMMIT`: the 503 is not an earlier step's.
+            assert_eq!(cuts.load(Ordering::SeqCst), 1);
+            assert_eq!(rows(db.pool(), "cut").await, 0);
+            pool.close().await;
             db.drop().await;
         }
     }
