@@ -48,8 +48,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # trust writers (`create_trust_keyset_version`,
 # `update_trust_keyset_version`, `create_trust_source`,
 # `update_trust_source`), the operator writers (`create_admin_identity`,
-# `create_admin_credential`, `create_admin_role_binding`,
-# `update_admin_role_binding`), `append_audit_event` and the operation-row
+# `create_admin_credential`, which stores an identity string as given,
+# `create_admin_credential_from_key`, which derives it from a DER key,
+# `create_admin_role_binding`, `update_admin_role_binding`),
+# `append_audit_event` and the operation-row
 # writers (`insert_administrative_operation`,
 # `consume_administrative_operation`, `revoke_administrative_operation`),
 # the registry writers that only `crate::admin`'s audited writes call, of

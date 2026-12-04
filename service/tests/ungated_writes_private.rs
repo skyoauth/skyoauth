@@ -153,8 +153,11 @@ const REGISTRY_UNGATED: [&str; 4] = [
 
 /// The registry writers that PR 10 and the hardening after it made
 /// crate-private, by the private module of `persistence::registry` that
-/// defines them: the operator writers (`pub(super)`: the three creates are
-/// called only by the registry's `bootstrap` and `recovery`, the update by
+/// defines them: the operator writers (`pub(super)`: the creates, the
+/// credential's in two forms, `create_admin_credential`, which derives the
+/// identity from a DER key, and `insert_admin_credential`, which stores a
+/// given one, since S5a, are called only by the registry's `bootstrap`
+/// and `recovery`, the update by
 /// nothing in the crate), the audit append and the operation-row writers
 /// (`pub(crate)`: `crate::operation`, `crate::trust` and `crate::admin` call
 /// the append, the first the operation-row writers), the resource server,
@@ -165,9 +168,10 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// the principal binding, grant list-set and trust keyset writers that
 /// nothing in the crate calls (`pub(super)`, each with the update's
 /// `expect(dead_code)`).
-const REGISTRY_PRIVATE: [(&str, &str); 39] = [
+const REGISTRY_PRIVATE: [(&str, &str); 40] = [
     ("operator", "create_admin_identity"),
     ("operator", "create_admin_credential"),
+    ("operator", "insert_admin_credential"),
     ("operator", "create_admin_role_binding"),
     ("operator", "update_admin_role_binding"),
     ("events", "append_audit_event"),
@@ -347,7 +351,7 @@ const SCOPED: [(&str, &str); 9] = [
 
 /// The registry items of the same tables that stay public: the readers,
 /// and the row and input types the test-support wrappers take and return.
-const REGISTRY_PUBLIC: [&str; 79] = [
+const REGISTRY_PUBLIC: [&str; 88] = [
     "get_trust_keyset_version",
     "list_trust_keyset_versions",
     "get_trust_source",
@@ -360,9 +364,18 @@ const REGISTRY_PUBLIC: [&str; 79] = [
     "get_admin_identity",
     "get_admin_credential",
     "get_admin_role_binding",
+    "list_admin_identities",
+    "list_admin_credentials",
+    "list_admin_role_bindings",
+    "AdminCredentialSummary",
+    "is_valid_trust_anchor_ref",
+    "MAX_TRUST_ANCHOR_REF",
+    "InstanceBootstrap",
+    "BootstrapInput",
     "NewAdminIdentity",
     "AdminIdentity",
     "NewAdminCredential",
+    "NewAdminCredentialKey",
     "AdminCredential",
     "NewAdminRoleBinding",
     "AdminRoleBindingChanges",
@@ -480,6 +493,14 @@ const IDS_PUBLIC: [&str; 5] = ["IdGenerator", "IdError", "IdKind", "encode_id", 
 /// predictable ID generator for a write path to take.
 const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"];
 
+/// The test-only bootstrap input, whose credential is an identity string
+/// stored as given, at its re-export: a normal build has none, so
+/// `bootstrap_instance` takes only the DER key of an `InstanceBootstrap`
+/// there (S5a). Its path through its defining module is not probed: the
+/// module `bootstrap` is private, so that path fails (E0603) with or
+/// without the type and could not fail this test.
+const REGISTRY_TEST_ONLY: [&str; 1] = ["persistence::registry::BootstrapRequest"];
+
 /// Where the library's source, comments and literals aside, names a bare
 /// registry writer, a writer of [`REGISTRY_PRIVATE`], a step of [`STEPS`] or a
 /// caller of [`CALLERS`], one entry per line: the file under `src`, the first
@@ -583,19 +604,24 @@ persistence/registry/mod.rs | pub(crate) use events::{append_audit_event, push_s
 persistence/registry/mod.rs | pub(crate) use operation::{ | insert_administrative_operation | 1
 persistence/registry/mod.rs | pub(crate) use operation::{ | consume_administrative_operation | 1
 persistence/registry/mod.rs | pub(crate) use operation::{ | revoke_administrative_operation | 1
-persistence/registry/mod.rs | use operator::{create_admin_credential, create_admin_identity, create_admin_role_binding}; | create_admin_identity | 1
-persistence/registry/mod.rs | use operator::{create_admin_credential, create_admin_identity, create_admin_role_binding}; | create_admin_credential | 1
-persistence/registry/mod.rs | use operator::{create_admin_credential, create_admin_identity, create_admin_role_binding}; | create_admin_role_binding | 1
+persistence/registry/mod.rs | use operator::{ | create_admin_identity | 1
+persistence/registry/mod.rs | use operator::{ | create_admin_credential | 1
+persistence/registry/mod.rs | use operator::{ | insert_admin_credential | 1
+persistence/registry/mod.rs | use operator::{ | create_admin_role_binding | 1
 persistence/registry/events.rs | pub(crate) async fn append_audit_event( | append_audit_event | 1
 persistence/registry/operation.rs | pub(crate) async fn insert_administrative_operation( | insert_administrative_operation | 1
 persistence/registry/operation.rs | pub(crate) async fn consume_administrative_operation( | consume_administrative_operation | 1
 persistence/registry/operation.rs | pub(crate) async fn revoke_administrative_operation( | revoke_administrative_operation | 1
 persistence/registry/operator.rs | pub(super) async fn create_admin_identity<'e>( | create_admin_identity | 1
 persistence/registry/operator.rs | pub(super) async fn create_admin_credential<'e>( | create_admin_credential | 1
+persistence/registry/operator.rs | pub(super) async fn create_admin_credential<'e>( | insert_admin_credential | 1
+persistence/registry/operator.rs | pub(super) async fn insert_admin_credential<'e>( | insert_admin_credential | 1
 persistence/registry/operator.rs | pub(super) async fn create_admin_role_binding<'e>( | create_admin_role_binding | 1
 persistence/registry/operator.rs | pub(super) async fn update_admin_role_binding<'e>( | update_admin_role_binding | 1
 persistence/registry/test_support.rs | pub async fn create_admin_identity<'e>( | create_admin_identity | 2
-persistence/registry/test_support.rs | pub async fn create_admin_credential<'e>( | create_admin_credential | 2
+persistence/registry/test_support.rs | pub async fn create_admin_credential<'e>( | create_admin_credential | 1
+persistence/registry/test_support.rs | pub async fn create_admin_credential<'e>( | insert_admin_credential | 1
+persistence/registry/test_support.rs | pub async fn create_admin_credential_from_key<'e>( | create_admin_credential | 1
 persistence/registry/test_support.rs | pub async fn create_admin_role_binding<'e>( | create_admin_role_binding | 2
 persistence/registry/test_support.rs | pub async fn update_admin_role_binding<'e>( | update_admin_role_binding | 2
 persistence/registry/test_support.rs | pub async fn append_audit_event( | append_audit_event | 2
@@ -608,15 +634,17 @@ persistence/registry/bootstrap.rs | use super::{ | create_admin_role_binding | 1
 persistence/registry/bootstrap.rs | use super::{ | append_audit_event | 1
 persistence/registry/bootstrap.rs | async fn bootstrap_steps( | create_admin_identity | 1
 persistence/registry/bootstrap.rs | async fn bootstrap_steps( | create_admin_credential | 1
+persistence/registry/bootstrap.rs | use super::{NewAdminCredential, insert_admin_credential}; | insert_admin_credential | 1
+persistence/registry/bootstrap.rs | async fn bootstrap_steps( | insert_admin_credential | 1
 persistence/registry/bootstrap.rs | async fn bootstrap_steps( | create_admin_role_binding | 1
 persistence/registry/bootstrap.rs | async fn bootstrap_steps( | append_audit_event | 1
 persistence/registry/recovery.rs | use super::{ | create_admin_identity | 1
-persistence/registry/recovery.rs | use super::{ | create_admin_credential | 1
+persistence/registry/recovery.rs | use super::{ | insert_admin_credential | 1
 persistence/registry/recovery.rs | use super::{ | append_audit_event | 1
 persistence/registry/recovery.rs | use super::{ | create_admin_role_binding | 1
 persistence/registry/recovery.rs | async fn issue_steps( | append_audit_event | 1
 persistence/registry/recovery.rs | async fn restore_steps( | create_admin_identity | 1
-persistence/registry/recovery.rs | async fn restore_steps( | create_admin_credential | 1
+persistence/registry/recovery.rs | async fn restore_steps( | insert_admin_credential | 1
 persistence/registry/recovery.rs | async fn restore_steps( | create_admin_role_binding | 1
 persistence/registry/recovery.rs | async fn restore_steps( | append_audit_event | 2
 operation/approval.rs | use crate::persistence::registry::{ | append_audit_event | 1
@@ -855,7 +883,7 @@ operation/toggle.rs | async fn toggle_steps( | toggle_steps | 1
 operation/toggle.rs | pub async fn submit_widening_toggle( | toggle_steps | 1
 operation/toggle.rs | pub(crate) async fn insert_pending<E: From<RegistryError>>( | insert_pending | 1
 persistence/registry/bootstrap.rs | async fn bootstrap_steps( | bootstrap_steps | 1
-persistence/registry/bootstrap.rs | pub async fn bootstrap_instance( | bootstrap_steps | 1
+persistence/registry/bootstrap.rs | pub async fn bootstrap_instance<R: BootstrapInput>( | bootstrap_steps | 1
 persistence/registry/recovery.rs | async fn issue_steps( | issue_steps | 1
 persistence/registry/recovery.rs | async fn restore_steps( | restore_steps | 1
 persistence/registry/recovery.rs | pub async fn issue_recovery_challenge( | issue_steps | 1
@@ -1601,6 +1629,68 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
         let name = format!("probe_ids_{index}");
         assert_unreachable(&library, &probes, &name, &format!("ids::{item}"));
     }
+
+    for (index, path) in REGISTRY_TEST_ONLY.iter().enumerate() {
+        let name = format!("probe_registry_test_only_{index}");
+        assert_unreachable(&library, &probes, &name, path);
+    }
+
+    // `bootstrap_instance`'s input trait is sealed: another crate cannot
+    // give it an input of its own, an identity string say.
+    let sealed = compile_probe(
+        &library,
+        &probes,
+        "probe_bootstrap_input_sealed",
+        "pub struct Own;\n\
+         impl skyoauth_service::persistence::registry::BootstrapInput for Own {}\n",
+    );
+    assert!(
+        !sealed.status.success() && text(&sealed).contains("Sealed"),
+        "another crate implemented `BootstrapInput`:\n{}",
+        text(&sealed)
+    );
+}
+
+/// The seal of `BootstrapInput` stays private to its module. The sealed
+/// probe above cannot see a wider `mod sealed`: the module `bootstrap` is
+/// private, so another crate cannot name `sealed::Sealed` either way, but a
+/// `pub mod sealed` would let the rest of the registry implement
+/// `BootstrapInput` for an input of its own, an identity string say, in a
+/// normal build. So a source check stands in: outside comments and
+/// literals, `persistence/registry/bootstrap.rs` declares the module once,
+/// at the top level, with no visibility, and names `Sealed` only at its
+/// definition, the supertrait and the impls of the two inputs.
+#[test]
+fn the_bootstrap_input_seal_stays_private_to_its_module() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence/registry/bootstrap.rs");
+    let source = strip_comments_and_literals(&fs::read_to_string(&path).unwrap());
+    let declarations: Vec<&str> = source
+        .lines()
+        .filter(|line| identifier_count(line, "mod") > 0 && identifier_count(line, "sealed") > 0)
+        .collect();
+    assert_eq!(
+        declarations,
+        ["mod sealed {"],
+        "`mod sealed` of {} must be declared once, private (no `pub`)",
+        path.display()
+    );
+    let seals: Vec<&str> = source
+        .lines()
+        .filter(|line| identifier_count(line, "Sealed") > 0)
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        seals,
+        [
+            "pub trait BootstrapInput: sealed::Sealed {",
+            "pub trait Sealed {}",
+            "impl sealed::Sealed for InstanceBootstrap<'_> {}",
+            "impl sealed::Sealed for BootstrapRequest<'_> {}",
+        ],
+        "`Sealed` is named in {} other than at its definition, the supertrait \
+         and the impls of the two inputs",
+        path.display()
+    );
 }
 
 /// The manifest line of the admin listener's TLS acceptor dependency

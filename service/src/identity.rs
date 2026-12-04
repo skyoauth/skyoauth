@@ -71,8 +71,12 @@
 //! deployment-local transport ([`crate::local_transport`]) for the operator
 //! key of a bootstrap or a recovery, and the admin peer of a verified client
 //! certificate (`admin_http`'s `AdminPeer`, whose acceptor is a later
-//! slice, S6). `bootstrap_instance` and the operator writers still take the
-//! identity string from their caller.
+//! slice, S6). So do `bootstrap_instance` and the registry's operator
+//! credential writer `create_admin_credential`: they take the key's DER and
+//! derive the identity themselves, so no caller passes an identity string
+//! (S5). A restoration's replacement is the exception at the registry: its
+//! identity is a string of the signed plan, which the deployment-local
+//! transport derived here when it built the plan.
 //!
 //! # Key validity
 //!

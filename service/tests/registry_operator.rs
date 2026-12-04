@@ -6,8 +6,11 @@
 //! update the rows, check that revocation is one-way in the database and
 //! that a revoked key is never registered again, and check that every
 //! authorization miss is the same `Ok(None)` while each role and scope
-//! shape has its hit. The tests without a database check that reserved
-//! actor IDs fail before any statement.
+//! shape has its hit. They also check that a credential's identity is
+//! derived from its DER key, that a bad key or trust anchor writes nothing,
+//! and that the three operator lists page by ID and leave a credential's key
+//! out. The tests without a database check that reserved actor IDs fail
+//! before any statement.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are
@@ -26,14 +29,19 @@ use std::{
 };
 
 use common::TestDb;
-use skyoauth_service::persistence::{
-    self, PgPool,
-    registry::{
-        self, AdminCredential, AdminRole, AdminRoleBinding, AdminRoleBindingChanges,
-        AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, InvariantKind, NewAdminCredential,
-        NewAdminIdentity, NewAdminRoleBinding, NewTenant, OperatorRequest, OperatorScope,
-        RECOVERY_KEY_ACTOR_PREFIX, RegistryError, Status, authorize_operator,
-        authorize_operator_locked, recovery_key_actor,
+use ed25519_dalek::SigningKey;
+use skyoauth_service::{
+    identity::{IdentityError, canonical_public_identity},
+    persistence::{
+        self, PgPool,
+        registry::{
+            self, AdminCredential, AdminCredentialSummary, AdminRole, AdminRoleBinding,
+            AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, InvariantKind,
+            NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
+            NewTenant, OperatorRequest, OperatorScope, Page, RECOVERY_KEY_ACTOR_PREFIX,
+            RegistryError, Status, authorize_operator, authorize_operator_locked,
+            recovery_key_actor,
+        },
     },
 };
 use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
@@ -2370,5 +2378,388 @@ async fn a_binding_replaced_between_the_lookup_and_its_lock_is_a_miss() {
     );
     locker.close().await.unwrap();
     changer.close().await.unwrap();
+    db.drop([pool]).await;
+}
+
+/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The refusal of the shared trust anchor check
+/// (`registry::is_valid_trust_anchor_ref`).
+const ANCHOR_REFUSED: &str =
+    "trust anchor reference is empty, over 2048 bytes, or has a space or control character";
+
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 public key of the seed of
+/// 32 bytes `n`: a valid point, so the identity derivation accepts it.
+fn spki(n: u8) -> Vec<u8> {
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(&SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes());
+    der
+}
+
+fn key_credential(id: &str, admin_id: &str, der: &[u8], anchor: &str) -> NewAdminCredentialKey {
+    NewAdminCredentialKey {
+        id: id.into(),
+        admin_id: admin_id.into(),
+        public_key_der: der.to_vec(),
+        trust_anchor_ref: anchor.into(),
+        status: Status::Enabled,
+    }
+}
+
+async fn credential_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM admin_credential")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The registry's credential writer takes the DER key and stores
+/// `canonical_public_identity` of it; the key the lookup then finds is that
+/// identity. A key that is not one accepted DER `SubjectPublicKeyInfo`
+/// (empty, truncated, BER, trailing bytes, not an SPKI, another form of the
+/// same key, a small-order point) is refused before any statement with the
+/// identity derivation's own typed error, and a trust anchor the shared
+/// check refuses is refused the same way; neither writes a row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_credential_stores_the_identity_derived_from_its_der_key() {
+    let (db, pool) = migrated().await;
+    registry::test_support::create_admin_identity(&pool, &identity("adm_1", E))
+        .await
+        .unwrap();
+    registry::test_support::create_admin_role_binding(
+        &pool,
+        &binding("rb_1", "adm_1", AdminRole::SecurityAdmin, None, E),
+    )
+    .await
+    .unwrap();
+
+    let der = spki(1);
+    let derived = canonical_public_identity(&der).unwrap();
+    let created = registry::test_support::create_admin_credential_from_key(
+        &pool,
+        &key_credential("crd_1", "adm_1", &der, "deployment/operator-ca"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created,
+        AdminCredential {
+            id: "crd_1".into(),
+            admin_id: "adm_1".into(),
+            public_identity: derived.clone(),
+            trust_anchor_ref: "deployment/operator-ca".into(),
+            status: E,
+            revoked_at: None,
+        }
+    );
+    assert_eq!(
+        registry::get_admin_credential(&pool, "crd_1")
+            .await
+            .unwrap(),
+        created
+    );
+    assert_eq!(
+        authorize(&pool, &derived, AdminRole::SecurityAdmin, INSTANCE)
+            .await
+            .unwrap()
+            .map(|found| found.credential_id),
+        Some("crd_1".to_owned())
+    );
+    // The same key again derives the same identity, which is taken.
+    assert_exists(
+        registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &key_credential("crd_2", "adm_1", &der, "deployment/operator-ca"),
+        )
+        .await,
+        "admin_credential_public_identity_key",
+    );
+
+    let mut long_length = vec![0x30, 0x81, 0x2a];
+    long_length.extend_from_slice(&der[2..]);
+    let mut trailing = der.clone();
+    trailing.push(0);
+    let mut octets = vec![0x04, 0x20];
+    octets.extend_from_slice(&der[12..]);
+    // The same key with explicit NULL parameters: DER, but not the one
+    // accepted form of Ed25519.
+    let mut with_null = vec![
+        0x30, 0x2c, 0x30, 0x07, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x05, 0x00,
+    ];
+    with_null.extend_from_slice(&der[9..]);
+    let mut small_order = der.clone();
+    small_order[12..].copy_from_slice(&[0; 32]);
+    small_order[12] = 1;
+    for (key, expected) in [
+        (&[][..], IdentityError::Empty),
+        (&der[..43], IdentityError::Truncated),
+        (&long_length[..], IdentityError::NotDer),
+        (&trailing[..], IdentityError::TrailingBytes),
+        (&octets[..], IdentityError::NotSpki),
+        (&with_null[..], IdentityError::UnsupportedKey),
+        (&small_order[..], IdentityError::UnsupportedKey),
+    ] {
+        let result = registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &key_credential("crd_bad", "adm_1", key, "deployment/operator-ca"),
+        )
+        .await;
+        match result {
+            Err(RegistryError::Other(sqlx::Error::Encode(err))) => {
+                assert_eq!(
+                    err.downcast_ref::<IdentityError>(),
+                    Some(&expected),
+                    "{key:?}"
+                );
+            }
+            other => panic!("{key:?}: {other:?}"),
+        }
+    }
+
+    // A bad key is reported before a bad anchor; an anchor the shared check
+    // refuses is refused before any statement, also for a good key.
+    let long = "a".repeat(2049);
+    for anchor in ["", "operator ca", "operator\u{85}ca", &long[..]] {
+        assert!(!registry::is_valid_trust_anchor_ref(anchor), "{anchor:?}");
+        match registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &key_credential("crd_bad", "adm_1", &[], anchor),
+        )
+        .await
+        {
+            Err(RegistryError::Other(sqlx::Error::Encode(err))) => {
+                assert_eq!(
+                    err.downcast_ref::<IdentityError>(),
+                    Some(&IdentityError::Empty)
+                );
+            }
+            other => panic!("{anchor:?}: {other:?}"),
+        }
+        match registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &key_credential("crd_bad", "adm_1", &spki(2), anchor),
+        )
+        .await
+        {
+            Err(RegistryError::Other(sqlx::Error::Encode(err))) => {
+                assert_eq!(err.to_string(), ANCHOR_REFUSED);
+            }
+            other => panic!("{anchor:?}: {other:?}"),
+        }
+    }
+    // The longest anchor, and characters that are neither spaces nor
+    // controls, are accepted.
+    let longest = "a".repeat(2048);
+    for (n, anchor) in [(3, &longest[..]), (4, "ca\u{a0}\u{2028}é")] {
+        assert!(registry::is_valid_trust_anchor_ref(anchor));
+        registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &key_credential(&format!("crd_{n}"), "adm_1", &spki(n), anchor),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(credential_count(&pool).await, 3);
+    db.drop([pool]).await;
+}
+
+/// The three operator lists page by ID in byte order (an upper-case ID
+/// before a lower-case one), from a cursor that need not exist, and with
+/// an empty page past the end. A credential is listed without its
+/// `public_identity` and `trust_anchor_ref`, and only under its operator.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_operator_lists_page_by_id_and_leave_the_key_out() {
+    let (db, pool) = migrated().await;
+    for (admin, status) in [
+        ("adm_c", E),
+        ("adm_a", E),
+        ("adm_B", D),
+        ("adm_d", E),
+        ("adm_b", E),
+    ] {
+        registry::test_support::create_admin_identity(&pool, &identity(admin, status))
+            .await
+            .unwrap();
+    }
+    for (n, (id, admin)) in [
+        ("crd_3", "adm_a"),
+        ("crd_1", "adm_a"),
+        ("crd_9", "adm_b"),
+        ("crd_2", "adm_a"),
+        ("crd_0", "adm_c"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &key_credential(
+                id,
+                admin,
+                &spki(u8::try_from(n).unwrap() + 1),
+                "deployment/operator-ca",
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    registry::revoke_admin_credential(&pool, "crd_2", at(T0 + 1))
+        .await
+        .unwrap();
+    for (id, admin, role) in [
+        ("rb_2", "adm_a", AdminRole::SecurityAdmin),
+        ("rb_1", "adm_b", AdminRole::Auditor),
+        ("rb_3", "adm_a", AdminRole::Auditor),
+    ] {
+        registry::test_support::create_admin_role_binding(
+            &pool,
+            &binding(id, admin, role, None, E),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Identities.
+    let ids = |rows: Vec<registry::AdminIdentity>| -> Vec<String> {
+        rows.into_iter().map(|row| row.id).collect()
+    };
+    let all = registry::list_admin_identities(&pool, Page::first(500))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(all.clone()),
+        ["adm_B", "adm_a", "adm_b", "adm_c", "adm_d"]
+    );
+    for row in &all {
+        assert_eq!(
+            row,
+            &registry::get_admin_identity(&pool, &row.id).await.unwrap()
+        );
+    }
+    for (page, expected) in [
+        (Page::first(2), &["adm_B", "adm_a"][..]),
+        (Page::after("adm_a", 2), &["adm_b", "adm_c"]),
+        (Page::after("adm_c", 2), &["adm_d"]),
+        (Page::after("adm_d", 2), &[]),
+        // A cursor that names no row.
+        (Page::after("adm_a0", 500), &["adm_b", "adm_c", "adm_d"]),
+        (Page::after("", 1), &["adm_B"]),
+        // A limit of 0 is clamped to 1.
+        (Page::first(0), &["adm_B"]),
+    ] {
+        assert_eq!(
+            ids(registry::list_admin_identities(&pool, page).await.unwrap()),
+            expected,
+            "{page:?}"
+        );
+    }
+
+    // Credentials, by operator.
+    let summaries = registry::list_admin_credentials(&pool, "adm_a", Page::first(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries,
+        [
+            AdminCredentialSummary {
+                id: "crd_1".into(),
+                admin_id: "adm_a".into(),
+                status: E,
+                revoked_at: None,
+            },
+            AdminCredentialSummary {
+                id: "crd_2".into(),
+                admin_id: "adm_a".into(),
+                status: D,
+                revoked_at: Some(at(T0 + 1)),
+            },
+        ]
+    );
+    // The summary is the stored row without the key and the anchor.
+    for summary in &summaries {
+        let full = registry::get_admin_credential(&pool, &summary.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&full.id, &full.admin_id, full.status, full.revoked_at),
+            (
+                &summary.id,
+                &summary.admin_id,
+                summary.status,
+                summary.revoked_at
+            )
+        );
+        let text = format!("{summary:?}");
+        assert!(!text.contains(&full.public_identity), "{text}");
+        assert!(!text.contains("spki-sha256"), "{text}");
+        assert!(!text.contains("operator-ca"), "{text}");
+    }
+    let credential_ids = |rows: Vec<AdminCredentialSummary>| -> Vec<String> {
+        rows.into_iter().map(|row| row.id).collect()
+    };
+    for (admin, page, expected) in [
+        ("adm_a", Page::after("crd_2", 2), &["crd_3"][..]),
+        ("adm_a", Page::after("crd_3", 2), &[]),
+        ("adm_a", Page::after("crd_0", 1), &["crd_1"]),
+        ("adm_b", Page::first(500), &["crd_9"]),
+        ("adm_c", Page::first(500), &["crd_0"]),
+        // An operator without credentials, and one that does not exist.
+        ("adm_d", Page::first(500), &[]),
+        ("adm_x", Page::first(500), &[]),
+    ] {
+        assert_eq!(
+            credential_ids(
+                registry::list_admin_credentials(&pool, admin, page)
+                    .await
+                    .unwrap()
+            ),
+            expected,
+            "{admin} {page:?}"
+        );
+    }
+
+    // Role bindings, across operators.
+    let bindings = registry::list_admin_role_bindings(&pool, Page::first(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        bindings,
+        [
+            AdminRoleBinding {
+                id: "rb_1".into(),
+                admin_id: "adm_b".into(),
+                role: AdminRole::Auditor,
+                tenant_id: None,
+                status: E,
+                revision: 1,
+            },
+            AdminRoleBinding {
+                id: "rb_2".into(),
+                admin_id: "adm_a".into(),
+                role: AdminRole::SecurityAdmin,
+                tenant_id: None,
+                status: E,
+                revision: 1,
+            },
+        ]
+    );
+    let rest = registry::list_admin_role_bindings(&pool, Page::after("rb_2", 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|row| &row.id[..]).collect::<Vec<_>>(),
+        ["rb_3"]
+    );
+    assert!(
+        registry::list_admin_role_bindings(&pool, Page::after("rb_3", 2))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     db.drop([pool]).await;
 }

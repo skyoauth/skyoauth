@@ -85,6 +85,10 @@ const THIRD_KEY: [u8; 32] = [
 ];
 /// The prefix of `M` (the recovery module, "What is signed").
 const CHALLENGE_PREFIX: &[u8] = b"skyoauth.recovery_challenge.v1\n";
+/// The refusal of the shared trust anchor check
+/// (`registry::is_valid_trust_anchor_ref`).
+const ANCHOR_REFUSED: &str =
+    "trust anchor reference is empty, over 2048 bytes, or has a space or control character";
 /// The identity point, of small order, canonically encoded.
 const IDENTITY: [u8; 32] = {
     let mut key = [0; 32];
@@ -1030,13 +1034,18 @@ async fn an_issue_checks_its_kind_and_plan_before_any_statement() {
             changed("public_identity", Some(json!(long))),
             "public identity is empty or over 2048 bytes",
         ),
-        (
-            changed("trust_anchor_ref", Some(json!(""))),
-            "trust anchor reference is empty or over 2048 bytes",
-        ),
+        (changed("trust_anchor_ref", Some(json!(""))), ANCHOR_REFUSED),
         (
             changed("trust_anchor_ref", Some(json!(long))),
-            "trust anchor reference is empty or over 2048 bytes",
+            ANCHOR_REFUSED,
+        ),
+        (
+            changed("trust_anchor_ref", Some(json!("operator ca"))),
+            ANCHOR_REFUSED,
+        ),
+        (
+            changed("trust_anchor_ref", Some(json!("operator\u{7f}ca"))),
+            ANCHOR_REFUSED,
         ),
     ];
     let weak_plans = [
