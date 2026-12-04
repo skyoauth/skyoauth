@@ -289,11 +289,11 @@ T00.8–T00.17 and Gate M0):
   and the challenge by
   `tests/conformance/fixtures/_recovery/challenge.v1.json` (T13.1, T13.10;
   ADR-013 items 6 and 7). Besides the key, the registry checks only that
-  `trust_anchor_ref`, which names the configured trust anchor of the mTLS
-  chain, has the `0005` format (1 to 2048 bytes, no space and no control
-  character; the one format check of every enrollment, resolved nowhere;
-  lead ruling R1, S5), and that `now` lies in the years `0000` to `9999` the
-  audit event can carry (IR-056), before writing.
+  `trust_anchor_ref`, naming the configured trust anchor of the mTLS chain,
+  has the `0005` format (1 to 2048 bytes, no space or control character;
+  the one check of every enrollment; the lead, 2026-12-04: a trust anchor
+  reference is validated for format only, never resolved), and that `now`
+  is in the audit event's years `0000` to `9999` (IR-056), before writing.
   Bootstrap is closed exactly when the `RecoveryState` row exists; no
   configuration, environment or restart is an input, so none can reopen
   it. A `RecoveryState` row whose `bootstrap_closed` is false, which only

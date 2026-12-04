@@ -50,10 +50,11 @@
 //! [`is_valid_trust_anchor_ref`], the one format check of every enrollment
 //! (the deployment-local transport and [`bootstrap_instance`]'s caller use
 //! it too): the name of the configured trust anchor of the mTLS chain,
-//! checked for its `0005` format only and resolved nowhere (lead ruling R1,
-//! S5). Both refusals are [`RegistryError::Other`] wrapping an encode error
-//! (the [`IdentityError`] itself, or fixed text for the anchor), before any
-//! statement runs.
+//! checked for its `0005` format only and resolved nowhere (the lead,
+//! 2026-12-04: a trust anchor reference is validated for its format only,
+//! never resolved and never returned by a list). Both refusals are
+//! [`RegistryError::Other`] wrapping an encode error (the [`IdentityError`]
+//! itself, or fixed text for the anchor), before any statement runs.
 //!
 //! [`insert_admin_credential`] is the floor underneath: it stores a
 //! [`NewAdminCredential`]'s `public_identity` as given, with only the
@@ -74,8 +75,9 @@
 //! "Reads and pages"). They return IDs, statuses, roles, scopes and the
 //! row's times and revision only: a listed credential is an
 //! [`AdminCredentialSummary`], without `public_identity` or
-//! `trust_anchor_ref` (lead ruling R10, S5); [`get_admin_credential`] by ID
-//! still returns both. A list of an operator with no credential, or of an
+//! `trust_anchor_ref` (the lead, 2026-12-04: list reads expose IDs, status,
+//! roles and scope only); [`get_admin_credential`] by ID still returns
+//! both. A list of an operator with no credential, or of an
 //! unknown operator, is empty.
 //! That does not stop a caller outside the crate from enrolling a
 //! `security_admin` while `bootstrap_instance` stays public, before the
@@ -376,8 +378,10 @@ pub(super) const TRUST_ANCHOR_REF_REFUSED: &str =
 /// the database's check and this one.
 ///
 /// The value names the configured trust anchor of the operator's mTLS
-/// chain; only its format is checked, and nothing resolves it (lead ruling
-/// R1, S5). The one check of every enrollment: the registry-private
+/// chain; only its format is checked, and nothing resolves it (the lead,
+/// 2026-12-04: a trust anchor reference is validated for its format only
+/// and never resolved). The one check of every enrollment: the
+/// registry-private
 /// `create_admin_credential`, [`bootstrap_instance`](super::bootstrap_instance), a restoration plan
 /// ([`issue_recovery_challenge`](super::issue_recovery_challenge) and
 /// [`restore_operator`](super::restore_operator)) and the deployment-local
@@ -497,7 +501,8 @@ impl FromRow<'_, PgRow> for AdminCredential {
 
 /// A credential as [`list_admin_credentials`] lists it: its IDs, status and
 /// revocation time, without the `public_identity` and `trust_anchor_ref`
-/// that [`get_admin_credential`] returns (lead ruling R10, S5).
+/// that [`get_admin_credential`] returns (the lead, 2026-12-04: list reads
+/// expose IDs, status, roles and scope only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCredentialSummary {
     pub id: String,

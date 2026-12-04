@@ -368,11 +368,16 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   lowercase hexadecimal digits, which it computes from the checker key's DER
   SubjectPublicKeyInfo with `crate::identity::canonical_public_identity`
   (lead ruling, 2026-11-24; the contract wording is pending); the column
-  checks above are unchanged. The existing checker writers
-  (`create_resource_server_checker` and `update_resource_server_checker`,
-  test-support only) still take the identity string from their caller
-  today, until S3 wires `canonical_public_identity` in, as the `0005`
-  bullet says for operator credentials.
+  checks above are unchanged. The checker writers of `crate::admin`
+  (`create_resource_server_checker`, and `update_resource_server_checker`
+  for a rotation) take the checker key's DER SubjectPublicKeyInfo and
+  derive the identity with that function themselves, never taking an
+  identity string from their caller (lead decision, 2026-11-25); a
+  status-only update keeps the stored identity. Only the registry's
+  crate-private writers underneath, which tests reach through the
+  `test-support` feature's `registry::test_support`, store an identity
+  string as given. The `0005` bullet "Keys and bounds" below says how the
+  operator credentials' identity is derived.
 - **ID column bounds.** Every ID column of `0003`, own IDs and reference
   columns alike, is at most 255 bytes. `resource_server.id` and `tenant.id`
   are bounded by lead decision (2026-11-20), `tenant.id` with
@@ -3423,15 +3428,25 @@ and the RFC 9562 variant (IR-057), a recovery public key that is not
 exactly 32 bytes (raw Ed25519, identity-registry §5.2) or that is not a
 canonically encoded point of large order (it must decode, re-encode to the
 same bytes and not be of small order; provisional lead pick, 2026-11-24,
-`docs/proposals/recovery-verified-response.md`), an empty or
-over-2048-byte `public_identity` or `trust_anchor_ref`, and a `now` outside
+`docs/proposals/recovery-verified-response.md`), a credential key that is
+not the DER SubjectPublicKeyInfo of a valid Ed25519 or ECDSA P-256 key in
+its one accepted form, a `trust_anchor_ref` that `is_valid_trust_anchor_ref`
+refuses (empty, over 2048 bytes, or with a space or a control character:
+the one format check of every enrollment), and a `now` outside
 the `0007` range or outside the years `0000` to `9999` that the audit writer
 accepts, with the writer's bound and message (encode errors, `Other`; no
-statement runs and nothing is written). It trusts its caller otherwise:
-it takes `public_identity` as given today, and the service, not the
-operator tooling, is to derive it from the DER SubjectPublicKeyInfo that
-the operator tooling supplies (T13.1, T13.10), as the `0005` bullet above
-says. Then, in order: it locks the policy row
+statement runs and nothing is written). The request is an
+`InstanceBootstrap`, the only input of the sealed `BootstrapInput` trait in
+a normal build, whose credential is the operator's DER key, never an
+identity string: bootstrap derives the credential's `public_identity` from
+it with `crate::identity::canonical_public_identity`, and a key that
+function refuses is an encode error wrapping its `IdentityError`
+(identity-registry §7.3; T13.1, T13.10), as the `0005` bullet "Keys and
+bounds" says. Only a build with the `test-support` feature also has the
+test-only `BootstrapRequest`, whose identity string is stored as given
+after a 1-to-2048-byte bound check. It trusts its caller otherwise: it does
+not resolve `trust_anchor_ref` and checks no proof of possession of the
+credential key. Then, in order: it locks the policy row
 (`SELECT instance_id FROM instance_security_policy FOR UPDATE`) and, in a
 statement after the lock, refuses with `AlreadyClosed` when a
 `recovery_state` row exists; it adopts a policy row found without one,
@@ -3494,10 +3509,18 @@ kind `operator_restoration`, a closed plan object of exactly eight members
 the replacement's strings `admin_id`, `credential_id`, `binding_id`,
 `public_identity` and `trust_anchor_ref`, and its `new_recovery_public_key`
 as 64 lowercase hexadecimal digits), refusing a reserved `admin_id`, an
-empty or over-2048-byte `public_identity` or `trust_anchor_ref` and a new
-key that fails bootstrap's key checks, and a TTL of `MIN_CHALLENGE_TTL` (1
+empty or over-2048-byte `public_identity`, a `trust_anchor_ref` that
+`is_valid_trust_anchor_ref` refuses (the same check as bootstrap's), and a
+new key that fails bootstrap's key checks, and a TTL of `MIN_CHALLENGE_TTL` (1
 second) to `MAX_CHALLENGE_TTL` (15 minutes; `DEFAULT_CHALLENGE_TTL` is 5;
-OQ-LT-17). It reads `recovery_state` `FOR SHARE` and refuses with
+OQ-LT-17). The plan's `public_identity` is an identity string, not a DER
+key: the issue checks only its 1-to-2048-byte bounds, beside the
+`trust_anchor_ref` check, stores it in the plan as given, and the restore
+enrolls it as signed (`insert_admin_credential`). The deployment-local
+transport derives it from the replacement's DER key with
+`canonical_public_identity` before it calls the issue; the issue step does
+not take the DER key itself yet, which is planned for a later slice. It
+reads `recovery_state` `FOR SHARE` and refuses with
 `NotIssuable` when there is none, when its `bootstrap_closed` is false, when
 the plan names another instance or epoch, or when the new key is the
 current one; then it computes the request digest and the challenge hash

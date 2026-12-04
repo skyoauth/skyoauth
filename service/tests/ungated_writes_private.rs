@@ -494,13 +494,12 @@ const IDS_PUBLIC: [&str; 5] = ["IdGenerator", "IdError", "IdKind", "encode_id", 
 const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"];
 
 /// The test-only bootstrap input, whose credential is an identity string
-/// stored as given, at its re-export and its defining module: a normal
-/// build has none, so `bootstrap_instance` takes only the DER key of an
-/// `InstanceBootstrap` there (S5a).
-const REGISTRY_TEST_ONLY: [&str; 2] = [
-    "persistence::registry::BootstrapRequest",
-    "persistence::registry::bootstrap::BootstrapRequest",
-];
+/// stored as given, at its re-export: a normal build has none, so
+/// `bootstrap_instance` takes only the DER key of an `InstanceBootstrap`
+/// there (S5a). Its path through its defining module is not probed: the
+/// module `bootstrap` is private, so that path fails (E0603) with or
+/// without the type and could not fail this test.
+const REGISTRY_TEST_ONLY: [&str; 1] = ["persistence::registry::BootstrapRequest"];
 
 /// Where the library's source, comments and literals aside, names a bare
 /// registry writer, a writer of [`REGISTRY_PRIVATE`], a step of [`STEPS`] or a
@@ -1649,6 +1648,48 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
         !sealed.status.success() && text(&sealed).contains("Sealed"),
         "another crate implemented `BootstrapInput`:\n{}",
         text(&sealed)
+    );
+}
+
+/// The seal of `BootstrapInput` stays private to its module. The sealed
+/// probe above cannot see a wider `mod sealed`: the module `bootstrap` is
+/// private, so another crate cannot name `sealed::Sealed` either way, but a
+/// `pub mod sealed` would let the rest of the registry implement
+/// `BootstrapInput` for an input of its own, an identity string say, in a
+/// normal build. So a source check stands in: outside comments and
+/// literals, `persistence/registry/bootstrap.rs` declares the module once,
+/// at the top level, with no visibility, and names `Sealed` only at its
+/// definition, the supertrait and the impls of the two inputs.
+#[test]
+fn the_bootstrap_input_seal_stays_private_to_its_module() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence/registry/bootstrap.rs");
+    let source = strip_comments_and_literals(&fs::read_to_string(&path).unwrap());
+    let declarations: Vec<&str> = source
+        .lines()
+        .filter(|line| identifier_count(line, "mod") > 0 && identifier_count(line, "sealed") > 0)
+        .collect();
+    assert_eq!(
+        declarations,
+        ["mod sealed {"],
+        "`mod sealed` of {} must be declared once, private (no `pub`)",
+        path.display()
+    );
+    let seals: Vec<&str> = source
+        .lines()
+        .filter(|line| identifier_count(line, "Sealed") > 0)
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        seals,
+        [
+            "pub trait BootstrapInput: sealed::Sealed {",
+            "pub trait Sealed {}",
+            "impl sealed::Sealed for InstanceBootstrap<'_> {}",
+            "impl sealed::Sealed for BootstrapRequest<'_> {}",
+        ],
+        "`Sealed` is named in {} other than at its definition, the supertrait \
+         and the impls of the two inputs",
+        path.display()
     );
 }
 

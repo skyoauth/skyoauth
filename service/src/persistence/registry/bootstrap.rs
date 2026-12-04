@@ -201,9 +201,10 @@
 //! Bootstrap trusts its caller, the deployment-local bootstrap command
 //! (ADR-013 items 5 and 7), for the rest: it does not resolve
 //! `trust_anchor_ref`, which names the configured trust anchor of the mTLS
-//! chain (lead ruling R1, S5), and it checks no proof of possession of the
-//! credential key. Other bad input fails at a statement as in
-//! [`create_admin_credential`] and its neighbours.
+//! chain (the lead, 2026-12-04: a trust anchor reference is validated for
+//! its format only and never resolved), and it checks no proof of
+//! possession of the credential key. Other bad input fails at a statement
+//! as in [`create_admin_credential`] and its neighbours.
 //!
 //! [`bootstrap_instance`] takes an [`InstanceBootstrap`], whose credential
 //! is the DER key. It is generic over the sealed [`BootstrapInput`] only so
