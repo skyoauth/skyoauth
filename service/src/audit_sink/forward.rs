@@ -2202,9 +2202,9 @@ mod tests {
     }
 
     /// The chain head is logged at the first failed batch of an outage and
-    /// again once `repeat` has passed during it, not at every failure; a
-    /// cycle that is not a failure ends the outage, and the next failure
-    /// logs it again.
+    /// again once `repeat` has passed during it (which restarts the
+    /// clock), not at every failure; a confirmed batch ends the outage,
+    /// and the next failure logs it again.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
     async fn the_outage_head_is_logged_at_the_first_failure_and_once_a_minute() {
@@ -2226,10 +2226,13 @@ mod tests {
         assert_eq!(logs.matches("audit_sink.delivery_failed").count(), 3);
         assert_eq!(heads(&logs), 1, "{logs}");
         assert!(logs.contains("head_sequence=1 "), "{logs}");
-        // A minute later, during the same outage, again.
+        // A minute later, during the same outage, again, and the repeat
+        // restarts the clock.
+        let first = forwarder.outage_logged.expect("an outage");
         forwarder.settings.repeat = Duration::ZERO;
         assert_eq!(forwarder.run_once().await, Cycle::Failed(StepKind::Drain));
         assert_eq!(heads(&capture.logs()), 2);
+        assert!(forwarder.outage_logged.expect("an outage") > first);
         // A confirmed batch ends the outage; the next failure starts one.
         forwarder.settings.repeat = ALERT_REPEAT;
         assert_eq!(
@@ -2884,20 +2887,25 @@ mod tests {
     async fn a_retry_not_yet_due_is_skipped() {
         let fixture = Fixture::load();
         let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        let mut forwarder = forwarder(&pool, &fixture, "127.0.0.1:9".parse().unwrap(), fast())
+        let settings = Settings {
+            backoff_min: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            ..fast()
+        };
+        let mut forwarder = forwarder(&pool, &fixture, "127.0.0.1:9".parse().unwrap(), settings)
             .recording(MirroredDigest::Changed);
         let faults = forwarder.record_faults.clone();
         faults.fail_next(u32::MAX);
         let due = Instant::now() + Duration::from_secs(60);
         forwarder.kept = Some(Kept {
             validation: Validation::Passed(SystemTime::now()),
-            failures: 1,
+            failures: 3,
             due,
         });
         forwarder.record_kept().await;
         assert_eq!(faults.attempts(), 0);
         let kept = forwarder.kept.expect("still kept");
-        assert_eq!((kept.failures, kept.due), (1, due));
+        assert_eq!((kept.failures, kept.due), (3, due));
         // Due now: written, and the failed write keeps it.
         forwarder.kept = Some(Kept {
             due: Instant::now(),
@@ -2905,10 +2913,18 @@ mod tests {
         });
         let tried = Instant::now();
         forwarder.record_kept().await;
+        let after = Instant::now();
         assert_eq!(faults.attempts(), 1);
         let kept = forwarder.kept.expect("still kept");
-        assert_eq!(kept.failures, 2);
-        assert!(kept.due >= tried + Duration::from_millis(100), "{kept:?}");
+        // The backoff for four failures in a row: between 4 and 8 seconds
+        // on a 1 second minimum, so neither the backoff of another count
+        // nor the minimum or maximum alone passes.
+        assert_eq!(kept.failures, 4);
+        assert!(
+            kept.due >= tried + Duration::from_secs(4)
+                && kept.due <= after + Duration::from_secs(8),
+            "{kept:?}"
+        );
     }
 
     /// Forwarding is not gated on a kept result's write: with every write

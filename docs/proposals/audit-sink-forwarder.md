@@ -928,3 +928,11 @@ slice that makes them stale:
    in `SinkStatus` ("D6c as implemented"). Failing the start on a bad
    configuration remains an option for the user to take up, not chosen
    here.
+6. **The outage head clock across other conditions** (found in review of
+   the retry tests, not ruled). A cycle that is not `Failed` clears the
+   outage record, and the Store, Stalled and DigestMismatch results are
+   not `Failed` in the cycle, although `SinkStatus` counts them as
+   failures. A store error during a delivery outage therefore restarts the
+   head's 60 second clock, so the head is logged again at the next failed
+   batch. Neither the behaviour nor its test is written down elsewhere;
+   the lead decides whether it is intended or a bug to fix.
