@@ -108,11 +108,13 @@
 //!    revision included, is [`ApprovalError::Keyset`]. A source create: a
 //!    plan whose tenant is not the operation's is
 //!    [`ApprovalError::PlanIntegrity`] (inferred), then the create's steps
-//!    (the syntax, the egress entries `FOR SHARE`, the insert). A source
+//!    (the syntax, the algorithm names, the egress entries `FOR SHARE`, the
+//!    insert). A source
 //!    update: the source row `FOR NO KEY UPDATE` at `expected_revision`, a
 //!    plan whose `changed` is not what its changes change on that row
 //!    ([`ApprovalError::PlanIntegrity`], inferred), then the update's steps
-//!    (the changed destinations, their entries, the compare-and-set, which
+//!    (the changed destinations, the algorithm names the update adds, their
+//!    entries, the compare-and-set, which
 //!    takes the row `FOR UPDATE` and may wait for a token exchange's
 //!    `FOR KEY SHARE`). The class (Q2) is not decided again (inferred: the
 //!    revision pins the row it was read from). A source write's refusal,
