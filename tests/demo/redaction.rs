@@ -64,6 +64,43 @@
 //! one). Each journey also passes the checker itself in CI,
 //! through its golden file.
 //!
+//! # Pieces of a value: this mirror's own forms
+//!
+//! On top of the checker's forms, [`Secrets::add`] (a journey's values and
+//! every committed test key's) registers forms the checker does not have
+//! ([`fragment_forms`]; nothing of the checker changes, so the pin does
+//! not either), so that a value printed in pieces is refused although no
+//! record and no joined form holds it whole:
+//!
+//! - for an even-length hex value of at most 256 digits (a recovery seed,
+//!   an operator key's seed, a signature), every window of 32 hex digits
+//!   (128 bits) in either case, and every window of 22 characters (132
+//!   bits) of its bytes in base64 (padded; the unpadded form's windows are
+//!   among them) and base64url: a half or a quarter of a signature, or a
+//!   half of a seed, printed with a label or prose between the pieces
+//!   (`seed_hi: ...` and `seed_lo: ...`, `part 2 of 4: ...`). A value
+//!   shorter than a window has none (no value of 8 to 31 characters);
+//! - for every value, its bytes (those it encodes when it is hex, else its
+//!   own) in decimal as Rust's `Debug` prints a byte array, a byte slice or
+//!   a `Vec<u8>` (`[81, 81, ...]`), and that list without its brackets (in
+//!   prose, or at the start of a longer array).
+//!
+//! A piece is labelled like its value: a message names the value's label,
+//! or `<secret N>` when the label holds a piece, never the piece. Not cut
+//! into windows: a value that is not hex (a token, a password, a path, a
+//! PEM block: its windows would hold text that is no secret, such as the
+//! header of a JWT, the ASN.1 header every key of one type shares, or the
+//! public key an EC private key holds and its certificate shows); a hex
+//! value of more than 256 digits; and the machine-specific values below
+//! (refused to keep a transcript independent of the machine, not as
+//! secrets; the two-run and golden comparisons catch them anyway). Still
+//! not found: a piece shorter than a window (a quarter of a 32-byte seed, 16
+//! digits; 21 base64 characters or fewer); a value split by more than line
+//! breaks and fixed-size windows can catch; a value in another encoding
+//! (decimal one byte per line as `{:#?}` prints it, or without the
+//! comma-space separator, octal, `b"..."` escapes, base32); the pieces of a
+//! value that is not hex.
+//!
 //! # Machine-specific values
 //!
 //! On top of the checker's rules, [`Secrets::for_database`] refuses what
@@ -132,7 +169,9 @@ pub(super) fn token(
 }
 
 /// The values a transcript must never hold, each with every form the
-/// checker looks for, under a label that never holds the value.
+/// checker looks for (and, for [`Secrets::add`], the pieces of the module
+/// docs), under a label that is never printed when it holds the value or
+/// a piece of it.
 pub(super) struct Secrets {
     entries: Vec<(String, Vec<String>)>,
     /// The test-key files read, for their `test-key file #N` label.
@@ -249,15 +288,17 @@ impl Secrets {
         }
     }
 
-    /// `value` under `label`, with its variants; panics when it is shorter
-    /// than [`MIN_SECRET_LENGTH`], as the checker refuses one.
+    /// `value` under `label`, with its variants (the checker's) and its
+    /// fragment forms ([`fragment_forms`], this mirror's own); panics when
+    /// it is shorter than [`MIN_SECRET_LENGTH`], as the checker refuses one.
     pub(super) fn add(&mut self, label: &str, value: &str) {
         assert!(
             value.len() >= MIN_SECRET_LENGTH,
             "{label}: a secret value is at least {MIN_SECRET_LENGTH} characters"
         );
-        self.entries
-            .push((label.to_owned(), printed_forms(variants(value))));
+        let mut forms = variants(value);
+        forms.extend(fragment_forms(value));
+        self.entries.push((label.to_owned(), printed_forms(forms)));
     }
 
     /// A machine-specific `value`: checked only when it has at least
@@ -1266,6 +1307,72 @@ fn variants(value: &str) -> Vec<String> {
     forms.into_iter().collect()
 }
 
+/// The length of the hex windows of [`fragment_forms`]: 32 digits, 128
+/// bits, a quarter of an Ed25519 signature or half a seed.
+const HEX_WINDOW: usize = 32;
+
+/// The length of the base64 and base64url windows of [`fragment_forms`]:
+/// 22 characters, 132 bits.
+const BASE64_WINDOW: usize = 22;
+
+/// The longest hex value [`fragment_forms`] takes windows of: 256 digits
+/// (128 bytes, twice an Ed25519 signature), so that a value has a bounded
+/// number of forms. A longer value is no seed or signature.
+const MAX_WINDOWED_HEX: usize = 256;
+
+/// The forms [`Secrets::add`] registers on top of the checker's
+/// ([`variants`]), which the Node checker does not have (the module docs):
+///
+/// - the value's bytes (those it encodes when it is an even-length hex
+///   value, else its own) in decimal as Rust's `Debug` prints a byte array,
+///   a byte slice or a `Vec<u8>` (`[81, 81, ...]`), and that list without
+///   its brackets (in prose, or as the start of a longer array);
+/// - for an even-length hex value of at most [`MAX_WINDOWED_HEX`] digits,
+///   every window of [`HEX_WINDOW`] digits of it in either case, and every
+///   window of [`BASE64_WINDOW`] characters of its bytes in base64 (padded;
+///   the windows of the unpadded form are among them) and base64url: a half
+///   or a quarter of a signature, or a half of a seed, printed on its own.
+///   A value shorter than a window has none (no hex value of 8 to 31
+///   characters has a window), and one of exactly a window's length has
+///   itself, already a form.
+///
+/// A value that is not hex (a token, a password, a path, a PEM block) has
+/// no windows: its windows would be text a transcript may hold (the header
+/// of a JWT, the ASN.1 header and algorithm identifier that every PEM key
+/// of one type shares with its certificate and public key).
+fn fragment_forms(value: &str) -> Vec<String> {
+    let hex = value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let bytes = if hex {
+        unhex(value)
+    } else {
+        value.as_bytes().to_vec()
+    };
+    let list = bytes
+        .iter()
+        .map(|&b| super::runner::decimal(u64::from(b)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut forms = vec![format!("[{list}]")];
+    if list.len() >= MIN_SECRET_LENGTH {
+        forms.push(list);
+    }
+    if hex && value.len() <= MAX_WINDOWED_HEX {
+        for (text, size) in [
+            (value.to_ascii_lowercase(), HEX_WINDOW),
+            (value.to_ascii_uppercase(), HEX_WINDOW),
+            (base64(&bytes, STANDARD, true), BASE64_WINDOW),
+            (base64(&bytes, URL_SAFE, false), BASE64_WINDOW),
+        ] {
+            forms.extend(
+                text.as_bytes()
+                    .windows(size)
+                    .map(|window| String::from_utf8_lossy(window).into_owned()),
+            );
+        }
+    }
+    forms
+}
+
 fn json_escaped(value: &str) -> String {
     let mut out = String::new();
     for ch in value.chars() {
@@ -1853,6 +1960,478 @@ fn a_registered_value_over_an_indented_line_is_refused() {
         check(&after_a_chapter(&[&split[0], &split[1]]), &[], &secrets),
         ["steps 1 to 2: the value of a test seed across the records"]
     );
+}
+
+/// A 64-byte value shaped like an Ed25519 signature, built here: its bytes
+/// are no key's and no signature's, and no two of its windows are equal.
+#[cfg(test)]
+fn sample_signature() -> String {
+    let bytes: Vec<u8> = (0u8..64)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    hex_lower(&bytes)
+}
+
+/// The label of the committed recovery seed.
+#[cfg(test)]
+const RECOVERY_SEED: &str = "recovery.test-key.json keys[0].seed";
+
+/// The committed recovery seed (64 lower-case hex digits), read from its
+/// file.
+#[cfg(test)]
+fn recovery_seed() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/conformance/fixtures/_recovery/recovery.test-key.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture["keys"][0]["seed"].as_str().unwrap().to_owned()
+}
+
+/// What a journey registers: every committed test key, and the sample
+/// signature as `the signature`.
+#[cfg(test)]
+fn journey_secrets() -> Secrets {
+    let mut secrets = Secrets::new();
+    secrets.add_test_keys();
+    secrets.add("the signature", &sample_signature());
+    secrets
+}
+
+/// The value as the checker's forms alone register it (`secretVariants`,
+/// as [`Secrets::add`] did before the windows and the decimal bytes).
+#[cfg(test)]
+fn checker_forms_only(label: &str, value: &str) -> Secrets {
+    Secrets {
+        entries: vec![(label.to_owned(), printed_forms(variants(value)))],
+        files: 0,
+    }
+}
+
+/// Every 12-character piece of `value`, and of its bytes (those it encodes
+/// when it is hex, else its own) in hex of either case, base64, base64url
+/// and decimal: what a message must never hold.
+#[cfg(test)]
+fn pieces(value: &str) -> BTreeSet<String> {
+    let bytes = if value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        unhex(value)
+    } else {
+        value.as_bytes().to_vec()
+    };
+    let decimal = format!("{bytes:?}");
+    let mut pieces = BTreeSet::new();
+    for form in [
+        value.to_owned(),
+        hex_lower(&bytes),
+        hex_lower(&bytes).to_ascii_uppercase(),
+        base64(&bytes, STANDARD, true),
+        base64(&bytes, URL_SAFE, false),
+        decimal,
+    ] {
+        let chars: Vec<char> = form.chars().collect();
+        for piece in chars.windows(12) {
+            pieces.insert(piece.iter().collect());
+        }
+    }
+    pieces
+}
+
+/// Why `texts`, as `output` and `note` records after a chapter, are not
+/// refused as `label`'s value alone with no fragment of `value` in a
+/// message, or were refused before ([`checker_forms_only`]); `None` when
+/// they are refused as they should be.
+#[cfg(test)]
+fn fragment_refusal(
+    texts: &[String],
+    secrets: &Secrets,
+    label: &str,
+    value: &str,
+) -> Option<String> {
+    let mut records = vec![record(0, Kind::Chapter, "M1a-99: a test")];
+    for (step, text) in (1..).zip(texts) {
+        let kind = if step % 2 == 1 {
+            Kind::Output
+        } else {
+            Kind::Note
+        };
+        records.push(record(step, kind, text));
+    }
+    if !check(&records, &[], &checker_forms_only(label, value)).is_empty() {
+        return Some("refused by the checker's forms alone: not a leak".into());
+    }
+    let problems = check(&records, &[], secrets);
+    let pieces = pieces(value);
+    if problems
+        .iter()
+        .any(|p| pieces.iter().any(|piece| p.contains(piece.as_str())))
+    {
+        return Some("a message holds a fragment of the value".into());
+    }
+    let expected = format!("the value of {label}");
+    if problems.is_empty() || problems.iter().any(|p| !p.contains(&expected)) {
+        return Some(format!("{problems:?}"));
+    }
+    None
+}
+
+/// Leak 1 of the review of the indented fragments: a 64-byte signature
+/// printed as two labelled 64-digit halves and a 32-byte seed as two
+/// labelled 32-digit halves (in hex of either case, in one record or two),
+/// and each in base64 or base64url halves, are refused as the value's
+/// label, with no fragment of it in a message: each half holds a window.
+#[test]
+fn a_value_printed_in_labelled_halves_is_refused() {
+    let secrets = journey_secrets();
+    let (sig, seed) = (sample_signature(), recovery_seed());
+    let up = seed.to_ascii_uppercase();
+    let seed64 = base64(&unhex(&seed), STANDARD, true);
+    let sig64url = base64(&unhex(&sig), URL_SAFE, false);
+    let cases: [(&str, &str, Vec<String>); 6] = [
+        (
+            "the signature",
+            &sig,
+            vec![format!(
+                "signature, first half: {}\nsignature, second half: {}",
+                &sig[..64],
+                &sig[64..]
+            )],
+        ),
+        (
+            "the signature",
+            &sig,
+            vec![
+                format!("signature, first half: {}", &sig[..64]),
+                format!("signature, second half: {}", &sig[64..]),
+            ],
+        ),
+        (
+            RECOVERY_SEED,
+            &seed,
+            vec![format!(
+                "seed_hi: {}\nseed_lo: {}",
+                &seed[..32],
+                &seed[32..]
+            )],
+        ),
+        (
+            RECOVERY_SEED,
+            &seed,
+            vec![
+                format!("seed_hi: {}", &up[..32]),
+                format!("seed_lo: {}", &up[32..]),
+            ],
+        ),
+        (
+            RECOVERY_SEED,
+            &seed,
+            vec![format!(
+                "seed (base64), first half: {}\nsecond half: {}",
+                &seed64[..22],
+                &seed64[22..]
+            )],
+        ),
+        (
+            "the signature",
+            &sig,
+            vec![format!(
+                "signature (base64url): {} and {}",
+                &sig64url[..43],
+                &sig64url[43..]
+            )],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, (label, value, texts)) in cases.iter().enumerate() {
+        if let Some(why) = fragment_refusal(texts, &secrets, label, value) {
+            wrong.push(format!("case {case}: {why}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Leak 2: a 64-byte signature printed as four 32-digit quarters on four
+/// lines with prose between them, in one record and in four, is refused
+/// as its label: each quarter is a window.
+#[test]
+fn a_value_printed_in_four_quarters_is_refused() {
+    let secrets = journey_secrets();
+    let sig = sample_signature();
+    let quarters: Vec<&str> = (0..4).map(|q| &sig[32 * q..32 * (q + 1)]).collect();
+    let one = format!(
+        "the signature is long, so it is printed in parts:\npart 1 of 4: {}\n\
+         (continued) part 2 of 4: {}\nthen part 3 of 4: {}\nand last, part 4 of 4: {}",
+        quarters[0], quarters[1], quarters[2], quarters[3]
+    );
+    let four: Vec<String> = quarters
+        .iter()
+        .enumerate()
+        .map(|(q, quarter)| format!("quarter {} of the signature: {quarter}", q + 1))
+        .collect();
+    let mut wrong = Vec::new();
+    for (case, texts) in [vec![one], four].iter().enumerate() {
+        if let Some(why) = fragment_refusal(texts, &secrets, "the signature", &sig) {
+            wrong.push(format!("case {case}: {why}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Leak 3: a value's bytes printed in decimal as Rust's `Debug` prints a
+/// byte array or a `Vec<u8>` (`[81, 81, ...]`), or that list without its
+/// brackets in prose, are refused as its label: a committed seed, an
+/// operator key's seed of one repeated byte, a signature, and a value that
+/// is not hex (its UTF-8 bytes).
+#[test]
+fn a_value_printed_as_decimal_bytes_is_refused() {
+    let mut secrets = journey_secrets();
+    let operator = hex_lower(&[0x51; 32]);
+    secrets.add("an operator key's seed", &operator);
+    let token = "golden-s3cr3t-0001-token";
+    secrets.add("a test secret", token);
+    let (sig, seed) = (sample_signature(), recovery_seed());
+    let listed = |bytes: &[u8]| format!("{bytes:?}");
+    let bare = |bytes: &[u8]| {
+        let list = listed(bytes);
+        list[1..list.len() - 1].to_owned()
+    };
+    let seed_bytes: [u8; 32] = unhex(&seed).try_into().unwrap();
+    let cases: [(&str, &str, String); 6] = [
+        (RECOVERY_SEED, &seed, format!("seed: {seed_bytes:?}")),
+        (
+            "an operator key's seed",
+            &operator,
+            format!("SoftwareSigner {{ seed: {:?} }}", [0x51u8; 32]),
+        ),
+        (
+            "an operator key's seed",
+            &operator,
+            format!("its bytes are {} in decimal", bare(&[0x51; 32])),
+        ),
+        (
+            "the signature",
+            &sig,
+            format!("sig = {}", listed(&unhex(&sig))),
+        ),
+        (
+            RECOVERY_SEED,
+            &seed,
+            format!(
+                "seed||public key: {}, 1, 2, 3]",
+                listed(&seed_bytes).trim_end_matches(']')
+            ),
+        ),
+        (
+            "a test secret",
+            token,
+            format!("body: {:?}", token.as_bytes().to_vec()),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, (label, value, text)) in cases.iter().enumerate() {
+        if let Some(why) = fragment_refusal(std::slice::from_ref(text), &secrets, label, value) {
+            wrong.push(format!("case {case}: {why}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `text` cut into pieces of `size` characters, one per line, each after a
+/// label that starts and ends with a character of no hex, base64 or
+/// base64url form (so that no joined form extends a piece).
+#[cfg(test)]
+fn labelled_pieces(text: &str, size: usize) -> String {
+    text.as_bytes()
+        .chunks(size)
+        .enumerate()
+        .map(|(n, piece)| format!("(part {}) {}", n + 1, String::from_utf8_lossy(piece)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The negatives of the fragment forms, with every committed test key, a
+/// signature and an operator key's seed registered: a value printed in
+/// labelled pieces one character shorter than a window (31 hex digits, 21
+/// base64 or base64url characters), a 32-digit hex string and a
+/// 22-character base64 string of another value, and decimal lists that are
+/// not a registered value's (one byte changed, the first 31 bytes) pass.
+#[test]
+fn pieces_shorter_than_a_window_and_other_values_pass() {
+    let mut secrets = journey_secrets();
+    let operator = [0x51u8; 32];
+    secrets.add("an operator key's seed", &hex_lower(&operator));
+    let (sig, seed) = (sample_signature(), recovery_seed());
+    let seed_bytes = unhex(&seed);
+    let other: Vec<u8> = (0u8..64)
+        .map(|i| i.wrapping_mul(53).wrapping_add(7))
+        .collect();
+    let mut changed = seed_bytes.clone();
+    changed[31] = changed[31].wrapping_add(1);
+    let mut operator_changed = operator.to_vec();
+    operator_changed[31] = 0x52;
+    let cases = [
+        labelled_pieces(&sig, 31),
+        labelled_pieces(&seed.to_ascii_uppercase(), 31),
+        labelled_pieces(&base64(&seed_bytes, STANDARD, true), 21),
+        labelled_pieces(&base64(&unhex(&sig), URL_SAFE, false), 21),
+        format!("another value: {}", &hex_lower(&other)[..32]),
+        format!("another value: {}", &base64(&other, URL_SAFE, false)[..22]),
+        format!("seed: {changed:?}"),
+        format!("seed: {operator_changed:?}"),
+        format!("the first bytes: {:?}", &seed_bytes[..31]),
+        format!("the first bytes: {:?}", &operator[..31]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, text) in cases.iter().enumerate() {
+        let found = check(&after_a_chapter(&[text]), &[], &secrets);
+        if !found.is_empty() {
+            wrong.push(format!("case {case}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The fragment forms follow the label rule: a label that holds a window
+/// or the decimal bytes of its value (a fragment, not the value) is printed
+/// as `<secret N>`, and a test-key file named after a window as `test-key
+/// file #N`; no message holds the fragment.
+#[test]
+fn a_label_or_file_name_holding_a_fragment_is_never_printed() {
+    let seed = recovery_seed();
+    let bytes = unhex(&seed);
+    let up = seed.to_ascii_uppercase();
+    let seed64 = base64(&bytes, STANDARD, true);
+    let seed64url = base64(&bytes, URL_SAFE, false);
+    let fragments = [
+        seed[..32].to_owned(),
+        up[32..].to_owned(),
+        seed64[22..].to_owned(),
+        seed64url[5..27].to_owned(),
+        format!("{bytes:?}"),
+    ];
+    let records = [
+        record(0, Kind::Chapter, "M1a-99: a test"),
+        record(1, Kind::Output, &format!("seed: {seed}")),
+    ];
+    let mut wrong = Vec::new();
+    for (case, fragment) in fragments.iter().enumerate() {
+        let mut secrets = Secrets::new();
+        secrets.add(&format!("the seed, whose piece is {fragment}"), &seed);
+        let found = check(&records, &[], &secrets);
+        if found != ["step 1: the value of <secret 1>"] {
+            wrong.push(format!(
+                "case {case}: {}",
+                printed(Some(found.join("; ")), fragment)
+            ));
+        }
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("demo-redaction-fragment-labels");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.test-key.json", &seed[..32]));
+    fs::write(&path, format!(r#"{{"keys":[{{"seed":"{seed}"}}]}}"#)).unwrap();
+    let mut secrets = Secrets::new();
+    secrets.add_test_key_file(&path);
+    let found = check(&records, &[], &secrets);
+    if found != ["step 1: the value of <secret 1>"] {
+        wrong.push(format!(
+            "a file named after a window: {}",
+            printed(Some(found.join("; ")), &seed[..32])
+        ));
+    }
+    fs::write(&path, "{").unwrap();
+    let mut secrets = Secrets::new();
+    secrets.add("the seed", &seed);
+    match super::runner::panic_message(|| secrets.add_test_key_file(&path)) {
+        Some(message)
+            if message.starts_with("test-key file #1: not JSON")
+                && !message.contains(&seed[..32]) => {}
+        other => wrong.push(format!(
+            "a file named after a window, not JSON: {}",
+            printed(other, &seed[..32])
+        )),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A machine-specific value gets no fragment forms (the module docs): a
+/// host name of 64 hex digits (a container's ID) is refused whole, and its
+/// 32-digit half and its bytes in decimal pass.
+#[test]
+fn a_machine_value_has_no_fragment_forms() {
+    let host = sample_signature()[..64].to_owned();
+    let mut secrets = Secrets::new();
+    secrets.add_machine("the host name", &host);
+    assert_eq!(secrets.entries[0].1, std::slice::from_ref(&host));
+    let mut wrong = Vec::new();
+    for (text, expected) in [
+        (
+            format!("on {host}"),
+            vec!["step 1: the value of the host name"],
+        ),
+        (format!("on {}", &host[..32]), vec![]),
+        (format!("on {:?}", unhex(&host)), vec![]),
+    ] {
+        let found = check(&after_a_chapter(&[&text]), &[], &secrets);
+        if found != expected {
+            wrong.push(format!("{text}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Whether `form` is a list of decimal bytes, with or without brackets.
+#[cfg(test)]
+fn is_decimal_list(form: &str) -> bool {
+    form.contains(", ")
+        && form
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b", []".contains(&b))
+}
+
+/// The number of forms of a value is bounded: a hex value or another value
+/// of 8 to 320 characters gets its two decimal lists and, only when it is
+/// an even-length hex value of 32 to 256 characters, windows, at most 800
+/// forms in all; a value of 8 to 31 characters gets no window. The
+/// committed test keys' values stay under the same bound.
+#[test]
+fn the_fragment_forms_of_a_value_are_bounded() {
+    const BOUND: usize = 800;
+    let mut wrong = Vec::new();
+    for len in MIN_SECRET_LENGTH..=320 {
+        let hex: String = (0..len)
+            .map(|i| char::from(b"0123456789abcdef"[(i * 7 + 3) % 16]))
+            .collect();
+        let text: String = (0..len)
+            .map(|i| char::from(b'g' + u8::try_from(i % 20).unwrap()))
+            .collect();
+        for (value, is_hex) in [(hex, len.is_multiple_of(2)), (text, false)] {
+            let mut secrets = Secrets::new();
+            secrets.add("a value", &value);
+            let forms = &secrets.entries[0].1;
+            let checker: BTreeSet<String> = printed_forms(variants(&value)).into_iter().collect();
+            let extra: Vec<&String> = forms.iter().filter(|f| !checker.contains(*f)).collect();
+            let lists = extra.iter().filter(|f| is_decimal_list(f)).count();
+            let windows = extra.len() - lists;
+            let should_window = is_hex && (32..=256).contains(&len);
+            if lists != 2 || forms.len() > BOUND || (windows > 0) != should_window {
+                wrong.push(format!(
+                    "{len} characters, hex {is_hex}: {} forms, {lists} lists, {windows} windows",
+                    forms.len()
+                ));
+            }
+        }
+    }
+    let mut secrets = Secrets::new();
+    secrets.add_test_keys();
+    for (label, forms) in &secrets.entries {
+        if forms.len() > BOUND {
+            wrong.push(format!("{label}: {} forms", forms.len()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Every committed test key's secret values are loaded, the recovery

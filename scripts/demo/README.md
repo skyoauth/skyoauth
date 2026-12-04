@@ -83,6 +83,27 @@ labels a `--secret-file` value, and hides a file name or key path that
 holds a configured value the same way (`test-key file #N`, `property #N`,
 `<secret N>`).
 
+The mirror also refuses pieces of a registered value that this checker
+does not look for (its own forms, in `Secrets::add` of
+`tests/demo/redaction.rs`; this checker is unchanged). For an even-length
+hex value of at most 256 digits (a recovery seed, an operator key's seed,
+a signature) it registers every window of 32 hex digits, in either case,
+and every window of 22 characters of the value's base64 and base64url, so
+that a signature printed as two labelled halves or as four quarters on
+four lines, or a seed printed as two labelled halves, is refused; and for
+every value, its bytes in decimal as Rust's `Debug` prints a byte array
+(`[81, 81, ...]`), with and without the brackets. A message names the
+value's label, or `<secret N>` when the label holds a piece, never the
+piece. Not cut into windows: a value that is not hex (a token, a password,
+a PEM key: its windows would hold text that is no secret, a JWT's header,
+the ASN.1 header every key of one type shares, the public key an EC
+private key holds and its certificate shows), a longer hex value, and the
+machine-specific values. Still not found, by the mirror either: a piece
+shorter than a window (a quarter of a 32-byte seed is 16 digits); a value
+split by more than line breaks and fixed-size windows can catch; a value in
+another encoding (decimal one byte per line as `{:#?}` prints it, octal,
+base32, escaped bytes).
+
 ```bash
 cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
 ```
@@ -137,7 +158,7 @@ cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
   must use a URL with no such component, as CI does: the matcher registers
   each complete decoded user, password and database name (and host) as one
   value, and a component is refused when its whole decoded value, if 8 or
-  more characters, occurs in a record: `skyoauth`, and the longer
+  more characters, occurs in a record: `skyoauth`, and the other
   components a transcript spells out, such as `skyoauth_operator` or
   `recovery`; a role `build_skyoauth` is not refused by this rule. The test
   databases' and templates' names (`skyoauth_scn_...`, `skyoauth_scn_tpl_...`
@@ -269,7 +290,15 @@ transcript holds no secret. Not found: a credential of another shape; a
 line breaks, the spaces that indent the line after one, and record
 boundaries (other spaces, a record's own leading spaces, other characters,
 a different encoding); a value split over three or more records unless
-they are all `output` or `note`. A review still reads every golden
+they are all `output` or `note`. Joining unindented lines can also refuse
+text that holds no secret, and the allow marker does not lift these (the
+Rust runner has no marker): two 43-character base64url keys on adjacent
+indented lines (joined, they read as one 86-character run), and a
+capitalised word at the end of a line followed by an indented 88-digit hex
+value (the word and the digits make a base64url run). (The Rust mirror also finds pieces of 32
+hex digits or 22 base64 characters of a registered hex value, and its bytes
+in decimal, in a journey's transcript; see "Journeys and golden
+transcripts".) A review still reads every golden
 transcript.
 
 ## Timing and determinism
