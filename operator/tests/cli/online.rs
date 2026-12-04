@@ -468,7 +468,10 @@ fn the_help_names_the_online_commands() {
     let text =
         format!("--socket is the socket's path, default {default}\n(the service's default).");
     assert!(help.stdout.contains(&text), "{text}: {help:?}");
-    assert!(!help.stdout.contains("no default"), "{help:?}");
+    assert!(
+        !help.stdout.contains("(required, no default)"),
+        "the --socket sentence no longer says it is required: {help:?}"
+    );
     for arguments in [
         vec!["preview", "--help"],
         vec!["preview", "--socket", "x", "-h"],

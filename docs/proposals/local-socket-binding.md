@@ -1,7 +1,7 @@
 # Proposal: serving the deployment-local socket (the binding slice)
 
-Status: Slice 0 (#266) is merged and Slice 1 (#268) is in review, as of
-2026-12-03; slices 1-root, 2 and 3 are open. Proposal, reviewed by the
+Status: Slice 0 (#266) and Slice 1 (#268) are merged, as of 2026-12-04;
+slice 2 is in review; slices 1-root and 3 are open. Proposal, reviewed by the
 lead on 2026-12-03: Q1 to Q7 are decided (see [Questions](#questions))
 and the rulings of that review are applied here; pod access stays the
 user's open question. This PR changes no code and no contract: the
@@ -28,10 +28,9 @@ Slice 2 (the operator) is implemented in its own PR, 2026-12-03: the
 binary's `--socket` defaults to `/run/skyoauth/local.sock`, its help
 states it and the `root-only` limit, and the shared fixture's new member
 `default_socket_path` is checked on the parse by the `operator` target.
-Its check against the service's `DEFAULT_SOCKET_PATH` in the `pg`
-target's `socket_path_fixture` harness needs slice 1 (#268) and an edit
-of that harness, a protected file, so it is left to that PR or a
-follow-up (not verified here).
+The `pg` target's `socket_path_fixture` harness checks the same member
+against the service's `DEFAULT_SOCKET_PATH` in this PR (the test
+session's commit, since that harness is a protected file).
 
 ## Who decided what
 
@@ -959,7 +958,7 @@ it):
   member `default_socket_path`, edited in place (version 1), read by
   `operator/tests/local_path` and `operator/tests/cli/online/parse/`;
   `tests/harness/socket_path_fixture.rs` compares it with the service's
-  constant once slice 1 is on `main`.
+  constant.
 - `docs/proposals/demo-walkthroughs.md`: M1a-1's "Needs" (:65, "the
   local-transport binding path") and its "Unblocked by" (:240, "the
   binding path"); M1a-5's "Needs" (:69) and its "Unblocked by" (:244);
