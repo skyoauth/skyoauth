@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { BEARER_AUTH_PARAMS, JsonObject, MAX_COLUMNS, MAX_RECORD_BYTES, UNIX_MAX_S, hasBearerCredential, hasLongBase64url, hasUnixTime, jsonErrorOffset, main, mergeSecrets, printableName, readTranscript, recordsFromBytes, scanJson, secretsFromFile, secretVariants, validateTranscript } from './transcript.mjs';
+import { BEARER_AUTH_PARAMS, JsonObject, MAX_COLUMNS, MAX_RECORD_BYTES, SECRET_RULES, UNIX_MAX_S, hasBearerCredential, hasLongBase64url, hasUnixTime, jsonErrorOffset, main, mergeSecrets, printableName, readTranscript, recordsFromBytes, scanJson, secretsFromFile, secretVariants, validateTranscript } from './transcript.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'transcript.mjs');
@@ -499,6 +499,111 @@ describe('allow marker "hex-across-lines"', () => {
     rejects(JSON.stringify({ step: 2, type: 'output', text: 'x', allow: 'everything' }), /^"allow" must be one of hex-across-lines$/);
     rejects(JSON.stringify({ step: 2, type: 'output', text: 'x', allow: ['hex-across-lines'] }), /^"allow" must be one of/);
     rejects(JSON.stringify({ step: 2, allow: 'hex-across-lines', type: 'output', text: 'x' }), /canonical form/);
+  });
+});
+
+// The forms the checker built before the unindented one: each text, with
+// its line feeds removed, with them replaced by spaces, and, for several
+// records, those concatenated directly and joined with a space.
+const oldForms = (...texts) => {
+  const forms = texts.flatMap((t) => [t, t.replaceAll('\n', ''), t.replaceAll('\n', ' ')]);
+  if (texts.length > 1) forms.push(texts.map((t) => t.replaceAll('\n', '')).join(''), texts.map((t) => t.replaceAll('\n', ' ')).join(' '));
+  return forms;
+};
+const secretRulesIn = (forms) => SECRET_RULES.filter((rule) => forms.some((f) => (rule.test ? rule.test(f, true) : rule.re.test(f)))).map((rule) => rule.name);
+
+describe('secret rules across indented continuation lines (the unindented form)', () => {
+  const INDENT = ' '.repeat(10);
+  const HEX48_A = createHash('sha256').update('first unrelated value').digest('hex').slice(0, 48);
+  const HEX48_B = createHash('sha256').update('second unrelated value').digest('hex').slice(0, 48);
+  const PUB2_HEX = createHash('sha256').update('second key').digest('hex');
+  const HEX_RULE = 'hex run of 96 or more digits (signature-sized)';
+  const B64_RULE = 'base64url run of 86 or more characters (signature-sized)';
+
+  it('refuses a 128-digit hex signature whose second line is indented, which the older forms miss', () => {
+    const text = `signature: ${SIG_HEX.slice(0, 64)}\n${INDENT}${SIG_HEX.slice(64)}`;
+    assert.deepEqual(secretRulesIn(oldForms(text)), []);
+    assert.deepEqual(errorsOf(transcript(['output', text])), [{ line: 1, message: `${HEX_RULE} in "text" with its line breaks removed` }]);
+  });
+
+  it('refuses it split over two adjacent records, in either direction, which the older forms miss', () => {
+    for (const texts of [
+      [`sig: ${SIG_HEX.slice(0, 48)}`, `${SIG_HEX.slice(48, 80)}\n${INDENT}${SIG_HEX.slice(80)}`],
+      [`sig: ${SIG_HEX.slice(0, 40)}\n${INDENT}${SIG_HEX.slice(40, 80)}`, SIG_HEX.slice(80)],
+    ]) {
+      // No record alone and no older joined form reaches 96 digits.
+      assert.deepEqual(secretRulesIn(oldForms(...texts)), [], JSON.stringify(texts));
+      for (const t of texts) assert.deepEqual(errorsOf(transcript(['output', t])), [], t);
+      assert.deepEqual(errorsOf(transcript(['caption', 'c'], ['output', texts[0]], ['output', texts[1]])), [
+        { line: 3, message: `${HEX_RULE} across the records on lines 2-3 (texts joined)` },
+      ]);
+    }
+  });
+
+  it('refuses it split over a run of three output and note records', () => {
+    const texts = [`sig: ${SIG_HEX.slice(0, 40)}`, `${SIG_HEX.slice(40, 70)}\n${INDENT}${SIG_HEX.slice(70, 90)}`, `${SIG_HEX.slice(90)}`];
+    assert.deepEqual(secretRulesIn(oldForms(...texts)), []);
+    assert.deepEqual(errorsOf(transcript(['command', 'x'], ['output', texts[0]], ['note', texts[1]], ['output', texts[2]])), [
+      { line: 4, message: `${HEX_RULE} across the records on lines 2-4 (texts joined)` },
+    ]);
+  });
+
+  it('refuses a base64url signature over indented lines, which the older forms miss', () => {
+    assert.ok(/[A-Z]/.test(SIG_B64URL) && /[a-z]/.test(SIG_B64URL) && /[0-9]/.test(SIG_B64URL));
+    const text = `sig:\n${INDENT}${SIG_B64URL.slice(0, 43)}\n${INDENT}${SIG_B64URL.slice(43)}`;
+    assert.deepEqual(secretRulesIn(oldForms(text)), []);
+    assert.deepEqual(errorsOf(transcript(['output', text])), [{ line: 1, message: `${B64_RULE} in "text" with its line breaks removed` }]);
+  });
+
+  it('lets the allow marker lift the hex rule from it: two 64-digit public keys on indented lines', () => {
+    const text = `public keys:\n${INDENT}${PUB_HEX}\n${INDENT}${PUB2_HEX}`;
+    assert.deepEqual(secretRulesIn(oldForms(text)), []);
+    assert.deepEqual(errorsOf(transcript(['output', text])), [{ line: 1, message: `${HEX_RULE} in "text" with its line breaks removed` }]);
+    assert.deepEqual(errorsOf(transcript(['output', text, 'hex-across-lines'])), []);
+    // Never from a pair of unmarked records beside the marked one.
+    const pair = [`sig: ${SIG_HEX.slice(0, 48)}`, `${SIG_HEX.slice(48, 80)}\n${INDENT}${SIG_HEX.slice(80)}`];
+    assert.deepEqual(errorsOf(transcript(['output', text, 'hex-across-lines'], ['output', pair[0]], ['output', pair[1]])), [
+      { line: 3, message: `${HEX_RULE} across the records on lines 2-3 (texts joined)` },
+    ]);
+  });
+
+  it('accepts unrelated values the indentation does not join: spaces elsewhere are kept', () => {
+    for (const records of [
+      // Two 48-digit values side by side on an indented line.
+      [['output', `digests:\n${INDENT}${HEX48_A} ${HEX48_B}`]],
+      [['output', `digests:\n${INDENT}${HEX48_A}   ${HEX48_B}\n${INDENT}done`]],
+      // Each on its own indented line, a label before the second.
+      [['output', `digests:\n${INDENT}first ${HEX48_A}\n${INDENT}second ${HEX48_B}`]],
+      // A record's own leading spaces are kept.
+      [['output', `first: ${HEX48_A}`], ['output', `${INDENT}${HEX48_B}`]],
+      [['output', `first:\n${INDENT}${HEX48_A}`], ['note', `${INDENT}${HEX48_B}\n${INDENT}end`]],
+      // Two 50-character base64url values side by side.
+      [['output', `ids:\n${INDENT}${SIG_B64URL.slice(0, 50)} ${SIG_B64URL.slice(36)}`]],
+    ]) {
+      assert.deepEqual(errorsOf(transcript(...records)), [], JSON.stringify(records));
+    }
+  });
+
+  it('refuses a --secret-file or --secret-env value wrapped over an indented line', () => {
+    const fileSecrets = secretsFromFile(KEY_FILE);
+    const seed = KEYS[0].seed;
+    const label = 'recovery.test-key.json keys[0].seed';
+    const text = `seed: ${seed.slice(0, 32)}\n${INDENT}${seed.slice(32)}`;
+    assert.ok(oldForms(text).every((f) => !f.includes(seed)));
+    assert.deepEqual(errorsOf(transcript(['output', text]), { secrets: fileSecrets }), [{ line: 1, message: `the value of ${label} in "text" with its line breaks removed` }]);
+    const envSecrets = new Map([['DEMO_SECRET', 'not-a-real-secret-42']]);
+    assert.deepEqual(errorsOf(transcript(['output', `pw: not-a-real-\n${INDENT}secret-42`]), { secrets: envSecrets }), [
+      { line: 1, message: 'the value of DEMO_SECRET in "text" with its line breaks removed' },
+    ]);
+    const split = ['pw: not-a-real', `-secret\n${INDENT}-42`];
+    assert.ok(oldForms(...split).every((f) => !f.includes('not-a-real-secret-42')));
+    assert.deepEqual(errorsOf(transcript(['output', split[0]], ['output', split[1]]), { secrets: envSecrets }), [
+      { line: 2, message: 'the value of DEMO_SECRET across the records on lines 1-2 (texts joined)' },
+    ]);
+  });
+
+  it('still applies the timestamp rules to each line only', () => {
+    accepts(rec(2, 'output', `ends 10:15\n${INDENT}:00 later`));
   });
 });
 
