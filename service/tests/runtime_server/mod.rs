@@ -9,12 +9,26 @@
 //!
 //! Needs `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE` (see
 //! `common/mod.rs`).
+//!
+//! The server also serves its deployment-local socket, at
+//! `SKYOAUTH_LOCAL_SOCKET`, and refuses to start when it cannot bind it
+//! (`docs/proposals/local-socket-binding.md`, section 3). A runner has no
+//! `/run/skyoauth`, the default's directory, so [`server_command`] gives
+//! each server a socket of its own in a private directory of the test
+//! process ([`socket_dir`]).
 
 use std::{
     collections::hash_map::RandomState,
+    fs,
     hash::BuildHasher,
     io::{BufRead, BufReader, Read},
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,10 +37,56 @@ use sqlx::AssertSqlSafe;
 
 use crate::common::TestDb;
 
+/// The prefix of the name of [`socket_dir`], followed by the process ID.
+const SOCKET_DIR_PREFIX: &str = "skyoauth-serve-";
+
+/// The directory of this test process for its servers' sockets: a fresh
+/// directory under the system's temporary directory, mode 0700, so that it
+/// passes the server's check of the socket's directory (no group or other
+/// write bit) and the transport's. It holds each socket's lock file after
+/// the server stopped (the transport never removes one), so it is not
+/// removed by this process; instead the first call removes the directories
+/// of this prefix whose process has ended (where `/proc` lists processes),
+/// left by earlier test processes.
+fn socket_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::temp_dir();
+        if Path::new("/proc/self").exists()
+            && let Ok(entries) = fs::read_dir(&base)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let ended = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(SOCKET_DIR_PREFIX))
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+                if ended {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let dir = base.join(format!("{SOCKET_DIR_PREFIX}{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        // Whatever the umask: exactly 0700.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    })
+}
+
+/// A fresh socket path in [`socket_dir`], for one server.
+pub fn fresh_socket_path() -> PathBuf {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    socket_dir().join(format!("{}.sock", COUNTER.fetch_add(1, Ordering::Relaxed)))
+}
+
 /// The server binary with none of the database, audit sink or
 /// `SKYOAUTH_SINGLE_ACTOR_MODE` variables of the test environment, on an
-/// ephemeral port, logging at INFO without colour. `url`, when given, is
-/// its `SKYOAUTH_DATABASE_URL`.
+/// ephemeral port, its deployment-local socket at a fresh path
+/// ([`fresh_socket_path`]), logging at INFO without colour. `url`, when
+/// given, is its `SKYOAUTH_DATABASE_URL`.
 pub fn server_command(url: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
@@ -43,6 +103,7 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")
         .env("SKYOAUTH_ADDR", "127.0.0.1:0")
+        .env("SKYOAUTH_LOCAL_SOCKET", fresh_socket_path())
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1");
     if let Some(url) = url {

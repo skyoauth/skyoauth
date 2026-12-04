@@ -1,14 +1,26 @@
+// Without Unix sockets `serve()` refuses to start at once (it needs the
+// deployment-local socket), so the steps it would run are unused there.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
+
+#[cfg(unix)]
+use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
 use skyoauth_service::{
     audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
     ids::RandomIds,
     persistence::{
-        self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
+        self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig, PgPool,
         registry::mirror::{self, Deployment, MirrorOutcome, MirroredSink},
     },
 };
-use tokio::{net::TcpListener, signal, sync::oneshot};
+#[cfg(unix)]
+use skyoauth_service::{
+    local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
+    operation::SystemClock,
+};
+use tokio::{net::TcpListener, signal, sync::watch};
 use tracing_subscriber::EnvFilter;
 
 /// Installs the signal handlers and returns a future that resolves on Ctrl-C
@@ -58,7 +70,12 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 validates the audit sink in the background and forwards
                 the audit events to it (a partial or invalid sink
                 configuration alerts and forwards nothing; the server
-                still serves)
+                still serves); serves the deployment-local bootstrap and
+                recovery socket at $SKYOAUTH_LOCAL_SOCKET (an absolute
+                path, default /run/skyoauth/local.sock, in a directory
+                the deployment creates, owned by the service's user or
+                root and writable by no group or other) and refuses to
+                start when it cannot
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -92,22 +109,34 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Runs the start checks on the runtime URL, then serves until a stop
-/// signal. A refusal is an error, so the process exits 1, before the
-/// listener is bound. `SKYOAUTH_ADDR` is read with the rest of the
-/// configuration, before the server connects, so an address that does not
-/// parse refuses the start then.
+/// Runs the start checks on the runtime URL, then serves HTTP and the
+/// deployment-local socket until a stop signal. A refusal is an error, so
+/// the process exits 1, before anything is served. `SKYOAUTH_LOCAL_SOCKET`
+/// is read first, right after the signal handlers, and checked by its form
+/// ([`local_transport::socket_path_setting`]), so a value it refuses stops
+/// the start before any database connection; `SKYOAUTH_ADDR` is read with
+/// the rest of the configuration, before the server connects, so an
+/// address that does not parse refuses the start then.
 ///
-/// After the checks it binds the listener, so an address it cannot listen
-/// on (one in use, say) refuses the start (exit 1) before anything is
-/// written; it then reads the audit sink's configuration once and
+/// After the checks it binds the deployment-local socket, not yet served
+/// (`docs/proposals/local-socket-binding.md`, section 3): an INFO line
+/// names its path; a socket directory with a group or other write bit,
+/// sticky or not, which the operator's client refuses, and any bind
+/// refusal ([`local_transport::BindError`], another instance's socket
+/// among them) refuse the start (exit 1): the socket is the only path to
+/// bootstrap and recovery. Then it binds the HTTP listener, so an address
+/// it cannot listen on (one in use, say) refuses the start (exit 1) before
+/// anything is written; a refusal from here to the mirror's end drops both
+/// bound listeners, which removes the socket, before the pool closes. It
+/// then reads the audit sink's configuration once and
 /// mirrors the deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE` and
 /// the sink's digest (none for a partial or invalid configuration), into
 /// the instance security policy row ([`mirror::sync`], one transaction as
 /// the runtime role, inserting the row if there is none), and only after
-/// the mirror committed does it accept connections. A bound listener
-/// serves nothing: connections wait in its backlog until then, and are
-/// closed with it if the start is refused. A mirror that fails refuses the
+/// the mirror committed does it accept connections, on the socket first,
+/// then on the HTTP listener. A bound listener serves nothing: connections
+/// wait in its backlog until then, and are closed with it if the start is
+/// refused. A mirror that fails refuses the
 /// start (exit 1, fail
 /// closed: the row would not reflect the deployment); a changed row is a
 /// WARN naming the columns, never a digest. A sink configuration with no
@@ -117,17 +146,29 @@ async fn main() -> ExitCode {
 /// seconds. A configured sink gets a [`SinkTask`] on a handle of the
 /// runtime pool, spawned before the listener serves: it validates the sink
 /// in the background (a failure alerts and is retried; it never stops the
-/// server) and then forwards. The stop signal ends the task and the
-/// listener together; the server waits for the task, within its bound, so
-/// the forwarder releases its lease before the pool closes.
+/// server) and then forwards. The stop signal ends the task, the socket and
+/// the HTTP listener together, and so does an end of the HTTP listener
+/// without one. The socket stops accepting, removes its path and waits for
+/// its open requests, at most [`local_transport::SHUTDOWN_GRACE`]; the
+/// server waits for it and for the sink task (within its bound, so the
+/// forwarder releases its lease), both at once, after the HTTP listener
+/// drained and before the pool closes, so no request of the socket loses
+/// its connection to the pool's close. The socket's task ends early only
+/// by a panic: that is logged, stops the server as a signal would, and
+/// exits 1, since a server without its socket does not keep serving.
 ///
 /// The signal handlers are installed first, so a stop signal that arrives
-/// while the server connects or runs the checks (which can wait on a lock,
-/// up to the acquire timeout) is not lost, also when the server runs as
-/// PID 1, which has no default action for SIGTERM: the server then closes
-/// its pool and exits 0 without serving.
+/// while the server connects, runs the checks (which can wait on a lock,
+/// up to the acquire timeout) or binds the socket is not lost, also when
+/// the server runs as PID 1, which has no default action for SIGTERM: the
+/// server then drops what it bound, closes its pool and exits 0 without
+/// serving.
+#[cfg(unix)]
 async fn serve() -> Result<(), String> {
     let mut shutdown = Box::pin(shutdown_signal().map_err(|err| err.to_string())?);
+    let socket_path =
+        local_transport::socket_path_setting(std::env::var_os(SOCKET_PATH_VAR).as_deref())
+            .map_err(|err| format!("the server refuses to start: {err}"))?;
     // Only `migrate` reads the migrate URL; the server should not carry the
     // owner's credential (runtime-role proposal, R7).
     if std::env::var_os(MIGRATE_URL_VAR).is_some_and(|url| !url.is_empty()) {
@@ -170,17 +211,41 @@ async fn serve() -> Result<(), String> {
     }
     tracing::info!(schema = %start.schema, "start checks passed");
     let pool = runtime.into_pool();
-    // Bound before the mirror, served only after it: a start that cannot
-    // listen writes nothing to the policy row.
+    // Both listeners are bound before the mirror and served only after it
+    // and the sink task's start: a start that cannot bind either writes
+    // nothing to the policy row. The socket first, after the checks, so no
+    // socket exists before they passed.
+    let bound = tokio::select! {
+        bound = bind_local_socket(&socket_path, &pool) => Some(bound),
+        () = &mut shutdown => None,
+    };
+    let local = match bound {
+        Some(Ok(local)) => local,
+        Some(Err(err)) => {
+            pool.close().await;
+            return Err(err);
+        }
+        None => {
+            tracing::info!(
+                "stop signal received while binding the deployment-local socket; not serving"
+            );
+            pool.close().await;
+            return Ok(());
+        }
+    };
     let listener = match TcpListener::bind(&addr[..]).await {
         Ok(listener) => listener,
         Err(err) => {
+            // Removes the socket before the pool closes.
+            drop(local);
             pool.close().await;
             return Err(format!(
                 "the server refuses to start: it cannot listen on {ADDR_VAR}: {err}"
             ));
         }
     };
+    // Dropped together on every refusal below, which removes the socket.
+    let listeners = (local, listener);
     // Read once: the mirror and the sink task see the same configuration.
     let sink_config = SinkConfig::from_env();
     let deployment = Deployment {
@@ -207,10 +272,12 @@ async fn serve() -> Result<(), String> {
     let outcome = match mirrored {
         Some(Ok(Ok(outcome))) => outcome,
         Some(Ok(Err(err))) => {
+            drop(listeners);
             pool.close().await;
             return Err(refused_by_mirror(&err.to_string()));
         }
         Some(Err(_)) => {
+            drop(listeners);
             pool.close().await;
             return Err(refused_by_mirror(&format!(
                 "the policy mirror did not finish within twice {}",
@@ -219,26 +286,29 @@ async fn serve() -> Result<(), String> {
         }
         None => {
             tracing::info!("stop signal received during the policy mirror; not serving");
+            drop(listeners);
             pool.close().await;
             return Ok(());
         }
     };
+    let (local, listener) = listeners;
     log_mirror(&outcome, &deployment);
     let mirrored_digest = if outcome.created || outcome.digest_changed {
         MirroredDigest::Changed
     } else {
         MirroredDigest::Unchanged
     };
-    // One stop signal for the listener and the sink task. The sender is
-    // dropped with the listener's future, so the task also stops when the
-    // listener fails or ends without a signal.
-    let (stop, stopped) = oneshot::channel::<()>();
-    let signal = async move {
-        shutdown.await;
-        let _ = stop.send(());
-    };
-    let stopped = async move {
-        let _ = stopped.await;
+    // One stop for the HTTP listener, the socket and the sink task: each
+    // waits until `stop` is dropped, on the stop signal, when the HTTP
+    // listener fails or ends without one, or when the socket's task ends
+    // early.
+    let (stop, _) = watch::channel(());
+    let stopped = |stop: &watch::Sender<()>| {
+        let mut stopped = stop.subscribe();
+        async move {
+            // Only the sender's drop ends the wait: nothing is ever sent.
+            let _ = stopped.changed().await;
+        }
     };
     let sink_task = match sink_config {
         Ok(None) => {
@@ -250,30 +320,135 @@ async fn serve() -> Result<(), String> {
         }
         // Never a refusal (IR-053; A19): the task alerts, naming the
         // variable, and forwards nothing; the server serves.
-        Err(err) => Some(SinkTask::config_error(err, stopped)),
-        Ok(Some(sink)) => match SinkTask::spawn(pool.clone(), sink, mirrored_digest, stopped) {
-            Ok(task) => {
-                tracing::info!("audit sink configured; validating it in the background");
-                Some(task)
+        Err(err) => Some(SinkTask::config_error(err, stopped(&stop))),
+        Ok(Some(sink)) => {
+            match SinkTask::spawn(pool.clone(), sink, mirrored_digest, stopped(&stop)) {
+                Ok(task) => {
+                    tracing::info!("audit sink configured; validating it in the background");
+                    Some(task)
+                }
+                Err(err) => {
+                    tracing::error!(
+                        alert = "audit_sink.init_failed",
+                        "{err}; audit events are not forwarded"
+                    );
+                    None
+                }
             }
-            Err(err) => {
-                tracing::error!(
-                    alert = "audit_sink.init_failed",
-                    "{err}; audit events are not forwarded"
-                );
-                None
-            }
-        },
+        }
     };
+    // The socket first, then HTTP: nothing is served before the checks,
+    // the mirror and the sink task's start.
+    let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
     // The pool stays open while serving; the app takes no state yet.
-    let result = listen(listener, signal)
-        .await
-        .map_err(|err| err.to_string());
-    if let Some(task) = sink_task {
-        task.wait().await;
-    }
+    let http = listen(listener, stopped(&stop));
+    tokio::pin!(http);
+    let ended = tokio::select! {
+        result = &mut http => Ended::Http(result),
+        () = &mut shutdown => Ended::Signal,
+        joined = &mut local_task => Ended::Local(joined),
+    };
+    drop(stop);
+    let (result, local_joined) = match ended {
+        Ended::Http(result) => (result.map_err(|err| err.to_string()), false),
+        Ended::Signal => (http.await.map_err(|err| err.to_string()), false),
+        Ended::Local(joined) => {
+            let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
+            tracing::error!(
+                panicked,
+                "the deployment-local socket stopped serving before the stop signal; \
+                 stopping the server"
+            );
+            let _ = http.await;
+            (
+                Err("the server stopped: the deployment-local socket stopped serving".to_owned()),
+                true,
+            )
+        }
+    };
+    // The socket's open requests and the sink task, at once, before the
+    // pool closes: no request of the socket loses its connection to it.
+    let local_done = async {
+        if !local_joined {
+            let _ = (&mut local_task).await;
+        }
+    };
+    let sink_done = async {
+        if let Some(task) = sink_task {
+            task.wait().await;
+        }
+    };
+    tokio::join!(local_done, sink_done);
     pool.close().await;
     result
+}
+
+/// What ended serving first.
+#[cfg(unix)]
+enum Ended {
+    /// The HTTP listener, without a stop signal (failed, say).
+    Http(std::io::Result<()>),
+    /// The stop signal.
+    Signal,
+    /// The deployment-local socket's task, which ends early only by a
+    /// panic.
+    Local(Result<(), tokio::task::JoinError>),
+}
+
+/// Without Unix sockets there is no deployment-local transport, and the
+/// server refuses to start (exit 1) once its signal handlers are installed,
+/// before it reads anything else: the socket is the only path to bootstrap
+/// and recovery.
+#[cfg(not(unix))]
+async fn serve() -> Result<(), String> {
+    let _shutdown = shutdown_signal().map_err(|err| err.to_string())?;
+    Err(
+        "the service needs the deployment-local Unix socket, which this platform does not have"
+            .to_owned(),
+    )
+}
+
+/// The INFO line naming the path, the check of the socket's directory,
+/// then the bind of the transport on the runtime pool, not yet served.
+/// Every refusal names the variable, never the path.
+#[cfg(unix)]
+async fn bind_local_socket(path: &Path, pool: &PgPool) -> Result<LocalListener, String> {
+    tracing::info!(path = %path.display(), "binding the deployment-local socket");
+    check_socket_directory(path)?;
+    LocalTransport::new(
+        pool.clone(),
+        Arc::new(SystemClock),
+        Arc::new(RandomIds::new()),
+        None,
+    )
+    .bind(path)
+    .await
+    .map_err(|err| format!("the server refuses to start: it cannot bind {SOCKET_PATH_VAR}: {err}"))
+}
+
+/// Refuses a socket directory with a group or other write bit, sticky or
+/// not. The transport alone binds in a sticky directory such as `/tmp`,
+/// but the operator's client refuses one (`SharedDirectory`), so a server
+/// bound there could be neither bootstrapped nor recovered. The directory
+/// is read as [`std::fs::symlink_metadata`] reads it; anything that is not
+/// a directory (missing, a symbolic link) is left to the transport's own
+/// refusal, which checks the directory again by its open descriptor.
+#[cfg(unix)]
+fn check_socket_directory(path: &Path) -> Result<(), String> {
+    let Some(directory) = path.parent() else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() && metadata.permissions().mode() & 0o022 != 0 => {
+            Err(format!(
+                "the server refuses to start: {SOCKET_PATH_VAR}: the socket's directory is \
+                 writable by its group or others (sticky or not), which the operator's client \
+                 refuses: give the socket a directory of its own, owned by the service's user \
+                 or root, mode 0755 or narrower"
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The error of a start the policy mirror refused: `reason` names no value
