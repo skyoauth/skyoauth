@@ -336,7 +336,7 @@ the external sink's, not a row write, and is outside this proposal.
 ### 7. The S2a and S8 split
 
 - S2a is the egress allowlist writer only (tasks :1025;
-  `docs/testing/conformance-layout.md:96`, :211). It has no mirror and
+  `docs/testing/conformance-layout.md:118`, :211). It has no mirror and
   writes no column of `instance_security_policy`; this rule does not
   touch it.
 - S8 owns the deployment-policy mirror (tasks :1025). Its full scope is
@@ -346,7 +346,7 @@ the external sink's, not a row write, and is outside this proposal.
   sections 3, 4 and 6 in the second. Between the two no service code
   writes a mirrored column: bootstrap inserts defaults
   (`bootstrap.rs:131-138`) and the conformance stand-in `seed_policy`
-  inserts the row before bootstrap (`conformance-layout.md:96`). Neither is
+  inserts the row before bootstrap (`conformance-layout.md:118`). Neither is
   an UPDATE. The test helpers that UPDATE mirrored columns are listed
   under "Tests"; the stand-in is to be replaced by the mirror (same item;
   the second PR does not replace it, see "S8 implemented"; a later PR
@@ -767,8 +767,8 @@ time. Neither step is gated, and neither is a widening:
 
 ### Conformance
 
-A later PR (the lead's decision "(a)") replaces the stand-in: the A48
-tests (`tests/security/a48.rs`) write the policy row with `mirror::sync`
+The lead decided to replace the stand-in in the A48 tests: they
+(`tests/security/a48.rs`) now write the policy row with `mirror::sync`
 itself, on the runtime role, before bootstrap, which adopts the row it
 inserted, and again for a restart. No SQL-seeded variant is left, since
 no A48 test needs a state the mirror cannot produce (the validation time
@@ -805,7 +805,7 @@ IR-053 and `conformance-layout.md` remain.
 - identity-registry IR-053, in a later contract PR (the API-152 wording
   landed in #193 without it), with one sentence that a mirror write keeps
   the row's revision;
-- `docs/testing/conformance-layout.md:96`, when the mirror replaces
+- `docs/testing/conformance-layout.md:118`, when the mirror replaces
   `seed_policy`: done (§1.3, "Deployment-configuration stand-ins"; see
   "Conformance");
 - `docs/contracts/identity-registry.md`, section 5.2, "Adopting the policy
