@@ -1,16 +1,11 @@
 //! The request layer of the admin writes (see the module docs of
 //! [`crate::admin_http`], "Writes"): the body extractor [`AdminWrite`], the
 //! path and query mapping [`parameter`], the body member helper
-//! [`required`], the transaction helper [`run_write`] and the response
-//! envelope [`Written`]. No route uses them yet; the first write route
-//! (S4-1) is their first production caller.
-
-// Until a write route calls them, everything but the public constants is
-// used by this module's unit tests only.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first write route (S4-1) is the caller")
-)]
+//! [`required`], the path check [`no_nul`], the credential check
+//! [`authenticate`], the transaction helper [`run_write`] and the response
+//! envelope [`Written`]. The routes of S4-1 (approve, cancel, reject, the
+//! policy toggle) are their first production callers; the items only a
+//! later slice calls carry an `expect(dead_code)` that names it.
 
 use std::{collections::BTreeSet, fmt, pin::Pin, time::SystemTime};
 
@@ -33,6 +28,7 @@ use sqlx::{Postgres, Transaction};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::{IdError, IdGenerator, IdKind};
 use crate::jwk::Algorithm;
+use crate::operation::Clock;
 use crate::persistence::registry::{RegistryError, authenticate_operator};
 
 /// The bound of a write's body, in bytes, checked on the raw bytes before
@@ -73,6 +69,8 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// - is not one JSON value;
 /// - holds a NUL character in any string, a member name included, or names
 ///   a member twice in one object, at any depth;
+/// - is not a JSON object: every write body is one, and `serde` would
+///   otherwise read a struct from an array by position (`["...", 1]`);
 /// - does not deserialize as `T`: a missing or unknown member, or a value
 ///   of the wrong type.
 ///
@@ -124,11 +122,17 @@ where
         let Ok(body) = serde_json::from_slice::<T>(&bytes) else {
             return Err(AdminHttpError::INVALID_REQUEST);
         };
-        if !is_strict_json(&bytes) {
+        if !is_strict_json(&bytes) || !is_object(&bytes) {
             return Err(AdminHttpError::INVALID_REQUEST);
         }
         Ok(Self { peer, body })
     }
+}
+
+/// Whether `bytes`, one JSON value (checked before), is an object: its
+/// first byte after JSON whitespace is `{`.
+fn is_object(bytes: &[u8]) -> bool {
+    bytes.trim_ascii_start().first() == Some(&b'{')
 }
 
 /// Whether the request names exactly one `Content-Type`, whose media type
@@ -167,6 +171,21 @@ pub(super) fn parameter<P, R: ParameterRejection>(
     extracted.map_err(|_| AdminHttpError::INVALID_REQUEST)
 }
 
+/// 400 `invalid_request` when a path segment of a write holds a NUL
+/// character (`%00` decoded): no stored ID holds one and PostgreSQL text
+/// cannot carry it, so, as a NUL in a body string, it is refused from the
+/// request's bytes, after the peer and before the store. Called with the
+/// segments [`parameter`] returned.
+pub(super) fn no_nul<'a>(
+    segments: impl IntoIterator<Item = &'a str>,
+) -> Result<(), AdminHttpError> {
+    if segments.into_iter().any(|segment| segment.contains('\0')) {
+        Err(AdminHttpError::INVALID_REQUEST)
+    } else {
+        Ok(())
+    }
+}
+
 /// The `deserialize_with` of every nullable member of a write body that
 /// the contract does not name optional:
 /// `#[serde(deserialize_with = "required")]` on an `Option<T>` member. A
@@ -174,6 +193,13 @@ pub(super) fn parameter<P, R: ParameterRejection>(
 /// would read it as `None`; `null` is `None` and a value is `Some`. A
 /// member the contract names optional keeps `serde`'s default (as
 /// `acknowledge_widening`, `#[serde(default)]`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the first body with a nullable member (S4-2) is the caller"
+    )
+)]
 pub(super) fn required<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -263,17 +289,31 @@ impl<'de> Visitor<'de> for Strict {
 /// What [`run_write`] hands its call besides the transaction: the
 /// authenticated identity, the IDs it generated for the call, the
 /// generator itself (for the [`crate::admin`] writes, which generate their
-/// own), the allowed algorithm set and the time of the request.
+/// own), the allowed algorithm set, the time of the request and the clock
+/// it was read from (for the approve, which samples it itself, D28).
 pub(super) struct WriteCall<'a, const N: usize> {
     /// The canonical public identity of the verified peer, which names a
     /// usable credential (checked in this transaction).
     pub(super) public_identity: &'a str,
     /// One new ID per [`IdKind`] the handler asked for, in its order.
     pub(super) ids: [String; N],
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first `crate::admin` write route (S4-4) reads it"
+        )
+    )]
     pub(super) generator: &'a dyn IdGenerator,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the keyset version writes (S4-3) read it")
+    )]
     pub(super) allowed: &'static [Algorithm],
     /// The state's clock, read once after the IDs.
     pub(super) now: SystemTime,
+    /// The state's clock itself.
+    pub(super) clock: &'a dyn Clock,
 }
 
 /// The future of a [`run_write`] call, boxed: an `async` closure that
@@ -298,16 +338,21 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    `From<&E> for AdminHttpError` of `error`); a 5xx is logged with the
 ///    error's `Debug`, which holds no value of the request.
 ///
-/// A `COMMIT` that fails with a SQLSTATE was answered by the server, so the
-/// transaction rolled back and the outcome is known: the error maps as the
-/// same error from any other step would ([`RegistryError::from`], then its
-/// family's mapping). A `40001` or `40P01`, from any step or from the
-/// `COMMIT`, is therefore 503 with `Retry-After: 1` (a retry of the whole request
-/// may succeed); the server never retries it itself. A `COMMIT` that fails
-/// at the connection, with no SQLSTATE (an I/O failure, a closed
-/// connection), is 503 `auth_unavailable` without `Retry-After`: the
-/// outcome is unknown, so the client reads before it writes again, as
-/// after every 503 without `Retry-After` to a write (public-api API-162).
+/// A `COMMIT` that fails with a SQLSTATE maps as the same error from any
+/// other step would ([`RegistryError::from`], then
+/// [`from_registry`](super::from_registry); [`commit_failed`]). A `40001`
+/// or `40P01`, from any step or from the `COMMIT`, is therefore 503 with
+/// `Retry-After: 1`: the server rolled back, a retry of the whole request
+/// may succeed, and the server never retries it itself. Any other SQLSTATE
+/// but one of class 08 or `57P0x` was answered by the server, which rolled
+/// back: a deferred constraint maps as its family says, an unknown SQLSTATE
+/// is 500. The outcome is unknown, and the answer 503 `auth_unavailable`
+/// without `Retry-After`, only for a `COMMIT` that fails with no SQLSTATE
+/// (an I/O failure, a closed connection) or with one of class 08
+/// (`connection_exception`) or `57P0x` (a shutdown), which
+/// [`from_registry`](super::from_registry) maps to that 503 as it does
+/// before `COMMIT`. The client reads before it writes again, as after every
+/// 503 without `Retry-After` to a write (public-api API-162).
 pub(super) async fn run_write<const N: usize, T, E>(
     state: &AdminState,
     peer: &AdminPeer,
@@ -350,6 +395,7 @@ where
         generator,
         allowed: state.allowed,
         now: state.clock.now(),
+        clock: state.clock.as_ref(),
     };
     match call(&mut transaction, input).await {
         Ok(value) => match transaction.commit().await {
@@ -360,6 +406,25 @@ where
             rollback(transaction).await;
             Err(failed(&err))
         }
+    }
+}
+
+/// [`run_write`]'s credential check (its step 2) on the pool, outside any
+/// transaction: 401 `unauthenticated` for a peer that names no usable
+/// credential, the bytes of no peer; a store failure maps as
+/// [`RegistryError`]. For a handler that must read before its transaction
+/// and must not answer that read's own refusal (a 403) to a credential that
+/// authenticates no one: the approve, whose `prepare_approval` runs outside
+/// any transaction (`approvals`). [`run_write`] checks again in its
+/// transaction.
+pub(super) async fn authenticate(
+    state: &AdminState,
+    peer: &AdminPeer,
+) -> Result<(), AdminHttpError> {
+    match authenticate_operator(&state.pool, peer.public_identity()).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(AdminHttpError::UNAUTHENTICATED),
+        Err(err) => Err(failed::<RegistryError>(&err)),
     }
 }
 
@@ -394,7 +459,7 @@ async fn rollback(transaction: Transaction<'static, Postgres>) {
 
 /// The response of a write's error, logged first when it is a server-side
 /// one (the error's `Debug`, which holds no value of the request).
-fn failed<E>(err: &E) -> AdminHttpError
+pub(super) fn failed<E>(err: &E) -> AdminHttpError
 where
     E: fmt::Debug,
     for<'e> AdminHttpError: From<&'e E>,
@@ -406,11 +471,13 @@ where
     mapped
 }
 
-/// A failed `COMMIT` after the call succeeded: with a SQLSTATE, the server
-/// answered and rolled back, so the error maps as [`RegistryError`] (a
-/// `40001` or `40P01` a retryable 503, a deferred constraint as its
-/// family says); without one, the connection failed and the outcome is
-/// unknown: 503 without `Retry-After`.
+/// A failed `COMMIT` after the call succeeded. With a SQLSTATE, whatever it
+/// is, the error maps as [`RegistryError`] through
+/// [`from_registry`](super::from_registry): a `40001` or `40P01` a
+/// retryable 503, a deferred constraint as its family says, an unknown
+/// SQLSTATE 500, and a class 08 or `57P0x` one, whose outcome is unknown,
+/// 503 without `Retry-After`. Without one, the connection failed and the
+/// outcome is unknown: 503 without `Retry-After`, answered here.
 fn commit_failed(err: sqlx::Error) -> AdminHttpError {
     let answered = err
         .as_database_error()
@@ -428,6 +495,10 @@ fn commit_failed(err: sqlx::Error) -> AdminHttpError {
 /// `{"result":"pending","operation":<P>}`. Never 204 or 304.
 #[derive(Debug)]
 pub(super) enum Written<O, P> {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first create route (S4-2) builds it")
+    )]
     Created(O),
     Updated(O),
     Pending(P),
@@ -491,8 +562,8 @@ mod tests {
     /// The test write routes: a create, an update and a delete on one path
     /// with a path parameter (mapped by [`parameter`]), an upload with the
     /// keyset upload's bound, and a create beside a read (`GET` of
-    /// [`INSTANCE_OPERATIONS`]). Test-only: the production router has no
-    /// write route yet.
+    /// [`INSTANCE_OPERATIONS`]). Test-only: the production router does not
+    /// have them.
     const PROBES: &str = "/admin/v1/test-probes";
     const PROBE: &str = "/admin/v1/test-probes/{probe}";
     const UPLOADS: &str = "/admin/v1/test-uploads";
@@ -1000,6 +1071,11 @@ mod tests {
             r#"{"name":"a","expected_revision":1,"acknowledge_widening":null}"#,
             r#"{"name":"a","expected_revision":1,"tags":"x"}"#,
             r#"[{"name":"a","expected_revision":1}]"#,
+            // `serde` reads a struct from an array by position: not an
+            // object, so refused before it.
+            r#"["a",1]"#,
+            r#" ["a",1,true]"#,
+            "[]",
             r#""name""#,
             "null",
         ] {
@@ -1313,6 +1389,64 @@ mod tests {
         }
     }
 
+    /// A body the production write route `route` accepts, so that its
+    /// request passes the request layer (and its handler reaches the store).
+    fn valid_body(route: &str) -> &'static str {
+        if route.ends_with("/approve") {
+            r#"{"request_digest":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expected_revision":1}"#
+        } else if route.ends_with("/cancel") || route.ends_with("/reject") {
+            "{}"
+        } else if route == crate::admin_http::INSTANCE_SECURITY_POLICY {
+            r#"{"widening_second_approver":true,"expected_revision":1}"#
+        } else {
+            panic!("no valid body for {route}")
+        }
+    }
+
+    /// Every production write route with a valid body: 401 without a peer;
+    /// with one, 400 for a query, a malformed segment or a segment with a
+    /// NUL (before the store), and otherwise the store, which this pool
+    /// never connects to: 503, the outage.
+    #[tokio::test]
+    async fn every_real_write_route_reaches_the_store_with_a_valid_body() {
+        for (method, route) in ADMIN_WRITE_ROUTES {
+            let body = valid_body(route);
+            let path = filled(route);
+            let mut refused = vec![format!("{path}?x=1"), format!("{path}?")];
+            refused.extend(with_malformed_segment(route));
+            for (segment, with_nul) in [("op_1", "op%001"), ("ten_a", "ten%00a")] {
+                if path.contains(segment) {
+                    refused.push(path.replacen(segment, with_nul, 1));
+                }
+            }
+            for uri in refused.iter().chain([&path]) {
+                let (status, text) = status_and_body(
+                    admin_router(state()),
+                    request(&method, uri, Some("application/json"), body, None),
+                )
+                .await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+                assert_eq!(text, r#"{"error":"unauthenticated"}"#);
+            }
+            for uri in &refused {
+                let (status, text) = status_and_body(
+                    admin_router(state()),
+                    request(&method, uri, Some("application/json"), body, Some(peer())),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+                assert_eq!(text, r#"{"error":"invalid_request"}"#);
+            }
+            let (status, text) = status_and_body(
+                admin_router(state()),
+                request(&method, &path, Some("application/json"), body, Some(peer())),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+            assert_eq!(text, r#"{"error":"auth_unavailable"}"#);
+        }
+    }
+
     #[tokio::test]
     async fn every_write_route_refuses_before_the_store() {
         check_write_routes(|| admin_router(state()), &ADMIN_WRITE_ROUTES).await;
@@ -1500,11 +1634,15 @@ mod tests {
                     .ok()
                     .filter(|url| !url.is_empty())
                     .expect("SKYOAUTH_IT_DATABASE_URL must be set to run this database test");
+                // Unique across the process's parallel tests (the counter)
+                // and across processes and reruns (the PID and the time).
+                static COUNTER: AtomicUsize = AtomicUsize::new(0);
+                let count = COUNTER.fetch_add(1, Ordering::Relaxed);
                 let nanos = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap()
-                    .subsec_nanos();
-                let name = format!("skyoauth_test_{}_write_{nanos}", std::process::id());
+                    .as_nanos();
+                let name = format!("skyoauth_test_{}_write_{count}_{nanos}", std::process::id());
                 let mut admin = PgConnection::connect(&admin_url).await.unwrap();
                 // The name is digits, letters and underscores.
                 sqlx::raw_sql(AssertSqlSafe(format!(
@@ -1796,11 +1934,11 @@ mod tests {
         }
 
         /// A `40001` in the call, and one or a `40P01` at `COMMIT`, is 503
-        /// with `Retry-After: 1`, and nothing is written; another SQLSTATE
-        /// at `COMMIT` was answered by the server, which rolled back, so it
-        /// maps as the same error before `COMMIT` would: a guard is 409, an
-        /// unknown SQLSTATE or a unique violation of no known constraint
-        /// 500, never the 503 of an unknown outcome.
+        /// with `Retry-After: 1`, and nothing is written; a SQLSTATE at
+        /// `COMMIT` other than class 08 or `57P0x` maps through
+        /// `from_registry` as the same error before `COMMIT` would: a guard
+        /// is 409, an unknown SQLSTATE or a unique violation of no known
+        /// constraint 500, never the 503 of an unknown outcome.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_failed_commit_with_a_sqlstate_maps_by_its_family() {
@@ -1823,6 +1961,21 @@ mod tests {
                     "commit-40P01",
                     StatusCode::SERVICE_UNAVAILABLE,
                     Some("1"),
+                    "auth_unavailable",
+                ),
+                // Class 08 and `57P0x` at `COMMIT`: the 503 of an unknown
+                // outcome, without `Retry-After` (here the server rolled
+                // back, but a client cannot tell).
+                (
+                    "commit-08006",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    None,
+                    "auth_unavailable",
+                ),
+                (
+                    "commit-57P01",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    None,
                     "auth_unavailable",
                 ),
                 ("commit-SK001", StatusCode::CONFLICT, None, "conflict"),

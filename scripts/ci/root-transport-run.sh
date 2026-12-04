@@ -59,7 +59,7 @@
 #       or has no `PASS` (or `LEAK`) line (one error each, naming it); or
 #       when a notice holds one of the NOTICE_FAILS strings below; else
 #       0. Only a run with none of these and no notice at all is summarized
-#       as complete, and only for what it ran: the four selections (not,
+#       as complete, and only for what it ran: the five selections (not,
 #       say, the service library's own root-only tests). Last, it prints
 #       one `::notice::` annotation with the counts (nextest's, the
 #       listing's, each selection's and REQUIRED's), built from numbers and
@@ -79,7 +79,8 @@
 SELECTIONS='skyoauth-service::local_transport
 skyoauth-operator::operator local_path::
 skyoauth-operator::operator cli::sign::seed_file_protection_on_unix
-skyoauth-scenarios::pg harness::socket_path_fixture::'
+skyoauth-scenarios::pg harness::socket_path_fixture::
+skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start'
 #
 # The fewest tests each selection must list: its binary ID, its prefix or
 # test name as in SELECTIONS (none for a selection of every test of its
@@ -95,7 +96,8 @@ skyoauth-scenarios::pg harness::socket_path_fixture::'
 MIN_TESTS='skyoauth-service::local_transport 73
 skyoauth-operator::operator local_path:: 11
 skyoauth-operator::operator cli::sign::seed_file_protection_on_unix 1
-skyoauth-scenarios::pg harness::socket_path_fixture:: 5'
+skyoauth-scenarios::pg harness::socket_path_fixture:: 5
+skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start 1'
 #
 # The tests that must run and pass, each a binary ID and a test name as
 # the listing prints them: the tests whose notice says that root-only
@@ -113,7 +115,8 @@ skyoauth-service::local_transport a_peer_of_another_uid_is_refused
 skyoauth-service::local_transport a_process_that_is_not_root_binds_as_its_own_uid_only
 skyoauth-service::local_transport the_owner_of_a_directory_above_cannot_redirect_a_bind
 skyoauth-service::local_transport the_service_uid_cannot_redirect_a_bind
-skyoauth-service::local_transport without_proc_only_a_short_path_of_the_own_uid_binds'
+skyoauth-service::local_transport without_proc_only_a_short_path_of_the_own_uid_binds
+skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start'
 #
 # The notices that fail the step: the step runs as root with
 # SKYOAUTH_IT_PEER_USER set, on Linux on x86_64 (ubuntu-24.04), so each
@@ -398,7 +401,7 @@ summarize() {
         fi
         outside=$(awk '/^outside\|/ { n++; if (n <= 5) names = names (n > 1 ? ", " : "") substr($0, 9) } END { if (n) print n " (" names (n > 5 ? ", ..." : "") ")" }' "$tmp/listing")
         if [ -n "$outside" ]; then
-            fail "the filterset selects tests outside the four selections: $outside"
+            fail "the filterset selects tests outside the five selections: $outside"
         fi
         skippedmatch=$(awk '/^skippedmatch\|/ { n++; if (n <= 5) names = names (n > 1 ? ", " : "") substr($0, 14) } END { if (n) print n " tests of the selections as skipped (" names (n > 5 ? ", ..." : "") ")" }' "$tmp/listing")
         if [ -n "$skippedmatch" ]; then
@@ -459,7 +462,7 @@ summarize() {
         probe="denied (exit $userns)"
     fi
     {
-        echo "### Root-only tests: \`local_transport\`, operator \`local_path\` and \`cli::sign::seed_file_protection_on_unix\`, \`harness::socket_path_fixture\`"
+        echo "### Root-only tests: \`local_transport\`, operator \`local_path\` and \`cli::sign::seed_file_protection_on_unix\`, \`harness::socket_path_fixture\`, \`serve_local_socket\`'s wrong-owner test"
         echo
         if [ -n "$line" ]; then
             if [ -n "$selected" ]; then
@@ -482,7 +485,7 @@ summarize() {
             echo
             sed 's/^/- /' "$tmp/notices"
         elif [ "$failed" -eq 0 ]; then
-            echo "- Every selected test ran as root and passed, and none printed a notice: each root-only check of the \`local_transport\` integration target, of operator \`local_path\` and \`cli::sign::seed_file_protection_on_unix\` and of \`harness::socket_path_fixture\` ran."
+            echo "- Every selected test ran as root and passed, and none printed a notice: each root-only check of the \`local_transport\` integration target, of operator \`local_path\` and \`cli::sign::seed_file_protection_on_unix\`, of \`harness::socket_path_fixture\` and of \`serve_local_socket\`'s wrong-owner test ran."
         fi
     } > "$tmp/section"
     cat "$tmp/section" >> "$summary"
