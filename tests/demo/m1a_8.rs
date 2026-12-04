@@ -76,9 +76,11 @@
 //! (printed nowhere) asserts that the first replica's backend is its only
 //! blocker and that its consume has not returned. A mutant that drops the
 //! wait and ends the first transaction at once is killed by those two
-//! assertions, and, less surely, by the golden alone; deleting the wait
-//! and both assertions still survives, as the second replica then gets the
-//! same outcome either way, so the assertions are the guard, not a proof.
+//! assertions. Only these runtime assertions establish the wait: the
+//! golden's waiting text is a literal that stays identical when the
+//! outcomes do. Deleting the wait and both assertions still survives, as
+//! the second replica then gets the same outcome either way, so the
+//! assertions are the guard, not a proof.
 //!
 //! Every ID comes from one `SequentialIds` (seed 0), every time from the
 //! fixed clock of `security::consume_fixture`, and every replay key from
@@ -268,7 +270,7 @@ async fn staged(
 async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     let ids = SequentialIds::new();
     let mut t = Transcript::new(&JOURNEY);
-    t.caption("A single_use proof is consumed once: two replicas present it, one issues, the other is refused");
+    t.caption("A single_use proof is consumed once: two replicas present it, and exactly one consumption commits");
     t.note(
         "Captioned library calls at the registry: Consumed means the caller may issue, Replay that it denies;\n\
          the issuance itself is the token exchange of M2",
@@ -412,9 +414,9 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     t.caption("The first replica commits; the second replica's consume then returns Replay");
     t.command("first replica: COMMIT");
     t.output(&[
-        "the first replica's consume is committed: it issues".to_owned(),
+        "the first replica's consume is committed: it may issue".to_owned(),
         format!(
-            "second replica: {}: refused, no issuance",
+            "second replica: {}: refused, it may not issue",
             expect("the second replica, proof 1", &waited, Consumption::Replay)
         ),
     ]);
@@ -423,7 +425,7 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     let committed = key_rows(pool, &tenant, &row.id, digest).await;
     t.output(&[
         one_row_line("proof 1", &committed, &first, "the first replica"),
-        "issuances for proof 1: 1".into(),
+        "committed consumptions for proof 1: 1".into(),
     ]);
 
     t.caption("Later, both replicas present proof 1 again: both refused");
@@ -466,7 +468,7 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     ]);
     t.command("first replica: ROLLBACK");
     t.output(&[
-        "the first replica's consume is undone: it issues nothing".to_owned(),
+        "the first replica's consume is undone: nothing is consumed by it".to_owned(),
         format!(
             "second replica: {}: the key was freed; it may issue",
             expect(
@@ -480,7 +482,7 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     let rolled_back = key_rows(pool, &tenant, &row.id, &first.replay_key_digest).await;
     t.output(&[
         one_row_line("proof 2", &rolled_back, &second, "the second replica"),
-        "issuances for proof 2: 1".into(),
+        "committed consumptions for proof 2: 1".into(),
     ]);
 
     // 4. The free race.
@@ -526,7 +528,7 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
             "{label}: the key's one row is not the proof's own"
         );
         lines.push(format!(
-            "{label}: Consumed {}, Replay {}; rows for the key: {}; issuances: {}",
+            "{label}: Consumed {}, Replay {}; rows for the key: {}; committed consumptions: {}",
             runner::decimal(u64::try_from(consumed).unwrap()),
             runner::decimal(u64::try_from(2 - consumed).unwrap()),
             runner::decimal(u64::try_from(key.len()).unwrap()),
@@ -544,12 +546,12 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     );
     t.command("read back: every consumed_assertion row");
     t.output(&[format!(
-        "{} rows for {} proofs: one row, one issuance per proof",
+        "{} rows for {} proofs: one row, one committed consumption per proof",
         count(i64::try_from(total.len()).unwrap()),
         count(i64::try_from(proofs).unwrap())
     )]);
     t.caption(
-        "One single-use proof, one issuance: whatever the order, the other replica is refused",
+        "One single-use proof: exactly one consumption commits for each proof, whatever the schedule",
     );
     (t, replicas.into_pools())
 }
