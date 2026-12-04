@@ -123,7 +123,8 @@ requires revision 1 on insert and exactly +1 on every update. The
   `ENABLE ALWAYS`) runs `skyoauth_check_policy_revision(column, ...)`,
   which reads no table and pins `search_path` to `pg_catalog, pg_temp`. Its
   arguments name the mirrored columns, `single_actor_mode`,
-  `audit_sink_config_digest` and `audit_sink_validated_at`. Every other
+  `audit_sink_config_digest`, `audit_sink_validated_at` and
+  `signature_algorithm_policy` (the last added 2026-12, below). Every other
   column but `revision` is operator-owned: `widening_second_approver`,
   `instance_id` and any column added later unless it is named as mirrored.
   The function diffs the old and new rows as `jsonb`, as
@@ -167,6 +168,27 @@ requires revision 1 on insert and exactly +1 on every update. The
   recreated, not migrated. A later comment-only amendment of the same
   trigger (the nullable `json` exception above, under the same pre-beta
   rule) changes the checksum again, with the same effect.
+
+- **Signature algorithm policy** (amended in place on 2026-12-04 under
+  the pre-beta exception, "Conventions";
+  `docs/proposals/signature-algorithm-policy.md`, slice 1a).
+  `instance_security_policy` gains `signature_algorithm_policy text
+  COLLATE "C" NOT NULL`, the policy `SKYOAUTH_SIGNATURE_ALGORITHMS`
+  configures, as canonical text: every key once, byte-wise sorted, each
+  `allowed`, `flagged` or `refused`
+  (`ed25519=…,p256=…,p384=…,p521=…,rsa=…,rsa2048=…`). Its `DEFAULT` is
+  every key `allowed`, so a row inserted without it (bootstrap's) holds
+  the default; its unnamed `CHECK`
+  (`instance_security_policy_signature_algorithm_policy_check`, a regular
+  expression anchored at both ends) refuses any other text, `blocked`, a
+  missing or repeated key, another order or case, white space and a
+  trailing newline included (`23514`). The column is mirrored: it is the
+  fourth argument of `skyoauth_check_policy_revision(…)`, so the
+  startup mirror writes it at the same revision and an `UPDATE` of it
+  with an operator-owned column is refused. The runtime role may update
+  it (`runtime_privileges.sql`). The amendment changes the checksum of
+  `0002` again: a database created from the earlier text is recreated,
+  not migrated.
 
 - **Principal names** (amended in place on 2026-11-24 under the pre-beta
   exception, "Conventions"). `principal_tenant_id_kind_name_key`,

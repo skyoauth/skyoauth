@@ -673,7 +673,7 @@ audit_sink/forward.rs |     impl Drop for Db { | append_audit_event | 1
 persistence/registry/mirror.rs | use super::{ | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_mirror_event | 1
-persistence/registry/mirror.rs | pub(crate) async fn sync_in( | append_mirror_event | 3
+persistence/registry/mirror.rs | pub(crate) async fn sync_in( | append_mirror_event | 2
 persistence/registry/mirror.rs | pub(crate) async fn record_validation_in( | append_mirror_event | 1
 persistence/registry/audience.rs | pub(crate) async fn create_resource_server_checker<'e>( | create_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn update_resource_server_checker<'e>( | update_resource_server_checker | 1

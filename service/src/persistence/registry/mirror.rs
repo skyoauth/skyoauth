@@ -3,11 +3,13 @@
 //! `docs/proposals/mirror-revision-rule.md`, sections 3, 4 and 6, decisions
 //! O3, O4 and O7).
 //!
-//! `single_actor_mode` and the audit sink are deployment configuration:
-//! set at install, read-only online, applied at restart and audited. The
-//! row mirrors three columns: `single_actor_mode`,
-//! `audit_sink_config_digest` and `audit_sink_validated_at`. This module is
-//! their only writer; it never writes an operator-owned column
+//! `single_actor_mode`, the audit sink and the signature algorithm policy
+//! (`docs/proposals/signature-algorithm-policy.md`, section 3) are
+//! deployment configuration: set at install, read-only online, applied at
+//! restart and audited. The row mirrors four columns: `single_actor_mode`,
+//! `audit_sink_config_digest`, `audit_sink_validated_at` and
+//! `signature_algorithm_policy`. This module is their only writer; it
+//! never writes an operator-owned column
 //! (`instance_id`, `widening_second_approver`, any column added later) and
 //! never moves the row's `revision`, so no pending toggle goes stale
 //! because of it (the `0002` trigger `skyoauth_check_policy_revision()`
@@ -25,25 +27,54 @@
 //!    take; a trust write's `FOR SHARE` waits for it, as it waits for any
 //!    write of the row).
 //! 2. No row: insert it at revision 1 with a new lowercase UUIDv7
-//!    `instance_id` (IR-057), the configured `single_actor_mode` and
-//!    digest, `audit_sink_validated_at` `NULL` and
+//!    `instance_id` (IR-057), the configured `single_actor_mode`, digest
+//!    and signature algorithm policy, `audit_sink_validated_at` `NULL` and
 //!    `widening_second_approver` at its default, `false`, with
 //!    `INSERT ... ON CONFLICT DO NOTHING`; append
 //!    `instance_security_policy.create`. Bootstrap later adopts the row.
 //!    An insert that returns no row lost a race to another inserter
 //!    (another replica, or bootstrap); the mirror then locks that row and
-//!    goes on as in step 3.
-//! 3. A row: compare the mirrored columns with the configuration. Nothing
+//!    goes on as in step 3. A new row widens nothing, so W1 (below) does
+//!    not apply to it.
+//! 3. A row: read its signature algorithm policy (a text that is not the
+//!    canonical one is [`MirrorError::UnreadableAlgorithmPolicy`]: fail
+//!    closed) and apply W1 (below), which may refuse before any write.
+//!    Then compare the mirrored columns with the configuration. Nothing
 //!    differs: no `UPDATE`, no event. Otherwise one `UPDATE` of the
-//!    mirrored columns: `single_actor_mode` and the digest take the
-//!    configured values, and a changed digest always goes in with
-//!    `audit_sink_validated_at` `NULL` (the validation of the new
+//!    mirrored columns: `single_actor_mode`, the digest and the policy
+//!    take the configured values, and a changed digest always goes in
+//!    with `audit_sink_validated_at` `NULL` (the validation of the new
 //!    configuration runs in the background after the server listens, and
 //!    `record_validation` writes its time). The revision stays.
 //! 4. Append the events, after the row write, taking the audit head last:
 //!    `instance_security_policy.change_sink` when a sink column changed,
 //!    then `instance_security_policy.mirror` when `single_actor_mode`
-//!    changed (O3: one event per concern, in that order).
+//!    changed, then `instance_security_policy.change_algorithms` when the
+//!    signature algorithm policy changed (O3: one event per concern, in
+//!    that order; the algorithm proposal's pick).
+//!
+//! # A widening of the signature algorithm policy (W1)
+//!
+//! The user's ruling of 2026-12-04 (U3) on
+//! `docs/proposals/signature-algorithm-policy.md`, section 3: a start whose
+//! configured policy moves a key out of `refused` against the locked row
+//! ([`AlgorithmPolicy::widened_keys`]) is refused,
+//! [`MirrorError::WideningNotAcknowledged`], before any write, unless the
+//! configured acknowledgement
+//! (`SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`) is, byte for
+//! byte, [`acknowledgement`]`(event, from, to)`: `<event>` the ID of the
+//! instance's latest `instance_security_policy.change_algorithms` event
+//! (the highest `sequence`, never a timestamp; `initial` while there is
+//! none), `<from>` the row's canonical text and `<to>` the configured one,
+//! all three read in this transaction under the row lock. Each applied
+//! change appends a new event, so an acknowledgement passes one start and
+//! never again, and `initial` only before the first change. The refusal
+//! carries the acknowledgement that would pass, since no served API reads
+//! audit events. A start that widens nothing ignores an acknowledgement
+//! ([`Acknowledgement::Ignored`]); the server logs whether it matched. The
+//! change's event, like every mirror event, has actor `system`. This gate
+//! is a departure from the mirror proposal ("Clearing a sink is not a
+//! widening"), taken by the user with W1; it gates only this column.
 //!
 //! An unbuildable sink configuration (a partial or invalid
 //! `SKYOAUTH_AUDIT_SINK_*` setting) is mirrored as no sink: digest and
@@ -72,16 +103,24 @@
 //!
 //! # Replicas
 //!
-//! The last startup wins (O7(b)); there is no fencing. Every change is
-//! audited, and the server logs one line naming the changed columns, never
-//! a digest. The events say which column changed, not which way (no event
-//! carries the values), so the log line and the row are the record of the
-//! direction. A replica that runs with another sink configuration sees
+//! The last startup wins (O7(b)); there is no fencing, except that a
+//! widening of the signature algorithm policy needs its acknowledgement
+//! (W1), so a replica configured wider than the row fails closed. Every
+//! change is audited, and the server logs one line naming the changed
+//! columns, never a digest (the signature algorithm policy, which is not
+//! secret, with its old and new canonical text). The events say which
+//! column changed, not which way (no event carries the values), so the log
+//! line and the row are the record of the direction. A replica that runs with another sink configuration sees
 //! `audit_sink.digest_mismatch` from its forwarder, and one still
 //! configured with a sink after a start that mirrored none sees
 //! `audit_sink.not_mirrored`.
 
-use std::{fmt, time::Duration, time::SystemTime};
+use std::{
+    ffi::{OsStr, OsString},
+    fmt,
+    time::Duration,
+    time::SystemTime,
+};
 
 use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection};
 
@@ -92,12 +131,18 @@ use super::{
     lock_instance_security_policy, micros,
     model::since_epoch,
 };
-use crate::ids::{IdError, IdGenerator, IdKind};
+use crate::{
+    algorithm_policy::{AlgorithmPolicy, PolicyKey, acknowledgement},
+    ids::{IdError, IdGenerator, IdKind},
+    persistence::{ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, SIGNATURE_ALGORITHMS_VAR},
+};
 
 /// The audit action of a mirrored change of a sink column.
 pub const CHANGE_SINK: &str = "instance_security_policy.change_sink";
 /// The audit action of a mirrored change of `single_actor_mode`.
 pub const MIRROR: &str = "instance_security_policy.mirror";
+/// The audit action of a mirrored change of `signature_algorithm_policy`.
+pub const CHANGE_ALGORITHMS: &str = "instance_security_policy.change_algorithms";
 /// The audit action of the row's insert by the mirror.
 pub const CREATE: &str = "instance_security_policy.create";
 
@@ -105,26 +150,41 @@ pub const CREATE: &str = "instance_security_policy.create";
 const OUTCOME: &str = "success";
 
 /// The insert of a missing row: `$1` the `instance_id`, `$2`
-/// `single_actor_mode`, `$3` the digest. `widening_second_approver` and
-/// `revision` take their defaults; `audit_sink_validated_at` is `NULL`.
+/// `single_actor_mode`, `$3` the digest, `$4` the signature algorithm
+/// policy's canonical text. `widening_second_approver` and `revision` take
+/// their defaults; `audit_sink_validated_at` is `NULL`.
 const INSERT: &str = concat!(
     "INSERT INTO instance_security_policy \
-     (instance_id, single_actor_mode, audit_sink_config_digest) VALUES ($1, $2, $3) \
-     ON CONFLICT DO NOTHING RETURNING ",
+     (instance_id, single_actor_mode, audit_sink_config_digest, signature_algorithm_policy) \
+     VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING ",
     policy_columns!()
 );
 
 /// The mirrored columns' update: `$1` the `instance_id`, `$2`
-/// `single_actor_mode`, `$3` the digest. A changed digest clears the
-/// validation time. No operator-owned column and no `revision`.
+/// `single_actor_mode`, `$3` the digest, `$4` the signature algorithm
+/// policy's canonical text. A changed digest clears the validation time. No
+/// operator-owned column and no `revision`.
 const UPDATE: &str = concat!(
     "UPDATE instance_security_policy SET single_actor_mode = $2, \
      audit_sink_config_digest = $3, \
      audit_sink_validated_at = CASE WHEN audit_sink_config_digest IS DISTINCT FROM $3 \
-     THEN NULL ELSE audit_sink_validated_at END \
+     THEN NULL ELSE audit_sink_validated_at END, \
+     signature_algorithm_policy = $4 \
      WHERE instance_id = $1 RETURNING ",
     policy_columns!()
 );
+
+/// The locked row's `signature_algorithm_policy` (`$1` the `instance_id`),
+/// read apart from [`InstanceSecurityPolicy`], which does not carry it.
+const SELECT_ALGORITHMS: &str =
+    "SELECT signature_algorithm_policy FROM instance_security_policy WHERE instance_id = $1";
+
+/// The ID of the latest `change_algorithms` event of the instance `$2`
+/// (`$1` the action), by `sequence`: the `<event>` of W1's
+/// acknowledgement. Instance-scope events have no tenant.
+const LATEST_CHANGE_ALGORITHMS: &str = "SELECT id FROM audit_event \
+     WHERE tenant_id IS NULL AND action = $1 AND object_id = $2 \
+     ORDER BY sequence DESC LIMIT 1";
 
 /// A passed validation: `$1` the `instance_id`, `$2` the digest validated,
 /// `$3` the validation time since the epoch. Only under that digest, and
@@ -154,7 +214,7 @@ const RECORD_FAILED: &str = concat!(
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// The transaction's `lock_timeout` and `statement_timeout`, both `$1`.
-const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
+pub(super) const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
      set_config('statement_timeout', $1, true)";
 
 /// The audit sink as the deployment configures it, for the mirror.
@@ -187,12 +247,53 @@ impl fmt::Debug for MirroredSink {
     }
 }
 
-/// The deployment configuration the row mirrors.
+/// The deployment configuration the row mirrors, but the signature
+/// algorithm policy, which [`ConfiguredAlgorithms`] carries (so a caller of
+/// [`sync`] that names no policy keeps its build: it mirrors the default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deployment {
     /// `SKYOAUTH_SINGLE_ACTOR_MODE`.
     pub single_actor_mode: bool,
     pub sink: MirroredSink,
+}
+
+/// The signature algorithm policy as the deployment configures it, with
+/// its widening acknowledgement (W1, see the module docs). The default is
+/// a deployment that sets neither variable: every key `allowed`, no
+/// acknowledgement. `Debug` shows the policy and whether an
+/// acknowledgement is set, never its value.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ConfiguredAlgorithms {
+    /// `SKYOAUTH_SIGNATURE_ALGORITHMS`, parsed.
+    pub policy: AlgorithmPolicy,
+    /// `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`, as given
+    /// (unset or empty: `None`); compared byte for byte.
+    pub acknowledge_widening: Option<OsString>,
+}
+
+impl fmt::Debug for ConfiguredAlgorithms {
+    /// Never the acknowledgement's value.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfiguredAlgorithms")
+            .field("policy", &self.policy)
+            .field(
+                "acknowledge_widening",
+                &self.acknowledge_widening.as_ref().map(|_| "<set>"),
+            )
+            .finish()
+    }
+}
+
+/// What became of the configured widening acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Acknowledgement {
+    /// None was configured.
+    NotSet,
+    /// It named exactly the widening this start applied.
+    Applied,
+    /// One was configured, but this start widened nothing (a narrowing,
+    /// no change, or a new row), so it was ignored.
+    Ignored,
 }
 
 /// What [`sync`] did.
@@ -214,7 +315,8 @@ pub struct MirrorOutcome {
 
 impl MirrorOutcome {
     /// The mirrored columns the write changed in an existing row, in table
-    /// order; empty when it wrote nothing or created the row.
+    /// order, but `signature_algorithm_policy` ([`SyncOutcome`] names it);
+    /// empty when it wrote nothing or created the row.
     pub fn changed_columns(&self) -> Vec<&'static str> {
         [
             (self.single_actor_mode_changed, "single_actor_mode"),
@@ -227,9 +329,38 @@ impl MirrorOutcome {
     }
 }
 
+/// What [`sync_with_algorithms`] did: the [`MirrorOutcome`] of the other
+/// mirrored columns, which [`sync`] returns alone, and what became of the
+/// signature algorithm policy and its acknowledgement (kept apart, so
+/// [`MirrorOutcome`] keeps its shape for the callers of [`sync`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub mirror: MirrorOutcome,
+    /// An existing row's `signature_algorithm_policy` changed: the policy
+    /// it held before (the row now holds the configured one).
+    pub algorithms_changed_from: Option<AlgorithmPolicy>,
+    /// What became of the widening acknowledgement.
+    pub acknowledgement: Acknowledgement,
+}
+
+impl SyncOutcome {
+    /// The mirrored columns the write changed in an existing row, in table
+    /// order; empty when it wrote nothing or created the row.
+    pub fn changed_columns(&self) -> Vec<&'static str> {
+        let mut columns = self.mirror.changed_columns();
+        if self.algorithms_changed_from.is_some() {
+            columns.push("signature_algorithm_policy");
+        }
+        columns
+    }
+}
+
 /// Why the mirror wrote nothing. `Display` and `Debug` carry no value from
 /// the configuration or the row (a [`RegistryError`] names at most a
-/// constraint or a SQLSTATE).
+/// constraint or a SQLSTATE), except the signature algorithm policy's
+/// canonical texts and an event ID in
+/// [`MirrorError::WideningNotAcknowledged`]: a policy is not secret, and the
+/// refusal must say which acknowledgement would pass (W1).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MirrorError {
@@ -239,6 +370,17 @@ pub enum MirrorError {
     InstanceId(InstanceIdError),
     /// No audit event ID could be generated.
     Id(IdError),
+    /// The row's `signature_algorithm_policy` is not a canonical text (its
+    /// `CHECK` dropped by hand, say): the row is read as no policy, never
+    /// as every key `allowed`, and the start refuses.
+    UnreadableAlgorithmPolicy,
+    /// The configured signature algorithm policy widens `keys` against the
+    /// row and the configured acknowledgement is not exactly
+    /// `acknowledgement`, the one that would pass (W1). Nothing is written.
+    WideningNotAcknowledged {
+        keys: Vec<PolicyKey>,
+        acknowledgement: String,
+    },
 }
 
 impl fmt::Display for MirrorError {
@@ -249,6 +391,24 @@ impl fmt::Display for MirrorError {
                 write!(f, "the policy mirror has no instance ID: {error}")
             }
             Self::Id(error) => write!(f, "the policy mirror has no event ID: {error}"),
+            Self::UnreadableAlgorithmPolicy => f.write_str(
+                "the row's signature_algorithm_policy is not a canonical policy text, so the \
+                 row holds no signature algorithm policy",
+            ),
+            Self::WideningNotAcknowledged {
+                keys,
+                acknowledgement,
+            } => {
+                let keys: Vec<&str> = keys.iter().map(|key| key.name()).collect();
+                write!(
+                    f,
+                    "{SIGNATURE_ALGORITHMS_VAR} widens {} against the row, where refused, and \
+                     {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} does not acknowledge this change; \
+                     to apply it once, set {ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} to exactly \
+                     {acknowledgement}",
+                    keys.join(",")
+                )
+            }
         }
     }
 }
@@ -273,24 +433,21 @@ impl From<IdError> for MirrorError {
     }
 }
 
-/// Mirrors `deployment` into the policy row in one transaction of its own
-/// on `pool`, with `lock_timeout` and `statement_timeout` at `bound`, and
-/// commits (see the module docs). Event IDs come from `ids`; `now` is the
-/// events' timestamp and the clock of a new `instance_id`.
+/// Mirrors `deployment` with the default signature algorithm policy (every
+/// key `allowed`, no acknowledgement: a deployment that sets neither
+/// variable) into the policy row: [`sync_with_algorithms`] with
+/// [`ConfiguredAlgorithms::default`], returning its [`SyncOutcome::mirror`].
 ///
-/// Cancel-safe: dropped before the `COMMIT` is sent, it closes its
-/// connection rather than return it to the pool mid-statement, and nothing
-/// commits.
+/// **For tests only.** The server calls [`sync_with_algorithms`] with the
+/// configured policy. Called in production, `sync` would mirror the
+/// default whatever the deployment configures: a `flagged` key in the row
+/// would become `allowed`, clearing the flag with no acknowledgement (only
+/// a move out of `refused` needs one).
 ///
 /// # Errors
 ///
-/// [`MirrorError`]. The server then refuses to start (fail closed: the row
-/// would not reflect the deployment). Nothing is written, with one
-/// exception: when the `COMMIT` was sent and its answer is lost (the
-/// connection breaks, or the caller's bound or a stop signal drops the
-/// future while it waits), the transaction may have committed. Then the
-/// write is in the row with its events, so it is audited, and the next
-/// start finds the row matching and writes nothing: it converges.
+/// As [`sync_with_algorithms`]: against a row that refuses a key, the
+/// default policy is a widening, refused without its acknowledgement.
 pub async fn sync(
     pool: &PgPool,
     deployment: &Deployment,
@@ -298,9 +455,49 @@ pub async fn sync(
     now: SystemTime,
     bound: Duration,
 ) -> Result<MirrorOutcome, MirrorError> {
+    sync_with_algorithms(
+        pool,
+        deployment,
+        &ConfiguredAlgorithms::default(),
+        ids,
+        now,
+        bound,
+    )
+    .await
+    .map(|outcome| outcome.mirror)
+}
+
+/// Mirrors `deployment` and `algorithms` into the policy row in one
+/// transaction of its own on `pool`, with `lock_timeout` and
+/// `statement_timeout` at `bound`, and commits (see the module docs). Event
+/// IDs come from `ids`; `now` is the events' timestamp and the clock of a
+/// new `instance_id`.
+///
+/// Cancel-safe: dropped before the `COMMIT` is sent, it closes its
+/// connection rather than return it to the pool mid-statement, and nothing
+/// commits.
+///
+/// # Errors
+///
+/// [`MirrorError`], [`MirrorError::WideningNotAcknowledged`] among them
+/// (W1). The server then refuses to start (fail closed: the row would not
+/// reflect the deployment). Nothing is written, with one exception: when
+/// the `COMMIT` was sent and its answer is lost (the connection breaks, or
+/// the caller's bound or a stop signal drops the future while it waits),
+/// the transaction may have committed. Then the write is in the row with
+/// its events, so it is audited, and the next start finds the row matching
+/// and writes nothing: it converges.
+pub async fn sync_with_algorithms(
+    pool: &PgPool,
+    deployment: &Deployment,
+    algorithms: &ConfiguredAlgorithms,
+    ids: &dyn IdGenerator,
+    now: SystemTime,
+    bound: Duration,
+) -> Result<SyncOutcome, MirrorError> {
     let mut guard = CloseUnlessKept::acquire(pool).await?;
     let mut transaction = begin(guard.connection(), bound).await?;
-    let outcome = sync_in(&mut transaction, deployment, ids, now, || {
+    let outcome = sync_in(&mut transaction, deployment, algorithms, ids, now, || {
         new_instance_id(now)
     })
     .await?;
@@ -309,16 +506,23 @@ pub async fn sync(
     Ok(outcome)
 }
 
-/// [`sync`]'s steps in the caller's transaction, `new_instance_id` giving
-/// the `instance_id` of a row it inserts. The caller commits.
+/// [`sync_with_algorithms`]' steps in the caller's transaction,
+/// `new_instance_id` giving the `instance_id` of a row it inserts. The
+/// caller commits.
 pub(crate) async fn sync_in(
     transaction: &mut Transaction<'_, Postgres>,
     deployment: &Deployment,
+    algorithms: &ConfiguredAlgorithms,
     ids: &dyn IdGenerator,
     now: SystemTime,
     new_instance_id: impl FnOnce() -> Result<String, InstanceIdError>,
-) -> Result<MirrorOutcome, MirrorError> {
+) -> Result<SyncOutcome, MirrorError> {
     let digest = deployment.sink.digest().map(|digest| digest.to_vec());
+    let configured = &algorithms.policy;
+    let unused = match algorithms.acknowledge_widening {
+        Some(_) => Acknowledgement::Ignored,
+        None => Acknowledgement::NotSet,
+    };
     let locked = match lock_instance_security_policy(transaction).await {
         Ok(locked) => locked,
         Err(RegistryError::NotFound) => {
@@ -327,18 +531,23 @@ pub(crate) async fn sync_in(
                 .bind(&instance_id)
                 .bind(deployment.single_actor_mode)
                 .bind(&digest)
+                .bind(configured.canonical())
                 .fetch_optional(&mut **transaction)
                 .await?;
             if let Some(row) = inserted {
                 append_mirror_event(transaction, ids, now, CREATE, &row.instance_id, (None, 1))
                     .await?;
-                return Ok(MirrorOutcome {
-                    instance_id: row.instance_id,
-                    revision: row.revision,
-                    created: true,
-                    single_actor_mode_changed: false,
-                    digest_changed: false,
-                    validated_at_cleared: false,
+                return Ok(SyncOutcome {
+                    mirror: MirrorOutcome {
+                        instance_id: row.instance_id,
+                        revision: row.revision,
+                        created: true,
+                        single_actor_mode_changed: false,
+                        digest_changed: false,
+                        validated_at_cleared: false,
+                    },
+                    algorithms_changed_from: None,
+                    acknowledgement: unused,
                 });
             }
             // Another transaction committed a row meanwhile.
@@ -351,36 +560,93 @@ pub(crate) async fn sync_in(
         }
         Err(error) => return Err(error.into()),
     };
+    // Under the row lock this transaction holds: the locked version.
+    let stored: String = sqlx::query_scalar(SELECT_ALGORITHMS)
+        .bind(&locked.instance_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+    let stored = AlgorithmPolicy::parse_canonical(&stored)
+        .map_err(|_| MirrorError::UnreadableAlgorithmPolicy)?;
+    let acknowledgement = check_widening(
+        transaction,
+        &locked.instance_id,
+        &stored,
+        algorithms,
+        unused,
+    )
+    .await?;
     let single_actor_mode_changed = locked.single_actor_mode != deployment.single_actor_mode;
     let digest_changed = locked.audit_sink_config_digest != digest;
-    let mut outcome = MirrorOutcome {
-        instance_id: locked.instance_id.clone(),
-        revision: locked.revision,
-        created: false,
-        single_actor_mode_changed,
-        digest_changed,
-        validated_at_cleared: digest_changed && locked.audit_sink_validated_at.is_some(),
+    let algorithms_changed = stored != *configured;
+    let mut outcome = SyncOutcome {
+        mirror: MirrorOutcome {
+            instance_id: locked.instance_id.clone(),
+            revision: locked.revision,
+            created: false,
+            single_actor_mode_changed,
+            digest_changed,
+            validated_at_cleared: digest_changed && locked.audit_sink_validated_at.is_some(),
+        },
+        algorithms_changed_from: algorithms_changed.then_some(stored),
+        acknowledgement,
     };
-    if !single_actor_mode_changed && !digest_changed {
+    if !single_actor_mode_changed && !digest_changed && !algorithms_changed {
         return Ok(outcome);
     }
     let written: InstanceSecurityPolicy = sqlx::query_as(UPDATE)
         .bind(&locked.instance_id)
         .bind(deployment.single_actor_mode)
         .bind(&digest)
+        .bind(configured.canonical())
         .fetch_one(&mut **transaction)
         .await
         .map_err(RegistryError::from)?;
-    outcome.revision = written.revision;
+    outcome.mirror.revision = written.revision;
     let revisions = (Some(locked.revision), written.revision);
     let id = &written.instance_id;
-    if digest_changed {
-        append_mirror_event(transaction, ids, now, CHANGE_SINK, id, revisions).await?;
-    }
-    if single_actor_mode_changed {
-        append_mirror_event(transaction, ids, now, MIRROR, id, revisions).await?;
+    for (changed, action) in [
+        (digest_changed, CHANGE_SINK),
+        (single_actor_mode_changed, MIRROR),
+        (algorithms_changed, CHANGE_ALGORITHMS),
+    ] {
+        if changed {
+            append_mirror_event(transaction, ids, now, action, id, revisions).await?;
+        }
     }
     Ok(outcome)
+}
+
+/// W1 (see the module docs): when `algorithms.policy` widens a key against
+/// `stored`, the row's policy, the configured acknowledgement must be
+/// exactly the one for this transition, read under the row lock the caller
+/// holds: [`Acknowledgement::Applied`], or
+/// [`MirrorError::WideningNotAcknowledged`]. Otherwise `unused`: no
+/// widening needs one.
+async fn check_widening(
+    transaction: &mut Transaction<'_, Postgres>,
+    instance_id: &str,
+    stored: &AlgorithmPolicy,
+    algorithms: &ConfiguredAlgorithms,
+    unused: Acknowledgement,
+) -> Result<Acknowledgement, MirrorError> {
+    let keys = algorithms.policy.widened_keys(stored);
+    if keys.is_empty() {
+        return Ok(unused);
+    }
+    let latest: Option<String> = sqlx::query_scalar(LATEST_CHANGE_ALGORITHMS)
+        .bind(CHANGE_ALGORITHMS)
+        .bind(instance_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    let expected = acknowledgement(latest.as_deref(), stored, &algorithms.policy);
+    if algorithms.acknowledge_widening.as_deref() == Some(OsStr::new(&expected)) {
+        Ok(Acknowledgement::Applied)
+    } else {
+        Err(MirrorError::WideningNotAcknowledged {
+            keys,
+            acknowledgement: expected,
+        })
+    }
 }
 
 /// A sink validation's result, for `record_validation`.
@@ -532,25 +798,26 @@ async fn append_mirror_event(
 /// A pool connection that is closed when dropped, unless kept: one
 /// dropped in the middle of a statement (a stop signal, a timeout) would
 /// otherwise go back to the pool, which pings it and so waits for that
-/// statement to end (as the start checks' guard).
-struct CloseUnlessKept {
+/// statement to end (as the start checks' guard). Also the guard of the
+/// start's flagged-key count (`count_keyset_versions_by_policy_key`).
+pub(super) struct CloseUnlessKept {
     connection: PoolConnection<Postgres>,
     kept: bool,
 }
 
 impl CloseUnlessKept {
-    async fn acquire(pool: &PgPool) -> Result<Self, MirrorError> {
+    pub(super) async fn acquire(pool: &PgPool) -> Result<Self, sqlx::Error> {
         Ok(Self {
             connection: pool.acquire().await?,
             kept: false,
         })
     }
 
-    fn connection(&mut self) -> &mut PgConnection {
+    pub(super) fn connection(&mut self) -> &mut PgConnection {
         &mut self.connection
     }
 
-    fn keep(&mut self) {
+    pub(super) fn keep(&mut self) {
         self.kept = true;
     }
 }
@@ -590,32 +857,73 @@ mod tests {
         }
         assert!(INSERT.starts_with(
             "INSERT INTO instance_security_policy \
-             (instance_id, single_actor_mode, audit_sink_config_digest) VALUES"
+             (instance_id, single_actor_mode, audit_sink_config_digest, \
+             signature_algorithm_policy) VALUES"
         ));
+        assert!(UPDATE.contains(" signature_algorithm_policy = $4 WHERE"));
+        assert!(LATEST_CHANGE_ALGORITHMS.contains("ORDER BY sequence DESC LIMIT 1"));
         assert_eq!(BEGIN, "BEGIN ISOLATION LEVEL READ COMMITTED");
     }
 
     #[test]
     fn the_changed_columns_are_named_in_table_order() {
-        let mut outcome = MirrorOutcome {
-            instance_id: "01936f4e-8a2b-7c3d-9e4f-0123456789ab".into(),
-            revision: 3,
-            created: false,
-            single_actor_mode_changed: false,
-            digest_changed: false,
-            validated_at_cleared: false,
+        let mut outcome = SyncOutcome {
+            mirror: MirrorOutcome {
+                instance_id: "01936f4e-8a2b-7c3d-9e4f-0123456789ab".into(),
+                revision: 3,
+                created: false,
+                single_actor_mode_changed: false,
+                digest_changed: false,
+                validated_at_cleared: false,
+            },
+            algorithms_changed_from: None,
+            acknowledgement: Acknowledgement::NotSet,
         };
         assert!(outcome.changed_columns().is_empty());
-        outcome.validated_at_cleared = true;
-        outcome.digest_changed = true;
-        outcome.single_actor_mode_changed = true;
+        outcome.algorithms_changed_from = Some(AlgorithmPolicy::default());
+        assert_eq!(outcome.changed_columns(), ["signature_algorithm_policy"]);
+        assert!(outcome.mirror.changed_columns().is_empty());
+        outcome.mirror.validated_at_cleared = true;
+        outcome.mirror.digest_changed = true;
+        outcome.mirror.single_actor_mode_changed = true;
         assert_eq!(
             outcome.changed_columns(),
             [
                 "single_actor_mode",
                 "audit_sink_config_digest",
+                "audit_sink_validated_at",
+                "signature_algorithm_policy"
+            ]
+        );
+        assert_eq!(
+            outcome.mirror.changed_columns(),
+            [
+                "single_actor_mode",
+                "audit_sink_config_digest",
                 "audit_sink_validated_at"
             ]
+        );
+    }
+
+    /// The W1 refusal names both variables, the widened keys and the
+    /// acknowledgement that would pass; the unreadable row names no value.
+    #[test]
+    fn the_algorithm_refusals_say_what_would_pass() {
+        let error = MirrorError::WideningNotAcknowledged {
+            keys: vec![PolicyKey::P256, PolicyKey::Rsa2048],
+            acknowledgement: "initial;a;b".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256,rsa2048 against the row, where \
+             refused, and SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not \
+             acknowledge this change; to apply it once, set \
+             SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly initial;a;b"
+        );
+        assert_eq!(
+            MirrorError::UnreadableAlgorithmPolicy.to_string(),
+            "the row's signature_algorithm_policy is not a canonical policy text, so the row \
+             holds no signature algorithm policy"
         );
     }
 
@@ -634,5 +942,21 @@ mod tests {
             "the policy mirror has no instance ID: the clock is outside the range of a \
              UUIDv7 timestamp"
         );
+    }
+
+    #[test]
+    fn the_configured_algorithms_never_show_the_acknowledgement() {
+        let algorithms = ConfiguredAlgorithms {
+            policy: AlgorithmPolicy::default(),
+            acknowledge_widening: Some("initial;value-4b7e;x".into()),
+        };
+        let shown = format!("{algorithms:?}");
+        assert!(!shown.contains("value-4b7e"), "{shown}");
+        assert!(
+            shown.contains("acknowledge_widening: Some(\"<set>\")"),
+            "{shown}"
+        );
+        let unset = format!("{:?}", ConfiguredAlgorithms::default());
+        assert!(unset.contains("acknowledge_widening: None"), "{unset}");
     }
 }

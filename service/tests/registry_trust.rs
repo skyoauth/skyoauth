@@ -26,16 +26,19 @@ use std::{
 
 use common::TestDb;
 use serde_json::{Value, json};
-use skyoauth_service::persistence::{
-    self, PgPool,
-    registry::{
-        self, ActivationState, AssertionProfile, BindingProfile, GrantMode, InvariantKind,
-        JsonObject, NewAudienceTenantAssignment, NewPrincipal, NewPrincipalBinding,
-        NewResourceServer, NewServiceGrant, NewServiceIdentity, NewTenant, NewTrustKeyset,
-        NewTrustKeysetVersion, NewTrustSource, Page, PredicateProblem, PrincipalBindingChanges,
-        PrincipalKind, Profile, RegistryError, ReplayMode, ServiceGrant, ServiceGrantChanges,
-        ServiceIdentityChanges, Status, TrustKeysetChanges, TrustSource, TrustSourceChanges,
-        TrustSourceKind,
+use skyoauth_service::{
+    algorithm_policy::PolicyKey,
+    persistence::{
+        self, PgPool,
+        registry::{
+            self, ActivationState, AssertionProfile, BindingProfile, GrantMode, InvariantKind,
+            JsonObject, NewAudienceTenantAssignment, NewPrincipal, NewPrincipalBinding,
+            NewResourceServer, NewServiceGrant, NewServiceIdentity, NewTenant, NewTrustKeyset,
+            NewTrustKeysetVersion, NewTrustSource, Page, PolicyKeyCounts, PredicateProblem,
+            PrincipalBindingChanges, PrincipalKind, Profile, RegistryError, ReplayMode,
+            ServiceGrant, ServiceGrantChanges, ServiceIdentityChanges, Status, TrustKeysetChanges,
+            TrustSource, TrustSourceChanges, TrustSourceKind,
+        },
     },
 };
 use sqlx::{Connection, PgConnection};
@@ -3532,5 +3535,145 @@ async fn binding_and_grant_list_writers_run_as_the_runtime_role() {
         grant_of(&pool, "grt_rt").await.allowed_binding_ids,
         strings(&["bnd_rt"])
     );
+    db.drop([pool, runtime]).await;
+}
+
+/// The RFC 7517 appendix A.1 P-256 key, a generated P-256 key, the RFC 8037
+/// Ed25519 key and the RFC 7638 RSA key, whose modulus is 2048 bits (see
+/// `tests/trust_keyset_version.rs`).
+const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
+const P256_B_X: &str = "60KU-t7I0SkALarT8sfRB5iNa5QkWCUlbefzbW7OlQw";
+const P256_B_Y: &str = "AB530pP2cpYhadpS5FNwg9m8w4UgWFlJJkxIxFl_MPk";
+const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+const RSA2048_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
+
+/// The start's count of enabled keyset versions per signature algorithm
+/// policy key, as the runtime role: every tenant, each version counted once
+/// per key whatever the number of keys on it, disabled versions left out,
+/// an unreadable stored set counted apart, across pages of 100.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn enabled_keyset_versions_are_counted_per_policy_key() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    assert_eq!(
+        registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_secs(10))
+            .await
+            .unwrap(),
+        PolicyKeyCounts::default()
+    );
+    let p256 =
+        |kid: &str| json!({"kty": "EC", "kid": kid, "crv": "P-256", "x": P256_X, "y": P256_Y});
+    let p256_b = json!({"kty": "EC", "kid": "b", "crv": "P-256", "x": P256_B_X, "y": P256_B_Y});
+    let ed25519 = json!({"kty": "OKP", "kid": "ed", "crv": "Ed25519", "x": ED25519_X});
+    let rsa = json!({"kty": "RSA", "kid": "rsa", "alg": "RS256", "n": RSA2048_N, "e": "AQAB"});
+    for (tenant, id, keyset, keys, status) in [
+        (
+            "ten_a",
+            "kv_ec_ed",
+            "ks_1",
+            json!([p256("a"), ed25519]),
+            Status::Enabled,
+        ),
+        (
+            "ten_a",
+            "kv_ec_ec",
+            "ks_1",
+            json!([p256("a"), p256_b]),
+            Status::Enabled,
+        ),
+        (
+            "ten_b",
+            "kv_rsa",
+            "ks_b",
+            json!([rsa.clone()]),
+            Status::Enabled,
+        ),
+        (
+            "ten_b",
+            "kv_rsa_off",
+            "ks_b",
+            json!([rsa]),
+            Status::Disabled,
+        ),
+        (
+            "ten_a",
+            "kv_bad",
+            "ks_1",
+            json!([{"kty": "EC", "kid": "x"}]),
+            Status::Enabled,
+        ),
+    ] {
+        let mut version = new_version(tenant, id, keyset);
+        version.public_jwks = object(json!({ "keys": keys }));
+        version.status = status;
+        registry::test_support::create_trust_keyset_version(&pool, &version)
+            .await
+            .unwrap();
+    }
+    // 150 more P-256 versions, so the count reads more than one page.
+    sqlx::query(
+        "INSERT INTO trust_keyset_version (id, tenant_id, keyset_id, public_jwks, fingerprint, \
+         effective_at, expires_at, status, provenance) \
+         SELECT 'kv_bulk_' || n, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, \
+         expires_at, status, provenance \
+         FROM trust_keyset_version, generate_series(1, 150) AS n WHERE id = 'kv_ec_ec'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let counts = registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        counts,
+        PolicyKeyCounts {
+            versions: BTreeMap::from([
+                (PolicyKey::Ed25519, 1),
+                (PolicyKey::P256, 152),
+                (PolicyKey::Rsa2048, 1),
+            ]),
+            unreadable: 1,
+        }
+    );
+    assert_eq!(
+        (
+            counts.versions_on(PolicyKey::Rsa),
+            counts.versions_on(PolicyKey::P384)
+        ),
+        (0, 0)
+    );
+    db.drop([pool, runtime]).await;
+}
+
+/// The count's statements are bounded by the database: against a table
+/// another session holds `ACCESS EXCLUSIVE`, the count fails within its
+/// bound (a timeout of the server, not of the caller) instead of waiting
+/// for the lock.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_count_is_bounded_by_the_database_while_a_lock_is_held() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE trust_keyset_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let counted = tokio::time::timeout(
+        Duration::from_secs(10),
+        registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_millis(300)),
+    )
+    .await
+    .expect("the database did not bound the count");
+    assert!(counted.is_err(), "{counted:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
     db.drop([pool, runtime]).await;
 }

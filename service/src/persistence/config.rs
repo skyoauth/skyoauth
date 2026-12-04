@@ -1,10 +1,14 @@
 //! Validated database configuration, and the deployment's
-//! `single_actor_mode` ([`SINGLE_ACTOR_MODE_VAR`]), which the server
-//! mirrors into the policy row at start.
+//! `single_actor_mode` ([`SINGLE_ACTOR_MODE_VAR`]) and signature algorithm
+//! policy ([`SIGNATURE_ALGORITHMS_VAR`], with its widening acknowledgement
+//! [`ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR`]), which the server mirrors into
+//! the policy row at start.
 
 use std::{ffi::OsString, fmt, net::IpAddr, ops::RangeInclusive, str::FromStr, time::Duration};
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+
+use crate::algorithm_policy::{AlgorithmPolicy, NothingUsable, PolicyTextError};
 
 /// Environment variable holding the PostgreSQL connection URL of the runtime
 /// role, which the server will use. `migrate` falls back to it, as the one
@@ -30,6 +34,22 @@ pub const ACQUIRE_TIMEOUT_VAR: &str = "SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS";
 /// mirrors it into the instance security policy row; it is never written
 /// online (`docs/proposals/mirror-revision-rule.md`).
 pub const SINGLE_ACTOR_MODE_VAR: &str = "SKYOAUTH_SINGLE_ACTOR_MODE";
+/// Environment variable holding the deployment's signature algorithm
+/// policy (`docs/proposals/signature-algorithm-policy.md`, section 3): a
+/// comma-separated list of `key=state`, such as `p256=flagged` or
+/// `p256=flagged,rsa2048=refused` ([`AlgorithmPolicy::parse_setting`]);
+/// unset or empty is every key `allowed`. The server reads it at start
+/// ([`signature_algorithms_from_env`]) and mirrors it into the instance
+/// security policy row; it is never written online.
+pub const SIGNATURE_ALGORITHMS_VAR: &str = "SKYOAUTH_SIGNATURE_ALGORITHMS";
+/// Environment variable holding the acknowledgement of one widening of the
+/// signature algorithm policy (W1; the user, 2026-12-04, U3):
+/// `<event>;<from>;<to>` ([`crate::algorithm_policy::acknowledgement`]).
+/// Read at start ([`acknowledge_algorithms_widening_from_env`]); a start
+/// that widens a key against the row is refused unless it names exactly
+/// that transition, and any other value is logged and ignored.
+pub const ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR: &str =
+    "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING";
 
 const MAX_CONNECTIONS: RangeInclusive<u32> = 1..=100;
 const ACQUIRE_TIMEOUT_SECS: RangeInclusive<u32> = 1..=300;
@@ -185,6 +205,11 @@ pub enum ConfigError {
     /// A boolean setting is neither `true` nor `false`. The value is not
     /// kept.
     NotBoolean(&'static str),
+    /// [`SIGNATURE_ALGORITHMS_VAR`] is not a policy setting (a value that
+    /// is not UTF-8 is [`PolicyTextError::Syntax`]). The value is not kept.
+    SignatureAlgorithms(PolicyTextError),
+    /// [`SIGNATURE_ALGORITHMS_VAR`] leaves a surface nothing usable.
+    NothingUsable(NothingUsable),
     /// [`MIGRATE_URL_VAR`] is set but [`RUNTIME_ROLE_VAR`] is unset or empty.
     RuntimeRoleMissing,
     /// `PGHOSTADDR` is set while both [`MIGRATE_URL_VAR`] and
@@ -224,6 +249,13 @@ impl fmt::Display for ConfigError {
                  is not supported (separate query parameters with '&')"
             ),
             Self::NotBoolean(var) => write!(f, "{var} must be true or false (lowercase)"),
+            Self::SignatureAlgorithms(reason) => {
+                write!(f, "{SIGNATURE_ALGORITHMS_VAR} {reason}")
+            }
+            Self::NothingUsable(reason) => write!(
+                f,
+                "{SIGNATURE_ALGORITHMS_VAR} leaves nothing usable: it {reason}"
+            ),
             Self::RuntimeRoleMissing => write!(
                 f,
                 "{RUNTIME_ROLE_VAR} is not set; it is required, with no default, \
@@ -714,6 +746,61 @@ pub fn single_actor_mode_from_lookup(
     }
 }
 
+/// Reads [`SIGNATURE_ALGORITHMS_VAR`] from the process environment (see
+/// [`signature_algorithms_from_lookup`]).
+///
+/// # Errors
+///
+/// As [`signature_algorithms_from_lookup`]; the server then refuses to
+/// start.
+pub fn signature_algorithms_from_env() -> Result<AlgorithmPolicy, ConfigError> {
+    signature_algorithms_from_lookup(|var| std::env::var_os(var))
+}
+
+/// Reads [`SIGNATURE_ALGORITHMS_VAR`] through `lookup`
+/// ([`AlgorithmPolicy::parse_setting`]): unset or empty is every key
+/// `allowed`. Then the "nothing usable" rule
+/// ([`AlgorithmPolicy::check_usable`]). Every error names the variable and
+/// never repeats the value.
+///
+/// # Errors
+///
+/// [`ConfigError::SignatureAlgorithms`] for a value that is not a setting,
+/// one that is not UTF-8 included; [`ConfigError::NothingUsable`] for one
+/// that leaves a surface nothing usable.
+pub fn signature_algorithms_from_lookup(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<AlgorithmPolicy, ConfigError> {
+    let policy = match lookup(SIGNATURE_ALGORITHMS_VAR) {
+        None => AlgorithmPolicy::default(),
+        Some(value) => {
+            let text = value
+                .to_str()
+                .ok_or(ConfigError::SignatureAlgorithms(PolicyTextError::Syntax))?;
+            AlgorithmPolicy::parse_setting(text).map_err(ConfigError::SignatureAlgorithms)?
+        }
+    };
+    policy.check_usable().map_err(ConfigError::NothingUsable)?;
+    Ok(policy)
+}
+
+/// Reads [`ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR`] from the process
+/// environment (see [`acknowledge_algorithms_widening_from_lookup`]).
+pub fn acknowledge_algorithms_widening_from_env() -> Option<OsString> {
+    acknowledge_algorithms_widening_from_lookup(|var| std::env::var_os(var))
+}
+
+/// Reads [`ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR`] through `lookup`: the
+/// value, compared byte for byte with the acknowledgement a widening
+/// needs; unset or empty is `None`. Never an error: a value that matches
+/// nothing (one that is not UTF-8 included) is logged and ignored, and a
+/// widening it does not name is refused.
+pub fn acknowledge_algorithms_widening_from_lookup(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    lookup(ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR).filter(|value| !value.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +859,94 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, ConfigError::NotBoolean(SINGLE_ACTOR_MODE_VAR));
         }
+    }
+
+    /// `SKYOAUTH_SIGNATURE_ALGORITHMS`: unset or empty is every key
+    /// `allowed`; a setting is parsed and checked for "nothing usable";
+    /// every refusal names the variable and never the value.
+    #[test]
+    fn signature_algorithms_parse_and_refuse_without_echoing() {
+        use crate::algorithm_policy::{AlgorithmState, DEFAULT_CANONICAL, PolicyKey};
+        let read = |value: Option<&str>| {
+            signature_algorithms_from_lookup(|var| {
+                assert_eq!(var, SIGNATURE_ALGORITHMS_VAR);
+                value.map(OsString::from)
+            })
+        };
+        assert_eq!(SIGNATURE_ALGORITHMS_VAR, "SKYOAUTH_SIGNATURE_ALGORITHMS");
+        assert_eq!(read(None).unwrap().canonical(), DEFAULT_CANONICAL);
+        assert_eq!(read(Some("")).unwrap().canonical(), DEFAULT_CANONICAL);
+        let policy = read(Some("p256=flagged,rsa2048=refused")).unwrap();
+        assert_eq!(policy.state(PolicyKey::P256), AlgorithmState::Flagged);
+        assert_eq!(policy.state(PolicyKey::Rsa2048), AlgorithmState::Refused);
+        assert_eq!(policy.state(PolicyKey::Rsa), AlgorithmState::Allowed);
+        for (value, reason) in [
+            ("p256=blocked", PolicyTextError::UnknownState),
+            ("value-7c2d=refused", PolicyTextError::Syntax),
+            ("es256=refused", PolicyTextError::UnknownKey),
+            ("p256=flagged,p256=refused", PolicyTextError::RepeatedKey),
+            ("p256=flagged, rsa=refused", PolicyTextError::Syntax),
+        ] {
+            let err = read(Some(value)).unwrap_err();
+            assert_eq!(err, ConfigError::SignatureAlgorithms(reason), "{value}");
+            let text = format!("{err} {err:?}");
+            assert!(text.starts_with("SKYOAUTH_SIGNATURE_ALGORITHMS "), "{text}");
+            assert!(!text.contains(value), "{text}");
+            assert!(!text.contains("7c2d"), "{text}");
+        }
+        assert_eq!(
+            read(Some("p256=blocked")).unwrap_err().to_string(),
+            "SKYOAUTH_SIGNATURE_ALGORITHMS names an unknown state; the states are allowed, \
+             flagged and refused"
+        );
+        for (value, reason) in [
+            ("ed25519=refused,p256=refused", NothingUsable::Identities),
+            (
+                "ed25519=refused,p256=refused,p384=refused,p521=refused,rsa=refused,\
+                 rsa2048=refused",
+                NothingUsable::Everything,
+            ),
+        ] {
+            let err = read(Some(value)).unwrap_err();
+            assert_eq!(err, ConfigError::NothingUsable(reason), "{value}");
+            assert!(
+                err.to_string()
+                    .starts_with("SKYOAUTH_SIGNATURE_ALGORITHMS leaves nothing usable: it "),
+                "{err}"
+            );
+        }
+        // Refusing ed25519 alone is usable: the recovery key is exempt.
+        assert!(read(Some("ed25519=refused")).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let err = signature_algorithms_from_lookup(|_| {
+                Some(OsString::from_vec(b"p256=flagged\xff".to_vec()))
+            })
+            .unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::SignatureAlgorithms(PolicyTextError::Syntax)
+            );
+        }
+    }
+
+    /// The acknowledgement is read as given, never refused; empty is unset.
+    #[test]
+    fn the_widening_acknowledgement_is_read_as_given() {
+        let read = |value: Option<&str>| {
+            acknowledge_algorithms_widening_from_lookup(|var| {
+                assert_eq!(var, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR);
+                value.map(OsString::from)
+            })
+        };
+        assert_eq!(
+            ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR,
+            "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING"
+        );
+        assert_eq!(read(None), None);
+        assert_eq!(read(Some("")), None);
+        assert_eq!(read(Some(" x;y;z ")), Some(OsString::from(" x;y;z ")));
     }
 
     const SECRET: &str = "s3cr3t-pw";

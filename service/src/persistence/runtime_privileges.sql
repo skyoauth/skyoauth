@@ -46,7 +46,7 @@ DECLARE
   "schema_info":                      {"select": false, "insert": false, "delete": false, "update": []},
   "tenant":                           {"select": true,  "insert": true,  "delete": false, "update": ["name", "status", "revision"]},
   "principal":                        {"select": true,  "insert": true,  "delete": false, "update": ["name", "status", "revision"]},
-  "instance_security_policy":         {"select": true,  "insert": true,  "delete": false, "update": ["widening_second_approver", "single_actor_mode", "audit_sink_config_digest", "audit_sink_validated_at", "revision"]},
+  "instance_security_policy":         {"select": true,  "insert": true,  "delete": false, "update": ["widening_second_approver", "single_actor_mode", "audit_sink_config_digest", "audit_sink_validated_at", "signature_algorithm_policy", "revision"]},
   "egress_allowlist_entry":           {"select": true,  "insert": true,  "delete": false, "update": ["status", "revision"]},
   "audit_chain_head":                 {"select": true,  "insert": false, "delete": false, "update": ["sequence", "head_hash"]},
   "audit_event":                      {"select": true,  "insert": true,  "delete": false, "update": []},

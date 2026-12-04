@@ -13,6 +13,11 @@
 //!   `instance_security_policy.mirror`, and the sink-change event (IR-053)
 //!   is `instance_security_policy.change_sink`: both write the
 //!   `InstanceSecurityPolicy` row (IR-059), so `<resource>` is that row's.
+//!   The startup event that mirrors the signature algorithm policy is
+//!   `instance_security_policy.change_algorithms`, by the same reasoning
+//!   (`docs/proposals/signature-algorithm-policy.md`, section 3, its pick:
+//!   one event per concern, O3). The four `<entity>.use_flagged_algorithm`
+//!   actions of that proposal land with their writer (slice 2).
 //! - First bootstrap (IR-057; design section 7.2; T13.4) writes one
 //!   event, `recovery_state.create`, with the `instance_id` as `object_id`,
 //!   also when it inserts the policy row (provisional lead pick,
@@ -91,6 +96,7 @@ pub const AUDIT_ACTIONS: &[&str] = &[
     "egress_allowlist_entry.disable",
     // IR-059.
     "egress_allowlist_entry.enable",
+    "instance_security_policy.change_algorithms",
     "instance_security_policy.change_sink",
     "instance_security_policy.create",
     "instance_security_policy.mirror",

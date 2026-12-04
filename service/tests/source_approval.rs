@@ -2558,6 +2558,62 @@ async fn the_approval_refuses_a_plan_that_adds_an_unknown_algorithm_name() {
     db.drop([pool]).await;
 }
 
+/// D27's refusal of an empty list element, as the database gives it.
+const EMPTY_LIST_ELEMENT: &str =
+    "Registry(Invariant { kind: Check, constraint: Some(\"skyoauth_string_list_check\") })";
+
+/// A list with an empty and an unknown name (`["", "none"]`) gets the
+/// refusal of whichever check runs first (`trust::source` module docs,
+/// "Algorithm names"): a gated create checks the names before D27
+/// (`AlgorithmName`), a gated update runs D27 before it reads the stored
+/// row (`skyoauth_string_list_check`); both are 400 `invalid_request`.
+/// The ungated writers run no D27: the name check refuses the pair, and an
+/// empty name alone is left to the statement, which the database refuses.
+/// Nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_empty_and_an_unknown_algorithm_name_get_the_first_checks_refusal() {
+    let (db, pool) = seeded().await;
+    let source = direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    let before = snapshot(&pool).await;
+    let new = NewTrustSource {
+        algorithms: algorithms(&["", "none"]),
+        ..oidc("src_1", DISCOVERY_2)
+    };
+    let mut update = changes(&source);
+    update.algorithms = algorithms(&["", "none"]);
+    for key in ["key_trust", "key_sec1"] {
+        refused_unknown(
+            submit_create(&pool, key, "op_1", true, &new).await,
+            "gated create",
+        );
+        let err = submit_update(&pool, key, "op_2", true, ("src_0", 1), &update)
+            .await
+            .expect_err("gated update");
+        assert_eq!(format!("{err:?}"), EMPTY_LIST_ELEMENT);
+        assert_eq!(wire(&from_source_write(&err)), (400, "invalid_request"));
+    }
+    let mut tx = pool.begin().await.unwrap();
+    let direct = create_source(&mut tx, "key_trust", &new, &audit("evt_d")).await;
+    tx.rollback().await.unwrap();
+    refused_unknown(direct, "ungated create");
+    refused_unknown(
+        direct_update(&pool, "src_0", 1, &update).await,
+        "ungated update",
+    );
+    // An empty name alone: the statement's refusal.
+    let empty = NewTrustSource {
+        algorithms: algorithms(&[""]),
+        ..new.clone()
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let direct = create_source(&mut tx, "key_trust", &empty, &audit("evt_d")).await;
+    tx.rollback().await.unwrap();
+    refused(direct, EMPTY_LIST_ELEMENT);
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
 /// The approval reruns the write's egress check under its own locks
 /// (`0011`; IR-152): an entry disabled after the request refuses the
 /// approval with the service's own error, not the guard's, and writes

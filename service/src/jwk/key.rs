@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use super::base64url::{self, Base64urlError};
 use super::point;
 use super::thumbprint::{Thumbprint, thumbprint};
+use crate::algorithm_policy::{PolicyKey, RSA2048_MODULUS_BITS};
 
 /// The private and symmetric key members (RFC 7518 section 6: `d`, `p`,
 /// `q`, `dp`, `dq`, `qi`, `oth`, `k`; RFC 8037 section 2: `d`), the set the
@@ -222,6 +223,37 @@ impl PublicKey {
                 curve: OkpCurve::Ed25519,
                 ..
             } => &[Algorithm::EdDsa],
+        }
+    }
+
+    /// The key's signature algorithm policy key
+    /// (`docs/proposals/signature-algorithm-policy.md`, section 2), derived
+    /// from the key, never from its `alg` (`RS256` and `PS256` name every
+    /// RSA size): the curve for `EC` and `OKP`; for `RSA` the bit length of
+    /// `n` as `modulus_bits` counts it (its octets times 8, less the leading
+    /// zero bits of its first octet: `n` has no zero first octet), exactly
+    /// [`RSA2048_MODULUS_BITS`] giving [`PolicyKey::Rsa2048`] and any other
+    /// length [`PolicyKey::Rsa`]. The parser accepts 2048 to 8192 bits
+    /// only, so a parsed RSA key is `rsa2048` at the smallest accepted size
+    /// and `rsa` above it.
+    pub fn policy_key(&self) -> PolicyKey {
+        match self {
+            Self::Rsa { n, .. } => {
+                if modulus_bits(n) == RSA2048_MODULUS_BITS {
+                    PolicyKey::Rsa2048
+                } else {
+                    PolicyKey::Rsa
+                }
+            }
+            Self::Ec { curve, .. } => match curve {
+                EcCurve::P256 => PolicyKey::P256,
+                EcCurve::P384 => PolicyKey::P384,
+                EcCurve::P521 => PolicyKey::P521,
+            },
+            Self::Okp {
+                curve: OkpCurve::Ed25519,
+                ..
+            } => PolicyKey::Ed25519,
         }
     }
 }
@@ -535,7 +567,10 @@ fn octets(jwk: &Map<String, Value>, member: &'static str) -> Result<Vec<u8>, Jwk
         .map_err(|reason| JwkError::Encoding { member, reason })
 }
 
-/// The bit length of a big-endian integer without leading zero octets.
+/// The octets of `n` times 8, less the leading zero bits of its first
+/// octet (0 for no octet): the bit length of the big-endian integer `n`
+/// when its first octet is not zero, as it never is in a parsed key, since
+/// `rsa` refuses a leading zero octet before it counts.
 pub(crate) fn modulus_bits(n: &[u8]) -> usize {
     match n.first() {
         Some(&first) => n.len() * 8 - first.leading_zeros() as usize,

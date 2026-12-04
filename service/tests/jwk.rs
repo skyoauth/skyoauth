@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+use skyoauth_service::algorithm_policy::PolicyKey;
 use skyoauth_service::jwk::{
     Algorithm, Base64urlError, DEFAULT_ALLOWED_ALGORITHMS, JwkError, JwkSet, JwkSetError,
     KEY_REFERENCE_MEMBERS, KeysetVersion, MAX_KEYS, MAX_SET_BYTES, MAX_STORED_BYTES, OverlapError,
@@ -566,6 +567,47 @@ fn rsa_modulus_bounds() {
     assert_eq!(
         reject(rsa_with("k", &modulus(1025, 0x01, 0), &e)),
         JwkError::RsaModulusTooLarge { bits: 8193 }
+    );
+}
+
+/// A parsed key's signature algorithm policy key: the curve, or for RSA the
+/// modulus size, exactly 2048 bits `rsa2048` and any other accepted size
+/// `rsa`; the stored form derives the same key.
+#[test]
+fn a_parsed_key_derives_its_signature_algorithm_policy_key() {
+    let policy_key = |jwk: Value| {
+        let validated =
+            validate_keyset(&set_of(vec![jwk]), DEFAULT_ALLOWED_ALGORITHMS).expect("accepted");
+        let key = validated.keys()[0].key().policy_key();
+        let stored = parse_stored(validated.public_json()).expect("stored");
+        assert_eq!(stored.keys()[0].key().policy_key(), key);
+        key
+    };
+    let e = [1, 0, 1];
+    for (n, expected) in [
+        (modulus(256, 0x80, 0), PolicyKey::Rsa2048),
+        (modulus(256, 0xff, 0), PolicyKey::Rsa2048),
+        (modulus(257, 0x01, 0), PolicyKey::Rsa),
+        (modulus(384, 0x80, 0), PolicyKey::Rsa),
+        (modulus(512, 0x80, 0), PolicyKey::Rsa),
+        (modulus(1024, 0xff, 0), PolicyKey::Rsa),
+    ] {
+        assert_eq!(
+            policy_key(rsa_with("k", &n, &e)),
+            expected,
+            "{} octets",
+            n.len()
+        );
+    }
+    assert_eq!(policy_key(rsa_key("k")), PolicyKey::Rsa2048);
+    assert_eq!(policy_key(p256_key("k")), PolicyKey::P256);
+    assert_eq!(policy_key(p384_key("k")), PolicyKey::P384);
+    assert_eq!(policy_key(p521_key("k")), PolicyKey::P521);
+    assert_eq!(policy_key(ed25519_key("k")), PolicyKey::Ed25519);
+    // 2047 bits derives nothing: the parser refuses it first.
+    assert_eq!(
+        reject(rsa_with("k", &modulus(256, 0x7f, 0), &e)),
+        JwkError::RsaModulusTooSmall { bits: 2047 }
     );
 }
 
