@@ -600,7 +600,7 @@ jobs:
         run: cargo nextest run --locked --workspace --exclude skyoauth-scenarios --all-features --profile ci --run-ignored all
 
       # The tests that need root and a second local user
-      # (`SKYOAUTH_IT_PEER_USER`), in four selections: the `local_transport`
+      # (`SKYOAUTH_IT_PEER_USER`), in five selections: the `local_transport`
       # integration test target of skyoauth-service (the cross-UID peer
       # check, the bind for another UID, the swap and rename races, the
       # unlistable directory); the `local_path` module of skyoauth-operator's
@@ -608,11 +608,15 @@ jobs:
       # entries of root or of another UID, and the owner checks); the one
       # test `cli::sign::seed_file_protection_on_unix` of that target (the
       # seed file of another owner, which only root can make; the rest of
-      # `cli::sign` is not selected); and the
+      # `cli::sign` is not selected); the
       # `harness::socket_path_fixture` module of skyoauth-scenarios' `pg`
       # target (the same cases bound by the service, root's binds for another
       # UID and, in a child process run as the peer user, the service UID's;
-      # it needs no database, and no other test of `pg` is selected).
+      # it needs no database, and no other test of `pg` is selected); and the
+      # one test `a_socket_directory_of_another_uid_refuses_the_start` of
+      # skyoauth-service's `serve_local_socket` target (the server's start
+      # refused for a socket directory, or a directory above it, of another
+      # UID; the rest of that target needs no root and is not selected).
       # The runs that are not root (above, and the `pg` target in
       # `scenarios-pg`) skip those cases with a notice and pass; this run
       # gives them the user and root, through the runner's passwordless sudo
@@ -660,12 +664,12 @@ jobs:
           unshare --user --map-root-user --mount true || userns=$?
           as_root=(sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
             "CARGO_TERM_COLOR=never" "SKYOAUTH_IT_DATABASE_URL=$SKYOAUTH_IT_DATABASE_URL" "SKYOAUTH_IT_PEER_USER=$peer")
-          # The four selections (SELECTIONS in root-transport-run.sh): the
+          # The five selections (SELECTIONS in root-transport-run.sh): the
           # packages and targets to build, and the filterset that keeps only
           # these tests of them.
           selection=(--locked -p skyoauth-service -p skyoauth-operator -p skyoauth-scenarios
-            --test local_transport --test operator --test pg --all-features --profile ci-root --run-ignored all
-            -E '(package(skyoauth-service) & binary(local_transport)) | (package(skyoauth-operator) & binary(operator) & test(/^local_path::/)) | (package(skyoauth-operator) & binary(operator) & test(/^cli::sign::seed_file_protection_on_unix$/)) | (package(skyoauth-scenarios) & binary(pg) & test(/^harness::socket_path_fixture::/))')
+            --test local_transport --test operator --test pg --test serve_local_socket --all-features --profile ci-root --run-ignored all
+            -E '(package(skyoauth-service) & binary(local_transport)) | (package(skyoauth-operator) & binary(operator) & test(/^local_path::/)) | (package(skyoauth-operator) & binary(operator) & test(/^cli::sign::seed_file_protection_on_unix$/)) | (package(skyoauth-scenarios) & binary(pg) & test(/^harness::socket_path_fixture::/)) | (package(skyoauth-service) & binary(serve_local_socket) & test(/^a_socket_directory_of_another_uid_refuses_the_start$/))')
           status=0
           sh scripts/ci/root-transport-run.sh run "$log" \
             "${as_root[@]}" cargo nextest run "${selection[@]}" --no-capture \

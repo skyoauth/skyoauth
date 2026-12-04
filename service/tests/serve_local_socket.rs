@@ -11,7 +11,11 @@
 //! does: the service package does not depend on the operator crate. The
 //! database tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE` (see
 //! `common/mod.rs`); each creates and drops its own database and roles.
-//! The server runs as the test's own UID: no test here needs root.
+//! The server runs as the test's own UID. One test needs root and a
+//! second local user (`SKYOAUTH_IT_PEER_USER`), for a socket directory of
+//! another UID ([`a_socket_directory_of_another_uid_refuses_the_start`]):
+//! the `ci-root` run gives them (`scripts/ci/root-transport-run.sh`);
+//! without them it prints a notice and passes.
 //!
 //! No test name here may match the scenario pattern
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
@@ -789,6 +793,114 @@ async fn an_unsafe_socket_directory_refuses_the_start() {
             "{mode:o}: {text}"
         );
         fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(policy_row(&runtime.pool).await, None);
+    runtime.drop().await;
+}
+
+/// The transport's refusal of a socket directory of another UID
+/// (`BindError::UnsafeDirectory`).
+const UNSAFE_DIRECTORY: &str = "the local socket's directory must be owned by the service UID or \
+                                root (by root when the service UID is not the process's), not be \
+                                a symbolic link, and not be writable by group or others unless \
+                                sticky";
+
+/// The transport's refusal of a socket directory reached through a
+/// directory `depth` levels below the root directory of another UID
+/// (`BindError::UnsafeAncestor`).
+fn unsafe_ancestor(depth: usize) -> String {
+    format!(
+        "the local socket's directory is reached through a directory {depth} levels below the \
+         root directory that is not owned by root (or by the service UID when it is the \
+         process's UID), is writable by group or others without the sticky bit, or holds a \
+         symbolic link on the way of another owner"
+    )
+}
+
+/// The UID of the local user `name`.
+fn uid_of(name: &str) -> u32 {
+    let output = Command::new("id").args(["-u", name]).output().unwrap();
+    assert!(output.status.success(), "id -u {name}: {output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A socket directory of another UID, or one reached through a directory
+/// of another UID, stops the start after the checks: the server, root
+/// here, binds for its own UID, so the transport trusts root alone with
+/// the socket's directory and every directory above it. Each is exit 1
+/// with the transport's refusal (`UnsafeDirectory`; `UnsafeAncestor`, which
+/// names the directory above by its depth), a message that names the
+/// variable and not the path, no listening line, nothing in the socket's
+/// directory (no socket, no lock file) and no policy row. Every directory
+/// is mode 0755, which the server's own check of the mode lets through, so
+/// the owner alone refuses them. It needs root and a second local user
+/// (`SKYOAUTH_IT_PEER_USER`), as the `ci-root` run has them
+/// (`scripts/ci/root-transport-run.sh`); otherwise it prints a notice and
+/// passes.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_socket_directory_of_another_uid_refuses_the_start() {
+    let dir = TempDir::new();
+    let uid = effective_uid(&dir.0);
+    // The variable that names a second local user, as in
+    // `local_transport.rs`, written out here: only this test of the file is
+    // in the root step's selection (`scripts/ci/root-transport-run.sh`).
+    let user = match env::var("SKYOAUTH_IT_PEER_USER") {
+        Ok(user) if uid == 0 => user,
+        _ => {
+            eprintln!(
+                "NOTICE: not root or SKYOAUTH_IT_PEER_USER is not set: a socket directory of \
+                 another UID, and one below a directory of another UID, were NOT tested (they \
+                 need root and a second local user; run as root with \
+                 SKYOAUTH_IT_PEER_USER=<user> to run them)"
+            );
+            return;
+        }
+    };
+    let peer = uid_of(&user);
+    assert_ne!(peer, 0, "SKYOAUTH_IT_PEER_USER must not be root");
+    let runtime = RuntimeDb::create().await;
+
+    // The socket's directory is the peer user's.
+    let of_peer = dir.0.join("of-peer");
+    // A directory of root below one of the peer user's.
+    let above = dir.0.join("above");
+    let below = above.join("of-root");
+    fs::create_dir(&of_peer).unwrap();
+    fs::create_dir_all(&below).unwrap();
+    for at in [&of_peer, &above, &below] {
+        fs::set_permissions(at, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for at in [&of_peer, &above] {
+        std::os::unix::fs::lchown(at, Some(peer), Some(peer)).unwrap();
+    }
+    let depth = above.components().count() - 1;
+
+    for (socket_dir, refusal) in [
+        (&of_peer, UNSAFE_DIRECTORY.to_owned()),
+        (&below, unsafe_ancestor(depth)),
+    ] {
+        let (code, text) = run_to_exit(command(&runtime.url, socket_dir.join("local.sock")));
+        assert_eq!(code, Some(1), "{}: {text}", socket_dir.display());
+        assert!(
+            text.contains(&format!(
+                "the server refuses to start: it cannot bind {SOCKET_VAR}: {refusal}"
+            )),
+            "{}: {text}",
+            socket_dir.display()
+        );
+        assert_path_only_in_the_info_line(&text, &dir.0);
+        assert!(!text.contains("listening"), "{text}");
+        assert_eq!(
+            fs::read_dir(socket_dir).unwrap().count(),
+            0,
+            "{}: {text}",
+            socket_dir.display()
+        );
     }
     assert_eq!(policy_row(&runtime.pool).await, None);
     runtime.drop().await;
