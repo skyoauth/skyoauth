@@ -544,8 +544,9 @@ and role-grant gating, tasks §13)
   needs a distinct security_admin's approval`, then `operation_id`,
   `request_digest`, `expected_revision` and `expires_at`. It never prints
   "granted", "enrolled", "created" or "applied" for it. The client decides
-  pending versus applied by the response's shape only (S4 defines the
-  pending shape: open question 6), never by guessing from the write's kind.
+  pending versus applied by the response's shape only (the pending shape
+  is decided: public-api API-159, open question 6), never by guessing
+  from the write's kind.
 - **Exit code (LEAD INTERIM):** a pending result exits **0**, with the
   unmistakable `pending, not applied` line, and with `"result":"pending"`
   (versus `"applied"`) in `--json`. A script must read `result`. This is
@@ -767,11 +768,14 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
      and it needs an "any enabled role binding" authorization (a binding
      on a disabled tenant not counting) that the registry's role checks do
      not offer yet (N5);
-   - the shape of a gated write's pending response;
+   - **decided** (S4-0, public-api API-158 to API-160): the shape of a
+     gated write's pending response, 202 with
+     `{"result":"pending","operation":{...}}` (API-159), beside the
+     applied `{"result":"applied","object":{...}}` (API-158);
    - a contract row for the operation cancel route (public-api §7.1 has
      the approve rows only);
-   - where each write route carries its expected revision (`If-Match` or
-     a body member);
+   - **decided** (API-160): where each write route carries its expected
+     revision, the body member `expected_revision`, never `If-Match`;
    - the list parameters (`limit`, `after`, inferred in S4) and the list
      cap: S4's page bound for a plan, so that 8 operations fit in 1 MiB
      (N3);
@@ -780,7 +784,8 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
    - S7's guarantees: `Content-Length` on every response, HTTP/1.1 only,
      ALPN `http/1.1`, keep-alive after a request without `Connection:
      close`, the listener's deadlines (which replace the placeholder wait
-     defaults), and that S4 and S7 never answer 204 or 304 (N11).
+     defaults), and that S4 and S7 never answer 204 or 304 (N11; for the
+     admin writes, decided by API-158).
 7. **Decided** (lead, 2026-12-03): **the role requirement of the
    instance-identity read** is a usable credential plus any enabled role
    binding, instance or tenant; a binding on a disabled tenant does not

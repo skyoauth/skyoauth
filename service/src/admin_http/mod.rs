@@ -1,7 +1,8 @@
 //! The admin HTTP layer (slice S4 of M1a, dependency-free part): the admin
 //! router with the operation reads of D4, the typed peer identity of D5,
-//! and the mapping of every admin error family to a status and a stable
-//! body (tasks section 13, "M1a lead decisions"; design section 14).
+//! the request layer of the writes (S4-0), and the mapping of every admin
+//! error family to a status and a stable body (tasks section 13, "M1a lead
+//! decisions"; design section 14).
 //!
 //! It is a module of its own, beside [`crate::admin`], not inside it:
 //! [`crate::admin`] is the transport-free service layer (authorized,
@@ -20,7 +21,7 @@
 //! mistake on a plaintext listener it authorizes no one: every handler
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
-//! would be 401. Its routes are the operation reads only:
+//! would be 401. Its routes are the operation reads only ([`ADMIN_ROUTES`]):
 //!
 //! | Method | Path | Readers |
 //! | ------ | ---- | ------- |
@@ -29,14 +30,16 @@
 //! | `GET` | `/admin/v1/tenants/{tenant}/operations/{operation}` | instance `security_admin`, the tenant's `auditor`, the requesting `trust_admin` |
 //! | `GET` | `/admin/v1/tenants/{tenant}/operations` | the same; a `trust_admin` lists its own only |
 //!
-//! No write is exposed: none of the twenty-three audited writes of
-//! [`crate::admin`] (the twenty workload writes of S3a and the three egress
-//! allowlist writes of S2a), not the checker writes ([`crate::admin`],
-//! "Not done here"), not the tenant create, which needs the IR-034
-//! generator, and not the approve, cancel, reject or gated trust writes of
-//! [`crate::operation`] and [`crate::trust`]. Later slices add their routes
-//! in [`admin_router`] (it says where), each with its error family's
-//! mapping below, which is ready for them.
+//! No write is exposed ([`ADMIN_WRITE_ROUTES`] is empty): none of the
+//! twenty-three audited writes of [`crate::admin`] (the twenty workload
+//! writes of S3a and the three egress allowlist writes of S2a), not the
+//! checker writes ([`crate::admin`], "Not done here"), not the tenant
+//! create, which needs the IR-034 generator, and not the approve, cancel,
+//! reject or gated trust writes of [`crate::operation`] and
+//! [`crate::trust`]. Later slices add their routes in [`admin_router`] (it
+//! says where) and in [`ADMIN_WRITE_ROUTES`], each on the request layer of
+//! "Writes" below and with its error family's mapping below, which are
+//! ready for them.
 //!
 //! # Routes
 //!
@@ -76,6 +79,82 @@
 //! to that same fallback (inferred: a `HEAD` would run the whole read for
 //! no body).
 //!
+//! # Writes
+//!
+//! The request layer every write route is built on (S4-0; the contract's
+//! write conventions, public-api section 7.1). No route uses it yet; the
+//! unit tests run it on test-only routes that the production router does
+//! not have. A write route has one method, `POST`, `PATCH`, `PUT` or
+//! `DELETE`; its other methods, `HEAD` included, are the fallback's.
+//!
+//! **The request.** A write handler's body extractor (`AdminWrite` in
+//! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
+//! of the body is read), then the body's raw bytes up to a bound,
+//! [`WRITE_BODY_LIMIT`] (64 KiB) or a route's own ([`KEYSET_UPLOAD_BODY_LIMIT`],
+//! 128 KiB, for a keyset version upload), counted before any parse. The
+//! request names exactly one `Content-Type`, whose media type is exactly
+//! `application/json` (ASCII case-insensitive, parameters such as
+//! `charset` allowed; not `application/merge-patch+json` or another
+//! `application/*+json`, which `axum`'s `Json` would take), and no query
+//! (a write takes no query parameter: any query component, an empty one
+//! included, is refused). The body is one JSON value whose type refuses
+//! unknown members at every level (`#[serde(deny_unknown_fields)]`), a
+//! read-only one included; a NUL character in any string or member name, a
+//! member named twice in one object, a missing member and a value of the
+//! wrong type are refused too. Every nullable member of a write body is
+//! required unless the contract names it optional: its `Option` takes
+//! `#[serde(deserialize_with = "required")]` (`required` in `write`), so a
+//! missing member is refused where `serde` alone would read it as `null`
+//! (a `PATCH` leaving out `ca_bundle_ref` must not clear it). Each of these
+//! is 400 `invalid_request`, an oversize body included (not 413: each code
+//! has one status), and comes from the request's bytes alone, before the
+//! store. A write handler takes its path as `Result<Path<_>,
+//! PathRejection>` (a query, were one allowed, as `Result<Query<_>,
+//! QueryRejection>`), never a plain `Path<_>`: `axum` runs the path
+//! extractor before the body extractor, so a plain one would refuse a
+//! malformed segment with its own 400 `text/plain` before the peer is
+//! checked. The handler maps it with `parameter` (in `write`), after the
+//! peer: 401 without one, then 400 `invalid_request`. An update names the
+//! revision it expects as the body member `expected_revision` (an
+//! integer), never as an `If-Match` header: the one request header a file
+//! of this module reads is `Content-Type` (in `write`). A `PATCH` replaces
+//! every mutable member of the object (the body names them all), not a
+//! merge. A widening write's acknowledgement is the optional boolean
+//! `acknowledge_widening`, false when absent and never implied by another
+//! member.
+//!
+//! **The transaction** (`run_write` in `write`): `BEGIN ISOLATION LEVEL
+//! READ COMMITTED`, stated rather than taken from the database's default
+//! (the library writes refuse any other level); then
+//! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
+//! in that transaction, a credential that is not usable being 401, the
+//! bytes of no peer; then the write's new IDs from [`AdminState`]'s
+//! generator ([`RandomIds`] in production; a failure is 500, D1); then the
+//! one library call, with the state's allowed algorithm set (interim:
+//! [`DEFAULT_ALLOWED_ALGORITHMS`], OQ-TP-3). `COMMIT` on `Ok`, `ROLLBACK` on
+//! any error, which maps through its family's function below and, when it
+//! is a 5xx, is logged with its `Debug` only. A `COMMIT` that fails with a
+//! SQLSTATE was answered by the server, which rolled back: it maps as the
+//! same error in any other step would (a deferred constraint as its
+//! family). A `40001` or `40P01` (serialization failure, deadlock), in any
+//! step or at `COMMIT`, is therefore 503 with `Retry-After: 1`; the server
+//! does not retry it. A `COMMIT` that fails at the connection, with no
+//! SQLSTATE (an
+//! I/O failure, a closed connection), is 503 without `Retry-After`: the
+//! outcome is unknown. A client cannot tell it from another 503 without
+//! `Retry-After`, so after any of them to a write it reads before it
+//! writes again (an update reads the object; a create, whose ID it does
+//! not know, finds it by its natural key).
+//!
+//! **The response** (`Written` in `write`): an applied create is 201 and an
+//! applied update 200, `{"result":"applied","object":{...}}`, the object
+//! with its new `revision`; an applied delete is 200 with the removed
+//! object as it was, at the expected revision, and no new one (as
+//! [`delete_service_grant`](crate::admin::delete_service_grant) returns
+//! it); a write that a second approver must approve is 202,
+//! `{"result":"pending","operation":{...}}`, and changes no target object.
+//! Never 204 or 304.
+//!
 //! # Errors
 //!
 //! Every error body is `{"error":"<code>"}`, `application/json`, and
@@ -83,9 +162,9 @@
 //! ID, name, constraint, member or claim name), no key byte, and no
 //! version member (ERR-072). Each code has one status. The order of the
 //! checks makes the status itself say nothing more than the caller may
-//! know: the peer first (401), then a malformed path or query (400) and an
-//! unknown path or method (404), which the router answers from the request
-//! alone, then the operator's credential (401) and authorization (403),
+//! know: the peer first (401), then a malformed path, query or body (400)
+//! and an unknown path or method (404), which the router answers from the
+//! request alone, then the operator's credential (401) and authorization (403),
 //! before any target is read, then the target (404, the same bytes for a
 //! missing object and for one outside the caller's scope). A 400 or the
 //! router's 404 before the authorization tells a caller nothing of the
@@ -102,10 +181,12 @@
 //! bytes. Telling a 401 from a 403 is no oracle: the peer proved possession
 //! of the key in the TLS handshake, so it learns the state of its own
 //! credential only. The operation reads split the two
-//! ([`OperationReadError`](crate::operation::OperationReadError)); the
-//! service-layer writes of [`crate::admin`] still return one
-//! `Unauthorized` for both, and the slice that exposes a write must split
-//! it the same way before it maps it.
+//! ([`OperationReadError`](crate::operation::OperationReadError)). The
+//! service-layer writes of [`crate::admin`] and [`crate::trust`] return one
+//! `Unauthorized` for both; the write layer splits them by calling
+//! `authenticate_operator` first, in the write's transaction (see
+//! "Writes"), so a write's `Unauthorized` maps to 403 only. A credential
+//! revoked between the two reads gets that 403, about its own state.
 //!
 //! The mapping, by family (one pure function each in `error`, an
 //! exhaustive `match` that names every variant of the crate's error
@@ -119,7 +200,12 @@
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
 //! | (request) | malformed path, query or cursor | 400 | `invalid_request` |
+//! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
+//! | (request) | a write body over its bound, not one JSON value, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
+//! | (write) | a peer that names no usable credential | 401 | `unauthenticated` |
+//! | (write) | `COMMIT` failed at the connection, no SQLSTATE (outcome unknown) | 503 | `auth_unavailable` |
+//! | (write) | `COMMIT` failed with a SQLSTATE (rolled back) | as [`RegistryError`](crate::persistence::registry::RegistryError): `40001`, `40P01` 503 + `Retry-After: 1` | |
 //! | [`IdError`](crate::ids::IdError) | `SourceFailed`, `Exhausted` | 500 | `server_error` (D1: writes nothing) |
 //! | [`IdentityError`](crate::identity::IdentityError) | every variant | 400 | `invalid_request` |
 //! | [`RegistryError`](crate::persistence::registry::RegistryError) | `NotFound` | 404 | `not_found` |
@@ -220,12 +306,13 @@
 mod error;
 mod operations;
 mod peer;
+mod write;
 
 use std::sync::Arc;
 
 use axum::{
     Router,
-    http::{HeaderValue, header},
+    http::{HeaderValue, Method, header},
     middleware::map_response,
     response::Response,
     routing::get,
@@ -240,7 +327,10 @@ pub use peer::AdminPeer;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use peer::test_support;
+pub use write::{KEYSET_UPLOAD_BODY_LIMIT, WRITE_BODY_LIMIT};
 
+use crate::ids::{IdGenerator, RandomIds};
+use crate::jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS};
 use crate::operation::Clock;
 use crate::persistence::PgPool;
 
@@ -253,7 +343,7 @@ pub const TENANT_OPERATIONS: &str = "/admin/v1/tenants/{tenant}/operations";
 /// `GET`: one operation of `{tenant}`.
 pub const TENANT_OPERATION: &str = "/admin/v1/tenants/{tenant}/operations/{operation}";
 
-/// Every route of [`admin_router`], all `GET`.
+/// Every read route of [`admin_router`], all `GET`.
 pub const ADMIN_ROUTES: [&str; 4] = [
     INSTANCE_OPERATIONS,
     INSTANCE_OPERATION,
@@ -261,25 +351,64 @@ pub const ADMIN_ROUTES: [&str; 4] = [
     TENANT_OPERATION,
 ];
 
-/// What the admin handlers share: the pool and the clock of a list's
-/// "open at now".
+/// Every write route of [`admin_router`], with its one method: none yet
+/// (see the module docs, "Writes"). Each later write route is listed here,
+/// not in [`ADMIN_ROUTES`], which stays the reads'.
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 0] = [];
+
+/// What the admin handlers share: the pool, the clock (a list's "open at
+/// now", a write's time), the ID generator of the writes and the allowed
+/// algorithm set of the keyset writes and approvals.
 #[derive(Clone)]
 pub struct AdminState {
     pool: PgPool,
     clock: Arc<dyn Clock + Send>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first write route (S4-1) reads it")
+    )]
+    ids: Arc<dyn IdGenerator>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first write route (S4-1) reads it")
+    )]
+    allowed: &'static [Algorithm],
 }
 
 impl AdminState {
+    /// The state of the production router: [`RandomIds`], and
+    /// [`DEFAULT_ALLOWED_ALGORITHMS`] as the allowed set (interim, until
+    /// the deployment configures it; OQ-TP-3).
     pub fn new(pool: PgPool, clock: Arc<dyn Clock + Send>) -> Self {
-        Self { pool, clock }
+        Self {
+            pool,
+            clock,
+            ids: Arc::new(RandomIds::new()),
+            allowed: DEFAULT_ALLOWED_ALGORITHMS,
+        }
+    }
+
+    /// The same state with `ids` as the writes' ID generator (a test's
+    /// deterministic or failing one).
+    #[must_use]
+    pub fn with_ids(self, ids: Arc<dyn IdGenerator>) -> Self {
+        Self { ids, ..self }
     }
 }
 
 /// The admin router (see the module docs): the operation reads of D4, and
-/// nothing else yet. Never merged into [`crate::app`]; served nowhere until
+/// no write yet. Never merged into [`crate::app`]; served nowhere until
 /// the rustls acceptor lands (D5). A route's `HEAD` is the fallback's, not
 /// its `GET` handler's.
 pub fn admin_router(state: AdminState) -> Router {
+    // Later slices add their write routes to `routes()`, each listed in
+    // ADMIN_WRITE_ROUTES and the module docs, its handler taking an
+    // `AdminWrite` (which extracts the peer first) and calling `run_write`.
+    finish(routes(), state)
+}
+
+/// The routes of [`admin_router`].
+fn routes() -> Router<AdminState> {
     Router::new()
         .route(
             INSTANCE_OPERATIONS,
@@ -294,8 +423,12 @@ pub fn admin_router(state: AdminState) -> Router {
             get(operations::list_tenant).head(unknown),
         )
         .route(TENANT_OPERATION, get(operations::read_tenant).head(unknown))
-        // Later slices add their routes here, each listed in ADMIN_ROUTES
-        // and the module docs, its handler extracting `AdminPeer` first.
+}
+
+/// `routes` with the fallbacks, the state and the `no-store` layer: the
+/// router of [`admin_router`], and of the unit tests' write routes.
+fn finish(routes: Router<AdminState>, state: AdminState) -> Router {
+    routes
         .fallback(unknown)
         .method_not_allowed_fallback(unknown)
         .with_state(state)
@@ -335,15 +468,13 @@ mod tests {
         AdminState::new(pool, Arc::new(SystemClock))
     }
 
-    /// Each route with its parameters filled in, and other `/admin` paths.
+    /// Each route, read or write, with its parameters filled in, and other
+    /// `/admin` paths.
     fn admin_paths() -> Vec<String> {
         let mut paths: Vec<String> = ADMIN_ROUTES
-            .iter()
-            .map(|route| {
-                route
-                    .replace("{tenant}", "ten_a")
-                    .replace("{operation}", "op_1")
-            })
+            .into_iter()
+            .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
+            .map(filled)
             .collect();
         paths.extend(
             [
@@ -361,6 +492,13 @@ mod tests {
             .map(String::from),
         );
         paths
+    }
+
+    /// `route` with its parameters filled in.
+    fn filled(route: &str) -> String {
+        route
+            .replace("{tenant}", "ten_a")
+            .replace("{operation}", "op_1")
     }
 
     const METHODS: [Method; 6] = [
