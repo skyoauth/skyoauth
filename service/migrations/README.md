@@ -914,11 +914,12 @@ below. A database created from an earlier `0005` is recreated.
   SubjectPublicKeyInfo, as `spki-sha256:` and 64 lowercase hexadecimal
   digits, and never accepts a precomputed string (lead decision,
   2026-11-24): the operator tooling only supplies the DER key, at bootstrap
-  as at enrollment (the contract update is pending: identity-registry
-  still leaves canonicalizing to the operator tooling). `bootstrap_instance`
-  and `create_admin_credential` still take the identity string from their
-  caller today; the slices that wire enrollment and authentication (S5, S7)
-  call the function. The digests
+  as at enrollment, and the server derives the identity (identity-registry
+  section 7.3). `bootstrap_instance` and `create_admin_credential` take the
+  DER key and call the function themselves (S5); a restoration enrolls the
+  identity of its signed plan, which the deployment-local transport derives
+  with the function when it issues the challenge; authentication (S7) calls
+  it at the handshake. The digests
   `request_digest`, `challenge_hash` and `replay_key_digest` are `bytea` of
   32 to 64 bytes, and the recovery public key is 1 to 8192 bytes. Every ID,
   key, reference and enumeration is `COLLATE "C"`; only `outcome` keeps the

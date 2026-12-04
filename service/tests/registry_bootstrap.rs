@@ -5,8 +5,8 @@
 //! the adopt rule for a policy row written before bootstrap or committed
 //! while bootstrap waits, a failed audit append that leaves nothing behind
 //! once the caller rolls back, or even commits, input rejected before any
-//! statement, and collisions of caller-supplied IDs that stay
-//! `AlreadyExists`.
+//! statement, collisions of caller-supplied IDs that stay
+//! `AlreadyExists`, and the credential's identity derived from its DER key.
 //!
 //! These tests need `SKYOAUTH_IT_DATABASE_URL` (see `common/mod.rs`); each
 //! creates and drops its own database. They are registry tests, not
@@ -24,14 +24,18 @@ use std::{
 };
 
 use common::TestDb;
-use skyoauth_service::persistence::{
-    self, PgPool,
-    registry::{
-        self, AdminRole, AdminRoleBinding, AuditActor, AuthorizedOperator, BootstrapError,
-        BootstrapOutcome, BootstrapRequest, ChainVerdict, DEPLOYMENT_OPERATOR_ACTOR,
-        InstanceSecurityPolicy, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
-        NewAuditEvent, OperatorRequest, OperatorScope, RegistryError, Status, authorize_operator,
-        bootstrap_instance, test_support::append_audit_event, verify_audit_chain,
+use skyoauth_service::{
+    identity::{IdentityError, canonical_public_identity},
+    persistence::{
+        self, PgPool,
+        registry::{
+            self, AdminRole, AdminRoleBinding, AuditActor, AuthorizedOperator, BootstrapError,
+            BootstrapOutcome, BootstrapRequest, ChainVerdict, DEPLOYMENT_OPERATOR_ACTOR,
+            InstanceBootstrap, InstanceSecurityPolicy, NewAdminCredential, NewAdminIdentity,
+            NewAdminRoleBinding, NewAuditEvent, OperatorRequest, OperatorScope, RegistryError,
+            Status, authorize_operator, bootstrap_instance, is_valid_trust_anchor_ref,
+            test_support::append_audit_event, verify_audit_chain,
+        },
     },
 };
 use sqlx::{Connection, PgConnection, Row};
@@ -45,6 +49,10 @@ const KEY: [u8; 32] = [
 ];
 const OTHER_KEY: [u8; 32] = [0xee; 32];
 const T0: u64 = 1_790_000_000_123_456;
+/// The refusal of the shared trust anchor check
+/// (`registry::is_valid_trust_anchor_ref`).
+const ANCHOR_REFUSED: &str =
+    "trust anchor reference is empty, over 2048 bytes, or has a space or control character";
 
 /// The bootstrap time: sub-microsecond digits, so a write truncates it.
 fn now() -> SystemTime {
@@ -1186,16 +1194,10 @@ async fn bad_input_is_refused_before_any_statement() {
             "anchor",
             "public identity is empty or over 2048 bytes",
         ),
-        (
-            "key",
-            "",
-            "trust anchor reference is empty or over 2048 bytes",
-        ),
-        (
-            "key",
-            &long[..],
-            "trust anchor reference is empty or over 2048 bytes",
-        ),
+        ("key", "", ANCHOR_REFUSED),
+        ("key", &long[..], ANCHOR_REFUSED),
+        ("key", "operator ca", ANCHOR_REFUSED),
+        ("key", "operator\nca", ANCHOR_REFUSED),
     ] {
         let mut bad = request(INSTANCE);
         bad.public_identity = public_identity;
@@ -1294,5 +1296,141 @@ async fn collisions_of_caller_ids_stay_already_exists() {
     assert!(recovery_state(&pool).await.is_none());
     // Still open.
     bootstrap_on(&pool, &request(INSTANCE)).await.unwrap();
+    db.drop([pool]).await;
+}
+
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 key [`KEY`]: the fixed
+/// RFC 8410 prefix, then the 32 key bytes.
+const SPKI: [u8; 44] = {
+    let mut spki = [0; 44];
+    let prefix = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let mut i = 0;
+    while i < 12 {
+        spki[i] = prefix[i];
+        i += 1;
+    }
+    while i < 44 {
+        spki[i] = KEY[i - 12];
+        i += 1;
+    }
+    spki
+};
+
+fn key_request(instance_id: &'static str) -> InstanceBootstrap<'static> {
+    InstanceBootstrap {
+        instance_id,
+        admin_id: "adm_first",
+        credential_id: "crd_first",
+        credential_public_key_der: &SPKI,
+        trust_anchor_ref: "deployment/operator-ca",
+        binding_id: "rb_first",
+        recovery_public_key: &KEY,
+        audit_event_id: "aud_bootstrap",
+        now: now(),
+    }
+}
+
+/// Bootstrap from the DER key stores `canonical_public_identity` of it, and
+/// that identity is the one an operator then authorizes with.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn bootstrap_stores_the_identity_derived_from_the_der_key() {
+    let (db, pool) = migrated().await;
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    bootstrap_instance(&mut transaction, &key_request(INSTANCE))
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    drop(connection);
+
+    let derived = canonical_public_identity(&SPKI).unwrap();
+    assert!(derived.starts_with("spki-sha256:"), "{derived}");
+    let credential = registry::get_admin_credential(&pool, "crd_first")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            &credential.admin_id[..],
+            &credential.public_identity[..],
+            &credential.trust_anchor_ref[..],
+            credential.status,
+        ),
+        (
+            "adm_first",
+            &derived[..],
+            "deployment/operator-ca",
+            Status::Enabled
+        )
+    );
+    assert!(authorize_security_admin(&pool, &derived).await.is_some());
+    assert_eq!(pool_counts(&pool).await, [1, 1, 1, 1, 1, 1, 0]);
+    db.drop([pool]).await;
+}
+
+/// A credential key that is not one accepted DER `SubjectPublicKeyInfo`
+/// (empty, truncated, BER, trailing bytes, not an SPKI, a small-order
+/// point) is refused before any statement with the identity derivation's
+/// own typed error, and the same transaction then bootstraps.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_bad_credential_key_is_refused_before_any_statement() {
+    let (db, pool) = migrated().await;
+    let mut connection = pool.acquire().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+
+    let mut long_length = vec![0x30, 0x81, 0x2a];
+    long_length.extend_from_slice(&SPKI[2..]);
+    let mut trailing = SPKI.to_vec();
+    trailing.push(0);
+    let mut octets = vec![0x04, 0x20];
+    octets.extend_from_slice(&KEY);
+    let mut small_order = SPKI;
+    small_order[12..].copy_from_slice(&[0; 32]);
+    small_order[12] = 1;
+    for (key, expected) in [
+        (&[][..], IdentityError::Empty),
+        (&SPKI[..43], IdentityError::Truncated),
+        (&long_length[..], IdentityError::NotDer),
+        (&trailing[..], IdentityError::TrailingBytes),
+        (&octets[..], IdentityError::NotSpki),
+        (&small_order[..], IdentityError::UnsupportedKey),
+    ] {
+        let mut bad = key_request(INSTANCE);
+        bad.credential_public_key_der = key;
+        match bootstrap_instance(&mut transaction, &bad).await {
+            Err(BootstrapError::Store(RegistryError::Other(sqlx::Error::Encode(err)))) => {
+                assert_eq!(
+                    err.downcast_ref::<IdentityError>(),
+                    Some(&expected),
+                    "{key:?}"
+                );
+            }
+            other => panic!("{key:?}: {other:?}"),
+        }
+        usable_and_empty(&mut transaction).await;
+    }
+
+    // The trust anchor goes through the shared check, here as in the plan
+    // of a restore and in the local transport.
+    for anchor in ["", "operator ca", "operator\tca"] {
+        assert!(!is_valid_trust_anchor_ref(anchor));
+        let mut bad = key_request(INSTANCE);
+        bad.trust_anchor_ref = anchor;
+        assert_encode(
+            bootstrap_instance(&mut transaction, &bad).await,
+            ANCHOR_REFUSED,
+        );
+        usable_and_empty(&mut transaction).await;
+    }
+
+    bootstrap_instance(&mut transaction, &key_request(INSTANCE))
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    drop(connection);
+    assert_eq!(pool_counts(&pool).await, [1, 1, 1, 1, 1, 1, 0]);
     db.drop([pool]).await;
 }

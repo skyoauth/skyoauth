@@ -11,7 +11,11 @@
 //! call them, from the steps that authorize, gate and audit the write.
 //!
 //! The operator writers [`create_admin_identity`],
-//! [`create_admin_credential`], [`create_admin_role_binding`] and
+//! [`create_admin_credential`] (the registry's `insert_admin_credential`,
+//! which stores an identity string as given),
+//! [`create_admin_credential_from_key`] (the registry's
+//! `create_admin_credential`, which derives the identity from a DER key),
+//! [`create_admin_role_binding`] and
 //! [`update_admin_role_binding`] enroll an operator, `security_admin`
 //! included, or re-enable a role binding, with no authorization and no
 //! audit event; [`append_audit_event`] appends a well-chained event of the
@@ -19,7 +23,7 @@
 //! [`consume_administrative_operation`] and
 //! [`revoke_administrative_operation`] write the second-approver gate's own
 //! operation rows unchecked. So they are crate-private too (PR 10): the
-//! three operator creates are visible only within the registry
+//! operator creates are visible only within the registry
 //! (`pub(super)`), where `bootstrap_instance` and `restore_operator` call
 //! them; `update_admin_role_binding` likewise, with no caller in the crate,
 //! so it is dead code without the `test-support` feature, which its
@@ -97,8 +101,8 @@ use sqlx::{PgExecutor, Postgres, Transaction};
 use super::{
     AdminCredential, AdminIdentity, AdminRoleBinding, AdminRoleBindingChanges,
     AdministrativeOperation, AudienceTenantAssignment, AudienceTenantAssignmentChanges, AuditEvent,
-    EgressAllowlistEntry, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
-    NewAdministrativeOperation, NewAudienceTenantAssignment, NewAuditEvent,
+    EgressAllowlistEntry, NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity,
+    NewAdminRoleBinding, NewAdministrativeOperation, NewAudienceTenantAssignment, NewAuditEvent,
     NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
     NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant,
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
@@ -161,11 +165,25 @@ pub async fn create_admin_identity<'e>(
     operator::create_admin_identity(executor, new).await
 }
 
-/// The registry's `create_admin_credential` (`pub(super)`): an operator
-/// credential, unauthorized and unaudited. Tests only.
+/// The registry's `insert_admin_credential` (`pub(super)`): an operator
+/// credential with `new.public_identity` stored as given, any string the
+/// database accepts, unauthorized and unaudited. Tests only. Named after
+/// the writer it was before S5, so the tests that set rows up with an
+/// identity string keep their call.
 pub async fn create_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminCredential,
+) -> Result<AdminCredential, RegistryError> {
+    operator::insert_admin_credential(executor, new).await
+}
+
+/// The registry's `create_admin_credential` (`pub(super)`): an operator
+/// credential whose `public_identity` the writer derives from
+/// `new.public_key_der`, its trust anchor checked, unauthorized and
+/// unaudited. Tests only.
+pub async fn create_admin_credential_from_key<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewAdminCredentialKey,
 ) -> Result<AdminCredential, RegistryError> {
     operator::create_admin_credential(executor, new).await
 }

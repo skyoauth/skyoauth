@@ -278,20 +278,22 @@ T00.8–T00.17 and Gate M0):
   refuses any other length before writing, and any key that does not decode
   to a curve point, is not canonically encoded or is of small order (ADR-013
   item 7; the user, 2026-11-24; the checks of every recovery-key enrollment
-  point). The registry trusts the deployment-local bootstrap caller for the
-  rest: `bootstrap_instance` still takes `public_identity` as a string, which
-  the service derives from the DER key (§7.3; tasks §13 "Canonical public
-  identity"; the local transport does it before the call), while the recovery
+  point). `bootstrap_instance` takes the operator credential's DER key and
+  derives `public_identity` from it itself (§7.3; tasks §13 "Canonical public
+  identity"), refusing any key that derivation refuses; the registry trusts
+  the deployment-local bootstrap caller for the rest, while the recovery
   challenge canonicalization and signing are in `operator/src/recovery/`
   (`skyoauth-operator`); the signing is pinned by
   `tests/conformance/fixtures/_recovery/signature.v1.json`, the identity
   derivation by `tests/conformance/fixtures/_recovery/public_identity.v1.json`
   and the challenge by
   `tests/conformance/fixtures/_recovery/challenge.v1.json` (T13.1, T13.10;
-  ADR-013 items 6 and 7). The registry checks only that
-  `public_identity` and
-  `trust_anchor_ref` are 1 to 2048 bytes, and that `now` lies in the years
-  `0000` to `9999` the audit event can carry (IR-056), before writing.
+  ADR-013 items 6 and 7). Besides the key, the registry checks only that
+  `trust_anchor_ref`, which names the configured trust anchor of the mTLS
+  chain, has the `0005` format (1 to 2048 bytes, no space and no control
+  character; the one format check of every enrollment, resolved nowhere;
+  lead ruling R1, S5), and that `now` lies in the years `0000` to `9999` the
+  audit event can carry (IR-056), before writing.
   Bootstrap is closed exactly when the `RecoveryState` row exists; no
   configuration, environment or restart is an input, so none can reopen
   it. A `RecoveryState` row whose `bootstrap_closed` is false, which only
@@ -772,11 +774,15 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   order, a P-256 point with both coordinates below the field prime and on the
   curve (ADR-013 item 7; the user, 2026-11-24, applied to every enrolled key
   by the lead, 2026-11-27; the user, 2026-11-27: contract edits on the lead's
-  recommendation authorized). `bootstrap_instance` and the operator identity
-  and credential writers still take the identity string (the local transport
-  and the checker writers derive it with `canonical_public_identity` before
-  the call); `AdminPeer::from_peer_spki` is called only by tests, since no
-  acceptor builds the peer yet (S6 adds the acceptor).
+  recommendation authorized). The server derives the identity: the checker
+  writers, `bootstrap_instance` and the operator credential writer
+  (`create_admin_credential`) take the DER key and call
+  `canonical_public_identity` themselves, so no caller passes an identity
+  string (S5); a restoration's replacement is enrolled with the identity of
+  the signed plan, which the deployment-local transport derives from the DER
+  key when it issues the challenge. `AdminPeer::from_peer_spki` is called
+  only by tests, since no acceptor builds the peer yet (S6 adds the
+  acceptor).
 
 - **IR-090** A checker identity MUST be bound to one resource server and an
   explicit tenant set, registered by instance `security_admin`, and MUST NOT

@@ -11,30 +11,72 @@
 //! ID. Writes take caller-supplied IDs (T10.2 generates them).
 //!
 //! - An [`AdminIdentity`] is created with [`create_admin_identity`], read
-//!   with [`get_admin_identity`] and disabled with
-//!   [`disable_admin_identity`]. It has no revision: the logical model gives
-//!   it none (`0005`).
+//!   with [`get_admin_identity`], listed with [`list_admin_identities`] and
+//!   disabled with [`disable_admin_identity`]. It has no revision: the
+//!   logical model gives it none (`0005`).
 //! - An [`AdminCredential`] is created unrevoked with
-//!   [`create_admin_credential`], read with [`get_admin_credential`] and
-//!   revoked with [`revoke_admin_credential`], which sets `revoked_at` and
+//!   [`create_admin_credential`], read with [`get_admin_credential`],
+//!   listed per operator with [`list_admin_credentials`] and revoked with
+//!   [`revoke_admin_credential`], which sets `revoked_at` and
 //!   `status = 'disabled'` in one statement. It has no revision either.
 //! - An [`AdminRoleBinding`] is created with [`create_admin_role_binding`],
-//!   read with [`get_admin_role_binding`] and changed with
+//!   read with [`get_admin_role_binding`], listed with
+//!   [`list_admin_role_bindings`] and changed with
 //!   [`update_admin_role_binding`], a compare-and-set on its revision like
 //!   every other registry update. Only its `status` is mutable: its
 //!   operator, role and tenant are immutable (`admin_role_binding_immutable`),
 //!   so another scope is another binding.
 //!
 //! The writers that add operator access, [`create_admin_identity`],
-//! [`create_admin_credential`], [`create_admin_role_binding`] and
-//! [`update_admin_role_binding`], authorize no one and write no audit event,
-//! so they are visible only within the registry (`pub(super)`;
-//! second-approver proposal, PR 10): the three creates are called by
-//! [`bootstrap_instance`](super::bootstrap_instance) and
-//! [`restore_operator`](super::restore_operator), which audit the
+//! [`create_admin_credential`], [`insert_admin_credential`],
+//! [`create_admin_role_binding`] and [`update_admin_role_binding`],
+//! authorize no one and write no audit event, so they are visible only
+//! within the registry (`pub(super)`; second-approver proposal, PR 10): the
+//! creates are called by [`bootstrap_instance`](super::bootstrap_instance)
+//! and [`restore_operator`](super::restore_operator), which audit the
 //! enrollment, and the update by nothing in the crate (without the
 //! `test-support` feature it is dead code, which its `expect(dead_code)`
 //! states). Tests reach them through the registry's `test_support` module.
+//!
+//! # The credential's identity and trust anchor
+//!
+//! [`create_admin_credential`] takes the DER `SubjectPublicKeyInfo` of the
+//! operator's mTLS key ([`NewAdminCredentialKey`]), never an identity
+//! string: it derives `public_identity` itself with
+//! [`canonical_public_identity`], so a key that is not a valid Ed25519 or
+//! ECDSA P-256 key in its one accepted DER form is refused with that
+//! function's [`IdentityError`] (identity-registry section 7.3; the lead,
+//! 2026-11-24). It checks `trust_anchor_ref` with
+//! [`is_valid_trust_anchor_ref`], the one format check of every enrollment
+//! (the deployment-local transport and [`bootstrap_instance`]'s caller use
+//! it too): the name of the configured trust anchor of the mTLS chain,
+//! checked for its `0005` format only and resolved nowhere (lead ruling R1,
+//! S5). Both refusals are [`RegistryError::Other`] wrapping an encode error
+//! (the [`IdentityError`] itself, or fixed text for the anchor), before any
+//! statement runs.
+//!
+//! [`insert_admin_credential`] is the floor underneath: it stores a
+//! [`NewAdminCredential`]'s `public_identity` as given, with only the
+//! database's checks. It is called by [`create_admin_credential`] with the
+//! identity it derived and by [`restore_operator`](super::restore_operator)
+//! with the identity of the signed restoration plan, which the
+//! deployment-local transport derived from the DER key when it issued the
+//! challenge; tests reach it through `test_support::create_admin_credential`
+//! to set up rows with any identity string.
+//!
+//! [`bootstrap_instance`]: super::bootstrap_instance
+//!
+//! # Lists
+//!
+//! [`list_admin_identities`], [`list_admin_credentials`] (one operator's)
+//! and [`list_admin_role_bindings`] page by ID byte-wise with a
+//! [`Page`](super::Page), as every registry list does (the registry module,
+//! "Reads and pages"). They return IDs, statuses, roles, scopes and the
+//! row's times and revision only: a listed credential is an
+//! [`AdminCredentialSummary`], without `public_identity` or
+//! `trust_anchor_ref` (lead ruling R10, S5); [`get_admin_credential`] by ID
+//! still returns both. A list of an operator with no credential, or of an
+//! unknown operator, is empty.
 //! That does not stop a caller outside the crate from enrolling a
 //! `security_admin` while `bootstrap_instance` stays public, before the
 //! instance is bootstrapped; `restore_operator` enrolls only after it has
@@ -309,10 +351,61 @@ use std::time::SystemTime;
 use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction, postgres::PgRow};
 
 use super::{
-    AdminRole, RegistryError, Status, micros,
+    AdminRole, Page, RegistryError, Status, list_page, micros,
     model::{Origin, required_timestamp, since_epoch, text, timestamp},
     updated,
 };
+use crate::identity::{IdentityError, canonical_public_identity};
+
+/// The longest `trust_anchor_ref`, in bytes (`0005`).
+pub const MAX_TRUST_ANCHOR_REF: usize = 2048;
+
+/// The encode error of a `trust_anchor_ref` that
+/// [`is_valid_trust_anchor_ref`] refuses.
+pub(super) const TRUST_ANCHOR_REF_REFUSED: &str =
+    "trust anchor reference is empty, over 2048 bytes, or has a space or control character";
+
+/// Whether `value` is a well-formed `trust_anchor_ref`: the `0005` checks
+/// of `admin_credential.trust_anchor_ref`, 1 to [`MAX_TRUST_ANCHOR_REF`]
+/// bytes, and none of the characters that `(trust_anchor_ref COLLATE "C")
+/// !~ '[[:space:][:cntrl:]]'` refuses. Under the `C` collation PostgreSQL's
+/// `[:space:]` is the ASCII space and U+0009 to U+000D, and `[:cntrl:]` is
+/// U+0000 to U+001F and U+007F to U+009F (the C1 controls included, U+0085
+/// say): together, the space and Unicode's `Cc` category, which is
+/// [`char::is_control`]. Other Unicode spaces (U+00A0, U+2028, U+3000) pass
+/// the database's check and this one.
+///
+/// The value names the configured trust anchor of the operator's mTLS
+/// chain; only its format is checked, and nothing resolves it (lead ruling
+/// R1, S5). The one check of every enrollment: the registry-private
+/// `create_admin_credential`, [`bootstrap_instance`](super::bootstrap_instance), a restoration plan
+/// ([`issue_recovery_challenge`](super::issue_recovery_challenge) and
+/// [`restore_operator`](super::restore_operator)) and the deployment-local
+/// transport, which refuses the request with it before calling the
+/// registry.
+pub fn is_valid_trust_anchor_ref(value: &str) -> bool {
+    (1..=MAX_TRUST_ANCHOR_REF).contains(&value.len())
+        && !value.chars().any(|c| c == ' ' || c.is_control())
+}
+
+/// [`is_valid_trust_anchor_ref`] as the registry's encode error, before any
+/// statement.
+pub(super) fn check_trust_anchor_ref(value: &str) -> Result<(), RegistryError> {
+    if is_valid_trust_anchor_ref(value) {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Encode(TRUST_ANCHOR_REF_REFUSED.into()).into())
+    }
+}
+
+/// The canonical public identity of the DER `SubjectPublicKeyInfo`
+/// `public_key_der` ([`canonical_public_identity`]); a key it refuses is
+/// [`RegistryError::Other`] wrapping the [`IdentityError`] as an encode
+/// error, which names no input byte.
+pub(super) fn derive_public_identity(public_key_der: &[u8]) -> Result<String, RegistryError> {
+    canonical_public_identity(public_key_der)
+        .map_err(|err: IdentityError| sqlx::Error::Encode(Box::new(err)).into())
+}
 
 /// The actor ID of the deployment operator, who runs bootstrap (design
 /// section 7.2; T13.4). Not an operator identity; reserved, so no
@@ -402,9 +495,53 @@ impl FromRow<'_, PgRow> for AdminCredential {
     }
 }
 
-/// The input of the registry-private `create_admin_credential` (tests
-/// reach it through the `test-support` feature). The credential starts
-/// unrevoked.
+/// A credential as [`list_admin_credentials`] lists it: its IDs, status and
+/// revocation time, without the `public_identity` and `trust_anchor_ref`
+/// that [`get_admin_credential`] returns (lead ruling R10, S5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminCredentialSummary {
+    pub id: String,
+    pub admin_id: String,
+    /// `disabled` once revoked.
+    pub status: Status,
+    pub revoked_at: Option<SystemTime>,
+}
+
+impl FromRow<'_, PgRow> for AdminCredentialSummary {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::new("admin_credential");
+        Ok(Self {
+            id: row.try_get("id")?,
+            admin_id: row.try_get("admin_id")?,
+            status: text(row, "status")?,
+            revoked_at: timestamp(row, ORIGIN, "revoked_at")?,
+        })
+    }
+}
+
+/// The input of the registry-private `create_admin_credential`: the
+/// operator's mTLS key as its DER `SubjectPublicKeyInfo`, from which the
+/// writer derives `public_identity` (see the module documentation, "The
+/// credential's identity and trust anchor"). Tests reach the writer through
+/// the `test-support` feature (`test_support::create_admin_credential_from_key`).
+/// The credential starts unrevoked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAdminCredentialKey {
+    pub id: String,
+    pub admin_id: String,
+    /// The DER `SubjectPublicKeyInfo` of the operator's mTLS key: a valid
+    /// Ed25519 or ECDSA P-256 key in its one accepted form
+    /// ([`canonical_public_identity`]).
+    pub public_key_der: Vec<u8>,
+    /// Checked with [`is_valid_trust_anchor_ref`].
+    pub trust_anchor_ref: String,
+    pub status: Status,
+}
+
+/// The input of the registry-private `insert_admin_credential`, the floor
+/// that stores `public_identity` as given (tests reach it through the
+/// `test-support` feature, as `test_support::create_admin_credential`). The
+/// credential starts unrevoked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAdminCredential {
     pub id: String,
@@ -518,11 +655,34 @@ macro_rules! credential_columns {
     };
 }
 
+/// The columns of an [`AdminCredentialSummary`]: no `public_identity` and
+/// no `trust_anchor_ref`.
+macro_rules! credential_summary_columns {
+    () => {
+        concat!("id, admin_id, status, ", micros!("revoked_at"))
+    };
+}
+
 macro_rules! binding_columns {
     () => {
         "id, admin_id, role, tenant_id, status, revision"
     };
 }
+
+/// [`list_admin_identities`]: `$1` is the cursor and `$2` the limit.
+const LIST_IDENTITIES: &str = list_page!("admin_identity", identity_columns!());
+
+/// [`list_admin_credentials`]: `$1` is the operator, `$2` the cursor and
+/// `$3` the limit.
+const LIST_CREDENTIALS: &str = concat!(
+    "SELECT ",
+    credential_summary_columns!(),
+    " FROM admin_credential WHERE admin_id = $1 \
+     AND ($2::text IS NULL OR id > $2 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $3"
+);
+
+/// [`list_admin_role_bindings`]: `$1` is the cursor and `$2` the limit.
+const LIST_BINDINGS: &str = list_page!("admin_role_binding", binding_columns!());
 
 /// An authorization statement that finds the credential by `$credential`.
 /// `$2` is the role and `$3` the tenant, `NULL` for the instance scope. The
@@ -659,6 +819,19 @@ pub async fn get_admin_identity<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Lists operator identities by ID, one [`Page`] (see the module
+/// documentation, "Lists").
+pub async fn list_admin_identities<'e>(
+    executor: impl PgExecutor<'e>,
+    page: Page<'_>,
+) -> Result<Vec<AdminIdentity>, RegistryError> {
+    Ok(sqlx::query_as(LIST_IDENTITIES)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()))
+        .fetch_all(executor)
+        .await?)
+}
+
 /// Disables an operator identity. Disabling a disabled identity changes
 /// nothing and returns it. There is no function that enables it again (see
 /// the module documentation, "One-way state").
@@ -676,13 +849,41 @@ pub async fn disable_admin_identity<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
-/// Registers a credential of an existing operator, unrevoked. A
-/// `public_identity` already registered, revoked or not, is
-/// [`RegistryError::AlreadyExists`] with
-/// `admin_credential_public_identity_key`. Locks the `recovery_state` row
-/// `FOR SHARE` before it inserts (see the module documentation, "Writes and
-/// a restoration").
+/// Registers a credential of an existing operator, unrevoked, for the key
+/// whose DER `SubjectPublicKeyInfo` is `new.public_key_der`: derives its
+/// `public_identity` with [`canonical_public_identity`] and checks
+/// `trust_anchor_ref` with [`is_valid_trust_anchor_ref`], both before any
+/// statement (a refusal is [`RegistryError::Other`] wrapping an encode
+/// error; see the module documentation, "The credential's identity and
+/// trust anchor"), then inserts as [`insert_admin_credential`] does.
 pub(super) async fn create_admin_credential<'e>(
+    executor: impl PgExecutor<'e>,
+    new: &NewAdminCredentialKey,
+) -> Result<AdminCredential, RegistryError> {
+    let public_identity = derive_public_identity(&new.public_key_der)?;
+    check_trust_anchor_ref(&new.trust_anchor_ref)?;
+    insert_admin_credential(
+        executor,
+        &NewAdminCredential {
+            id: new.id.clone(),
+            admin_id: new.admin_id.clone(),
+            public_identity,
+            trust_anchor_ref: new.trust_anchor_ref.clone(),
+            status: new.status,
+        },
+    )
+    .await
+}
+
+/// Registers a credential of an existing operator, unrevoked, with
+/// `new.public_identity` as given: the floor of [`create_admin_credential`],
+/// and the writer of a restoration's replacement, whose identity the signed
+/// plan holds. Only the database checks the values. A `public_identity`
+/// already registered, revoked or not, is [`RegistryError::AlreadyExists`]
+/// with `admin_credential_public_identity_key`. Locks the `recovery_state`
+/// row `FOR SHARE` before it inserts (see the module documentation, "Writes
+/// and a restoration").
+pub(super) async fn insert_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminCredential,
 ) -> Result<AdminCredential, RegistryError> {
@@ -717,6 +918,23 @@ pub async fn get_admin_credential<'e>(
     .fetch_optional(executor)
     .await?
     .ok_or(RegistryError::NotFound)
+}
+
+/// Lists the credentials of the operator `admin_id` by ID, one [`Page`],
+/// revoked ones included, as [`AdminCredentialSummary`] rows: no
+/// `public_identity` and no `trust_anchor_ref` (see the module
+/// documentation, "Lists"). An unknown operator has an empty list.
+pub async fn list_admin_credentials<'e>(
+    executor: impl PgExecutor<'e>,
+    admin_id: &str,
+    page: Page<'_>,
+) -> Result<Vec<AdminCredentialSummary>, RegistryError> {
+    Ok(sqlx::query_as(LIST_CREDENTIALS)
+        .bind(admin_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()))
+        .fetch_all(executor)
+        .await?)
 }
 
 /// Revokes a credential at `now`: sets `revoked_at` and `status =
@@ -787,6 +1005,20 @@ pub async fn get_admin_role_binding<'e>(
     .fetch_optional(executor)
     .await?
     .ok_or(RegistryError::NotFound)
+}
+
+/// Lists the role bindings of every operator by ID, one [`Page`],
+/// disabled ones included: each one's operator, role, scope, status and
+/// revision (see the module documentation, "Lists").
+pub async fn list_admin_role_bindings<'e>(
+    executor: impl PgExecutor<'e>,
+    page: Page<'_>,
+) -> Result<Vec<AdminRoleBinding>, RegistryError> {
+    Ok(sqlx::query_as(LIST_BINDINGS)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()))
+        .fetch_all(executor)
+        .await?)
 }
 
 /// Replaces the status of the role binding `id` at `expected_revision` and
@@ -973,6 +1205,98 @@ mod tests {
         ] {
             assert!(other.parse::<AdminRole>().is_err(), "{other}");
         }
+    }
+
+    /// The `0005` format of a trust anchor reference: bounded, no space and
+    /// no `Cc` control, other Unicode spaces allowed; a refusal is the fixed
+    /// encode error.
+    #[test]
+    fn a_trust_anchor_ref_is_bounded_and_has_no_space_or_control() {
+        for good in [
+            "a",
+            "deployment/operator-ca",
+            "caf\u{e9}",
+            "a\u{a0}b",
+            "a\u{2028}b",
+            "a\u{3000}b",
+            "a\u{1680}b",
+            &"k".repeat(2048),
+            &"\u{e9}".repeat(1024),
+        ] {
+            assert!(is_valid_trust_anchor_ref(good), "{good}");
+            assert!(check_trust_anchor_ref(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            " a",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\u{7f}",
+            "a\0",
+            "a\u{b}",
+            "a\u{1f}",
+            "a\u{80}",
+            "a\u{85}",
+            "a\u{9f}",
+            &"k".repeat(2049),
+            &"\u{e9}".repeat(1025),
+        ] {
+            assert!(!is_valid_trust_anchor_ref(bad), "{bad:?}");
+            match check_trust_anchor_ref(bad) {
+                Err(RegistryError::Other(sqlx::Error::Encode(err))) => {
+                    assert_eq!(err.to_string(), TRUST_ANCHOR_REF_REFUSED);
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+        assert_eq!(MAX_TRUST_ANCHOR_REF, 2048);
+    }
+
+    /// The identity is derived from exactly the bytes given, and a key the
+    /// derivation refuses is the encode error wrapping its
+    /// [`IdentityError`].
+    #[test]
+    fn the_public_identity_is_derived_from_the_der_key() {
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend([0x11; 32]);
+        assert_eq!(
+            derive_public_identity(&spki).unwrap(),
+            canonical_public_identity(&spki).unwrap()
+        );
+        for (bad, expected) in [
+            (&[][..], IdentityError::Empty),
+            (&spki[..spki.len() - 1], IdentityError::Truncated),
+            (&[0x04, 0x00][..], IdentityError::NotSpki),
+        ] {
+            match derive_public_identity(bad) {
+                Err(RegistryError::Other(sqlx::Error::Encode(err))) => {
+                    assert_eq!(err.downcast_ref::<IdentityError>(), Some(&expected));
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// The lists read no `public_identity` and no `trust_anchor_ref`, and
+    /// page by ID byte-wise after the cursor.
+    #[test]
+    fn the_lists_page_by_id_and_leave_the_key_out() {
+        for (sql, table) in [
+            (LIST_IDENTITIES, "admin_identity"),
+            (LIST_CREDENTIALS, "admin_credential"),
+            (LIST_BINDINGS, "admin_role_binding"),
+        ] {
+            assert!(sql.contains(&format!(" FROM {table} ")), "{sql}");
+            assert!(sql.contains("id > $"), "{sql}");
+            assert!(sql.contains("ORDER BY id COLLATE \"C\" LIMIT $"), "{sql}");
+            for absent in ["public_identity", "trust_anchor_ref", ";", "now()"] {
+                assert!(!sql.contains(absent), "{absent}: {sql}");
+            }
+        }
+        assert!(LIST_CREDENTIALS.contains("WHERE admin_id = $1 AND ($2::text IS NULL OR id > $2"));
     }
 
     #[test]

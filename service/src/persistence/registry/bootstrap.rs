@@ -28,7 +28,9 @@
 //!    `bootstrap_closed = true`, the recovery public key and
 //!    `recovery_key_epoch = 1` (the first epoch, `0005`), at revision 1.
 //! 3. Create the operator with [`create_admin_identity`],
-//!    [`create_admin_credential`] and [`create_admin_role_binding`], all
+//!    [`create_admin_credential`] (which derives the credential's
+//!    `public_identity` from the request's DER key) and
+//!    [`create_admin_role_binding`], all
 //!    enabled, the credential unrevoked and the binding `security_admin` of
 //!    the instance (no tenant). Each takes the `recovery_state` row of step
 //!    2 `FOR SHARE`, a row bootstrap's own transaction inserted, so it waits
@@ -172,8 +174,19 @@
 //!   provisional lead pick, 2026-11-24), so a key that could never verify
 //!   a restoration, or one that verifies a fixed signature over any
 //!   message, is not enrolled;
-//! - an empty `public_identity` or `trust_anchor_ref`, or one longer than
-//!   2048 bytes (the `0005` bounds);
+//! - a credential key that is not the DER `SubjectPublicKeyInfo` of a valid
+//!   Ed25519 or ECDSA P-256 key in its one accepted form: bootstrap derives
+//!   the credential's `public_identity` from it with
+//!   [`canonical_public_identity`](crate::identity::canonical_public_identity)
+//!   and never takes an identity string (identity-registry section 7.3),
+//!   and the error wraps that function's
+//!   [`IdentityError`](crate::identity::IdentityError), which names no input
+//!   byte;
+//! - a `trust_anchor_ref` that
+//!   [`is_valid_trust_anchor_ref`](super::is_valid_trust_anchor_ref)
+//!   refuses: empty, over 2048 bytes, or with a space or a control
+//!   character (the `0005` checks; the one format check of every
+//!   enrollment);
 //! - a `now` outside the `0007` range (`timestamp out of range`, as
 //!   everywhere in the registry), or inside it but outside the years `0000`
 //!   to `9999`, from `0000-01-01T00:00:00.000000Z` to
@@ -186,12 +199,19 @@
 //! transaction usable; the caller still rolls back on every `Err`.
 //!
 //! Bootstrap trusts its caller, the deployment-local bootstrap command
-//! (ADR-013 items 5 and 7): it does not canonicalize or check the mTLS
-//! public key behind `public_identity`, which it takes as given today (the
-//! service is to derive it with `crate::identity::canonical_public_identity`
-//! from the DER key the operator tooling supplies, T13.1), nor resolve
-//! `trust_anchor_ref`. Other bad input fails at a
-//! statement as in [`create_admin_credential`] and its neighbours.
+//! (ADR-013 items 5 and 7), for the rest: it does not resolve
+//! `trust_anchor_ref`, which names the configured trust anchor of the mTLS
+//! chain (lead ruling R1, S5), and it checks no proof of possession of the
+//! credential key. Other bad input fails at a statement as in
+//! [`create_admin_credential`] and its neighbours.
+//!
+//! [`bootstrap_instance`] takes an [`InstanceBootstrap`], whose credential
+//! is the DER key. It is generic over the sealed [`BootstrapInput`] only so
+//! that the tests of the workspace, built with the `test-support` feature,
+//! can also pass the test-only `BootstrapRequest`, whose `public_identity`
+//! is an identity string stored as given after a 1-to-2048-byte bound
+//! check, as before S5; a normal build has neither that type nor any other
+//! input but [`InstanceBootstrap`].
 //!
 //! # Errors and rollback
 //!
@@ -226,21 +246,26 @@ use std::{fmt, time::SystemTime};
 use sqlx::{Connection, Postgres, Row, Transaction};
 
 use super::{
-    AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, NewAdminCredential,
+    AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, NewAdminCredentialKey,
     NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, RegistryError, Status,
     append_audit_event, create_admin_credential, create_admin_identity, create_admin_role_binding,
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
     is_reserved_actor_id,
     model::since_epoch,
+    operator::{check_trust_anchor_ref, derive_public_identity},
     recovery::recovery_key,
 };
+#[cfg(feature = "test-support")]
+use super::{NewAdminCredential, insert_admin_credential};
 
 /// The length of a raw Ed25519 public key, the only recovery key bootstrap
 /// accepts (identity-registry section 5.2, provisional lead pick,
 /// 2026-11-21).
 pub const RECOVERY_PUBLIC_KEY_LENGTH: usize = 32;
 
-/// The longest `public_identity` and `trust_anchor_ref`, in bytes (`0005`).
+/// The longest `public_identity` of the test-only `BootstrapRequest`, in
+/// bytes (`0005`).
+#[cfg(feature = "test-support")]
 const MAX_EXACT_STRING: usize = 2048;
 
 /// The epoch of the first recovery key (`0005`, inferred there).
@@ -278,9 +303,11 @@ const INSERT_RECOVERY_STATE: &str = "INSERT INTO recovery_state \
      VALUES ($1, true, $2, $3) RETURNING recovery_key_epoch, revision";
 
 /// The input of [`bootstrap_instance`]. Every value is the caller's: IDs
-/// (T10.2 generates them), the key and the time.
+/// (T10.2 generates them), the keys and the time; the credential's
+/// `public_identity` is not among them, since bootstrap derives it from the
+/// DER key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BootstrapRequest<'a> {
+pub struct InstanceBootstrap<'a> {
     /// A UUIDv7 in lowercase hyphenated form (IR-057). With a policy row
     /// already present, it must equal the stored one.
     pub instance_id: &'a str,
@@ -288,10 +315,15 @@ pub struct BootstrapRequest<'a> {
     /// ([`is_reserved_actor_id`](super::is_reserved_actor_id)).
     pub admin_id: &'a str,
     pub credential_id: &'a str,
-    /// The canonical public-key identity of the operator's mTLS credential,
-    /// 1 to 2048 bytes, as the caller computed it.
-    pub public_identity: &'a str,
-    /// 1 to 2048 bytes.
+    /// The DER `SubjectPublicKeyInfo` of the operator's mTLS key, a valid
+    /// Ed25519 or ECDSA P-256 key in its one accepted form; the
+    /// credential's `public_identity` is derived from it
+    /// ([`canonical_public_identity`](crate::identity::canonical_public_identity)).
+    pub credential_public_key_der: &'a [u8],
+    /// The name of the configured trust anchor of the operator's mTLS
+    /// chain, in the format
+    /// [`is_valid_trust_anchor_ref`](super::is_valid_trust_anchor_ref)
+    /// accepts.
     pub trust_anchor_ref: &'a str,
     pub binding_id: &'a str,
     /// The raw Ed25519 public key of the offline recovery key holder,
@@ -301,6 +333,111 @@ pub struct BootstrapRequest<'a> {
     pub audit_event_id: &'a str,
     /// The time of the operator's `created_at` and of the audit event.
     pub now: SystemTime,
+}
+
+/// Test only (the `test-support` feature): an input of
+/// [`bootstrap_instance`] whose `public_identity` is an identity string,
+/// stored as given after a 1-to-2048-byte bound check, so that the
+/// workspace's tests can enroll operators under any identity string. Every
+/// other value is checked as for [`InstanceBootstrap`]. A normal build has
+/// no such type, so its only bootstrap input is the DER key.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootstrapRequest<'a> {
+    /// As [`InstanceBootstrap::instance_id`].
+    pub instance_id: &'a str,
+    /// As [`InstanceBootstrap::admin_id`].
+    pub admin_id: &'a str,
+    pub credential_id: &'a str,
+    /// The identity string stored as the credential's `public_identity`, 1
+    /// to 2048 bytes, not derived.
+    pub public_identity: &'a str,
+    /// As [`InstanceBootstrap::trust_anchor_ref`].
+    pub trust_anchor_ref: &'a str,
+    pub binding_id: &'a str,
+    /// As [`InstanceBootstrap::recovery_public_key`].
+    pub recovery_public_key: &'a [u8],
+    pub audit_event_id: &'a str,
+    /// The time of the operator's `created_at` and of the audit event.
+    pub now: SystemTime,
+}
+
+/// What [`bootstrap_instance`] takes: an [`InstanceBootstrap`], and, in a
+/// build with the `test-support` feature, the test-only
+/// `BootstrapRequest`. Sealed: no other crate can implement it.
+pub trait BootstrapInput: sealed::Sealed {
+    /// The request's values, for [`bootstrap_instance`] only.
+    #[doc(hidden)]
+    fn bootstrap_fields(&self) -> sealed::Fields<'_>;
+}
+
+/// The seal of [`BootstrapInput`] and the values it gives.
+mod sealed {
+    use std::time::SystemTime;
+
+    pub trait Sealed {}
+
+    /// The values of a bootstrap input, its credential as given.
+    pub struct Fields<'a> {
+        pub(super) instance_id: &'a str,
+        pub(super) admin_id: &'a str,
+        pub(super) credential_id: &'a str,
+        pub(super) credential: super::Credential<'a>,
+        pub(super) trust_anchor_ref: &'a str,
+        pub(super) binding_id: &'a str,
+        pub(super) recovery_public_key: &'a [u8],
+        pub(super) audit_event_id: &'a str,
+        pub(super) now: SystemTime,
+    }
+}
+
+/// The operator credential of a bootstrap input.
+#[derive(Clone, Copy)]
+enum Credential<'a> {
+    /// The DER key of an [`InstanceBootstrap`], from which the identity is
+    /// derived.
+    Key(&'a [u8]),
+    /// The identity string of the test-only `BootstrapRequest`.
+    #[cfg(feature = "test-support")]
+    Identity(&'a str),
+}
+
+impl sealed::Sealed for InstanceBootstrap<'_> {}
+
+impl BootstrapInput for InstanceBootstrap<'_> {
+    fn bootstrap_fields(&self) -> sealed::Fields<'_> {
+        sealed::Fields {
+            instance_id: self.instance_id,
+            admin_id: self.admin_id,
+            credential_id: self.credential_id,
+            credential: Credential::Key(self.credential_public_key_der),
+            trust_anchor_ref: self.trust_anchor_ref,
+            binding_id: self.binding_id,
+            recovery_public_key: self.recovery_public_key,
+            audit_event_id: self.audit_event_id,
+            now: self.now,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl sealed::Sealed for BootstrapRequest<'_> {}
+
+#[cfg(feature = "test-support")]
+impl BootstrapInput for BootstrapRequest<'_> {
+    fn bootstrap_fields(&self) -> sealed::Fields<'_> {
+        sealed::Fields {
+            instance_id: self.instance_id,
+            admin_id: self.admin_id,
+            credential_id: self.credential_id,
+            credential: Credential::Identity(self.public_identity),
+            trust_anchor_ref: self.trust_anchor_ref,
+            binding_id: self.binding_id,
+            recovery_public_key: self.recovery_public_key,
+            audit_event_id: self.audit_event_id,
+            now: self.now,
+        }
+    }
 }
 
 /// What [`bootstrap_instance`] wrote.
@@ -472,13 +609,12 @@ fn instance_id_from(
     Ok(id)
 }
 
-/// Whether `value` is 1 to 2048 bytes.
-fn bounded(value: &str) -> bool {
-    (1..=MAX_EXACT_STRING).contains(&value.len())
-}
-
-/// The checks that run before any statement (see the module docs).
-fn validate(request: &BootstrapRequest<'_>) -> Result<(), BootstrapError> {
+/// The checks that run before any statement (see the module docs), in this
+/// order: the reserved `admin_id`, the `instance_id`, the recovery key, the
+/// credential (its identity derived from the DER key, or, for the test-only
+/// `BootstrapRequest`, the string's bounds), the `trust_anchor_ref` and the
+/// time.
+fn validate(request: &sealed::Fields<'_>) -> Result<(), BootstrapError> {
     if is_reserved_actor_id(request.admin_id) {
         return Err(RegistryError::ReservedActorId.into());
     }
@@ -488,14 +624,18 @@ fn validate(request: &BootstrapRequest<'_>) -> Result<(), BootstrapError> {
         ));
     }
     recovery_key(request.recovery_public_key).map_err(encode_error)?;
-    if !bounded(request.public_identity) {
-        return Err(encode_error("public identity is empty or over 2048 bytes"));
+    match request.credential {
+        Credential::Key(der) => {
+            derive_public_identity(der)?;
+        }
+        #[cfg(feature = "test-support")]
+        Credential::Identity(public_identity) => {
+            if !(1..=MAX_EXACT_STRING).contains(&public_identity.len()) {
+                return Err(encode_error("public identity is empty or over 2048 bytes"));
+            }
+        }
     }
-    if !bounded(request.trust_anchor_ref) {
-        return Err(encode_error(
-            "trust anchor reference is empty or over 2048 bytes",
-        ));
-    }
+    check_trust_anchor_ref(request.trust_anchor_ref)?;
     // The audit writer's own bound, checked here so that a time it would
     // refuse fails before step 1 rather than after step 3.
     if !in_envelope_years(since_epoch(request.now)?.microseconds) {
@@ -526,7 +666,7 @@ async fn lock_open_policy(
 /// adopts or inserts.
 async fn claim_policy(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &BootstrapRequest<'_>,
+    request: &sealed::Fields<'_>,
 ) -> Result<String, BootstrapError> {
     let stored = match lock_open_policy(transaction).await? {
         Some(stored) => stored,
@@ -554,16 +694,19 @@ async fn claim_policy(
 }
 
 /// Bootstraps the instance in `transaction` (see the module docs for the
-/// steps, the adopt rule and the errors). Never commits or rolls back the
-/// caller's transaction, only its own savepoint: the caller commits on
-/// `Ok` and rolls back on `Err`.
-pub async fn bootstrap_instance(
+/// steps, the adopt rule and the errors). `request` is an
+/// [`InstanceBootstrap`]: the credential's `public_identity` is derived
+/// from its DER key, never taken from the caller. Never commits or rolls
+/// back the caller's transaction, only its own savepoint: the caller
+/// commits on `Ok` and rolls back on `Err`.
+pub async fn bootstrap_instance<R: BootstrapInput>(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &BootstrapRequest<'_>,
+    request: &R,
 ) -> Result<BootstrapOutcome, BootstrapError> {
-    validate(request)?;
+    let request = request.bootstrap_fields();
+    validate(&request)?;
     let mut savepoint = transaction.begin().await?;
-    match bootstrap_steps(&mut savepoint, request).await {
+    match bootstrap_steps(&mut savepoint, &request).await {
         Ok(outcome) => {
             savepoint.commit().await?;
             Ok(outcome)
@@ -580,7 +723,7 @@ pub async fn bootstrap_instance(
 /// Steps 1 to 4, in the savepoint of [`bootstrap_instance`].
 async fn bootstrap_steps(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &BootstrapRequest<'_>,
+    request: &sealed::Fields<'_>,
 ) -> Result<BootstrapOutcome, BootstrapError> {
     // Step 1: lock, adopt or insert the policy row, after checking closure.
     let instance_id = claim_policy(transaction, request).await?;
@@ -606,17 +749,35 @@ async fn bootstrap_steps(
         },
     )
     .await?;
-    let credential = create_admin_credential(
-        &mut **transaction,
-        &NewAdminCredential {
-            id: request.credential_id.into(),
-            admin_id: identity.id.clone(),
-            public_identity: request.public_identity.into(),
-            trust_anchor_ref: request.trust_anchor_ref.into(),
-            status: Status::Enabled,
-        },
-    )
-    .await?;
+    let credential = match request.credential {
+        Credential::Key(der) => {
+            create_admin_credential(
+                &mut **transaction,
+                &NewAdminCredentialKey {
+                    id: request.credential_id.into(),
+                    admin_id: identity.id.clone(),
+                    public_key_der: der.to_vec(),
+                    trust_anchor_ref: request.trust_anchor_ref.into(),
+                    status: Status::Enabled,
+                },
+            )
+            .await?
+        }
+        #[cfg(feature = "test-support")]
+        Credential::Identity(public_identity) => {
+            insert_admin_credential(
+                &mut **transaction,
+                &NewAdminCredential {
+                    id: request.credential_id.into(),
+                    admin_id: identity.id.clone(),
+                    public_identity: public_identity.into(),
+                    trust_anchor_ref: request.trust_anchor_ref.into(),
+                    status: Status::Enabled,
+                },
+            )
+            .await?
+        }
+    };
     let binding = create_admin_role_binding(
         &mut **transaction,
         &NewAdminRoleBinding {
@@ -668,19 +829,37 @@ mod tests {
     const INSTANCE: &str = "01936f4e-8a2b-7c3d-9e4f-0123456789ab";
     /// A canonically encoded point of large order.
     const KEY: [u8; 32] = [0x11; 32];
+    /// The DER `SubjectPublicKeyInfo` of the Ed25519 key [`KEY`].
+    const SPKI: [u8; 44] = {
+        let mut spki = [0x11; 44];
+        let prefix = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let mut index = 0;
+        while index < prefix.len() {
+            spki[index] = prefix[index];
+            index += 1;
+        }
+        spki
+    };
 
-    fn request(instance_id: &str) -> BootstrapRequest<'_> {
-        BootstrapRequest {
+    fn request(instance_id: &str) -> InstanceBootstrap<'_> {
+        InstanceBootstrap {
             instance_id,
             admin_id: "adm_first",
             credential_id: "crd_first",
-            public_identity: "spki-sha256:first",
+            credential_public_key_der: &SPKI,
             trust_anchor_ref: "deployment/operator-ca",
             binding_id: "rb_first",
             recovery_public_key: &KEY,
             audit_event_id: "aud_bootstrap",
             now: UNIX_EPOCH + Duration::from_secs(1_790_000_000),
         }
+    }
+
+    /// The checks of [`super::validate`] on any bootstrap input.
+    fn validate(request: &impl BootstrapInput) -> Result<(), BootstrapError> {
+        super::validate(&request.bootstrap_fields())
     }
 
     #[track_caller]
@@ -887,36 +1066,119 @@ mod tests {
         }
     }
 
+    /// The credential key is a DER `SubjectPublicKeyInfo` the identity
+    /// derivation accepts; a refusal wraps its [`IdentityError`], after the
+    /// recovery key's check and before the trust anchor's.
     #[test]
-    fn public_identity_and_trust_anchor_are_bounded_only() {
+    fn the_credential_key_is_an_accepted_der_spki() {
+        use crate::identity::IdentityError;
+        let mut small_order = SPKI;
+        small_order[12..].copy_from_slice(&[0; 32]);
+        small_order[12] = 1;
+        let mut long_length = vec![0x30, 0x81, 0x2a];
+        long_length.extend_from_slice(&SPKI[2..]);
+        // The raw key in an OCTET STRING: DER, but not a SubjectPublicKeyInfo.
+        let mut octets = vec![0x04, 0x20];
+        octets.extend_from_slice(&SPKI[12..]);
+        for (key, expected) in [
+            (&[][..], IdentityError::Empty),
+            (&SPKI[..43], IdentityError::Truncated),
+            (&long_length[..], IdentityError::NotDer),
+            (&small_order[..], IdentityError::UnsupportedKey),
+            (&octets[..], IdentityError::NotSpki),
+        ] {
+            let mut bad = request(INSTANCE);
+            bad.credential_public_key_der = key;
+            match validate(&bad) {
+                Err(BootstrapError::Store(RegistryError::Other(sqlx::Error::Encode(err)))) => {
+                    assert_eq!(
+                        err.downcast_ref::<IdentityError>(),
+                        Some(&expected),
+                        "{key:?}"
+                    );
+                }
+                other => panic!("{key:?}: {other:?}"),
+            }
+            // The recovery key is checked first, the trust anchor after.
+            let mut both = bad;
+            both.recovery_public_key = &[];
+            assert_eq!(
+                encode(validate(&both)),
+                "recovery public key is not a 32-byte Ed25519 key"
+            );
+            both = bad;
+            both.trust_anchor_ref = "";
+            assert!(
+                matches!(
+                    validate(&both),
+                    Err(BootstrapError::Store(RegistryError::Other(sqlx::Error::Encode(ref err))))
+                        if err.downcast_ref::<IdentityError>() == Some(&expected)
+                ),
+                "{key:?}"
+            );
+        }
+    }
+
+    /// The trust anchor goes through the registry's one format check.
+    #[test]
+    fn the_trust_anchor_is_checked_with_the_shared_validator() {
         let long = "k".repeat(2049);
         let longest = "k".repeat(2048);
-        for (public_identity, ok) in [("", false), (&long[..], false), (&longest[..], true)] {
-            let mut checked = request(INSTANCE);
-            checked.public_identity = public_identity;
-            match ok {
-                true => assert!(validate(&checked).is_ok()),
-                false => assert_eq!(
-                    encode(validate(&checked)),
-                    "public identity is empty or over 2048 bytes"
-                ),
-            }
+        for anchor in [
+            "",
+            &long[..],
+            "operator ca",
+            "operator\tca",
+            "ca\u{85}",
+            "ca\0",
+        ] {
+            let mut bad = request(INSTANCE);
+            bad.trust_anchor_ref = anchor;
+            assert!(!super::super::is_valid_trust_anchor_ref(anchor));
+            assert_eq!(
+                encode(validate(&bad)),
+                super::super::operator::TRUST_ANCHOR_REF_REFUSED,
+                "{anchor:?}"
+            );
         }
-        for (trust_anchor_ref, ok) in [("", false), (&long[..], false), (&longest[..], true)] {
-            let mut checked = request(INSTANCE);
-            checked.trust_anchor_ref = trust_anchor_ref;
-            match ok {
-                true => assert!(validate(&checked).is_ok()),
-                false => assert_eq!(
-                    encode(validate(&checked)),
-                    "trust anchor reference is empty or over 2048 bytes"
-                ),
-            }
+        for anchor in [&longest[..], "a", "ca\u{a0}\u{2028}"] {
+            let mut good = request(INSTANCE);
+            good.trust_anchor_ref = anchor;
+            assert!(validate(&good).is_ok(), "{anchor:?}");
         }
-        // No canonicalization: whitespace and any form pass here.
-        let mut loose = request(INSTANCE);
-        loose.public_identity = " Not Canonical ";
-        assert!(validate(&loose).is_ok());
+    }
+
+    /// The test-only input keeps its identity string as given, bounded
+    /// only, and its other values are checked as the production input's.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_test_only_request_takes_a_bounded_identity_string() {
+        let given = |public_identity, trust_anchor_ref| BootstrapRequest {
+            instance_id: INSTANCE,
+            admin_id: "adm_first",
+            credential_id: "crd_first",
+            public_identity,
+            trust_anchor_ref,
+            binding_id: "rb_first",
+            recovery_public_key: &KEY,
+            audit_event_id: "aud_bootstrap",
+            now: UNIX_EPOCH + Duration::from_secs(1_790_000_000),
+        };
+        let long = "k".repeat(2049);
+        let longest = "k".repeat(2048);
+        for public_identity in [" Not Canonical ", "spki-sha256:first", &longest[..]] {
+            assert!(validate(&given(public_identity, "ca")).is_ok());
+        }
+        for public_identity in ["", &long[..]] {
+            assert_eq!(
+                encode(validate(&given(public_identity, "ca"))),
+                "public identity is empty or over 2048 bytes"
+            );
+        }
+        assert_eq!(
+            encode(validate(&given("spki-sha256:first", "operator ca"))),
+            super::super::operator::TRUST_ANCHOR_REF_REFUSED
+        );
     }
 
     #[test]
