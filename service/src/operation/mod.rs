@@ -244,6 +244,7 @@ use std::{
 pub use approval::{
     PreparedApproval, approve_operation, cancel_operation, prepare_approval, reject_operation,
 };
+pub(crate) use digest::microseconds_since_epoch;
 pub use digest::{
     DIGEST_PREFIX, DigestEnvelope, DigestLengthError, NotCanonical, RequestDigest, canonical_plan,
 };

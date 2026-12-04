@@ -10,13 +10,15 @@ use axum::{
     },
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
 use super::{AdminHttpError, AdminPeer, AdminState, error::from_operation_read};
 use crate::jwk::base64url;
 use crate::operation::{
-    ApprovalScope, OperationReadError, OperationRecord, list_operations, read_operation,
+    ApprovalScope, OperationReadError, OperationRecord, PendingOperation, canonical_plan,
+    list_operations, microseconds_since_epoch, read_operation,
 };
-use crate::persistence::registry::Page;
+use crate::persistence::registry::{Page, RegistryError, get_administrative_operation};
 
 /// The page size of a list that names no `limit` (inferred).
 pub const DEFAULT_PAGE_SIZE: u32 = 100;
@@ -55,6 +57,49 @@ impl From<OperationRecord> for OperationBody {
             outcome: record.outcome,
             revision: record.revision,
         }
+    }
+}
+
+impl OperationBody {
+    /// The `operation` of a write's 202 (public-api API-159): the pending
+    /// operation the write just inserted, read back in the write's own
+    /// transaction (`connection`), so its requester and its plan's canonical
+    /// text are the stored ones, as the operation reads return them. An
+    /// expiry an `i64` of microseconds cannot hold, or a plan with no
+    /// canonical text, is a server error (500), before the write commits.
+    pub(super) async fn pending(
+        connection: &mut PgConnection,
+        tenant_id: Option<&str>,
+        pending: &PendingOperation,
+    ) -> Result<Self, RegistryError> {
+        let kind = pending.kind.as_str();
+        let row =
+            get_administrative_operation(&mut *connection, tenant_id, &pending.id, &[kind], None)
+                .await?;
+        let expires_at = microseconds_since_epoch(pending.expires_at).ok_or_else(|| {
+            RegistryError::UnreadableTimestamp {
+                table: "administrative_operation",
+                column: "expires_at",
+                id: pending.id.clone(),
+            }
+        })?;
+        let plan = canonical_plan(&row.immutable_plan).map_err(|_| {
+            RegistryError::Other(sqlx::Error::Decode(
+                "the pending operation's plan has no canonical text".into(),
+            ))
+        })?;
+        Ok(Self {
+            id: row.id,
+            tenant_id: row.tenant_id,
+            actor_id: row.actor_id,
+            kind,
+            request_digest: base64url::encode(pending.request_digest.as_bytes()),
+            expected_revision: row.expected_revision,
+            expires_at,
+            plan,
+            outcome: row.outcome,
+            revision: row.revision,
+        })
     }
 }
 

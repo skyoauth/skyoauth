@@ -284,16 +284,43 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
             assert_eq!(identifier_count(code, word), 0, "{name} names `{word}`");
         }
     }
-    // The request side (the extractor, the handlers, the router) reads no
-    // header and no URI: only the response side writes headers
+    // The request side (the peer extractor, the handlers, the object
+    // bodies, the router) reads no header and no URI; the write extractor
+    // (`write.rs`) reads exactly the `Content-Type` header and whether the
+    // URI has a query, once each; only the response side writes headers
     // (`headers_mut`, in `error.rs` and the `no-store` layer).
-    for file in ["peer.rs", "operations.rs", "mod.rs"] {
+    for file in [
+        "peer.rs",
+        "operations.rs",
+        "approvals.rs",
+        "policy.rs",
+        "objects.rs",
+        "mod.rs",
+    ] {
         let code = read_stripped(&format!("admin_http/{file}"));
         let code = &code[..code.find("#[cfg(test)]").unwrap_or(code.len())];
         for word in ["headers", "uri", "Uri", "OriginalUri", "Host"] {
             assert_eq!(identifier_count(code, word), 0, "{file} names `{word}`");
         }
     }
+    let write = read_stripped("admin_http/write.rs");
+    let write = &write[..write.find("#[cfg(test)]").expect("write.rs has unit tests")];
+    for (word, count) in [
+        ("headers", 1),
+        ("uri", 1),
+        ("Uri", 0),
+        ("OriginalUri", 0),
+        ("Host", 0),
+    ] {
+        assert_eq!(
+            identifier_count(write, word),
+            count,
+            "write.rs names `{word}`"
+        );
+    }
+    let write = squeezed(write);
+    assert!(write.contains("parts.headers.get_all(header::CONTENT_TYPE)"));
+    assert!(write.contains("parts.uri.query().is_some()"));
 
     let peer = read_stripped("admin_http/peer.rs");
     // The unit tests at the end build peers through `from_peer_spki` only;
