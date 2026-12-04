@@ -457,8 +457,8 @@
 //! [`RegistryError::Guard`], checked on the stored row before the gate, so
 //! they write nothing whatever the mode. Not done here: the grant's binding
 //! and audience set changes (the registry has the writers; whether an
-//! audience addition is a "grant update" D3 gates or an "audience raise"
-//! of the open group is not ruled).
+//! audience addition is a "grant update" that D3 gates, ruled 2026-12-04:
+//! it is gated as a grant update, IR-052).
 //!
 //! A pending grant write would create an `administrative_operation`, so it
 //! must take its locks as steps 1 to 3 of "What 0005 adds" in the

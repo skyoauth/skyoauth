@@ -26,7 +26,8 @@
 //! `WHERE` holds both predicates, so a replica with another digest never
 //! takes the lease and cannot starve one that matches. A cursor advanced
 //! under another digest means the sink changed; the forwarder refuses and
-//! alerts (the handover is D6d, pending its ruling).
+//! alerts (the handover is D6d, ruled 2026-12-04, option (ii) of
+//! `docs/proposals/audit-sink-forwarder.md`, not built yet).
 //!
 //! # Confirmed delivery
 //!

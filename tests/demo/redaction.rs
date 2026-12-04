@@ -33,9 +33,13 @@
 //!   time, an HTTP date, a time of day with seconds, a Unix time
 //!   (`hasUnixTime`);
 //! - the joined forms of `validateTranscript` ([`check`]): each record,
-//!   each multi-line record with its line feeds removed and replaced by
-//!   spaces, each pair of adjacent records and each run of three or more
-//!   `output` and `note` records, joined directly and with spaces;
+//!   each multi-line record with its line feeds removed, replaced by spaces
+//!   and unindented ([`unindented`], the checker's `unindented`: each run of
+//!   spaces after a line feed removed, then the line feeds, so a value
+//!   printed over indented continuation lines is joined whole), each pair
+//!   of adjacent records and each run of three or more `output` and `note`
+//!   records, joined directly, with spaces, and each unindented then
+//!   directly;
 //! - the secret values (`secretVariants`, `pemVariants`, `valueForms`,
 //!   `printableName`, `SECRET_KEYS`, `MIN_SECRET_LENGTH`): each value as
 //!   given and JSON-escaped, a hex
@@ -696,6 +700,7 @@ pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<
         if record.text.contains('\n') {
             forms.push((record.text.replace('\n', ""), true));
             forms.push((record.text.replace('\n', " "), true));
+            forms.push((unindented(&record.text), true));
         }
         for (form, joined) in &forms {
             found.extend(secret_shapes(form, *joined).into_iter().map(str::to_owned));
@@ -727,8 +732,9 @@ pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<
             .map(|r| r.text.replace('\n', " "))
             .collect::<Vec<_>>()
             .join(" ");
+        let flush: String = group.iter().map(|r| unindented(&r.text)).collect();
         let mut found = BTreeSet::new();
-        for form in [&direct, &spaced] {
+        for form in [&direct, &spaced, &flush] {
             found.extend(secret_shapes(form, true).into_iter().map(str::to_owned));
             found.extend(
                 secrets
@@ -750,6 +756,24 @@ pub(super) fn check(records: &[Record], raw: &[&str], secrets: &Secrets) -> Vec<
         }
     }
     problems
+}
+
+/// `text` with each run of spaces that follows a line feed removed, then
+/// its line feeds removed (the checker's `unindented`): the lines of a value
+/// printed over indented continuation lines, joined whole. Spaces anywhere
+/// else, a record's own leading spaces included, are kept.
+fn unindented(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut after_line_feed = false;
+    for c in text.chars() {
+        if c == '\n' {
+            after_line_feed = true;
+        } else if !(after_line_feed && c == ' ') {
+            after_line_feed = false;
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The windows of [`check`] as index ranges: the pairs of adjacent
@@ -1391,7 +1415,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// FNV-1a (64-bit) digest of its source text: from its first line to its
 /// closing line (`}`, `];` or `);` at the start of a line), or that line
 /// alone when it ends in `;`, joined with line feeds.
-const PINNED: [(&str, u64); 41] = [
+const PINNED: [(&str, u64); 42] = [
     ("MIN_SECRET_LENGTH", 0xdb3b_3839_bf6d_f616),
     ("MULTILINE_TYPES", 0x872c_564d_3d8d_a1c1),
     ("SECRET_RULES", 0xaede_86de_bb35_f50b),
@@ -1417,8 +1441,9 @@ const PINNED: [(&str, u64); 41] = [
     ("pemVariants", 0x71aa_2089_c338_b9c6),
     ("SECRET_KEYS", 0xab51_2606_29e2_5909),
     ("recordWindows", 0x28e5_d72c_feb3_1811),
-    ("checkRecordForms", 0x38ce_c447_0ba1_aa5b),
-    ("checkGroups", 0x97fd_0b71_39cc_28fa),
+    ("unindented", 0x095c_9432_0763_e6bc),
+    ("checkRecordForms", 0x7bd4_5253_23df_3f38),
+    ("checkGroups", 0x38e4_ce01_d416_0f03),
     ("MAX_COLUMNS", 0xb56d_c781_4ea5_c2a1),
     ("MAX_CHAPTER_CHARS", 0x3917_28e7_4b6d_4e44),
     ("MAX_RECORD_BYTES", 0x5ebf_0905_9b69_8a12),
@@ -1643,6 +1668,190 @@ fn a_registered_value_is_refused_in_every_form() {
             "step 1: the value of a test seed",
             "steps 2 to 3: the value of a test seed across the records",
         ]
+    );
+}
+
+/// The forms [`check`] built before the unindented one: each text, with
+/// its line feeds removed and replaced by spaces, and, for several texts,
+/// those joined directly and with a space.
+#[cfg(test)]
+fn older_forms(texts: &[&str]) -> Vec<String> {
+    let mut forms: Vec<String> = texts
+        .iter()
+        .flat_map(|t| [(*t).to_owned(), t.replace('\n', ""), t.replace('\n', " ")])
+        .collect();
+    if texts.len() > 1 {
+        forms.push(texts.iter().map(|t| t.replace('\n', "")).collect());
+        forms.push(
+            texts
+                .iter()
+                .map(|t| t.replace('\n', " "))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    forms
+}
+
+/// The indentation of a continuation line, as the journeys print a reply.
+#[cfg(test)]
+const INDENT: &str = "          ";
+
+/// No secret shape in any of the [`older_forms`] of `texts`.
+#[cfg(test)]
+fn missed_before(texts: &[&str]) -> bool {
+    older_forms(texts)
+        .iter()
+        .all(|form| secret_shapes(form, true).is_empty())
+}
+
+/// `texts` as `output` records after a chapter (step 0), from step 1.
+#[cfg(test)]
+fn after_a_chapter(texts: &[&str]) -> Vec<Record> {
+    let mut records = vec![record(0, Kind::Chapter, "M1a-99: a test")];
+    for (step, text) in (1..).zip(texts) {
+        records.push(record(step, Kind::Output, text));
+    }
+    records
+}
+
+/// The unindented form (the checker's `unindented`): a signature printed
+/// over an indented continuation line, in hex or base64url, is refused in
+/// one record, where the older forms miss it (the indentation still splits
+/// the run there).
+#[test]
+fn an_indented_signature_is_refused_in_one_record() {
+    let sig = "0123456789abcdef".repeat(8);
+    let one = format!("signature: {}\n{INDENT}{}", &sig[..64], &sig[64..]);
+    assert!(missed_before(&[&one]));
+    assert_eq!(
+        check(&after_a_chapter(&[&one]), &[], &Secrets::new()),
+        [format!("step 1: {HEX_RUN}")]
+    );
+    let b64url = format!("{}{}", "Ab9_".repeat(21), "Zz");
+    let wrapped = format!("sig:\n{INDENT}{}\n{INDENT}{}", &b64url[..43], &b64url[43..]);
+    assert!(missed_before(&[&wrapped]));
+    assert_eq!(
+        check(&after_a_chapter(&[&wrapped]), &[], &Secrets::new()),
+        [format!("step 1: {BASE64URL_RUN}")]
+    );
+}
+
+/// The unindented form of a window: a signature split over two adjacent
+/// records, either of them holding the indented line, and over a run of
+/// three `output` and `note` records, is refused across the records; no
+/// record alone and no older form holds it.
+#[test]
+fn an_indented_signature_is_refused_across_records() {
+    let sig = "0123456789abcdef".repeat(8);
+    for (first, second) in [
+        (
+            format!("sig: {}", &sig[..48]),
+            format!("{}\n{INDENT}{}", &sig[48..80], &sig[80..]),
+        ),
+        (
+            format!("sig: {}\n{INDENT}{}", &sig[..40], &sig[40..80]),
+            sig[80..].to_owned(),
+        ),
+    ] {
+        assert!(missed_before(&[&first, &second]), "{first:?} {second:?}");
+        for alone in [&first, &second] {
+            assert!(check(&after_a_chapter(&[alone]), &[], &Secrets::new()).is_empty());
+        }
+        assert_eq!(
+            check(&after_a_chapter(&[&first, &second]), &[], &Secrets::new()),
+            [format!("steps 1 to 2: {HEX_RUN} across the records")]
+        );
+    }
+    let three = [
+        format!("sig: {}", &sig[..40]),
+        format!("{}\n{INDENT}{}", &sig[40..70], &sig[70..90]),
+        sig[90..].to_owned(),
+    ];
+    assert!(missed_before(&[&three[0], &three[1], &three[2]]));
+    let records = [
+        record(0, Kind::Command, "x"),
+        record(1, Kind::Output, &three[0]),
+        record(2, Kind::Note, &three[1]),
+        record(3, Kind::Output, &three[2]),
+    ];
+    assert_eq!(
+        check(&records, &[], &Secrets::new()),
+        [format!("steps 1 to 3: {HEX_RUN} across the records")]
+    );
+}
+
+/// The mirror has no allow marker (the emitter writes none): two 64-digit
+/// public keys on adjacent indented lines are refused as one signature,
+/// as the checker refuses them without `"allow":"hex-across-lines"`.
+#[test]
+fn two_keys_on_indented_lines_are_refused_without_a_marker() {
+    let keys = format!(
+        "public keys:\n{INDENT}{}\n{INDENT}{}",
+        "0123456789abcdef".repeat(4),
+        "fedcba9876543210".repeat(4)
+    );
+    assert!(missed_before(&[&keys]));
+    assert_eq!(
+        check(&after_a_chapter(&[&keys]), &[], &Secrets::new()),
+        [format!("step 1: {HEX_RUN}")]
+    );
+}
+
+/// Only the spaces after a line feed are removed: unrelated values that
+/// other spaces separate (on one line, after a label, or a record's own
+/// leading spaces) pass, and the timestamp rules still apply per line.
+#[test]
+fn unrelated_values_on_indented_lines_pass() {
+    let (a, b) = ("0123456789abcdef".repeat(3), "fedcba9876543210".repeat(3));
+    let b64url = format!("{}{}", "Ab9_".repeat(21), "Zz");
+    for texts in [
+        vec![format!("digests:\n{INDENT}{a} {b}")],
+        vec![format!("digests:\n{INDENT}{a}   {b}\n{INDENT}done")],
+        vec![format!("digests:\n{INDENT}first {a}\n{INDENT}second {b}")],
+        vec![format!("first: {a}"), format!("{INDENT}{b}")],
+        vec![
+            format!("first:\n{INDENT}{a}"),
+            format!("{INDENT}{b}\n{INDENT}end"),
+        ],
+        vec![format!("ids:\n{INDENT}{} {}", &b64url[..50], &b64url[36..])],
+        vec![format!("ends 10:15\n{INDENT}:00 later")],
+    ] {
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        assert_eq!(
+            check(&after_a_chapter(&texts), &[], &Secrets::new()),
+            Vec::<String>::new(),
+            "{texts:?}"
+        );
+    }
+}
+
+/// A registered value (a `--secret-file` or `--secret-env` value to the
+/// checker) wrapped over an indented line is refused, in one record and
+/// split over two.
+#[test]
+fn a_registered_value_over_an_indented_line_is_refused() {
+    let mut secrets = Secrets::new();
+    let seed = "0123456789abcdef0123456789abcdef";
+    secrets.add("a test seed", seed);
+    let wrapped = format!("seed: {}\n{INDENT}{}", &seed[..16], &seed[16..]);
+    assert!(older_forms(&[&wrapped]).iter().all(|f| !f.contains(seed)));
+    assert_eq!(
+        check(&after_a_chapter(&[&wrapped]), &[], &secrets),
+        ["step 1: the value of a test seed"]
+    );
+    let split = [
+        format!("seed: {}", &seed[..10]),
+        format!("{}\n{INDENT}{}", &seed[10..20], &seed[20..]),
+    ];
+    assert!(
+        older_forms(&[&split[0], &split[1]])
+            .iter()
+            .all(|f| !f.contains(seed))
+    );
+    assert_eq!(
+        check(&after_a_chapter(&[&split[0], &split[1]]), &[], &secrets),
+        ["steps 1 to 2: the value of a test seed across the records"]
     );
 }
 
@@ -1988,14 +2197,16 @@ fn rust_and_node_agree_on_the_shared_boundaries() {
                 .collect(),
             Ok(records) => {
                 let raw: Vec<&str> = bytes.lines().collect();
+                // A problem across records is on the line of the last
+                // record, where the Node checker reports it.
                 check(&records, &raw, &secrets)
                     .iter()
                     .map(|p| {
-                        let rest = p
-                            .strip_prefix("step ")
-                            .or_else(|| p.strip_prefix("steps "))
-                            .unwrap();
-                        let n: u64 = rest.split([' ', ':']).next().unwrap().parse().unwrap();
+                        let step = match p.strip_prefix("steps ") {
+                            Some(rest) => rest.split_once(" to ").unwrap().1,
+                            None => p.strip_prefix("step ").unwrap(),
+                        };
+                        let n: u64 = step.split(':').next().unwrap().parse().unwrap();
                         (n + 1, p.clone())
                     })
                     .collect()

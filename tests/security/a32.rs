@@ -289,8 +289,10 @@
 //!   `bootstrap_instance` or `restore_operator`, which is not a registry
 //!   test.
 //! - Adopting a policy row written before bootstrap and its
-//!   `InstanceIdMismatch`: no public API creates a policy row, so they stay
-//!   with the service tests (`service/tests/registry_bootstrap.rs`).
+//!   `InstanceIdMismatch`: they stay with the service tests
+//!   (`service/tests/registry_bootstrap.rs`). A policy row can be written
+//!   before bootstrap by the startup mirror (`mirror::sync`, public since
+//!   S8), which A48's tests use (layout §1.3).
 //!
 //! Not covered here either, because `service/tests/registry_bootstrap.rs`
 //! covers it: the stored columns of every row bootstrap writes; a

@@ -2693,7 +2693,7 @@ proposal's picks are listed there under "D6b as implemented".
   - to a lower value while `config_digest` stays the same (`IS NOT
     DISTINCT FROM`): the one decrease allowed is the reset that comes with a
     new sink configuration (the handover of "Changing the sink", D6d,
-    pending its ruling).
+    ruled 2026-12-04, option (ii); its cursor step is D6d's choice).
 
   An update that leaves `acked_sequence` as it is (a lease acquire,
   renewal or release) is not checked and reads no table (inferred). It
