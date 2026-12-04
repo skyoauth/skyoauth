@@ -245,7 +245,7 @@ pub(super) fn optional_json<T: DeserializeOwned>(
 /// (`4714-11-24 00:00:00+00 BC` in PostgreSQL's proleptic Gregorian
 /// output), in microseconds from the Unix epoch. One microsecond earlier
 /// fails inside the statement with `22008` (`datetime_field_overflow`).
-const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
+pub(crate) const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
 
 /// The latest time the registry writes, in microseconds from the Unix
 /// epoch: `i64::MAX - 1`, `294247-01-10 04:00:54.775806+00`. PostgreSQL's
@@ -254,7 +254,7 @@ const EARLIEST_MICROSECONDS: i64 = -210_866_803_200_000_000;
 /// not the bound. `i64::MAX` itself is excluded: PostgreSQL 16 computes
 /// `extract(epoch FROM ...)` of exactly that time through a rounding
 /// division, so it would read back as `9_223_372_036_854_775_800`.
-const LATEST_MICROSECONDS: i64 = i64::MAX - 1;
+pub(crate) const LATEST_MICROSECONDS: i64 = i64::MAX - 1;
 
 /// `time` truncated toward the past to a whole microsecond, the time the
 /// registry stores for it (inferred). [`since_epoch`] floors through it, and

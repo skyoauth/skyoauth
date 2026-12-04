@@ -1091,11 +1091,22 @@ async fn every_write_route_needs_a_usable_credential() {
     for (method, route) in ADMIN_WRITE_ROUTES {
         let uri = route
             .replace("{tenant}", "ten_a")
-            .replace("{operation}", "op_1");
+            .replace("{operation}", "op_1")
+            .replace("{keyset}", "ks_1")
+            .replace("{version}", "tkv_1");
         let body = if route.ends_with("/approve") {
             echo(&pending)
         } else if route.ends_with("/cancel") || route.ends_with("/reject") {
             "{}".to_owned()
+        } else if route.ends_with("/versions") {
+            json!({
+                "public_jwks": {"keys": [{"kty": "EC", "kid": "k1", "crv": "P-256", "x": A_X, "y": A_Y}]},
+                "effective_at": micros(0), "expires_at": null, "status": "enabled",
+                "provenance": {}, "acknowledge_widening": true,
+            })
+            .to_string()
+        } else if route.ends_with("/versions/{version}") {
+            r#"{"status":"disabled","expected_revision":1}"#.to_owned()
         } else {
             r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
         };

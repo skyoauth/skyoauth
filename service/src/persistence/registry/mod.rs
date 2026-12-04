@@ -531,7 +531,6 @@ pub(crate) use recovery::recovery_key;
 // Crate-private: `crate::admin::egress` calls them from its audited,
 // authorized writes; tests reach them through `test_support`.
 pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry};
-pub(crate) use model::floor_to_microsecond;
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,
     AudienceTenantAssignmentChanges, BindingProfile, EgressAllowlistEntry, EgressPurpose,
@@ -545,6 +544,7 @@ pub use model::{
     ServiceIdentityChanges, Status, Tenant, TenantPatch, TrustKeyset, TrustKeysetChanges,
     TrustKeysetVersion, TrustSource, TrustSourceChanges, TrustSourceKind, UnknownValue,
 };
+pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
 pub use operation::{
     AdministrativeOperation, ApprovalAuthority, NewAdministrativeOperation, RolesHeld,
     authorize_approval_locked, authorize_roles_locked, lock_administrative_operation,
