@@ -174,7 +174,7 @@ const appended = (r) => {
 // holds `##[` anywhere (TryParse, the old syntax).
 const commands = (stdout) => stdout.split(/\r\n|\r|\n/).filter((l) => l.trimStart().startsWith('::') || l.includes('##['));
 const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const HEADING = '### Root-only tests: `local_transport`, operator `local_path` and `cli::sign::seed_file_protection_on_unix`, `harness::socket_path_fixture`';
+const HEADING = '### Root-only tests: `local_transport`, operator `local_path` and `cli::sign::seed_file_protection_on_unix`, `harness::socket_path_fixture`, `serve_local_socket`\'s wrong-owner test';
 const SIGN_TEST = 'skyoauth-operator::operator cli::sign::seed_file_protection_on_unix';
 const LT = inSelection(selectionIndex('skyoauth-service::local_transport', ''));
 const OP = inSelection(selectionIndex('skyoauth-operator::operator', 'local_path::'));
@@ -1371,7 +1371,7 @@ describe('summarize', () => {
         `- nextest: ${SUMMARY} (the listing selects ${N} tests and leaves out 3 of the same binaries)\n` +
         COUNTS +
         '- User namespaces for the runner user (not root; `unshare --user --map-root-user --mount true`): allowed (exit 0)\n' +
-        '- Every selected test ran as root and passed, and none printed a notice: each root-only check of the `local_transport` integration target, of operator `local_path` and `cli::sign::seed_file_protection_on_unix` and of `harness::socket_path_fixture` ran.\n',
+        '- Every selected test ran as root and passed, and none printed a notice: each root-only check of the `local_transport` integration target, of operator `local_path` and `cli::sign::seed_file_protection_on_unix`, of `harness::socket_path_fixture` and of `serve_local_socket`\'s wrong-owner test ran.\n',
     );
   });
 
@@ -1830,11 +1830,11 @@ describe('summarize', () => {
       const selected = [...SELECTED, t];
       const r = summarize(`${START}${passLines(selected)}     Summary [   1.000s] ${N + 1} tests run: ${N + 1} passed, 3 skipped\n`, '0', '0', listing(selected));
       assert.equal(r.status, 1, t);
-      assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the four selections: 1 (${t})`]);
+      assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the five selections: 1 (${t})`]);
     }
     const many = Array.from({ length: 7 }, (_, i) => `skyoauth-scenarios::pg a0${i}_x`);
     const r = summarize(`${START}${passLines([...SELECTED, ...many])}     Summary [   1.000s] ${N + many.length} tests run: ${N + many.length} passed, 3 skipped\n`, '0', '0', listing([...SELECTED, ...many]));
-    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the four selections: 7 (${many.slice(0, 5).join(', ')}, ...)`]);
+    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the five selections: 7 (${many.slice(0, 5).join(', ')}, ...)`]);
   });
 
   // A profile or filterset change that leaves out a test of a selection:
@@ -2068,12 +2068,12 @@ describe('summarize', () => {
         .replace(`REQUIRED='${SIGN_TEST}\n`, "REQUIRED='"),
     );
     assert.equal(r.status, 1, r.stdout);
-    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the four selections: 1 (${SIGN_TEST})`]);
+    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the five selections: 1 (${SIGN_TEST})`]);
     // Out of SELECTIONS only: its MIN_TESTS entry has no selection, and
     // REQUIRED still names it.
     const only = withScript((t) => t.replace(`\n${SIGN_TEST}\n`, '\n'));
     assert.equal(only.status, 1, only.stdout);
-    assert.deepEqual(errors(only), [`::error::the filterset selects tests outside the four selections: 1 (${SIGN_TEST})`]);
+    assert.deepEqual(errors(only), [`::error::the filterset selects tests outside the five selections: 1 (${SIGN_TEST})`]);
   });
 
   test('the not-root notice of `cli::sign::seed_file_protection_on_unix` fails the step through NOTICE_FAILS, and the mkfifo one warns', () => {

@@ -437,7 +437,8 @@ export const MAX_BYTES = { leg: 1024, 'junit.xml': 64 * 1024 * 1024 };
 // conformance-report-N is the JSON this reporter writes in the
 // `conformance-report` job; service-nextest-root-junit-N is the JUnit of
 // that job's root-only run (the `local_transport` tests of skyoauth-service,
-// operator `local_path` and the `pg` target's `harness::socket_path_fixture`,
+// operator `local_path` and `cli::sign::seed_file_protection_on_unix`, the `pg` target's
+// `harness::socket_path_fixture` and the `serve_local_socket` wrong-owner test,
 // none of them a scenario test). demo-videos-N holds the demo walk-through
 // videos of demo.yml (scripts/demo), and demo-raw-recordings-N the raw
 // browser recordings of its failed renders; neither is evidence.
