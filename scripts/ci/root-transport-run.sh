@@ -79,7 +79,8 @@
 SELECTIONS='skyoauth-service::local_transport
 skyoauth-operator::operator local_path::
 skyoauth-operator::operator cli::sign::seed_file_protection_on_unix
-skyoauth-scenarios::pg harness::socket_path_fixture::'
+skyoauth-scenarios::pg harness::socket_path_fixture::
+skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start'
 #
 # The fewest tests each selection must list: its binary ID, its prefix or
 # test name as in SELECTIONS (none for a selection of every test of its
@@ -95,7 +96,8 @@ skyoauth-scenarios::pg harness::socket_path_fixture::'
 MIN_TESTS='skyoauth-service::local_transport 73
 skyoauth-operator::operator local_path:: 11
 skyoauth-operator::operator cli::sign::seed_file_protection_on_unix 1
-skyoauth-scenarios::pg harness::socket_path_fixture:: 5'
+skyoauth-scenarios::pg harness::socket_path_fixture:: 5
+skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start 1'
 #
 # The tests that must run and pass, each a binary ID and a test name as
 # the listing prints them: the tests whose notice says that root-only
@@ -113,7 +115,8 @@ skyoauth-service::local_transport a_peer_of_another_uid_is_refused
 skyoauth-service::local_transport a_process_that_is_not_root_binds_as_its_own_uid_only
 skyoauth-service::local_transport the_owner_of_a_directory_above_cannot_redirect_a_bind
 skyoauth-service::local_transport the_service_uid_cannot_redirect_a_bind
-skyoauth-service::local_transport without_proc_only_a_short_path_of_the_own_uid_binds'
+skyoauth-service::local_transport without_proc_only_a_short_path_of_the_own_uid_binds
+skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start'
 #
 # The notices that fail the step: the step runs as root with
 # SKYOAUTH_IT_PEER_USER set, on Linux on x86_64 (ubuntu-24.04), so each

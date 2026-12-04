@@ -550,11 +550,14 @@ GitHub Actions runs on pushes to `main` and on pull requests:
   profile in `.config/nextest.toml` (no retries, no fail-fast). Its JUnit
   report (`target/nextest/ci/junit.xml`) is uploaded as a workflow artifact
   even when tests fail. nextest skips doctests; the Rust job runs them.
-  The job then runs four selections again as root, with a second local
+  The job then runs five selections again as root, with a second local
   user in `SKYOAUTH_IT_PEER_USER` (`--profile ci-root`, through
   `scripts/ci/root-transport-run.sh`), also when the first run failed:
-  `skyoauth-service`'s `local_transport` integration tests, the operator's
-  `local_path` module and its CLI test
+  `skyoauth-service`'s `local_transport` integration tests and its
+  `serve_local_socket` test
+  `a_socket_directory_of_another_uid_refuses_the_start` (a socket
+  directory, or a directory above it, of another UID refuses the start),
+  the operator's `local_path` module and its CLI test
   `cli::sign::seed_file_protection_on_unix`, and the scenario harness's
   `socket_path_fixture` module, whose cross-UID and root-only checks only
   print a notice and pass without root and that user. The step fails unless every listed
