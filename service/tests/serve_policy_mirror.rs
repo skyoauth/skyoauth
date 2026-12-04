@@ -440,7 +440,7 @@ async fn an_invalid_signature_algorithm_policy_refuses_the_start_without_echoing
     for (value, reason) in [
         ("p256=blocked", "names an unknown state"),
         ("p256=refused,p256=refused", "names a key more than once"),
-        ("p256=refused,P256=refused", "is not a comma-separated list"),
+        ("p256=refused,P256=refused", "in lowercase ASCII only"),
         ("p256 = refused", "is not a comma-separated list"),
         ("es256=refused", "names an unknown key"),
         ("value-3e9f", "is not a comma-separated list"),
@@ -576,5 +576,61 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
             "instance_security_policy.change_algorithms"
         ]
     );
+    runtime.drop().await;
+}
+
+/// The count of the keyset versions on a flagged key logs only: when it
+/// cannot read `trust_keyset_version` (a transaction of this test holds it
+/// `ACCESS EXCLUSIVE`, and the acquire timeout, which bounds each of the
+/// count's statements, is one second) it is a WARN and the server still
+/// listens. It leaves nothing behind that waits for the lock: a stop
+/// signal while the lock is still held exits 0 at once.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_flagged_count_that_times_out_warns_and_does_not_hold_up_the_stop() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    let mut holder = runtime.pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE trust_keyset_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
+        .env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged")
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    let (mut server, lines) = spawn_until_listening(command);
+    let listened = started.elapsed();
+    sigterm(server.id());
+    let signalled = Instant::now();
+    let output = server.wait_with_output_within(Duration::from_secs(20));
+    let stopped = signalled.elapsed();
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    let mut text = lines.clone();
+    text.push_str(&all_output(&output));
+
+    let warned = alert_line(&lines, "signature_algorithm.flagged");
+    assert!(warned.contains(" WARN "), "{warned}");
+    assert!(
+        warned.contains("the keyset versions on flagged keys could not be counted")
+            || warned.contains("the keyset versions on flagged keys were not counted within"),
+        "{warned}"
+    );
+    assert!(lines.find(warned).unwrap() < lines.find("listening").unwrap());
+    assert!(listened < Duration::from_secs(30), "{text}");
+    assert!(
+        stopped < Duration::from_secs(5),
+        "the server took {stopped:?} to stop: {text}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains(&runtime.password), "{text}");
     runtime.drop().await;
 }

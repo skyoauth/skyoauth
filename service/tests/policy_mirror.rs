@@ -1732,30 +1732,48 @@ async fn racing_starts_apply_a_widening_once() {
 
 /// A stored text that is not a canonical policy (its `CHECK` dropped by
 /// hand) refuses the mirror, never read as the default, and the error does
-/// not repeat it.
+/// not repeat it: one that does not parse, and ones that parse as a setting
+/// but are not the canonical text (a key missing, keys out of order, empty),
+/// so the row is never read as the setting would read it.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn an_unreadable_stored_algorithm_policy_refuses_the_mirror() {
     let (db, pool, runtime) = seeded().await;
     sqlx::raw_sql(
         "ALTER TABLE instance_security_policy \
-         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check; \
-         UPDATE instance_security_policy SET signature_algorithm_policy = 'p256=blocked'",
+         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let before = (xmin(&pool).await, event_count(&pool).await);
-    for setting in ["", "p256=refused"] {
-        let err = sync_algorithms(&runtime, setting, None, 1, 5)
+    for stored in [
+        "p256=blocked",
+        "p256=refused",
+        "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+        "",
+    ] {
+        sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+            .bind(stored)
+            .execute(&pool)
             .await
-            .unwrap_err();
-        assert!(
-            matches!(err, MirrorError::UnreadableAlgorithmPolicy),
-            "{err:?}"
+            .unwrap();
+        let before = (xmin(&pool).await, event_count(&pool).await);
+        for setting in ["", "p256=refused"] {
+            let err = sync_algorithms(&runtime, setting, None, 1, 5)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MirrorError::UnreadableAlgorithmPolicy),
+                "{stored:?}, {setting:?}: {err:?}"
+            );
+            assert!(!err.to_string().contains("p256"), "{err}");
+            assert!(!err.to_string().contains("blocked"), "{err}");
+        }
+        assert_eq!(
+            (xmin(&pool).await, event_count(&pool).await),
+            before,
+            "{stored:?}"
         );
-        assert!(!err.to_string().contains("blocked"), "{err}");
     }
-    assert_eq!((xmin(&pool).await, event_count(&pool).await), before);
     db.drop([pool, runtime]).await;
 }

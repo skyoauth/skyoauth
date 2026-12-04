@@ -169,8 +169,8 @@ requires revision 1 on insert and exactly +1 on every update. The
   trigger (the nullable `json` exception above, under the same pre-beta
   rule) changes the checksum again, with the same effect.
 
-- **Signature algorithm policy** (amended in place on 2026-12 under the
-  pre-beta exception, "Conventions";
+- **Signature algorithm policy** (amended in place on 2026-12-04 under
+  the pre-beta exception, "Conventions";
   `docs/proposals/signature-algorithm-policy.md`, slice 1a).
   `instance_security_policy` gains `signature_algorithm_policy text
   COLLATE "C" NOT NULL`, the policy `SKYOAUTH_SIGNATURE_ALGORITHMS`

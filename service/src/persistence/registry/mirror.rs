@@ -214,7 +214,7 @@ const RECORD_FAILED: &str = concat!(
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// The transaction's `lock_timeout` and `statement_timeout`, both `$1`.
-const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
+pub(super) const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
      set_config('statement_timeout', $1, true)";
 
 /// The audit sink as the deployment configures it, for the mirror.
@@ -260,14 +260,28 @@ pub struct Deployment {
 /// The signature algorithm policy as the deployment configures it, with
 /// its widening acknowledgement (W1, see the module docs). The default is
 /// a deployment that sets neither variable: every key `allowed`, no
-/// acknowledgement.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// acknowledgement. `Debug` shows the policy and whether an
+/// acknowledgement is set, never its value.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ConfiguredAlgorithms {
     /// `SKYOAUTH_SIGNATURE_ALGORITHMS`, parsed.
     pub policy: AlgorithmPolicy,
     /// `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`, as given
     /// (unset or empty: `None`); compared byte for byte.
     pub acknowledge_widening: Option<OsString>,
+}
+
+impl fmt::Debug for ConfiguredAlgorithms {
+    /// Never the acknowledgement's value.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfiguredAlgorithms")
+            .field("policy", &self.policy)
+            .field(
+                "acknowledge_widening",
+                &self.acknowledge_widening.as_ref().map(|_| "<set>"),
+            )
+            .finish()
+    }
 }
 
 /// What became of the configured widening acknowledgement.
@@ -423,6 +437,12 @@ impl From<IdError> for MirrorError {
 /// key `allowed`, no acknowledgement: a deployment that sets neither
 /// variable) into the policy row: [`sync_with_algorithms`] with
 /// [`ConfiguredAlgorithms::default`], returning its [`SyncOutcome::mirror`].
+///
+/// **For tests only.** The server calls [`sync_with_algorithms`] with the
+/// configured policy. Called in production, `sync` would mirror the
+/// default whatever the deployment configures: a `flagged` key in the row
+/// would become `allowed`, clearing the flag with no acknowledgement (only
+/// a move out of `refused` needs one).
 ///
 /// # Errors
 ///
@@ -778,25 +798,26 @@ async fn append_mirror_event(
 /// A pool connection that is closed when dropped, unless kept: one
 /// dropped in the middle of a statement (a stop signal, a timeout) would
 /// otherwise go back to the pool, which pings it and so waits for that
-/// statement to end (as the start checks' guard).
-struct CloseUnlessKept {
+/// statement to end (as the start checks' guard). Also the guard of the
+/// start's flagged-key count (`count_keyset_versions_by_policy_key`).
+pub(super) struct CloseUnlessKept {
     connection: PoolConnection<Postgres>,
     kept: bool,
 }
 
 impl CloseUnlessKept {
-    async fn acquire(pool: &PgPool) -> Result<Self, MirrorError> {
+    pub(super) async fn acquire(pool: &PgPool) -> Result<Self, sqlx::Error> {
         Ok(Self {
             connection: pool.acquire().await?,
             kept: false,
         })
     }
 
-    fn connection(&mut self) -> &mut PgConnection {
+    pub(super) fn connection(&mut self) -> &mut PgConnection {
         &mut self.connection
     }
 
-    fn keep(&mut self) {
+    pub(super) fn keep(&mut self) {
         self.kept = true;
     }
 }
@@ -921,5 +942,21 @@ mod tests {
             "the policy mirror has no instance ID: the clock is outside the range of a \
              UUIDv7 timestamp"
         );
+    }
+
+    #[test]
+    fn the_configured_algorithms_never_show_the_acknowledgement() {
+        let algorithms = ConfiguredAlgorithms {
+            policy: AlgorithmPolicy::default(),
+            acknowledge_widening: Some("initial;value-4b7e;x".into()),
+        };
+        let shown = format!("{algorithms:?}");
+        assert!(!shown.contains("value-4b7e"), "{shown}");
+        assert!(
+            shown.contains("acknowledge_widening: Some(\"<set>\")"),
+            "{shown}"
+        );
+        let unset = format!("{:?}", ConfiguredAlgorithms::default());
+        assert!(unset.contains("acknowledge_widening: None"), "{unset}");
     }
 }

@@ -228,7 +228,7 @@ impl fmt::Display for PolicyTextError {
         f.write_str(match self {
             Self::Syntax => {
                 "is not a comma-separated list of key=state, without white space or an empty \
-                 entry"
+                 entry, in lowercase ASCII only (letters a to z, digits, = and ,)"
             }
             Self::UnknownKey => {
                 "names an unknown key; the keys are ed25519, p256, p384, p521, rsa and rsa2048"
@@ -564,6 +564,13 @@ mod tests {
         assert_eq!(
             PolicyTextError::UnknownState.to_string(),
             "names an unknown state; the states are allowed, flagged and refused"
+        );
+        // An upper-case key is a syntax error, and the message says why.
+        assert_eq!(AlgorithmPolicy::parse_setting("P256=flagged"), Err(Syntax));
+        assert_eq!(
+            Syntax.to_string(),
+            "is not a comma-separated list of key=state, without white space or an empty \
+             entry, in lowercase ASCII only (letters a to z, digits, = and ,)"
         );
     }
 

@@ -3558,7 +3558,7 @@ async fn enabled_keyset_versions_are_counted_per_policy_key() {
     let (mut db, pool) = seeded().await;
     let runtime = db.runtime_pool().await;
     assert_eq!(
-        registry::count_keyset_versions_by_policy_key(&runtime)
+        registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_secs(10))
             .await
             .unwrap(),
         PolicyKeyCounts::default()
@@ -3623,7 +3623,7 @@ async fn enabled_keyset_versions_are_counted_per_policy_key() {
     .execute(&pool)
     .await
     .unwrap();
-    let counts = registry::count_keyset_versions_by_policy_key(&runtime)
+    let counts = registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_secs(10))
         .await
         .unwrap();
     assert_eq!(
@@ -3644,5 +3644,36 @@ async fn enabled_keyset_versions_are_counted_per_policy_key() {
         ),
         (0, 0)
     );
+    db.drop([pool, runtime]).await;
+}
+
+/// The count's statements are bounded by the database: against a table
+/// another session holds `ACCESS EXCLUSIVE`, the count fails within its
+/// bound (a timeout of the server, not of the caller) instead of waiting
+/// for the lock.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_count_is_bounded_by_the_database_while_a_lock_is_held() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE trust_keyset_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let counted = tokio::time::timeout(
+        Duration::from_secs(10),
+        registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_millis(300)),
+    )
+    .await
+    .expect("the database did not bound the count");
+    assert!(counted.is_err(), "{counted:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
     db.drop([pool, runtime]).await;
 }

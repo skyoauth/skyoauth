@@ -1,7 +1,7 @@
 # Proposal: a per-algorithm signature policy (allowed, flagged, refused)
 
-Status: draft for the lead, 2026-12-04, revised twice after review;
-slice 0 is implemented (#274). The user ruled U1 to U6 on 2026-12-04
+Status: draft for the lead, 2026-12-04, revised twice after review; slice
+0 (#274) and slice 1a (#285) are implemented. The user ruled U1 to U6 on 2026-12-04
 (relayed by the lead): see [Questions](#questions), where each is marked
 Decided, and the text below applies them; slices 1 to 3 and 2a are
 unblocked, slices 4 and 5 stay deferred (section 7). U7, on the recovery

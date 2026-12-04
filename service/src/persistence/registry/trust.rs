@@ -3,16 +3,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
-use sqlx::{FromRow, PgExecutor, PgPool, Row, postgres::PgRow, types::Json};
+use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row, postgres::PgRow, types::Json};
 
 use crate::{algorithm_policy::PolicyKey, jwk::parse_stored};
 
 use super::{
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError, Status,
     TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges, micros,
+    mirror::{CloseUnlessKept, SET_TIMEOUTS},
     model::{Origin, optional_since_epoch, required_timestamp, since_epoch, text, timestamp},
     tenant_compare_and_set, tenant_list_page, updated,
 };
@@ -357,6 +358,11 @@ impl PolicyKeyCounts {
 /// The page size of [`count_keyset_versions_by_policy_key`] (inferred).
 const COUNT_PAGE: i64 = 100;
 
+/// The transaction of [`count_keyset_versions_by_policy_key`]: read only,
+/// and `READ COMMITTED` whatever the connection's default, so each page
+/// reads its own snapshot.
+const COUNT_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY";
+
 /// Counts the enabled keyset versions of every tenant on each policy key
 /// ([`PolicyKeyCounts`]), deriving each stored key's policy key from the
 /// key itself ([`PublicKey::policy_key`](crate::jwk::PublicKey::policy_key):
@@ -365,13 +371,28 @@ const COUNT_PAGE: i64 = 100;
 /// one snapshot (inferred: it feeds a log line only). Takes no lock and
 /// writes nothing.
 ///
+/// Runs on one connection of `pool`, in a `READ ONLY` transaction with
+/// `lock_timeout` and `statement_timeout` at `bound`, as the policy
+/// mirror's, so the server ends a statement that waits longer (on a lock
+/// another session holds, say). Cancel-safe in the same way: dropped in
+/// the middle of a statement (a caller's timeout, a stop signal), it
+/// closes its connection rather than return it to the pool, which would
+/// wait for that statement before the pool could close.
+///
 /// # Errors
 ///
-/// [`RegistryError`] of a read; an unreadable stored set is counted, not
-/// an error.
+/// [`RegistryError`] of a read, a timeout among them; an unreadable stored
+/// set is counted, not an error.
 pub async fn count_keyset_versions_by_policy_key(
     pool: &PgPool,
+    bound: Duration,
 ) -> Result<PolicyKeyCounts, RegistryError> {
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
     let mut counts = PolicyKeyCounts::default();
     let mut after: Option<String> = None;
     loop {
@@ -382,7 +403,7 @@ pub async fn count_keyset_versions_by_policy_key(
         )
         .bind(after.as_deref())
         .bind(COUNT_PAGE)
-        .fetch_all(pool)
+        .fetch_all(&mut *transaction)
         .await?;
         for (_, public_jwks) in &rows {
             match parse_stored(public_jwks) {
@@ -400,10 +421,13 @@ pub async fn count_keyset_versions_by_policy_key(
             }
         }
         if rows.len() < usize::try_from(COUNT_PAGE).unwrap_or(usize::MAX) {
-            return Ok(counts);
+            break;
         }
         after = rows.last().map(|(id, _)| id.clone());
     }
+    transaction.commit().await?;
+    guard.keep();
+    Ok(counts)
 }
 
 /// Creates a trust source at revision 1. The database checks that the

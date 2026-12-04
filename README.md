@@ -304,7 +304,7 @@ tests that need a superuser themselves (the last row):
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SKYOAUTH_SINGLE_ACTOR_MODE`                         | A security-posture switch: `true` lets one `security_admin` make the gated writes alone, with no second approver. Exactly `true` or `false`; unset or empty is `false`.                                                                                                     |
 | `SKYOAUTH_SIGNATURE_ALGORITHMS`                      | The signature algorithm policy: a comma-separated list of `key=state`, for example `p256=flagged,rsa2048=refused`. The keys are `ed25519`, `p256`, `p384`, `p521`, `rsa2048` and `rsa`; the states `allowed`, `flagged` and `refused`. Unset or empty: every key `allowed`. |
-| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and not in the variable above): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start.                                                                  |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and flagged, allowed or not named in the variable above): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start.                                        |
 
 `single_actor_mode`, the audit sink and the signature algorithm policy are
 deployment configuration, read only online (IR-053;
@@ -336,13 +336,13 @@ The policy row mirrors them, and a change takes effect at the next start:
   an error naming the variable, never its value. So does a policy that
   refuses both `ed25519` and `p256`, or every key.
 - A start that widens the policy against the row (a key `refused` there
-  and not in the variable) stops with exit 1 and writes nothing, unless
-  `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly the
-  value the refusal prints: the ID of the latest `change_algorithms`
-  event (`initial` before the first), the row's policy and the
-  configured one, separated by `;`. That value passes one start only. A
-  narrowing needs none. While the variable is set, each start logs a WARN
-  saying whether it matched or was ignored.
+  and flagged, allowed or not named in the variable) stops with exit 1 and
+  writes nothing, unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`
+  is exactly the value the refusal prints: the ID of the latest
+  `change_algorithms` event (`initial` before the first), the row's policy
+  and the configured one, separated by `;`. That value passes one start
+  only. A narrowing needs none. While the variable is set, each start logs
+  a WARN saying whether it matched or was ignored.
 - A sink configuration that is absent, partial or invalid is written as
   no sink: no digest and no validation time. So one start with no sink,
   or with a sink configuration it cannot build (an unreadable CA file

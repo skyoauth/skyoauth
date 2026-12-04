@@ -139,19 +139,27 @@ async fn main() -> ExitCode {
 /// it cannot listen on (one in use, say) refuses the start (exit 1) before
 /// anything is written; a refusal from here to the mirror's end drops both
 /// bound listeners, which removes the socket, before the pool closes. It
-/// then reads the audit sink's configuration once and
-/// mirrors the deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE` and
-/// the sink's digest (none for a partial or invalid configuration), into
-/// the instance security policy row ([`mirror::sync`], one transaction as
-/// the runtime role, inserting the row if there is none), and only after
-/// the mirror committed does it accept connections, on the socket first,
-/// then on the HTTP listener. A bound listener serves nothing: connections
-/// wait in its backlog until then, and are closed with it if the start is
-/// refused. A mirror that fails refuses the
-/// start (exit 1, fail
-/// closed: the row would not reflect the deployment); a changed row is a
-/// WARN naming the columns, never a digest. A sink configuration with no
-/// sink variable is an INFO line. A partial or invalid one never stops the
+/// then reads the audit sink's configuration once and mirrors the
+/// deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE`, the sink's
+/// digest (none for a partial or invalid configuration) and the signature
+/// algorithm policy (`SKYOAUTH_SIGNATURE_ALGORITHMS`, read and checked with
+/// the rest of the configuration, before the server connects), into the
+/// instance security policy row ([`mirror::sync_with_algorithms`], one
+/// transaction as the runtime role, inserting the row if there is none),
+/// and only after the mirror committed does it accept connections, on the
+/// socket first, then on the HTTP listener. A bound listener serves
+/// nothing: connections wait in its backlog until then, and are closed with
+/// it if the start is refused. A mirror that fails refuses the start (exit
+/// 1, fail closed: the row would not reflect the deployment), and so does
+/// a policy that widens the row's (a key `refused` there and not here)
+/// unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly
+/// the acknowledgement the refusal prints (W1); a changed row is a WARN
+/// naming the columns, never a digest. With a key `flagged`, the server
+/// then counts the enabled keyset versions on each flagged key, bounded as
+/// the mirror, and logs one WARN `signature_algorithm.flagged` per flagged
+/// key before it serves; a count that fails or runs out of time is a WARN,
+/// never a refusal, and a stop signal during it exits 0 without serving.
+/// A sink configuration with no sink variable is an INFO line. A partial or invalid one never stops the
 /// server (IR-053; A19): a [`SinkTask::config_error`] task forwards nothing and raises
 /// `audit_sink.config_invalid`, naming the variable, at once and every 60
 /// seconds. A configured sink gets a [`SinkTask`] on a handle of the
@@ -318,7 +326,7 @@ async fn serve() -> Result<(), String> {
     log_mirror(&outcome, &deployment, &algorithms.policy);
     log_algorithm_policy(&outcome, &algorithms.policy);
     // Logs only (U6): a count that fails or runs out of time is a WARN,
-    // never a refusal.
+    // never a refusal; one dropped mid-statement closes its connection.
     if !algorithms
         .policy
         .keys_in(AlgorithmState::Flagged)
@@ -327,7 +335,7 @@ async fn serve() -> Result<(), String> {
         let counted = tokio::select! {
             counted = tokio::time::timeout(
                 bound.saturating_mul(2),
-                registry::count_keyset_versions_by_policy_key(&pool),
+                registry::count_keyset_versions_by_policy_key(&pool, bound),
             ) => Some(counted),
             () = &mut shutdown => None,
         };
