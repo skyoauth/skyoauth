@@ -6,7 +6,8 @@
 //! (`CREATEROLE`): those that call [`TestDb::create_login_role`] (A24, A25
 //! and the harness's teardown and runtime role tests),
 //! [`TestDb::runtime_role`] or [`TestDb::runtime_pool`] (the harness's
-//! runtime role tests). Without `CREATEROLE` such a test panics at its
+//! runtime role tests, and the A48 tests that run the startup policy
+//! mirror as the runtime role). Without `CREATEROLE` such a test panics at its
 //! first `CREATE ROLE` with a message that names the missing attribute; the
 //! other tests need none. CI connects as a superuser (the `POSTGRES_USER`
 //! of the PostgreSQL image). A role that is not one also needs membership in
