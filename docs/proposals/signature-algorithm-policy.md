@@ -1,9 +1,12 @@
 # Proposal: a per-algorithm signature policy (allowed, flagged, refused)
 
-Status: draft for the lead, 2026-12-04, revised twice after review; the
-decision-shaped questions for the user are in
-[Questions](#questions) (U1 to U6), the lead's are L1 to L8. This text
-changes no code, no contract and no test registry. It answers the user's request,
+Status: draft for the lead, 2026-12-04, revised twice after review;
+slice 0 is implemented (#274). The user ruled U1 to U6 on 2026-12-04
+(relayed by the lead): see [Questions](#questions), where each is marked
+Decided, and the text below applies them; slices 1 to 3 and 2a are
+unblocked, slices 4 and 5 stay deferred (section 7). U7, on the recovery
+key's move off Ed25519, is open; the lead's questions are L1 to L8. This
+text changes no code, no contract and no test registry. It answers the user's request,
 relayed by the lead on 2026-12-04: "Given the new NSA advisory asking
 people to move off P-256, we need to add a feature to flag P-256
 (including ed25519 and friends) and optionally disable/refuse key sets
@@ -56,6 +59,16 @@ draft cited `39feb25`, and every citation was read again at `3faff46`.
   - Pre-beta migration exception (the user, 2026-11-23;
     `service/migrations/README.md`:30-37): no tag exists (`git tag` is
     empty), so a migration may be amended in place.
+- **User rulings on this proposal** (the user, 2026-12-04, relayed by the
+  lead; [Questions](#questions)): U1, the defaults stay every key
+  `allowed`, `p256` flaggable, and a 2048-bit RSA key is flaggable on its
+  own (the `rsa2048` key, section 2); the recovery key stays exempt and
+  Ed25519 for the first alpha release and must eventually move to ML-DSA
+  or a hybrid scheme (tasks T13.11; when and how is U7, open); refusing
+  an identity algorithm by deployment policy is allowed (slice 2a). U2,
+  `refused` means refuse new only. U3, W1 as proposed. U4, TLS out of
+  scope. U5, deployment-wide. U6, logs and audit only, no `warnings`
+  member on the wire.
 - **Lead decisions it builds on:** the [mirror rule](mirror-revision-rule.md)
   (O1 to O7, and "S8 implemented"); the provisional keyset algorithm set
   (`service/src/jwk/key.rs`:80-90, lead decision 2026-11-21; the set is
@@ -83,7 +96,7 @@ kinds take theirs from elsewhere:
 | --- | --- | --- |
 | Enrolled mTLS identities (operator credentials, checkers, the admin peer) | Ed25519, ECDSA P-256, one DER form each | user ruling, 2026-11-27 (tasks :1028) |
 | Recovery key | Ed25519 only, raw 32 bytes | ADR-013 item 7 ("Ed25519 via `ed25519-dalek`", ratified directionally; key checks the user, 2026-11-24); the 32-byte encoding a lead pick, 2026-11-21, provisional (identity-registry :276-282, :624-627) |
-| Uploaded JWK keysets (`uploaded_jwks` sources) | `RS256`, `PS256`, `ES256` (P-256), `ES384`, `ES512`, `EdDSA` (Ed25519) | provisional lead decision; OQ-TP-3 open (`key.rs`:80-90; token-profiles :365-367) |
+| Uploaded JWK keysets (`uploaded_jwks` sources) | `RS256`, `PS256` (an RSA modulus of 2048 to 8192 bits, `key.rs`:36-40), `ES256` (P-256), `ES384`, `ES512`, `EdDSA` (Ed25519) | provisional lead decision; OQ-TP-3 open (`key.rs`:80-90; token-profiles :365-367) |
 | `oidc_discovery` sources | the issuer's published keys, fetched and cached by T11.2/T11.8 (not built); the source's `algorithms` list must be present (`0004`:250-253) | the same open set (inferred) |
 | `kubernetes_token_review` sources | no local signature check: the cluster's TokenReview API verifies; no `algorithms` member (`0004`:250-253) | design §5.4 |
 | Audit sink TLS client | client keys P-256, P-384, Ed25519, RSA; server certificates whatever `rustls`' `ring` provider verifies | no algorithm rule (`service/src/audit_sink/config.rs`:55, :145, :333-335) |
@@ -204,6 +217,57 @@ kinds take theirs from elsewhere:
     agreement groups, which are not signature algorithms (which groups the
     `ring` default offers: not verified).
 
+### Where the RSA size is observable today
+
+The `rsa2048` key (section 2) needs the modulus size of an RSA key. Read
+in the code at `06eaed0`:
+
+1. **Uploaded JWK keysets (`RS256`, `PS256`):** observable. `rsa`
+   (`service/src/jwk/key.rs`:546-581) refuses a leading zero octet in `n`
+   (:549-552), then measures it with `modulus_bits` (:539-544: the bit
+   length of a big-endian integer, counted from the first non-zero bit of
+   its first octet) and refuses fewer than `RSA_MIN_MODULUS_BITS` (2048,
+   :37) or more than `RSA_MAX_MODULUS_BITS` (8192, :40) bits (:553-559).
+   The parsed `PublicKey::Rsa { n, e }` (:189, built at :580) keeps `n`
+   "without leading zero octets" (:187-188), and its `Debug` already
+   prints `modulus_bits` (:232-235). The policy key cannot be read from
+   the JWS algorithm: `RS256` and `PS256` name every size
+   (`compatible_algorithms`, :215). A stored version keeps `n` in its
+   projection (`service/src/jwk/projection.rs`:42-46), so the size of
+   every stored key can be read again.
+2. **Enrolled identities (operator credentials, checkers, the admin
+   peer):** none. `check_accepted_key` (`service/src/identity.rs`
+   :552-577) accepts only the Ed25519 and P-256 forms; any other
+   algorithm identifier falls to `_ => false` (:570), and the module docs
+   list "RSA under any identifier" among the refused (:50). No RSA key is
+   enrolled, so there is no size to read.
+3. **Audit sink TLS client key:** not observable. The key file may hold
+   an `RSA PRIVATE KEY` (PKCS#1) or a PKCS#8 RSA key
+   (`service/src/audit_sink/config.rs`:55, :144-145); `private_key`
+   (:575-589) only checks the PEM labels and hands the DER to `rustls`
+   (:352, :356), which loads it; the service never parses the modulus.
+   Reading it would need new parsing, and TLS is out of the policy's
+   scope (U4). The sink's server certificate and CA chain are verified
+   inside `rustls` (:332-336), equally without the service seeing a key
+   size.
+4. **Token verification against a trust source (T11.7, not built):** the
+   key cache is built from `validate_keyset(&stored, &KNOWN_ALGORITHMS)`
+   per stored version (`service/src/trust/keyset.rs`:237, :789-794), the
+   same parse as item 1, so the same `n` is in hand. An `oidc_discovery`
+   source's fetched keys (T11.2, T11.8, not built) would pass the same
+   parser (inferred).
+5. **Elsewhere:** the recovery key is Ed25519 only (`recovery.rs`
+   :1290-1302); the remote operator client (S9, proposed) takes Ed25519
+   and P-256 client keys only; the database TLS (`sqlx`, `tls-rustls`) is
+   not examined (item 15). No other `service/src` or `operator/src` code
+   handles an RSA key (searched).
+
+So slice 1's derivation reads, for a JWK of `kty` `RSA`, the bit length
+of `n` as `modulus_bits` computes it (the parser has already refused a
+leading zero octet, so counting from the first non-zero bit and counting
+after stripping leading zero octets agree): exactly 2048 gives `rsa2048`,
+any other accepted length (2049 to 8192) gives `rsa`.
+
 ### Findings
 
 Labelled F1 to F6, since S4, S6, S8 and S9 name slices of other
@@ -250,25 +314,44 @@ proposals.
 | `p256` | `id-ecPublicKey` + `prime256v1` | `EC`/`P-256`, `ES256` | — |
 | `p384` | — (refused by the ruling) | `EC`/`P-384`, `ES384` | — |
 | `p521` | — | `EC`/`P-521`, `ES512` | — |
-| `rsa` | — | `RSA`, `RS256` and `PS256` | — |
+| `rsa` | — | `RSA` with a modulus of 2049 to 8192 bits, `RS256` and `PS256` | — |
+| `rsa2048` | — | `RSA` with a modulus of exactly 2048 bits, `RS256` and `PS256` | — |
 
 A key names a key algorithm, not a JWS name, because the user's words
 name curves and the identity surfaces have no JWS name (pick). The policy
 **only narrows** each surface's built-in set: `p384 = allowed` does not
 make an identity accept P-384, and nothing here touches the ruling's
-"every other algorithm and form is refused". Ed25519 is not P-256: they are
+"every other algorithm and form is refused", except as slice 2a amends
+it (U1). Ed25519 is not P-256: they are
 different curves and signature schemes, so each has its own key; the
-mechanism is generic and the user's "ed25519 and friends" is a decision
-(U1), not a reading.
+mechanism is generic, and each of the six keys can be set on its own (U1).
 
-**The recovery key is exempt** (pick), as TLS is under U4's
-recommendation: ADR-013 item 7
+**RSA-2048 has its own key** (the user, 2026-12-04, U1): a deployment can
+flag or refuse 2048-bit RSA keys alone, keeping larger ones. The accepted
+moduli are 2048 to 8192 bits (`RSA_MIN_MODULUS_BITS` and
+`RSA_MAX_MODULUS_BITS`, `key.rs`:36-40), so `rsa2048` is the smallest
+accepted size and `rsa` every other one. A key's policy key is derived
+from the key, never from its `alg`: `RS256` and `PS256` name both
+(section 1, "Where the RSA size is observable today"). For `kty` `RSA`
+it is the bit length of `n`, computed as `jwk::key::modulus_bits`
+computes it (`key.rs`:539-544, counted from the first non-zero bit of
+`n`, whose leading zero octets the parser already refuses): exactly 2048
+is `rsa2048`, anything else `rsa`. For `EC` it is the curve, for `OKP`
+`ed25519`. Only keysets carry RSA keys; no identity can (`identity.rs`
+:570).
+
+**The recovery key is exempt** (the user, 2026-12-04, U1, for the first
+alpha release; TLS is likewise outside the policy, U4): ADR-013 item 7
 fixes "Ed25519 via `ed25519-dalek`" for the recovery check, so the policy
 cannot narrow it without changing that ruling; `ed25519 = flagged` or
 `refused` applies to keysets and identities only, and the bootstrap
 recovery key, the plan's `new_recovery_public_key` and the current key at
 verification keep exactly today's checks (`recovery.rs`:1290-1302,
 :1308-1319). A start WARN says so whenever `ed25519` is not `allowed`.
+Staying on Ed25519 is accepted for the first alpha release only: the
+recovery key must eventually move to ML-DSA or a hybrid scheme (tasks
+T13.11); which scheme, the revisit of ADR-013 item 7 and the migration
+of an enrolled recovery key are U7, open. The exemption stays until then.
 
 ### States
 
@@ -285,11 +368,12 @@ verification keep exactly today's checks (`recovery.rs`:1290-1302,
   re-enable carrying it, at the request and again at approval; a trust
   source create naming it, or an update that **adds** it (section 2,
   "Per trust source kind"). Existing objects: below.
-- **blocked** (optional, U2, slice 4): `refused`, and existing objects on
-  it stop verifying.
+- **blocked** (slice 4, not built: U2 ruled refuse new only):
+  `refused`, and existing objects on it stop verifying.
 
-Proposed defaults (pick, until the user rules): every key `allowed`,
-`p256` included (U1). No default is `flagged`, so a deployment that sets
+Defaults (the user, 2026-12-04, U1): every key `allowed`, `p256` and
+`rsa2048` included; a deployment flags `p256` or `rsa2048` by setting it
+(section 3). No default is `flagged`, so a deployment that sets
 nothing sees no behaviour change; the tests that pin the policy row's
 columns still change (section 3, "Migration and inserts").
 
@@ -344,7 +428,7 @@ reads; enforcing the row gives one value per instance. The precedent is
 | --- | --- | --- |
 | `uploaded_jwks` | a keyset version create or re-enable, and its approval; the source's `algorithms` names on create, and names an update **adds** | the T11.7 verifier's live keys, filtered |
 | `oidc_discovery` | the source's `algorithms` names on create, and names an update adds; its keys are fetched, never enrolled | the fetcher's cache (T11.2, T11.8, not built): under `refused`, keys of a refused algorithm already cached stay until the cache's next refresh, and a refresh loads none (pick: a fetched key is new use); under `blocked`, dropped at once |
-| `kubernetes_token_review` | nothing: no `algorithms` member (`0004`:250-253) | nothing: the cluster verifies; only its outbound TLS could be governed (U4) |
+| `kubernetes_token_review` | nothing: no `algorithms` member (`0004`:250-253) | nothing: the cluster verifies; only its outbound TLS could be governed, and TLS is out of scope (U4) |
 
 An update that echoes a stored name is never refused for it: a
 disable-only update echoes every other member (`source.rs`:128-140), so
@@ -357,9 +441,18 @@ stored row is read, and compare against the stored list; `check_typed`
 keeps only its emptiness checks. "Added" is the set difference of the new
 list over the stored list (pick).
 
+**RSA names** (pick): `RS256` and `PS256` verify keys of both `rsa` and
+`rsa2048`, so a source's name is refused only when both keys are
+`refused`. Under `rsa2048 = refused` alone the names stay accepted, and
+the 2048-bit keys themselves are refused one by one: at a keyset version
+create or re-enable and at its approval, and, for `oidc_discovery`, at
+the fetcher's refresh (not built). The `allowed` set of JWS names that
+`parse_jwk` takes cannot express a size, so this check reads each parsed
+key's derived policy key after the parse (section 5).
+
 ### Existing objects, tokens in flight, verification
 
-| Object | `refused`, recommended default: refuse new only | Optional stricter state, `blocked` (U2) |
+| Object | `refused`: refuse new only (U2, decided) | `blocked` (not built, U2) |
 | --- | --- | --- |
 | Enabled keyset versions with such keys | stay enabled and verify; listed as flagged; re-enable after a disable is refused, at the request and at approval (fixes F2) | the verifier drops those keys from `live_keys` at once; a version left with none verifies nothing (T11.7, not built) |
 | Pending keyset creates and enables | refused at approval by the re-read under the approve's lock, 409 `not_approvable`; D25's preparation-time intersection alone is not enough (F5) | same |
@@ -370,13 +463,13 @@ list over the stored list (pick).
 | Upstream tokens in flight (exchange, M2) | verified while their key is live | refused at verification |
 | Tokens SkyOAuth issues | none issued today; the issuer key algorithm is OQ-TP-3 | — |
 
-Recommended: `refused` means refuse-new only, and `blocked` is not built
-until the user asks for it (U2) and until S6 and T11.7 exist (slice 4).
-Reason: refusing to verify an existing credential is an outage for its
-holder, and for the only `security_admin` it forces break-glass recovery;
-the rotation path (section 6) moves objects off a refused algorithm
-without one. The user's "disable" maps to `blocked`, or to an operator
-disabling the objects the listing names (U2).
+Decided (the user, 2026-12-04, U2): `refused` means refuse-new only, and
+`blocked` is not built; slice 4 stays deferred, and would also need S6
+and T11.7. Reason, as recommended: refusing to verify an existing
+credential is an outage for its holder, and for the only `security_admin`
+it forces break-glass recovery; the rotation path (section 6) moves
+objects off a refused algorithm without one. The user's "disable" is an
+operator disabling the objects the listing names, which works today.
 
 ### Nothing usable: validated at start
 
@@ -388,8 +481,11 @@ start refuses (exit 1, naming the variable, before the database, as
 - `ed25519` and `p256` are both `refused` or `blocked`: no operator
   credential or checker could be enrolled, bootstrap and a restore's
   replacement included;
-- all five keys are `refused` or `blocked`: no keyset key could be
+- all six keys are `refused` or `blocked`: no keyset key could be
   uploaded (the intersection would be empty, `approval.rs`:367-371).
+
+Refusing `rsa2048` alone, or `rsa` alone, leaves the other RSA size
+usable, so neither is a nothing-usable policy.
 
 `flagged` counts as usable. The recovery key needs no rule: it is exempt.
 
@@ -398,7 +494,8 @@ start refuses (exit 1, naming the variable, before the database, as
 ### Deployment configuration, mirrored (pick)
 
 - **Variable** `SKYOAUTH_SIGNATURE_ALGORITHMS` (pick): a comma-separated
-  list of `key=state`, e.g. `p256=flagged`. Unset or empty: every key
+  list of `key=state`, e.g. `p256=flagged` or
+  `p256=flagged,rsa2048=refused`. Unset or empty: every key
   `allowed`. An unknown key or state, a repeated key, whitespace or any
   other syntax refuses the start, naming the variable, never echoing the
   value (as `single_actor_mode_from_lookup`, `config.rs`:706-715). Read
@@ -406,9 +503,9 @@ start refuses (exit 1, naming the variable, before the database, as
   (`service/src/main.rs`:181-182).
 - **The row:** a new mirrored column of `instance_security_policy`,
   `signature_algorithm_policy text NOT NULL DEFAULT
-  'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed'`,
-  holding the canonical text (every key, sorted, `key=state` joined by
-  commas). Text, not jsonb (pick), for one reason: the value is compared
+  'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed'`,
+  holding the canonical text (every key, sorted byte-wise, so `rsa`
+  before `rsa2048`, `key=state` joined by commas). Text, not jsonb (pick), for one reason: the value is compared
   byte for byte in its canonical form, by `mirror::sync`, by W1's
   acknowledgement and in the log, and a text column stores exactly the
   bytes the service wrote, while jsonb stores a normalised value whose
@@ -420,7 +517,7 @@ start refuses (exit 1, naming the variable, before the database, as
   write keeps the revision (O1) and a combined write is refused (O2).
   Pre-beta, `0002` is amended in place, as the first S8 PR did.
 - **Fail closed on a bad value** (pick): a `CHECK` constraint on the
-  column admits only the canonical form (the five keys in order, each
+  column admits only the canonical form (the six keys in order, each
   with one of the four states), and a reader that still cannot parse the
   row's value (a constraint dropped by hand, say) treats it as no policy
   at all: the start refuses, and a request that reads it is refused as a
@@ -481,7 +578,7 @@ needs no acknowledgement today (`SKYOAUTH_SINGLE_ACTOR_MODE`,
 
 | Option | Widening | Actor in the audit event | Cost |
 | --- | --- | --- | --- |
-| **W1** (recommended now, pick) | a start whose configuration widens a key against the row is refused (exit 1, before the mirror writes) unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` names exactly this one transition (below); any other value is logged and ignored | `system`: the service cannot know who restarted it | small; no endpoint needed |
+| **W1** (the user's ruling, 2026-12-04, U3) | a start whose configuration widens a key against the row is refused (exit 1, before the mirror writes) unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` names exactly this one transition (below); any other value is logged and ignored | `system`: the service cannot know who restarted it | small; no endpoint needed |
 | W2 | the policy is an operator-owned column, written by a PATCH like the toggle: narrowing applied at once, widening with `acknowledge_widening` and, while `widening_second_approver` is on, a second `security_admin` (IR-052's closed list amended) | the operator | the write endpoint (after S6), a contract change; not "mirrored" |
 | W3 | both: the deployment sets a floor (mirrored); operators may narrow further online, and widen back to the floor only with `acknowledge_widening` | `system` for the floor, the operator online | W1 plus W2 |
 
@@ -494,8 +591,9 @@ W1, read against the mirror rule:
   "Clearing a sink is not a widening", :724-745). W1 gates one mirror
   write. It is a new rule for this column, not a reading of O1 to O7, so
   "O1 to O7 apply unchanged" holds for the revision and the events, not
-  for whether the write happens: it needs the lead's decision (L4) and,
-  since the toggle-off ruling is the user's, the user's (U3).
+  for whether the write happens: it needed the lead's decision (L4) and,
+  since the toggle-off ruling is the user's, the user's (U3), who ruled
+  W1 as proposed on 2026-12-04.
 - **The acknowledgement names one transition, once** (pick). Its value
   is `<event>;<from>;<to>`: `<from>` the row's canonical text, `<to>` the
   configured canonical text, and `<event>` the ID of the instance's
@@ -534,27 +632,29 @@ W1, read against the mirror rule:
   silently undoing the narrowing for every replica.
 - **Its limit:** the lead's brief asks for "an audited operator action";
   W1's acknowledgement is a deployment variable and its event's actor is
-  `system` (U3). W2 or W3 meets it.
+  `system` (U3). W2 or W3 would meet it; the user took W1 (U3, decided),
+  so W2 and W3 are not built.
 - **Its cost in a rolling restart:** a stale narrower replica that
   restarts mid-rollout narrows the row and appends a new
   `change_algorithms` event, so the wider replicas still to restart need
   a fresh acknowledgement (U3).
 
-### Deployment-wide, not per tenant (pick)
+### Deployment-wide, not per tenant (the user, 2026-12-04, U5)
 
 The identity surfaces are instance-scope, and the recovery key is
 exempt. Per-tenant narrowing for keysets already has a place: the trust
-source `algorithms` allowlist (design §5.4, :395), once slice 0
-validates it; the effective set of a source is its allowlist intersected
-with the deployment policy (inferred). A per-tenant policy object is not
-proposed (U5).
+source `algorithms` allowlist (design §5.4, :395), which slice 0
+validates (#274); the effective set of a source is its allowlist intersected
+with the deployment policy (inferred). No per-tenant policy object is
+built (U5, decided).
 
 ## 4. Flagged: where the warning shows
 
 No response body changes, on either transport; a flagged key is reported
-by the audit event, the WARN line and the listing.
+by the audit event, the WARN line and the listing (the user, 2026-12-04,
+U6: logs and audit only, no `warnings` member on the wire).
 
-- **Admin write responses: no `warnings` member** (pick). The remote
+- **Admin write responses: no `warnings` member** (U6, decided). The remote
   client (S9) parses admin bodies exactly: "A 2xx body with an unknown
   member, a missing member or another shape is malformed: after a write,
   exit 5" ([operator-cli-remote](operator-cli-remote.md) :416-434), with
@@ -563,7 +663,7 @@ by the audit event, the WARN line and the listing.
   a committed write as unknown. Adding one later needs that fixture's
   v2 and the client's shape change first, with a mixed-version test of
   the remote client, before S9 ships (L6).
-- **Local socket replies: no `warnings` member** (pick). The
+- **Local socket replies: no `warnings` member** (U6, decided). The
   operator's parser accepts exactly the success's members in their order
   (`operator/src/local/wire.rs`:8-13), so an added member makes a CLI of
   today report `UnknownOutcome::Malformed`: a committed bootstrap or
@@ -612,7 +712,9 @@ by the audit event, the WARN line and the listing.
   ([mirror proposal](mirror-revision-rule.md), "Logs and the metric").
   Names reserved (pick): `skyoauth_signature_algorithm_state{algorithm}`,
   `skyoauth_signature_algorithm_objects{algorithm,kind}`,
-  `skyoauth_signature_algorithm_flagged_total{algorithm,surface}` (U6).
+  `skyoauth_signature_algorithm_flagged_total{algorithm,surface}`. The
+  user ruled logs and audit only until an exporter exists (2026-12-04,
+  U6), so slice 5 stays deferred.
 - **Status listing** (pick): `GET /admin/v1/signature-algorithms`,
   instance `security_admin`: the policy, and per key the IDs of enabled
   keyset versions, credentials and checkers on it, in bounded pages; and
@@ -622,8 +724,10 @@ by the audit event, the WARN line and the listing.
   it): a column `key_algorithm text NOT NULL` (`ed25519` or `p256`) on
   `admin_credential` and `resource_server_checker`, immutable for a
   credential and rewritten with a checker's key rotation (pick).
-  Keyset versions derive theirs from the stored projection
-  (`PublicJwk::algorithm`, `key.rs`:318-320). Rows enrolled before the
+  Keyset versions derive theirs from the stored projection: the curve
+  for `EC` and `OKP` keys, and for `RSA` keys the modulus size, `rsa2048`
+  or `rsa` (section 2; `PublicJwk::algorithm`, `key.rs`:318-320, gives
+  `RS256` or `PS256` for either size, so it does not suffice). Rows enrolled before the
   column: none survive pre-beta, the database is recreated
   (`service/migrations/README.md`:30-37).
 - **Where `key_algorithm` comes from, at every enrollment** (all in
@@ -650,7 +754,7 @@ policy never relaxes a ruling.
 | An mTLS peer's connection, operator credential or checker (`blocked` only, S6) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's or checker's ID | none for the handshake; 403 `forbidden` per request (pick) |
 | Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:496), plus a WARN naming the reason | unchanged v1 wire |
 | Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:502, :517-518) |
-| Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
+| Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; for an RSA key whose `alg` stays allowed but whose size key (`rsa2048` or `rsa`, section 2) is refused, a new variant checked after the parse, `JwkError::RsaSizeRefused` (pick); inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
 | Keyset create or enable plan, at its approval | the same, inside `ApprovalError::Keyset` | 409 `not_approvable`, as `from_approval` maps `Upload` today (`admin_http/error.rs`:392-397, :419-424) |
 | Trust source create, or update that adds a name, direct | a new variant, `SourceWriteError::AlgorithmName { member, reason }`, `reason` `Unknown` (slice 0) or `Refused` (slice 2); like `InvalidDestination`, it names the member, never the value | 400 `invalid_request` for both reasons, as `InvalidDestination` (`from_source_write`, :343-355, :346) |
 | Trust source create or update plan, at its approval | the same variant inside `ApprovalError::Source` | 409 `not_approvable`: `from_approval`'s match names every other variant, "so that a new one fails the build" (:428), and the new one joins `InvalidDestination` in its `not_approvable` arm (:419-424) |
@@ -742,8 +846,10 @@ even with every key `allowed`:
   deployment, but the ruling's text (identity-registry §7.3, :762-767:
   "MUST accept only Ed25519 ... and ECDSA P-256"; design :808; tasks
   :1028) then needs a sentence that a deployment policy may refuse
-  either. A contract the user confirmed, so the amendment is user-gated
-  (U1) and lands before slice 2 enforces any identity refusal.
+  either. A contract the user confirmed, so the amendment was user-gated;
+  the user authorised it with U1 (2026-12-04: refusing an identity
+  algorithm by deployment policy is allowed), and it lands as slice 2a
+  before slice 2 enforces any identity refusal.
 - **Weak and non-canonical keys:** unchanged and checked first; the policy
   adds no key check and no dependency. `ed25519-dalek` 3.0.0 and the
   no-elliptic-curve-crate ruling are untouched.
@@ -759,7 +865,10 @@ even with every key `allowed`:
   disable then create) leaves no overlap and fits a same-algorithm key
   replacement only. A checker rotates its key (`workload.rs`:1169-1180);
   an operator credential: enrol a new one, then disable the old (not
-  served); the recovery key is exempt. Under `refused` the old object
+  served); the recovery key is exempt (its move to ML-DSA or a hybrid is
+  U7). An RSA keyset key moves from 2048 bits to a larger modulus by the
+  same fresh-`kid` path, or under the same `kid` and algorithm by the
+  same-`kid` path. Under `refused` the old object
   keeps working until it is disabled, and cannot be re-enabled;
   under `blocked` it stops for new handshakes and for each further
   request (section 5).
@@ -794,8 +903,9 @@ OQ-TP-3. A demo of the feature itself fits M1a-4 or M1a-7 (pick: M1a-7).
 
 Not edited here (`docs/testing/`, `tests/conformance/` untouched).
 Affected rows: A04 (keyset lifecycle: re-enable under a narrowed set),
-A05 (upload rejection: `AlgorithmNotAllowed` by policy, the source
-allowlist names), A22 (operator credential at enrollment and handshake),
+A05 (upload rejection: `AlgorithmNotAllowed` by policy, a 2048-bit RSA
+key refused under `rsa2048 = refused` while a larger one is accepted, the
+source allowlist names), A22 (operator credential at enrollment and handshake),
 A32 (bootstrap with a refused credential key; recovery stays Ed25519),
 A48 (gated keyset approval after a narrowing), A64 (the remote client's key
 forms), A03 (verifier selection, `blocked` only), A19 and A62 (issuer and
@@ -807,7 +917,11 @@ nothing-usable refusals; the mirror (column, event and its order,
 revision kept); W1 (an unacknowledged widening refused before any write,
 an acknowledgement for another destination refused, a second visit to
 the same text refused, a race applying it once); `key_algorithm` written
-at every enrollment, a restored credential's included; refusal at each
+at every enrollment, a restored credential's included; the RSA size
+derivation at its boundary (a 2048-bit modulus is `rsa2048`, a 2049-bit
+and a 3072-bit one are `rsa`), for an upload and for a stored version
+read again, and `RS256` kept as a source name under `rsa2048 = refused`
+alone; refusal at each
 surface, the restore's recheck, a `NULL`-algorithm challenge always
 refused and the preview reporting both; the echo rule (an unchanged
 stored name kept, a disable-only update applied, an added one refused);
@@ -817,7 +931,7 @@ unchanged; a narrowing committed between
 `prepare_approval` and `approve_operation`, for a keyset create, a
 keyset enable and a trust source create and update, answering 409
 `not_approvable`; a block between two requests on one connection, for an
-operator credential and for a checker (slice 4); and the local socket's mixed-version test (section 4). Registering
+operator credential and for a checker (slice 4, deferred); and the local socket's mixed-version test (section 4). Registering
 them needs either a new scenario row in tasks §8 (a task and an ID the
 lead assigns) or a declared required sub-ID range under A05 or A22,
 which only A58 has today (`docs/testing/conformance-layout.md`:193): a
@@ -832,56 +946,75 @@ so it cannot ride with code.
 
 | Slice | What | Size (inferred) | Gate |
 | --- | --- | --- | --- |
-| 0 | Trust source `algorithms` names parsed against the six known JWS names, an unknown name refused (F1), in `check_update` against the stored list and for every name of a create (F6). The six are provisional (OQ-TP-3, `key.rs`:80-90), so this narrowing is too; refusing `none` and `HS*` only enforces ADR-005 item 8. `SourceWriteError::AlgorithmName` with `Unknown`, mapped in `from_source_write` and `from_approval`. With the `0004`:214-216 comment | 60 lines of code, 120 of tests | lead |
-| 1 | Policy type, variable, start validation, mirrored column with its `DEFAULT`, `change_algorithms` event, W1 with its bound acknowledgement; `key_algorithm` on credentials and checkers, written at every enrollment: the algorithm returned with the hash, bootstrap's parameter, the issue's `administrative_operation.credential_key_algorithm` column, the restore copying it and refusing a `NULL` one (`not_restorable`); the start WARN count; no policy refusal anywhere. `runtime_privileges.sql`: the `UPDATE` column lists of `instance_security_policy` (:49) gain `signature_algorithm_policy`, for the mirror, and of `resource_server_checker` (:56) gain `key_algorithm`, since a rotation updates `public_mtls_identity` and its algorithm together; `admin_credential.key_algorithm` and `administrative_operation.credential_key_algorithm` are written by inserts only, covered by the table-level `INSERT` grants, and stay out of their `UPDATE` lists (:69, :72). With IR-053's and identity-registry's column lists, tasks §3, IR-059, the README, the recovery module docs, the mirror proposal's O3 and column table | 500 code, 800 tests, `0002`, `0003` and `0005` amended | user: U3 (widening form) |
-| 2a | The identity ruling's amendment: a deployment policy may refuse either accepted algorithm (identity-registry §7.3, design :808, tasks :1028). Docs only | docs | user: U1 |
-| 2 | Enforcement, reading the row: identity writers and re-enables, the local socket (issue and restore), keyset create and re-enable at request and approval (F2, F5), trust source writes with the added-name rule; typed errors and their 400 `invalid_request` or 409 `not_approvable`, existing codes (public-api's per-route refusals); `use_flagged_algorithm` events (none at bootstrap) and WARN | 500 code, 900 tests | lead; its identity refusals after 2a |
-| 3 | The listing endpoint (after the S4 write router and S6); no response body gains a member, on either transport (section 4) | 200 code, 300 tests | lead (contracts) |
-| 4 | `blocked`: handshake refusal and per-request refusal (after S6), verifier and fetcher filter (after T11.7, T11.2) | 200 code, 400 tests | user: U2 |
-| 5 | Metrics | 50 code once an exporter exists | user: U6 |
-| W2/W3 | Operator-attributed widening | 250 code, 400 tests, after S6 | user: U3 |
+| 0 | Trust source `algorithms` names parsed against the six known JWS names, an unknown name refused (F1), in `check_update` against the stored list and for every name of a create (F6). The six are provisional (OQ-TP-3, `key.rs`:80-90), so this narrowing is too; refusing `none` and `HS*` only enforces ADR-005 item 8. `SourceWriteError::AlgorithmName` with `Unknown`, mapped in `from_source_write` and `from_approval`. With the `0004`:214-216 comment | 60 lines of code, 120 of tests | lead; implemented (#274) |
+| 1 | Policy type with its six keys, `rsa2048` and `rsa` included, variable, start validation, mirrored column with its `DEFAULT`, `change_algorithms` event, W1 with its bound acknowledgement; the derivation of a keyset key's policy key (the curve, or for `kty` `RSA` the bit length of `n` as `modulus_bits` computes it, `key.rs`:539-544: 2048 is `rsa2048`, else `rsa`; section 2), used by the start WARN count; `key_algorithm` on credentials and checkers, written at every enrollment: the algorithm returned with the hash, bootstrap's parameter, the issue's `administrative_operation.credential_key_algorithm` column, the restore copying it and refusing a `NULL` one (`not_restorable`); the start WARN count; no policy refusal anywhere. `runtime_privileges.sql`: the `UPDATE` column lists of `instance_security_policy` (:49) gain `signature_algorithm_policy`, for the mirror, and of `resource_server_checker` (:56) gain `key_algorithm`, since a rotation updates `public_mtls_identity` and its algorithm together; `admin_credential.key_algorithm` and `administrative_operation.credential_key_algorithm` are written by inserts only, covered by the table-level `INSERT` grants, and stay out of their `UPDATE` lists (:69, :72). With IR-053's and identity-registry's column lists, tasks §3, IR-059, the README, the recovery module docs, the mirror proposal's O3 and column table | 500 code, 800 tests, `0002`, `0003` and `0005` amended | lead; unblocked: U3 ruled W1 (2026-12-04) |
+| 2a | The identity ruling's amendment: a deployment policy may refuse either accepted algorithm (identity-registry §7.3, design :808, tasks :1028). Docs only | docs | authorised by U1 (the user, 2026-12-04) |
+| 2 | Enforcement, reading the row: identity writers and re-enables, the local socket (issue and restore), keyset create and re-enable at request and approval (F2, F5), the per-key RSA size check (`rsa2048` or `rsa`) after the parse, trust source writes with the added-name rule (an RSA name refused only when both RSA keys are); typed errors and their 400 `invalid_request` or 409 `not_approvable`, existing codes (public-api's per-route refusals); `use_flagged_algorithm` events (none at bootstrap) and WARN | 500 code, 900 tests | lead; unblocked (U1, U2); its identity refusals after 2a |
+| 3 | The listing endpoint (after the S4 write router and S6), listing `rsa2048` and `rsa` apart; no response body gains a member, on either transport (section 4; U6) | 200 code, 300 tests | lead (contracts); unblocked |
+| 4 | `blocked`: handshake refusal and per-request refusal (after S6), verifier and fetcher filter (after T11.7, T11.2) | 200 code, 400 tests | deferred: U2 ruled refuse new only (2026-12-04); not built unless the user asks again |
+| 5 | Metrics | 50 code once an exporter exists | deferred: U6 ruled logs and audit only until an exporter exists (2026-12-04) |
+| W2/W3 | Operator-attributed widening | 250 code, 400 tests, after S6 | not taken: U3 ruled W1 |
 
-Order: 0 any time; 1; 2a before 2 refuses any identity key (2's keyset
-and source parts need not wait); 3 and 4 when their dependencies land.
-Slice 1 needs no answer to U1 (it changes no default) and slice 2 none
-to U2 (it builds `refused` only). No new dependency in any slice.
+Order: 0 done (#274); 1; 2a before 2 refuses any identity key (2's
+keyset and source parts need not wait); 3 when its dependencies land.
+Slices 1 to 3 and 2a are unblocked by the user's rulings of 2026-12-04;
+slices 4 and 5 stay deferred, 5 on a metrics exporter. RSA-2048 is
+inside slices 1 to 3: slice 1 derives it from the modulus, slice 2
+enforces it, slice 3 lists it. No new dependency in any slice.
 
 ## Questions
 
 For the user (U), decision-shaped:
 
-1. **U1. Defaults, per algorithm:** for keysets and enrolled identities,
-   which of `p256`, `ed25519`, `p384`, `p521` and `rsa` should be
-   `allowed`, `flagged` or `refused` by default? Recommended until you
-   rule: all `allowed`, `p256` and `ed25519` settable to `flagged` or
-   `refused` per deployment. Your request groups Ed25519 with P-256; the
-   recovery key stays Ed25519 either way (ADR-013 item 7). If the
-   advisory you cited names other curves or key sizes, they are the same
-   question; we have not read it. Refusing either identity algorithm
-   amends your canonical-identity ruling (slice 2a).
-2. **U2. What refused means for existing objects:** refuse new only
-   (recommended), or also stop verifying existing credentials, keysets
-   and tokens in flight (`blocked`)? Your "disable" can mean `blocked`,
-   or operators disabling what the listing names, which works today.
-3. **U3. Widening:** a start-time acknowledgement that names one
+1. **U1. Defaults, per algorithm.** **Decided** (the user, 2026-12-04,
+   relayed by the lead): every key `allowed` by default, `p256`
+   flaggable per deployment; 2048-bit RSA flaggable on its own, as the
+   `rsa2048` key, apart from `rsa`, every other accepted size (section
+   2). The recovery key stays exempt and Ed25519 for the first alpha
+   release, and must eventually move to ML-DSA or a hybrid scheme (tasks
+   T13.11; U7). Refusing an identity algorithm by deployment policy is
+   allowed, which authorises slice 2a. Original question: for keysets and
+   enrolled identities, which of `p256`, `ed25519`, `p384`, `p521` and
+   `rsa` should be `allowed`, `flagged` or `refused` by default?
+   Recommended then: all `allowed`, `p256` and `ed25519` settable to
+   `flagged` or `refused` per deployment; refusing either identity
+   algorithm amends the canonical-identity ruling (slice 2a).
+2. **U2. What refused means for existing objects.** **Decided** (the
+   user, 2026-12-04, relayed by the lead): refuse new only; `blocked` is
+   not built (slice 4 deferred). Original question: refuse new only, or
+   also stop verifying existing credentials, keysets and tokens in
+   flight (`blocked`)?
+3. **U3. Widening.** **Decided** (the user, 2026-12-04, relayed by the
+   lead): W1 as proposed, a start-time acknowledgement bound to one
    transition (the policy it widens from, the policy it widens to, and
    the last change's event, so it passes one start and never again),
-   audited as `system` (W1, recommended now; it gates a mirror write,
-   which the mirror rule does not do, and a stale narrower replica
-   restarting mid-rollout forces a fresh acknowledgement), or an
+   audited as `system`. Original question: W1, or an
    operator-attributed online write (W2 or W3)?
-4. **U4. TLS:** limit the policy to enrolled keys and keysets
-   (recommended), or also cover TLS: the audit sink's and the database's
-   keys and certificates, the future admin listener and outbound
-   fetchers, and the TLS key agreement groups?
-5. **U5. Scope:** deployment-wide (recommended), or a per-tenant policy as
-   well?
-6. **U6. Metrics:** logs and audit only until an exporter exists
-   (recommended), or build an exporter for this?
+4. **U4. TLS.** **Decided** (the user, 2026-12-04, relayed by the lead):
+   out of scope; the policy covers enrolled keys and keysets only.
+   Original question: also cover TLS (the audit sink's and the
+   database's keys and certificates, the future admin listener and
+   outbound fetchers, and the TLS key agreement groups)?
+5. **U5. Scope.** **Decided** (the user, 2026-12-04, relayed by the
+   lead): deployment-wide; no per-tenant policy.
+6. **U6. Metrics.** **Decided** (the user, 2026-12-04, relayed by the
+   lead): logs and audit only, until an exporter exists; no `warnings`
+   member on the wire (section 4). Original question: logs and audit
+   only, or build an exporter for this?
+7. **U7. The recovery key's move off Ed25519** (open; follows from U1):
+   when, and how? Which scheme (ML-DSA alone, or which hybrid with
+   Ed25519, and its encoding); the revisit of ADR-013 item 7 ("Ed25519
+   via `ed25519-dalek`") and of the raw 32-byte encoding
+   (identity-registry :624-627), with any new dependency it needs; and
+   the migration of an enrolled recovery key, which no online path may
+   replace (OQ-TM-15): presumably one signed restore that enrolls the
+   new key, as a rotation does today (inferred). Not needed for the
+   first alpha release.
 
 For the lead (L):
 
-- **L1.** Slice 0 now, ahead of the user's answers?
+- **L1.** Slice 0 now, ahead of the user's answers? Done: slice 0 is
+  implemented (#274).
 - **L2.** The conformance ID or sub-ID range for the new cases.
 - **L3.** Enforce the mirrored row read under each request's lock, as
   `single_actor_mode` is, with checker writes gaining a `FOR SHARE`
@@ -892,7 +1025,9 @@ For the lead (L):
   rows, bootstrap under its own `FOR UPDATE` (section 2)?
 - **L4.** Accept that W1 gates a mirror write, a departure from the
   mirror proposal's "Clearing a sink is not a widening", with the
-  `<event>;<from>;<to>` acknowledgement of section 3?
+  `<event>;<from>;<to>` acknowledgement of section 3? The user ruled W1
+  as proposed (U3, 2026-12-04), which takes the departure; what remains
+  for the lead is the acknowledgement's form, a pick.
 - **L5.** Recovery: the replacement key's algorithm as
   `administrative_operation.credential_key_algorithm`, outside the
   signed plan, in slice 1; a `NULL` one always refused with a new
@@ -905,10 +1040,11 @@ For the lead (L):
   parses exactly (section 4). Is a negotiated local `*.v2.json`, or an
   `admin_http` fixture v2 with the client's shape change and a
   mixed-version test before S9, wanted later, or are WARN, audit and the
-  listing enough?
+  listing enough? Settled for now by U6 (2026-12-04): logs and audit
+  only, no `warnings` member on the wire.
 - **L7.** `blocked` on an established admin connection: refuse per
   request at the credential lookup (recommended), or tear the
-  connection down?
+  connection down? Deferred with slice 4 (U2: `blocked` is not built).
 - **L8.** For `oidc_discovery`, is a fetched key "new use" (so
   `refused` empties the cache at the next refresh), and is "added" the
   set difference over the stored list?
@@ -970,7 +1106,10 @@ Each slice changes these with its code (section 7; not edited here):
 - The content, number and date of the advisory the user cited: not read,
   not researched.
 - Which signature schemes `rustls`' `ring` default provider verifies for
-  the audit sink, and what `sqlx`'s `tls-rustls` accepts.
+  the audit sink, and what `sqlx`'s `tls-rustls` accepts; which RSA sizes
+  `rustls` accepts for the sink's client key and its peers' certificates.
+- "Where the RSA size is observable today" (section 1): read in the code
+  at `06eaed0`, not exercised.
 - That no golden transcript changes under `p256 = flagged`: from reading
   the journeys, not run.
 - Which tests pin the policy row's columns or the trigger's arguments:

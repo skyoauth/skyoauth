@@ -613,11 +613,14 @@ Windows keystores in CI need their own setup).
   macOS with the ACL residual.
 - **Windows** (lead, 2026-12-03, item 13): no ACL check is claimed; the
   permission bits have no equivalent `std` reads, as for D1's seed file.
-  Until the user decides (open question 2), the recommendation is to
-  refuse the file key source on Windows in S9a: every `remote` command is
-  parsed, then exits 2 with fixed text before any file is read, as D2's
-  online commands do on Windows. The binary and its TLS stack still build
-  and are tested there.
+  The user accepted the file key source on Windows with no protection
+  checked until S9c (open question 2, decided 2026-12-04; read as option
+  (b), inferred): the residual is documented and the help warns of it, as
+  D1 does for the seed file. The lead's earlier recommendation, to refuse
+  the file key source on Windows in S9a (exit 2 with fixed text before any
+  file is read, as D2's online commands do), is not taken unless the
+  reading of the ruling as option (b) is corrected. The binary and its TLS
+  stack build and are tested there.
 
 ## Tests
 
@@ -719,8 +722,12 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 1. **User decision: the `rustls` edge** of `operator/` (the exact line,
    one lock edge, no new package; 11 packages on x86_64 Linux, and over
    every target 11 plus 10 Windows crates). It widens the trust surface;
-   the lead recommends approval.
-2. **User decision: Windows key-file protection until S9c.** Options:
+   the lead recommends approval. **Decided** (the user, 2026-12-04,
+   relayed by the lead): approved for S9a.
+2. **User decision: Windows key-file protection until S9c.** **Decided**
+   (the user, 2026-12-04, relayed by the lead): accepted until S9c, that
+   is the file key source on Windows with no protection checked, read as
+   option (b) (inferred). Options:
    (a) refuse the file key source on Windows in S9a (exit 2, as D2's online
    commands) until a Windows adapter exists; (b) accept it with no
    protection checked, the residual documented and the help warning of it,

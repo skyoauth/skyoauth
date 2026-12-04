@@ -514,8 +514,21 @@ The instance security policy is one `InstanceSecurityPolicy` row per instance
   trust or credential reference are not stored in the database: the row holds
   only `audit_sink_config_digest` and `audit_sink_validated_at`, and observed sink
   health is a metric and health signal, not a revisioned row. A sink
-  configuration change takes effect only on restart and first emits a sink
-  changed event to the old sink, plus an audit event. "Configured" means set
+  configuration change takes effect only on restart. Its audit event,
+  `instance_security_policy.change_sink` (IR-059), is the sink-changed
+  record: when the sink changes from one sink to another (also through a
+  restart with none), the new sink's stream MUST start with that event,
+  and the events before it are not sent to the new sink; those the old
+  sink had not received stay in the database chain (IR-055; inferred).
+  When the deployment supplies the previous sink's settings
+  (`SKYOAUTH_AUDIT_SINK_PREVIOUS_*`), the old sink is drained best-effort,
+  so it may never receive the notice. The forwarder sends periodic
+  heartbeat frames carrying the chain's head sequence and hash, so that a
+  receiver notices a sink that stopped (the user, 2026-12-04, relayed by
+  the lead: option (ii) of `docs/proposals/audit-sink-forwarder.md`,
+  D6d). A first configuration, with no earlier sink, forwards from the
+  chain's first event, with no handover (that proposal's "Transitions the
+  handover must cover"). "Configured" means set
   and validated at startup: the endpoint is set and the current configuration
   passed validation, and `audit_sink_validated_at` MUST correspond to the
   current `audit_sink_config_digest`, so an endpoint that is present but

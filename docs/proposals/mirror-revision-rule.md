@@ -330,8 +330,11 @@ a change emits an audit event" (tasks :465; IR-053; ADR-008 OQ-ADR008-3,
 - `outcome` `success` (inferred, as the other events; the value set is
   inferred).
 
-The sink-changed record that IR-053 sends "first ... to the old sink" is
-the external sink's, not a row write, and is outside this proposal.
+The sink-changed record that IR-053 sent "first ... to the old sink" is
+the external sink's, not a row write, and is outside this proposal. Since
+the user's ruling on D6d (2026-12-04, relayed by the lead), IR-053 makes
+the `change_sink` event above that record, sent as the first event of the
+new sink's stream, with a best-effort drain of the old one.
 
 ### 7. The S2a and S8 split
 
