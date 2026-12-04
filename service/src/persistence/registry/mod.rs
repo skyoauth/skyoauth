@@ -16,15 +16,19 @@
 //! (IR-062, IR-063, IR-083; see their modules). The operator identities,
 //! credentials and role bindings of `0005` have their own functions (the
 //! writers that add operator access, `create_admin_identity`,
-//! `create_admin_credential`, `create_admin_role_binding` and
-//! `update_admin_role_binding`, are private to the registry; see "Writers
-//! kept crate-private"), and [`authorize_operator`] looks up whether a
+//! `create_admin_credential`, `insert_admin_credential`,
+//! `create_admin_role_binding` and `update_admin_role_binding`, are private
+//! to the registry; see "Writers kept crate-private"; the lists
+//! [`list_admin_identities`], [`list_admin_credentials`] and
+//! [`list_admin_role_bindings`] leave a credential's key and trust anchor
+//! out), and [`authorize_operator`] looks up whether a
 //! presented operator credential holds a role in a scope (design section
 //! 7.2; API-002, API-120; see its module for the one-way rules, the
 //! reserved actor IDs and what the lookup does not do), and
 //! [`authenticate_operator`] whether it is usable at all.
 //! [`bootstrap_instance`] bootstraps the instance once: the policy row, the
-//! closed recovery state, the first `security_admin` and its audit event,
+//! closed recovery state, the first `security_admin`, whose credential
+//! identity it derives from the DER key it is given, and its audit event,
 //! in the caller's transaction (design section 7.2; T13.4, T13.6; see its
 //! module for the adopt rule and closure). [`issue_recovery_challenge`] and
 //! [`restore_operator`] are break-glass operator restoration: an expiring
@@ -345,7 +349,9 @@
 //!
 //! - the trust keyset version and trust source writers (`pub(crate)`,
 //!   PR 9; see "IDs, revisions and updates");
-//! - `create_admin_identity`, `create_admin_credential` and
+//! - `create_admin_identity`, `create_admin_credential` (which derives the
+//!   credential's `public_identity` from its DER key),
+//!   `insert_admin_credential` (which stores a given one) and
 //!   `create_admin_role_binding`, visible only within this registry
 //!   (`pub(super)`, PR 10): [`bootstrap_instance`] and
 //!   [`restore_operator`] enroll an operator with them, and nothing else in
@@ -482,8 +488,10 @@ pub(crate) use audience::{
     update_audience_tenant_assignment, update_resource_action, update_resource_server,
     update_resource_server_checker,
 };
+#[cfg(feature = "test-support")]
+pub use bootstrap::BootstrapRequest;
 pub use bootstrap::{
-    BootstrapError, BootstrapOutcome, BootstrapRequest, InstanceIdError,
+    BootstrapError, BootstrapInput, BootstrapOutcome, InstanceBootstrap, InstanceIdError,
     RECOVERY_PUBLIC_KEY_LENGTH, bootstrap_instance,
 };
 // Crate-private: `crate::local_transport` (Unix only) checks a request's
@@ -548,17 +556,22 @@ pub(crate) use operation::{
 };
 pub use operation::{get_administrative_operation, list_open_administrative_operations};
 pub use operator::{
-    AdminCredential, AdminIdentity, AdminRoleBinding, AdminRoleBindingChanges, AuthorizedOperator,
-    DEPLOYMENT_OPERATOR_ACTOR, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
+    AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
+    AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, MAX_TRUST_ANCHOR_REF,
+    NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
     OperatorRequest, OperatorScope, RECOVERY_KEY_ACTOR_PREFIX, authenticate_operator,
     authorize_operator, authorize_operator_locked, disable_admin_identity, get_admin_credential,
-    get_admin_identity, get_admin_role_binding, is_reserved_actor_id, recovery_key_actor,
+    get_admin_identity, get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
+    list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
     revoke_admin_credential,
 };
 // Private to the registry: `bootstrap` and `recovery` enroll an operator
 // with them; tests reach them through `test_support` (second-approver
 // proposal, PR 10).
-use operator::{create_admin_credential, create_admin_identity, create_admin_role_binding};
+use operator::{
+    create_admin_credential, create_admin_identity, create_admin_role_binding,
+    insert_admin_credential,
+};
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 pub use recovery::{
     ChallengeError, ChallengeStatus, DEFAULT_CHALLENGE_TTL, EnrolledCredential, EnrolledState,

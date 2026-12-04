@@ -4152,7 +4152,9 @@ async fn an_issue_for_a_registered_key_is_a_conflict() {
 /// characters that the credential table's own check refuses (read from the
 /// catalog and evaluated by the database): over U+0001 to U+00A1 and other
 /// Unicode spaces, every value the transport accepts the database accepts,
-/// and the other way round. U+0085 (a C1 control) is refused by both.
+/// and the other way round. U+0085 (a C1 control) is refused by both. The
+/// registry's shared check (`registry::is_valid_trust_anchor_ref`, which
+/// bootstrap and a restore's plan apply) gives the same answer for each.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_trust_anchor_check_is_the_databases() {
@@ -4215,6 +4217,12 @@ async fn the_trust_anchor_check_is_the_databases() {
             _ => panic!("U+{:04X}: {reply}", u32::from(c)),
         };
         assert_eq!(transport, database, "U+{:04X}", u32::from(c));
+        assert_eq!(
+            registry::is_valid_trust_anchor_ref(&value),
+            transport,
+            "U+{:04X}",
+            u32::from(c)
+        );
         if !database {
             refused.push(u32::from(c));
         }

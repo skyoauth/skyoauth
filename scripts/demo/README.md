@@ -2,8 +2,8 @@
 
 The player, the transcript checker and the render script of
 [the demo walk-through proposal](../../docs/proposals/demo-walkthroughs.md)
-(§2 "The mechanism", §5, §6). Three journeys exist, M1a-6, M1a-8 and
-M1a-9, with their golden transcripts in `tests/demo/golden/m1a/`
+(§2 "The mechanism", §5, §6). Four journeys exist, M1a-5, M1a-6, M1a-8
+and M1a-9, with their golden transcripts in `tests/demo/golden/m1a/`
 ([Journeys and golden transcripts](#journeys-and-golden-transcripts),
 below); the other
 transcripts here are invented samples, `sample/sample.transcript.jsonl`
@@ -66,9 +66,11 @@ value, the later ones labelled `#2`, `#3`, ...
 
 The journeys are Rust tests of the `pg` target of `skyoauth-scenarios`, in
 `tests/demo/` (`demo::runner`, `demo::redaction` and one module per
-journey, today `demo::m1a_6`, `demo::m1a_8` and `demo::m1a_9`; layout
-§1.2, "Demo journeys"). Each drives
-the service libraries on fresh test databases and writes a transcript
+journey, today `demo::m1a_5`, `demo::m1a_6`, `demo::m1a_8` and
+`demo::m1a_9`; layout §1.2, "Demo journeys"). Each drives
+the service libraries on fresh test databases (M1a-5 also the service's
+deployment-local transport on a private socket, with raw JSON lines, and
+the `skyoauth-operator` library as the workstation) and writes a transcript
 that passes the format and redaction checks (the rules of
 `transcript.mjs`, mirrored in Rust and pinned to this file) before
 anything is written. It always runs in the `scenarios-pg` job; it needs
@@ -131,16 +133,20 @@ cargo nextest run --locked -p skyoauth-scenarios --test pg -E 'test(/^demo::/)'
   the word fails the journey's tests: `skyoauth-operator status` in a
   `command` is refused as "the value of the database URL's user",
   "... password" or "... database". The Node checker does not see the URL,
-  so `check-milestone` alone would not catch it. A journey run against such
-  a URL locally must use a URL without the word, as CI does. The test
+  so `check-milestone` alone would not catch it. A journey run locally
+  must use a URL with no such component, as CI does: the matcher registers
+  each complete decoded user, password and database name (and host) as one
+  value, so a URL whose component merely contains the word (a role
+  `build_skyoauth`) does not refuse it; only a component equal to
+  `skyoauth` does. The test
   databases' and templates' names (`skyoauth_scn_...`, `skyoauth_scn_tpl_...`
   in `tests/src/pg.rs`, also matched by prefix in
   `tests/harness/pg_runtime_role.rs`) need no change: each name is
   registered whole, and only a record that holds a whole name is refused
   through it. The three CI jobs' URLs, their `postgres` service
   containers and `pg_isready` health commands change together
-  (`scripts/ci/publish-badges.test.mjs` requires the coverage job's URL to
-  equal `service-nextest`'s).
+  (`scripts/ci/publish-badges.test.mjs` requires the coverage job's and
+  the `scenarios-pg` job's URLs to equal `service-nextest`'s).
 
 ## Transcript format
 
@@ -762,7 +768,8 @@ published one (its id is `M1a`, but it is invented).
 - **The timeout.** The render job's `timeout-minutes` is 15 (setup, the
   e2e test and the sample transcript's render) plus, for each golden
   milestone, twice its video length in minutes plus 2, rounded up; with no
-  golden milestone it is 15; with `m1a` (M1a-6, M1a-8 and M1a-9) it is 31.
+  golden milestone it is 15; with `m1a` (M1a-5, M1a-6, M1a-8 and M1a-9) it
+  is 35.
   `workflows.test.mjs` computes the value from the committed golden
   directories (`expectedTimeoutMinutes`: the length of the stream as
   played with `--commit`) and fails until the workflow has it.
