@@ -124,8 +124,8 @@ requires revision 1 on insert and exactly +1 on every update. The
   which reads no table and pins `search_path` to `pg_catalog, pg_temp`. Its
   arguments name the mirrored columns, `single_actor_mode`,
   `audit_sink_config_digest`, `audit_sink_validated_at` and
-  `signature_algorithm_policy` (the last added 2026-12, below). Every other
-  column but `revision` is operator-owned: `widening_second_approver`,
+  `signature_algorithm_policy` (the last added 2026-12-04, below). Every
+  other column but `revision` is operator-owned: `widening_second_approver`,
   `instance_id` and any column added later unless it is named as mirrored.
   The function diffs the old and new rows as `jsonb`, as
   `skyoauth_reject_immutable_change(…)` does, so no such column can slip
@@ -190,6 +190,26 @@ requires revision 1 on insert and exactly +1 on every update. The
   `0002` again: a database created from the earlier text is recreated,
   not migrated.
 
+- **Instance event index** (amended in place on 2026-12-10 under the
+  pre-beta exception, "Conventions"; W1 of
+  `docs/proposals/signature-algorithm-policy.md`, section 3).
+  `audit_event_instance_action_object_id_sequence_idx`, a partial index
+  on `audit_event (action, object_id, sequence DESC) WHERE tenant_id IS
+  NULL`, serves the startup mirror's lookup of the instance's latest
+  `instance_security_policy.change_algorithms` event, which filters on
+  exactly those (`tenant_id IS NULL`, `action`, `object_id`) and takes the
+  highest `sequence`: it reads one index entry under the policy row's
+  lock and the start's bound instead of scanning the instance's history.
+  Its predicate is the query's `tenant_id IS NULL`, so the planner can
+  prove it whatever the bound values. The amendment changes the checksum
+  of `0002` again: a database created from the earlier text is recreated,
+  not migrated.
+
+  | Index                                                | Serves                                  |
+  | ---------------------------------------------------- | --------------------------------------- |
+  | `audit_event_tenant_id_sequence_idx`                 | a tenant's events in chain order        |
+  | `audit_event_instance_action_object_id_sequence_idx` | an instance's latest event of an action |
+
 - **Principal names** (amended in place on 2026-11-24 under the pre-beta
   exception, "Conventions"). `principal_tenant_id_kind_name_key`,
   `UNIQUE (tenant_id, kind, name)`, makes a principal's `name` unique
@@ -252,7 +272,8 @@ requires revision 1 on insert and exactly +1 on every update. The
   only advance by one to an existing event; and a deferred check fails the
   commit if the head has not reached every event the transaction inserted.
   `audit_event (tenant_id, sequence)` is indexed for per-tenant reads in
-  chain order.
+  chain order, and instance-scope events by action and object ("Instance
+  event index" above).
 - **Absent values in audit events.** `previous_revision` and
   `new_revision` are `NULL` when there is no such revision (a create has no
   previous revision; tenants and principals carry none yet), as are
@@ -795,8 +816,8 @@ The database does not enforce these rules; the service must:
   stored list, never one the stored row holds (slice 0 of
   `docs/proposals/signature-algorithm-policy.md`). The database checks only
   that the names are non-empty; the `0004` comment on the column says so
-  since its pre-beta amendment (2026-12, a comment-only change like the one
-  of the `0002` trigger above: it changes the checksum of `0004`, and a
+  since its pre-beta amendment (2026-12-04, a comment-only change like the
+  one of the `0002` trigger above: it changes the checksum of `0004`, and a
   database created from the earlier `0004` is recreated, not migrated);
 - resolve `ca_bundle_ref` and `reviewer_credential_ref` only within the
   tenant's secret namespace (IR-034);

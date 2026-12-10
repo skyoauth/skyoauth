@@ -93,6 +93,10 @@
 //! may enable it, and no endpoint may call this module: an endpoint calls
 //! the gated `submit_*` writes of [`crate::trust::keyset`] and
 //! [`crate::trust::source`], and the approval of [`crate::operation`].
+//!
+//! Besides the writers, it exposes the text of two read statements of the
+//! start, [`LATEST_CHANGE_ALGORITHMS`] and [`COUNT_KEYSET_VERSIONS_PAGE`],
+//! so tests can check the plan of one and what the other fetches.
 
 use std::time::SystemTime;
 
@@ -713,6 +717,19 @@ pub async fn record_validation(
     )
     .await
 }
+
+/// The statement of the policy mirror's W1 lookup of the instance's
+/// latest `change_algorithms` event (`$1` the action, `$2` the
+/// `instance_id`), so a test can read its plan. Tests only.
+pub const LATEST_CHANGE_ALGORITHMS: &str = mirror::LATEST_CHANGE_ALGORITHMS;
+
+/// The page statement of
+/// [`count_keyset_versions_by_policy_key`](super::count_keyset_versions_by_policy_key)
+/// (`$1` the ID to read after or `NULL`, `$2` the page size; the largest
+/// set it fetches, [`crate::jwk::MAX_STORED_BYTES`], is a literal of the
+/// statement), so a test can see which sets the count fetches, at the
+/// bound the count uses. Tests only.
+pub const COUNT_KEYSET_VERSIONS_PAGE: &str = trust::COUNT_PAGE_ROWS;
 
 /// [`record_validation`] in the caller's transaction (`pub(crate)`
 /// `mirror::record_validation_in`). Tests only.

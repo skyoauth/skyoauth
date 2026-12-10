@@ -32,6 +32,7 @@ use std::{
 
 use runtime_server::{RuntimeDb, Server, all_output, server_command, spawn_until_listening};
 use skyoauth_service::persistence::PgPool;
+use sqlx::AssertSqlSafe;
 
 /// How long a refused start may take: the database steps are local.
 const EXIT_DEADLINE: Duration = Duration::from_secs(60);
@@ -473,7 +474,9 @@ async fn an_invalid_signature_algorithm_policy_refuses_the_start_without_echoing
 
 /// A start that widens the row's policy without the acknowledgement is
 /// refused (exit 1, nothing written) and prints the acknowledgement that
-/// would pass; with it the start applies the widening and logs a WARN that
+/// would pass; with another value set it is refused too, after a WARN that
+/// the value did not match, which never shows it; with the right one the
+/// start applies the widening and logs a WARN that
 /// it matched; while the variable stays set each later start logs a WARN
 /// that it was ignored. A flagged key logs one WARN with its count, and an
 /// `ed25519` that is not allowed the recovery key's exemption, all before
@@ -510,6 +513,40 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
         )),
         "{text}"
     );
+    assert!(!text.contains("listening"), "{text}");
+    assert!(
+        !text.contains("signature_algorithm.widening_acknowledged"),
+        "{text}"
+    );
+    assert_eq!(history(&runtime.pool).await, before);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(NO_P256));
+
+    // A stale or mistyped value: refused the same way, after a WARN that
+    // it did not match, which never shows it.
+    let mut command = server_command(Some(&runtime.url));
+    command.env(
+        "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING",
+        "initial;value-7c1d",
+    );
+    let (code, text) = run_to_exit(command);
+    assert_eq!(code, Some(1), "{text}");
+    let unmatched = alert_line(&text, "signature_algorithm.widening_acknowledged");
+    assert!(unmatched.contains(" WARN "), "{unmatched}");
+    assert!(
+        unmatched.contains("does not match the widening this start needs"),
+        "{unmatched}"
+    );
+    assert!(
+        unmatched.contains(&format!("signature_algorithms={ALL_ALLOWED}")),
+        "{unmatched}"
+    );
+    assert!(
+        text.contains(&format!(
+            "set SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly {acknowledgement}"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("value-7c1d"), "{text}");
     assert!(!text.contains("listening"), "{text}");
     assert_eq!(history(&runtime.pool).await, before);
     assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(NO_P256));
@@ -576,6 +613,65 @@ async fn a_widening_start_needs_the_acknowledgement_it_prints() {
             "instance_security_policy.change_algorithms"
         ]
     );
+    runtime.drop().await;
+}
+
+/// The RFC 7517 appendix A.1 P-256 key's coordinates.
+const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
+
+/// A stored keyset version longer than the stored-set limit
+/// (`MAX_STORED_BYTES`, 256 KiB), seeded with plain SQL, is counted as
+/// unreadable by the start's count of the keyset versions on a flagged
+/// key, without being fetched: a WARN, never a refusal. The server logs the
+/// readable version on its key and the unreadable one apart, both before
+/// it listens, and serves.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_oversized_stored_keyset_is_a_warn_of_the_flagged_count_not_a_refusal() {
+    let runtime = RuntimeDb::create().await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        r#"INSERT INTO tenant (id, name, secret_namespace, status)
+               VALUES ('ten_a', 'a', 'ns_a', 'enabled');
+           INSERT INTO trust_keyset (id, tenant_id, name, status)
+               VALUES ('ks_1', 'ten_a', 'partner', 'enabled');
+           INSERT INTO trust_keyset_version (id, tenant_id, keyset_id, public_jwks,
+               fingerprint, effective_at, expires_at, status, provenance)
+               VALUES ('kv_p256', 'ten_a', 'ks_1',
+                   '{{"keys": [{{"kty": "EC", "kid": "a", "crv": "P-256",
+                     "x": "{P256_X}", "y": "{P256_Y}"}}]}}',
+                   'sha256:01', '2026-01-01Z', NULL, 'enabled', '{{"uploaded_by": "adm_1"}}');
+           INSERT INTO trust_keyset_version (id, tenant_id, keyset_id, public_jwks,
+               fingerprint, effective_at, expires_at, status, provenance)
+               SELECT 'kv_over', tenant_id, keyset_id,
+                   jsonb_set(public_jwks, '{{pad}}', to_jsonb(repeat('x', 300000))),
+                   fingerprint, effective_at, expires_at, status, provenance
+               FROM trust_keyset_version WHERE id = 'kv_p256';"#
+    )))
+    .execute(&runtime.pool)
+    .await
+    .unwrap();
+
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged");
+    let (server, lines) = spawn_until_listening(command);
+    let flagged: Vec<&str> = lines
+        .lines()
+        .filter(|line| line.contains("alert=\"signature_algorithm.flagged\""))
+        .collect();
+    assert_eq!(flagged.len(), 2, "{lines}");
+    assert!(
+        flagged.iter().all(|line| line.contains(" WARN ")),
+        "{lines}"
+    );
+    assert!(flagged[0].contains("key=p256 keyset_versions=1"), "{lines}");
+    assert!(
+        flagged[1].contains("unreadable_keyset_versions=1"),
+        "{lines}"
+    );
+    let listening = lines.find("listening").unwrap();
+    assert!(lines.find(flagged[1]).unwrap() < listening, "{lines}");
+    stop(server, &lines);
     runtime.drop().await;
 }
 

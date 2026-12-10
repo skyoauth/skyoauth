@@ -17,7 +17,8 @@ use skyoauth_service::{
         registry::{
             self, PolicyKeyCounts, RegistryError,
             mirror::{
-                self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirroredSink, SyncOutcome,
+                self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirrorError, MirroredSink,
+                SyncOutcome,
             },
         },
     },
@@ -151,10 +152,13 @@ async fn main() -> ExitCode {
 /// nothing: connections wait in its backlog until then, and are closed with
 /// it if the start is refused. A mirror that fails refuses the start (exit
 /// 1, fail closed: the row would not reflect the deployment), and so does
-/// a policy that widens the row's (a key `refused` there and not here)
-/// unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly
-/// the acknowledgement the refusal prints (W1); a changed row is a WARN
-/// naming the columns, never a digest. With a key `flagged`, the server
+/// a configured policy that widens the row's (a key the row's policy
+/// refuses that the configured policy flags or allows) unless
+/// `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly the
+/// acknowledgement the refusal prints (W1); with that variable set to
+/// another value, a WARN `signature_algorithm.widening_acknowledged` that
+/// does not show it says it did not match. A changed row is a WARN naming
+/// the columns, never a digest. With a key `flagged`, the server
 /// then counts the enabled keyset versions on each flagged key, bounded as
 /// the mirror, and logs one WARN `signature_algorithm.flagged` per flagged
 /// key before it serves; a count that fails or runs out of time is a WARN,
@@ -303,6 +307,7 @@ async fn serve() -> Result<(), String> {
     let outcome = match mirrored {
         Some(Ok(Ok(outcome))) => outcome,
         Some(Ok(Err(err))) => {
+            log_unmatched_acknowledgement(&err, &algorithms);
             drop(listeners);
             pool.close().await;
             return Err(refused_by_mirror(&err.to_string()));
@@ -591,6 +596,25 @@ fn log_algorithm_policy(outcome: &SyncOutcome, policy: &AlgorithmPolicy) {
             ed25519 = %policy.state(PolicyKey::Ed25519),
             "{SIGNATURE_ALGORITHMS_VAR} does not allow ed25519, but the recovery key is exempt \
              and stays Ed25519"
+        );
+    }
+}
+
+/// The WARN of a set `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`
+/// on a start the mirror refused because the acknowledgement does not
+/// match the widening ([`MirrorError::WideningNotAcknowledged`]): a stale
+/// or mistyped value. Like the lines of [`log_algorithm_policy`], it never
+/// shows the configured value; the refusal names the one that would pass.
+/// Nothing for any other refusal, which says nothing of whether it matched.
+fn log_unmatched_acknowledgement(err: &MirrorError, algorithms: &ConfiguredAlgorithms) {
+    if algorithms.acknowledge_widening.is_some()
+        && matches!(err, MirrorError::WideningNotAcknowledged { .. })
+    {
+        tracing::warn!(
+            alert = "signature_algorithm.widening_acknowledged",
+            signature_algorithms = %algorithms.policy,
+            "{ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} is set, but it does not match the widening \
+             this start needs, so it was ignored and the start is refused"
         );
     }
 }

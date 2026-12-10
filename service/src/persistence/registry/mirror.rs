@@ -16,7 +16,7 @@
 //! refuses a mirrored change that bumps the revision, and one that also
 //! changes an operator-owned column).
 //!
-//! # The write at start: [`sync`]
+//! # The write at start: [`sync_with_algorithms`]
 //!
 //! One transaction on the runtime pool, begun `READ COMMITTED` whatever
 //! the connection's default, committed after the server bound its listener
@@ -181,8 +181,13 @@ const SELECT_ALGORITHMS: &str =
 
 /// The ID of the latest `change_algorithms` event of the instance `$2`
 /// (`$1` the action), by `sequence`: the `<event>` of W1's
-/// acknowledgement. Instance-scope events have no tenant.
-const LATEST_CHANGE_ALGORITHMS: &str = "SELECT id FROM audit_event \
+/// acknowledgement. Instance-scope events have no tenant. Its filter and
+/// order are those of the `0002` partial index
+/// `audit_event_instance_action_object_id_sequence_idx`
+/// (`(action, object_id, sequence DESC) WHERE tenant_id IS NULL`), so it
+/// reads one index entry, not the instance's whole history, under the
+/// row lock.
+pub(super) const LATEST_CHANGE_ALGORITHMS: &str = "SELECT id FROM audit_event \
      WHERE tenant_id IS NULL AND action = $1 AND object_id = $2 \
      ORDER BY sequence DESC LIMIT 1";
 
@@ -206,9 +211,10 @@ const RECORD_FAILED: &str = concat!(
     policy_columns!()
 );
 
-/// Every transaction of [`sync`] and `record_validation`, explicitly: under
-/// a `REPEATABLE READ` default (`default_transaction_isolation` set on the
-/// role or the database), a mirror whose insert lost to another inserter
+/// Every transaction of [`sync_with_algorithms`] and `record_validation`,
+/// explicitly: under a `REPEATABLE READ` default
+/// (`default_transaction_isolation` set on the role or the database), a
+/// mirror whose insert lost to another inserter
 /// would fail with `40001` instead of locking the committed row, and a
 /// record that waited for the row's lock would fail the same way.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
@@ -248,8 +254,9 @@ impl fmt::Debug for MirroredSink {
 }
 
 /// The deployment configuration the row mirrors, but the signature
-/// algorithm policy, which [`ConfiguredAlgorithms`] carries (so a caller of
-/// [`sync`] that names no policy keeps its build: it mirrors the default).
+/// algorithm policy, which [`ConfiguredAlgorithms`] carries (so a test
+/// caller of the legacy `sync`, which names no policy, keeps its build: it
+/// mirrors the default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deployment {
     /// `SKYOAUTH_SINGLE_ACTOR_MODE`.
@@ -296,7 +303,8 @@ pub enum Acknowledgement {
     Ignored,
 }
 
-/// What [`sync`] did.
+/// What the mirror did to the columns other than the signature algorithm
+/// policy ([`SyncOutcome::mirror`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorOutcome {
     /// The row's `instance_id`; generated when the row was created.
@@ -330,9 +338,9 @@ impl MirrorOutcome {
 }
 
 /// What [`sync_with_algorithms`] did: the [`MirrorOutcome`] of the other
-/// mirrored columns, which [`sync`] returns alone, and what became of the
-/// signature algorithm policy and its acknowledgement (kept apart, so
-/// [`MirrorOutcome`] keeps its shape for the callers of [`sync`]).
+/// mirrored columns, which the test-only `sync` returns alone, and what
+/// became of the signature algorithm policy and its acknowledgement (kept
+/// apart, so [`MirrorOutcome`] keeps its shape for the callers of `sync`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncOutcome {
     pub mirror: MirrorOutcome,
@@ -438,7 +446,9 @@ impl From<IdError> for MirrorError {
 /// variable) into the policy row: [`sync_with_algorithms`] with
 /// [`ConfiguredAlgorithms::default`], returning its [`SyncOutcome::mirror`].
 ///
-/// **For tests only.** The server calls [`sync_with_algorithms`] with the
+/// **For tests only**, so compiled only with the `test-support` feature,
+/// which only test targets turn on (the A48 scenario and this package's
+/// tests call it). The server calls [`sync_with_algorithms`] with the
 /// configured policy. Called in production, `sync` would mirror the
 /// default whatever the deployment configures: a `flagged` key in the row
 /// would become `allowed`, clearing the flag with no acknowledgement (only
@@ -448,6 +458,7 @@ impl From<IdError> for MirrorError {
 ///
 /// As [`sync_with_algorithms`]: against a row that refuses a key, the
 /// default policy is a widening, refused without its acknowledgement.
+#[cfg(feature = "test-support")]
 pub async fn sync(
     pool: &PgPool,
     deployment: &Deployment,
@@ -675,13 +686,15 @@ pub enum Recorded {
 
 /// Records the result of a validation of the sink whose configuration
 /// digest is `digest`, in one transaction of its own on `pool` (bounded as
-/// [`sync`]), with its `change_sink` event when it writes (see the module
-/// docs). Event IDs come from `ids`; `now` is the event's timestamp. Begun
-/// `READ COMMITTED` whatever the connection's default, as [`sync`].
+/// [`sync_with_algorithms`]), with its `change_sink` event when it writes
+/// (see the module docs). Event IDs come from `ids`; `now` is the event's
+/// timestamp. Begun `READ COMMITTED` whatever the connection's default, as
+/// [`sync_with_algorithms`].
 ///
 /// # Errors
 ///
-/// [`MirrorError`]; nothing is written, except as for [`sync`] when the
+/// [`MirrorError`]; nothing is written, except as for
+/// [`sync_with_algorithms`] when the
 /// `COMMIT`'s answer is lost: the forwarder then writes the result again,
 /// which finds the row already saying so ([`Recorded::Unchanged`]).
 pub(crate) async fn record_validation(
