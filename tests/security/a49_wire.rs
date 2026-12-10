@@ -1439,7 +1439,7 @@ async fn a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing
         let reference = fixture
             .send(Some(&key(seed)), &Method::POST, &missing_uri, "{}")
             .await;
-        assert_ne!(reference.status, StatusCode::OK, "{what}: reference");
+        assert_wire_error(&reference, &forbidden, &format!("{what}: reference"));
         let answer = fixture
             .send(Some(&key(seed)), &Method::POST, &uri, "{}")
             .await;
