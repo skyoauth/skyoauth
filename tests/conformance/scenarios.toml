@@ -1,4 +1,4 @@
-# Conformance scenario registry: A01–A64 (tasks §8) and C01–C10 (design §2).
+# Conformance scenario registry: A01–A65 (tasks §8) and C01–C10 (design §2).
 # The source of the layout §2 scenario table, which
 # scripts/ci/gen-conformance-registry.mjs renders from it; see tests/conformance/README.md.
 # Hand-edit gates_passed, the scenario columns and the stages. The generator
