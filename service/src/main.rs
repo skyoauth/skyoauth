@@ -8,11 +8,18 @@ use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
 use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
 use skyoauth_service::{
+    algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
     ids::RandomIds,
     persistence::{
-        self, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig, PgPool,
-        registry::mirror::{self, Deployment, MirrorOutcome, MirroredSink},
+        self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
+        PgPool, SIGNATURE_ALGORITHMS_VAR,
+        registry::{
+            self, PolicyKeyCounts, RegistryError,
+            mirror::{
+                self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirroredSink, SyncOutcome,
+            },
+        },
     },
 };
 #[cfg(unix)]
@@ -64,8 +71,12 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 unless the schema is migrated and the role passes the start
                 checks (it owns nothing and holds the grants file's
                 privileges); mirrors $SKYOAUTH_SINGLE_ACTOR_MODE (true
-                or false, default false) and the audit sink's
-                configuration digest into the instance security policy
+                or false, default false), the audit sink's
+                configuration digest and $SKYOAUTH_SIGNATURE_ALGORITHMS
+                (key=state pairs, default every key allowed; a widening
+                needs the exact value of
+                $SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING that a
+                refused start prints) into the instance security policy
                 row before it listens; with $SKYOAUTH_AUDIT_SINK_ENDPOINT set,
                 validates the audit sink in the background and forwards
                 the audit events to it (a partial or invalid sink
@@ -128,19 +139,27 @@ async fn main() -> ExitCode {
 /// it cannot listen on (one in use, say) refuses the start (exit 1) before
 /// anything is written; a refusal from here to the mirror's end drops both
 /// bound listeners, which removes the socket, before the pool closes. It
-/// then reads the audit sink's configuration once and
-/// mirrors the deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE` and
-/// the sink's digest (none for a partial or invalid configuration), into
-/// the instance security policy row ([`mirror::sync`], one transaction as
-/// the runtime role, inserting the row if there is none), and only after
-/// the mirror committed does it accept connections, on the socket first,
-/// then on the HTTP listener. A bound listener serves nothing: connections
-/// wait in its backlog until then, and are closed with it if the start is
-/// refused. A mirror that fails refuses the
-/// start (exit 1, fail
-/// closed: the row would not reflect the deployment); a changed row is a
-/// WARN naming the columns, never a digest. A sink configuration with no
-/// sink variable is an INFO line. A partial or invalid one never stops the
+/// then reads the audit sink's configuration once and mirrors the
+/// deployment configuration, `SKYOAUTH_SINGLE_ACTOR_MODE`, the sink's
+/// digest (none for a partial or invalid configuration) and the signature
+/// algorithm policy (`SKYOAUTH_SIGNATURE_ALGORITHMS`, read and checked with
+/// the rest of the configuration, before the server connects), into the
+/// instance security policy row ([`mirror::sync_with_algorithms`], one
+/// transaction as the runtime role, inserting the row if there is none),
+/// and only after the mirror committed does it accept connections, on the
+/// socket first, then on the HTTP listener. A bound listener serves
+/// nothing: connections wait in its backlog until then, and are closed with
+/// it if the start is refused. A mirror that fails refuses the start (exit
+/// 1, fail closed: the row would not reflect the deployment), and so does
+/// a policy that widens the row's (a key `refused` there and not here)
+/// unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` is exactly
+/// the acknowledgement the refusal prints (W1); a changed row is a WARN
+/// naming the columns, never a digest. With a key `flagged`, the server
+/// then counts the enabled keyset versions on each flagged key, bounded as
+/// the mirror, and logs one WARN `signature_algorithm.flagged` per flagged
+/// key before it serves; a count that fails or runs out of time is a WARN,
+/// never a refusal, and a stop signal during it exits 0 without serving.
+/// A sink configuration with no sink variable is an INFO line. A partial or invalid one never stops the
 /// server (IR-053; A19): a [`SinkTask::config_error`] task forwards nothing and raises
 /// `audit_sink.config_invalid`, naming the variable, at once and every 60
 /// seconds. A configured sink gets a [`SinkTask`] on a handle of the
@@ -180,6 +199,11 @@ async fn serve() -> Result<(), String> {
     let config = DatabaseConfig::from_env().map_err(|err| err.to_string())?;
     let single_actor_mode =
         persistence::single_actor_mode_from_env().map_err(|err| err.to_string())?;
+    let algorithms = ConfiguredAlgorithms {
+        policy: persistence::signature_algorithms_from_env()
+            .map_err(|err| format!("the server refuses to start: {err}"))?,
+        acknowledge_widening: persistence::acknowledge_algorithms_widening_from_env(),
+    };
     let addr = listen_addr().await?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
@@ -265,7 +289,14 @@ async fn serve() -> Result<(), String> {
     let mirrored = tokio::select! {
         mirrored = tokio::time::timeout(
             bound.saturating_mul(2),
-            mirror::sync(&pool, &deployment, &ids, SystemTime::now(), bound),
+            mirror::sync_with_algorithms(
+                &pool,
+                &deployment,
+                &algorithms,
+                &ids,
+                SystemTime::now(),
+                bound,
+            ),
         ) => Some(mirrored),
         () = &mut shutdown => None,
     };
@@ -292,8 +323,38 @@ async fn serve() -> Result<(), String> {
         }
     };
     let (local, listener) = listeners;
-    log_mirror(&outcome, &deployment);
-    let mirrored_digest = if outcome.created || outcome.digest_changed {
+    log_mirror(&outcome, &deployment, &algorithms.policy);
+    log_algorithm_policy(&outcome, &algorithms.policy);
+    // Logs only (U6): a count that fails or runs out of time is a WARN,
+    // never a refusal; one dropped mid-statement closes its connection.
+    if !algorithms
+        .policy
+        .keys_in(AlgorithmState::Flagged)
+        .is_empty()
+    {
+        let counted = tokio::select! {
+            counted = tokio::time::timeout(
+                bound.saturating_mul(2),
+                registry::count_keyset_versions_by_policy_key(&pool, bound),
+            ) => Some(counted),
+            () = &mut shutdown => None,
+        };
+        match counted {
+            Some(Ok(counted)) => log_flagged_counts(&algorithms.policy, counted),
+            Some(Err(_)) => tracing::warn!(
+                alert = "signature_algorithm.flagged",
+                "the keyset versions on flagged keys were not counted within twice {}",
+                persistence::ACQUIRE_TIMEOUT_VAR
+            ),
+            None => {
+                tracing::info!("stop signal received while counting the flagged keys; not serving");
+                drop((local, listener));
+                pool.close().await;
+                return Ok(());
+            }
+        }
+    }
+    let mirrored_digest = if outcome.mirror.created || outcome.mirror.digest_changed {
         MirroredDigest::Changed
     } else {
         MirroredDigest::Unchanged
@@ -464,16 +525,17 @@ fn refused_by_mirror(reason: &str) -> String {
 /// already matched, WARN (`policy_mirror.changed`) naming the changed
 /// columns, never a digest (O7(b) of
 /// `docs/proposals/mirror-revision-rule.md`: the mismatch's log line).
-fn log_mirror(outcome: &MirrorOutcome, deployment: &Deployment) {
+fn log_mirror(outcome: &SyncOutcome, deployment: &Deployment, policy: &AlgorithmPolicy) {
     let sink = match deployment.sink {
         MirroredSink::Absent => "absent",
         MirroredSink::Configured { .. } => "configured",
     };
-    if outcome.created {
+    if outcome.mirror.created {
         tracing::info!(
-            instance_id = %outcome.instance_id,
+            instance_id = %outcome.mirror.instance_id,
             single_actor_mode = deployment.single_actor_mode,
             sink,
+            signature_algorithms = %policy,
             "instance security policy row created from the deployment configuration"
         );
         return;
@@ -481,19 +543,86 @@ fn log_mirror(outcome: &MirrorOutcome, deployment: &Deployment) {
     let changed = outcome.changed_columns();
     if changed.is_empty() {
         tracing::info!(
-            revision = outcome.revision,
+            revision = outcome.mirror.revision,
             "instance security policy row matches the deployment configuration"
         );
     } else {
+        // The policy texts are canonical key=state pairs, no secret.
+        let from = outcome
+            .algorithms_changed_from
+            .as_ref()
+            .map_or_else(|| policy.canonical(), AlgorithmPolicy::canonical);
         tracing::warn!(
             alert = "policy_mirror.changed",
             columns = %changed.join(","),
             single_actor_mode = deployment.single_actor_mode,
             sink,
-            revision = outcome.revision,
+            signature_algorithms_from = %from,
+            signature_algorithms = %policy,
+            revision = outcome.mirror.revision,
             "the deployment configuration differed from the instance security policy row; \
              the row now mirrors it, at the same revision"
         );
+    }
+}
+
+/// The start's WARN lines on the signature algorithm policy: whether a
+/// set `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` matched (each
+/// start while it is set), and the recovery key's exemption whenever
+/// `ed25519` is not `allowed` (U1).
+fn log_algorithm_policy(outcome: &SyncOutcome, policy: &AlgorithmPolicy) {
+    match outcome.acknowledgement {
+        Acknowledgement::NotSet => {}
+        Acknowledgement::Applied => tracing::warn!(
+            alert = "signature_algorithm.widening_acknowledged",
+            signature_algorithms = %policy,
+            "{ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} matched the widening this start applied; \
+             it matches no later start, so remove it from the deployment"
+        ),
+        Acknowledgement::Ignored => tracing::warn!(
+            alert = "signature_algorithm.widening_acknowledged",
+            "{ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR} is set, but this start widened nothing, so \
+             it was ignored; remove it from the deployment"
+        ),
+    }
+    if policy.recovery_key_exempt() {
+        tracing::warn!(
+            alert = "signature_algorithm.recovery_key_exempt",
+            ed25519 = %policy.state(PolicyKey::Ed25519),
+            "{SIGNATURE_ALGORITHMS_VAR} does not allow ed25519, but the recovery key is exempt \
+             and stays Ed25519"
+        );
+    }
+}
+
+/// One WARN per flagged key with the number of enabled keyset versions on
+/// it, and one more for stored keysets that could not be read.
+fn log_flagged_counts(policy: &AlgorithmPolicy, counted: Result<PolicyKeyCounts, RegistryError>) {
+    match counted {
+        Ok(counts) => {
+            for key in policy.keys_in(AlgorithmState::Flagged) {
+                tracing::warn!(
+                    alert = "signature_algorithm.flagged",
+                    surface = "start",
+                    key = %key,
+                    keyset_versions = counts.versions_on(key),
+                    "{SIGNATURE_ALGORITHMS_VAR} flags {key}; enabled keyset versions on it \
+                     stay enabled and verify"
+                );
+            }
+            if counts.unreadable > 0 {
+                tracing::warn!(
+                    alert = "signature_algorithm.flagged",
+                    surface = "start",
+                    unreadable_keyset_versions = counts.unreadable,
+                    "some enabled keyset versions could not be read to count their keys"
+                );
+            }
+        }
+        Err(err) => tracing::warn!(
+            alert = "signature_algorithm.flagged",
+            "the keyset versions on flagged keys could not be counted: {err}"
+        ),
     }
 }
 

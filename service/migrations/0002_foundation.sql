@@ -130,12 +130,13 @@ ALTER TABLE principal ENABLE ALWAYS TRIGGER principal_immutable;
 
 -- InstanceSecurityPolicy: one row per instance (IR-052, IR-053; ADR-008
 -- item 12; tasks section 3 "Instance security policy"). The service inserts
--- it at bootstrap; the database allows at most one. single_actor_mode and
--- the sink fields are mirrored from deployment configuration at startup;
--- that they are read-only online is a service rule: one database role
--- serves both the online API and the startup mirror. The revision versions
--- the operator-owned columns only (skyoauth_check_policy_revision() below),
--- so a mirror write does not make a pending policy toggle stale.
+-- it at bootstrap; the database allows at most one. single_actor_mode, the
+-- sink fields and the signature algorithm policy are mirrored from
+-- deployment configuration at startup; that they are read-only online is a
+-- service rule: one database role serves both the online API and the
+-- startup mirror. The revision versions the operator-owned columns only
+-- (skyoauth_check_policy_revision() below), so a mirror write does not make
+-- a pending policy toggle stale.
 CREATE TABLE instance_security_policy (
     -- No format or source is given for the instance ID; it is not a foreign
     -- key (inferred; identity-registry OQ-IR-14).
@@ -148,6 +149,19 @@ CREATE TABLE instance_security_policy (
     audit_sink_config_digest  bytea
         CHECK (octet_length(audit_sink_config_digest) > 0),
     audit_sink_validated_at   timestamptz,
+    -- The signature algorithm policy (docs/proposals/signature-algorithm-
+    -- policy.md, section 3; amended in place, pre-beta, 2026-12): the
+    -- canonical text of SKYOAUTH_SIGNATURE_ALGORITHMS, every key in
+    -- byte-wise order, each allowed, flagged or refused. Text, not jsonb, so
+    -- the row holds exactly the bytes the mirror compares. The DEFAULT is
+    -- every key allowed (the user, 2026-12-04, U1); the CHECK admits only
+    -- the canonical form, so a reader never sees another.
+    signature_algorithm_policy text COLLATE "C" NOT NULL
+        DEFAULT 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed'
+        CHECK (signature_algorithm_policy ~ ('^ed25519=(allowed|flagged|refused),'
+            'p256=(allowed|flagged|refused),p384=(allowed|flagged|refused),'
+            'p521=(allowed|flagged|refused),rsa=(allowed|flagged|refused),'
+            'rsa2048=(allowed|flagged|refused)$')),
     revision                  bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1),
     -- Only a configured sink can have been validated.
     CHECK (audit_sink_validated_at IS NULL OR audit_sink_config_digest IS NOT NULL)
@@ -242,7 +256,8 @@ $$;
 CREATE TRIGGER instance_security_policy_revision
     BEFORE INSERT OR UPDATE ON instance_security_policy
     FOR EACH ROW EXECUTE FUNCTION skyoauth_check_policy_revision(
-        'single_actor_mode', 'audit_sink_config_digest', 'audit_sink_validated_at');
+        'single_actor_mode', 'audit_sink_config_digest', 'audit_sink_validated_at',
+        'signature_algorithm_policy');
 ALTER TABLE instance_security_policy ENABLE ALWAYS TRIGGER instance_security_policy_revision;
 
 -- audit_sink_validated_at must correspond to the current digest (IR-053).

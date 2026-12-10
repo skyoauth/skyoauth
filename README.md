@@ -300,13 +300,16 @@ tests that need a superuser themselves (the last row):
 
 ### Instance security policy at start
 
-| Variable                     | Meaning                                                                                                                                                                 |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SKYOAUTH_SINGLE_ACTOR_MODE` | A security-posture switch: `true` lets one `security_admin` make the gated writes alone, with no second approver. Exactly `true` or `false`; unset or empty is `false`. |
+| Variable                                             | Meaning                                                                                                                                                                                                                                                                     |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SKYOAUTH_SINGLE_ACTOR_MODE`                         | A security-posture switch: `true` lets one `security_admin` make the gated writes alone, with no second approver. Exactly `true` or `false`; unset or empty is `false`.                                                                                                     |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS`                      | The signature algorithm policy: a comma-separated list of `key=state`, for example `p256=flagged,rsa2048=refused`. The keys are `ed25519`, `p256`, `p384`, `p521`, `rsa2048` and `rsa`; the states `allowed`, `flagged` and `refused`. Unset or empty: every key `allowed`. |
+| `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING` | Set only for the one start that widens the policy (a key `refused` in the row and flagged, allowed or not named in the variable above): exactly `<event>;<from>;<to>`, the value a refused start prints. Remove it after that start.                                        |
 
-`single_actor_mode` and the audit sink are deployment configuration, read
-only online (IR-053). The policy row mirrors them, and a change takes effect
-at the next start:
+`single_actor_mode`, the audit sink and the signature algorithm policy are
+deployment configuration, read only online (IR-053;
+[signature algorithm policy proposal](docs/proposals/signature-algorithm-policy.md)).
+The policy row mirrors them, and a change takes effect at the next start:
 
 - After its start checks and its listener's bind, and before it serves,
   the server writes them into the instance security policy row, as the
@@ -317,11 +320,29 @@ at the next start:
   it creates one at revision 1, with a new `instance_id`, and bootstrap
   later adopts that row. If the row
   differs, the server updates only the differing columns:
-  `single_actor_mode`, the sink digest, and the sink's validation time,
-  which a changed digest clears. It keeps the row's revision, so a pending
-  toggle stays approvable. Each change is an audit event: `create`,
-  `change_sink` or `mirror` (`instance_security_policy.*`, actor
-  `system`). The server never writes `widening_second_approver`.
+  `single_actor_mode`, the sink digest, the sink's validation time,
+  which a changed digest clears, and `signature_algorithm_policy`. It
+  keeps the row's revision, so a pending toggle stays approvable. Each
+  change is an audit event: `create`, `change_sink`, `mirror` or
+  `change_algorithms` (`instance_security_policy.*`, actor `system`, in
+  that order). The server never writes `widening_second_approver`.
+- The signature algorithm policy only records and warns so far: no write
+  or request is refused by it yet. A key that is `flagged` gets one WARN
+  `signature_algorithm.flagged` at each start, with the number of
+  enabled keyset versions that hold a key of it. `ed25519` not `allowed`
+  logs a WARN that the recovery key is exempt; it stays Ed25519.
+- `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a key
+  named twice, white space or any other syntax stops the start: exit 1,
+  an error naming the variable, never its value. So does a policy that
+  refuses both `ed25519` and `p256`, or every key.
+- A start that widens the policy against the row (a key `refused` there
+  and flagged, allowed or not named in the variable) stops with exit 1 and
+  writes nothing, unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`
+  is exactly the value the refusal prints: the ID of the latest
+  `change_algorithms` event (`initial` before the first), the row's policy
+  and the configured one, separated by `;`. That value passes one start
+  only. A narrowing needs none. While the variable is set, each start logs
+  a WARN saying whether it matched or was ignored.
 - A sink configuration that is absent, partial or invalid is written as
   no sink: no digest and no validation time. So one start with no sink,
   or with a sink configuration it cannot build (an unreadable CA file

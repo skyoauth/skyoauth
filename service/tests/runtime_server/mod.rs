@@ -99,6 +99,8 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_AUDIT_SINK_CLIENT_CERT_FILE")
         .env_remove("SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE")
         .env_remove("SKYOAUTH_SINGLE_ACTOR_MODE")
+        .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS")
+        .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING")
         // As in `cli.rs`: the child dials the URL's own host.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")

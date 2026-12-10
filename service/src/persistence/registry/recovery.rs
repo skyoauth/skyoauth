@@ -138,7 +138,8 @@
 //!
 //! # The plan
 //!
-//! The caller builds `immutable_plan`; the registry fills nothing in. It is
+//! The caller builds the plan but the replacement's `public_identity`,
+//! which the issue adds (below); the registry fills in nothing else. It is
 //! a JSON object with exactly eight members (lead ruling; closed,
 //! provisional lead pick, 2026-11-24): the string `instance_id`, the
 //! integer `recovery_key_epoch` (no column), and the replacement the signer
@@ -147,20 +148,19 @@
 //! the new 32-byte key as 64 lowercase hexadecimal digits. A plan with any
 //! other member is refused, so the issue never stores a challenge that the
 //! workstation would not sign or that no restore could use: a reserved
-//! `admin_id`, an empty or over-2048-byte `public_identity`, a
-//! `trust_anchor_ref` that
+//! `admin_id`, a `trust_anchor_ref` that
 //! [`is_valid_trust_anchor_ref`](super::is_valid_trust_anchor_ref) refuses
 //! (the one format check of every enrollment: empty, over 2048 bytes, or
 //! with a space or a control character), and a new key refused under
 //! "Keys" are refused at the issue too. The plan is kept for the life of
 //! the row.
 //!
-//! The plan's `public_identity` is a string: the registry has no DER key
-//! here and stores the signed plan's identity as given at the restore
-//! (`insert_admin_credential`). The deployment-local transport derives it
-//! from the replacement's DER key with
+//! The issue takes the replacement's DER key ([`ChallengeIssue`]), derives
+//! `public_identity` with
 //! [`canonical_public_identity`](crate::identity::canonical_public_identity)
-//! when it builds the plan; the registry checks only its bounds.
+//! and adds it, refusing a key it refuses or a plan with an identity; the
+//! restore, which has no key, enrolls the signed identity as given
+//! (`insert_admin_credential`). The test-only `IssueChallenge` takes a string.
 //!
 //! # Restore
 //!
@@ -359,12 +359,12 @@
 //!   canonical form), without the five replacement strings, without a
 //!   `new_recovery_public_key` of 64 lowercase hexadecimal digits, or with
 //!   a member other than the eight; a reserved `admin_id`
-//!   ([`RegistryError::ReservedActorId`]); an empty or over-2048-byte
-//!   `public_identity`; a `trust_anchor_ref` that
-//!   [`is_valid_trust_anchor_ref`](super::is_valid_trust_anchor_ref)
-//!   refuses; a new key refused under
-//!   "Keys"; a `ttl` below [`MIN_CHALLENGE_TTL`] or above
-//!   [`MAX_CHALLENGE_TTL`];
+//!   ([`RegistryError::ReservedActorId`]); a replacement key that
+//!   [`canonical_public_identity`](crate::identity::canonical_public_identity)
+//!   refuses (its `IdentityError`, first), a plan with a `public_identity`
+//!   (for the test-only string, one empty or over 2048 bytes), a refused
+//!   `trust_anchor_ref` or new key (see "The plan"); a `ttl` below
+//!   [`MIN_CHALLENGE_TTL`] or above [`MAX_CHALLENGE_TTL`];
 //! - all three: a `now` outside the `0007` range, or outside the years
 //!   `0000` to `9999` the audit event can carry.
 //!
@@ -534,7 +534,7 @@ use super::{
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
     insert_admin_credential, is_reserved_actor_id, micros,
     model::{Origin, json, required_timestamp, since_epoch, timestamp},
-    operator::check_trust_anchor_ref,
+    operator::{check_trust_anchor_ref, derive_public_identity},
     recovery_key_actor,
 };
 use crate::operation::{DigestEnvelope, NotCanonical};
@@ -798,22 +798,134 @@ impl FromRow<'_, PgRow> for RecoveryState {
     }
 }
 
-/// The input of [`issue_recovery_challenge`]. Every value is the caller's;
-/// the registry computes the request digest and the challenge hash.
+/// The input of [`issue_recovery_challenge`]. Every value is the caller's
+/// but the replacement credential's `public_identity`, which the registry
+/// derives from the DER key and adds to the plan; the registry also
+/// computes the request digest and the challenge hash.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct IssueChallenge<'a> {
+pub struct ChallengeIssue<'a> {
     pub operation_id: &'a str,
     /// [`OPERATOR_RESTORATION`], the only kind of M1a.
     pub kind: &'a str,
-    /// A JSON object with exactly the eight members of a restoration: the
-    /// string [`PLAN_INSTANCE_ID`], the integer [`PLAN_RECOVERY_KEY_EPOCH`]
-    /// and the replacement (see the module docs, "The plan"); no secrets.
-    pub immutable_plan: &'a JsonObject,
+    /// A JSON object with the seven members of a restoration but
+    /// [`PLAN_PUBLIC_IDENTITY`]: the string [`PLAN_INSTANCE_ID`], the
+    /// integer [`PLAN_RECOVERY_KEY_EPOCH`] and the rest of the replacement
+    /// (see the module docs, "The plan"); no secrets. A plan that has a
+    /// `public_identity` member is refused: the registry derives it.
+    pub plan: &'a JsonObject,
+    /// The DER `SubjectPublicKeyInfo` of the replacement credential's mTLS
+    /// key, a valid Ed25519 or ECDSA P-256 key in its one accepted form;
+    /// the plan's `public_identity` is derived from it
+    /// ([`canonical_public_identity`](crate::identity::canonical_public_identity)).
+    pub credential_public_key_der: &'a [u8],
     /// [`MIN_CHALLENGE_TTL`] to [`MAX_CHALLENGE_TTL`];
     /// [`DEFAULT_CHALLENGE_TTL`] unless the caller has a reason.
     pub ttl: Duration,
     pub now: SystemTime,
     pub audit_event_id: &'a str,
+}
+
+/// Test only (the `test-support` feature): an input of
+/// [`issue_recovery_challenge`] whose plan carries the replacement's
+/// `public_identity` as an identity string, stored as given after a
+/// 1-to-2048-byte bound check, so that the workspace's tests can issue a
+/// challenge for any identity string. Every other value is checked as for
+/// [`ChallengeIssue`]. A normal build has no such type, so its only issue
+/// input is the DER key.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IssueChallenge<'a> {
+    pub operation_id: &'a str,
+    /// As [`ChallengeIssue::kind`].
+    pub kind: &'a str,
+    /// A JSON object with exactly the eight members of a restoration: the
+    /// string [`PLAN_INSTANCE_ID`], the integer [`PLAN_RECOVERY_KEY_EPOCH`]
+    /// and the replacement, its [`PLAN_PUBLIC_IDENTITY`] included (see the
+    /// module docs, "The plan"); no secrets.
+    pub immutable_plan: &'a JsonObject,
+    /// As [`ChallengeIssue::ttl`].
+    pub ttl: Duration,
+    pub now: SystemTime,
+    pub audit_event_id: &'a str,
+}
+
+/// What [`issue_recovery_challenge`] takes: a [`ChallengeIssue`], and, in a
+/// build with the `test-support` feature, the test-only `IssueChallenge`.
+/// Sealed: no other crate can implement it.
+pub trait IssueInput: sealed::Sealed {
+    /// The request's values, for [`issue_recovery_challenge`] only.
+    #[doc(hidden)]
+    fn issue_fields(&self) -> sealed::IssueFields<'_>;
+}
+
+/// The seal of [`IssueInput`] and the values it gives.
+mod sealed {
+    use std::time::{Duration, SystemTime};
+
+    use super::JsonObject;
+
+    pub trait Sealed {}
+
+    /// The values of an issue input, its credential as given.
+    pub struct IssueFields<'a> {
+        pub(super) operation_id: &'a str,
+        pub(super) kind: &'a str,
+        /// The caller's plan: without `public_identity` for a
+        /// [`Credential::Key`](super::Credential::Key), the whole plan
+        /// otherwise.
+        pub(super) plan: &'a JsonObject,
+        pub(super) credential: super::Credential<'a>,
+        pub(super) ttl: Duration,
+        pub(super) now: SystemTime,
+        pub(super) audit_event_id: &'a str,
+    }
+}
+
+/// The replacement credential of an issue input.
+#[derive(Clone, Copy)]
+enum Credential<'a> {
+    /// The DER key of a [`ChallengeIssue`], from which the plan's identity
+    /// is derived. Kept to the issue, so the key is in hand there (the
+    /// signature algorithm policy's key algorithm, say).
+    Key(&'a [u8]),
+    /// The identity string in the plan of the test-only `IssueChallenge`
+    /// (or of the unit tests' input).
+    #[cfg(any(test, feature = "test-support"))]
+    InPlan,
+}
+
+impl sealed::Sealed for ChallengeIssue<'_> {}
+
+impl IssueInput for ChallengeIssue<'_> {
+    fn issue_fields(&self) -> sealed::IssueFields<'_> {
+        sealed::IssueFields {
+            operation_id: self.operation_id,
+            kind: self.kind,
+            plan: self.plan,
+            credential: Credential::Key(self.credential_public_key_der),
+            ttl: self.ttl,
+            now: self.now,
+            audit_event_id: self.audit_event_id,
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl sealed::Sealed for IssueChallenge<'_> {}
+
+#[cfg(feature = "test-support")]
+impl IssueInput for IssueChallenge<'_> {
+    fn issue_fields(&self) -> sealed::IssueFields<'_> {
+        sealed::IssueFields {
+            operation_id: self.operation_id,
+            kind: self.kind,
+            plan: self.immutable_plan,
+            credential: Credential::InPlan,
+            ttl: self.ttl,
+            now: self.now,
+            audit_event_id: self.audit_event_id,
+        }
+    }
 }
 
 /// What [`issue_recovery_challenge`] wrote.
@@ -1488,17 +1600,43 @@ fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
     })
 }
 
-/// The checks of an issue that run before any statement: `expires_at` as
-/// an interval, and the plan.
-fn validate_issue<'a>(
-    request: &IssueChallenge<'a>,
-) -> Result<(PgInterval, Plan<'a>), RegistryError> {
+/// The plan an issue stores, before any statement: for a
+/// [`ChallengeIssue`], the caller's plan with the `public_identity` derived
+/// from its DER key added (a plan that has one already is refused, and a
+/// key [`derive_public_identity`] refuses is its encode error, as in
+/// bootstrap); for the test-only `IssueChallenge`, the plan as given.
+fn issued_plan<'a>(
+    request: &sealed::IssueFields<'a>,
+) -> Result<std::borrow::Cow<'a, JsonObject>, RegistryError> {
+    match request.credential {
+        Credential::Key(der) => {
+            if request.plan.contains_key(PLAN_PUBLIC_IDENTITY) {
+                return Err(encode_error(
+                    "plan has a public_identity; the registry derives it from the credential key",
+                ));
+            }
+            let public_identity = derive_public_identity(der)?;
+            let mut plan = request.plan.clone();
+            plan.insert(PLAN_PUBLIC_IDENTITY.into(), Value::String(public_identity));
+            Ok(std::borrow::Cow::Owned(plan))
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        Credential::InPlan => Ok(std::borrow::Cow::Borrowed(request.plan)),
+    }
+}
+
+/// The checks of an issue that run before any statement, on the plan
+/// [`issued_plan`] gave: `expires_at` as an interval, and the plan.
+fn validate_issue<'p>(
+    request: &sealed::IssueFields<'_>,
+    plan: &'p JsonObject,
+) -> Result<(PgInterval, Plan<'p>), RegistryError> {
     if request.kind != OPERATOR_RESTORATION {
         return Err(encode_error(
             "recovery challenge kind is not operator_restoration",
         ));
     }
-    let plan = parse_plan(request.immutable_plan)?;
+    let plan = parse_plan(plan)?;
     if request.ttl < MIN_CHALLENGE_TTL || request.ttl > MAX_CHALLENGE_TTL {
         return Err(encode_error("challenge TTL is not 1 second to 15 minutes"));
     }
@@ -1521,15 +1659,19 @@ pub async fn get_recovery_state<'e>(
 
 /// Records a recovery challenge in `transaction`: the audit event, then the
 /// operation (see the module docs), and returns `M` for the workstation.
-/// Never commits or rolls back the caller's transaction, only its own
-/// savepoint, which it rolls back on every `Err`.
-pub async fn issue_recovery_challenge(
+/// `request` is a [`ChallengeIssue`]: the plan's `public_identity` is
+/// derived from its DER key, never taken from the caller. Never commits or
+/// rolls back the caller's transaction, only its own savepoint, which it
+/// rolls back on every `Err`.
+pub async fn issue_recovery_challenge<R: IssueInput>(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &IssueChallenge<'_>,
+    request: &R,
 ) -> Result<RecoveryChallenge, ChallengeError> {
-    let (expires_at, plan) = validate_issue(request)?;
+    let request = request.issue_fields();
+    let plan = issued_plan(&request)?;
+    let (expires_at, parsed) = validate_issue(&request, &plan)?;
     let mut savepoint = transaction.begin().await?;
-    match issue_steps(&mut savepoint, request, expires_at, &plan).await {
+    match issue_steps(&mut savepoint, &request, expires_at, &plan, &parsed).await {
         Ok(challenge) => {
             savepoint.commit().await?;
             Ok(challenge)
@@ -1543,12 +1685,14 @@ pub async fn issue_recovery_challenge(
 }
 
 /// Steps 1 to 3 of an issue, in the savepoint of
-/// [`issue_recovery_challenge`].
+/// [`issue_recovery_challenge`]: `plan` is the plan [`issued_plan`] gave,
+/// `parsed` its values.
 async fn issue_steps(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &IssueChallenge<'_>,
+    request: &sealed::IssueFields<'_>,
     expires_at: PgInterval,
-    plan: &Plan<'_>,
+    plan: &JsonObject,
+    parsed: &Plan<'_>,
 ) -> Result<RecoveryChallenge, ChallengeError> {
     // Step 1: the closed recovery state, shared.
     let state: Option<RecoveryState> = sqlx::query_as(SHARE_RECOVERY_STATE)
@@ -1557,9 +1701,9 @@ async fn issue_steps(
     let Some(state) = state.filter(|state| state.bootstrap_closed) else {
         return Err(ChallengeError::NotIssuable);
     };
-    if state.instance_id != plan.instance_id
-        || state.recovery_key_epoch != plan.recovery_key_epoch
-        || state.recovery_public_key[..] == plan.new_recovery_public_key[..]
+    if state.instance_id != parsed.instance_id
+        || state.recovery_key_epoch != parsed.recovery_key_epoch
+        || state.recovery_public_key[..] == parsed.new_recovery_public_key[..]
     {
         return Err(ChallengeError::NotIssuable);
     }
@@ -1568,7 +1712,7 @@ async fn issue_steps(
         request.operation_id,
         state.revision,
         expires_at.microseconds,
-        request.immutable_plan,
+        plan,
     )
     .map_err(|NotCanonical| encode_error("plan has no canonical form"))?;
 
@@ -1596,7 +1740,7 @@ async fn issue_steps(
         .bind(request.kind)
         .bind(&encoded.request_digest[..])
         .bind(state.revision)
-        .bind(Json(request.immutable_plan))
+        .bind(Json(plan))
         .bind(&encoded.challenge_hash[..])
         .bind(expires_at)
         .bind(ISSUED)
@@ -2141,8 +2285,8 @@ async fn restore_steps(
         },
     )
     .await?;
-    // The plan's identity as signed: the deployment-local transport derived
-    // it from the replacement's DER key when it built the plan.
+    // The plan's identity as signed: the issue derived it from the
+    // replacement's DER key and wrote it into the plan; no key is here.
     let credential = insert_admin_credential(
         &mut **transaction,
         &NewAdminCredential {
@@ -2319,14 +2463,27 @@ mod tests {
         }))
     }
 
-    fn issue(plan: &JsonObject) -> IssueChallenge<'_> {
-        IssueChallenge {
+    /// An input whose plan carries its identity string, as the test-only
+    /// `IssueChallenge` gives it, without the feature.
+    fn issue(plan: &JsonObject) -> sealed::IssueFields<'_> {
+        sealed::IssueFields {
             operation_id: "op_1",
             kind: OPERATOR_RESTORATION,
-            immutable_plan: plan,
+            plan,
+            credential: Credential::InPlan,
             ttl: DEFAULT_CHALLENGE_TTL,
             now: now(),
             audit_event_id: "aud_1",
+        }
+    }
+
+    /// The checks before any statement, on the plan [`issued_plan`] gives.
+    fn validate_issue<'a>(
+        request: &sealed::IssueFields<'a>,
+    ) -> Result<(PgInterval, Plan<'a>), RegistryError> {
+        match issued_plan(request)? {
+            std::borrow::Cow::Borrowed(plan) => super::validate_issue(request, plan),
+            std::borrow::Cow::Owned(_) => panic!("a plan of a DER key: use issued_plan"),
         }
     }
 
@@ -2621,6 +2778,60 @@ mod tests {
             let mut plan = good_plan();
             plan.insert(PLAN_NEW_RECOVERY_PUBLIC_KEY.into(), json!(key));
             assert_eq!(encode(validate_issue(&issue(&plan))), message, "{key}");
+        }
+    }
+
+    /// A DER input's plan is the caller's seven members and the identity
+    /// derived from the key; a plan with an identity of its own is refused,
+    /// and so is a key the derivation refuses, with its typed error, before
+    /// the other checks.
+    #[test]
+    fn a_der_key_gives_the_plan_its_derived_identity() {
+        const ED25519_SPKI_PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let spki = [&ED25519_SPKI_PREFIX[..], &bytes::<32>(RFC_PUBLIC)].concat();
+        let derived = crate::identity::canonical_public_identity(&spki).unwrap();
+        let mut seven = good_plan();
+        seven.remove(PLAN_PUBLIC_IDENTITY);
+        fn with_key<'a>(plan: &'a JsonObject, der: &'a [u8]) -> sealed::IssueFields<'a> {
+            sealed::IssueFields {
+                credential: Credential::Key(der),
+                ..issue(plan)
+            }
+        }
+
+        let request = with_key(&seven, &spki[..]);
+        let plan = issued_plan(&request).unwrap();
+        let mut expected = good_plan();
+        expected.insert(PLAN_PUBLIC_IDENTITY.into(), json!(derived));
+        assert_eq!(*plan, expected);
+        let (_, parsed) = super::validate_issue(&request, &plan).unwrap();
+        assert_eq!(parsed.public_identity, derived);
+
+        let refused = "plan has a public_identity; the registry derives it from the credential key";
+        for identity in [json!(derived), json!("spki-sha256:new"), json!(null)] {
+            let mut eight = seven.clone();
+            eight.insert(PLAN_PUBLIC_IDENTITY.into(), identity.clone());
+            let request = with_key(&eight, &spki);
+            assert_eq!(encode(issued_plan(&request)), refused, "{identity}");
+        }
+        for (der, expected) in [
+            (&[][..], crate::identity::IdentityError::Empty),
+            (&spki[..43], crate::identity::IdentityError::Truncated),
+        ] {
+            // The kind is wrong too: the key is refused first.
+            let mut request = with_key(&seven, der);
+            request.kind = "approve";
+            match issued_plan(&request) {
+                Err(RegistryError::Other(sqlx::Error::Encode(err))) => {
+                    assert_eq!(
+                        err.downcast_ref::<crate::identity::IdentityError>(),
+                        Some(&expected)
+                    );
+                }
+                other => panic!("{der:?}: {other:?}"),
+            }
         }
     }
 

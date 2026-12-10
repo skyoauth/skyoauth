@@ -436,6 +436,7 @@ mod tests {
                     "single_actor_mode",
                     "audit_sink_config_digest",
                     "audit_sink_validated_at",
+                    "signature_algorithm_policy",
                     "revision",
                 ],
             ),

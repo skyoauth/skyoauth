@@ -9,7 +9,9 @@
 //! invalid `SKYOAUTH_SINGLE_ACTOR_MODE` or `SKYOAUTH_ADDR` refuses the
 //! start before the server connects, naming the variable and not its
 //! value; an address that cannot be listened on refuses it before the
-//! mirror writes.
+//! mirror writes. `SKYOAUTH_SIGNATURE_ALGORITHMS` refuses the same way, and
+//! a widening of the row's policy needs the acknowledgement the refused
+//! start prints (W1 of `docs/proposals/signature-algorithm-policy.md`).
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` with `CREATEROLE`
 //! (see `common/mod.rs`); each creates and drops its own database and
@@ -398,5 +400,237 @@ async fn a_stop_signal_during_the_mirror_exits_without_listening() {
         .unwrap();
     drop(holder);
     assert_eq!(row(&runtime.pool).await, Some((false, None, 1)));
+    runtime.drop().await;
+}
+
+/// The canonical text with `p256` refused, every other key allowed.
+const NO_P256: &str =
+    "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+/// Every key allowed.
+const ALL_ALLOWED: &str =
+    "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+
+/// The row's `signature_algorithm_policy`, if there is a row.
+async fn algorithms(pool: &PgPool) -> Option<String> {
+    sqlx::query_scalar("SELECT signature_algorithm_policy FROM instance_security_policy")
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// The first output line with `alert="<alert>"`.
+#[track_caller]
+fn alert_line<'a>(lines: &'a str, alert: &str) -> &'a str {
+    let tag = format!("alert=\"{alert}\"");
+    lines
+        .lines()
+        .find(|line| line.contains(&tag))
+        .unwrap_or_else(|| panic!("no {alert} line: {lines}"))
+}
+
+/// `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a repeated
+/// key, white space or any other syntax, or one that leaves nothing usable,
+/// refuses the start with exit 1 before the server connects, naming the
+/// variable and not the value, so no row is written; `flagged` counts as
+/// usable.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_invalid_signature_algorithm_policy_refuses_the_start_without_echoing_it() {
+    let runtime = RuntimeDb::create().await;
+    for (value, reason) in [
+        ("p256=blocked", "names an unknown state"),
+        ("p256=refused,p256=refused", "names a key more than once"),
+        ("p256=refused,P256=refused", "in lowercase ASCII only"),
+        ("p256 = refused", "is not a comma-separated list"),
+        ("es256=refused", "names an unknown key"),
+        ("value-3e9f", "is not a comma-separated list"),
+        ("ed25519=refused,p256=refused", "leaves nothing usable"),
+        (
+            "ed25519=refused,p256=refused,p384=refused,p521=refused,rsa=refused,rsa2048=refused",
+            "refuses every key",
+        ),
+    ] {
+        let mut command = server_command(Some(&runtime.url));
+        command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", value);
+        let (code, text) = run_to_exit(command);
+        assert_eq!(code, Some(1), "{value}: {text}");
+        assert!(text.contains("SKYOAUTH_SIGNATURE_ALGORITHMS "), "{text}");
+        assert!(text.contains(reason), "{value}: {text}");
+        assert!(!text.contains(value), "{text}");
+        assert!(!text.contains("value-3e9f"), "{text}");
+        assert!(!text.contains("connecting"), "{text}");
+    }
+    assert_eq!(algorithms(&runtime.pool).await, None);
+    let usable =
+        "ed25519=refused,p256=flagged,p384=refused,p521=refused,rsa=refused,rsa2048=refused";
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", usable);
+    let (server, lines) = spawn_until_listening(command);
+    stop(server, &lines);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(usable));
+    runtime.drop().await;
+}
+
+/// A start that widens the row's policy without the acknowledgement is
+/// refused (exit 1, nothing written) and prints the acknowledgement that
+/// would pass; with it the start applies the widening and logs a WARN that
+/// it matched; while the variable stays set each later start logs a WARN
+/// that it was ignored. A flagged key logs one WARN with its count, and an
+/// `ed25519` that is not allowed the recovery key's exemption, all before
+/// the server listens.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_widening_start_needs_the_acknowledgement_it_prints() {
+    let runtime = RuntimeDb::create().await;
+    let mut command = server_command(Some(&runtime.url));
+    command.env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=refused");
+    let (server, lines) = spawn_until_listening(command);
+    let text = stop(server, &lines);
+    assert!(
+        text.contains(&format!("signature_algorithms={NO_P256}")),
+        "{text}"
+    );
+    assert!(!text.contains("signature_algorithm."), "{text}");
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(NO_P256));
+    let before = history(&runtime.pool).await;
+
+    let acknowledgement = format!("initial;{NO_P256};{ALL_ALLOWED}");
+    let (code, text) = run_to_exit(server_command(Some(&runtime.url)));
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS widens p256 against the row, where refused, and \
+             SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING does not acknowledge this change"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "set SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING to exactly {acknowledgement}"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("listening"), "{text}");
+    assert_eq!(history(&runtime.pool).await, before);
+    assert_eq!(algorithms(&runtime.pool).await.as_deref(), Some(NO_P256));
+
+    let mut command = server_command(Some(&runtime.url));
+    command.env(
+        "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING",
+        &acknowledgement,
+    );
+    let (server, lines) = spawn_until_listening(command);
+    let matched = alert_line(&lines, "signature_algorithm.widening_acknowledged");
+    assert!(matched.contains(" WARN "), "{matched}");
+    assert!(matched.contains("matched the widening"), "{matched}");
+    let changed = alert_line(&lines, "policy_mirror.changed");
+    assert!(
+        changed.contains("columns=signature_algorithm_policy "),
+        "{changed}"
+    );
+    assert!(
+        changed.contains(&format!("signature_algorithms_from={NO_P256} ")),
+        "{changed}"
+    );
+    stop(server, &lines);
+    assert_eq!(
+        algorithms(&runtime.pool).await.as_deref(),
+        Some(ALL_ALLOWED)
+    );
+
+    // Still set, with flagged keys and ed25519 not allowed: ignored.
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING",
+            &acknowledgement,
+        )
+        .env(
+            "SKYOAUTH_SIGNATURE_ALGORITHMS",
+            "ed25519=flagged,rsa=flagged",
+        );
+    let (server, lines) = spawn_until_listening(command);
+    let ignored = alert_line(&lines, "signature_algorithm.widening_acknowledged");
+    assert!(ignored.contains("it was ignored"), "{ignored}");
+    let exempt = alert_line(&lines, "signature_algorithm.recovery_key_exempt");
+    assert!(exempt.contains(" WARN "), "{exempt}");
+    assert!(exempt.contains("ed25519=flagged"), "{exempt}");
+    let flagged: Vec<&str> = lines
+        .lines()
+        .filter(|line| line.contains("alert=\"signature_algorithm.flagged\""))
+        .collect();
+    assert_eq!(flagged.len(), 2, "{lines}");
+    assert!(
+        flagged[0].contains("key=ed25519 keyset_versions=0"),
+        "{lines}"
+    );
+    assert!(flagged[1].contains("key=rsa keyset_versions=0"), "{lines}");
+    let listening = lines.find("listening").unwrap();
+    assert!(lines.find(flagged[1]).unwrap() < listening, "{lines}");
+    stop(server, &lines);
+    assert_eq!(
+        policy_events(&runtime.pool).await,
+        [
+            "instance_security_policy.create",
+            "instance_security_policy.change_algorithms",
+            "instance_security_policy.change_algorithms"
+        ]
+    );
+    runtime.drop().await;
+}
+
+/// The count of the keyset versions on a flagged key logs only: when it
+/// cannot read `trust_keyset_version` (a transaction of this test holds it
+/// `ACCESS EXCLUSIVE`, and the acquire timeout, which bounds each of the
+/// count's statements, is one second) it is a WARN and the server still
+/// listens. It leaves nothing behind that waits for the lock: a stop
+/// signal while the lock is still held exits 0 at once.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_flagged_count_that_times_out_warns_and_does_not_hold_up_the_stop() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    let mut holder = runtime.pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE trust_keyset_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
+        .env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged")
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    let (mut server, lines) = spawn_until_listening(command);
+    let listened = started.elapsed();
+    sigterm(server.id());
+    let signalled = Instant::now();
+    let output = server.wait_with_output_within(Duration::from_secs(20));
+    let stopped = signalled.elapsed();
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    let mut text = lines.clone();
+    text.push_str(&all_output(&output));
+
+    let warned = alert_line(&lines, "signature_algorithm.flagged");
+    assert!(warned.contains(" WARN "), "{warned}");
+    assert!(
+        warned.contains("the keyset versions on flagged keys could not be counted")
+            || warned.contains("the keyset versions on flagged keys were not counted within"),
+        "{warned}"
+    );
+    assert!(lines.find(warned).unwrap() < lines.find("listening").unwrap());
+    assert!(listened < Duration::from_secs(30), "{text}");
+    assert!(
+        stopped < Duration::from_secs(5),
+        "the server took {stopped:?} to stop: {text}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains(&runtime.password), "{text}");
     runtime.drop().await;
 }

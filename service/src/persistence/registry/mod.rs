@@ -351,7 +351,8 @@
 //!   PR 9; see "IDs, revisions and updates");
 //! - `create_admin_identity`, `create_admin_credential` (which derives the
 //!   credential's `public_identity` from its DER key),
-//!   `insert_admin_credential` (which stores a given one) and
+//!   `insert_admin_credential` (which stores a given one: the identity
+//!   [`issue_recovery_challenge`] derived into the signed plan) and
 //!   `create_admin_role_binding`, visible only within this registry
 //!   (`pub(super)`, PR 10): [`bootstrap_instance`] and
 //!   [`restore_operator`] enroll an operator with them, and nothing else in
@@ -573,11 +574,13 @@ use operator::{
     insert_admin_credential,
 };
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
+#[cfg(feature = "test-support")]
+pub use recovery::IssueChallenge;
 pub use recovery::{
-    ChallengeError, ChallengeStatus, DEFAULT_CHALLENGE_TTL, EnrolledCredential, EnrolledState,
-    Enrollment, IssueChallenge, MAX_CHALLENGE_TTL, MIN_CHALLENGE_TTL, NotRestorableReason,
-    OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
-    PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
+    ChallengeError, ChallengeIssue, ChallengeStatus, DEFAULT_CHALLENGE_TTL, EnrolledCredential,
+    EnrolledState, Enrollment, IssueInput, MAX_CHALLENGE_TTL, MIN_CHALLENGE_TTL,
+    NotRestorableReason, OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID,
+    PLAN_INSTANCE_ID, PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
     PLAN_TRUST_ANCHOR_REF, REVOKED_IDS_PAGE_SIZE, RecoveryChallenge, RecoveryPreview,
     RecoveryState, RecoveryStatus, Restoration, RestoreError, RestoreRequest, Restored,
     RevokedPage, SignedRecoveryResponse, StatusError, StatusQuery, get_recovery_state,
@@ -595,8 +598,9 @@ pub(crate) use trust::{
     update_trust_source,
 };
 pub use trust::{
-    get_trust_keyset, get_trust_keyset_version, get_trust_source, list_trust_keyset_versions,
-    list_trust_keysets, list_trust_sources,
+    PolicyKeyCounts, count_keyset_versions_by_policy_key, get_trust_keyset,
+    get_trust_keyset_version, get_trust_source, list_trust_keyset_versions, list_trust_keysets,
+    list_trust_sources,
 };
 
 use sqlx::{FromRow, Row, postgres::PgRow};

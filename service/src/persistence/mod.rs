@@ -89,9 +89,12 @@ mod runtime_privileges;
 mod start_checks;
 
 pub use config::{
-    ACQUIRE_TIMEOUT_VAR, ConfigError, DATABASE_URL_VAR, DatabaseConfig, MAX_CONNECTIONS_VAR,
-    MIGRATE_URL_VAR, MigrateConfig, Purpose, QUERY_KEYS, RUNTIME_ROLE_VAR, SINGLE_ACTOR_MODE_VAR,
-    single_actor_mode_from_env, single_actor_mode_from_lookup,
+    ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, ACQUIRE_TIMEOUT_VAR, ConfigError, DATABASE_URL_VAR,
+    DatabaseConfig, MAX_CONNECTIONS_VAR, MIGRATE_URL_VAR, MigrateConfig, Purpose, QUERY_KEYS,
+    RUNTIME_ROLE_VAR, SIGNATURE_ALGORITHMS_VAR, SINGLE_ACTOR_MODE_VAR,
+    acknowledge_algorithms_widening_from_env, acknowledge_algorithms_widening_from_lookup,
+    signature_algorithms_from_env, signature_algorithms_from_lookup, single_actor_mode_from_env,
+    single_actor_mode_from_lookup,
 };
 pub use runtime_privileges::{
     GrantsStepError, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
