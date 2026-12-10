@@ -913,7 +913,7 @@ A48 (`tests/security/a48.rs`:1378-1404), so its run gains a WARN line and
 the `trust_keyset_version.use_flagged_algorithm` event, its response
 bodies unchanged (section 4); M1a-7 (the audit trail) gains the new
 actions. M1a-8 (the replay primitive) also bootstraps
-(`tests/demo/m1a_8.rs`:129-130, :298-317), with the first operator's
+(`tests/demo/m1a_8.rs`:152-153, :399-418), with the first operator's
 identity a hash string and no DER, so slice 1's new bootstrap parameter
 (the algorithm) changes its setup code, though not what it shows. M1a-1, M1a-5 and M1a-6 use Ed25519 test keys
 (`tests/security/a32.rs`:49, `tests/security/a22_wire.rs`:30,

@@ -90,6 +90,12 @@
 //! leaves an old credential usable or rotates to another key, or if the
 //! workstation's check accepts another instance or an expired challenge.
 //!
+//! It does not show the consumed-challenge check: the refusal of the
+//! replayed `restore` is `not_restorable`, the one code of every reason, so
+//! a service that dropped that check alone gives the same reply at the
+//! wire (the mutant survives here by design); the A32 test
+//! `a32_neg_a_replayed_recovery_is_refused` is what catches it.
+//!
 //! Redaction: the seeds of the committed test keys are refused in the
 //! transcript by `Secrets::for_database` with every test-key value; the
 //! two signatures, the operator keys' seeds and the socket's directory are
