@@ -1,7 +1,7 @@
 # Proposal: a per-algorithm signature policy (allowed, flagged, refused)
 
-Status: draft for the lead, 2026-12-04, revised twice after review;
-slice 0 is implemented (#274). The user ruled U1 to U6 on 2026-12-04
+Status: draft for the lead, 2026-12-04, revised twice after review; slice
+0 (#274) and slice 1a (#285) are implemented. The user ruled U1 to U6 on 2026-12-04
 (relayed by the lead): see [Questions](#questions), where each is marked
 Decided, and the text below applies them; slices 1 to 3 and 2a are
 unblocked, slices 4 and 5 stay deferred (section 7). U7, on the recovery
@@ -985,6 +985,33 @@ Slices 1 to 3 and 2a are unblocked by the user's rulings of 2026-12-04;
 slices 4 and 5 stay deferred, 5 on a metrics exporter. RSA-2048 is
 inside slices 1 to 3: slice 1 derives it from the modulus, slice 2
 enforces it, slice 3 lists it. No new dependency in any slice.
+
+**Slice 1a implemented.** Slice 1 is built in two parts: 1a, everything
+above but the `key_algorithm` columns and their writers, and 1b, those.
+1a is `skyoauth_service::algorithm_policy` (the type, its parse and
+canonical text, the widening and nothing-usable checks), the variables
+in `persistence::config`, the `0002` column (amended in place, migrations
+README "Signature algorithm policy"), W1 and the `change_algorithms` event
+in `persistence::registry::mirror`, `PublicKey::policy_key` and the start
+lines in `main.rs`. Its picks where this proposal leaves a detail open,
+each (inferred): the canonical text sorts the keys byte-wise (`rsa`
+before `rsa2048`); the `<event>` of W1 is the latest `change_algorithms`
+event of the instance (`tenant_id` `NULL`, `object_id` the
+`instance_id`) by `sequence`, read under the mirror's row lock; an
+acknowledgement set when the mirror inserts the row is ignored (there is
+nothing to widen), and so is one set when nothing widens, a narrowing
+included; a stored text that is not canonical (its `CHECK` dropped)
+refuses the start, never read as the default; the policy that refuses
+every key is reported as such rather than as refusing `ed25519` and
+`p256`; a configured value that is not UTF-8 is a syntax refusal; until
+1b, the start WARN count counts enabled keyset versions only (every
+tenant, a version once per key however many keys it holds, read in pages
+of 100, so not one snapshot; a stored set that does not parse is counted
+apart), and a count that fails or runs out of time is a WARN, never a
+refusal; the WARN alerts are `signature_algorithm.flagged`,
+`signature_algorithm.widening_acknowledged` and
+`signature_algorithm.recovery_key_exempt`, and the WARN
+`policy_mirror.changed` names the policy texts before and after.
 
 ## Questions
 

@@ -763,17 +763,42 @@ async fn instance_security_policy_is_one_row_with_safe_defaults() {
         23514 INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) VALUES ('inst_1', '\x')
         23514 INSERT INTO instance_security_policy (instance_id, audit_sink_validated_at) VALUES ('inst_1', now())
         SK001 INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest, revision) VALUES ('inst_1', '\x01', 2)
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', '')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa2048=allowed,rsa=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ED25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed, p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', E'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n')
+        23502 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', NULL)
     ").await;
     run(&pool, POLICY).await;
-    let row: (bool, bool, bool, i64) = sqlx::query_as(
+    let row: (bool, bool, bool, String, i64) = sqlx::query_as(
         "SELECT widening_second_approver, single_actor_mode,
-                audit_sink_validated_at IS NULL, revision
+                audit_sink_validated_at IS NULL, signature_algorithm_policy, revision
          FROM instance_security_policy",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(row, (false, false, true, 1));
+    // Every signature algorithm policy key allowed, as canonical text.
+    assert_eq!(
+        row,
+        (
+            false,
+            false,
+            true,
+            "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed"
+                .into(),
+            1
+        )
+    );
+    run(
+        &pool,
+        "UPDATE instance_security_policy SET signature_algorithm_policy = \
+         'ed25519=flagged,p256=refused,p384=refused,p521=refused,rsa=refused,rsa2048=refused'",
+    )
+    .await;
     rejects(&pool, r"
         23505 INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) VALUES ('inst_2', '\x02')
         23505 INSERT INTO instance_security_policy (instance_id) VALUES ('inst_2')
@@ -934,7 +959,8 @@ async fn assert_policy_steps(conn: &mut PgConnection, steps: &[PolicyStep]) {
 /// The policy row's `revision` versions its operator-owned columns only
 /// (`docs/proposals/mirror-revision-rule.md`, section 5): an UPDATE of
 /// mirrored columns only (`single_actor_mode`, `audit_sink_config_digest`,
-/// `audit_sink_validated_at`) keeps it, one of operator-owned columns only
+/// `audit_sink_validated_at`, `signature_algorithm_policy`) keeps it, one of
+/// operator-owned columns only
 /// advances it by exactly 1, one of both kinds is refused, and one that
 /// changes nothing advances it by 1. Every other column, one added later
 /// included, is operator-owned. The sink-validation guard still applies to
@@ -963,6 +989,13 @@ async fn assert_policy_revision_rule(pool: &PgPool, setup: &'static str) {
         ("UPDATE instance_security_policy SET audit_sink_validated_at = '2026-01-05T00:00:00Z'", Ok(1)),
         (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x04'", Err(SINK_TIME)),
         (r"UPDATE instance_security_policy SET audit_sink_config_digest = '\x04', audit_sink_validated_at = '2026-01-04T00:00:00Z'", Err(SINK_TIME)),
+        // signature_algorithm_policy alone, and with the other mirrored
+        // columns.
+        ("UPDATE instance_security_policy SET signature_algorithm_policy = 'ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed'", Ok(1)),
+        ("UPDATE instance_security_policy SET signature_algorithm_policy = 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed', revision = revision + 1", Err(MIRROR_BUMP)),
+        ("UPDATE instance_security_policy SET signature_algorithm_policy = 'ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed', single_actor_mode = false", Ok(1)),
+        ("UPDATE instance_security_policy SET widening_second_approver = true, signature_algorithm_policy = 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed', revision = revision + 1", Err(COMBINED)),
+        ("UPDATE instance_security_policy SET single_actor_mode = true", Ok(1)),
         // widening_second_approver still needs exactly OLD.revision + 1.
         ("UPDATE instance_security_policy SET widening_second_approver = true", Err(NO_BUMP)),
         ("UPDATE instance_security_policy SET widening_second_approver = true, revision = revision + 2", Err(NO_BUMP)),
