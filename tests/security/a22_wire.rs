@@ -22,10 +22,11 @@
 //! credential's `trust_anchor_ref`), and no presented key is canonicalized
 //! into `public_identity` by the server. Those legs stay open, with slices
 //! S6 (the handshake and the chain against the trust anchor), S7 (the
-//! canonicalization of the presented key) and S5 (enrolment and the
-//! credential state, as the lead's working split); the admin router is served nowhere until S7 serves it (S6 is the
-//! handshake and chain library, whose in-process rustls acceptor is D5),
-//! and nothing here serves it. The
+//! listener that serves the admin router, and the canonicalization of the
+//! presented key) and S5 (enrolment and the credential state, as the
+//! lead's working split); the admin router is served nowhere until the
+//! in-process rustls listener of S7 serves it (D5; S6 is the handshake and
+//! chain library), and nothing here serves it. The
 //! operator client of the OP harness component, `skyoauth-operator`
 //! (T13.10), does not exist either. The fixture's keys are canonical
 //! identities (`spki-sha256:<hex>`) that [`key`] computes from real Ed25519

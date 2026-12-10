@@ -127,7 +127,8 @@
 //!   tells nothing of the other tenant.
 //! - **A write without a usable peer is one 401, whatever it names**
 //!   (`a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names`):
-//!   every route of `ADMIN_WRITE_ROUTES`, on `ten_a`'s, `ten_b`'s and an
+//!   every operation route of `ADMIN_WRITE_ROUTES` (see
+//!   [`operation_write_routes`]), on `ten_a`'s, `ten_b`'s and an
 //!   unknown tenant's path, naming either tenant's operation, the
 //!   instance's or a missing one, with no peer (a well-formed body, and
 //!   `[]`) or a key that names no credential, gets the 401 of a read
@@ -1171,6 +1172,23 @@ fn write_uri(route: &str, tenant: &str, operation: &str) -> String {
         .replace("{operation}", operation)
 }
 
+/// The write routes these tests probe: the operation routes (every entry of
+/// `ADMIN_WRITE_ROUTES` that names `{operation}`) and the toggle's `PATCH`
+/// ([`INSTANCE_SECURITY_POLICY`]). The router's other write routes (the
+/// keyset version routes `POST .../keysets/{keyset}/versions` and
+/// `PATCH .../versions/{version}`) name no operation, and [`write_uri`] and
+/// [`write_body`] do not know them: their authentication (the one 401
+/// without a usable peer) and their writes are the service tests' (the 401
+/// sweep of `service/tests/admin_http_writes.rs`, and
+/// `service/tests/admin_http_keysets.rs`).
+fn operation_write_routes() -> Vec<(Method, &'static str)> {
+    ADMIN_WRITE_ROUTES
+        .iter()
+        .filter(|(_, route)| route.contains("{operation}") || *route == INSTANCE_SECURITY_POLICY)
+        .cloned()
+        .collect()
+}
+
 /// A well-formed body for `route`: an approve's echo of `digest` at
 /// revision 1 (every seeded row's), exactly `{}` for a cancel or a reject,
 /// and the toggle's widening request, which needs no acknowledgement.
@@ -1314,7 +1332,7 @@ async fn a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names() {
     for tenant in ["ten_a", "ten_b", "ten_zzz"] {
         for id in ["op_a1", "op_b1", "op_i1", "op_missing"] {
             let digest = digests.get(id).map_or(ZERO_DIGEST, String::as_str);
-            for (method, route) in &ADMIN_WRITE_ROUTES {
+            for (method, route) in &operation_write_routes() {
                 let uri = write_uri(route, tenant, id);
                 let body = write_body(route, digest);
                 for (who, peer, body) in [
@@ -1335,14 +1353,14 @@ async fn a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names() {
             }
         }
     }
-    assert_eq!(probed, 3 * 4 * ADMIN_WRITE_ROUTES.len() * 3);
+    assert_eq!(probed, 3 * 4 * operation_write_routes().len() * 3);
     let after = ledger(&fixture.pool).await;
     assert_unchanged("a write without a usable peer", &before, &after);
 
     // The control: a usable credential is not 401 on any of the routes.
     let forbidden = wire_error("forbidden");
     let not_found = wire_error("not_found");
-    for (method, route) in &ADMIN_WRITE_ROUTES {
+    for (method, route) in &operation_write_routes() {
         for id in ["op_b1", "op_missing"] {
             let uri = write_uri(route, "ten_a", id);
             let body = write_body(route, ZERO_DIGEST);
