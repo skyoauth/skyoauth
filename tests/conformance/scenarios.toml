@@ -1340,6 +1340,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_own_list_shows_nothing_of_the_other_tenant",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing_one",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
 ]
 
 [[scenario.stage]]

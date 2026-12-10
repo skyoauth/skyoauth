@@ -33,7 +33,8 @@
 //! (`operation::prepare_approval`, `operation::cancel_operation`,
 //! `operation::reject_operation`), not the
 //! mTLS leg: no TLS handshake runs and no certificate chain is verified
-//! (slices S5 to S7; the router is served nowhere until S6). The keys are
+//! (slices S5 to S7; the router is served nowhere until S7 serves it; S6 is the handshake
+//! and chain library). The keys are
 //! canonical identities (`spki-sha256:<hex>`) that [`key`] computes from
 //! real Ed25519 `SubjectPublicKeyInfo`s with the service's own
 //! `identity::canonical_public_identity`.
@@ -56,7 +57,8 @@
 //! the path or body is read. A peer whose key names no usable credential
 //! is 401 too, but only for a well-formed body: with a peer present the
 //! body is validated first (a malformed one is the 400 `invalid_request`),
-//! then the credential looked up, and these tests send well-formed bodies. Only the requester cancels, on its operation's path (a
+//! then the credential looked up, and these tests send well-formed bodies.
+//! Only the requester cancels, on its operation's path (a
 //! tenant's `trust_admin`, the instance `security_admin` for an instance
 //! operation); an instance `security_admin` other than the requester
 //! approves or rejects. A role the route needs is checked before any
@@ -1133,9 +1135,11 @@ const ZERO_DIGEST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 /// requester is the *other* tenant's `trust_admin`, a row the schema
 /// allows (as `op_a9`, a `ten_a` row by the instance's operator, shows), as
 /// a requester who once held a binding in that tenant would leave. On its
-/// own tenant's path its requester is the caller of a cancel, so only the
-/// path's tenant refuses it: a cancel that skipped that check alone would
-/// take effect.
+/// own tenant's path the caller of a cancel is that requester, so only the
+/// path's tenant check refuses it first (the 403 `forbidden`); without that
+/// check the kind's own scope check (`revoke_steps` compares the kind's
+/// tenant with the path's) would still refuse it, as the 409
+/// `not_approvable`.
 const CROSS: [Op; 2] = [
     Op {
         id: "op_xa",
@@ -1204,6 +1208,79 @@ fn foreign_write_ids(path: Option<&str>, own: &str) -> Vec<String> {
             .map(|op| op.id.to_owned()),
     );
     ids
+}
+
+/// The write version of
+/// `a49_neg_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist`:
+/// a `trust_admin` that writes on the other tenant's path (cancel, approve
+/// and reject, naming the other tenant's operation, its own, the
+/// instance's or a missing one) gets the 403 `forbidden` of a tenant that
+/// does not exist, byte for byte: the answer of the same write on
+/// `ten_zzz` and on the unknown-tenant forms. The whole database is as it
+/// was, and no answer holds a trace of the other tenant.
+#[tokio::test]
+async fn a49_neg_a_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist() {
+    let fixture = fixture().await;
+    let forbidden = wire_error("forbidden");
+    let before = ledger(&fixture.pool).await;
+    let digests = fixture.digests(&readable_ops()).await;
+    let mut probed = 0;
+    for (who, seed, other, ids) in [
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_b",
+            ["op_b1", "op_a1", "op_i1", "op_missing"],
+        ),
+        (
+            "ten_b's trust_admin",
+            TRUST_B,
+            "ten_a",
+            ["op_a1", "op_b1", "op_i1", "op_missing"],
+        ),
+    ] {
+        for action in ["cancel", "approve", "reject"] {
+            let uri_of = |tenant: &str, id: &str| format!("{}/{action}", op_uri(tenant, id));
+            let body_of = |id: &str| {
+                let digest = digests.get(id).map_or(ZERO_DIGEST, String::as_str);
+                write_body(&format!("/{action}"), digest)
+            };
+            let reference_uri = uri_of("ten_zzz", "op_missing");
+            let reference = fixture
+                .send(
+                    Some(&key(seed)),
+                    &Method::POST,
+                    &reference_uri,
+                    &body_of("op_missing"),
+                )
+                .await;
+            assert_wire_error(
+                &reference,
+                &forbidden,
+                &format!("{who} POST {reference_uri}"),
+            );
+            for tenant in [other, "ten_zzz", "TEN_B", "Ten_a", "ten_b%20", "ten_%D0%B0"] {
+                for id in ids {
+                    let uri = uri_of(tenant, id);
+                    let what = format!("{who} POST {uri}");
+                    let answer = fixture
+                        .send(Some(&key(seed)), &Method::POST, &uri, &body_of(id))
+                        .await;
+                    assert_wire_error(&answer, &forbidden, &what);
+                    assert_eq!(
+                        answer, reference,
+                        "{what}: not the 403 of an unknown tenant"
+                    );
+                    assert_no_trace_of(&answer, other, &what);
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert!(probed > 100, "{probed}");
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a write on the other tenant's path", &before, &after);
+    fixture.drop().await;
 }
 
 /// Without a usable peer, every write route of the router
@@ -1292,8 +1369,9 @@ async fn a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names() {
 /// [`CROSS`] row whose requester is the caller included), the instance's,
 /// an instance row of a tenant kind, case, padded and near-miss variants of
 /// the other tenant's and the caller's own IDs, and IDs of other tables
-/// ([`foreign_write_ids`]); an approve echoes the real digest of a real
-/// row. The answer is the 404 `not_found` where the caller's role is
+/// ([`foreign_write_ids`]); an approve echoes the real digest of a row
+/// the fixture reads, and the all-zero digest for any other (`op_ix`,
+/// `op_a9`, a missing one). The answer is the 404 `not_found` where the caller's role is
 /// checked and the operation then read: `ten_a`'s and `ten_b`'s
 /// `trust_admin`'s cancel on its own tenant's path, and the instance
 /// `security_admin`'s approve and reject on each tenant's path and its
@@ -1302,6 +1380,12 @@ async fn a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names() {
 /// instance `security_admin`'s cancel on a tenant path) it is the same 403
 /// `forbidden` for both. No answer holds a trace of the other tenant
 /// ([`traces_of`]), and the whole database is as it was ([`ledger`]).
+///
+/// The former requester: the requester of a [`CROSS`] row, the other
+/// tenant's `trust_admin`, cancels its own request on the row's own path
+/// and gets the 403 of a caller with no binding there, the bytes of a
+/// cancel of a missing operation, the row still `pending`, the database
+/// unchanged.
 ///
 /// The controls: each caller acts on its own operation on its own path
 /// (the requester's cancel, another `security_admin`'s reject, the
