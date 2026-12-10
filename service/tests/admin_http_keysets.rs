@@ -808,6 +808,31 @@ async fn the_enable_is_gated_and_the_disable_is_not() {
             StatusCode::FORBIDDEN,
             "forbidden",
         ),
+        // The enable's twins, with the acknowledgement: 403 on another
+        // tenant's path and on one that does not exist, as the disable;
+        // a check of the path's keyset before the authorization would make
+        // the first a 404 (an oracle of what `ten_a` holds).
+        (
+            KEY_TRUST,
+            &format!("/admin/v1/tenants/ten_b/keysets/ks_1/versions/{second}"),
+            status("enabled", 1, Some(true)),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_TRUST,
+            &format!("/admin/v1/tenants/ten_x/keysets/ks_1/versions/{second}"),
+            status("enabled", 1, Some(true)),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            KEY_TRUST,
+            &format!("/admin/v1/tenants/ten_b/keysets/ks_b/versions/{second}"),
+            status("enabled", 1, Some(true)),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
         (
             KEY_TRUST_B,
             &first_uri,
@@ -937,6 +962,218 @@ async fn the_enable_is_gated_and_the_disable_is_not() {
     let approved = post(&router, KEY_SEC, &format!("{OP_A}/{id}/approve"), &echo).await;
     assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
     assert_version(&approved.body["object"], "ks_1", "enabled", 2);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The ID of the version `body` creates on `uri` (201).
+async fn created(router: &Router, uri: &str, body: &Value) -> String {
+    let answer = post(router, KEY_TRUST, uri, body).await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+    answer.body["object"]["id"].as_str().unwrap().to_owned()
+}
+
+/// `body` sent as `KEY_TRUST` to the version `id` on the path of `wrong`
+/// (a keyset of the tenant that does not hold it) is 404, the bytes of a
+/// missing version, and to the path of `right` the library's error
+/// `status` and `code`; neither writes anything.
+async fn on_both_paths(
+    (router, pool): (&Router, &PgPool),
+    id: &str,
+    (wrong, right): (&str, &str),
+    body: &Value,
+    (status, code): (StatusCode, &str),
+) {
+    let before = snapshot(pool).await;
+    assert_error(
+        &patch(router, KEY_TRUST, &version_uri(wrong, id), body).await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
+    assert_error(
+        &patch(router, KEY_TRUST, &version_uri(right, id), body).await,
+        status,
+        code,
+    );
+    assert_eq!(snapshot(pool).await, before, "{body}");
+}
+
+/// A version on another keyset's path of its own tenant is 404 whatever
+/// error the library returns after it read the version, as on success: a
+/// moved revision (enable and disable), an overlap, the cap of enabled
+/// versions, stored keys that do not match their fingerprint and a stored
+/// version that breaks the JWK set rules. On the version's own path the
+/// same requests answer the library's error (409 or 500). Nothing is
+/// written. The broken rows are written with plain SQL, outside the
+/// library, as only such a row can be.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_version_on_another_keysets_path_is_404_after_every_read_error() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let both = (&router, &pool);
+    set_policy(&pool, false, false).await;
+    let stale = (StatusCode::CONFLICT, "stale_revision");
+    let conflict = (StatusCode::CONFLICT, "conflict");
+    let server = (StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    let target = created(&router, VERSIONS_A, &create("k1", "disabled")).await;
+    let paths = ("ks_2", "ks_1");
+
+    // `StaleRevision`, from the enable and from the disable.
+    let enable = status("enabled", 5, Some(true));
+    on_both_paths(both, &target, paths, &enable, stale).await;
+    on_both_paths(both, &target, paths, &status("disabled", 5, None), stale).await;
+
+    // `Overlap`: key B under `k1`, enabled, in the target's window.
+    let mut other = create("k1", "enabled");
+    other["public_jwks"] = json!({"keys": [p256("k1", B_X, B_Y)]});
+    let other = created(&router, VERSIONS_A, &other).await;
+    let enable = status("enabled", 1, Some(true));
+    on_both_paths(both, &target, paths, &enable, conflict).await;
+    let disabled = patch(
+        &router,
+        KEY_TRUST,
+        &version_uri("ks_1", &other),
+        &status("disabled", 1, None),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.body);
+
+    // `TooManyEnabledVersions`: eight enabled versions of the target's key
+    // and `kid` (the same key and `kid` overlap nothing).
+    for _ in 0..8 {
+        created(&router, VERSIONS_A, &create("k1", "enabled")).await;
+    }
+    on_both_paths(both, &target, paths, &enable, conflict).await;
+
+    // `StoredFingerprintMismatch`: a disabled version of `ks_2` whose
+    // fingerprint is not its keys'.
+    sqlx::query(
+        "INSERT INTO trust_keyset_version \
+           (id, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, \
+            status, provenance) \
+         SELECT 'kver_badfp', tenant_id, 'ks_2', public_jwks, 'sha256:not-these-keys', \
+                effective_at, expires_at, 'disabled', provenance \
+         FROM trust_keyset_version WHERE id = $1",
+    )
+    .bind(&target)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let paths = ("ks_1", "ks_2");
+    on_both_paths(both, "kver_badfp", paths, &enable, server).await;
+
+    // `StoredVersion`: an enabled version of `ks_2` whose keys break the
+    // JWK set rules, compared when another version of `ks_2` is enabled.
+    let ks_2 = "/admin/v1/tenants/ten_a/keysets/ks_2/versions";
+    let fine = created(&router, ks_2, &create("k2", "disabled")).await;
+    sqlx::query(
+        "INSERT INTO trust_keyset_version \
+           (id, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, \
+            status, provenance) \
+         VALUES ('kver_broken', 'ten_a', 'ks_2', '{\"keys\": [{\"kty\": \"EC\"}]}', \
+                 'sha256:broken', timestamptz 'epoch', NULL, 'enabled', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    on_both_paths(both, &fine, paths, &enable, server).await;
+    db.drop([pool]).await;
+}
+
+/// `status` set on the tenant `id` with plain SQL (its revision advanced).
+async fn set_tenant(pool: &PgPool, id: &str, status: &str) {
+    sqlx::query("UPDATE tenant SET status = $2, revision = revision + 1 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A disabled tenant takes no keyset version create or enable: 409
+/// `tenant_disabled` whatever the gate (applied at once, single-actor, or
+/// pending), checked after the authorization (another tenant's
+/// `trust_admin` and an auditor are still 403, so the status is no
+/// oracle) and after the flag (422 first), before the version is read (a
+/// version on another keyset's path is the same 409). Nothing is written.
+/// A disable still applies (200); once the tenant is enabled again, the
+/// same create and enable apply.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_disabled_tenant_takes_no_create_or_enable() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let target = created(&router, VERSIONS_A, &create("k1", "disabled")).await;
+    let mut body = create("k2", "enabled");
+    body["public_jwks"] = json!({"keys": [p256("k2", B_X, B_Y)]});
+    let live = created(&router, VERSIONS_A, &body).await;
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let target_uri = version_uri("ks_1", &target);
+    // Disabled, so no overlap check compares it once it is written.
+    let fresh = create("k3", "disabled");
+    let enable = status("enabled", 1, Some(true));
+    let disabled = (StatusCode::CONFLICT, "tenant_disabled");
+
+    let before = snapshot(&pool).await;
+    // Applied at once, pending, and single-actor (`KEY_BOTH`).
+    for (widening, single) in [(false, false), (true, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        for key in [KEY_TRUST, KEY_BOTH] {
+            let answer = post(&router, key, VERSIONS_A, &fresh).await;
+            assert_error(&answer, disabled.0, disabled.1);
+            let answer = post(&router, key, VERSIONS_A, &create("k4", "enabled")).await;
+            assert_error(&answer, disabled.0, disabled.1);
+            let answer = patch(&router, key, &target_uri, &enable).await;
+            assert_error(&answer, disabled.0, disabled.1);
+        }
+        let answer = patch(&router, KEY_TRUST, &version_uri("ks_2", &target), &enable).await;
+        assert_error(&answer, disabled.0, disabled.1);
+        for key in [KEY_TRUST_B, KEY_AUD, KEY_SEC] {
+            let answer = post(&router, key, VERSIONS_A, &fresh).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+            let answer = patch(&router, key, &target_uri, &enable).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+        let answer = post(
+            &router,
+            KEY_TRUST,
+            VERSIONS_A,
+            &without(fresh.clone(), "acknowledge_widening"),
+        )
+        .await;
+        assert_error(
+            &answer,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The disable is allowed in a disabled tenant.
+    let answer = patch(
+        &router,
+        KEY_TRUST,
+        &version_uri("ks_1", &live),
+        &status("disabled", 1, None),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_version(&answer.body["object"], "ks_1", "disabled", 2);
+    let (_, action, object_id, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object_id.as_str(), outcome.as_str()),
+        ("trust_keyset_version.disable", live.as_str(), "success")
+    );
+
+    // Enabled again, the same requests apply.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    set_policy(&pool, false, false).await;
+    created(&router, VERSIONS_A, &fresh).await;
+    let answer = patch(&router, KEY_TRUST, &target_uri, &enable).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_version(&answer.body["object"], "ks_1", "enabled", 2);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

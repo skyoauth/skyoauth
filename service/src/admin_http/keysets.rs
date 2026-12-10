@@ -164,6 +164,67 @@ async fn in_keyset(
     }
 }
 
+/// Whether a status change's `err` can only come after the library read
+/// the version (its identity, its revision or its keys), and so after it
+/// authorized the caller for the tenant: a moved revision, the overlap
+/// check, the cap and the stored keys' checks. Every other error can come
+/// before (a refused or retryable authorization, the flag, the policy row,
+/// the tenant's status) or says the version is missing; it is answered as
+/// it is, without the keyset check, which would otherwise turn it into a
+/// 404 that tells an unauthorized caller what the tenant holds.
+fn after_the_version_read(err: &KeysetWriteError) -> bool {
+    match err {
+        KeysetWriteError::Overlap(_)
+        | KeysetWriteError::TooManyEnabledVersions
+        | KeysetWriteError::StoredVersion { .. }
+        | KeysetWriteError::StoredFingerprintMismatch => true,
+        KeysetWriteError::Registry(err) => match err {
+            RegistryError::StaleRevision => true,
+            RegistryError::NotFound
+            | RegistryError::AlreadyExists { .. }
+            | RegistryError::Invariant { .. }
+            | RegistryError::Guard
+            | RegistryError::UnreadableTimestamp { .. }
+            | RegistryError::Retry(_)
+            | RegistryError::Other(_)
+            | RegistryError::ReservedActorId
+            | RegistryError::RequiredPredicate { .. } => false,
+        },
+        KeysetWriteError::Unauthorized
+        | KeysetWriteError::Upload(_)
+        | KeysetWriteError::PrivateMemberInProvenance
+        | KeysetWriteError::UnsupportedIsolation
+        | KeysetWriteError::WorkerUnavailable
+        | KeysetWriteError::ValidationBusy
+        | KeysetWriteError::WideningNotAcknowledged
+        | KeysetWriteError::PolicyUnavailable
+        | KeysetWriteError::TenantDisabled => false,
+    }
+}
+
+/// A status change's `result`, held to the path's keyset ([`in_keyset`]):
+/// on `Ok`, and on an error [`after_the_version_read`], a version of
+/// another keyset of the tenant is 404, the bytes of a missing one, so
+/// neither a success nor such an error says that it exists. Any other
+/// error is returned as it is.
+async fn on_the_path<T>(
+    transaction: &mut Transaction<'static, Postgres>,
+    (tenant_id, keyset_id, version_id): (&str, &str, &str),
+    result: Result<T, KeysetWriteError>,
+) -> Result<T, KeysetWriteError> {
+    match result {
+        Ok(value) => {
+            in_keyset(transaction, tenant_id, version_id, keyset_id).await?;
+            Ok(value)
+        }
+        Err(err) if after_the_version_read(&err) => {
+            in_keyset(transaction, tenant_id, version_id, keyset_id).await?;
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// `POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: 201 with
 /// the version when the create applied, 202 with the pending operation when
 /// it needs a second approver.
@@ -249,15 +310,16 @@ pub(super) async fn update(
                         event_id,
                         now: call.now,
                     };
-                    let gated = submit_enable_version(
+                    let result = submit_enable_version(
                         transaction,
                         &submission,
                         &tenant_id,
                         &version_id,
                         expected_revision,
                     )
-                    .await?;
-                    in_keyset(transaction, &tenant_id, &version_id, &keyset_id).await?;
+                    .await;
+                    let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());
+                    let gated = on_the_path(transaction, ids, result).await?;
                     written(transaction, &tenant_id, gated, Written::Updated).await
                 })
             })
@@ -271,7 +333,7 @@ pub(super) async fn update(
                         event_id,
                         now: call.now,
                     };
-                    let version = disable_version(
+                    let result = disable_version(
                         transaction,
                         call.public_identity,
                         &tenant_id,
@@ -279,8 +341,9 @@ pub(super) async fn update(
                         expected_revision,
                         &audit,
                     )
-                    .await?;
-                    in_keyset(transaction, &tenant_id, &version_id, &keyset_id).await?;
+                    .await;
+                    let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());
+                    let version = on_the_path(transaction, ids, result).await?;
                     written(
                         transaction,
                         &tenant_id,

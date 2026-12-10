@@ -50,7 +50,8 @@
 //! not the trust source writes of [`crate::trust`], and not a keyset
 //! parent's create or update (no writer and no operation kind yet); the
 //! policy's `GET` and every object `GET` are not served either. Later slices add their routes in [`admin_router`]
-//! (it says where) and in [`ADMIN_WRITE_ROUTES`], each on the request layer
+//! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
+//! to the other), each on the request layer
 //! of "Writes" below and with its error family's mapping below.
 //!
 //! # Routes
@@ -264,7 +265,17 @@
 //! and needing no acknowledgement (200). A version that is not on the
 //! path's keyset is 404, the bytes of a missing one: the check runs after
 //! the library call, which authorized the caller for the tenant first, and
-//! a refusal rolls the write back.
+//! a refusal rolls the write back. It runs when the call succeeded, and
+//! when it failed with an error that only a read of the version can give
+//! (`StaleRevision`, `Overlap`, `TooManyEnabledVersions`, `StoredVersion`,
+//! `StoredFingerprintMismatch`), so that such an error never says that a
+//! version of another keyset exists; never on another error, which can
+//! come before the authorization (a retryable store error there must not
+//! become a 404 that tells an unauthorized caller what the tenant holds).
+//!
+//! A create or an enable in a disabled tenant is 409 `tenant_disabled`,
+//! checked by the library after the authorization and the gate's flag and
+//! policy steps, before any target is read; a disable is allowed.
 //!
 //! A tenant that does not exist is 403, as any tenant on which the caller
 //! holds no `trust_admin` binding: the library authorizes before it reads
@@ -332,7 +343,7 @@
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
 //! | (request) | a keyset version create's time outside the registry's range, or an `expires_at` not after its `effective_at` | 400 | `invalid_request` |
-//! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller) | 404 | `not_found` |
+//! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller; on its `Ok`, and on the errors only a read of the version can give: `StaleRevision`, `Overlap`, `TooManyEnabledVersions`, `StoredVersion`, `StoredFingerprintMismatch`) | 404 | `not_found` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
 //! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
@@ -374,6 +385,7 @@
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` | 409 | `conflict` |
+//! | | `TenantDisabled` (a create or an enable in a disabled tenant) | 409 | `tenant_disabled` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `StoredVersion`, `StoredFingerprintMismatch`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `WorkerUnavailable` | 503 | `auth_unavailable` |
@@ -447,10 +459,11 @@ use std::sync::Arc;
 
 use axum::{
     Router,
+    handler::Handler,
     http::{HeaderValue, Method, header},
     middleware::map_response,
     response::Response,
-    routing::{get, patch, post},
+    routing::{MethodRouter, get, patch, post},
 };
 
 pub use error::{
@@ -558,37 +571,73 @@ impl AdminState {
 /// served nowhere until the rustls acceptor lands (D5). A route's `HEAD` is
 /// the fallback's, not its `GET` handler's.
 pub fn admin_router(state: AdminState) -> Router {
-    // Later slices add their write routes to `routes()`, each listed in
+    // Later slices add their write routes to `registered()`, each listed in
     // ADMIN_WRITE_ROUTES and the module docs, its handler taking an
     // `AdminWrite` (which extracts the peer first) and calling `run_write`.
     finish(routes(), state)
 }
 
-/// The routes of [`admin_router`].
+/// One route of [`registered`]: the method it is listed with (`GET` for a
+/// read of [`ADMIN_ROUTES`], its one method for a write of
+/// [`ADMIN_WRITE_ROUTES`]), its path and its method router.
+type Route = (Method, &'static str, MethodRouter<AdminState>);
+
+/// Every route of [`admin_router`], the one source of [`routes`]. A unit
+/// test pins its methods and paths to [`ADMIN_ROUTES`] and
+/// [`ADMIN_WRITE_ROUTES`], so a route missing from the tables (which drive
+/// the tests that every route is 401 without a peer) fails it.
+fn registered() -> [Route; 13] {
+    [
+        read(INSTANCE_OPERATIONS, operations::list_instance),
+        read(INSTANCE_OPERATION, operations::read_instance),
+        read(TENANT_OPERATIONS, operations::list_tenant),
+        read(TENANT_OPERATION, operations::read_tenant),
+        write_post(INSTANCE_APPROVE, approvals::approve_instance),
+        write_post(INSTANCE_CANCEL, approvals::cancel_instance),
+        write_post(INSTANCE_REJECT, approvals::reject_instance),
+        write_post(TENANT_APPROVE, approvals::approve_tenant),
+        write_post(TENANT_CANCEL, approvals::cancel_tenant),
+        write_post(TENANT_REJECT, approvals::reject_tenant),
+        write_patch(INSTANCE_SECURITY_POLICY, policy::toggle),
+        write_post(KEYSET_VERSIONS, keysets::create),
+        write_patch(KEYSET_VERSION, keysets::update),
+    ]
+}
+
+/// A read: `handler` on `GET`; its `HEAD` is the fallback's.
+fn read<H, T>(path: &'static str, handler: H) -> Route
+where
+    H: Handler<T, AdminState>,
+    T: 'static,
+{
+    (Method::GET, path, get(handler).head(unknown))
+}
+
+/// A write: `handler` on `POST` alone.
+fn write_post<H, T>(path: &'static str, handler: H) -> Route
+where
+    H: Handler<T, AdminState>,
+    T: 'static,
+{
+    (Method::POST, path, post(handler))
+}
+
+/// A write: `handler` on `PATCH` alone.
+fn write_patch<H, T>(path: &'static str, handler: H) -> Route
+where
+    H: Handler<T, AdminState>,
+    T: 'static,
+{
+    (Method::PATCH, path, patch(handler))
+}
+
+/// The routes of [`admin_router`]: those of [`registered`], and no other.
 fn routes() -> Router<AdminState> {
-    Router::new()
-        .route(
-            INSTANCE_OPERATIONS,
-            get(operations::list_instance).head(unknown),
-        )
-        .route(
-            INSTANCE_OPERATION,
-            get(operations::read_instance).head(unknown),
-        )
-        .route(
-            TENANT_OPERATIONS,
-            get(operations::list_tenant).head(unknown),
-        )
-        .route(TENANT_OPERATION, get(operations::read_tenant).head(unknown))
-        .route(INSTANCE_APPROVE, post(approvals::approve_instance))
-        .route(INSTANCE_CANCEL, post(approvals::cancel_instance))
-        .route(INSTANCE_REJECT, post(approvals::reject_instance))
-        .route(TENANT_APPROVE, post(approvals::approve_tenant))
-        .route(TENANT_CANCEL, post(approvals::cancel_tenant))
-        .route(TENANT_REJECT, post(approvals::reject_tenant))
-        .route(INSTANCE_SECURITY_POLICY, patch(policy::toggle))
-        .route(KEYSET_VERSIONS, post(keysets::create))
-        .route(KEYSET_VERSION, patch(keysets::update))
+    registered()
+        .into_iter()
+        .fold(Router::new(), |router, (_, path, methods)| {
+            router.route(path, methods)
+        })
 }
 
 /// `routes` with the fallbacks, the state and the `no-store` layer: the
@@ -632,6 +681,42 @@ mod tests {
         let options = PgConnectOptions::new().host("127.0.0.1").port(1);
         let pool = PgPoolOptions::new().connect_lazy_with(options);
         AdminState::new(pool, Arc::new(SystemClock))
+    }
+
+    /// `(method, path)` pairs in one order (a [`Method`] has none of its
+    /// own).
+    fn sorted(mut routes: Vec<(Method, &'static str)>) -> Vec<(Method, &'static str)> {
+        routes.sort_by(|(a, a_path), (b, b_path)| (a.as_str(), a_path).cmp(&(b.as_str(), b_path)));
+        routes
+    }
+
+    /// The router registers exactly the routes of the two tables, each
+    /// once: every read of [`ADMIN_ROUTES`] on `GET` and every write of
+    /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
+    /// table-driven tests (`write::tests`) prove every listed route 401
+    /// without a peer; this one leaves no route outside them.
+    #[test]
+    fn the_router_registers_exactly_the_two_tables() {
+        let listed = sorted(
+            ADMIN_ROUTES
+                .into_iter()
+                .map(|path| (Method::GET, path))
+                .chain(ADMIN_WRITE_ROUTES)
+                .collect(),
+        );
+        let registered = sorted(
+            registered()
+                .into_iter()
+                .map(|(method, path, _)| (method, path))
+                .collect(),
+        );
+        assert_eq!(registered, listed);
+        let mut once = listed.clone();
+        once.dedup();
+        assert_eq!(once, listed, "a route listed twice");
+        // `routes` builds the router from `registered` alone; axum panics
+        // on a method registered twice on one path.
+        drop(routes());
     }
 
     /// Each route, read or write, with its parameters filled in, and other

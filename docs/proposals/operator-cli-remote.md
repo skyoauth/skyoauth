@@ -55,15 +55,14 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
 - Tasks §13 D5: the admin listener is in-process rustls only, the peer
   identity is set only by the acceptor, and the certificate chain anchor
   must equal the credential's `trust_anchor_ref`. The router is served
-  nowhere between S4 and S6.
-- **S6 versus S7: the sources disagree.** The lead's reading (2026-12-03)
-  is that S6 is the rustls handshake and the chain check and S7 serves the
-  listener. The service's `admin_http` module docs (`mod.rs`, "Served
-  nowhere", and `peer.rs`), `tests/security/a22_wire.rs` and
-  `tests/security/a49_wire.rs` say instead that the router is served once
-  the S6 acceptor lands (a22_wire also names S7 as the canonicalization of
-  the presented key). This proposal follows the lead's reading; the other
-  texts need a follow-up amendment, not made here.
+  nowhere between S4 and S7.
+- **S6 and S7.** S6 is the rustls handshake and the chain check, a
+  library; S7 serves the router on the admin listener (the lead's
+  reading, 2026-12-03, now in tasks §13 D5, design §14 and the
+  `admin_http` module docs). Until S7 the router is served nowhere. The
+  scenario tests `tests/security/a22_wire.rs` and
+  `tests/security/a49_wire.rs` still say the router is served once the S6
+  acceptor lands; their amendment is the test owner's.
 - T13.10: test remote mTLS configuration, offline challenge signing,
   instance binding and redaction; the operator key stays outside the pod.
 - `operator/` must not depend on `skyoauth-service`, and (lead) not on

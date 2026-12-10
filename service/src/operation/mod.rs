@@ -18,7 +18,7 @@
 //!
 //! # Wired to the admin router, served nowhere
 //!
-//! The admin write routes of S4-1
+//! The admin write routes of S4-1 and S4-3
 //! ([`crate::admin_http::ADMIN_WRITE_ROUTES`], on the request layer of
 //! [`crate::admin_http`]) call these functions:
 //! `POST /admin/v1/operations/{operation}/approve` and
@@ -28,8 +28,12 @@
 //! [`reject_operation`]; `PATCH /admin/v1/instance-security-policy` calls
 //! [`submit_widening_toggle`]. The router's `GET` routes call the read
 //! path ([`read_operation`], [`list_operations`]; Q1, D22, D29, and D4 of
-//! the M1a lead decisions). Nothing calls them at startup, and no
-//! route calls the gated requests of [`crate::trust`] yet. The admin
+//! the M1a lead decisions). Nothing calls them at startup. The keyset
+//! version routes (`POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
+//! and `PATCH .../versions/{version}`) call the gated keyset requests of
+//! [`crate::trust`] ([`crate::trust::submit_create_version`],
+//! [`crate::trust::submit_enable_version`]); no route calls the gated
+//! trust source requests yet. The admin
 //! router itself is served nowhere until S7 wires its listener (D5): `main`
 //! does not name it.
 //!
