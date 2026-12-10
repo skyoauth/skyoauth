@@ -145,15 +145,16 @@ state only, which is what a pending toggle's `expected_revision` pins.
 
 ### 2. Mirrored and operator-owned columns
 
-| Column                     | Owner                                   | Source                                        |
-| -------------------------- | --------------------------------------- | --------------------------------------------- |
-| `instance_id`              | immutable; counts as operator-owned     | IR-057; `0002`:155-159                        |
-| `widening_second_approver` | operator-owned: the only online write   | IR-052; public-api API-156                    |
-| `single_actor_mode`        | mirrored                                | IR-053; public-api :449 ("read-only mirrors") |
-| `audit_sink_config_digest` | mirrored                                | IR-053; public-api :449                       |
-| `audit_sink_validated_at`  | mirrored                                | IR-053; public-api :449                       |
-| `revision`                 | moves only with an operator-owned write | this rule                                     |
-| any column added later     | operator-owned unless named as mirrored | O1                                            |
+| Column                       | Owner                                   | Source                                                                        |
+| ---------------------------- | --------------------------------------- | ----------------------------------------------------------------------------- |
+| `instance_id`                | immutable; counts as operator-owned     | IR-057; `0002`:155-159                                                        |
+| `widening_second_approver`   | operator-owned: the only online write   | IR-052; public-api API-156                                                    |
+| `single_actor_mode`          | mirrored                                | IR-053; public-api :449 ("read-only mirrors")                                 |
+| `audit_sink_config_digest`   | mirrored                                | IR-053; public-api :449                                                       |
+| `audit_sink_validated_at`    | mirrored                                | IR-053; public-api :449                                                       |
+| `signature_algorithm_policy` | mirrored                                | IR-053; [signature algorithm policy](signature-algorithm-policy.md), slice 1a |
+| `revision`                   | moves only with an operator-owned write | this rule                                                                     |
+| any column added later       | operator-owned unless named as mirrored | O1                                                                            |
 
 `widening_second_approver` is not mirrored from deployment configuration.
 The word "mirror" is used for it only in the tenant read model, where both
@@ -579,7 +580,11 @@ ordinary review; none touches a user ruling.
   `README.md:187-191` and OQ-IR-14); one audit event per concern;
   `instance_security_policy.change_sink` for any sink-column change, so
   `instance_security_policy.mirror` stays the `single_actor_mode` event
-  only (`event_actions.rs:12-15`).
+  only (`event_actions.rs:12-15`). The signature algorithm policy's
+  column adds a third concern, `instance_security_policy.change_algorithms`,
+  appended after `change_sink` and `mirror` when one start changes
+  several, with the same actor, tenant, object and revisions
+  ([signature algorithm policy](signature-algorithm-policy.md), slice 1a).
 - **O4.** Taken after D6: validate the
   sink at every startup, but do not refresh `audit_sink_validated_at` when
   the digest is unchanged and validation passes; write it only when the
