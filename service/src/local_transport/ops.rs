@@ -25,14 +25,13 @@ use super::{
 use crate::identity::canonical_public_identity;
 use crate::ids::IdKind;
 use crate::persistence::registry::{
-    ChallengeStatus, EnrolledState, Enrollment, InstanceBootstrap, IssueChallenge, JsonObject,
+    ChallengeIssue, ChallengeStatus, EnrolledState, Enrollment, InstanceBootstrap, JsonObject,
     OPERATOR_RESTORATION, PLAN_ADMIN_ID, PLAN_BINDING_ID, PLAN_CREDENTIAL_ID, PLAN_INSTANCE_ID,
-    PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_PUBLIC_IDENTITY, PLAN_RECOVERY_KEY_EPOCH,
-    PLAN_TRUST_ANCHOR_REF, RecoveryChallenge, RecoveryStatus, RestoreRequest,
-    SignedRecoveryResponse, StatusQuery, bootstrap_instance, get_recovery_state,
-    is_lowercase_uuid_v7, is_valid_trust_anchor_ref, issue_recovery_challenge,
-    preview_recovery_response, read_recovery_status, recovery_key, restore_operator,
-    revoked_by_restoration,
+    PLAN_NEW_RECOVERY_PUBLIC_KEY, PLAN_RECOVERY_KEY_EPOCH, PLAN_TRUST_ANCHOR_REF,
+    RecoveryChallenge, RecoveryStatus, RestoreRequest, SignedRecoveryResponse, StatusQuery,
+    bootstrap_instance, get_recovery_state, is_lowercase_uuid_v7, is_valid_trust_anchor_ref,
+    issue_recovery_challenge, preview_recovery_response, read_recovery_status, recovery_key,
+    restore_operator, revoked_by_restoration,
 };
 
 /// Every transaction of the transport: `restore_operator` runs only at
@@ -49,11 +48,13 @@ const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
      set_config('statement_timeout', $1, true), \
      set_config('idle_in_transaction_session_timeout', $2, true)";
 
-/// Whether an issue's replacement key is already registered: a credential
-/// with that `public_identity`, revoked or not (the key is unique across
-/// every credential, so the restore could not enroll it).
-const CREDENTIAL_REGISTERED: &str =
-    "SELECT EXISTS (SELECT FROM admin_credential WHERE public_identity = $1)";
+/// Whether the replacement key of the challenge `$1`, just issued, is
+/// already registered: a credential with the `public_identity` the issue
+/// derived into its plan, revoked or not (the key is unique across every
+/// credential, so the restore could not enroll it).
+const CREDENTIAL_REGISTERED: &str = "SELECT EXISTS (SELECT FROM admin_credential c \
+     JOIN administrative_operation o ON c.public_identity = o.immutable_plan ->> 'public_identity' \
+     WHERE o.id = $1)";
 
 /// Why an operation stopped without its result.
 pub(super) enum Stop {
@@ -97,8 +98,8 @@ pub(super) async fn execute(shared: &Shared, request: Request, deadline: Instant
 }
 
 /// The DER `SubjectPublicKeyInfo` in `hex`, if [`canonical_public_identity`]
-/// accepts it: a bootstrap passes the key itself to the registry, which
-/// derives the credential's identity from it.
+/// accepts it: a bootstrap and an issue pass the key itself to the
+/// registry, which derives the credential's identity from it.
 fn credential_key(hex: &str) -> Result<Vec<u8>, ErrorCode> {
     let der = decode_hex(hex).ok_or(ErrorCode::InvalidRequest)?;
     canonical_public_identity(&der).map_err(|_| ErrorCode::InvalidRequest)?;
@@ -320,12 +321,12 @@ async fn bootstrap(shared: &Shared, wire: BootstrapWire, deadline: Instant) -> R
 }
 
 /// The restoration plan: the instance and the key epoch of the recovery
-/// state read in the transaction, and the replacement.
+/// state read in the transaction, and the replacement but its identity,
+/// which the registry derives from the DER key into the plan.
 struct Replacement<'a> {
     admin_id: &'a str,
     credential_id: &'a str,
     binding_id: &'a str,
-    public_identity: &'a str,
     trust_anchor_ref: &'a str,
     new_recovery_public_key: &'a str,
 }
@@ -345,10 +346,6 @@ fn plan(instance_id: &str, recovery_key_epoch: i64, replacement: &Replacement<'_
         ),
         (PLAN_BINDING_ID.to_owned(), text(replacement.binding_id)),
         (
-            PLAN_PUBLIC_IDENTITY.to_owned(),
-            text(replacement.public_identity),
-        ),
-        (
             PLAN_TRUST_ANCHOR_REF.to_owned(),
             text(replacement.trust_anchor_ref),
         ),
@@ -362,7 +359,7 @@ fn plan(instance_id: &str, recovery_key_epoch: i64, replacement: &Replacement<'_
 /// `issue_challenge`: [`issue_recovery_challenge`] for the plan built from
 /// the recovery state and the replacement.
 async fn issue(shared: &Shared, wire: IssueWire, deadline: Instant) -> Result<Reply, Stop> {
-    let public_identity = credential_identity(&wire.credential_spki)?;
+    let credential_public_key_der = credential_key(&wire.credential_spki)?;
     check_trust_anchor_ref(&wire.trust_anchor_ref)?;
     // Checked as the registry checks it; the plan carries the hex text.
     checked_recovery_key(&wire.new_recovery_public_key)?;
@@ -375,7 +372,6 @@ async fn issue(shared: &Shared, wire: IssueWire, deadline: Instant) -> Result<Re
         admin_id: &admin_id,
         credential_id: &credential_id,
         binding_id: &binding_id,
-        public_identity: &public_identity,
         trust_anchor_ref: &wire.trust_anchor_ref,
         new_recovery_public_key: &wire.new_recovery_public_key,
     };
@@ -388,7 +384,7 @@ async fn issue(shared: &Shared, wire: IssueWire, deadline: Instant) -> Result<Re
             let result = issue_step(
                 shared,
                 &mut transaction,
-                &public_identity,
+                &credential_public_key_der,
                 &replacement,
                 &operation_id,
                 &audit_event_id,
@@ -409,12 +405,13 @@ async fn issue(shared: &Shared, wire: IssueWire, deadline: Instant) -> Result<Re
     })
 }
 
-/// The statements of an issue in `transaction`: the recovery state, the
-/// lookup of the replacement key, and [`issue_recovery_challenge`].
+/// The statements of an issue in `transaction`: the recovery state,
+/// [`issue_recovery_challenge`] with the replacement's DER key, and the
+/// lookup of the identity it derived.
 async fn issue_step(
     shared: &Shared,
     transaction: &mut Transaction<'_, Postgres>,
-    public_identity: &str,
+    credential_public_key_der: &[u8],
     replacement: &Replacement<'_>,
     operation_id: &str,
     audit_event_id: &str,
@@ -426,32 +423,34 @@ async fn issue_step(
         .map_err(|err| from_registry(&err))?
         .filter(|state| state.bootstrap_closed)
         .ok_or(ErrorCode::Conflict)?;
-    // A key already registered, by a live or a revoked credential,
-    // would make a challenge that previews but never restores
-    // (`admin_credential`'s unique `public_identity`): refused before
-    // the issue writes anything.
-    let registered: bool = sqlx::query_scalar(CREDENTIAL_REGISTERED)
-        .bind(public_identity)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(|err| from_store_failure(&err))?;
-    if registered {
-        return Err(ErrorCode::Conflict);
-    }
     let plan = plan(&state.instance_id, state.recovery_key_epoch, replacement);
-    issue_recovery_challenge(
+    let challenge = issue_recovery_challenge(
         transaction,
-        &IssueChallenge {
+        &ChallengeIssue {
             operation_id,
             kind: OPERATOR_RESTORATION,
-            immutable_plan: &plan,
+            plan: &plan,
+            credential_public_key_der,
             ttl: shared.settings.challenge_ttl,
             now: shared.clock.now(),
             audit_event_id,
         },
     )
     .await
-    .map_err(|err| from_challenge(&err))
+    .map_err(|err| from_challenge(&err))?;
+    // A key already registered, by a live or a revoked credential,
+    // would make a challenge that previews but never restores
+    // (`admin_credential`'s unique `public_identity`): refused, and the
+    // caller rolls the issue back, so nothing is written.
+    let registered: bool = sqlx::query_scalar(CREDENTIAL_REGISTERED)
+        .bind(&challenge.operation_id)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|err| from_store_failure(&err))?;
+    if registered {
+        return Err(ErrorCode::Conflict);
+    }
+    Ok(challenge)
 }
 
 /// The signed response of a `preview` or `restore`, decoded.
@@ -773,8 +772,8 @@ mod tests {
             );
             assert_eq!(credential_key(bad), Err(ErrorCode::InvalidRequest), "{bad}");
         }
-        // A bootstrap passes the decoded key itself, which the registry
-        // derives the same identity from.
+        // A bootstrap and an issue pass the decoded key itself, which the
+        // registry derives the same identity from.
         assert_eq!(credential_key(spki), Ok(decode_hex(spki).unwrap()));
     }
 
@@ -795,13 +794,14 @@ mod tests {
         assert_eq!(micros(UNIX_EPOCH - Duration::from_micros(5)), Ok(-5));
     }
 
+    /// The eight members but `public_identity`, which the registry derives
+    /// from the DER key and adds.
     #[test]
-    fn the_plan_has_the_eight_members() {
+    fn the_plan_has_seven_members_without_the_identity() {
         let replacement = Replacement {
             admin_id: "adm_1",
             credential_id: "cred_1",
             binding_id: "role_1",
-            public_identity: "spki-sha256:x",
             trust_anchor_ref: "anchor",
             new_recovery_public_key: "ab",
         };
@@ -814,7 +814,6 @@ mod tests {
                 "admin_id": "adm_1",
                 "credential_id": "cred_1",
                 "binding_id": "role_1",
-                "public_identity": "spki-sha256:x",
                 "trust_anchor_ref": "anchor",
                 "new_recovery_public_key": "ab",
             })
