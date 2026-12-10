@@ -49,7 +49,8 @@
 //! golden says, if a replay is not refused (both replicas consume), if the
 //! staged order is not the one shown (the second replica is not seen
 //! blocked behind the first alone within [`rep::DEADLINE`], the observer
-//! sees a row for the key while it waits, or the first does not consume),
+//! sees a row for the key while it waits, the second replica's consume
+//! has returned, or the first does not consume),
 //! if a rollback does not free the key, or if any key has other than one
 //! row.
 //!
@@ -87,9 +88,13 @@
 //! record shows any of these values; the line is the golden's text only
 //! when the observation is the expected one.
 //!
-//! So deleting the wait or the observation does not survive: `staged`
-//! then has no [`Seen`] to return (a compile error), and dropping the
-//! observation's use as well drops the waiting line (the golden fails).
+//! Deleting the observation leaves `staged` no [`Seen`] to return (a
+//! compile error), and dropping its use as well drops the waiting line
+//! (the golden fails). Deleting the wait alone leaves the observation
+//! racing the block, which the blockers assertion catches in most runs
+//! (39 of 40 in a review trial); a run where it does not still saw the
+//! real block.
+//!
 //! Ending the first transaction before the wait fails the wait's deadline,
 //! and an observation taken after it ends fails the assertions (a blocker
 //! set without the first replica, a visible row after a commit, a returned
