@@ -53,8 +53,10 @@
 //!
 //! **The write rules these tests follow** (module docs of `admin_http`,
 //! "Approve, cancel and reject", and of `operation`): no peer is 401 before
-//! the path or body is read, and so is a peer whose key names no usable
-//! credential. Only the requester cancels, on its operation's path (a
+//! the path or body is read. A peer whose key names no usable credential
+//! is 401 too, but only for a well-formed body: with a peer present the
+//! body is validated first (a malformed one is the 400 `invalid_request`),
+//! then the credential looked up, and these tests send well-formed bodies. Only the requester cancels, on its operation's path (a
 //! tenant's `trust_admin`, the instance `security_admin` for an instance
 //! operation); an instance `security_admin` other than the requester
 //! approves or rejects. A role the route needs is checked before any
@@ -1425,6 +1427,32 @@ async fn a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing
     let after = ledger(&fixture.pool).await;
     assert_unchanged("a write to another tenant's operation", &before, &after);
 
+    // The requester of a [`CROSS`] row is the other tenant's `trust_admin`,
+    // as a requester who once held a binding here would be. On the row's
+    // actual path it holds no current binding, so its cancel of its own
+    // request is the answer to a cancel of a missing operation, and writes
+    // nothing: the requester is not an authority, the binding is.
+    for (seed, tenant, id) in [(TRUST_B, "ten_a", "op_xa"), (TRUST_A, "ten_b", "op_xb")] {
+        let uri = format!("{}/cancel", op_uri(tenant, id));
+        let missing_uri = format!("{}/cancel", op_uri(tenant, "op_missing"));
+        let what = format!("the former requester POST {uri}");
+        let reference = fixture
+            .send(Some(&key(seed)), &Method::POST, &missing_uri, "{}")
+            .await;
+        assert_ne!(reference.status, StatusCode::OK, "{what}: reference");
+        let answer = fixture
+            .send(Some(&key(seed)), &Method::POST, &uri, "{}")
+            .await;
+        assert_eq!(answer, reference, "{what}: not the answer to a missing ID");
+        assert_eq!(
+            fixture.outcome(&op_uri(tenant, id)).await,
+            "pending",
+            "{what}"
+        );
+    }
+    let former = ledger(&fixture.pool).await;
+    assert_unchanged("a former requester's cancel", &after, &former);
+
     // The approve on a row's own path reaches the row: not the 404, but the
     // 500 of a plan that is not its kind's, which writes nothing either.
     let server_error = wire_error("server_error");
@@ -1445,7 +1473,7 @@ async fn a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing
         );
     }
     let approved = ledger(&fixture.pool).await;
-    assert_unchanged("an approve that reaches its row", &after, &approved);
+    assert_unchanged("an approve that reaches its row", &former, &approved);
 
     // The controls: each caller revokes its own operations on its own path.
     let revoked = |id: &str, outcome: &str| json!({"id": id, "outcome": outcome});
@@ -1476,6 +1504,11 @@ async fn a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing
     assert_eq!(
         fixture.assert_ok(&answer, &uri),
         revoked("op_i1", "cancelled")
+    );
+    assert_eq!(
+        fixture.outcome(&instance_op_uri("op_i1")).await,
+        "cancelled",
+        "{uri}"
     );
     // What no control revoked is still pending: `ten_a`'s `op_c1`, read by
     // its requester, and `ten_b`'s `op_b2`, read by its auditor.
