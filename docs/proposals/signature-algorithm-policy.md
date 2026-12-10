@@ -1,7 +1,7 @@
 # Proposal: a per-algorithm signature policy (allowed, flagged, refused)
 
-Status: draft for the lead, 2026-12-04, revised twice after review;
-slice 0 is implemented (#274). The user ruled U1 to U6 on 2026-12-04
+Status: draft for the lead, 2026-12-04, revised twice after review; slice
+0 (#274) and slice 1a (#285) are implemented. The user ruled U1 to U6 on 2026-12-04
 (relayed by the lead): see [Questions](#questions), where each is marked
 Decided, and the text below applies them; slices 1 to 3 and 2a are
 unblocked, slices 4 and 5 stay deferred (section 7). U7, on the recovery
@@ -23,7 +23,9 @@ The citations into identity-registry, `service/migrations/README.md`,
 at `main` `1debeea`, after the credential-state PR and the IR-053
 amendment moved their lines; the citations into
 [operator-cli-remote](operator-cli-remote.md) follow this PR's edit of
-it.
+it. The citations into `service/src/local_transport/mod.rs` were read
+again and re-pinned at `main` `452b20c`, after the restore issue took the
+replacement key's DER (#287) and moved their lines.
 
 ## Who decided what
 
@@ -112,17 +114,17 @@ kinds take theirs from elsewhere:
 
 1. **Operator credential enrollment through the deployment-local
    socket** (bootstrap, and the replacement credential of a restore):
-   `credential_identity` derives the identity from the request's DER
-   (`service/src/local_transport/ops.rs`:103-106) with
-   `canonical_public_identity` (`service/src/identity.rs`:272), whose
-   algorithm check is `check_accepted_key` (:556-581) and whose refusal is
-   `IdentityError::UnsupportedKey`, "the public key is not an accepted
-   Ed25519 or P-256 key" (:237). The wire answers `invalid_request` for any
-   key refusal (`service/src/local_transport/mod.rs`:496). At
-   `issue_challenge` the DER is in hand and the derived identity goes into
-   the closed eight-member plan (:264-276); `restore` enrolls the plan's
-   identity, "never the request's" (:288-291), so the registry's restore
-   sees only `spki-sha256:<hex>`, never the key or its algorithm.
+   the transport checks the request's DER (`credential_key`,
+   `service/src/local_transport/ops.rs`:103-106) and the registry derives
+   the identity with `canonical_public_identity` (`service/src/identity.rs`
+   :272), whose algorithm check is `check_accepted_key` (:556-581) and
+   whose refusal is `IdentityError::UnsupportedKey`, "the public key is not
+   an accepted Ed25519 or P-256 key" (:237). The wire answers
+   `invalid_request` for any key refusal (`local_transport/mod.rs`:501).
+   `issue_recovery_challenge` takes the DER (`ChallengeIssue`) and adds the
+   derived identity to the closed eight-member plan (:271-278); `restore`
+   enrolls the plan's identity, "never the request's" (:292-294), so the
+   registry's restore sees only `spki-sha256:<hex>`, never the key or its algorithm.
 2. **Checker enrollment and key rotation:** `create_resource_server_checker`
    (`service/src/admin/workload.rs`:1104-1111) and
    `update_resource_server_checker` (:1169-1180) call the same function.
@@ -138,8 +140,8 @@ kinds take theirs from elsewhere:
 5. **Recovery key** (bootstrap, the restore plan's new key at issue and
    at restore, and the current key at verification):
    `recovery_key` (`service/src/persistence/registry/recovery.rs`
-   :1305-1317: 32 bytes, decodes, canonical re-encoding, `is_weak`), called
-   at :1478 and in `verify_signature` (:1323-1334, `verify_strict`); module
+   :1417-1429: 32 bytes, decodes, canonical re-encoding, `is_weak`), called
+   at :1590 and in `verify_signature` (:1435-1446, `verify_strict`); module
    docs :84-97. The operator side repeats the checks
    (`operator/src/recovery/key.rs`:70-84) and signs and verifies with
    Ed25519 (`operator/src/recovery/sign.rs`:381-400).
@@ -264,7 +266,7 @@ in the code at `06eaed0`:
    source's fetched keys (T11.2, T11.8, not built) would pass the same
    parser (inferred).
 5. **Elsewhere:** the recovery key is Ed25519 only (`recovery.rs`
-   :1305-1317); the remote operator client (S9, proposed) takes Ed25519
+   :1417-1429); the remote operator client (S9, proposed) takes Ed25519
    and P-256 client keys only; the database TLS (`sqlx`, `tls-rustls`) is
    not examined (item 15). No other `service/src` or `operator/src` code
    handles an RSA key (searched).
@@ -293,7 +295,7 @@ proposals.
 - **F3. Enrolled identities do not record their algorithm** (item 10), so
   no listing of "credentials on P-256" is possible from the database, and
   a restore enrolls its replacement from the plan's hash alone
-  (`recovery.rs`:2144-2152).
+  (`recovery.rs`:2288-2296).
 - **F4. The algorithm sets differ by surface** (table above): flagging
   "P-256" means `ES256` keyset keys and P-256 identities; the audit sink's
   TLS is governed by nothing.
@@ -354,8 +356,8 @@ fixes "Ed25519 via `ed25519-dalek`" for the recovery check, so the policy
 cannot narrow it without changing that ruling; `ed25519 = flagged` or
 `refused` applies to keysets and identities only, and the bootstrap
 recovery key, the plan's `new_recovery_public_key` and the current key at
-verification keep exactly today's checks (`recovery.rs`:1305-1317,
-:1323-1334). A start WARN says so whenever `ed25519` is not `allowed`.
+verification keep exactly today's checks (`recovery.rs`:1417-1429,
+:1435-1446). A start WARN says so whenever `ed25519` is not `allowed`.
 Ed25519 is accepted for the first alpha release; the recovery key must
 eventually move to ML-DSA or a hybrid scheme (tasks T13.11), and that
 move has no date yet (when: U7, open). Which scheme, the revisit of
@@ -760,7 +762,7 @@ until an exporter exists; U6 does not rule out the listing of slice 3,
   its signature. Checker create and rotation: from the request's DER.
   Bootstrap: from the DER key, which `bootstrap_instance` takes and
   derives the identity from itself (identity-registry §7.3 "Checkers",
-  :790-794). Restore: it enrolls from the plan's hash alone (`recovery.rs`:2144-2152), so the issue records the
+  :790-794). Restore: it enrolls from the plan's hash alone (`recovery.rs`:2288-2296), so the issue records the
   algorithm on the operation row and the restore copies it (section 5,
   "Restore").
 
@@ -774,8 +776,8 @@ policy never relaxes a ruling.
 | --- | --- | --- |
 | Identity writes (checker create, rotation and re-enable; future operator writes) | a new `AdminWriteError` variant, `AlgorithmRefused`; `canonical_public_identity` stays as it is, the policy is a separate step on the derived algorithm | 400 `invalid_request`, mapped in `from_admin_write` beside `InvalidDestination` and `PublicKey` (`admin_http/error.rs`:299, :312); no new code (below) |
 | An mTLS peer's connection, operator credential or checker (`blocked` only, S6; slice 4: deferred (blocked state not adopted)) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's or checker's ID | none for the handshake; 403 `forbidden` per request (pick) |
-| Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:496), plus a WARN naming the reason | unchanged v1 wire |
-| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:502, :517-518) |
+| Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:501), plus a WARN naming the reason | unchanged v1 wire |
+| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:507, :522-523) |
 | Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; for an RSA key whose `alg` stays allowed but whose size key (`rsa2048` or `rsa`, section 2) is refused, a new variant checked after the parse, `JwkError::RsaSizeRefused` (pick); inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
 | Keyset create or enable plan, at its approval | the same, inside `ApprovalError::Keyset` | 409 `not_approvable`, as `from_approval` maps `Upload` today (`admin_http/error.rs`:392-397, :419-424) |
 | Trust source create, or update that adds a name, direct | a new variant, `SourceWriteError::AlgorithmName { member, reason }`, `reason` `Unknown` (slice 0) or `Refused` (slice 2); like `InvalidDestination`, it names the member, never the value | 400 `invalid_request` for both reasons, as `InvalidDestination` (`from_source_write`, :343-355, :346) |
@@ -822,10 +824,10 @@ established connection; the second is refused (L7).
 ### Restore: the replacement key's algorithm
 
 The registry's restore enrolls the replacement from the plan's identity
-hash alone (`recovery.rs`:2144-2152; section 1, item 1), and the plan is
+hash alone (`recovery.rs`:2288-2296; section 1, item 1), and the plan is
 closed at eight members, covered by the request digest and by the signed
 message `M` (`recovery.rs`:66-72, :141-146; `local_transport/mod.rs`
-:271-276), so the algorithm cannot be added to the plan without changing
+:276-278), so the algorithm cannot be added to the plan without changing
 what the recovery key signs and the pinned fixtures. Proposed (pick), all
 in slice 1, since the restored credential's `key_algorithm` needs it
 even with every key `allowed`:
@@ -859,7 +861,7 @@ even with every key `allowed`:
   (`service/migrations/README.md`:30-37); after the first tag a migration
   that adds the column leaves it `NULL` on challenges issued before it,
   and those are refused, whatever the policy. The challenge TTL is at
-  most 15 minutes (`local_transport/mod.rs`:276-277), so the cost is one
+  most 15 minutes (`local_transport/mod.rs`:278-280), so the cost is one
   re-issue.
 - The new recovery key in the same plan is exempt (section 2).
 
@@ -985,6 +987,33 @@ Slices 1 to 3 and 2a are unblocked by the user's rulings of 2026-12-04;
 slices 4 and 5 stay deferred, 5 on a metrics exporter. RSA-2048 is
 inside slices 1 to 3: slice 1 derives it from the modulus, slice 2
 enforces it, slice 3 lists it. No new dependency in any slice.
+
+**Slice 1a implemented.** Slice 1 is built in two parts: 1a, everything
+above but the `key_algorithm` columns and their writers, and 1b, those.
+1a is `skyoauth_service::algorithm_policy` (the type, its parse and
+canonical text, the widening and nothing-usable checks), the variables
+in `persistence::config`, the `0002` column (amended in place, migrations
+README "Signature algorithm policy"), W1 and the `change_algorithms` event
+in `persistence::registry::mirror`, `PublicKey::policy_key` and the start
+lines in `main.rs`. Its picks where this proposal leaves a detail open,
+each (inferred): the canonical text sorts the keys byte-wise (`rsa`
+before `rsa2048`); the `<event>` of W1 is the latest `change_algorithms`
+event of the instance (`tenant_id` `NULL`, `object_id` the
+`instance_id`) by `sequence`, read under the mirror's row lock; an
+acknowledgement set when the mirror inserts the row is ignored (there is
+nothing to widen), and so is one set when nothing widens, a narrowing
+included; a stored text that is not canonical (its `CHECK` dropped)
+refuses the start, never read as the default; the policy that refuses
+every key is reported as such rather than as refusing `ed25519` and
+`p256`; a configured value that is not UTF-8 is a syntax refusal; until
+1b, the start WARN count counts enabled keyset versions only (every
+tenant, a version once per key however many keys it holds, read in pages
+of 100, so not one snapshot; a stored set that does not parse is counted
+apart), and a count that fails or runs out of time is a WARN, never a
+refusal; the WARN alerts are `signature_algorithm.flagged`,
+`signature_algorithm.widening_acknowledged` and
+`signature_algorithm.recovery_key_exempt`, and the WARN
+`policy_mirror.changed` names the policy texts before and after.
 
 ## Questions
 

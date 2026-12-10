@@ -6,7 +6,10 @@
 //! write that keeps the revision, the no-op re-sync, the validation time's
 //! two-step write and its compare on the digest, the events and their
 //! order, pending toggles across a re-sync, the mode a toggle runs in after
-//! a restart, and the row lock a mirror write shares with an approve.
+//! a restart, and the row lock a mirror write shares with an approve. The
+//! signature algorithm policy (`docs/proposals/signature-algorithm-policy.md`,
+//! slice 1a): its default, its mirrored write and `change_algorithms`
+//! event, and the W1 widening acknowledgement.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are
@@ -22,6 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::TestDb;
 use ed25519_dalek::SigningKey;
 use skyoauth_service::{
+    algorithm_policy::{AlgorithmPolicy, DEFAULT_CANONICAL, PolicyKey},
     ids::test_support::SequentialIds,
     jwk::DEFAULT_ALLOWED_ALGORITHMS,
     operation::{
@@ -35,8 +39,11 @@ use skyoauth_service::{
             self, AdminRole, BootstrapError, BootstrapRequest, ChainVerdict,
             InstanceSecurityPolicy, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
             Status, bootstrap_instance,
-            mirror::{self, Deployment, MirrorOutcome, MirroredSink, Recorded, Validation},
-            test_support::{mirror_sync_in, record_validation},
+            mirror::{
+                self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirrorError,
+                MirrorOutcome, MirroredSink, Recorded, SyncOutcome, Validation,
+            },
+            test_support::{mirror_sync_in, mirror_sync_in_with_algorithms, record_validation},
             verify_audit_chain,
         },
     },
@@ -229,7 +236,8 @@ async fn mirror_events(pool: &PgPool) -> Vec<Event> {
         "SELECT tenant_id, actor, action, object_id, previous_revision, new_revision, \
          outcome, (extract(epoch FROM timestamp) * 1000000)::bigint \
          FROM audit_event WHERE action IN ('instance_security_policy.create', \
-         'instance_security_policy.change_sink', 'instance_security_policy.mirror') \
+         'instance_security_policy.change_sink', 'instance_security_policy.mirror', \
+         'instance_security_policy.change_algorithms') \
          ORDER BY sequence",
     )
     .fetch_all(pool)
@@ -1264,5 +1272,508 @@ async fn a_bootstrap_behind_a_start_adopts_the_mirrored_row() {
     );
     starter.close().await.unwrap();
     assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// The canonical text with `p256` refused, every other key allowed.
+const NO_P256: &str =
+    "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+/// The canonical text with `p256` flagged, every other key allowed.
+const P256_FLAGGED: &str =
+    "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+
+/// `SKYOAUTH_SIGNATURE_ALGORITHMS` set to `setting` and the widening
+/// acknowledgement to `acknowledge`.
+fn configured(setting: &str, acknowledge: Option<&str>) -> ConfiguredAlgorithms {
+    ConfiguredAlgorithms {
+        policy: AlgorithmPolicy::parse_setting(setting).unwrap(),
+        acknowledge_widening: acknowledge.map(Into::into),
+    }
+}
+
+/// [`mirror::sync_with_algorithms`] as the server calls it, with no sink
+/// and single-actor mode off, at `at(micros)`, with event IDs of `seed`.
+async fn sync_algorithms(
+    runtime: &PgPool,
+    setting: &str,
+    acknowledge: Option<&str>,
+    seed: u64,
+    micros: u64,
+) -> Result<SyncOutcome, MirrorError> {
+    mirror::sync_with_algorithms(
+        runtime,
+        &deployment(false, None),
+        &configured(setting, acknowledge),
+        &SequentialIds::with_seed(seed),
+        at(micros),
+        BOUND,
+    )
+    .await
+}
+
+/// The row's `signature_algorithm_policy`, as stored.
+async fn stored_algorithms(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT signature_algorithm_policy FROM instance_security_policy")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The IDs of the `change_algorithms` events, in sequence order.
+async fn algorithm_events(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT id FROM audit_event \
+         WHERE action = 'instance_security_policy.change_algorithms' ORDER BY sequence",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn latest_algorithm_event(pool: &PgPool) -> String {
+    algorithm_events(pool)
+        .await
+        .pop()
+        .expect("no change_algorithms event")
+}
+
+/// The W1 refusal's widened keys and the acknowledgement it says would
+/// pass.
+#[track_caller]
+fn not_acknowledged(result: Result<SyncOutcome, MirrorError>) -> (Vec<PolicyKey>, String) {
+    match result {
+        Err(MirrorError::WideningNotAcknowledged {
+            keys,
+            acknowledgement,
+        }) => (keys, acknowledgement),
+        other => panic!("expected WideningNotAcknowledged, got {other:?}"),
+    }
+}
+
+/// The column's default is every key `allowed`: the row bootstrap inserts
+/// after a fresh migrate holds it, and so does the row a mirror with no
+/// configured policy inserts; a start configured with the default (unset
+/// or empty) then writes nothing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_algorithm_policy_defaults_to_every_key_allowed() {
+    let (db, pool, runtime) = seeded().await;
+    assert_eq!(
+        DEFAULT_CANONICAL,
+        AlgorithmPolicy::default().canonical(),
+        "the column default is the policy's default"
+    );
+    assert_eq!(stored_algorithms(&pool).await, DEFAULT_CANONICAL);
+    let before = xmin(&pool).await;
+    for setting in ["", DEFAULT_CANONICAL] {
+        let outcome = sync_algorithms(&runtime, setting, None, 1, 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.algorithms_changed_from,
+                outcome.acknowledgement,
+                outcome.changed_columns().len()
+            ),
+            (None, Acknowledgement::NotSet, 0)
+        );
+    }
+    assert_eq!(xmin(&pool).await, before, "nothing was written");
+    db.drop([pool, runtime]).await;
+
+    let (db, pool, runtime) = migrated().await;
+    let outcome = sync(&runtime, &deployment(false, None), 1, 5).await;
+    assert!(outcome.created);
+    assert_eq!(stored_algorithms(&pool).await, DEFAULT_CANONICAL);
+    db.drop([pool, runtime]).await;
+}
+
+/// A changed policy is mirrored as canonical text at the same revision,
+/// with one `instance_security_policy.change_algorithms` event by `system`
+/// after `change_sink` and `mirror`; a narrowing needs no acknowledgement
+/// and a configured one is ignored; a re-sync writes nothing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_changed_algorithm_policy_is_mirrored_at_the_same_revision_after_the_other_events() {
+    let (db, pool, runtime) = seeded().await;
+    let narrowing = configured("rsa=refused,p256=flagged", Some("initial;a;b"));
+    let outcome = mirror::sync_with_algorithms(
+        &runtime,
+        &deployment(true, Some(D1)),
+        &narrowing,
+        &SequentialIds::with_seed(1),
+        at(5),
+        BOUND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        SyncOutcome {
+            mirror: MirrorOutcome {
+                instance_id: INSTANCE_ID.into(),
+                revision: 1,
+                created: false,
+                single_actor_mode_changed: true,
+                digest_changed: true,
+                validated_at_cleared: false,
+            },
+            algorithms_changed_from: Some(AlgorithmPolicy::default()),
+            acknowledgement: Acknowledgement::Ignored,
+        }
+    );
+    assert_eq!(
+        outcome.changed_columns(),
+        [
+            "single_actor_mode",
+            "audit_sink_config_digest",
+            "signature_algorithm_policy"
+        ]
+    );
+    assert_eq!(
+        (stored_algorithms(&pool).await, policy(&pool).await.revision),
+        (
+            "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=refused,rsa2048=allowed"
+                .to_owned(),
+            1
+        )
+    );
+    assert_eq!(
+        mirror_events(&pool).await,
+        [
+            event(
+                "instance_security_policy.change_sink",
+                INSTANCE_ID,
+                Some(1),
+                1,
+                5
+            ),
+            event(
+                "instance_security_policy.mirror",
+                INSTANCE_ID,
+                Some(1),
+                1,
+                5
+            ),
+            event(
+                "instance_security_policy.change_algorithms",
+                INSTANCE_ID,
+                Some(1),
+                1,
+                5
+            ),
+        ]
+    );
+    // The same configuration again writes nothing.
+    let before = xmin(&pool).await;
+    let again = mirror::sync_with_algorithms(
+        &runtime,
+        &deployment(true, Some(D1)),
+        &narrowing,
+        &SequentialIds::with_seed(2),
+        at(6),
+        BOUND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (again.algorithms_changed_from, again.acknowledgement),
+        (None, Acknowledgement::Ignored)
+    );
+    assert_eq!(xmin(&pool).await, before);
+    assert_eq!(mirror_events(&pool).await.len(), 3);
+    // Only the policy changes: one event, still at revision 1.
+    let outcome = mirror::sync_with_algorithms(
+        &runtime,
+        &deployment(true, Some(D1)),
+        &configured("rsa=refused", None),
+        &SequentialIds::with_seed(3),
+        at(7),
+        BOUND,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.changed_columns(), ["signature_algorithm_policy"]);
+    assert_eq!(
+        mirror_events(&pool).await.last().unwrap(),
+        &event(
+            "instance_security_policy.change_algorithms",
+            INSTANCE_ID,
+            Some(1),
+            1,
+            7
+        )
+    );
+    assert_eq!(mirror_events(&pool).await.len(), 4);
+    assert_eq!(policy(&pool).await.revision, 1);
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// W1: a widening applies only with the acknowledgement of exactly its
+/// transition, `<event>;<from>;<to>` with the latest `change_algorithms`
+/// event; another event, origin or destination (wider or narrower) is
+/// refused and writes nothing, naming the acknowledgement that would pass;
+/// the applied one is audited as `system`, and it passes no later start,
+/// also not a second visit to the same text.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_widening_needs_the_acknowledgement_of_exactly_its_transition_once() {
+    let (db, pool, runtime) = seeded().await;
+    // A narrowing needs none.
+    let narrowed = sync_algorithms(&runtime, "p256=refused", None, 1, 5)
+        .await
+        .unwrap();
+    assert_eq!(narrowed.acknowledgement, Acknowledgement::NotSet);
+    let first = latest_algorithm_event(&pool).await;
+    let expected = format!("{first};{NO_P256};{DEFAULT_CANONICAL}");
+
+    let before = (xmin(&pool).await, event_count(&pool).await);
+    let refused = |result: Result<SyncOutcome, MirrorError>| {
+        let (keys, acknowledgement) = not_acknowledged(result);
+        assert_eq!(keys, [PolicyKey::P256]);
+        acknowledgement
+    };
+    // None, another event, another origin.
+    for acknowledge in [
+        None,
+        Some(format!("initial;{NO_P256};{DEFAULT_CANONICAL}")),
+        Some(format!("{first};{DEFAULT_CANONICAL};{DEFAULT_CANONICAL}")),
+        Some(format!("{first};{NO_P256};{DEFAULT_CANONICAL} ")),
+        Some(expected.to_uppercase()),
+    ] {
+        let result = sync_algorithms(&runtime, "", acknowledge.as_deref(), 2, 6).await;
+        assert_eq!(refused(result), expected, "{acknowledge:?}");
+    }
+    // A narrower destination than the acknowledged one.
+    let result = sync_algorithms(&runtime, "p256=flagged", Some(&expected), 2, 6).await;
+    assert_eq!(refused(result), format!("{first};{NO_P256};{P256_FLAGGED}"));
+    // A wider destination than the acknowledged one.
+    let to_flagged = format!("{first};{NO_P256};{P256_FLAGGED}");
+    let result = sync_algorithms(&runtime, "", Some(&to_flagged), 2, 6).await;
+    assert_eq!(refused(result), expected);
+    assert_eq!(
+        (xmin(&pool).await, event_count(&pool).await),
+        before,
+        "a refusal writes nothing"
+    );
+    assert_eq!(stored_algorithms(&pool).await, NO_P256);
+
+    // The acknowledgement of this transition applies it, once.
+    let widened = sync_algorithms(&runtime, "", Some(&expected), 3, 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            widened.algorithms_changed_from.map(|from| from.canonical()),
+            widened.acknowledgement
+        ),
+        (Some(NO_P256.to_owned()), Acknowledgement::Applied)
+    );
+    assert_eq!(stored_algorithms(&pool).await, DEFAULT_CANONICAL);
+    assert_eq!(
+        mirror_events(&pool).await.last().unwrap(),
+        &event(
+            "instance_security_policy.change_algorithms",
+            INSTANCE_ID,
+            Some(1),
+            1,
+            7
+        ),
+        "audited as system"
+    );
+    // A replay finds nothing to widen: ignored.
+    let replayed = sync_algorithms(&runtime, "", Some(&expected), 4, 8)
+        .await
+        .unwrap();
+    assert_eq!(
+        (replayed.algorithms_changed_from, replayed.acknowledgement),
+        (None, Acknowledgement::Ignored)
+    );
+
+    // A second visit to the same text: narrowed back by another start,
+    // then the same widening with the same value is refused.
+    sync_algorithms(&runtime, "p256=refused", None, 5, 9)
+        .await
+        .unwrap();
+    let third = latest_algorithm_event(&pool).await;
+    let result = sync_algorithms(&runtime, "", Some(&expected), 6, 10).await;
+    assert_eq!(
+        refused(result),
+        format!("{third};{NO_P256};{DEFAULT_CANONICAL}")
+    );
+    assert_eq!(stored_algorithms(&pool).await, NO_P256);
+    assert_eq!(algorithm_events(&pool).await.len(), 3);
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// `initial` names the transition from a row no `change_algorithms` event
+/// has changed (here one a narrower start inserted) and matches only
+/// before the first change; an acknowledgement at the insert is ignored.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_initial_acknowledgement_matches_only_before_the_first_change() {
+    let (db, pool, runtime) = migrated().await;
+    let initial = format!("initial;{NO_P256};{DEFAULT_CANONICAL}");
+    let created = sync_algorithms(&runtime, "p256=refused", Some(&initial), 1, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        (created.mirror.created, created.acknowledgement),
+        (true, Acknowledgement::Ignored)
+    );
+    assert_eq!(stored_algorithms(&pool).await, NO_P256);
+    assert!(algorithm_events(&pool).await.is_empty());
+    let result = sync_algorithms(&runtime, "", None, 2, 6).await;
+    assert_eq!(not_acknowledged(result).1, initial);
+    let widened = sync_algorithms(&runtime, "", Some(&initial), 3, 7)
+        .await
+        .unwrap();
+    assert_eq!(widened.acknowledgement, Acknowledgement::Applied);
+    sync_algorithms(&runtime, "p256=refused", None, 4, 8)
+        .await
+        .unwrap();
+    let latest = latest_algorithm_event(&pool).await;
+    let result = sync_algorithms(&runtime, "", Some(&initial), 5, 9).await;
+    assert_eq!(
+        not_acknowledged(result).1,
+        format!("{latest};{NO_P256};{DEFAULT_CANONICAL}")
+    );
+    db.drop([pool, runtime]).await;
+}
+
+/// A value that matches the widening the row would allow, configured with
+/// a narrowing instead, is ignored: the narrowing applies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_matching_acknowledgement_with_a_narrowing_is_ignored() {
+    let (db, pool, runtime) = seeded().await;
+    sync_algorithms(&runtime, "p256=refused", None, 1, 5)
+        .await
+        .unwrap();
+    let first = latest_algorithm_event(&pool).await;
+    let matching = format!("{first};{NO_P256};{DEFAULT_CANONICAL}");
+    let narrowed = sync_algorithms(&runtime, "p256=refused,rsa=refused", Some(&matching), 2, 6)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            narrowed
+                .algorithms_changed_from
+                .map(|from| from.canonical()),
+            narrowed.acknowledgement
+        ),
+        (Some(NO_P256.to_owned()), Acknowledgement::Ignored)
+    );
+    assert_eq!(
+        stored_algorithms(&pool).await,
+        "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=refused,rsa2048=allowed"
+    );
+    assert_eq!(algorithm_events(&pool).await.len(), 2);
+    db.drop([pool, runtime]).await;
+}
+
+/// Two starts racing with the same widening and acknowledgement apply it
+/// once: the second waits for the first's row lock, then finds nothing to
+/// widen and ignores the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn racing_starts_apply_a_widening_once() {
+    let (db, pool, runtime) = seeded().await;
+    sync_algorithms(&runtime, "p256=refused", None, 1, 5)
+        .await
+        .unwrap();
+    let first_event = latest_algorithm_event(&pool).await;
+    let acknowledge = format!("{first_event};{NO_P256};{DEFAULT_CANONICAL}");
+    let (mut first, first_pid) = connection(&runtime).await;
+    let mut held = first.begin().await.unwrap();
+    let applied = mirror_sync_in_with_algorithms(
+        &mut held,
+        &deployment(false, None),
+        &configured("", Some(&acknowledge)),
+        &SequentialIds::with_seed(2),
+        at(6),
+        INSTANCE_ID,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.acknowledgement, Acknowledgement::Applied);
+    let (mut second, second_pid) = connection(&runtime).await;
+    let racing = acknowledge.clone();
+    let task = tokio::spawn(async move {
+        let mut transaction = second.begin().await.unwrap();
+        let outcome = mirror_sync_in_with_algorithms(
+            &mut transaction,
+            &deployment(false, None),
+            &configured("", Some(&racing)),
+            &SequentialIds::with_seed(3),
+            at(7),
+            INSTANCE_ID,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        second.close().await.unwrap();
+        outcome
+    });
+    wait_until_blocked(&runtime, second_pid, first_pid, &task).await;
+    held.commit().await.unwrap();
+    let outcome = finished(task).await.unwrap();
+    assert_eq!(
+        (outcome.algorithms_changed_from, outcome.acknowledgement),
+        (None, Acknowledgement::Ignored)
+    );
+    assert_eq!(algorithm_events(&pool).await.len(), 2, "applied once");
+    assert_eq!(stored_algorithms(&pool).await, DEFAULT_CANONICAL);
+    first.close().await.unwrap();
+    assert_chain_intact(&runtime).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A stored text that is not a canonical policy (its `CHECK` dropped by
+/// hand) refuses the mirror, never read as the default, and the error does
+/// not repeat it: one that does not parse, and ones that parse as a setting
+/// but are not the canonical text (a key missing, keys out of order, empty),
+/// so the row is never read as the setting would read it.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_unreadable_stored_algorithm_policy_refuses_the_mirror() {
+    let (db, pool, runtime) = seeded().await;
+    sqlx::raw_sql(
+        "ALTER TABLE instance_security_policy \
+         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for stored in [
+        "p256=blocked",
+        "p256=refused",
+        "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+        "",
+    ] {
+        sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = (xmin(&pool).await, event_count(&pool).await);
+        for setting in ["", "p256=refused"] {
+            let err = sync_algorithms(&runtime, setting, None, 1, 5)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MirrorError::UnreadableAlgorithmPolicy),
+                "{stored:?}, {setting:?}: {err:?}"
+            );
+            assert!(!err.to_string().contains("p256"), "{err}");
+            assert!(!err.to_string().contains("blocked"), "{err}");
+        }
+        assert_eq!(
+            (xmin(&pool).await, event_count(&pool).await),
+            before,
+            "{stored:?}"
+        );
+    }
     db.drop([pool, runtime]).await;
 }

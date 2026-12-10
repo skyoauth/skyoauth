@@ -132,12 +132,21 @@
 //!   proposal's finding F6 and "Per trust source kind"). A name the stored
 //!   row holds is never refused, also one stored before this check or by
 //!   another writer, so a disable-only update, which echoes every other
-//!   member, stays possible. An empty name is left to the
-//!   `skyoauth_string_list` domain and keeps its refusal (inferred: the
-//!   existing refusal, which comes from the statement, after this check
-//!   on an update as on a create). The database checks only that the names are
-//!   non-empty strings (`0004`); the bare registry writers check nothing
-//!   more.
+//!   member, stays possible. This check skips an empty name, which is
+//!   left to the `skyoauth_string_list` domain, so which refusal a list
+//!   holding both an empty and an unknown name (`["", "none"]`) gets
+//!   depends on the order of the checks. A gated create
+//!   ([`submit_create_source`]: `check_create_request`, then
+//!   `check_create_syntax`) runs this check before D27 (`check_typed`):
+//!   [`SourceWriteError::AlgorithmName`]. A gated update
+//!   ([`submit_update_source`]: `check_update_request`) runs D27 before it
+//!   reads the stored row, so before this check: D27's
+//!   [`RegistryError::Invariant`] naming `skyoauth_string_list_check`. Both
+//!   are 400 `invalid_request`. The writers that run no D27 (the ungated
+//!   test writers, and the applies of an approval) run this check first
+//!   and leave an empty name to the statement, which the database refuses.
+//!   The database checks only that the names are non-empty strings
+//!   (`0004`); the bare registry writers check nothing more.
 //!
 //! No error's `Display` or `Debug` contains a destination or an algorithm
 //! name: errors name the member, never its value.

@@ -48,8 +48,10 @@
 //! The journey asserts every outcome as it goes, so it fails, whatever its
 //! golden says, if a replay is not refused (both replicas consume), if the
 //! staged order is not the one shown (the second replica is not seen
-//! blocked within [`rep::DEADLINE`], or the first does not consume), if a
-//! rollback does not free the key, or if any key has other than one row.
+//! blocked behind the first alone within [`rep::DEADLINE`], the observer
+//! sees a row for the key while it waits, or the first does not consume),
+//! if a rollback does not free the key, or if any key has other than one
+//! row.
 //!
 //! # Why the races are free and symmetric, and the named winner is staged
 //!
@@ -72,15 +74,31 @@
 //! `pg_blocking_pids` or any value of the database URL. Nothing sleeps:
 //! the only wait is [`rep::wait_until_blocked`]'s bounded poll, and the
 //! staged consumes run under twice [`rep::DEADLINE`]. The wait is checked,
-//! not trusted: once the second replica is seen blocked, an observation
-//! (printed nowhere) asserts that the first replica's backend is its only
-//! blocker and that its consume has not returned. A mutant that drops the
-//! wait and ends the first transaction at once is killed by those two
-//! assertions. Only these runtime assertions establish the wait: the
-//! golden's waiting text is a literal that stays identical when the
-//! outcomes do. Deleting the wait and both assertions still survives, as
-//! the second replica then gets the same outcome either way, so the
-//! assertions are the guard, not a proof.
+//! not trusted: once the second replica is seen blocked, and before the
+//! first replica ends its transaction, `staged` takes an observation, a
+//! value it returns ([`Seen`]): the second replica's blockers as
+//! `pg_blocking_pids` reports them, the key's rows that the observer's own
+//! connection can see (a plain read of committed rows, independent of the
+//! lock catalog and of the wait helper), and whether the second replica's
+//! consume had returned. The journey asserts it ([`waiting_line`]: the
+//! first replica's backend alone, no row, not returned) and derives the
+//! waiting line from it: the blockers name the replica waited behind, the
+//! rows say the transaction is open, the pending consume says waiting. No
+//! record shows any of these values; the line is the golden's text only
+//! when the observation is the expected one.
+//!
+//! So deleting the wait or the observation does not survive: `staged`
+//! then has no [`Seen`] to return (a compile error), and dropping the
+//! observation's use as well drops the waiting line (the golden fails).
+//! Ending the first transaction before the wait fails the wait's deadline,
+//! and an observation taken after it ends fails the assertions (a blocker
+//! set without the first replica, a visible row after a commit, a returned
+//! consume). What survives, by design, is a mutant that fabricates the
+//! observation (writes the expected [`Seen`], or the literal line, without
+//! observing): the second replica gets the same outcome either way and the
+//! stored rows are the same, so only the observation tells the staged order
+//! from an immediate end, and a test cannot tell a fabricated one from a
+//! real one.
 //!
 //! Every ID comes from one `SequentialIds` (seed 0), every time from the
 //! fixed clock of `security::consume_fixture`, and every replay key from
@@ -193,14 +211,39 @@ fn one_row_line(what: &str, rows: &[Row], new: &NewConsumedAssertion, writer: &s
     format!("1 row for the key, {writer}'s")
 }
 
+/// What the observer saw in a staged consume once the second replica was
+/// seen blocked, before the first replica ended its transaction. Printed
+/// nowhere (no record holds a PID or the output of `pg_blocking_pids`):
+/// the waiting line is derived from it ([`waiting_line`]), so a staging
+/// that does not observe has no line to show.
+struct Seen {
+    /// `pg_blocking_pids` of the second replica's backend.
+    blockers: Vec<i32>,
+    /// The key's `consumed_assertion` rows visible to the observer's own
+    /// connection, which sees only committed rows.
+    visible: usize,
+    /// Whether the second replica's consume had returned, read last, just
+    /// before the first replica ends its transaction.
+    returned: bool,
+}
+
+/// A staged consume's results.
+struct Staged {
+    /// The first replica's outcome inside its transaction, as shown after
+    /// asserting it is `Consumed` (before the second replica starts).
+    held: &'static str,
+    /// What the observer saw while the second replica waited.
+    seen: Seen,
+    /// The second replica's outcome.
+    waited: Result<Consumption, RegistryError>,
+}
+
 /// A staged consume of one proof by the two replicas: the first replica
 /// consumes `first` in an open transaction; the second presents `second`
 /// (the same key) and is observed blocked behind the first replica's
-/// transaction; then the first commits (`commit`) or rolls back. Returns
-/// the first replica's outcome inside its transaction, as shown after
-/// asserting it is `Consumed` (before the second replica starts), and the
-/// second replica's outcome. Bounded by twice [`rep::DEADLINE`], so the
-/// wait's own deadline fails first; never sleeps.
+/// transaction ([`Seen`], asserted by [`waiting_line`]); then the first
+/// commits (`commit`) or rolls back. Bounded by twice [`rep::DEADLINE`], so
+/// the wait's own deadline fails first; never sleeps.
 async fn staged(
     observer: &PgPool,
     replicas: &Replicas,
@@ -208,7 +251,7 @@ async fn staged(
     first: &NewConsumedAssertion,
     second: &NewConsumedAssertion,
     commit: bool,
-) -> (&'static str, Result<Consumption, RegistryError>) {
+) -> Staged {
     let [first_pool, second_pool] = replicas.pools() else {
         unreachable!("two replicas")
     };
@@ -227,29 +270,32 @@ async fn staged(
     let second_done = AtomicBool::new(false);
     let end = async {
         rep::wait_until_blocked(observer, &[second_pid], first_pid).await;
-        // Observed, never printed: the second replica is blocked by the
-        // first replica alone, and its consume has not returned.
         let blockers: Vec<i32> = sqlx::query_scalar("SELECT unnest(pg_blocking_pids($1))")
             .bind(second_pid)
             .fetch_all(observer)
             .await
             .unwrap();
-        assert!(
-            blockers == [first_pid],
-            "the second replica is blocked by {} backends, where only the first replica's was expected",
-            blockers.len()
-        );
-        assert!(
-            !second_done.load(Ordering::SeqCst),
-            "the second replica's consume returned while the first replica still held the key"
-        );
+        let visible = key_rows(
+            observer,
+            &first.tenant_id,
+            &first.trust_source_id,
+            &first.replay_key_digest,
+        )
+        .await
+        .len();
+        let seen = Seen {
+            blockers,
+            visible,
+            returned: second_done.load(Ordering::SeqCst),
+        };
         if commit {
             transaction.commit().await.unwrap();
         } else {
             transaction.rollback().await.unwrap();
         }
+        seen
     };
-    let (waited, ()) = tokio::time::timeout(2 * rep::DEADLINE, async {
+    let (waited, seen) = tokio::time::timeout(2 * rep::DEADLINE, async {
         tokio::join!(
             async {
                 let outcome = registry::consume_assertion(second_pool, second).await;
@@ -261,7 +307,57 @@ async fn staged(
     })
     .await
     .unwrap_or_else(|_| panic!("the staged consume did not end in time"));
-    (held, waited)
+    Staged { held, seen, waited }
+}
+
+/// The transcript's name of the replica whose backend is `pid`.
+fn replica_name(pids: &[i32], pid: i32) -> &'static str {
+    match pids.iter().position(|&known| known == pid) {
+        Some(0) => "the first replica",
+        Some(1) => "the second replica",
+        _ => "another backend",
+    }
+}
+
+/// The waiting line of a staged consume, after asserting what the observer
+/// saw: the first replica's backend is the second's only blocker, the
+/// first replica's consume is not committed (the key has no row the
+/// observer can see), and the second's consume has not returned. The line
+/// is derived from the observation, not written as a literal: the blockers
+/// name the replica it waits behind, the visible rows say the transaction
+/// is open, and the pending consume says waiting, so it is the golden's
+/// text only when the observation is the expected one.
+#[track_caller]
+fn waiting_line(what: &str, seen: &Seen, pids: &[i32]) -> String {
+    assert!(
+        seen.blockers == pids[..1],
+        "{what}: the second replica is blocked by {} backends, where only the first replica's was expected",
+        seen.blockers.len()
+    );
+    assert!(
+        seen.visible == 0,
+        "{what}: the observer saw {} rows for the key while the second replica waited, where none was expected (the first replica's consume is uncommitted)",
+        seen.visible
+    );
+    assert!(
+        !seen.returned,
+        "{what}: the second replica's consume returned while the first replica still held the key"
+    );
+    let state = if seen.returned { "returned" } else { "waiting" };
+    let behind: Vec<&str> = seen
+        .blockers
+        .iter()
+        .map(|&pid| replica_name(pids, pid))
+        .collect();
+    let open = if seen.visible == 0 {
+        "open"
+    } else {
+        "committed"
+    };
+    format!(
+        "{state}: seen blocked behind {}'s {open} transaction (pg_blocking_pids)",
+        behind.join(" and ")
+    )
 }
 
 /// Runs the journey on `pool` (a fresh test database `db`) and returns its
@@ -402,15 +498,13 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
         consumed_at: at(T0 + 1),
         ..first.clone()
     };
-    let (held, waited) = staged(pool, &replicas, &pids, &first, &second, true).await;
+    let Staged { held, seen, waited } = staged(pool, &replicas, &pids, &first, &second, true).await;
     t.command("first replica: BEGIN; registry::consume_assertion(proof 1)");
     t.output(&[format!(
         "{held}, in a transaction still open: it may issue only once that commits"
     )]);
     t.command("second replica: registry::consume_assertion(proof 1)");
-    t.output(&[
-        "waiting: seen blocked behind the first replica's open transaction (pg_blocking_pids)",
-    ]);
+    t.output(&[waiting_line("proof 1", &seen, &pids)]);
     t.caption("The first replica commits; the second replica's consume then returns Replay");
     t.command("first replica: COMMIT");
     t.output(&[
@@ -457,15 +551,14 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
         consumed_at: at(T0 + 1),
         ..first.clone()
     };
-    let (held, waited) = staged(pool, &replicas, &pids, &first, &second, false).await;
+    let Staged { held, seen, waited } =
+        staged(pool, &replicas, &pids, &first, &second, false).await;
     t.command("first replica: BEGIN; registry::consume_assertion(proof 2)");
     t.output(&[format!(
         "{held}, in a transaction still open: it may issue only once that commits"
     )]);
     t.command("second replica: registry::consume_assertion(proof 2)");
-    t.output(&[
-        "waiting: seen blocked behind the first replica's open transaction (pg_blocking_pids)",
-    ]);
+    t.output(&[waiting_line("proof 2", &seen, &pids)]);
     t.command("first replica: ROLLBACK");
     t.output(&[
         "the first replica's consume is undone: nothing is consumed by it".to_owned(),

@@ -268,16 +268,16 @@
 //!   only a valid Ed25519 or ECDSA P-256 key in its one
 //!   `SubjectPublicKeyInfo` form ([`crate::identity`], "One form per
 //!   accepted algorithm" and "Key validity"), refusing any other with
-//!   `invalid_request` before the registry call. A bootstrap passes the DER
-//!   key to the registry, which derives the identity itself; an issue
-//!   derives it here and puts it in the plan.
-//! - `issue_challenge` builds the closed eight-member plan: the instance
-//!   and the key epoch from the recovery state read in the same
-//!   transaction (the issue reads it again `FOR SHARE` and refuses a plan
-//!   that no longer matches), the generated replacement IDs, the derived
-//!   identity, the trust anchor and the new key. The TTL is the
-//!   transport's setting ([`Settings::challenge_ttl`], default 5 minutes,
-//!   1 second to 15 minutes, OQ-LT-17), not the request's.
+//!   `invalid_request` before the registry call. A bootstrap and an issue
+//!   pass the DER key to the registry, which derives the identity itself
+//!   (the issue writes it into the plan).
+//! - `issue_challenge` builds the plan: the instance and the key epoch
+//!   from the recovery state read in the same transaction (the issue reads
+//!   it again `FOR SHARE` and refuses a plan that no longer matches), the
+//!   generated replacement IDs, the trust anchor and the new key; the issue
+//!   adds the derived identity (eight members). The TTL is the transport's
+//!   setting ([`Settings::challenge_ttl`], default 5 minutes, 1 second to
+//!   15 minutes, OQ-LT-17), not the request's.
 //! - The `restore` reply lists at most [`MAX_REVOKED_IDS_PER_REPLY`]
 //!   revoked credential IDs, the first in byte order, with their exact
 //!   count (absent a tie): the list is complete when its length is the
@@ -303,10 +303,10 @@
 //!   could use.
 //! - For the same reason an issue whose replacement key a credential
 //!   already has, live or revoked (`admin_credential.public_identity` is
-//!   unique), is `conflict` before anything is written: the issue looks the
-//!   identity up in its transaction (a lead pick: the local channel is the
-//!   service UID's and root's only, so the lookup tells it nothing it could
-//!   not read).
+//!   unique), is `conflict` and writes nothing: the transport looks the
+//!   identity the issue derived up in its transaction, then rolls back (a
+//!   lead pick: the local channel is the service UID's and root's only, so
+//!   the lookup tells it nothing it could not read).
 //!
 //! # Status
 //!

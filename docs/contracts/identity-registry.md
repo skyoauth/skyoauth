@@ -505,7 +505,9 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
 
 The instance security policy is one `InstanceSecurityPolicy` row per instance
 (`widening_second_approver`, `single_actor_mode`, `audit_sink_config_digest`,
-`audit_sink_validated_at`, `revision`). (tasks §3)
+`audit_sink_validated_at`, `signature_algorithm_policy`, `revision`). (tasks
+§3; `signature_algorithm_policy`: `docs/proposals/signature-algorithm-policy.md`,
+slice 1a)
 
 - **IR-052** `widening_second_approver` is off by default. When it is on, a
   trust-source, keyset, binding or grant write that the server detects as
@@ -545,8 +547,11 @@ The instance security policy is one `InstanceSecurityPolicy` row per instance
   for the gated-write flow of IR-052 and API-156; for GW-116 and API-142, the
   lead decision extending Q4's rule to this flow, user-confirmed 2026-11-27;
   ADR-008 item 12); whether the condition extends to the provider paths
-  API-148 and API-155 (M1b) is open (public-api OQ-API-15). It and the audit
-  sink configuration are instance deployment configuration, read-only online; an online operator
+  API-148 and API-155 (M1b) is open (public-api OQ-API-15). It, the audit
+  sink configuration and the signature algorithm policy
+  (`SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored as `signature_algorithm_policy`;
+  `docs/proposals/signature-algorithm-policy.md`) are instance deployment
+  configuration, read-only online; an online operator
   write MUST NOT change them. `single_actor_mode` is set at install, and the
   row mirrors it. A change is deployment configuration, applied at restart
   and recorded in an audit event at startup; it is not an online write, and
@@ -704,8 +709,10 @@ The instance security policy is one `InstanceSecurityPolicy` row per instance
   2026-11-21, provisional until the maintainer ratifies the ADRs,
   T00.8–T00.17 and Gate M0; OQ-IR-15). Beyond the three names above, every
   name in it is inferred: the startup mirror of
-  IR-053 is `instance_security_policy.mirror` and the sink-change event
-  `instance_security_policy.change_sink` (both write the
+  IR-053 is `instance_security_policy.mirror`, the sink-change event
+  `instance_security_policy.change_sink` and the signature algorithm policy
+  change `instance_security_policy.change_algorithms`, written after the
+  other two when one start writes several (all three write the
   `InstanceSecurityPolicy` row); first bootstrap writes one event,
   `recovery_state.create` with the `instance_id` as `object_id`, also when
   it inserts the `InstanceSecurityPolicy` row (the section 5.2 pick, which
@@ -832,8 +839,8 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   (`create_admin_credential`) take the DER key and call
   `canonical_public_identity` themselves, so no caller passes an identity
   string (S5); a restoration's replacement is enrolled with the identity of
-  the signed plan, which the deployment-local transport derives from the DER
-  key when it issues the challenge. `AdminPeer::from_peer_spki` is called
+  the signed plan, which `issue_recovery_challenge` derives from the DER key
+  it takes and writes into the plan. `AdminPeer::from_peer_spki` is called
   only by tests, since no acceptor builds the peer yet (S6 adds the
   acceptor).
 

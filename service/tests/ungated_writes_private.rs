@@ -472,8 +472,8 @@ const REGISTRY_KEPT_PUBLIC: [&str; 5] = [
 /// restore verifies the recovery signature inside, the preview is
 /// read-only and grants nothing, and an issue alone enrolls no one, so
 /// they are public writes, not ungated ones. The control probe resolves
-/// each.
-const RECOVERY_PUBLIC: [&str; 12] = [
+/// each; the issue's input is the DER key of a `ChallengeIssue` (S5b-i).
+const RECOVERY_PUBLIC: [&str; 13] = [
     "restore_operator",
     "SignedRecoveryResponse",
     "RestoreRequest",
@@ -483,7 +483,8 @@ const RECOVERY_PUBLIC: [&str; 12] = [
     "preview_recovery_response",
     "RecoveryPreview",
     "issue_recovery_challenge",
-    "IssueChallenge",
+    "ChallengeIssue",
+    "IssueInput",
     "RecoveryChallenge",
     "get_recovery_state",
 ];
@@ -504,13 +505,18 @@ const IDS_PUBLIC: [&str; 5] = ["IdGenerator", "IdError", "IdKind", "encode_id", 
 /// predictable ID generator for a write path to take.
 const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"];
 
-/// The test-only bootstrap input, whose credential is an identity string
-/// stored as given, at its re-export: a normal build has none, so
-/// `bootstrap_instance` takes only the DER key of an `InstanceBootstrap`
-/// there (S5a). Its path through its defining module is not probed: the
-/// module `bootstrap` is private, so that path fails (E0603) with or
-/// without the type and could not fail this test.
-const REGISTRY_TEST_ONLY: [&str; 1] = ["persistence::registry::BootstrapRequest"];
+/// The test-only bootstrap and issue inputs, whose credential is an
+/// identity string stored as given, at their re-exports: a normal build has
+/// neither, so `bootstrap_instance` takes only the DER key of an
+/// `InstanceBootstrap` there (S5a), and `issue_recovery_challenge` only the
+/// DER key of a `ChallengeIssue` (S5b-i). Their paths through their
+/// defining modules are not probed: the modules `bootstrap` and `recovery`
+/// are private, so those paths fail (E0603) with or without the types and
+/// could not fail this test.
+const REGISTRY_TEST_ONLY: [&str; 2] = [
+    "persistence::registry::BootstrapRequest",
+    "persistence::registry::IssueChallenge",
+];
 
 /// Where the library's source, comments and literals aside, names a bare
 /// registry writer, a writer of [`REGISTRY_PRIVATE`], a step of [`STEPS`] or a
@@ -694,7 +700,7 @@ audit_sink/forward.rs |     impl Drop for Db { | append_audit_event | 1
 persistence/registry/mirror.rs | use super::{ | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_mirror_event | 1
-persistence/registry/mirror.rs | pub(crate) async fn sync_in( | append_mirror_event | 3
+persistence/registry/mirror.rs | pub(crate) async fn sync_in( | append_mirror_event | 2
 persistence/registry/mirror.rs | pub(crate) async fn record_validation_in( | append_mirror_event | 1
 persistence/registry/audience.rs | pub(crate) async fn create_resource_server_checker<'e>( | create_resource_server_checker | 1
 persistence/registry/audience.rs | pub(crate) async fn update_resource_server_checker<'e>( | update_resource_server_checker | 1
@@ -925,7 +931,7 @@ persistence/registry/bootstrap.rs | async fn bootstrap_steps( | bootstrap_steps 
 persistence/registry/bootstrap.rs | pub async fn bootstrap_instance<R: BootstrapInput>( | bootstrap_steps | 1
 persistence/registry/recovery.rs | async fn issue_steps( | issue_steps | 1
 persistence/registry/recovery.rs | async fn restore_steps( | restore_steps | 1
-persistence/registry/recovery.rs | pub async fn issue_recovery_challenge( | issue_steps | 1
+persistence/registry/recovery.rs | pub async fn issue_recovery_challenge<R: IssueInput>( | issue_steps | 1
 persistence/registry/recovery.rs | pub async fn restore_operator( | restore_steps | 1
 trust/keyset.rs | async fn append_stamped( | append_stamped | 1
 trust/keyset.rs | async fn create_steps( | append_stamped | 1
@@ -1674,20 +1680,28 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
         assert_unreachable(&library, &probes, &name, path);
     }
 
-    // `bootstrap_instance`'s input trait is sealed: another crate cannot
-    // give it an input of its own, an identity string say.
-    let sealed = compile_probe(
-        &library,
-        &probes,
-        "probe_bootstrap_input_sealed",
-        "pub struct Own;\n\
-         impl skyoauth_service::persistence::registry::BootstrapInput for Own {}\n",
-    );
-    assert!(
-        !sealed.status.success() && text(&sealed).contains("Sealed"),
-        "another crate implemented `BootstrapInput`:\n{}",
-        text(&sealed)
-    );
+    // The input traits of `bootstrap_instance` and
+    // `issue_recovery_challenge` are sealed: another crate cannot give
+    // either an input of its own, an identity string say.
+    for (name, input) in [
+        ("probe_bootstrap_input_sealed", "BootstrapInput"),
+        ("probe_issue_input_sealed", "IssueInput"),
+    ] {
+        let sealed = compile_probe(
+            &library,
+            &probes,
+            name,
+            &format!(
+                "pub struct Own;\n\
+                 impl skyoauth_service::persistence::registry::{input} for Own {{}}\n"
+            ),
+        );
+        assert!(
+            !sealed.status.success() && text(&sealed).contains("Sealed"),
+            "another crate implemented `{input}`:\n{}",
+            text(&sealed)
+        );
+    }
 }
 
 /// The seal of `BootstrapInput` stays private to its module. The sealed
@@ -1701,7 +1715,44 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
 /// definition, the supertrait and the impls of the two inputs.
 #[test]
 fn the_bootstrap_input_seal_stays_private_to_its_module() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence/registry/bootstrap.rs");
+    assert_seal_stays_private(
+        "src/persistence/registry/bootstrap.rs",
+        &[
+            "pub trait BootstrapInput: sealed::Sealed {",
+            "pub trait Sealed {}",
+            "impl sealed::Sealed for InstanceBootstrap<'_> {}",
+            "impl sealed::Sealed for BootstrapRequest<'_> {}",
+        ],
+    );
+}
+
+/// The seal of `IssueInput` stays private to its module, for the reason of
+/// the bootstrap seal's check: the module `recovery` is private, so the
+/// sealed probe cannot see a `pub mod sealed` that would let the rest of
+/// the registry give `issue_recovery_challenge` an identity string in a
+/// normal build. Outside comments and literals,
+/// `persistence/registry/recovery.rs` declares the module once, with no
+/// visibility, and names `Sealed` only at its definition, the supertrait
+/// and the impls of the two inputs (S5b-i).
+#[test]
+fn the_issue_input_seal_stays_private_to_its_module() {
+    assert_seal_stays_private(
+        "src/persistence/registry/recovery.rs",
+        &[
+            "pub trait IssueInput: sealed::Sealed {",
+            "pub trait Sealed {}",
+            "impl sealed::Sealed for ChallengeIssue<'_> {}",
+            "impl sealed::Sealed for IssueChallenge<'_> {}",
+        ],
+    );
+}
+
+/// Asserts that the file `file` of this package, outside comments and
+/// literals, declares `mod sealed` once, private, and names `Sealed` only on
+/// the lines `seals`, in that order.
+#[track_caller]
+fn assert_seal_stays_private(file: &str, expected: &[&str]) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
     let source = strip_comments_and_literals(&fs::read_to_string(&path).unwrap());
     let declarations: Vec<&str> = source
         .lines()
@@ -1720,12 +1771,7 @@ fn the_bootstrap_input_seal_stays_private_to_its_module() {
         .collect();
     assert_eq!(
         seals,
-        [
-            "pub trait BootstrapInput: sealed::Sealed {",
-            "pub trait Sealed {}",
-            "impl sealed::Sealed for InstanceBootstrap<'_> {}",
-            "impl sealed::Sealed for BootstrapRequest<'_> {}",
-        ],
+        expected,
         "`Sealed` is named in {} other than at its definition, the supertrait \
          and the impls of the two inputs",
         path.display()

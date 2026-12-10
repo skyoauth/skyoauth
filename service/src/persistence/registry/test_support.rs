@@ -713,8 +713,33 @@ pub async fn mirror_sync_in(
     now: SystemTime,
     instance_id: &str,
 ) -> Result<mirror::MirrorOutcome, mirror::MirrorError> {
+    mirror_sync_in_with_algorithms(
+        transaction,
+        deployment,
+        &mirror::ConfiguredAlgorithms::default(),
+        ids,
+        now,
+        instance_id,
+    )
+    .await
+    .map(|outcome| outcome.mirror)
+}
+
+/// [`mirror_sync_in`] with a configured signature algorithm policy and
+/// widening acknowledgement. Tests only.
+pub async fn mirror_sync_in_with_algorithms(
+    transaction: &mut Transaction<'_, Postgres>,
+    deployment: &mirror::Deployment,
+    algorithms: &mirror::ConfiguredAlgorithms,
+    ids: &dyn crate::ids::IdGenerator,
+    now: SystemTime,
+    instance_id: &str,
+) -> Result<mirror::SyncOutcome, mirror::MirrorError> {
     let instance_id = instance_id.to_owned();
-    mirror::sync_in(transaction, deployment, ids, now, move || Ok(instance_id)).await
+    mirror::sync_in(transaction, deployment, algorithms, ids, now, move || {
+        Ok(instance_id)
+    })
+    .await
 }
 
 /// The policy mirror's `record_validation` (`pub(crate)`, called by the

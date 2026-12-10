@@ -56,8 +56,8 @@ pub(super) struct BootstrapWire {
     /// A lowercase hyphenated UUIDv7 (IR-057).
     pub(super) instance_id: String,
     /// The DER `SubjectPublicKeyInfo` of the first operator's mTLS key, in
-    /// lowercase hexadecimal; the transport derives its canonical public
-    /// identity.
+    /// lowercase hexadecimal; the transport checks it and the registry
+    /// derives its canonical public identity.
     pub(super) credential_spki: String,
     pub(super) trust_anchor_ref: String,
     /// The raw 32-byte Ed25519 recovery public key, 64 lowercase
