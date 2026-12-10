@@ -150,7 +150,7 @@ CREATE TABLE instance_security_policy (
         CHECK (octet_length(audit_sink_config_digest) > 0),
     audit_sink_validated_at   timestamptz,
     -- The signature algorithm policy (docs/proposals/signature-algorithm-
-    -- policy.md, section 3; amended in place, pre-beta, 2026-12): the
+    -- policy.md, section 3; amended in place, pre-beta, 2026-12-04): the
     -- canonical text of SKYOAUTH_SIGNATURE_ALGORITHMS, every key in
     -- byte-wise order, each allowed, flagged or refused. Text, not jsonb, so
     -- the row holds exactly the bytes the mirror compares. The DEFAULT is
@@ -394,6 +394,15 @@ CREATE TABLE audit_event (
 
 -- A tenant's events in chain order.
 CREATE INDEX audit_event_tenant_id_sequence_idx ON audit_event (tenant_id, sequence);
+
+-- An instance's latest event of an action, newest first: the startup
+-- policy mirror's lookup of the latest change_algorithms event (W1 of
+-- docs/proposals/signature-algorithm-policy.md), which runs under the
+-- policy row's lock and must not scan the instance's whole history.
+-- Instance-scope events only, the lookup's filter (amended in place,
+-- pre-beta, 2026-12-10).
+CREATE INDEX audit_event_instance_action_object_id_sequence_idx
+    ON audit_event (action, object_id, sequence DESC) WHERE tenant_id IS NULL;
 
 CREATE TRIGGER audit_event_append_only
     BEFORE UPDATE OR DELETE ON audit_event

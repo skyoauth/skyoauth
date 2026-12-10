@@ -28,6 +28,7 @@ use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
     algorithm_policy::PolicyKey,
+    jwk::MAX_STORED_BYTES,
     persistence::{
         self, PgPool,
         registry::{
@@ -3643,6 +3644,84 @@ async fn enabled_keyset_versions_are_counted_per_policy_key() {
             counts.versions_on(PolicyKey::P384)
         ),
         (0, 0)
+    );
+    db.drop([pool, runtime]).await;
+}
+
+/// A stored set longer than `MAX_STORED_BYTES`, which `parse_stored`
+/// refuses unread, is not fetched by the count: its page statement sizes
+/// each set in SQL and returns no text for one over the limit (a set of
+/// exactly the limit is fetched), and the count accounts the oversized
+/// version as unreadable, as it does a set that does not parse, and counts
+/// its keys on no policy key. Both large rows are seeded with plain SQL
+/// (no JWK rule), padding a readable P-256 set.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_oversized_stored_keyset_is_counted_unreadable_without_being_fetched() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let mut version = new_version("ten_a", "kv_p256", "ks_1");
+    version.public_jwks = object(json!({ "keys": [
+        {"kty": "EC", "kid": "a", "crv": "P-256", "x": P256_X, "y": P256_Y}
+    ]}));
+    registry::test_support::create_trust_keyset_version(&pool, &version)
+        .await
+        .unwrap();
+    let limit = i64::try_from(MAX_STORED_BYTES).unwrap();
+    // `kv_at` holds exactly `limit` bytes of text, `kv_over` one more: the
+    // pad's quotes are in the base length, and each `x` adds one byte.
+    sqlx::query(
+        "INSERT INTO trust_keyset_version (id, tenant_id, keyset_id, public_jwks, fingerprint, \
+         effective_at, expires_at, status, provenance) \
+         SELECT padded.id, tenant_id, keyset_id, \
+         jsonb_set(public_jwks, '{pad}', to_jsonb(repeat('x', \
+         ($1 - octet_length(jsonb_set(public_jwks, '{pad}', '\"\"')::text) + padded.extra)::int))), \
+         fingerprint, effective_at, expires_at, status, provenance \
+         FROM trust_keyset_version, (VALUES ('kv_at', 0), ('kv_over', 1)) AS padded (id, extra) \
+         WHERE trust_keyset_version.id = 'kv_p256'",
+    )
+    .bind(limit)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The page statement, as the count runs it, as the runtime role: each
+    // version's ID, whether it is over the limit, and its text's length if
+    // fetched.
+    let page: Vec<(String, bool, Option<String>)> =
+        sqlx::query_as(registry::test_support::COUNT_KEYSET_VERSIONS_PAGE)
+            .bind(None::<&str>)
+            .bind(100_i64)
+            .bind(limit)
+            .fetch_all(&runtime)
+            .await
+            .unwrap();
+    let page: Vec<(&str, bool, Option<usize>)> = page
+        .iter()
+        .map(|(id, oversized, text)| (id.as_str(), *oversized, text.as_ref().map(String::len)))
+        .collect();
+    let at_limit = MAX_STORED_BYTES;
+    let small = page.get(2).and_then(|(_, _, len)| *len).unwrap_or(0);
+    assert!((1..200).contains(&small), "{page:?}");
+    assert_eq!(
+        page,
+        [
+            ("kv_at", false, Some(at_limit)),
+            ("kv_over", true, None),
+            ("kv_p256", false, Some(small)),
+        ]
+    );
+
+    // Over the limit, or at it and refused by the parse: unreadable both.
+    let counts = registry::count_keyset_versions_by_policy_key(&runtime, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        counts,
+        PolicyKeyCounts {
+            versions: BTreeMap::from([(PolicyKey::P256, 1)]),
+            unreadable: 2,
+        }
     );
     db.drop([pool, runtime]).await;
 }

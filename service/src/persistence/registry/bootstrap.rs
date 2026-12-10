@@ -131,11 +131,12 @@
 //! neither value, and nothing is written.
 //!
 //! The server's start creates the row before any bootstrap can run on its
-//! database ([`super::mirror::sync`], S8), so it generates the
-//! `instance_id` then, with the generator of this module, and bootstrap
-//! adopts it: the ID is generated once, before the first bootstrap, and
-//! never changes, as IR-057 now says (amended 2026-12-03 for the startup
-//! mirror). The deployment-local `status` reports it before bootstrap
+//! database ([`super::mirror::sync_with_algorithms`], S8), so it
+//! generates the `instance_id` then, with the generator of this module,
+//! and bootstrap adopts it: the ID is generated once, before the first
+//! bootstrap, and never changes, as IR-057 now says (amended 2026-12-03
+//! for the startup mirror). The deployment-local `status` reports it
+//! before bootstrap
 //! ([`super::read_recovery_status`]), so the operator learns from the
 //! service the ID the request must name. When
 //! bootstrap inserts the row itself (no server has started on the

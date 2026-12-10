@@ -8,7 +8,10 @@ use std::{
 
 use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row, postgres::PgRow, types::Json};
 
-use crate::{algorithm_policy::PolicyKey, jwk::parse_stored};
+use crate::{
+    algorithm_policy::PolicyKey,
+    jwk::{MAX_STORED_BYTES, parse_stored},
+};
 
 use super::{
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError, Status,
@@ -344,7 +347,9 @@ pub struct PolicyKeyCounts {
     /// key with none is absent.
     pub versions: BTreeMap<PolicyKey, u64>,
     /// Enabled versions whose stored `public_jwks` does not parse
-    /// ([`parse_stored`]): counted on no key.
+    /// ([`parse_stored`]), one longer than
+    /// [`MAX_STORED_BYTES`](crate::jwk::MAX_STORED_BYTES) included, which
+    /// is not fetched: counted on no key.
     pub unreadable: u64,
 }
 
@@ -363,13 +368,31 @@ const COUNT_PAGE: i64 = 100;
 /// reads its own snapshot.
 const COUNT_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY";
 
+/// The bound of [`COUNT_PAGE_ROWS`]' SQL sizing of a stored set:
+/// [`parse_stored`]'s own limit on its input, which is the set's text.
+const MAX_STORED_LEN: i64 = MAX_STORED_BYTES as i64;
+
+/// One page of [`count_keyset_versions_by_policy_key`]: the enabled
+/// versions after the ID `$1` (`NULL`: from the first), at most `$2`, by
+/// ID. Each row is its ID, whether its `public_jwks` text is longer than
+/// `$3` bytes, and that text only when it is not (`NULL` otherwise), so an
+/// oversized set is sized in SQL and never fetched.
+pub(super) const COUNT_PAGE_ROWS: &str = "SELECT id, \
+     octet_length(public_jwks::text) > $3 AS oversized, \
+     CASE WHEN octet_length(public_jwks::text) <= $3 THEN public_jwks::text END \
+     FROM trust_keyset_version \
+     WHERE status = 'enabled' AND ($1::text IS NULL OR id > $1 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $2";
+
 /// Counts the enabled keyset versions of every tenant on each policy key
 /// ([`PolicyKeyCounts`]), deriving each stored key's policy key from the
 /// key itself ([`PublicKey::policy_key`](crate::jwk::PublicKey::policy_key):
 /// the curve, or the RSA modulus size). Reads the versions by ID in pages
 /// of 100, each page a statement of its own, so the count is not
-/// one snapshot (inferred: it feeds a log line only). Takes no lock and
-/// writes nothing.
+/// one snapshot (inferred: it feeds a log line only). A stored set longer
+/// than [`MAX_STORED_BYTES`], which [`parse_stored`] would refuse unread,
+/// is sized in SQL and not fetched, and counted as unreadable. Takes no
+/// lock and writes nothing.
 ///
 /// Runs on one connection of `pool`, in a `READ ONLY` transaction with
 /// `lock_timeout` and `statement_timeout` at `bound`, as the policy
@@ -396,16 +419,21 @@ pub async fn count_keyset_versions_by_policy_key(
     let mut counts = PolicyKeyCounts::default();
     let mut after: Option<String> = None;
     loop {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, public_jwks::text FROM trust_keyset_version \
-             WHERE status = 'enabled' AND ($1::text IS NULL OR id > $1 COLLATE \"C\") \
-             ORDER BY id COLLATE \"C\" LIMIT $2",
-        )
-        .bind(after.as_deref())
-        .bind(COUNT_PAGE)
-        .fetch_all(&mut *transaction)
-        .await?;
-        for (_, public_jwks) in &rows {
+        let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(COUNT_PAGE_ROWS)
+            .bind(after.as_deref())
+            .bind(COUNT_PAGE)
+            .bind(MAX_STORED_LEN)
+            .fetch_all(&mut *transaction)
+            .await?;
+        for (_, oversized, public_jwks) in &rows {
+            // Not fetched: what `parse_stored` refuses unread.
+            let public_jwks = match public_jwks {
+                Some(public_jwks) if !oversized => public_jwks,
+                _ => {
+                    counts.unreadable += 1;
+                    continue;
+                }
+            };
             match parse_stored(public_jwks) {
                 Ok(stored) => {
                     let keys: BTreeSet<PolicyKey> = stored
@@ -423,7 +451,7 @@ pub async fn count_keyset_versions_by_policy_key(
         if rows.len() < usize::try_from(COUNT_PAGE).unwrap_or(usize::MAX) {
             break;
         }
-        after = rows.last().map(|(id, _)| id.clone());
+        after = rows.last().map(|(id, _, _)| id.clone());
     }
     transaction.commit().await?;
     guard.keep();

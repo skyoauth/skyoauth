@@ -625,7 +625,9 @@ W1, read against the mirror rule:
   (`mirror.rs`:322, :345), against the row, the configuration and that
   event (the runtime role may read `audit_event`,
   `service/src/persistence/runtime_privileges.sql`:52; instance-scope
-  events are found through the `(tenant_id, sequence)` index, `0002`:381).
+  events are found through the partial index
+  `audit_event_instance_action_object_id_sequence_idx` on
+  `(action, object_id, sequence DESC) WHERE tenant_id IS NULL`, `0002`).
   A refused start's error and its log line print the acknowledgement
   that would pass, `<event>;<from>;<to>`, since no served API reads audit
   events and the deployment has no other way to learn the event ID. The row text
@@ -1170,7 +1172,8 @@ Each slice changes these with its code (section 7; not edited here):
 - Which tests pin the policy row's columns or the trigger's arguments:
   found by searching for the column names, not read in full.
 - The cost of reading the latest `change_algorithms` event inside the
-  mirror's transaction: the `(tenant_id, sequence)` index (`0002`:381)
+  mirror's transaction: the partial index
+  `audit_event_instance_action_object_id_sequence_idx` (`0002`)
   and the runtime role's `SELECT` on `audit_event`
   (`runtime_privileges.sql`:52) were read, the query plan was not.
 - Which TLS alert the S6 acceptor would send, and which key agreement
