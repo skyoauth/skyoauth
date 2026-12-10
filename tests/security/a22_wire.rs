@@ -637,14 +637,15 @@ async fn a22_neg_a_peer_naming_no_usable_credential_is_the_same_401() {
             .assert_reads_all(&key(seed), &EVERY_PATH, "its key before the lever")
             .await;
     }
-    let revoked = registry::revoke_admin_credential(&fixture.pool, "crd_revoked", at(2))
-        .await
-        .unwrap();
+    let revoked =
+        registry::test_support::revoke_admin_credential(&fixture.pool, "crd_revoked", at(2))
+            .await
+            .unwrap();
     assert_eq!(
         (revoked.status, revoked.revoked_at),
         (Status::Disabled, Some(at(2)))
     );
-    let disabled = registry::disable_admin_identity(&fixture.pool, "adm_id_off")
+    let disabled = registry::test_support::disable_admin_identity(&fixture.pool, "adm_id_off")
         .await
         .unwrap();
     assert_eq!(disabled.status, Status::Disabled);

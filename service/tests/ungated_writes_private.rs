@@ -48,9 +48,11 @@
 //! Only the `#[doc(hidden)]` modules `trust::test_support` and
 //! `persistence::registry::test_support`, compiled with the feature, expose
 //! them to tests. The same feature gates `ids::test_support`, whose
-//! `SequentialIds` generates predictable IDs: the probes below require it
-//! to be unreachable too, next to a control that the public `ids` items
-//! resolve. Every test target of this package is built with the
+//! `SequentialIds` generates predictable IDs, and the policy mirror's
+//! `sync`, which mirrors the default signature algorithm policy: the probes
+//! below require both to be unreachable too, next to a control that the
+//! public `ids` items and `mirror::sync_with_algorithms` resolve. Every test
+//! target of this package is built with the
 //! feature (the package's dev-dependency on itself), and so is every test
 //! target of `skyoauth-scenarios` (its dev-dependency on this package), so
 //! a test cannot simply name the writers and expect a compile error. This
@@ -512,11 +514,22 @@ const IDS_TEST_ONLY: [&str; 2] = ["test_support::SequentialIds", "test_support"]
 /// DER key of a `ChallengeIssue` (S5b-i). Their paths through their
 /// defining modules are not probed: the modules `bootstrap` and `recovery`
 /// are private, so those paths fail (E0603) with or without the types and
-/// could not fail this test.
-const REGISTRY_TEST_ONLY: [&str; 2] = [
+/// could not fail this test. And the policy mirror's `sync`, which mirrors
+/// the default signature algorithm policy whatever the deployment
+/// configures: a normal build has only `sync_with_algorithms`, which takes
+/// the configured policy ([`MIRROR_PUBLIC`] is its control). The module
+/// `mirror` is public, so its probe fails as unresolved (E0432).
+const REGISTRY_TEST_ONLY: [&str; 3] = [
     "persistence::registry::BootstrapRequest",
     "persistence::registry::IssueChallenge",
+    "persistence::registry::mirror::sync",
 ];
+
+/// The policy mirror's write at start, which the server calls with its
+/// configured signature algorithm policy: compiled by the control probe, so
+/// that the probe of `mirror::sync` in [`REGISTRY_TEST_ONLY`] fails for the
+/// feature gate, not for a missing or renamed `mirror` module.
+const MIRROR_PUBLIC: [&str; 1] = ["mirror::sync_with_algorithms"];
 
 /// Where the library's source, comments and literals aside, names a bare
 /// registry writer, a writer of [`REGISTRY_PRIVATE`], a step of [`STEPS`] or a
@@ -546,8 +559,9 @@ const REGISTRY_TEST_ONLY: [&str; 2] = [
 /// audit sink forwarder's database unit tests (it follows their
 /// `impl Drop for Db`), and by the policy mirror's private
 /// `append_mirror_event`, which its crate-private `sync_in` and
-/// `record_validation_in` call (the public `sync`, the server's startup
-/// write of its own deployment configuration, calls `sync_in`). The resource
+/// `record_validation_in` call (the public `sync_with_algorithms`, the
+/// server's startup write of its own deployment configuration, calls
+/// `sync_in`, and so does `sync`, compiled for tests only). The resource
 /// server, assignment, checker, action, tenant and principal writers, the
 /// service identity writers and the grant create, update and delete are
 /// defined and re-exported `pub(crate)`, named by their wrapper, and called
@@ -1576,7 +1590,8 @@ fn a_build_without_test_support_exposes_no_ungated_write() {
     let registry_items = REGISTRY_PUBLIC
         .iter()
         .chain(&REGISTRY_KEPT_PUBLIC)
-        .chain(&RECOVERY_PUBLIC);
+        .chain(&RECOVERY_PUBLIC)
+        .chain(&MIRROR_PUBLIC);
     let registry_uses = registry_items.enumerate().map(|(index, item)| {
         format!("pub use skyoauth_service::persistence::registry::{item} as registry_{index};\n")
     });

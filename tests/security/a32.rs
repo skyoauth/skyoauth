@@ -292,7 +292,8 @@
 //!   `InstanceIdMismatch`: they stay with the service tests
 //!   (`service/tests/registry_bootstrap.rs`). A policy row can be written
 //!   before bootstrap by the startup mirror (`mirror::sync`, public since
-//!   S8), which A48's tests use (layout §1.3).
+//!   S8 and, since the policy startup hardening, compiled with the
+//!   `test-support` feature only), which A48's tests use (layout §1.3).
 //!
 //! Not covered here either, because `service/tests/registry_bootstrap.rs`
 //! covers it: the stored columns of every row bootstrap writes; a
@@ -1047,16 +1048,20 @@ impl Lever {
         match self {
             Lever::Enrolled => {}
             Lever::DisableIdentity => {
-                operator.identity = registry::disable_admin_identity(pool, &operator.identity.id)
-                    .await
-                    .unwrap();
+                operator.identity =
+                    registry::test_support::disable_admin_identity(pool, &operator.identity.id)
+                        .await
+                        .unwrap();
                 assert_eq!(operator.identity.status, Status::Disabled);
             }
             Lever::RevokeCredential => {
-                operator.credential =
-                    registry::revoke_admin_credential(pool, &operator.credential.id, now())
-                        .await
-                        .unwrap();
+                operator.credential = registry::test_support::revoke_admin_credential(
+                    pool,
+                    &operator.credential.id,
+                    now(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     (operator.credential.status, operator.credential.revoked_at),
                     (Status::Disabled, Some(now()))
