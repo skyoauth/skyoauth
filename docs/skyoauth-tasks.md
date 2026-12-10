@@ -817,6 +817,7 @@ Only confirmed old-UID absence permits retired and exception removal; transport 
 | A62 | Signer scale-out/rotation, compromise/standby promotion, valid standby signature before promotion and invalid-signature kid spoof | Eligible standby prepublished but private custody separate; audited clean promotion avoids publication wait, not containment. Live check/admission/recheck denies and alerts valid unpromoted-standby evidence; invalid signature cannot trigger verified alert. Offline key-set limitation explicit; previously promoted retired overlap remains. Disabled active key with no eligible unaffected standby fails closed; no immature/compromised fallback or readiness waiver; degraded promotion alerts/replenishes, purpose/cache/continuation bounds and measured load remain |
 | A63 | Active provider secret/key-reference rotation versus changed issuer/client_id/auth method/callback/assurance | Credential-only audited revision advances preserve epochs/session/refresh; mixed semantic changes require guarded transition; no arbitrary fallback or exported secret |
 | A64 | macOS/Windows/Linux workstation operator and offline recovery against Linux service | Private keys remain on workstation/hardware; scoped remote writes and instance-bound challenge response work without server/DB/M4 dependency or key export into pod |
+| A65 | Deployment signature algorithm policy (each key allowed, flagged or refused) set, changed or widened at a restart, RSA-2048 apart from larger RSA | Malformed or nothing-usable policy refuses the start; a change is mirrored at the same revision with one `system`-audited event; a widening applies only with an acknowledgement of exactly that transition, once; refused algorithms are refused for new enrollment and upload; defaults change nothing |
 
 All unconditional rows block full v0.1. Optional device-flow subcases apply only to a later explicitly included profile; unsupported device issuance and disabled-only impersonation preservation/rejection remain unconditional. Native refresh and server support for its optional retry extension are required; clients may omit the extension, while the Rust library uses it. Active impersonation, approval tables/endpoints and two-person activation tests are deferred to its future ADR. Neither client library, direct/delegated WIF, native confirmation, operator recovery nor profile-appropriate live checking is optional. M2 is an earlier usable milestone, not a claim that the full v0.1 suite has run.
 
@@ -935,7 +936,7 @@ flowchart TD
     M4_GATE --> SECURITY["T52 · security conformance and review"]
     DEPLOY -->|Deployed topology| MIGRATION
     DEPLOY -->|Deployed topology| SECURITY
-    DEPLOY --> RELEASE["M5 gate · C01–C10, A01–A64 and both libraries"]
+    DEPLOY --> RELEASE["M5 gate · C01–C10, A01–A65 and both libraries"]
     MIGRATION --> RELEASE
     SECURITY --> RELEASE
 ~~~
@@ -958,7 +959,7 @@ T40.6 applies only if the device-flow profile is included. T41.2 is deferred to 
 
 **Migration:** only affected human configuration/authentication state changes through guarded commits. Prebuilt artifacts, audiences/actions/checkers, origin/route/bundle versions and capacity policies, clients/human policies, WIF sources/keysets/bindings/grants/dormant status, issuer keys and effective WIF decisions stay stable; consumed state never revives. Runtime observations refresh independently and cannot be restored as permission.
 
-**Security:** every credential traces to an explicit verified profile and complete policy/authentication provenance, canonical resource tenant and backend RBAC. Revocation/race limits are honest. All unconditional A01–A64 are demonstrable, including login-CSRF/redirect/linking defenses.
+**Security:** every credential traces to an explicit verified profile and complete policy/authentication provenance, canonical resource tenant and backend RBAC. Revocation/race limits are honest. All unconditional A01–A65 are demonstrable, including login-CSRF/redirect/linking defenses.
 
 ## 11. ADR decisions to ratify
 

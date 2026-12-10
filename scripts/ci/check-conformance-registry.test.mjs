@@ -195,7 +195,7 @@ describe('the repository', () => {
     const res = check(REPO);
     expectOk(res);
     assert.deepEqual(res.notes, []);
-    assert.equal(res.summary, '64 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers');
+    assert.equal(res.summary, '65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers');
   });
 
   test('a copy of the registry files passes', () => {
@@ -235,7 +235,7 @@ describe('cli', () => {
   test('exit 0 and OK on the repository (default root)', () => {
     const r = cli();
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout, 'check-conformance-registry: OK (64 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers)\n');
+    assert.equal(r.stdout, 'check-conformance-registry: OK (65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers)\n');
     assert.equal(r.stderr, '');
   });
 
@@ -481,10 +481,10 @@ describe('rule ids', () => {
 
   test('an entry without a tasks §8 row', () => {
     const t = repoText(SCENARIOS);
-    const a64 = entryBlock(t, 'scenario', 'A64');
-    const edited = replaceOnce(t, a64, a64 + a64.replace('id = "A64"', 'id = "A65"'));
+    const a65 = entryBlock(t, 'scenario', 'A65');
+    const edited = replaceOnce(t, a65, a65 + a65.replace('id = "A65"', 'id = "A99"'));
     const res = failing(SCENARIOS, () => edited);
-    expectError(res, 'ids', new RegExp(`scenarios\\.toml:${entryLine(edited, 'scenario', 'A65')}: error \\[ids\\] A65 is not a tasks §8 scenario row of docs/skyoauth-tasks\\.md$`));
+    expectError(res, 'ids', new RegExp(`scenarios\\.toml:${entryLine(edited, 'scenario', 'A99')}: error \\[ids\\] A99 is not a tasks §8 scenario row of docs/skyoauth-tasks\\.md$`));
   });
 
   test('an entry registered twice', () => {
@@ -849,10 +849,10 @@ describe('rule table', () => {
   });
 
   test('a row the registry does not render', () => {
-    const row = layoutRow('A64');
-    const t = replaceOnce(repoText(LAYOUT), row, `${row}\n${row.replace('| A64 |', '| A65 |')}`);
+    const row = layoutRow('A65');
+    const t = replaceOnce(repoText(LAYOUT), row, `${row}\n${row.replace('| A65 |', '| A99 |')}`);
     const res = failing(LAYOUT, () => t);
-    expectOnly(res, 'table', new RegExp(`conformance-layout\\.md:${specLine(t, 'A65')}: error \\[table\\] the §2 table has a row that the registry does not render$`));
+    expectOnly(res, 'table', new RegExp(`conformance-layout\\.md:${specLine(t, 'A99')}: error \\[table\\] the §2 table has a row that the registry does not render$`));
   });
 
   test('a missing row', () => {
@@ -862,20 +862,20 @@ describe('rule table', () => {
 
   test('stale counts', () => {
     const counts = /^Counts by first stage: .*$/m.exec(repoText(LAYOUT))[0];
-    const res = failing(LAYOUT, (t) => replaceOnce(t, 'Counts by first stage: M1a 19', 'Counts by first stage: M1a 21'));
+    const res = failing(LAYOUT, (t) => replaceOnce(t, 'Counts by first stage: M1a 20', 'Counts by first stage: M1a 21'));
     const want = /^Counts by first stage: [^.]*\. Counts by final stage: [^.]*\. \d+ rows have more than one stage\./.exec(counts)[0];
     expectOnly(res, 'table', new RegExp(`conformance-layout\\.md:${lineOf(repoText(LAYOUT), 'Counts by first stage')}: error \\[table\\] the counts sentences differ from the registry; expected: ${want.replace(/[|.*+?()[\]\\]/g, '\\$&')}$`));
   });
 
   test('missing counts', () => {
     const res = failing(LAYOUT, (t) => replaceOnce(t, 'Counts by first stage: ', 'Counts by first stage (sic): '));
-    expectOnly(res, 'table', /^docs\/testing\/conformance-layout\.md: error \[table\] the counts sentences after the §2 table are missing; expected: Counts by first stage: M1a 19 /);
+    expectOnly(res, 'table', /^docs\/testing\/conformance-layout\.md: error \[table\] the counts sentences after the §2 table are missing; expected: Counts by first stage: M1a 20 /);
   });
 
   test('moving a stage changes the expected counts', () => {
     const res = failing(SCENARIOS, st('A24', 'M2', 'milestone = "M2"', 'milestone = "M3"'));
     expectError(res, 'table', new RegExp(`row A24 differs .*Expected: .*M1a: ${reLiteral(A24_SCOPE)} · M3: exchange`));
-    expectError(res, 'table', /counts sentences differ .*Counts by final stage: M1a 3 · M1b 3 · M2 20 · M3 14 /);
+    expectError(res, 'table', /counts sentences differ .*Counts by final stage: M1a 4 · M1b 3 · M2 20 · M3 14 /);
   });
 
   test('not compared when a subcase table_text is malformed', () => {
@@ -970,8 +970,8 @@ describe('rule subcases', () => {
     const res = check(fixture({ [SUBCASES]: withSub('A58.05') }));
     expectOk(res);
     assert.deepEqual(res.notes, []);
-    const stale = check(fixture({ [SUBCASES]: withSub('A58.05'), [LAYOUT]: (t) => replaceOnce(t, 'Counts by first stage: M1a 19', 'Counts by first stage: M1a 21') }));
-    expectOnly(stale, 'table', /error \[table\] the counts sentences differ from the registry; expected: Counts by first stage: M1a 19 /);
+    const stale = check(fixture({ [SUBCASES]: withSub('A58.05'), [LAYOUT]: (t) => replaceOnce(t, 'Counts by first stage: M1a 20', 'Counts by first stage: M1a 21') }));
+    expectOnly(stale, 'table', /error \[table\] the counts sentences differ from the registry; expected: Counts by first stage: M1a 20 /);
     assert.deepEqual(stale.notes, []);
   });
 
@@ -1038,7 +1038,7 @@ describe('rule fixtures', () => {
 
   for (const [name, rel] of [
     ['a file in the fixtures root', at('a61.json')],
-    ['an unregistered scenario', at('a65', 'x.json')],
+    ['an unregistered scenario', at('a99', 'x.json')],
     ['an upper-case directory', at('A61', 'x.json')],
     ['a file named after a scenario', at('a61')],
     ['a directory not named after a scenario', at('wire', 'x.json')],
@@ -1607,7 +1607,7 @@ describe('resolution part', () => {
     const res = resolve(a29(), list());
     expectOk(res);
     assert.deepEqual(res.notes, []);
-    assert.equal(res.summary, '64 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution: 25 tests of 1 implemented stages against 25 listed tests');
+    assert.equal(res.summary, '65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution: 25 tests of 1 implemented stages against 25 listed tests');
   });
 
   test('without a list the resolution part does not run: an unlisted test passes the static part', () => {
@@ -1804,7 +1804,7 @@ describe('resolution part', () => {
     test('a partial test that resolves passes, and the summary counts it apart from the implemented stages', () => {
       const res = resolve(edits(a29(), partial([ID(PARTIAL)])), list(withPartial));
       expectOk(res);
-      assert.equal(res.summary, '64 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution: 25 tests of 1 implemented stages and 1 partial tests of 1 planned stages against 26 listed tests');
+      assert.equal(res.summary, '65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution: 25 tests of 1 implemented stages and 1 partial tests of 1 planned stages against 26 listed tests');
     });
 
     test('a planned stage with tests = [] is not resolved, whatever its legs (A40 M3: typescript, typescript-browser)', () => {
@@ -1992,7 +1992,7 @@ describe('resolution part', () => {
       const root = fixture({ [SCENARIOS]: a29() });
       const ok = cli('--root', root, '--nextest-list', GOLDEN);
       assert.equal(ok.status, 0, ok.stderr);
-      assert.equal(ok.stdout, 'check-conformance-registry: OK (64 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution: 25 tests of 1 implemented stages against 25 listed tests)\n');
+      assert.equal(ok.stdout, 'check-conformance-registry: OK (65 scenarios, 10 contracts, 4 subcases, 0 fixtures, 0 waivers; resolution: 25 tests of 1 implemented stages against 25 listed tests)\n');
       const missing = file('l.json', list((d) => delete d['rust-suites'][PG].testcases[NAMES[0]]));
       const bad = cli('--root', root, '--nextest-list', missing);
       assert.equal(bad.status, 1);

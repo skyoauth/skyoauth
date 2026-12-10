@@ -1,6 +1,6 @@
 //! No write left behind: the state of a test database that a refusal must
-//! leave as it was, shared by the A22 wire tests (`security::a22_wire`), the A49 wire tests
-//! (`security::a49_wire`) and
+//! leave as it was, shared by the A22 wire tests (`security::a22_wire`), the
+//! A49 wire tests (`security::a49_wire`), the A65 tests (`security::a65`) and
 //! the demo journeys `demo::m1a_6` and `demo::m1a_5`; a helper module of the
 //! `pg` target, not a scenario (no test, no name matching `a\d\d_`).
 //!
