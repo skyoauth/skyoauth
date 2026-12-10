@@ -322,6 +322,18 @@ async fn foundation_catalog_pins_collation_triggers_indexes_and_search_path() {
         index.ends_with("USING btree (tenant_id, sequence)"),
         "{index}"
     );
+    // The policy mirror's W1 lookup of an instance's latest event of an
+    // action: instance-scope events only, newest first.
+    let index: String = sqlx::query_scalar(
+        "SELECT pg_get_indexdef('audit_event_instance_action_object_id_sequence_idx'::regclass)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        index.ends_with("USING btree (action, object_id, sequence DESC) WHERE (tenant_id IS NULL)"),
+        "{index}"
+    );
 
     // The service supplies the hashed timestamp.
     let default: Option<String> = sqlx::query_scalar(

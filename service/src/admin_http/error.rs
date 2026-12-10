@@ -303,11 +303,17 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         }
         AdminWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         AdminWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
-        AdminWriteError::InvalidDestination => code(ErrorCode::InvalidRequest),
+        AdminWriteError::InvalidDestination | AdminWriteError::InvalidTrustAnchorRef => {
+            code(ErrorCode::InvalidRequest)
+        }
+        // The write would leave no active instance security_admin: a
+        // refusal by the stored state, which another write must change first.
+        AdminWriteError::LastSecurityAdmin => code(ErrorCode::Conflict),
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // The gate is on and no egress or grant operation kind exists, so
+        // The gate is on and no egress, grant or operator operation kind
+        // exists, so
         // the write cannot proceed in this state (a conflict with the
         // instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
@@ -827,6 +833,8 @@ mod tests {
             (AdminWriteError::PrincipalKindNotAllowed, FORBIDDEN),
             (AdminWriteError::TenantDisabled, TENANT_DISABLED),
             (AdminWriteError::InvalidDestination, INVALID),
+            (AdminWriteError::InvalidTrustAnchorRef, INVALID),
+            (AdminWriteError::LastSecurityAdmin, CONFLICT),
             (AdminWriteError::InvalidStoredDestination, CONFLICT),
             (AdminWriteError::WideningNotAcknowledged, WIDENING),
             (AdminWriteError::SecondApproverRequired, CONFLICT),
@@ -840,7 +848,7 @@ mod tests {
                 .into_iter()
                 .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
         );
-        check(from_admin_write, rows, 12);
+        check(from_admin_write, rows, 14);
     }
 
     /// An [`OverlapError`] from two versions that give one `kid` two keys.

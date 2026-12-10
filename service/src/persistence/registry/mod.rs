@@ -17,8 +17,8 @@
 //! credentials and role bindings of `0005` have their own functions (the
 //! writers that add operator access, `create_admin_identity`,
 //! `create_admin_credential`, `insert_admin_credential`,
-//! `create_admin_role_binding` and `update_admin_role_binding`, are private
-//! to the registry; see "Writers kept crate-private"; the lists
+//! `create_admin_role_binding` and `update_admin_role_binding`, are not
+//! public; see "Writers kept crate-private"; the lists
 //! [`list_admin_identities`], [`list_admin_credentials`] and
 //! [`list_admin_role_bindings`] leave a credential's key and trust anchor
 //! out), and [`authorize_operator`] looks up whether a
@@ -350,17 +350,18 @@
 //! - the trust keyset version and trust source writers (`pub(crate)`,
 //!   PR 9; see "IDs, revisions and updates");
 //! - `create_admin_identity`, `create_admin_credential` (which derives the
-//!   credential's `public_identity` from its DER key),
-//!   `insert_admin_credential` (which stores a given one: the identity
-//!   [`issue_recovery_challenge`] derived into the signed plan) and
-//!   `create_admin_role_binding`, visible only within this registry
-//!   (`pub(super)`, PR 10): [`bootstrap_instance`] and
-//!   [`restore_operator`] enroll an operator with them, and nothing else in
-//!   the crate calls them;
-//! - `update_admin_role_binding`, also `pub(super)` (PR 10), with no caller
-//!   in the crate: without the `test-support` feature it is dead code, which
-//!   an `expect(dead_code)` states, so a caller in the registry is a
-//!   warning in such a build;
+//!   credential's `public_identity` from its DER key) and
+//!   `create_admin_role_binding` (`pub(crate)` since S5b; `pub(super)` in
+//!   PR 10): [`bootstrap_instance`] and [`restore_operator`] enroll an
+//!   operator with them, and the audited, authorized operator writes of
+//!   [`crate::admin::operator`] call them, as they call
+//!   `update_admin_role_binding` (a status change, a re-enable included)
+//!   and the status compare-and-sets `disable_enabled_admin_identity` and
+//!   `revoke_unrevoked_admin_credential`, all `pub(crate)`;
+//! - `insert_admin_credential` (which stores a given `public_identity`: the
+//!   identity [`issue_recovery_challenge`] derived into the signed plan),
+//!   visible only within this registry (`pub(super)`, PR 10):
+//!   [`bootstrap_instance`] and [`restore_operator`] call it;
 //! - `append_audit_event` and the operation-row writers
 //!   `insert_administrative_operation`, `consume_administrative_operation`
 //!   and `revoke_administrative_operation` (`pub(crate)`, PR 10): the
@@ -398,8 +399,8 @@
 //!   `add_service_grant_resource_server`,
 //!   `remove_service_grant_resource_server`, `create_trust_keyset` and
 //!   `update_trust_keyset`, `pub(super)` with no caller in the crate, so
-//!   each carries the same `expect(dead_code)` as
-//!   `update_admin_role_binding` (inferred: the narrowest visibility; the
+//!   each carries the `expect(dead_code)` that `update_admin_role_binding`
+//!   carried before S5b (inferred: the narrowest visibility; the
 //!   follow-up of the same survey; the scenario tests under
 //!   `tests/security` name them through `test_support` too).
 //!
@@ -417,7 +418,10 @@
 //! [`bootstrap_instance`] remains callable without a signature, and only
 //! before the instance is bootstrapped (a separate decision).
 //! [`disable_admin_identity`] and [`revoke_admin_credential`], which only
-//! narrow, stay public, and so do the replay records' [`consume_assertion`]
+//! narrow, unaudited, stay public for now (scenario tests call them at this
+//! path; `test_support` has the same two, for their move before the pair
+//! becomes crate-private, R8 of the lead's S5 rulings), and so do the
+//! replay records' [`consume_assertion`]
 //! and [`consume_assertion_set`], which only insert replay records: they
 //! can refuse a replay and never widen access.
 //!
@@ -566,12 +570,17 @@ pub use operator::{
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
     revoke_admin_credential,
 };
-// Private to the registry: `bootstrap` and `recovery` enroll an operator
-// with them; tests reach them through `test_support` (second-approver
-// proposal, PR 10).
-use operator::{
+// Private to the registry: `recovery` enrolls a restoration's replacement
+// with it, whose identity string the signed plan holds; tests reach it
+// through `test_support` (second-approver proposal, PR 10).
+use operator::insert_admin_credential;
+// Crate-private: `bootstrap` and `recovery` enroll an operator with the
+// creates, and `crate::admin::operator` calls them all from its audited,
+// authorized writes (S5b); tests reach them through `test_support`.
+pub(crate) use operator::{
     create_admin_credential, create_admin_identity, create_admin_role_binding,
-    insert_admin_credential,
+    disable_enabled_admin_identity, lock_active_security_admin, revoke_unrevoked_admin_credential,
+    update_admin_role_binding,
 };
 pub use predicate::{GITHUB_JOB_WORKFLOW_REF, required_claims, validate_claim_match_policy};
 #[cfg(feature = "test-support")]

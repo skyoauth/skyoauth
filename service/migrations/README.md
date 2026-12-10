@@ -124,8 +124,8 @@ requires revision 1 on insert and exactly +1 on every update. The
   which reads no table and pins `search_path` to `pg_catalog, pg_temp`. Its
   arguments name the mirrored columns, `single_actor_mode`,
   `audit_sink_config_digest`, `audit_sink_validated_at` and
-  `signature_algorithm_policy` (the last added 2026-12, below). Every other
-  column but `revision` is operator-owned: `widening_second_approver`,
+  `signature_algorithm_policy` (the last added 2026-12-04, below). Every
+  other column but `revision` is operator-owned: `widening_second_approver`,
   `instance_id` and any column added later unless it is named as mirrored.
   The function diffs the old and new rows as `jsonb`, as
   `skyoauth_reject_immutable_change(…)` does, so no such column can slip
@@ -190,6 +190,26 @@ requires revision 1 on insert and exactly +1 on every update. The
   `0002` again: a database created from the earlier text is recreated,
   not migrated.
 
+- **Instance event index** (amended in place on 2026-12-10 under the
+  pre-beta exception, "Conventions"; W1 of
+  `docs/proposals/signature-algorithm-policy.md`, section 3).
+  `audit_event_instance_action_object_id_sequence_idx`, a partial index
+  on `audit_event (action, object_id, sequence DESC) WHERE tenant_id IS
+  NULL`, serves the startup mirror's lookup of the instance's latest
+  `instance_security_policy.change_algorithms` event, which filters on
+  exactly those (`tenant_id IS NULL`, `action`, `object_id`) and takes the
+  highest `sequence`: it reads one index entry under the policy row's
+  lock and the start's bound instead of scanning the instance's history.
+  Its predicate is the query's `tenant_id IS NULL`, so the planner can
+  prove it whatever the bound values. The amendment changes the checksum
+  of `0002` again: a database created from the earlier text is recreated,
+  not migrated.
+
+  | Index                                                | Serves                                  |
+  | ---------------------------------------------------- | --------------------------------------- |
+  | `audit_event_tenant_id_sequence_idx`                 | a tenant's events in chain order        |
+  | `audit_event_instance_action_object_id_sequence_idx` | an instance's latest event of an action |
+
 - **Principal names** (amended in place on 2026-11-24 under the pre-beta
   exception, "Conventions"). `principal_tenant_id_kind_name_key`,
   `UNIQUE (tenant_id, kind, name)`, makes a principal's `name` unique
@@ -252,7 +272,8 @@ requires revision 1 on insert and exactly +1 on every update. The
   only advance by one to an existing event; and a deferred check fails the
   commit if the head has not reached every event the transaction inserted.
   `audit_event (tenant_id, sequence)` is indexed for per-tenant reads in
-  chain order.
+  chain order, and instance-scope events by action and object ("Instance
+  event index" above).
 - **Absent values in audit events.** `previous_revision` and
   `new_revision` are `NULL` when there is no such revision (a create has no
   previous revision; tenants and principals carry none yet), as are
@@ -795,8 +816,8 @@ The database does not enforce these rules; the service must:
   stored list, never one the stored row holds (slice 0 of
   `docs/proposals/signature-algorithm-policy.md`). The database checks only
   that the names are non-empty; the `0004` comment on the column says so
-  since its pre-beta amendment (2026-12, a comment-only change like the one
-  of the `0002` trigger above: it changes the checksum of `0004`, and a
+  since its pre-beta amendment (2026-12-04, a comment-only change like the
+  one of the `0002` trigger above: it changes the checksum of `0004`, and a
   database created from the earlier `0004` is recreated, not migrated);
 - resolve `ca_bundle_ref` and `reviewer_credential_ref` only within the
   tenant's secret namespace (IR-034);
@@ -3311,16 +3332,36 @@ and 2; T13.1, T13.2): `create_admin_identity`, `get_admin_identity` and
 revision-checked `update_admin_role_binding`, which changes only `status`;
 and the lookups `authorize_operator` and `authorize_operator_locked`. Since
 the second-approver proposal's PR 10 the three creates and the binding
-update are private to the registry (`pub(super)`): bootstrap and the
-break-glass restoration (below) call the creates, nothing in the crate
-calls the update, and tests reach all four through the `#[doc(hidden)]`
+update were private to the registry (`pub(super)`), and since S5b they
+are crate-private (`pub(crate)`): bootstrap and the break-glass
+restoration (below) call the creates, and the audited, authorized
+operator writes of `crate::admin::operator` call the creates and the
+update; tests reach all four through the `#[doc(hidden)]`
 `persistence::registry::test_support`, compiled only with the
 `test-support` feature. `bootstrap_instance`, `issue_recovery_challenge`
 and `restore_operator` stay public, so that alone does not keep a caller
 outside the crate from enrolling a `security_admin`; the identity disable
-and the credential revocation, which only narrow, stay public too. Rows
+and the credential revocation, which only narrow, stay public too, for
+now (the `tests/security` callers; they are also in `test_support`, and
+narrowing them is a follow-up). Rows
 are read by their own ID. Identities and credentials have no revision
-(identity-registry OQ-IR-16). Time is always the caller's: `created_at`
+(identity-registry OQ-IR-16). S5b adds two crate-private status
+compare-and-sets for the audited writes, `disable_enabled_admin_identity`
+(only an `enabled` identity) and `revoke_unrevoked_admin_credential` (only
+an unrevoked credential), each one `UPDATE … RETURNING` in a CTE with the
+row's existence beside it: a repeat is `StaleRevision` and writes nothing,
+a missing row `NotFound`; the public writers stay unconditional and
+idempotent (OQ-IR-16, resolved by the lead, 2026-12-04, R7; no column is
+added). After a narrowing write, `crate::admin::operator` calls the
+crate-private `lock_active_security_admin`, which finds an operator the
+lookup would accept as an instance `security_admin` (the requester's own
+credential first), locks its identity, credential and binding `FOR SHARE`
+in the order of "What 0005 adds", repeats the check, and returns whether
+one is left; none is `LastSecurityAdmin` (the user, 2026-12-04). Those
+locks come after the write's own row and before the audit head. A write
+that narrows its own requester can then wait for, and deadlock with, a
+concurrent write that narrows the operator it found, which is a `40P01`
+(`Retry`) for one of them; its retry sees the other's commit. Time is always the caller's: `created_at`
 and the `now` of a revocation are arguments, never the database's `now()`
 (lead pick, 2026-11-21). A revocation sets `revoked_at` and
 `status = 'disabled'` in one statement; revoking a revoked credential keeps the first
@@ -3542,9 +3583,10 @@ and a closed plan object of seven members (`ChallengeIssue`: a string
 replacement's strings `admin_id`, `credential_id`, `binding_id` and
 `trust_anchor_ref`, and its `new_recovery_public_key` as 64 lowercase
 hexadecimal digits). It derives the eighth member, `public_identity`, from
-the DER key with `canonical_public_identity`, as bootstrap does, refusing a
-key the function refuses (its `IdentityError` as an encode error, first)
-and a plan that has a `public_identity` already; then a reserved
+the DER key with `canonical_public_identity`, as bootstrap does. It first
+refuses a plan that has a `public_identity` already, then a key the
+function refuses (its `IdentityError` as an encode error), before every
+other check; then a wrong kind, a malformed plan, a reserved
 `admin_id`, a `trust_anchor_ref` that `is_valid_trust_anchor_ref` refuses
 (the same check as bootstrap's), a new key that fails bootstrap's key
 checks, and a TTL outside the range from `MIN_CHALLENGE_TTL` (1 second)

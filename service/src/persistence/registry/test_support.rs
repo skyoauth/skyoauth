@@ -23,13 +23,18 @@
 //! [`consume_administrative_operation`] and
 //! [`revoke_administrative_operation`] write the second-approver gate's own
 //! operation rows unchecked. So they are crate-private too (PR 10): the
-//! operator creates are visible only within the registry
-//! (`pub(super)`), where `bootstrap_instance` and `restore_operator` call
-//! them; `update_admin_role_binding` likewise, with no caller in the crate,
-//! so it is dead code without the `test-support` feature, which its
-//! `expect(dead_code)` states; and the audit append and the operation-row
-//! writers are `pub(crate)`, called by the audited writes of the registry,
-//! [`crate::trust`] and [`crate::operation`]. Making the operator creates
+//! operator creates and `update_admin_role_binding` are `pub(crate)` since
+//! S5b, called by `bootstrap_instance` and `restore_operator` (the creates)
+//! and by the audited, authorized writes of [`crate::admin::operator`],
+//! which also call the status compare-and-sets
+//! [`disable_enabled_admin_identity`] and
+//! [`revoke_unrevoked_admin_credential`]; `insert_admin_credential` stays
+//! visible only within the registry (`pub(super)`); and the audit append
+//! and the operation-row writers are `pub(crate)`, called by the audited
+//! writes of the registry, [`crate::trust`] and [`crate::operation`].
+//! [`disable_admin_identity`] and [`revoke_admin_credential`] are public
+//! at the registry's root too; their wrappers here let the tests that call
+//! them move before they become crate-private (R8). Making the operator creates
 //! crate-private does not by itself keep another crate from enrolling a
 //! `security_admin`: `bootstrap_instance` stays public (the proposal,
 //! "Still open"), before the instance is bootstrapped. `restore_operator`
@@ -73,7 +78,7 @@
 //! [`update_trust_keyset`] below) write those rows, a re-enable or a
 //! widened list set included, with no authorization and no audit event.
 //! Nothing in the crate calls them, so they are `pub(super)` with the
-//! same `expect(dead_code)` as `update_admin_role_binding`, and the
+//! `expect(dead_code)` that `update_admin_role_binding` had before S5b, and the
 //! scenario tests under `tests/security` reach them here too (the
 //! follow-up of the same survey).
 //! [`consume_assertion`](super::consume_assertion) and
@@ -93,6 +98,10 @@
 //! may enable it, and no endpoint may call this module: an endpoint calls
 //! the gated `submit_*` writes of [`crate::trust::keyset`] and
 //! [`crate::trust::source`], and the approval of [`crate::operation`].
+//!
+//! Besides the writers, it exposes the text of two read statements of the
+//! start, [`LATEST_CHANGE_ALGORITHMS`] and [`COUNT_KEYSET_VERSIONS_PAGE`],
+//! so tests can check the plan of one and what the other fetches.
 
 use std::time::SystemTime;
 
@@ -156,7 +165,7 @@ pub async fn update_trust_source<'e>(
     trust::update_trust_source(executor, tenant_id, id, expected_revision, changes).await
 }
 
-/// The registry's `create_admin_identity` (`pub(super)`): an operator
+/// The registry's `create_admin_identity` (`pub(crate)`): an operator
 /// identity, unauthorized and unaudited. Tests only.
 pub async fn create_admin_identity<'e>(
     executor: impl PgExecutor<'e>,
@@ -177,7 +186,7 @@ pub async fn create_admin_credential<'e>(
     operator::insert_admin_credential(executor, new).await
 }
 
-/// The registry's `create_admin_credential` (`pub(super)`): an operator
+/// The registry's `create_admin_credential` (`pub(crate)`): an operator
 /// credential whose `public_identity` the writer derives from
 /// `new.public_key_der`, its trust anchor checked, unauthorized and
 /// unaudited. Tests only.
@@ -188,7 +197,7 @@ pub async fn create_admin_credential_from_key<'e>(
     operator::create_admin_credential(executor, new).await
 }
 
-/// The registry's `create_admin_role_binding` (`pub(super)`): an operator
+/// The registry's `create_admin_role_binding` (`pub(crate)`): an operator
 /// role binding, `security_admin` included, unauthorized and unaudited.
 /// Tests only.
 pub async fn create_admin_role_binding<'e>(
@@ -198,9 +207,9 @@ pub async fn create_admin_role_binding<'e>(
     operator::create_admin_role_binding(executor, new).await
 }
 
-/// The registry's `update_admin_role_binding` (`pub(super)`, no caller in
-/// the crate): a role binding's status change, a re-enable included,
-/// unauthorized and unaudited. Tests only.
+/// The registry's `update_admin_role_binding` (`pub(crate)`, called by
+/// `crate::admin::operator`): a role binding's status change, a re-enable
+/// included, unauthorized and unaudited. Tests only.
 pub async fn update_admin_role_binding<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,
@@ -208,6 +217,50 @@ pub async fn update_admin_role_binding<'e>(
     changes: &AdminRoleBindingChanges,
 ) -> Result<AdminRoleBinding, RegistryError> {
     operator::update_admin_role_binding(executor, id, expected_revision, changes).await
+}
+
+/// The registry's `disable_enabled_admin_identity` (`pub(crate)`, called by
+/// `crate::admin::operator`): an enabled identity disabled, unauthorized and
+/// unaudited, with no check that an instance `security_admin` is left.
+/// Tests only.
+pub async fn disable_enabled_admin_identity<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<AdminIdentity, RegistryError> {
+    operator::disable_enabled_admin_identity(executor, id).await
+}
+
+/// The registry's `revoke_unrevoked_admin_credential` (`pub(crate)`, called
+/// by `crate::admin::operator`): an unrevoked credential revoked,
+/// unauthorized and unaudited, with no check that an instance
+/// `security_admin` is left. Tests only.
+pub async fn revoke_unrevoked_admin_credential<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+    now: SystemTime,
+) -> Result<AdminCredential, RegistryError> {
+    operator::revoke_unrevoked_admin_credential(executor, id, now).await
+}
+
+/// The registry's public `disable_admin_identity`, also here so that the
+/// tests that call it can move before it becomes crate-private (the lead's
+/// S5 ruling R8): an identity disabled, unconditionally and unaudited.
+/// Tests only.
+pub async fn disable_admin_identity<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<AdminIdentity, RegistryError> {
+    operator::disable_admin_identity(executor, id).await
+}
+
+/// The registry's public `revoke_admin_credential`, also here for the same
+/// move (R8): a credential revoked, idempotently and unaudited. Tests only.
+pub async fn revoke_admin_credential<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+    now: SystemTime,
+) -> Result<AdminCredential, RegistryError> {
+    operator::revoke_admin_credential(executor, id, now).await
 }
 
 /// The `pub(crate)` registry `append_audit_event`: one chained audit event
@@ -713,6 +766,19 @@ pub async fn record_validation(
     )
     .await
 }
+
+/// The statement of the policy mirror's W1 lookup of the instance's
+/// latest `change_algorithms` event (`$1` the action, `$2` the
+/// `instance_id`), so a test can read its plan. Tests only.
+pub const LATEST_CHANGE_ALGORITHMS: &str = mirror::LATEST_CHANGE_ALGORITHMS;
+
+/// The page statement of
+/// [`count_keyset_versions_by_policy_key`](super::count_keyset_versions_by_policy_key)
+/// (`$1` the ID to read after or `NULL`, `$2` the page size; the largest
+/// set it fetches, [`crate::jwk::MAX_STORED_BYTES`], is a literal of the
+/// statement), so a test can see which sets the count fetches, at the
+/// bound the count uses. Tests only.
+pub const COUNT_KEYSET_VERSIONS_PAGE: &str = trust::COUNT_PAGE_ROWS;
 
 /// [`record_validation`] in the caller's transaction (`pub(crate)`
 /// `mirror::record_validation_in`). Tests only.

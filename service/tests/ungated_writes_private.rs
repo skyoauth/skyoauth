@@ -20,12 +20,16 @@
 //! `crate::trust` calls them, gated paths included, so they cannot be
 //! narrower. PR 10 does the same for the registry's operator writers, audit
 //! append and operation-row writers: `create_admin_identity`,
-//! `create_admin_credential` and `create_admin_role_binding` are visible
+//! `create_admin_credential` and `create_admin_role_binding` were visible
 //! only within the registry (`pub(super)`), whose `bootstrap_instance` and
 //! `restore_operator` (once it has verified the recovery signature itself,
-//! `docs/proposals/recovery-verified-response.md`) call them;
-//! `update_admin_role_binding` is `pub(super)` too and has no caller in the
-//! crate, so it carries PR 7's `expect(dead_code)`; `append_audit_event`
+//! `docs/proposals/recovery-verified-response.md`) call them, and
+//! `update_admin_role_binding`, with no caller in the crate, carried PR 7's
+//! `expect(dead_code)`; since S5b all four are `pub(crate)`, as are the
+//! identity disable's and the credential revocation's status
+//! compare-and-sets, because the audited, authorized operator writes of
+//! `crate::admin::operator` call them (`insert_admin_credential` stays
+//! `pub(super)`); `append_audit_event`
 //! and the operation-row writers `insert_administrative_operation`,
 //! `consume_administrative_operation` and `revoke_administrative_operation`
 //! are `pub(crate)`, called by `crate::operation` and `crate::trust` as
@@ -39,7 +43,8 @@
 //! which only `crate::admin::egress` calls. Its other writers of those
 //! tables (the principal binding writers, the grant's binding and audience
 //! set changes, and the trust keyset writers) have no caller in the crate,
-//! so they take `update_admin_role_binding`'s form ([`REGISTRY_DEAD`]).
+//! so they take the form `update_admin_role_binding` had before S5b
+//! ([`REGISTRY_DEAD`]).
 //! Only the `#[doc(hidden)]` modules `trust::test_support` and
 //! `persistence::registry::test_support`, compiled with the feature, expose
 //! them to tests. The same feature gates `ids::test_support`, whose
@@ -153,12 +158,16 @@ const REGISTRY_UNGATED: [&str; 4] = [
 
 /// The registry writers that PR 10 and the hardening after it made
 /// crate-private, by the private module of `persistence::registry` that
-/// defines them: the operator writers (`pub(super)`: the creates, the
-/// credential's in two forms, `create_admin_credential`, which derives the
-/// identity from a DER key, and `insert_admin_credential`, which stores a
-/// given one, since S5a, are called only by the registry's `bootstrap`
-/// and `recovery`, the update by
-/// nothing in the crate), the audit append and the operation-row writers
+/// defines them: the operator writers (the creates, the credential's in two
+/// forms, `create_admin_credential`, which derives the identity from a DER
+/// key, and `insert_admin_credential`, which stores a given one, since S5a,
+/// called by the registry's `bootstrap` and `recovery`; since S5b the three
+/// creates and the binding update are `pub(crate)`, called by the audited,
+/// authorized writes of `crate::admin::operator` too, and so are the
+/// identity disable's and the credential revocation's status
+/// compare-and-sets, which only `crate::admin::operator` calls;
+/// `insert_admin_credential` stays `pub(super)`), the audit append and the
+/// operation-row writers
 /// (`pub(crate)`: `crate::operation`, `crate::trust` and `crate::admin` call
 /// the append, the first the operation-row writers), the resource server,
 /// assignment, checker, action, tenant and principal writers and the service
@@ -168,12 +177,14 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// the principal binding, grant list-set and trust keyset writers that
 /// nothing in the crate calls (`pub(super)`, each with the update's
 /// `expect(dead_code)`).
-const REGISTRY_PRIVATE: [(&str, &str); 40] = [
+const REGISTRY_PRIVATE: [(&str, &str); 42] = [
     ("operator", "create_admin_identity"),
     ("operator", "create_admin_credential"),
     ("operator", "insert_admin_credential"),
     ("operator", "create_admin_role_binding"),
     ("operator", "update_admin_role_binding"),
+    ("operator", "disable_enabled_admin_identity"),
+    ("operator", "revoke_unrevoked_admin_credential"),
     ("events", "append_audit_event"),
     ("operation", "insert_administrative_operation"),
     ("operation", "consume_administrative_operation"),
@@ -215,12 +226,9 @@ const REGISTRY_PRIVATE: [(&str, &str); 40] = [
 /// calls, so that each carries the `expect(dead_code)` guard, by their
 /// file under `src`. The resource server, assignment, checker, action,
 /// tenant, principal, service identity and grant create, update and delete
-/// writers are not here: `crate::admin` calls them.
-const REGISTRY_DEAD: [(&str, &str); 9] = [
-    (
-        "persistence/registry/operator.rs",
-        "update_admin_role_binding",
-    ),
+/// writers are not here: `crate::admin` calls them; nor, since S5b, is
+/// `update_admin_role_binding`, which `crate::admin::operator` calls.
+const REGISTRY_DEAD: [(&str, &str); 8] = [
     ("persistence/registry/grant.rs", "create_principal_binding"),
     ("persistence/registry/grant.rs", "update_principal_binding"),
     ("persistence/registry/grant.rs", "add_service_grant_binding"),
@@ -271,7 +279,8 @@ const STEPS: [(&str, &str); 6] = [
 /// `submit_*`; `crate::admin`'s `append_event` and the `write_*` helpers of
 /// its updates, whose public writes authorize first, and
 /// `crate::admin::egress`'s `append_egress_event` and `write_egress_status`,
-/// likewise), and `crate::admin`'s
+/// and `crate::admin::operator`'s `append_operator_event`, likewise), and
+/// `crate::admin`'s
 /// `disable_status`, which names no writer but runs one of four fixed status
 /// updates itself, with no authorization or event of its own, for the
 /// public disables that authorize first and append their event, so a
@@ -279,9 +288,10 @@ const STEPS: [(&str, &str); 6] = [
 /// ungated write as surely as a forwarder of the writer: the source check
 /// counts where each is named too, and the probes require each to be
 /// unreachable from outside the crate.
-const CALLERS: [(&str, &str, &str); 31] = [
+const CALLERS: [(&str, &str, &str); 32] = [
     ("admin::egress", "admin", "append_egress_event"),
     ("admin::egress", "admin", "write_egress_status"),
+    ("admin::operator", "admin", "append_operator_event"),
     ("admin::workload", "admin", "append_event"),
     ("admin::workload", "admin", "disable_status"),
     ("admin::workload", "admin", "write_resource_server"),
@@ -332,15 +342,16 @@ const CALLERS: [(&str, &str, &str); 31] = [
 /// Names the source check counts only in the files of the module that defines
 /// them (its file, and the files of its submodules), as a path under `src/`
 /// without `.rs`. `trust::keyset`'s `set_status`, `crate::admin::workload`'s
-/// helpers (`disable_status` included) and `crate::admin::egress`'s are
-/// private, so only that module and its descendants can name them: the same
+/// helpers (`disable_status` included), `crate::admin::egress`'s and
+/// `crate::admin::operator`'s are private, so only that module and its descendants can name them: the same
 /// name elsewhere is another item (a method of another type, say), not a
 /// forwarder. Widening one changes the key of its definition, which the count
 /// still catches, and a new caller can only be in these files.
-const SCOPED: [(&str, &str); 9] = [
+const SCOPED: [(&str, &str); 10] = [
     ("set_status", "trust/keyset"),
     ("append_egress_event", "admin/egress"),
     ("write_egress_status", "admin/egress"),
+    ("append_operator_event", "admin/operator"),
     ("append_event", "admin/workload"),
     ("disable_status", "admin/workload"),
     ("write_resource_server", "admin/workload"),
@@ -516,11 +527,15 @@ const REGISTRY_TEST_ONLY: [&str; 2] = [
 /// separated by ` | `. The trust writers are defined and re-exported
 /// `pub(crate)`, each wrapper is compiled only with `test-support`, and the
 /// callers are the trust write path's own steps and `crate::operation`'s
-/// approval, none of them public. Of PR 10's writers, the operator writers are
-/// defined `pub(super)` and the three creates re-exported privately, to
-/// `bootstrap_steps` and `restore_steps` (and the `seed` of a database unit
-/// test in `trust::keyset`, through `test_support`);
-/// `update_admin_role_binding` is named only by its definition and its wrapper;
+/// approval, none of them public. Of PR 10's writers, the operator writers
+/// are named by `bootstrap_steps` and `restore_steps` (and the `seed` of a
+/// database unit test in `trust::keyset`, through `test_support`); since S5b
+/// the three creates and `update_admin_role_binding` are defined and
+/// re-exported `pub(crate)`, with the identity disable's and the credential
+/// revocation's status compare-and-sets, named by their wrappers and called
+/// by the public writes of `crate::admin::operator`, which authorize first
+/// and append their events through its private `append_operator_event`, and
+/// `insert_admin_credential` stays `pub(super)`, imported on its own line;
 /// the audit append and the operation-row writers are defined and re-exported
 /// `pub(crate)`, and called by the audited steps of the registry
 /// (`bootstrap_steps`, `issue_steps`, `restore_steps`), of `crate::trust` (each
@@ -547,9 +562,8 @@ const REGISTRY_TEST_ONLY: [&str; 2] = [
 /// `create_egress_entry`, the status update by the private
 /// `write_egress_status`, which the public `enable_egress_entry` and
 /// `disable_egress_entry` call, each appending its event through the private
-/// `append_egress_event`. The other writers of [`REGISTRY_DEAD`] are, like
-/// `update_admin_role_binding`, named only by their definition and their
-/// wrapper, but `create_trust_keyset`, which the same `seed` also names through
+/// `append_egress_event`. The writers of [`REGISTRY_DEAD`] are named only by
+/// their definition and their wrapper, but `create_trust_keyset`, which the same `seed` also names through
 /// `test_support`. The last rows list where each caller of [`CALLERS`] is
 /// named: its definition, the `use`s and the crate-private re-export of
 /// `insert_pending`, the other callers, and the public entry points that call
@@ -610,20 +624,27 @@ persistence/registry/mod.rs | pub(crate) use events::{append_audit_event, push_s
 persistence/registry/mod.rs | pub(crate) use operation::{ | insert_administrative_operation | 1
 persistence/registry/mod.rs | pub(crate) use operation::{ | consume_administrative_operation | 1
 persistence/registry/mod.rs | pub(crate) use operation::{ | revoke_administrative_operation | 1
-persistence/registry/mod.rs | use operator::{ | create_admin_identity | 1
-persistence/registry/mod.rs | use operator::{ | create_admin_credential | 1
-persistence/registry/mod.rs | use operator::{ | insert_admin_credential | 1
-persistence/registry/mod.rs | use operator::{ | create_admin_role_binding | 1
+persistence/registry/mod.rs | use operator::insert_admin_credential; | insert_admin_credential | 1
+persistence/registry/mod.rs | pub(crate) use operator::{ | create_admin_identity | 1
+persistence/registry/mod.rs | pub(crate) use operator::{ | create_admin_credential | 1
+persistence/registry/mod.rs | pub(crate) use operator::{ | create_admin_role_binding | 1
+persistence/registry/mod.rs | pub(crate) use operator::{ | update_admin_role_binding | 1
+persistence/registry/mod.rs | pub(crate) use operator::{ | disable_enabled_admin_identity | 1
+persistence/registry/mod.rs | pub(crate) use operator::{ | revoke_unrevoked_admin_credential | 1
 persistence/registry/events.rs | pub(crate) async fn append_audit_event( | append_audit_event | 1
 persistence/registry/operation.rs | pub(crate) async fn insert_administrative_operation( | insert_administrative_operation | 1
 persistence/registry/operation.rs | pub(crate) async fn consume_administrative_operation( | consume_administrative_operation | 1
 persistence/registry/operation.rs | pub(crate) async fn revoke_administrative_operation( | revoke_administrative_operation | 1
-persistence/registry/operator.rs | pub(super) async fn create_admin_identity<'e>( | create_admin_identity | 1
-persistence/registry/operator.rs | pub(super) async fn create_admin_credential<'e>( | create_admin_credential | 1
-persistence/registry/operator.rs | pub(super) async fn create_admin_credential<'e>( | insert_admin_credential | 1
+persistence/registry/operator.rs | pub(crate) async fn create_admin_identity<'e>( | create_admin_identity | 1
+persistence/registry/operator.rs | pub(crate) async fn create_admin_credential<'e>( | create_admin_credential | 1
+persistence/registry/operator.rs | pub(crate) async fn create_admin_credential<'e>( | insert_admin_credential | 1
 persistence/registry/operator.rs | pub(super) async fn insert_admin_credential<'e>( | insert_admin_credential | 1
-persistence/registry/operator.rs | pub(super) async fn create_admin_role_binding<'e>( | create_admin_role_binding | 1
-persistence/registry/operator.rs | pub(super) async fn update_admin_role_binding<'e>( | update_admin_role_binding | 1
+persistence/registry/operator.rs | pub(crate) async fn create_admin_role_binding<'e>( | create_admin_role_binding | 1
+persistence/registry/operator.rs | pub(crate) async fn update_admin_role_binding<'e>( | update_admin_role_binding | 1
+persistence/registry/operator.rs | pub(crate) async fn disable_enabled_admin_identity<'e>( | disable_enabled_admin_identity | 1
+persistence/registry/operator.rs | pub(crate) async fn revoke_unrevoked_admin_credential<'e>( | revoke_unrevoked_admin_credential | 1
+persistence/registry/test_support.rs | pub async fn disable_enabled_admin_identity<'e>( | disable_enabled_admin_identity | 2
+persistence/registry/test_support.rs | pub async fn revoke_unrevoked_admin_credential<'e>( | revoke_unrevoked_admin_credential | 2
 persistence/registry/test_support.rs | pub async fn create_admin_identity<'e>( | create_admin_identity | 2
 persistence/registry/test_support.rs | pub async fn create_admin_credential<'e>( | create_admin_credential | 1
 persistence/registry/test_support.rs | pub async fn create_admin_credential<'e>( | insert_admin_credential | 1
@@ -820,6 +841,24 @@ admin/egress.rs | pub async fn create_egress_entry( | create_egress_allowlist_en
 admin/egress.rs | pub async fn disable_egress_entry( | write_egress_status | 1
 admin/egress.rs | pub async fn enable_egress_entry( | write_egress_status | 1
 admin/egress.rs | use crate::persistence::registry::{ | append_audit_event | 1
+admin/operator.rs | use crate::persistence::registry::{ | append_audit_event | 1
+admin/operator.rs | async fn append_operator_event( | append_audit_event | 1
+admin/operator.rs | async fn append_operator_event( | append_operator_event | 1
+admin/operator.rs | pub async fn enroll_operator( | create_admin_identity | 1
+admin/operator.rs | pub async fn enroll_operator( | create_admin_credential | 1
+admin/operator.rs | pub async fn enroll_operator( | append_operator_event | 2
+admin/operator.rs | pub async fn add_operator_credential( | create_admin_credential | 1
+admin/operator.rs | pub async fn add_operator_credential( | append_operator_event | 1
+admin/operator.rs | pub async fn disable_operator( | disable_enabled_admin_identity | 1
+admin/operator.rs | pub async fn disable_operator( | append_operator_event | 1
+admin/operator.rs | pub async fn revoke_operator_credential( | revoke_unrevoked_admin_credential | 1
+admin/operator.rs | pub async fn revoke_operator_credential( | append_operator_event | 1
+admin/operator.rs | pub async fn create_role_binding( | create_admin_role_binding | 1
+admin/operator.rs | pub async fn create_role_binding( | append_operator_event | 1
+admin/operator.rs | pub async fn enable_role_binding( | update_admin_role_binding | 1
+admin/operator.rs | pub async fn enable_role_binding( | append_operator_event | 1
+admin/operator.rs | pub async fn disable_role_binding( | update_admin_role_binding | 1
+admin/operator.rs | pub async fn disable_role_binding( | append_operator_event | 1
 persistence/registry/instance.rs | pub(crate) async fn create_egress_allowlist_entry<'e>( | create_egress_allowlist_entry | 1
 persistence/registry/instance.rs | pub(crate) async fn update_egress_allowlist_entry<'e>( | update_egress_allowlist_entry | 1
 persistence/registry/mod.rs | pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry}; | create_egress_allowlist_entry | 1

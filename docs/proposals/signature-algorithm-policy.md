@@ -23,7 +23,9 @@ The citations into identity-registry, `service/migrations/README.md`,
 at `main` `1debeea`, after the credential-state PR and the IR-053
 amendment moved their lines; the citations into
 [operator-cli-remote](operator-cli-remote.md) follow this PR's edit of
-it.
+it. The citations into `service/src/local_transport/mod.rs` were read
+again and re-pinned at `main` `452b20c`, after the restore issue took the
+replacement key's DER (#287) and moved their lines.
 
 ## Who decided what
 
@@ -118,10 +120,10 @@ kinds take theirs from elsewhere:
    :272), whose algorithm check is `check_accepted_key` (:556-581) and
    whose refusal is `IdentityError::UnsupportedKey`, "the public key is not
    an accepted Ed25519 or P-256 key" (:237). The wire answers
-   `invalid_request` for any key refusal (`local_transport/mod.rs`:496).
+   `invalid_request` for any key refusal (`local_transport/mod.rs`:501).
    `issue_recovery_challenge` takes the DER (`ChallengeIssue`) and adds the
-   derived identity to the closed eight-member plan (:264-276); `restore`
-   enrolls the plan's identity, "never the request's" (:288-291), so the
+   derived identity to the closed eight-member plan (:271-278); `restore`
+   enrolls the plan's identity, "never the request's" (:292-294), so the
    registry's restore sees only `spki-sha256:<hex>`, never the key or its algorithm.
 2. **Checker enrollment and key rotation:** `create_resource_server_checker`
    (`service/src/admin/workload.rs`:1104-1111) and
@@ -606,7 +608,7 @@ W1, read against the mirror rule:
   mirror write is not gated: "D3's list of gated writes is closed and
   does not name a mirror write", and IR-053 applies deployment
   configuration "at restart" ([mirror proposal](mirror-revision-rule.md),
-  "Clearing a sink is not a widening", :724-745). W1 gates one mirror
+  "Clearing a sink is not a widening"). W1 gates one mirror
   write. It is a new rule for this column, not a reading of O1 to O7, so
   "O1 to O7 apply unchanged" holds for the revision and the events, not
   for whether the write happens: it needed the lead's decision (L4) and,
@@ -619,13 +621,15 @@ W1, read against the mirror rule:
   latest `instance_security_policy.change_algorithms` event, or `initial`
   while there is none. "Latest" is the highest `sequence`, which the one
   audit chain assigns without gaps or repeats (`audit_event.sequence`,
-  `NOT NULL UNIQUE`, `0002`:362, :418-421), never a timestamp, since
-  replicas' clocks differ. The start compares all three, byte for byte,
-  inside the mirror's transaction under its lock on the row
-  (`mirror.rs`:322, :345), against the row, the configuration and that
-  event (the runtime role may read `audit_event`,
-  `service/src/persistence/runtime_privileges.sql`:52; instance-scope
-  events are found through the `(tenant_id, sequence)` index, `0002`:381).
+  `NOT NULL UNIQUE`, and the chain triggers of `0002`), never a
+  timestamp, since replicas' clocks differ. The start compares all three,
+  byte for byte, inside the mirror's transaction under its lock on the
+  row (`mirror::sync_in` and its `check_widening`), against the row, the
+  configuration and that event (the runtime role may read `audit_event`,
+  `service/src/persistence/runtime_privileges.sql`; instance-scope
+  events are found through the partial index
+  `audit_event_instance_action_object_id_sequence_idx` on
+  `(action, object_id, sequence DESC) WHERE tenant_id IS NULL`, `0002`).
   A refused start's error and its log line print the acknowledgement
   that would pass, `<event>;<from>;<to>`, since no served API reads audit
   events and the deployment has no other way to learn the event ID. The row text
@@ -634,7 +638,8 @@ W1, read against the mirror rule:
   replica narrows it back, and every wider replica still carrying the
   value widens it again at its next start, undoing, say, a narrowing
   made in incident response). The row's revision cannot count changes:
-  a mirror write keeps it (O1; `0002`:230-234). An event ID is never
+  a mirror write keeps it (O1; `skyoauth_check_policy_revision()` in
+  `0002`). An event ID is never
   reused, and each committed change appends a new one, so an
   acknowledgement can pass exactly one start, and `initial` can match
   only before the first change. The deployment should still remove the
@@ -774,8 +779,8 @@ policy never relaxes a ruling.
 | --- | --- | --- |
 | Identity writes (checker create, rotation and re-enable; future operator writes) | a new `AdminWriteError` variant, `AlgorithmRefused`; `canonical_public_identity` stays as it is, the policy is a separate step on the derived algorithm | 400 `invalid_request`, mapped in `from_admin_write` beside `InvalidDestination` and `PublicKey` (`admin_http/error.rs`:299, :312); no new code (below) |
 | An mTLS peer's connection, operator credential or checker (`blocked` only, S6; slice 4: deferred (blocked state not adopted)) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's or checker's ID | none for the handshake; 403 `forbidden` per request (pick) |
-| Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:496), plus a WARN naming the reason | unchanged v1 wire |
-| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:502, :517-518) |
+| Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:501), plus a WARN naming the reason | unchanged v1 wire |
+| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:507, :522-523) |
 | Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; for an RSA key whose `alg` stays allowed but whose size key (`rsa2048` or `rsa`, section 2) is refused, a new variant checked after the parse, `JwkError::RsaSizeRefused` (pick); inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
 | Keyset create or enable plan, at its approval | the same, inside `ApprovalError::Keyset` | 409 `not_approvable`, as `from_approval` maps `Upload` today (`admin_http/error.rs`:392-397, :419-424) |
 | Trust source create, or update that adds a name, direct | a new variant, `SourceWriteError::AlgorithmName { member, reason }`, `reason` `Unknown` (slice 0) or `Refused` (slice 2); like `InvalidDestination`, it names the member, never the value | 400 `invalid_request` for both reasons, as `InvalidDestination` (`from_source_write`, :343-355, :346) |
@@ -825,7 +830,7 @@ The registry's restore enrolls the replacement from the plan's identity
 hash alone (`recovery.rs`:2288-2296; section 1, item 1), and the plan is
 closed at eight members, covered by the request digest and by the signed
 message `M` (`recovery.rs`:66-72, :141-146; `local_transport/mod.rs`
-:271-276), so the algorithm cannot be added to the plan without changing
+:276-278), so the algorithm cannot be added to the plan without changing
 what the recovery key signs and the pinned fixtures. Proposed (pick), all
 in slice 1, since the restored credential's `key_algorithm` needs it
 even with every key `allowed`:
@@ -859,7 +864,7 @@ even with every key `allowed`:
   (`service/migrations/README.md`:30-37); after the first tag a migration
   that adds the column leaves it `NULL` on challenges issued before it,
   and those are refused, whatever the policy. The challenge TTL is at
-  most 15 minutes (`local_transport/mod.rs`:276-277), so the cost is one
+  most 15 minutes (`local_transport/mod.rs`:278-280), so the cost is one
   re-issue.
 - The new recovery key in the same plan is exempt (section 2).
 
@@ -1170,9 +1175,14 @@ Each slice changes these with its code (section 7; not edited here):
 - Which tests pin the policy row's columns or the trigger's arguments:
   found by searching for the column names, not read in full.
 - The cost of reading the latest `change_algorithms` event inside the
-  mirror's transaction: the `(tenant_id, sequence)` index (`0002`:381)
-  and the runtime role's `SELECT` on `audit_event`
-  (`runtime_privileges.sql`:52) were read, the query plan was not.
+  mirror's transaction: when this proposal was written, the
+  `(tenant_id, sequence)` index of `0002` and the runtime role's
+  `SELECT` on `audit_event` (`runtime_privileges.sql`) were read, the
+  query plan was not. Since the startup hardening (#295), `0002` has a
+  partial index for this lookup,
+  `audit_event_instance_action_object_id_sequence_idx`, and the test
+  `the_latest_change_algorithms_lookup_reads_the_instance_event_index`
+  (`service/tests/policy_mirror.rs`) pins the plan.
 - Which TLS alert the S6 acceptor would send, and which key agreement
   groups the `ring` default offers: not built, not checked.
 - The sizes in section 7: estimates from the size of comparable modules.

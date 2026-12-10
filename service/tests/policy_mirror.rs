@@ -172,8 +172,9 @@ async fn seeded() -> (TestDb, PgPool, PgPool) {
     (db, pool, runtime)
 }
 
-/// [`mirror::sync`] as the server calls it, at `at(micros)`, with event IDs
-/// of `seed`.
+/// [`mirror::sync`], the test-only mirror of the default signature algorithm
+/// policy (the server calls `sync_with_algorithms` with its configured one),
+/// at `at(micros)`, with event IDs of `seed`.
 async fn sync(runtime: &PgPool, deployment: &Deployment, seed: u64, micros: u64) -> MirrorOutcome {
     mirror::sync(
         runtime,
@@ -1671,6 +1672,93 @@ async fn a_matching_acknowledgement_with_a_narrowing_is_ignored() {
         "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=refused,rsa2048=allowed"
     );
     assert_eq!(algorithm_events(&pool).await.len(), 2);
+    db.drop([pool, runtime]).await;
+}
+
+/// W1's lookup of the instance's latest `change_algorithms` event, which
+/// runs under the policy row's lock and the start's bound, reads the
+/// `0002` partial index `audit_event_instance_action_object_id_sequence_idx`
+/// rather than the instance's history: over 5,000 more instance events
+/// (other actions, and `change_algorithms` events of another object), its
+/// plan is a scan of that index with no sort, it finds the latest event of
+/// this instance, and the acknowledgement naming that event applies the
+/// widening.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_latest_change_algorithms_lookup_reads_the_instance_event_index() {
+    let (db, pool, runtime) = seeded().await;
+    sync_algorithms(&runtime, "p256=refused", None, 1, 5)
+        .await
+        .unwrap();
+    // Chained as the triggers require; the hashes are not the service's,
+    // which no step here verifies.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DO $seed$
+         DECLARE
+             head audit_chain_head;
+         BEGIN
+             FOR i IN 1..5000 LOOP
+                 SELECT * INTO head FROM audit_chain_head FOR UPDATE;
+                 INSERT INTO audit_event (id, tenant_id, sequence, prev_hash, timestamp, actor,
+                     action, object_id, previous_revision, new_revision, outcome)
+                 VALUES ('bulk_evt_' || i, NULL, head.sequence + 1, head.head_hash,
+                     timestamptz '2026-12-01 00:00:00+00', 'system',
+                     CASE WHEN i % 1000 IN (0, 500)
+                         THEN 'instance_security_policy.change_algorithms'
+                         ELSE 'instance_security_policy.mirror' END,
+                     CASE WHEN i % 1000 = 0 THEN 'another-instance' ELSE '{INSTANCE_ID}' END,
+                     1, 1, 'success');
+                 UPDATE audit_chain_head
+                     SET sequence = head.sequence + 1,
+                         head_hash = sha256(convert_to('bulk_evt_' || i, 'UTF8'));
+             END LOOP;
+         END
+         $seed$;
+         ANALYZE audit_event;"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The last change_algorithms event of this instance; one of another
+    // instance follows it.
+    let latest = "bulk_evt_4500";
+
+    let mut transaction = runtime.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "EXPLAIN {}",
+        registry::test_support::LATEST_CHANGE_ALGORITHMS
+    )))
+    .bind(mirror::CHANGE_ALGORITHMS)
+    .bind(INSTANCE_ID)
+    .fetch_all(&mut *transaction)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(
+        plan.contains("Index Scan using audit_event_instance_action_object_id_sequence_idx"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Sort"), "{plan}");
+    let found: String = sqlx::query_scalar(registry::test_support::LATEST_CHANGE_ALGORITHMS)
+        .bind(mirror::CHANGE_ALGORITHMS)
+        .bind(INSTANCE_ID)
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(found, latest);
+    transaction.rollback().await.unwrap();
+
+    let expected = format!("{latest};{NO_P256};{DEFAULT_CANONICAL}");
+    let result = sync_algorithms(&runtime, "", None, 2, 6).await;
+    assert_eq!(not_acknowledged(result).1, expected);
+    let widened = sync_algorithms(&runtime, "", Some(&expected), 3, 7)
+        .await
+        .unwrap();
+    assert_eq!(widened.acknowledgement, Acknowledgement::Applied);
     db.drop([pool, runtime]).await;
 }
 
