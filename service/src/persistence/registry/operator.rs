@@ -30,13 +30,18 @@
 //! The writers that add operator access, [`create_admin_identity`],
 //! [`create_admin_credential`], [`insert_admin_credential`],
 //! [`create_admin_role_binding`] and [`update_admin_role_binding`],
-//! authorize no one and write no audit event, so they are visible only
-//! within the registry (`pub(super)`; second-approver proposal, PR 10): the
-//! creates are called by [`bootstrap_instance`](super::bootstrap_instance)
-//! and [`restore_operator`](super::restore_operator), which audit the
-//! enrollment, and the update by nothing in the crate (without the
-//! `test-support` feature it is dead code, which its `expect(dead_code)`
-//! states). Tests reach them through the registry's `test_support` module.
+//! authorize no one and write no audit event, so they are not public
+//! (second-approver proposal, PR 10): the creates are called by
+//! [`bootstrap_instance`](super::bootstrap_instance) and
+//! [`restore_operator`](super::restore_operator), which audit the
+//! enrollment, and, with the update, by the audited, authorized operator
+//! writes of [`crate::admin::operator`] (S5b), so they are crate-private
+//! (`pub(crate)`); [`insert_admin_credential`], which stores an identity
+//! string as given, stays visible only within the registry (`pub(super)`).
+//! The two status writes of that module, [`disable_enabled_admin_identity`]
+//! and [`revoke_unrevoked_admin_credential`], are crate-private too: they
+//! write no event. Tests reach them through the registry's `test_support`
+//! module.
 //!
 //! # The credential's identity and trust anchor
 //!
@@ -86,7 +91,10 @@
 //! `issue_recovery_challenge` enrolls no one
 //! (`docs/proposals/recovery-verified-response.md`).
 //! [`disable_admin_identity`] and [`revoke_admin_credential`] only narrow
-//! and stay public.
+//! and stay public for now: tests under `tests/security` call them at this
+//! path (they are also reachable as `test_support::disable_admin_identity`
+//! and `test_support::revoke_admin_credential`, so those tests can move
+//! before the two become crate-private; the lead, 2026-12-04, R8).
 //!
 //! A second row with the same ID, or a credential whose `public_identity`
 //! is already registered, is [`RegistryError::AlreadyExists`] naming only
@@ -118,6 +126,17 @@
 //! [`revoke_admin_credential`] of a credential already revoked keeps the
 //! first `revoked_at` and returns the row unchanged (inferred: a repeated
 //! revocation is not an error, and the first time is the fact).
+//!
+//! The audited writes of [`crate::admin::operator`] use status
+//! compare-and-sets instead (the lead, 2026-12-04; identity-registry
+//! OQ-IR-16): [`disable_enabled_admin_identity`] disables only an
+//! `enabled` identity, and [`revoke_unrevoked_admin_credential`] revokes
+//! only a credential whose `revoked_at` is unset (one created `disabled`
+//! included). The status stands in for the revision the two tables do not
+//! have: each moves one way only, so a write that finds the row already
+//! past it, a replay say, changes nothing and is
+//! [`RegistryError::StaleRevision`], as a replayed revision write is; a
+//! missing row is [`RegistryError::NotFound`]. No column is added.
 //!
 //! Only credential revocation is one-way in the database. The registry has
 //! no setter that enables or otherwise updates an identity or a credential,
@@ -203,7 +222,32 @@
 //! disabled tenant is still found. ADR-014 item 11 lists what a disabled
 //! tenant denies (issuance, live checks, admission and refresh) and does
 //! not name operator writes; T14 must check the tenant's status where a
-//! write needs it.
+//! write needs it. The audited role binding writes of
+//! [`crate::admin::operator`] do: a tenant-scoped binding is not created or
+//! enabled in a disabled tenant (the lead, 2026-12-04), while the lookup
+//! stays as it is.
+//!
+//! # Active instance `security_admin`
+//!
+//! [`lock_active_security_admin`] answers whether any operator can still
+//! pass an instance `security_admin` request of [`authorize_operator`]: an
+//! enabled identity with an enabled, unrevoked credential and an enabled
+//! `security_admin` binding with no tenant. The narrowing writes of
+//! [`crate::admin::operator`] ask it after their write, in their savepoint,
+//! and refuse a write that leaves none (the user, 2026-12-04). On a hit it
+//! locks that operator's identity, credential and binding `FOR SHARE`, in
+//! the `0005` order, and repeats the check on the three, as the locked
+//! lookup does; a change in between makes it look again (it waited for that
+//! change's commit, so under `READ COMMITTED` the next look sees it). The
+//! locks hold until the caller's transaction ends, so a concurrent write
+//! that would narrow that operator waits for it, and then, looking again,
+//! sees this write. It looks at the credential it is given first: the
+//! requester's, whose rows the caller's locked lookup already holds, so a
+//! write that does not narrow its own requester takes no new lock. A write
+//! that narrows its requester locks another operator's rows after its own
+//! write, outside the `0005` order: against a concurrent write doing the
+//! same the other way round, PostgreSQL fails one with `40P01`
+//! ([`RegistryError::Retry`]), and its retry sees the other's commit.
 //!
 //! [`authorize_operator`] takes no row locks: its answer is a point in
 //! time. Under `READ COMMITTED` a revocation, a disable or a binding change
@@ -741,6 +785,64 @@ const LOCK_IDENTITY: &str = "SELECT FROM admin_identity WHERE id = $1 FOR SHARE"
 const LOCK_CREDENTIAL: &str = "SELECT FROM admin_credential WHERE id = $1 FOR SHARE";
 const LOCK_BINDING: &str = "SELECT FROM admin_role_binding WHERE id = $1 FOR SHARE";
 
+/// The predicates of an active instance `security_admin`: those of
+/// [`AUTHORIZE_OPERATOR`] for the role `security_admin` with no tenant,
+/// whatever the credential's key.
+macro_rules! active_security_admin {
+    () => {
+        "FROM admin_credential c \
+         JOIN admin_identity i ON i.id = c.admin_id \
+         JOIN admin_role_binding b ON b.admin_id = i.id \
+         WHERE c.status = 'enabled' \
+           AND c.revoked_at IS NULL \
+           AND i.status = 'enabled' \
+           AND b.status = 'enabled' \
+           AND b.role = 'security_admin' \
+           AND b.tenant_id IS NULL"
+    };
+}
+
+/// [`lock_active_security_admin`]'s look: one active instance
+/// `security_admin`, the credential `$1` first, then by ID byte-wise.
+const FIND_ACTIVE_SECURITY_ADMIN: &str = concat!(
+    "SELECT i.id AS admin_id, c.id AS credential_id, b.id AS binding_id, b.role ",
+    active_security_admin!(),
+    " ORDER BY c.id = $1 DESC, i.id COLLATE \"C\", c.id COLLATE \"C\", b.id COLLATE \"C\" LIMIT 1"
+);
+
+/// [`lock_active_security_admin`]'s repeat on the three rows it locked:
+/// `$1` the identity, `$2` the credential, `$3` the binding.
+const IS_ACTIVE_SECURITY_ADMIN: &str = concat!(
+    "SELECT EXISTS (SELECT ",
+    active_security_admin!(),
+    " AND i.id = $1 AND c.id = $2 AND b.id = $3)"
+);
+
+/// [`disable_enabled_admin_identity`]: a status compare-and-set, `$1` the
+/// ID, returning the row or `NULL`s and `found`, as [`compare_and_set!`]
+/// does.
+///
+/// [`compare_and_set!`]: super::compare_and_set
+const DISABLE_ENABLED_IDENTITY: &str = concat!(
+    "WITH updated AS (UPDATE admin_identity SET status = 'disabled' \
+     WHERE id = $1 AND status = 'enabled' RETURNING ",
+    identity_columns!(),
+    ") SELECT updated.*, EXISTS (SELECT FROM admin_identity WHERE id = $1) AS found \
+     FROM (SELECT) AS one LEFT JOIN updated ON true"
+);
+
+/// [`revoke_unrevoked_admin_credential`]: a compare-and-set on `revoked_at`
+/// being unset, `$1` the ID and `$2` the time, returning the row or `NULL`s
+/// and `found`.
+const REVOKE_UNREVOKED_CREDENTIAL: &str = concat!(
+    "WITH updated AS (UPDATE admin_credential SET status = 'disabled', \
+     revoked_at = timestamptz 'epoch' + $2::interval \
+     WHERE id = $1 AND revoked_at IS NULL RETURNING ",
+    credential_columns!(),
+    ") SELECT updated.*, EXISTS (SELECT FROM admin_credential WHERE id = $1) AS found \
+     FROM (SELECT) AS one LEFT JOIN updated ON true"
+);
+
 /// The start of the four writes that can add operator access (see the
 /// module documentation, "Writes and a restoration"): the `recovery_state`
 /// row `FOR SHARE`, no row before bootstrap.
@@ -787,7 +889,7 @@ fn reserved(id: &str) -> Result<(), RegistryError> {
 /// [`RegistryError::Other`], both before any statement runs. Locks the
 /// `recovery_state` row `FOR SHARE` before it inserts (see the module
 /// documentation, "Writes and a restoration").
-pub(super) async fn create_admin_identity<'e>(
+pub(crate) async fn create_admin_identity<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminIdentity,
 ) -> Result<AdminIdentity, RegistryError> {
@@ -854,6 +956,22 @@ pub async fn disable_admin_identity<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Disables the operator identity `id` only if it is `enabled`: the status
+/// compare-and-set of the audited identity disable (see the module
+/// documentation, "One-way state"). An identity already disabled is
+/// [`RegistryError::StaleRevision`] and a missing one
+/// [`RegistryError::NotFound`], both changing nothing.
+pub(crate) async fn disable_enabled_admin_identity<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+) -> Result<AdminIdentity, RegistryError> {
+    let row = sqlx::query(DISABLE_ENABLED_IDENTITY)
+        .bind(id)
+        .fetch_one(executor)
+        .await?;
+    updated(&row)
+}
+
 /// Registers a credential of an existing operator, unrevoked, for the key
 /// whose DER `SubjectPublicKeyInfo` is `new.public_key_der`: derives its
 /// `public_identity` with [`canonical_public_identity`] and checks
@@ -861,7 +979,7 @@ pub async fn disable_admin_identity<'e>(
 /// statement (a refusal is [`RegistryError::Other`] wrapping an encode
 /// error; see the module documentation, "The credential's identity and
 /// trust anchor"), then inserts as [`insert_admin_credential`] does.
-pub(super) async fn create_admin_credential<'e>(
+pub(crate) async fn create_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminCredentialKey,
 ) -> Result<AdminCredential, RegistryError> {
@@ -967,6 +1085,27 @@ pub async fn revoke_admin_credential<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// Revokes the credential `id` at `now` only if it is unrevoked: sets
+/// `revoked_at` and `status = 'disabled'` in one statement, the
+/// compare-and-set of the audited revocation (see the module documentation,
+/// "One-way state"). A credential already revoked is
+/// [`RegistryError::StaleRevision`] and keeps its first `revoked_at`; a
+/// missing one is [`RegistryError::NotFound`]. A `now` outside the `0007`
+/// range is [`RegistryError::Other`] before any statement runs.
+pub(crate) async fn revoke_unrevoked_admin_credential<'e>(
+    executor: impl PgExecutor<'e>,
+    id: &str,
+    now: SystemTime,
+) -> Result<AdminCredential, RegistryError> {
+    let now = since_epoch(now)?;
+    let row = sqlx::query(REVOKE_UNREVOKED_CREDENTIAL)
+        .bind(id)
+        .bind(now)
+        .fetch_one(executor)
+        .await?;
+    updated(&row)
+}
+
 /// Creates a role binding at revision 1. `tenant_id` must be `None` for
 /// `security_admin` and set for the three tenant roles
 /// (`admin_role_binding_scope_check`); a second binding of the same
@@ -975,7 +1114,7 @@ pub async fn revoke_admin_credential<'e>(
 /// `admin_role_binding_admin_id_role_tenant_id_key`. Locks the
 /// `recovery_state` row `FOR SHARE` before it inserts (see the module
 /// documentation, "Writes and a restoration").
-pub(super) async fn create_admin_role_binding<'e>(
+pub(crate) async fn create_admin_role_binding<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminRoleBinding,
 ) -> Result<AdminRoleBinding, RegistryError> {
@@ -1029,14 +1168,11 @@ pub async fn list_admin_role_bindings<'e>(
 /// Replaces the status of the role binding `id` at `expected_revision` and
 /// advances its revision by one. Its operator, role and tenant keep their
 /// values. Re-enabling a disabled binding is a plain status change here;
-/// whether it needs an approval belongs to the service layer. Locks the
-/// `recovery_state` row `FOR SHARE` after the binding row, when it updates
-/// one (see the module documentation, "Writes and a restoration").
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "ungated: tests only, through test_support")
-)]
-pub(super) async fn update_admin_role_binding<'e>(
+/// whether it needs an approval belongs to the service layer
+/// ([`crate::admin::operator`] gates it). Locks the `recovery_state` row
+/// `FOR SHARE` after the binding row, when it updates one (see the module
+/// documentation, "Writes and a restoration").
+pub(crate) async fn update_admin_role_binding<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,
     expected_revision: i64,
@@ -1145,6 +1281,50 @@ pub async fn authorize_operator_locked(
     }
     let second = authorize_operator(&mut **transaction, request).await?;
     Ok(second.filter(|second| *second == first))
+}
+
+/// Whether an active instance `security_admin` is left: an enabled identity
+/// with an enabled, unrevoked credential and an enabled `security_admin`
+/// binding with no tenant, as [`authorize_operator`] would find for an
+/// instance `security_admin` request on that credential. On a hit, locks
+/// that identity, credential and binding `FOR SHARE` by ID, in that order,
+/// and checks them again; if they changed meanwhile, looks again, with what
+/// that change committed (see the module documentation, "Active instance
+/// `security_admin`"). The credential `preferred_credential_id` (the
+/// requester's) is looked at first. `false` when none is left; the locks of
+/// a hit hold until the transaction ends.
+pub(crate) async fn lock_active_security_admin(
+    transaction: &mut Transaction<'_, Postgres>,
+    preferred_credential_id: &str,
+) -> Result<bool, RegistryError> {
+    loop {
+        let found: Option<AuthorizedOperator> = sqlx::query_as(FIND_ACTIVE_SECURITY_ADMIN)
+            .bind(preferred_credential_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        let Some(found) = found else {
+            return Ok(false);
+        };
+        for (lock, id) in [
+            (LOCK_IDENTITY, &found.admin_id),
+            (LOCK_CREDENTIAL, &found.credential_id),
+            (LOCK_BINDING, &found.binding_id),
+        ] {
+            sqlx::query(lock)
+                .bind(id)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        let active: bool = sqlx::query_scalar(IS_ACTIVE_SECURITY_ADMIN)
+            .bind(&found.admin_id)
+            .bind(&found.credential_id)
+            .bind(&found.binding_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+        if active {
+            return Ok(true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1359,6 +1539,71 @@ mod tests {
         ] {
             assert!(!AUTHORIZE_OPERATOR.contains(absent), "{absent}");
         }
+    }
+
+    /// An active instance `security_admin` is what the authorization
+    /// statement accepts for the role `security_admin` and the instance
+    /// scope, whatever the key: the same joins and predicates, with only the
+    /// key dropped and the role and scope fixed.
+    #[test]
+    fn the_active_security_admin_is_what_the_lookup_accepts() {
+        let words = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expected = AUTHORIZE_OPERATOR
+            .replace("WHERE c.public_identity = $1 AND", "WHERE")
+            .replace("b.role = $2", "b.role = 'security_admin'")
+            .replace(
+                "(($3::text IS NULL AND b.tenant_id IS NULL) OR b.tenant_id = $3::text)",
+                "b.tenant_id IS NULL",
+            );
+        let select = "SELECT i.id AS admin_id, c.id AS credential_id, b.id AS binding_id, b.role ";
+        let active = format!("{select}{}", active_security_admin!());
+        assert_eq!(words(&active), words(&expected));
+        assert_eq!(
+            words(FIND_ACTIVE_SECURITY_ADMIN),
+            words(&format!(
+                "{active} ORDER BY c.id = $1 DESC, i.id COLLATE \"C\", c.id COLLATE \"C\", \
+                 b.id COLLATE \"C\" LIMIT 1"
+            ))
+        );
+        assert_eq!(
+            words(IS_ACTIVE_SECURITY_ADMIN),
+            words(&format!(
+                "SELECT EXISTS (SELECT {} AND i.id = $1 AND c.id = $2 AND b.id = $3)",
+                active_security_admin!()
+            ))
+        );
+    }
+
+    /// The status compare-and-sets change a row only from its one earlier
+    /// state, by ID, and take the time from the caller.
+    #[test]
+    fn the_status_compare_and_sets_match_only_the_earlier_state() {
+        for (sql, table, predicate) in [
+            (
+                DISABLE_ENABLED_IDENTITY,
+                "admin_identity",
+                "WHERE id = $1 AND status = 'enabled' RETURNING",
+            ),
+            (
+                REVOKE_UNREVOKED_CREDENTIAL,
+                "admin_credential",
+                "WHERE id = $1 AND revoked_at IS NULL RETURNING",
+            ),
+        ] {
+            assert!(sql.starts_with(&format!("WITH updated AS (UPDATE {table} SET ")));
+            assert_eq!(sql.matches(predicate).count(), 1, "{sql}");
+            assert!(sql.contains(&format!(
+                "EXISTS (SELECT FROM {table} WHERE id = $1) AS found"
+            )));
+            for absent in [";", "now()", "current_timestamp"] {
+                assert!(!sql.contains(absent), "{absent}: {sql}");
+            }
+        }
+        assert!(
+            REVOKE_UNREVOKED_CREDENTIAL.contains(
+                "SET status = 'disabled', revoked_at = timestamptz 'epoch' + $2::interval"
+            )
+        );
     }
 
     /// The credential lookup has the credential and identity predicates of

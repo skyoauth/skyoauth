@@ -101,8 +101,11 @@ A1 is ruled. The rest of Part A specifies it.
 - `operation_id`: as `preview` and `restore` take it; a NUL is
   `invalid_request` (`ops.rs:129-136`).
 - `credential_spki`: lowercase hex of a DER `SubjectPublicKeyInfo`, from
-  which the transport derives the public identity as bootstrap and issue
-  do (`ops.rs:95-100`); never an identity string. The identity is per
+  which the transport derives the public identity with
+  `canonical_public_identity` (`ops.rs:95-100`); never an identity string.
+  (At `662deca` bootstrap and issue derived it there too; both now pass
+  the DER to the registry, which derives it with the same function, #276
+  and #287.) The identity is per
   encoding (tasks §13 "Canonical public identity"), so the client sends the
   same DER bytes it enrolled.
 - `revoked_after`: the last revoked credential ID the client already holds.

@@ -7,9 +7,11 @@
 //! provisioning objects of M1a ([`workload`]): tenants, workload and service
 //! principals, service identities with their audiences, service grants,
 //! resource servers, audience tenant assignments, checkers with their tenant
-//! sets, and resource actions; and for the instance-global
-//! egress allowlist ([`egress`]; see "Egress allowlist"). Each write, in the
-//! caller's transaction:
+//! sets, and resource actions; for the instance-global
+//! egress allowlist ([`egress`]; see "Egress allowlist"); and for operators,
+//! their credentials and their role bindings ([`operator`], S5b, whose own
+//! docs give its gate, its last-admin refusal and its events). Each write,
+//! in the caller's transaction:
 //!
 //! 1. runs only under `READ COMMITTED`
 //!    ([`AdminWriteError::UnsupportedIsolation`] otherwise), as the trust
@@ -73,7 +75,12 @@
 //!   action create, update or disable (`/actions`; IR-100); an egress
 //!   allowlist entry create, enable or disable (`/admin/v1/egress-allowlist`;
 //!   IR-152: owned by instance `security_admin`, tenant operators only choose
-//!   from it, so a tenant `trust_admin` is refused like any other role).
+//!   from it, so a tenant `trust_admin` is refused like any other role);
+//!   every operator write of [`operator`]: an enrollment, a credential
+//!   rotation or revocation, an identity disable, and a role binding
+//!   create, enable or disable, a tenant role's included
+//!   (`/admin/v1/operators`, `/admin/v1/operator-roles`; identity-registry
+//!   section 1: the operator tables are instance authority).
 //! - **`trust_admin` of the principal's tenant**: a workload principal
 //!   create, and a workload or service principal update or disable
 //!   (public-api section 7.1, `/admin/v1/tenants/{tenant}/principals`;
@@ -147,9 +154,13 @@
 //! | [`workload::update_service_grant`] | the grant's | only disable-only |
 //! | [`workload::disable_service_grant`] | the grant's | allowed |
 //! | [`workload::delete_service_grant`] | the grant's | refused: a delete is not disable-only |
+//! | [`operator::create_role_binding`] of a tenant role or a tenant `auditor` | the binding's | refused (the lead, 2026-12-04, R5) |
+//! | [`operator::enable_role_binding`] of a tenant binding | the binding's | refused (R5) |
+//! | [`operator::disable_role_binding`] of a tenant binding | the binding's | allowed: it checks no tenant |
 //!
 //! The resource server, checker (create, update, disable), action and
-//! egress entry writes are in no tenant and do not check one. The tenant
+//! egress entry writes, and the operator writes but those two, are in no
+//! tenant and do not check one. The tenant
 //! itself is enabled again only by a status-only update, which stays
 //! allowed. The check comes after the authorization, so it tells nothing
 //! to an operator the write refuses: a principal write's `trust_admin` holds
@@ -245,6 +256,19 @@
 //! | [`workload::update_service_grant`] | `service_grant.enable` or `service_grant.disable` when status-only, else `service_grant.update` | the grant's |
 //! | [`workload::disable_service_grant`] | `service_grant.disable`, also when already disabled | the grant's |
 //! | [`workload::delete_service_grant`] | `service_grant.delete` | the grant's |
+//! | [`operator::enroll_operator`] | `admin_identity.create`, then `admin_credential.create` | none |
+//! | [`operator::add_operator_credential`] | `admin_credential.create` | none |
+//! | [`operator::disable_operator`] | `admin_identity.disable` | none |
+//! | [`operator::revoke_operator_credential`] | `admin_credential.disable` | none |
+//! | [`operator::create_role_binding`] | `admin_role_binding.create` | none, a tenant binding's too |
+//! | [`operator::enable_role_binding`] | `admin_role_binding.enable`, also when already enabled | none |
+//! | [`operator::disable_role_binding`] | `admin_role_binding.disable`, also when already disabled | none |
+//!
+//! An operator identity or credential has no revision (OQ-IR-16), so the
+//! events of [`operator`]'s identity and credential writes carry none, and
+//! a repeated identity disable or credential revocation is refused
+//! ([`RegistryError::StaleRevision`]) rather than recorded again (see
+//! [`operator`], "Identities and credentials").
 //!
 //! # Egress allowlist
 //!
@@ -386,6 +410,7 @@
 //! operator rows and the stored row and before the tenant row; a grant
 //! delete locks the grant `FOR UPDATE` at the expected revision and then
 //! deletes its binding and audience rows and the grant, in one statement.
+//! An operator write's order is in [`operator`], "Order and locks".
 //!
 //! # Errors and rollback
 //!
@@ -510,6 +535,11 @@
 //!   derived for it. A service principal is disabled through
 //!   [`workload::disable_principal`], its identity through
 //!   [`workload::disable_service_identity`]; neither cascades.
+//! - An operator identity without a credential: the user's gate ruling
+//!   (2026-12-04) names it, but an enrollment ([`operator::enroll_operator`])
+//!   creates the identity and its first credential together (R3), so no
+//!   write creates one alone. Not done either: the routes of the operator
+//!   writes (S5d) and their pending operations (S5c).
 //! - The scope, profile and constraint vocabulary of a resource server, an
 //!   assignment or an action, and the T14.4 range rules of an action
 //!   (IR-101); leaving a disabled assignment's tenant out of a checker's
@@ -534,8 +564,10 @@
 //! [`RegistryError::AlreadyExists`]: crate::persistence::registry::RegistryError::AlreadyExists
 //! [`RegistryError::NotFound`]: crate::persistence::registry::RegistryError::NotFound
 //! [`RegistryError::Retry`]: crate::persistence::registry::RegistryError::Retry
+//! [`RegistryError::StaleRevision`]: crate::persistence::registry::RegistryError::StaleRevision
 
 pub mod egress;
+pub mod operator;
 pub mod workload;
 
 use std::{fmt, time::SystemTime};
@@ -550,6 +582,11 @@ use crate::trust::write::{GatedWriteError, Mode, WriteError, lock_policy_shared,
 pub use egress::{
     EgressEntryCreate, MAX_DESTINATION_BYTES, create_egress_entry, disable_egress_entry,
     enable_egress_entry, is_valid_destination,
+};
+pub use operator::{
+    Enrolled, OperatorKey, RoleBindingCreate, add_operator_credential, create_role_binding,
+    disable_operator, disable_role_binding, enable_role_binding, enroll_operator,
+    revoke_operator_credential,
 };
 pub use workload::{
     ActionCreate, AssignmentCreate, CheckerChanges, CheckerCreate, GrantCreate, PrincipalCreate,
@@ -629,12 +666,27 @@ pub enum AdminWriteError {
     /// (see the module docs, "Disabled tenants"; lead decision,
     /// 2026-11-24). Checked after the authorization.
     TenantDisabled,
-    /// A checker create or key rotation gave bytes that are not one
-    /// well-formed DER `SubjectPublicKeyInfo` of a valid Ed25519 or P-256
-    /// key in its one accepted form, so no canonical public identity
+    /// A checker create or key rotation, or an operator enrollment or
+    /// credential rotation, gave bytes that are not one well-formed DER
+    /// `SubjectPublicKeyInfo` of a valid Ed25519 or P-256 key in its one
+    /// accepted form, so no canonical public identity
     /// ([`crate::identity::canonical_public_identity`]); checked after the
-    /// authorization and before any ID is generated.
+    /// authorization (and an operator write's gate) and before any ID is
+    /// generated.
     PublicKey(IdentityError),
+    /// An operator enrollment or credential rotation gave a
+    /// `trust_anchor_ref` that fails
+    /// [`crate::persistence::registry::is_valid_trust_anchor_ref`] (its
+    /// format only; it is resolved nowhere). Checked after the key, before
+    /// any ID is generated. The text never quotes the reference.
+    InvalidTrustAnchorRef,
+    /// A narrowing operator write (an identity disable, a credential
+    /// revocation, a role binding disable) would leave no active instance
+    /// `security_admin` (see [`operator`], "The last instance
+    /// `security_admin`"; the user, 2026-12-04): refused, writing nothing.
+    /// Not retryable as is; another write must first make some other
+    /// operator an active instance `security_admin`.
+    LastSecurityAdmin,
     /// An egress entry create gave an `exact_destination` that is not an
     /// exact `https` URL in canonical form within the writer's bounds
     /// ([`egress::is_valid_destination`]; see the module docs, "Egress
@@ -687,7 +739,13 @@ impl fmt::Display for AdminWriteError {
                 f.write_str("this write is refused while its tenant is disabled")
             }
             Self::PublicKey(_) => {
-                f.write_str("the checker's public key is not an accepted DER SubjectPublicKeyInfo")
+                f.write_str("the public key is not an accepted DER SubjectPublicKeyInfo")
+            }
+            Self::InvalidTrustAnchorRef => {
+                f.write_str("the trust anchor reference is not in the accepted format")
+            }
+            Self::LastSecurityAdmin => {
+                f.write_str("the operator write would leave no active instance security_admin")
             }
             Self::InvalidDestination => {
                 f.write_str("the egress destination is not an exact https URL in canonical form")
@@ -715,7 +773,17 @@ impl std::error::Error for AdminWriteError {
             Self::Id(err) => Some(err),
             Self::PublicKey(err) => Some(err),
             Self::Registry(err) => Some(err),
-            _ => None,
+            Self::Unauthorized
+            | Self::UnsupportedIsolation
+            | Self::PrincipalKindNotAllowed
+            | Self::TenantDisabled
+            | Self::InvalidTrustAnchorRef
+            | Self::LastSecurityAdmin
+            | Self::InvalidDestination
+            | Self::InvalidStoredDestination
+            | Self::WideningNotAcknowledged
+            | Self::PolicyUnavailable
+            | Self::SecondApproverRequired => None,
         }
     }
 }
@@ -837,6 +905,16 @@ mod tests {
                 "the operator write is widening and needs a second approver, which this \
                  write cannot request yet",
             ),
+            (
+                AdminWriteError::InvalidTrustAnchorRef,
+                "InvalidTrustAnchorRef",
+                "the trust anchor reference is not in the accepted format",
+            ),
+            (
+                AdminWriteError::LastSecurityAdmin,
+                "LastSecurityAdmin",
+                "the operator write would leave no active instance security_admin",
+            ),
         ];
         for (err, debug, display) in cases {
             assert_eq!(format!("{err:?}"), debug);
@@ -863,7 +941,7 @@ mod tests {
             assert_eq!(format!("{err:?}"), debug);
             assert_eq!(
                 err.to_string(),
-                "the checker's public key is not an accepted DER SubjectPublicKeyInfo"
+                "the public key is not an accepted DER SubjectPublicKeyInfo"
             );
             let source = std::error::Error::source(&err).map(ToString::to_string);
             assert_eq!(source, Some(key.to_string()));

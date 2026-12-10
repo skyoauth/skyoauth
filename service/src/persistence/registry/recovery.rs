@@ -359,10 +359,12 @@
 //!   canonical form), without the five replacement strings, without a
 //!   `new_recovery_public_key` of 64 lowercase hexadecimal digits, or with
 //!   a member other than the eight; a reserved `admin_id`
-//!   ([`RegistryError::ReservedActorId`]); a replacement key that
+//!   ([`RegistryError::ReservedActorId`]); a plan that has a
+//!   `public_identity` already, and then a replacement key that
 //!   [`canonical_public_identity`](crate::identity::canonical_public_identity)
-//!   refuses (its `IdentityError`, first), a plan with a `public_identity`
-//!   (for the test-only string, one empty or over 2048 bytes), a refused
+//!   refuses (its `IdentityError`), both before every other check here, in
+//!   that order (for the test-only string, a `public_identity` empty or
+//!   over 2048 bytes, with the plan's checks); a refused
 //!   `trust_anchor_ref` or new key (see "The plan"); a `ttl` below
 //!   [`MIN_CHALLENGE_TTL`] or above [`MAX_CHALLENGE_TTL`];
 //! - all three: a `now` outside the `0007` range, or outside the years

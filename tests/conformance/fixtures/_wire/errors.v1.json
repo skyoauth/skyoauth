@@ -74,7 +74,8 @@
         "a trust source destination with no enabled egress entry",
         "an egress enable whose stored destination fails the destination rule (InvalidStoredDestination)",
         "an approval whose echo does not match or whose requester is no longer authorized",
-        "a gated write where the second-approver flow has no operation kind for it yet"
+        "a gated write where the second-approver flow has no operation kind for it yet",
+        "an operator write that would leave no active instance security_admin (LastSecurityAdmin)"
       ]
     },
     "not_approvable": {

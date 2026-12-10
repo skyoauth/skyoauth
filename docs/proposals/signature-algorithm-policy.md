@@ -23,7 +23,9 @@ The citations into identity-registry, `service/migrations/README.md`,
 at `main` `1debeea`, after the credential-state PR and the IR-053
 amendment moved their lines; the citations into
 [operator-cli-remote](operator-cli-remote.md) follow this PR's edit of
-it.
+it. The citations into `service/src/local_transport/mod.rs` were read
+again and re-pinned at `main` `452b20c`, after the restore issue took the
+replacement key's DER (#287) and moved their lines.
 
 ## Who decided what
 
@@ -118,10 +120,10 @@ kinds take theirs from elsewhere:
    :272), whose algorithm check is `check_accepted_key` (:556-581) and
    whose refusal is `IdentityError::UnsupportedKey`, "the public key is not
    an accepted Ed25519 or P-256 key" (:237). The wire answers
-   `invalid_request` for any key refusal (`local_transport/mod.rs`:496).
+   `invalid_request` for any key refusal (`local_transport/mod.rs`:501).
    `issue_recovery_challenge` takes the DER (`ChallengeIssue`) and adds the
-   derived identity to the closed eight-member plan (:264-276); `restore`
-   enrolls the plan's identity, "never the request's" (:288-291), so the
+   derived identity to the closed eight-member plan (:271-278); `restore`
+   enrolls the plan's identity, "never the request's" (:292-294), so the
    registry's restore sees only `spki-sha256:<hex>`, never the key or its algorithm.
 2. **Checker enrollment and key rotation:** `create_resource_server_checker`
    (`service/src/admin/workload.rs`:1104-1111) and
@@ -777,8 +779,8 @@ policy never relaxes a ruling.
 | --- | --- | --- |
 | Identity writes (checker create, rotation and re-enable; future operator writes) | a new `AdminWriteError` variant, `AlgorithmRefused`; `canonical_public_identity` stays as it is, the policy is a separate step on the derived algorithm | 400 `invalid_request`, mapped in `from_admin_write` beside `InvalidDestination` and `PublicKey` (`admin_http/error.rs`:299, :312); no new code (below) |
 | An mTLS peer's connection, operator credential or checker (`blocked` only, S6; slice 4: deferred (blocked state not adopted)) | a new handshake: the acceptor ends it with a TLS alert (which alert: the S6 slice's choice); a request on an established connection: refused per request (below); both log WARN `signature_algorithm.blocked` with the credential's or checker's ID | none for the handshake; 403 `forbidden` per request (pick) |
-| Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:496), plus a WARN naming the reason | unchanged v1 wire |
-| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:502, :517-518) |
+| Local socket bootstrap and `issue_challenge` | `invalid_request`, as every key refusal is (`local_transport/mod.rs`:501), plus a WARN naming the reason | unchanged v1 wire |
+| Local socket restore | `RestoreError::NotRestorable` with a new reason (below) | `not_restorable`, as every reason is (`local_transport/mod.rs`:507, :522-523) |
 | Keyset create and re-enable, direct or applied at approval | `JwkError::AlgorithmNotAllowed` (exists, `key.rs`:423) for a named `alg`; `JwkError::NoAllowedAlgorithm` (:427) for an EC or Ed25519 key without `alg`; for an RSA key whose `alg` stays allowed but whose size key (`rsa2048` or `rsa`, section 2) is refused, a new variant checked after the parse, `JwkError::RsaSizeRefused` (pick); inside `KeysetWriteError::Upload` | 400, as mapped today (`admin_http/error.rs`:319-322) |
 | Keyset create or enable plan, at its approval | the same, inside `ApprovalError::Keyset` | 409 `not_approvable`, as `from_approval` maps `Upload` today (`admin_http/error.rs`:392-397, :419-424) |
 | Trust source create, or update that adds a name, direct | a new variant, `SourceWriteError::AlgorithmName { member, reason }`, `reason` `Unknown` (slice 0) or `Refused` (slice 2); like `InvalidDestination`, it names the member, never the value | 400 `invalid_request` for both reasons, as `InvalidDestination` (`from_source_write`, :343-355, :346) |
@@ -828,7 +830,7 @@ The registry's restore enrolls the replacement from the plan's identity
 hash alone (`recovery.rs`:2288-2296; section 1, item 1), and the plan is
 closed at eight members, covered by the request digest and by the signed
 message `M` (`recovery.rs`:66-72, :141-146; `local_transport/mod.rs`
-:271-276), so the algorithm cannot be added to the plan without changing
+:276-278), so the algorithm cannot be added to the plan without changing
 what the recovery key signs and the pinned fixtures. Proposed (pick), all
 in slice 1, since the restored credential's `key_algorithm` needs it
 even with every key `allowed`:
@@ -862,7 +864,7 @@ even with every key `allowed`:
   (`service/migrations/README.md`:30-37); after the first tag a migration
   that adds the column leaves it `NULL` on challenges issued before it,
   and those are refused, whatever the policy. The challenge TTL is at
-  most 15 minutes (`local_transport/mod.rs`:276-277), so the cost is one
+  most 15 minutes (`local_transport/mod.rs`:278-280), so the cost is one
   re-issue.
 - The new recovery key in the same plan is exempt (section 2).
 
