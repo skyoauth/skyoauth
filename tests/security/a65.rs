@@ -28,7 +28,8 @@
 //! `mirror::sync_with_algorithms`, as `serve()` calls it
 //! (`service/src/main.rs`), on a fresh pool of the test database's runtime
 //! login (`TestDb::runtime_pool`, the server's role), closed after it; no
-//! test-support setter exists for the column, and none is used. Every
+//! test-support setter exists for the column, and none is used (the two
+//! tests of the stored text, below, write it with SQL). Every
 //! time is fixed ([`at`]) and every event ID comes from a
 //! `SequentialIds` of a seed of its own, one per start.
 //!
@@ -60,6 +61,7 @@
 //!   `a65_pos_an_acknowledged_widening_passes_one_start_audited_as_system`,
 //!   `a65_neg_an_acknowledgement_for_another_destination_is_refused`,
 //!   `a65_neg_a_replayed_acknowledgement_is_refused`,
+//!   `a65_pos_the_first_change_after_the_initial_row_is_acknowledged_as_initial`,
 //!   `a65_pos_racing_starts_apply_an_acknowledged_widening_once`,
 //!   `a65_pos_flagged_to_allowed_and_a_narrowing_need_no_acknowledgement`,
 //!   `a65_neg_refused_to_flagged_is_a_widening`.
@@ -67,6 +69,14 @@
 //!   `instance_security_policy` in `runtime_privileges.sql`):
 //!   `a65_pos_the_runtime_role_may_update_the_policy_column`,
 //!   `a65_neg_without_the_column_grant_the_mirror_writes_nothing`.
+//! - **The stored text** (section 3, "Fail closed on a bad value"): the
+//!   column's `CHECK` refuses an insert or update of a text that is not
+//!   canonical, and with the `CHECK` dropped by hand such a text refuses
+//!   every start: `a65_neg_the_column_check_admits_only_a_canonical_text`,
+//!   `a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothing`.
+//!   These two write the row with SQL of their own, as the test's setup or
+//!   as the statement the database must refuse; the second drops the
+//!   `CHECK` as the database owner first (the only way to such a row).
 //! - **Defaults** (section 2, "States"; U1): `a65_pos_the_default_policy_changes_nothing`.
 //!
 //! The same behaviour is tested at service level, which claims no
@@ -88,7 +98,9 @@ use skyoauth_scenarios::{
 };
 use skyoauth_service::{
     algorithm_policy::{AlgorithmPolicy, PolicyTextError},
-    algorithm_policy::{AlgorithmState, DEFAULT_CANONICAL, NothingUsable, POLICY_KEYS, PolicyKey},
+    algorithm_policy::{
+        AlgorithmState, DEFAULT_CANONICAL, INITIAL_EVENT, NothingUsable, POLICY_KEYS, PolicyKey,
+    },
     ids::test_support::SequentialIds,
     jwk::{DEFAULT_ALLOWED_ALGORITHMS, JwkError, JwkSetError, ValidatedKeyset, parse_stored},
     operation::{Gated, Submission},
@@ -397,10 +409,11 @@ async fn has_row(pool: &PgPool) -> bool {
         .unwrap()
 }
 
-/// An unknown key or state, a repeated key, an empty entry, white space
-/// and a key or state in another case each refuse the start before any
-/// connection, with an error that names the variable and the rule, never
-/// the value: no row is inserted and nothing is written.
+/// An unknown key or state, a repeated key, an empty entry, a key with no
+/// state or with two, white space and a key or state in another case each
+/// refuse the start before any connection, with an error that names the
+/// variable and the rule, never the value: no row is inserted and nothing
+/// is written.
 #[tokio::test]
 async fn a65_neg_a_malformed_setting_refuses_the_start_naming_only_the_variable() {
     use PolicyTextError::{RepeatedKey, Syntax, UnknownKey, UnknownState};
@@ -416,6 +429,8 @@ async fn a65_neg_a_malformed_setting_refuses_the_start_naming_only_the_variable(
         ("p256=flagged,p256=flagged", RepeatedKey),
         ("rsa=refused,p256=flagged,rsa=allowed", RepeatedKey),
         (",", Syntax),
+        ("p256", Syntax),
+        ("p256=flagged=refused", Syntax),
         ("p256=", Syntax),
         ("=refused", Syntax),
         ("p256=flagged,", Syntax),
@@ -1056,6 +1071,73 @@ async fn a65_pos_an_acknowledged_widening_passes_one_start_audited_as_system() {
     db.drop([pool]).await;
 }
 
+/// The first change after a start inserted the row with `p256` refused,
+/// before any `change_algorithms` event: a widening is refused, writing
+/// nothing, and prints `initial;<from>;<to>`; that acknowledgement applies
+/// it, with one `change_algorithms` event by `system`. `initial` passes
+/// only before the first change: the row narrowed back, it is refused and
+/// the printed acknowledgement names the latest change's event.
+#[tokio::test]
+async fn a65_pos_the_first_change_after_the_initial_row_is_acknowledged_as_initial() {
+    let (mut db, pool, instance_id) = started(Some("p256=refused")).await;
+    assert_eq!(stored(&pool).await, NO_P256);
+    assert_eq!(latest_change(&pool).await, None);
+    assert_eq!(INITIAL_EVENT, "initial");
+    let initial = ack(INITIAL_EVENT, NO_P256, ALL_ALLOWED);
+    assert_eq!(initial, format!("initial;{NO_P256};{ALL_ALLOWED}"));
+    let before = ledger(&pool).await;
+    let refused = start(&mut db, None, None, 2, at(10)).await;
+    assert_eq!(
+        refused.not_acknowledged(),
+        (vec![PolicyKey::P256], initial.clone())
+    );
+    assert_unchanged(
+        "an unacknowledged first change",
+        &before,
+        &ledger(&pool).await,
+    );
+    let outcome = start(&mut db, None, Some(&initial), 3, at(20))
+        .await
+        .served();
+    assert_eq!(outcome.acknowledgement, Acknowledgement::Applied);
+    assert_eq!(
+        outcome
+            .algorithms_changed_from
+            .as_ref()
+            .map(AlgorithmPolicy::canonical)
+            .as_deref(),
+        Some(NO_P256)
+    );
+    assert_eq!(stored(&pool).await, ALL_ALLOWED);
+    assert_eq!(
+        policy_events(&pool).await,
+        [
+            system_event("instance_security_policy.create", &instance_id, None, 0),
+            system_event(
+                "instance_security_policy.change_algorithms",
+                &instance_id,
+                Some(1),
+                20
+            ),
+        ]
+    );
+    let row = registry::get_instance_security_policy(&pool).await.unwrap();
+    assert_eq!(row.revision, 1);
+    // Narrowed back: `initial` no longer passes.
+    start(&mut db, Some("p256=refused"), None, 4, at(30))
+        .await
+        .served();
+    let latest = latest_change(&pool).await.unwrap();
+    let before = ledger(&pool).await;
+    let replayed = start(&mut db, None, Some(&initial), 5, at(40)).await;
+    assert_eq!(
+        replayed.not_acknowledged(),
+        (vec![PolicyKey::P256], ack(&latest, NO_P256, ALL_ALLOWED))
+    );
+    assert_unchanged("a replayed initial", &before, &ledger(&pool).await);
+    db.drop([pool]).await;
+}
+
 /// An acknowledgement of a move to another destination is refused: to a
 /// wider one than configured, to a narrower one, and of another key's
 /// widening; each refusal writes nothing and prints the configured move's.
@@ -1106,7 +1188,9 @@ async fn a65_neg_an_acknowledgement_for_another_destination_is_refused() {
 /// acknowledgement, the row narrowed back by another start, then a start
 /// with the same variables is refused (its acknowledgement named the
 /// event the narrowing superseded), writes nothing, and prints one that
-/// names the narrowing's event.
+/// names the narrowing's event. The narrowing's start runs on a clock
+/// behind the widening's (a replica's clock): the event named is the one
+/// with the highest `sequence`, not the latest timestamp.
 #[tokio::test]
 async fn a65_neg_a_replayed_acknowledgement_is_refused() {
     let (mut db, pool, _) = narrowed().await;
@@ -1116,11 +1200,18 @@ async fn a65_neg_a_replayed_acknowledgement_is_refused() {
         .await
         .served();
     assert_eq!(widened.acknowledgement, Acknowledgement::Applied);
-    start(&mut db, Some("p256=refused"), None, 4, at(30))
+    start(&mut db, Some("p256=refused"), None, 4, at(15))
         .await
         .served();
     let narrowing = latest_change(&pool).await.unwrap();
     assert_ne!(narrowing, first);
+    let change_times: Vec<i64> = policy_events(&pool)
+        .await
+        .iter()
+        .filter(|event| event.1 == "instance_security_policy.change_algorithms")
+        .map(|event| event.7)
+        .collect();
+    assert_eq!(change_times, [10, 20, 15], "in sequence order");
     let before = ledger(&pool).await;
     let replayed = start(&mut db, None, Some(&acknowledgement), 5, at(40)).await;
     assert_eq!(
@@ -1201,31 +1292,89 @@ async fn a65_pos_racing_starts_apply_an_acknowledged_widening_once() {
     db.drop([pool]).await;
 }
 
+/// The acknowledgement a step of
+/// [`a65_pos_flagged_to_allowed_and_a_narrowing_need_no_acknowledgement`]
+/// sets.
+#[derive(Debug, Clone, Copy)]
+enum StepAcknowledgement {
+    /// The variable unset.
+    Unset,
+    /// `initial` after a change: stale, matching nothing.
+    Stale,
+    /// The latest change's event with this step's own `<from>` and `<to>`:
+    /// what a widening of this move would need.
+    OfThisMove,
+}
+
 /// `flagged` to `allowed` removes a warning, not a refusal: it applies
 /// without an acknowledgement; so does every narrowing (`allowed` to
-/// `flagged` or `refused`, `flagged` to `refused`).
+/// `flagged` or `refused`, `flagged` to `refused`). An acknowledgement set
+/// on such a start, stale or naming this very move, is ignored and the
+/// change still applies; so is one set on the first start, which inserts
+/// the row and widens nothing.
 #[tokio::test]
 async fn a65_pos_flagged_to_allowed_and_a_narrowing_need_no_acknowledgement() {
-    let (mut db, pool, _) = started(Some("p256=flagged,rsa=flagged")).await;
     let canonical = |setting: &str| read_config(Some(setting), None).unwrap().policy.canonical();
-    for (seed, configured) in [
+    let mut db = TestDb::create().await;
+    let pool = db.pool().await;
+    let first = "p256=flagged,rsa=flagged";
+    let outcome = start(
+        &mut db,
+        Some(first),
+        Some(&ack(INITIAL_EVENT, ALL_ALLOWED, &canonical(first))),
+        1,
+        at(0),
+    )
+    .await
+    .served();
+    assert!(outcome.mirror.created, "{outcome:?}");
+    assert_eq!(
+        (outcome.acknowledgement, outcome.algorithms_changed_from),
+        (Acknowledgement::Ignored, None)
+    );
+    assert_eq!(stored(&pool).await, canonical(first));
+    let mut from = canonical(first);
+    for (seed, configured, acknowledge) in [
         // flagged to allowed: p256, then rsa.
-        (2, "rsa=flagged"),
-        (3, ""),
+        (2, "rsa=flagged", StepAcknowledgement::Unset),
+        (3, "", StepAcknowledgement::Stale),
         // allowed to flagged, then flagged to refused and allowed to refused.
-        (4, "p384=flagged"),
-        (5, "p384=refused,p521=refused"),
+        (4, "p384=flagged", StepAcknowledgement::Stale),
+        (
+            5,
+            "p384=refused,p521=refused",
+            StepAcknowledgement::OfThisMove,
+        ),
     ] {
-        let outcome = start(&mut db, Some(configured), None, seed, at(seed))
+        let to = canonical(configured);
+        let value = match acknowledge {
+            StepAcknowledgement::Unset => None,
+            StepAcknowledgement::Stale => Some(ack(INITIAL_EVENT, &from, &to)),
+            StepAcknowledgement::OfThisMove => {
+                let latest = latest_change(&pool).await.unwrap();
+                Some(ack(&latest, &from, &to))
+            }
+        };
+        let outcome = start(&mut db, Some(configured), value.as_deref(), seed, at(seed))
             .await
             .served();
+        let expected = match acknowledge {
+            StepAcknowledgement::Unset => Acknowledgement::NotSet,
+            StepAcknowledgement::Stale | StepAcknowledgement::OfThisMove => {
+                Acknowledgement::Ignored
+            }
+        };
+        assert_eq!(outcome.acknowledgement, expected, "{configured:?}");
         assert_eq!(
-            outcome.acknowledgement,
-            Acknowledgement::NotSet,
+            outcome
+                .algorithms_changed_from
+                .as_ref()
+                .map(AlgorithmPolicy::canonical),
+            Some(from),
             "{configured:?}"
         );
-        assert!(outcome.algorithms_changed_from.is_some(), "{configured:?}");
-        assert_eq!(stored(&pool).await, canonical(configured), "{configured:?}");
+        assert_eq!(stored(&pool).await, to, "{configured:?}");
+        from = to;
     }
     db.drop([pool]).await;
 }
@@ -1336,6 +1485,125 @@ async fn a65_neg_without_the_column_grant_the_mirror_writes_nothing() {
     .unwrap();
     assert_eq!(outcome.changed_columns(), ["signature_algorithm_policy"]);
     db.drop([pool, runtime]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The stored text
+
+/// The column's `CHECK` (`0002`), by its name.
+const POLICY_CHECK: &str = "instance_security_policy_signature_algorithm_policy_check";
+
+/// Texts that are not a canonical policy: empty, a setting (a key not
+/// named), the keys out of order, an unknown state, another case, a
+/// trailing comma or line feed.
+const NOT_CANONICAL: [&str; 7] = [
+    "",
+    "p256=refused",
+    "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    "ed25519=allowed,P256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed,",
+    "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n",
+];
+
+/// Whether `result` is the column `CHECK`'s refusal: SQLSTATE `23514`
+/// naming [`POLICY_CHECK`].
+fn refused_by_the_check(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> bool {
+    let Err(err) = result else {
+        return false;
+    };
+    err.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some("23514") && db.constraint() == Some(POLICY_CHECK)
+    })
+}
+
+/// The column's `CHECK` admits only a canonical text: an insert of the row
+/// with another text, on a fresh database, and an update of a mirrored
+/// row to one, each as the runtime role (the server's, which holds the
+/// column's `UPDATE`) and as the database owner, are refused (`23514`,
+/// naming the constraint) and write nothing.
+#[tokio::test]
+async fn a65_neg_the_column_check_admits_only_a_canonical_text() {
+    let mut fresh = TestDb::create().await;
+    let fresh_pool = fresh.pool().await;
+    let (_, fresh_runtime) = fresh.runtime_pool(1).await;
+    let (mut db, pool, _) = started(Some("p256=refused")).await;
+    let (_, runtime) = db.runtime_pool(1).await;
+    let before = (ledger(&fresh_pool).await, ledger(&pool).await);
+    for text in NOT_CANONICAL {
+        for role in [&fresh_runtime, &fresh_pool] {
+            let inserted = sqlx::query(
+                "INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) \
+                 VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', $1)",
+            )
+            .bind(text)
+            .execute(role)
+            .await;
+            assert!(refused_by_the_check(inserted), "insert {text:?}");
+        }
+        for role in [&runtime, &pool] {
+            let updated =
+                sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+                    .bind(text)
+                    .execute(role)
+                    .await;
+            assert!(refused_by_the_check(updated), "update {text:?}");
+        }
+    }
+    assert!(!has_row(&fresh_pool).await);
+    assert_unchanged("a refused insert", &before.0, &ledger(&fresh_pool).await);
+    assert_unchanged("a refused update", &before.1, &ledger(&pool).await);
+    assert_eq!(stored(&pool).await, NO_P256);
+    fresh.drop([fresh_pool, fresh_runtime]).await;
+    db.drop([pool, runtime]).await;
+}
+
+/// A stored text that is not canonical, reachable only with the column's
+/// `CHECK` dropped by hand (the database owner's DDL, in the setup only),
+/// is read as no policy, never as the default or as a setting: every start
+/// is refused with `UnreadableAlgorithmPolicy`, whether it configures the
+/// default, the setting's own reading of the text, a narrowing or a
+/// widening with an acknowledgement, and writes nothing; the error does
+/// not repeat the stored text.
+#[tokio::test]
+async fn a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothing() {
+    let (mut db, pool, _) = started(None).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE instance_security_policy DROP CONSTRAINT {POLICY_CHECK}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut seed = 2;
+    for text in NOT_CANONICAL {
+        sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+            .bind(text)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = ledger(&pool).await;
+        for (algorithms, acknowledge) in [
+            (None, None),
+            (Some("p256=refused"), None),
+            (Some("ed25519=refused"), None),
+            (None, Some(ack(INITIAL_EVENT, NO_P256, ALL_ALLOWED))),
+        ] {
+            let refused = start(&mut db, algorithms, acknowledge.as_deref(), seed, at(seed)).await;
+            seed += 1;
+            match refused {
+                Started::Mirror(err @ MirrorError::UnreadableAlgorithmPolicy) => {
+                    let shown = format!("{err} {err:?}");
+                    for leaked in ["p256=", "blocked", "P256"] {
+                        assert!(!shown.contains(leaked), "{shown}");
+                    }
+                }
+                other => panic!("{text:?}, {algorithms:?}: expected unreadable, got {other:?}"),
+            }
+            assert_unchanged(text, &before, &ledger(&pool).await);
+        }
+        assert_eq!(stored(&pool).await, text);
+    }
+    db.drop([pool]).await;
 }
 
 // ---------------------------------------------------------------------------

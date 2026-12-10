@@ -99,6 +99,7 @@ layers = ["conformance"]
 envs = ["pg"]
 harness = ["PG", "UC"]
 owners = ["T11.3", "T11.6", "T11.9", "T13.8", "T24.2"]
+note = "The signature algorithm policy's refusal of a re-enable under a narrowed set is A65's (slice 2, planned)."
 positive = "old and new keys valid in the overlap, with parent/source/binding/grant IDs unchanged"
 negative = "each key outside its window"
 matrix_sha256 = "6696cc6b4667526db2eac6068e43c2d5a887700924c91acf93c425950af442a2"
@@ -1778,11 +1779,11 @@ tests = []
 id = "A65"
 kind = "scenario"
 layers = ["security"]
-envs = ["pg", "hermetic"]
+envs = ["hermetic", "pg"]
 harness = ["PG", "UC"]
 owners = ["T11.3", "T13.1", "T13.4", "T14.3", "T52.1"]
-positive = "each of the six keys (`ed25519`, `p256`, `p384`, `p521`, `rsa`, `rsa2048`) in each state, every key `allowed` by default and the defaults changing nothing; `ed25519` refused with `p256` usable, or one RSA size refused alone, starts; a changed policy mirrored at the same revision with one `change_algorithms` event by `system` after `change_sink` and `mirror`; a widening applied with the acknowledgement of exactly its transition, once, also by racing starts, while `flagged` to `allowed` and a narrowing need none; a 2048-bit RSA modulus is `rsa2048` and a 2049- or 3072-bit one `rsa`, on upload and stored; `RS256` kept as a source name under `rsa2048 = refused` alone; under a refused key, every other key still enrolled and uploaded (slice 2)"
-negative = "an unknown key or state, a repeated key, an empty entry or another case refuses the start; `ed25519` and `p256` both refused, or all six, refuses the start; a widening (`refused` to `flagged` included) without the acknowledgement, with one for another destination or with a replayed one, refused before any write; an unchanged policy writes nothing; a 2047-bit modulus refused by the size floor, not the policy; without its column grant the mirror writes nothing; a refused key at each enrollment, upload, re-enable, approval and trust source write, and at the restore's recheck (slice 2)"
+positive = "each of the six keys (`ed25519`, `p256`, `p384`, `p521`, `rsa`, `rsa2048`) in each state, every key `allowed` by default and the defaults changing nothing; `ed25519` refused with `p256` usable, or one RSA size refused alone, starts; a changed policy mirrored at the same revision with one `change_algorithms` event by `system` after `change_sink` and `mirror`; a widening applied with the acknowledgement of exactly its transition (`initial` before the first change, then the latest change's event by sequence), once, also by racing starts, while `flagged` to `allowed` and a narrowing need none and ignore one set, as a first start does; a 2048-bit RSA modulus is `rsa2048` and a 2049- or 3072-bit one `rsa`, on upload and stored; `RS256` kept as a source name under `rsa2048 = refused` alone; under a refused key, every other key still enrolled and uploaded (slice 2)"
+negative = "an unknown key or state, a repeated key, an empty entry, a key with no state or two, or another case refuses the start; `ed25519` and `p256` both refused, or all six, refuses the start; a widening (`refused` to `flagged` included) without the acknowledgement, with one for another destination or with a replayed one, refused before any write; an unchanged policy writes nothing; a 2047-bit modulus refused by the size floor, not the policy; without its column grant the mirror writes nothing; a stored text that is not canonical refused by the column's `CHECK`, and, the `CHECK` dropped, refusing the start without a write; a refused key at each enrollment, upload, re-enable, approval and trust source write, and at the restore's recheck (slice 2)"
 matrix_sha256 = "6e1bc258e5a134855e3ef1305502e472cc257337bed295a90bfd6c11a32bb563"
 
 [[scenario.stage]]
@@ -1804,11 +1805,14 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_an_acknowledged_widening_passes_one_start_audited_as_system",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_acknowledgement_for_another_destination_is_refused",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_replayed_acknowledgement_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_the_first_change_after_the_initial_row_is_acknowledged_as_initial",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_racing_starts_apply_an_acknowledged_widening_once",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_flagged_to_allowed_and_a_narrowing_need_no_acknowledgement",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_refused_to_flagged_is_a_widening",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_the_runtime_role_may_update_the_policy_column",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_without_the_column_grant_the_mirror_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_the_column_check_admits_only_a_canonical_text",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_the_default_policy_changes_nothing",
 ]
 
