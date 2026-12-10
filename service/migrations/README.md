@@ -816,8 +816,8 @@ The database does not enforce these rules; the service must:
   stored list, never one the stored row holds (slice 0 of
   `docs/proposals/signature-algorithm-policy.md`). The database checks only
   that the names are non-empty; the `0004` comment on the column says so
-  since its pre-beta amendment (2026-12, a comment-only change like the one
-  of the `0002` trigger above: it changes the checksum of `0004`, and a
+  since its pre-beta amendment (2026-12-04, a comment-only change like the
+  one of the `0002` trigger above: it changes the checksum of `0004`, and a
   database created from the earlier `0004` is recreated, not migrated);
 - resolve `ca_bundle_ref` and `reviewer_credential_ref` only within the
   tenant's secret namespace (IR-034);

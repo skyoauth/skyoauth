@@ -8,10 +8,7 @@ use std::{
 
 use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row, postgres::PgRow, types::Json};
 
-use crate::{
-    algorithm_policy::PolicyKey,
-    jwk::{MAX_STORED_BYTES, parse_stored},
-};
+use crate::{algorithm_policy::PolicyKey, jwk::parse_stored};
 
 use super::{
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError, Status,
@@ -368,21 +365,31 @@ const COUNT_PAGE: i64 = 100;
 /// reads its own snapshot.
 const COUNT_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY";
 
-/// The bound of [`COUNT_PAGE_ROWS`]' SQL sizing of a stored set:
-/// [`parse_stored`]'s own limit on its input, which is the set's text.
-const MAX_STORED_LEN: i64 = MAX_STORED_BYTES as i64;
+/// The bound of [`COUNT_PAGE_ROWS`]' SQL sizing of a stored set, as a
+/// literal of the statement: [`parse_stored`]'s own limit on its input,
+/// which is the set's text, `jwk::MAX_STORED_BYTES` (a unit test checks
+/// they are equal). Written into the statement rather than bound, so a
+/// test of the statement pins the bound the count uses.
+macro_rules! max_stored_len {
+    () => {
+        "262144"
+    };
+}
 
 /// One page of [`count_keyset_versions_by_policy_key`]: the enabled
 /// versions after the ID `$1` (`NULL`: from the first), at most `$2`, by
 /// ID. Each row is its ID, whether its `public_jwks` text is longer than
-/// `$3` bytes, and that text only when it is not (`NULL` otherwise), so an
-/// oversized set is sized in SQL and never fetched.
-pub(super) const COUNT_PAGE_ROWS: &str = "SELECT id, \
-     octet_length(public_jwks::text) > $3 AS oversized, \
-     CASE WHEN octet_length(public_jwks::text) <= $3 THEN public_jwks::text END \
-     FROM trust_keyset_version \
+/// `jwk::MAX_STORED_BYTES`, and that text only when it is not (`NULL`
+/// otherwise), so an oversized set is sized in SQL and never fetched.
+pub(super) const COUNT_PAGE_ROWS: &str = concat!(
+    "SELECT id, octet_length(public_jwks::text) > ",
+    max_stored_len!(),
+    " AS oversized, CASE WHEN octet_length(public_jwks::text) <= ",
+    max_stored_len!(),
+    " THEN public_jwks::text END FROM trust_keyset_version \
      WHERE status = 'enabled' AND ($1::text IS NULL OR id > $1 COLLATE \"C\") \
-     ORDER BY id COLLATE \"C\" LIMIT $2";
+     ORDER BY id COLLATE \"C\" LIMIT $2"
+);
 
 /// Counts the enabled keyset versions of every tenant on each policy key
 /// ([`PolicyKeyCounts`]), deriving each stored key's policy key from the
@@ -390,9 +397,9 @@ pub(super) const COUNT_PAGE_ROWS: &str = "SELECT id, \
 /// the curve, or the RSA modulus size). Reads the versions by ID in pages
 /// of 100, each page a statement of its own, so the count is not
 /// one snapshot (inferred: it feeds a log line only). A stored set longer
-/// than [`MAX_STORED_BYTES`], which [`parse_stored`] would refuse unread,
-/// is sized in SQL and not fetched, and counted as unreadable. Takes no
-/// lock and writes nothing.
+/// than [`MAX_STORED_BYTES`](crate::jwk::MAX_STORED_BYTES), which
+/// [`parse_stored`] would refuse unread, is sized in SQL and not fetched,
+/// and counted as unreadable. Takes no lock and writes nothing.
 ///
 /// Runs on one connection of `pool`, in a `READ ONLY` transaction with
 /// `lock_timeout` and `statement_timeout` at `bound`, as the policy
@@ -422,7 +429,6 @@ pub async fn count_keyset_versions_by_policy_key(
         let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(COUNT_PAGE_ROWS)
             .bind(after.as_deref())
             .bind(COUNT_PAGE)
-            .bind(MAX_STORED_LEN)
             .fetch_all(&mut *transaction)
             .await?;
         for (_, oversized, public_jwks) in &rows {
@@ -601,4 +607,32 @@ pub(crate) async fn update_trust_source<'e>(
     .fetch_one(executor)
     .await?;
     updated(&row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jwk::MAX_STORED_BYTES;
+
+    /// The count's size bound, a literal of its page statement, is
+    /// `parse_stored`'s limit, in both places the statement sizes a set.
+    #[test]
+    fn the_count_sizes_a_set_at_the_stored_set_limit() {
+        assert_eq!(max_stored_len!(), MAX_STORED_BYTES.to_string());
+        let bound = format!(" {MAX_STORED_BYTES} ");
+        assert_eq!(
+            COUNT_PAGE_ROWS.matches(&bound).count(),
+            2,
+            "{COUNT_PAGE_ROWS}"
+        );
+        assert!(
+            COUNT_PAGE_ROWS.contains(&format!("octet_length(public_jwks::text) >{bound}AS")),
+            "{COUNT_PAGE_ROWS}"
+        );
+        assert!(
+            COUNT_PAGE_ROWS.contains(&format!("octet_length(public_jwks::text) <={bound}THEN")),
+            "{COUNT_PAGE_ROWS}"
+        );
+        assert!(!COUNT_PAGE_ROWS.contains("$3"), "{COUNT_PAGE_ROWS}");
+    }
 }

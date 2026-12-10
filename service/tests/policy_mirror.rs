@@ -172,8 +172,9 @@ async fn seeded() -> (TestDb, PgPool, PgPool) {
     (db, pool, runtime)
 }
 
-/// [`mirror::sync`] as the server calls it, at `at(micros)`, with event IDs
-/// of `seed`.
+/// [`mirror::sync`], the test-only mirror of the default signature algorithm
+/// policy (the server calls `sync_with_algorithms` with its configured one),
+/// at `at(micros)`, with event IDs of `seed`.
 async fn sync(runtime: &PgPool, deployment: &Deployment, seed: u64, micros: u64) -> MirrorOutcome {
     mirror::sync(
         runtime,

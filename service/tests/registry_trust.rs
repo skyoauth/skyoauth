@@ -3685,14 +3685,13 @@ async fn an_oversized_stored_keyset_is_counted_unreadable_without_being_fetched(
     .await
     .unwrap();
 
-    // The page statement, as the count runs it, as the runtime role: each
-    // version's ID, whether it is over the limit, and its text's length if
-    // fetched.
+    // The page statement, as the count runs it (its size bound is a
+    // literal of the statement), as the runtime role: each version's ID,
+    // whether it is over the limit, and its text's length if fetched.
     let page: Vec<(String, bool, Option<String>)> =
         sqlx::query_as(registry::test_support::COUNT_KEYSET_VERSIONS_PAGE)
             .bind(None::<&str>)
             .bind(100_i64)
-            .bind(limit)
             .fetch_all(&runtime)
             .await
             .unwrap();

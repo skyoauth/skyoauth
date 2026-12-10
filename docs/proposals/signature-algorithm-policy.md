@@ -606,7 +606,7 @@ W1, read against the mirror rule:
   mirror write is not gated: "D3's list of gated writes is closed and
   does not name a mirror write", and IR-053 applies deployment
   configuration "at restart" ([mirror proposal](mirror-revision-rule.md),
-  "Clearing a sink is not a widening", :724-745). W1 gates one mirror
+  "Clearing a sink is not a widening"). W1 gates one mirror
   write. It is a new rule for this column, not a reading of O1 to O7, so
   "O1 to O7 apply unchanged" holds for the revision and the events, not
   for whether the write happens: it needed the lead's decision (L4) and,
@@ -619,12 +619,12 @@ W1, read against the mirror rule:
   latest `instance_security_policy.change_algorithms` event, or `initial`
   while there is none. "Latest" is the highest `sequence`, which the one
   audit chain assigns without gaps or repeats (`audit_event.sequence`,
-  `NOT NULL UNIQUE`, `0002`:362, :418-421), never a timestamp, since
-  replicas' clocks differ. The start compares all three, byte for byte,
-  inside the mirror's transaction under its lock on the row
-  (`mirror.rs`:322, :345), against the row, the configuration and that
-  event (the runtime role may read `audit_event`,
-  `service/src/persistence/runtime_privileges.sql`:52; instance-scope
+  `NOT NULL UNIQUE`, and the chain triggers of `0002`), never a
+  timestamp, since replicas' clocks differ. The start compares all three,
+  byte for byte, inside the mirror's transaction under its lock on the
+  row (`mirror::sync_in` and its `check_widening`), against the row, the
+  configuration and that event (the runtime role may read `audit_event`,
+  `service/src/persistence/runtime_privileges.sql`; instance-scope
   events are found through the partial index
   `audit_event_instance_action_object_id_sequence_idx` on
   `(action, object_id, sequence DESC) WHERE tenant_id IS NULL`, `0002`).
@@ -636,7 +636,8 @@ W1, read against the mirror rule:
   replica narrows it back, and every wider replica still carrying the
   value widens it again at its next start, undoing, say, a narrowing
   made in incident response). The row's revision cannot count changes:
-  a mirror write keeps it (O1; `0002`:230-234). An event ID is never
+  a mirror write keeps it (O1; `skyoauth_check_policy_revision()` in
+  `0002`). An event ID is never
   reused, and each committed change appends a new one, so an
   acknowledgement can pass exactly one start, and `initial` can match
   only before the first change. The deployment should still remove the
@@ -1172,10 +1173,14 @@ Each slice changes these with its code (section 7; not edited here):
 - Which tests pin the policy row's columns or the trigger's arguments:
   found by searching for the column names, not read in full.
 - The cost of reading the latest `change_algorithms` event inside the
-  mirror's transaction: the partial index
-  `audit_event_instance_action_object_id_sequence_idx` (`0002`)
-  and the runtime role's `SELECT` on `audit_event`
-  (`runtime_privileges.sql`:52) were read, the query plan was not.
+  mirror's transaction: when this proposal was written, the
+  `(tenant_id, sequence)` index of `0002` and the runtime role's
+  `SELECT` on `audit_event` (`runtime_privileges.sql`) were read, the
+  query plan was not. Since the startup hardening (#295), `0002` has a
+  partial index for this lookup,
+  `audit_event_instance_action_object_id_sequence_idx`, and the test
+  `the_latest_change_algorithms_lookup_reads_the_instance_event_index`
+  (`service/tests/policy_mirror.rs`) pins the plan.
 - Which TLS alert the S6 acceptor would send, and which key agreement
   groups the `ring` default offers: not built, not checked.
 - The sizes in section 7: estimates from the size of comparable modules.

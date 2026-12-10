@@ -725,9 +725,10 @@ pub const LATEST_CHANGE_ALGORITHMS: &str = mirror::LATEST_CHANGE_ALGORITHMS;
 
 /// The page statement of
 /// [`count_keyset_versions_by_policy_key`](super::count_keyset_versions_by_policy_key)
-/// (`$1` the ID to read after or `NULL`, `$2` the page size, `$3` the
-/// largest set it fetches, in bytes), so a test can see which sets it
-/// fetches. Tests only.
+/// (`$1` the ID to read after or `NULL`, `$2` the page size; the largest
+/// set it fetches, [`crate::jwk::MAX_STORED_BYTES`], is a literal of the
+/// statement), so a test can see which sets the count fetches, at the
+/// bound the count uses. Tests only.
 pub const COUNT_KEYSET_VERSIONS_PAGE: &str = trust::COUNT_PAGE_ROWS;
 
 /// [`record_validation`] in the caller's transaction (`pub(crate)`

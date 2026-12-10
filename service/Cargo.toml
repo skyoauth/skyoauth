@@ -75,10 +75,18 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # `add_service_grant_binding`, `remove_service_grant_binding`,
 # `add_service_grant_resource_server`,
 # `remove_service_grant_resource_server`) and trust keysets
-# (`create_trust_keyset`, `update_trust_keyset`),
+# (`create_trust_keyset`, `update_trust_keyset`), and two SQL statements of
+# the registry, so a test can check their plans and rows
+# (`LATEST_CHANGE_ALGORITHMS`, the mirror's lookup of the latest
+# `change_algorithms` event, and `COUNT_KEYSET_VERSIONS_PAGE`, one page of
+# the startup count of enabled keyset versions),
 # to those tests and to the scenario tests of `skyoauth-scenarios`, and
-# `ids::test_support`, the deterministic ID generator `SequentialIds`. Off in
-# a normal build, where those writes are crate-private; the dev-dependency
+# `ids::test_support`, the deterministic ID generator `SequentialIds`. It
+# also compiles `persistence::registry::mirror::sync`, which mirrors the
+# default signature algorithm policy (the server calls
+# `sync_with_algorithms` with its configured one). Off in
+# a normal build, where those writes are crate-private and `sync` is not
+# compiled; the dev-dependency
 # on this package below, and the one in `tests/Cargo.toml`, turn it on for
 # test targets only (inferred: the mechanism; second-approver proposal,
 # "PR 7 as implemented", "PR 9 as implemented", "PR 10 as implemented",
