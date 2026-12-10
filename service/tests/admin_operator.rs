@@ -11,8 +11,9 @@
 //! acknowledgement, the policy row, `SecondApproverRequired` with the
 //! toggle on, `success_single_actor`) and the narrowing writes it never
 //! gates; the refusal of a narrowing write that would leave no active
-//! instance `security_admin`, and the lock that keeps two such writes from
-//! each removing the other; the disabled-tenant rule of a binding create
+//! instance `security_admin`, and the locks and the repeated check that
+//! keep two or three such writes from each removing the other; the
+//! disabled-tenant rule of a binding create
 //! and enable; a registered key, a scope that does not fit its role and a
 //! second binding; the expected revision of a binding and the status
 //! compare-and-sets of an identity and a credential (a repeat is
@@ -36,7 +37,7 @@ mod common;
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use common::TestDb;
@@ -55,6 +56,7 @@ use skyoauth_service::{
     },
 };
 use sqlx::{AssertSqlSafe, Postgres, Transaction};
+use tokio::sync::oneshot;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const T0: u64 = 1_790_000_000_123_456;
@@ -1174,6 +1176,223 @@ async fn two_narrowing_writes_cannot_each_remove_the_other() {
     assert_eq!(active_security_admins(&pool).await, 1);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
+}
+
+/// The narrowing writes an operator may make on its own rows, by kind:
+/// `0` disables its identity, `1` revokes its credential `crd_<admin>`,
+/// `2` disables its binding `rb_<admin>_0` at revision 1.
+const SELF_NARROWING: [&str; 3] = ["identity disable", "credential revoke", "binding disable"];
+
+/// The self-narrowing write `kind` (see [`SELF_NARROWING`]) by the
+/// operator `admin` of `key`, at `now`, in a transaction of its own with a
+/// `lock_timeout`, so a wait that never ends fails the test instead of
+/// hanging it. With `held`, it sends its result on the first sender once
+/// the write returned and ends its transaction only when the receiver
+/// fires. It commits after `Ok` and rolls back after `Err`.
+async fn narrow_own(
+    pool: PgPool,
+    kind: usize,
+    (admin, key): (&'static str, &'static str),
+    (seed, now): (u64, SystemTime),
+    held: Option<(oneshot::Sender<bool>, oneshot::Receiver<()>)>,
+) -> Result<(), AdminWriteError> {
+    let ids = SequentialIds::with_seed(seed);
+    let request = AdminRequest {
+        public_identity: key,
+        ids: &ids,
+        now,
+    };
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '10s'")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let result = match kind {
+        0 => admin::disable_operator(&mut transaction, &request, admin)
+            .await
+            .map(drop),
+        1 => {
+            let credential = format!("crd_{admin}");
+            admin::revoke_operator_credential(&mut transaction, &request, &credential)
+                .await
+                .map(drop)
+        }
+        2 => {
+            let binding = format!("rb_{admin}_0");
+            admin::disable_role_binding(&mut transaction, &request, &binding, 1)
+                .await
+                .map(drop)
+        }
+        _ => unreachable!("kind {kind}"),
+    };
+    if let Some((ready, go)) = held {
+        ready.send(result.is_ok()).unwrap();
+        go.await.unwrap();
+    }
+    if result.is_ok() {
+        transaction.commit().await.unwrap();
+    } else {
+        transaction.rollback().await.unwrap();
+    }
+    result
+}
+
+/// Waits until `count` sessions of the test database wait for a lock (as
+/// `local_transport.rs` does), polling on `probe`, a pool of its own.
+async fn until_lock_waits(probe: &PgPool, count: i64) {
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                   AND datname = current_database()";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(probe)
+        .await
+        .unwrap()
+        < count
+    {
+        assert!(Instant::now() < deadline, "fewer than {count} lock waits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Two instance `security_admin`s each narrow their own rows at once, and
+/// both run their last-admin check before either appends its event: a
+/// third session holds the audit chain head, so `adm_a`'s write waits
+/// there after its check, holding `adm_b`'s rows `FOR SHARE`, and
+/// `adm_b`'s write starts only then. `adm_b`'s update of its own row waits
+/// for those locks, so its check runs after `adm_a` commits and finds no
+/// other `security_admin`: `LastSecurityAdmin`, one left. Without the
+/// three locks, or with only the binding's, `adm_b`'s check would count
+/// `adm_a`, whose write is not committed, and both would commit. Every
+/// kind of [`SELF_NARROWING`], each on a fresh database. The sessions are
+/// ordered by waiting for their lock waits, not by sleeps, so no wait
+/// cycle (`40P01`) can form and none is accepted.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_self_narrowing_write_waits_for_the_one_whose_check_counts_it() {
+    let mut wrong = Vec::new();
+    for (kind, name) in SELF_NARROWING.into_iter().enumerate() {
+        let (db, pool) = migrated().await;
+        let probe = db.pool().await;
+        operator(&pool, "adm_a", "key_a", &[(SEC, None)], true).await;
+        operator(&pool, "adm_b", "key_b", &[(SEC, None)], true).await;
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT FROM audit_chain_head FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let a = tokio::spawn(narrow_own(
+            pool.clone(),
+            kind,
+            ("adm_a", "key_a"),
+            (31, at(5)),
+            None,
+        ));
+        until_lock_waits(&probe, 1).await;
+        let b = tokio::spawn(narrow_own(
+            pool.clone(),
+            kind,
+            ("adm_b", "key_b"),
+            (32, at(5)),
+            None,
+        ));
+        until_lock_waits(&probe, 2).await;
+        hold.rollback().await.unwrap();
+        let a = a.await.unwrap();
+        let b = b.await.unwrap();
+        let active = active_security_admins(&pool).await;
+        if a.is_err() || !format!("{b:?}").contains("LastSecurityAdmin") || active != 1 {
+            wrong.push(format!("{name}: adm_a {a:?}, adm_b {b:?}, {active} left"));
+        }
+        assert_chain_intact(&pool).await;
+        db.drop([pool, probe]).await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The last-admin check looks again when the operator it locked changed
+/// before it got the lock. `adm_1x` narrows its own rows and stays open,
+/// holding `adm_2c`, the first other `security_admin` by ID, `FOR SHARE`.
+/// `adm_3b` then narrows its own: its check finds `adm_1x`, whose change
+/// is not committed, and waits for `adm_1x`'s locked row. Once `adm_1x`
+/// commits, the repeat sees `adm_1x` inactive, and the check finds and
+/// locks `adm_2c` instead. `adm_3b` holds its transaction open while
+/// `adm_2c` narrows its own: `adm_2c`'s update waits for that lock, and
+/// after `adm_3b` commits its check finds no one: `LastSecurityAdmin`, one
+/// left. Had the check returned on the changed `adm_1x` without the
+/// repeat, it would hold no lock on `adm_2c`, whose own check, also
+/// without the repeat, would count `adm_3b` and commit too. Every kind of
+/// [`SELF_NARROWING`], all three operators narrowing the same kind, each
+/// on a fresh database; ordered by lock waits and channels, so no wait
+/// cycle (`40P01`) can form and none is accepted.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_last_admin_check_looks_again_when_its_find_changed() {
+    let mut wrong = Vec::new();
+    for (kind, name) in SELF_NARROWING.into_iter().enumerate() {
+        let (db, pool) = migrated().await;
+        let probe = db.pool().await;
+        for (admin, key) in [
+            ("adm_1x", "key_1x"),
+            ("adm_2c", "key_2c"),
+            ("adm_3b", "key_3b"),
+        ] {
+            operator(&pool, admin, key, &[(SEC, None)], true).await;
+        }
+        let (ready_tx, ready) = oneshot::channel();
+        let (go, go_rx) = oneshot::channel();
+        let mut x = pool.begin().await.unwrap();
+        let ids = SequentialIds::with_seed(41);
+        let request = AdminRequest {
+            public_identity: "key_1x",
+            ids: &ids,
+            now: at(5),
+        };
+        let first = match kind {
+            0 => admin::disable_operator(&mut x, &request, "adm_1x")
+                .await
+                .map(drop),
+            1 => admin::revoke_operator_credential(&mut x, &request, "crd_adm_1x")
+                .await
+                .map(drop),
+            _ => admin::disable_role_binding(&mut x, &request, "rb_adm_1x_0", 1)
+                .await
+                .map(drop),
+        };
+        assert!(first.is_ok(), "{name}: {first:?}");
+        let b = tokio::spawn(narrow_own(
+            pool.clone(),
+            kind,
+            ("adm_3b", "key_3b"),
+            (42, at(6)),
+            Some((ready_tx, go_rx)),
+        ));
+        until_lock_waits(&probe, 1).await;
+        assert!(!b.is_finished(), "{name}");
+        x.commit().await.unwrap();
+        let b_ok = tokio::time::timeout(Duration::from_secs(30), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(b_ok, "{name}");
+        let c = tokio::spawn(narrow_own(
+            pool.clone(),
+            kind,
+            ("adm_2c", "key_2c"),
+            (43, at(7)),
+            None,
+        ));
+        until_lock_waits(&probe, 1).await;
+        go.send(()).unwrap();
+        let b = b.await.unwrap();
+        let c = c.await.unwrap();
+        let active = active_security_admins(&pool).await;
+        if b.is_err() || !format!("{c:?}").contains("LastSecurityAdmin") || active != 1 {
+            wrong.push(format!("{name}: adm_3b {b:?}, adm_2c {c:?}, {active} left"));
+        }
+        assert_chain_intact(&pool).await;
+        db.drop([pool, probe]).await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A tenant-scoped binding is not created or enabled in a disabled tenant
