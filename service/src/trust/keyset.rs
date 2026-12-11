@@ -363,6 +363,14 @@
 //! takes the audit head. As for the request, no test exercises a deadlock
 //! there; one would be the retryable `40P01`.
 //!
+//! The trust source writes read the same `tenant` row `FOR SHARE`, with
+//! this statement, at the same place: after the operator rows and the
+//! policy row (at an approval, after the operation row too) and before
+//! their own rows, the egress entries and the source row
+//! ([`crate::trust::source`], "Order and locks"). A source write and a
+//! keyset write of one tenant hold it together and never wait for each
+//! other there.
+//!
 //! `FOR NO KEY UPDATE` conflicts with another `FOR NO KEY UPDATE` and with
 //! a keyset update, not with the `FOR KEY SHARE` of a trust source insert's
 //! or update's foreign-key check. A trust source update holds its own source row `FOR UPDATE`
@@ -538,8 +546,10 @@ const TARGET_REVISION: &str =
 /// Step 4 of a gated create or enable (see "The gate"): whether the version's tenant
 /// is enabled, its row `FOR SHARE` (as the audited operator writes of
 /// [`crate::admin`] lock a tenant they write in), held until the
-/// transaction ends once the write succeeds.
-const TENANT_ENABLED: &str = "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
+/// transaction ends once the write succeeds. The trust source writes read
+/// it the same way ([`crate::trust::source`], "The gate").
+pub(super) const TENANT_ENABLED: &str =
+    "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
 
 /// Step 3: the parent keyset, locked for the rest of the transaction.
 const LOCK_KEYSET: &str =

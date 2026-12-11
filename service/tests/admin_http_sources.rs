@@ -21,8 +21,10 @@
 //! algorithm policy's refusals (400 at the request, 409 `not_approvable` at
 //! the approve) and its unreadable row (503, a disable-only update still
 //! applied); a replayed create (409) and a lost one found among the
-//! requester's open operations; and the audit chain intact after the
-//! writes.
+//! requester's open operations; a disabled tenant (409 `tenant_disabled`
+//! for a create and a widening update, at the request and at the approve,
+//! the disable-only updates still applied, cancel and reject allowed); and
+//! the audit chain intact after the writes.
 //!
 //! The operators, tenants, keysets, egress entries and policy row are
 //! seeded with plain SQL; every source comes from the routes.
@@ -2143,5 +2145,343 @@ async fn a_short_disable_ignores_a_disabled_egress_entry() {
         answer.body,
         json!({"result": "applied", "object": expected})
     );
+    db.drop([pool]).await;
+}
+
+/// `status` set on the tenant `id` with plain SQL (its revision advanced).
+async fn set_tenant(pool: &PgPool, id: &str, status: &str) {
+    sqlx::query("UPDATE tenant SET status = $2, revision = revision + 1 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The outcome of the operation `id`.
+async fn outcome(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT outcome FROM administrative_operation WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A disabled tenant takes no trust source create and no widening update
+/// (lead ruling, 2026-12-11): 409 `tenant_disabled` whatever the gate
+/// (applied at once with it off, single-actor, or pending), a disabled
+/// create, a rename, a re-enable and an echo of an enabled source alike,
+/// checked after the authorization (another tenant's `trust_admin`, an
+/// auditor and a `security_admin` are still 403, an unknown tenant too, so
+/// the status is no oracle), after the flag (422 first) and, for an update,
+/// after the source's own 404 and 409 `stale_revision` (only the stored row
+/// gives the class). Nothing is written and no operation is created. A
+/// disable-only update still applies (200, outcome `success`): a full
+/// replace that disables, the short disable, and both again on a source
+/// already disabled (the revision one more). Once the tenant is enabled
+/// again, the same create and update apply.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_disabled_tenant_takes_no_source_create_or_widening_update() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let live = created(&router, &pool, &oidc("issuer")).await;
+    let off = created(
+        &router,
+        &pool,
+        &with(oidc("off"), "status", json!("disabled")),
+    )
+    .await;
+    let other = created(&router, &pool, &oidc("other")).await;
+    let live_uri = source_uri("ten_a", live["id"].as_str().unwrap());
+    let off_uri = source_uri("ten_a", off["id"].as_str().unwrap());
+    let other_uri = source_uri("ten_a", other["id"].as_str().unwrap());
+    let acknowledged = |body: Value| with(body, "acknowledge_widening", json!(true));
+    let rename = acknowledged(with(echo(&live), "name", json!("renamed")));
+    let moved = acknowledged(with(echo(&live), "discovery_url", json!(DISCOVERY_2)));
+    let disable_and_rename = with(rename.clone(), "status", json!("disabled"));
+    let enable = acknowledged(with(echo(&off), "status", json!("enabled")));
+    let unchanged = acknowledged(echo(&live));
+    set_tenant(&pool, "ten_a", "disabled").await;
+
+    let before = snapshot(&pool).await;
+    for (widening, single) in [(false, false), (true, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        for key in [KEY_TRUST, KEY_BOTH] {
+            for body in [
+                oidc("new"),
+                with(oidc("new"), "status", json!("disabled")),
+                k8s("cluster"),
+                uploaded("keys", "ks_1"),
+            ] {
+                let answer = post(&router, key, SOURCES_A, &body).await;
+                assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+            }
+            for (uri, body) in [
+                (&live_uri, &rename),
+                (&live_uri, &moved),
+                (&live_uri, &disable_and_rename),
+                (&live_uri, &unchanged),
+                (&off_uri, &enable),
+            ] {
+                let answer = patch(&router, key, uri, body).await;
+                assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+            }
+        }
+        // The caller's refusals first: no oracle of the tenant's status.
+        for key in [KEY_TRUST_B, KEY_AUD, KEY_SEC, KEY_CLIENT] {
+            let answer = post(&router, key, SOURCES_A, &oidc("new")).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+            let answer = patch(&router, key, &live_uri, &rename).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+        let answer = post(
+            &router,
+            KEY_TRUST,
+            "/admin/v1/tenants/ten_x/trust-sources",
+            &oidc("new"),
+        )
+        .await;
+        assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        // The flag before the tenant.
+        let answer = post(
+            &router,
+            KEY_TRUST,
+            SOURCES_A,
+            &without(oidc("new"), "acknowledge_widening"),
+        )
+        .await;
+        assert_error(
+            &answer,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &live_uri,
+            &without(rename.clone(), "acknowledge_widening"),
+        )
+        .await;
+        assert_error(
+            &answer,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        // An update's own 404 and 409 before the tenant.
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &source_uri("ten_a", "tsrc_missing"),
+            &rename,
+        )
+        .await;
+        assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &live_uri,
+            &with(rename.clone(), "expected_revision", json!(7)),
+        )
+        .await;
+        assert_error(&answer, StatusCode::CONFLICT, "stale_revision");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(operations(&pool).await, 0);
+
+    // Disable-only updates narrow: each applies in the disabled tenant,
+    // under the gate and with it off, with outcome `success`.
+    let mut revisions = Vec::new();
+    for (widening, (uri, body)) in [true, false].into_iter().zip([
+        (&live_uri, with(echo(&live), "status", json!("disabled"))),
+        (&other_uri, short_disable(1)),
+    ]) {
+        set_policy(&pool, widening, false).await;
+        let answer = patch(&router, KEY_TRUST, uri, &body).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        assert_eq!(answer.body["object"]["status"], "disabled");
+        assert_eq!(answer.body["object"]["revision"], 2);
+        let (_, _, action, _, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), outcome.as_str()),
+            ("trust_source.update", "success")
+        );
+        revisions.push(answer.body["object"].clone());
+    }
+    // A source already disabled: the full replace that echoes it and the
+    // short disable, the revision one more each.
+    set_policy(&pool, true, false).await;
+    let answer = patch(&router, KEY_TRUST, &off_uri, &echo(&off)).await;
+    let echoed = assert_source(&answer, StatusCode::OK, ("ten_a", &echo(&off), 2));
+    let answer = patch(&router, KEY_TRUST, &off_uri, &short_disable(2)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(answer.body["object"], with(echoed, "revision", json!(3)));
+    let (_, _, action, _, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), outcome.as_str()),
+        ("trust_source.update", "success")
+    );
+    assert_eq!(operations(&pool).await, 0);
+
+    // Enabled again: the same create applies at once or goes pending, and a
+    // widening update applies.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    set_policy(&pool, false, false).await;
+    created(&router, &pool, &oidc("new")).await;
+    set_policy(&pool, true, false).await;
+    let pending = post(&router, KEY_TRUST, SOURCES_A, &oidc("newer")).await;
+    pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
+    set_policy(&pool, false, false).await;
+    let enable = acknowledged(with(echo(&revisions[0]), "status", json!("enabled")));
+    let answer = patch(&router, KEY_TRUST, &live_uri, &enable).await;
+    assert_source(&answer, StatusCode::OK, ("ten_a", &enable, 3));
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A pending create and pending widening updates (a rename, a re-enable, a
+/// disable that also renames, whose plan's `status` is `disabled`)
+/// requested while their tenant was enabled and approved after it was
+/// disabled are 409 `tenant_disabled` (lead ruling, 2026-12-11), after the
+/// approval's authorization: the requester, another tenant's
+/// `trust_admin`, the tenant's auditor, and a requester approving its own
+/// operation are 403 first, the same 403 as once the tenant is enabled
+/// again, so the status is no oracle. Nothing is applied and each
+/// operation stays pending. A cancel and a reject of such an operation
+/// still revoke it (200). Once the tenant is enabled again, the same
+/// approvals apply.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_approve_of_a_source_write_in_a_disabled_tenant_is_409_and_applies_nothing() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let live = created(&router, &pool, &oidc("issuer")).await;
+    let off = created(
+        &router,
+        &pool,
+        &with(oidc("off"), "status", json!("disabled")),
+    )
+    .await;
+    let third = created(&router, &pool, &oidc("third")).await;
+    let live_uri = source_uri("ten_a", live["id"].as_str().unwrap());
+    let off_uri = source_uri("ten_a", off["id"].as_str().unwrap());
+    let third_uri = source_uri("ten_a", third["id"].as_str().unwrap());
+    let acknowledged = |body: Value| with(body, "acknowledge_widening", json!(true));
+    set_policy(&pool, true, false).await;
+    let (create_op, create_echo, _) = pending_operation(
+        &post(&router, KEY_TRUST, SOURCES_A, &oidc("new")).await,
+        ("trust_source_create", "adm_trust", 0),
+    );
+    let rename = acknowledged(with(echo(&live), "name", json!("renamed")));
+    let (rename_op, rename_echo, _) = pending_operation(
+        &patch(&router, KEY_TRUST, &live_uri, &rename).await,
+        ("trust_source_update", "adm_trust", 1),
+    );
+    let enable = acknowledged(with(echo(&off), "status", json!("enabled")));
+    let (enable_op, enable_echo, _) = pending_operation(
+        &patch(&router, KEY_TRUST, &off_uri, &enable).await,
+        ("trust_source_update", "adm_trust", 1),
+    );
+    // A disable that also renames: its plan's `status` is `disabled`, yet
+    // it widens.
+    let disable_and_rename = acknowledged(with(
+        with(echo(&third), "name", json!("third-renamed")),
+        "status",
+        json!("disabled"),
+    ));
+    let (narrowing_op, narrowing_echo, _) = pending_operation(
+        &patch(&router, KEY_TRUST, &third_uri, &disable_and_rename).await,
+        ("trust_source_update", "adm_trust", 1),
+    );
+    let (own_op, own_echo, _) = pending_operation(
+        &post(&router, KEY_BOTH, SOURCES_A, &oidc("own")).await,
+        ("trust_source_create", "adm_both", 0),
+    );
+    let (cancel_op, _, _) = pending_operation(
+        &post(&router, KEY_TRUST, SOURCES_A, &oidc("cancelled")).await,
+        ("trust_source_create", "adm_trust", 0),
+    );
+    let moved = acknowledged(with(echo(&live), "discovery_url", json!(DISCOVERY_2)));
+    let (reject_op, _, _) = pending_operation(
+        &patch(&router, KEY_TRUST, &live_uri, &moved).await,
+        ("trust_source_update", "adm_trust", 1),
+    );
+    let ops = [
+        (&create_op, &create_echo),
+        (&rename_op, &rename_echo),
+        (&enable_op, &enable_echo),
+        (&narrowing_op, &narrowing_echo),
+    ];
+    // What the refused callers are told while the tenant is enabled.
+    let refusals = async |router: &Router| {
+        let mut answers = Vec::new();
+        for (id, echo) in ops {
+            for key in [KEY_TRUST, KEY_TRUST_B, KEY_AUD, KEY_CLIENT] {
+                let answer = post(router, key, &approve_uri(id), echo).await;
+                answers.push((answer.status, answer.body));
+            }
+        }
+        let answer = post(router, KEY_BOTH, &approve_uri(&own_op), &own_echo).await;
+        answers.push((answer.status, answer.body));
+        answers
+    };
+    let enabled_refusals = refusals(&router).await;
+    for (status, body) in &enabled_refusals {
+        assert_eq!(*status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, &json!({"error": "forbidden"}));
+    }
+    set_tenant(&pool, "ten_a", "disabled").await;
+
+    let before = snapshot(&pool).await;
+    assert_eq!(refusals(&router).await, enabled_refusals);
+    for (id, echo) in ops.into_iter().chain([(&own_op, &own_echo)]) {
+        let answer = post(&router, KEY_SEC, &approve_uri(id), echo).await;
+        assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+        assert_eq!(outcome(&pool, id).await, "pending", "{id}");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(sources(&pool).await, 3);
+    assert_eq!(
+        stored(&pool, live["id"].as_str().unwrap()).await,
+        ("ten_a".into(), "issuer".into(), "enabled".into(), 1)
+    );
+    assert_eq!(
+        stored(&pool, off["id"].as_str().unwrap()).await,
+        ("ten_a".into(), "off".into(), "disabled".into(), 1)
+    );
+
+    // A cancel and a reject narrow: both still revoke.
+    for (key, id, verb, expected) in [
+        (KEY_TRUST, &cancel_op, "cancel", "cancelled"),
+        (KEY_SEC, &reject_op, "reject", "rejected"),
+    ] {
+        let answer = post(&router, key, &format!("{OP_A}/{id}/{verb}"), &json!({})).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        assert_eq!(answer.body, json!({"id": id, "outcome": expected}));
+        assert_eq!(outcome(&pool, id).await, expected);
+    }
+
+    // Enabled again: the same approvals apply.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    for (id, echo) in ops.into_iter().chain([(&own_op, &own_echo)]) {
+        let answer = post(&router, KEY_SEC, &approve_uri(id), echo).await;
+        assert_eq!(answer.status, StatusCode::OK, "{id}: {:?}", answer.body);
+        assert_eq!(answer.body["result"], "applied");
+        assert_eq!(outcome(&pool, id).await, "applied", "{id}");
+    }
+    assert_eq!(
+        stored(&pool, live["id"].as_str().unwrap()).await,
+        ("ten_a".into(), "renamed".into(), "enabled".into(), 2)
+    );
+    assert_eq!(
+        stored(&pool, off["id"].as_str().unwrap()).await,
+        ("ten_a".into(), "off".into(), "enabled".into(), 2)
+    );
+    assert_eq!(
+        stored(&pool, third["id"].as_str().unwrap()).await,
+        ("ten_a".into(), "third-renamed".into(), "disabled".into(), 2)
+    );
+    assert_eq!(sources(&pool).await, 5);
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

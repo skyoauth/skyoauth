@@ -7,7 +7,10 @@
 //! one clock sample (D28), the locked plan compared with the prepared one
 //! (D24), the egress entries and the `0011` guard, canonical-form
 //! destinations, the tenant path's cancel, a restoration between request
-//! and approval, and races between two connections.
+//! and approval, races between two connections, and the tenant row: a
+//! disabled tenant refuses a widening write and its approve, never a
+//! disable-only plan, whose class the locked row holds it to, and a write
+//! waits for a tenant disable before it locks an entry or a source.
 //!
 //! Every helper here commits the outer transaction even when the call
 //! returned an error, so each refusal also shows that the call's savepoint
@@ -4401,5 +4404,317 @@ async fn the_source_approval_reads_the_policy_again() {
     );
     assert_eq!(last_event(&pool).await.3, "trust_source.update");
     assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The result of `task`, once finished, as `Ok(())` or its error's `Debug`.
+async fn outcome_of<T, E: Debug>(task: JoinHandle<Result<T, E>>) -> Result<(), String> {
+    finished(task)
+        .await
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+}
+
+/// `status` set on the tenant `id` with plain SQL (its revision advanced).
+async fn set_tenant(pool: &PgPool, id: &str, status: &str) {
+    sqlx::query("UPDATE tenant SET status = $2, revision = revision + 1 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The tenant status at the approve of an update decides its read from the
+/// plan's own class, before the source row is locked (lead ruling,
+/// 2026-12-11), and that decision cannot be fooled: in a disabled tenant a
+/// plan that claims to be disable-only (`status` `disabled`, `changed`
+/// only `status`; written outside the service, since the request applies
+/// such an update at once) skips the tenant only to be held to its class
+/// against the row locked at its revision: the row moved since is
+/// `StaleRevision` (409 `stale_revision`), and members that are not the
+/// row's are `PlanIntegrity`, never applied. A widening plan, a stale one
+/// included, a re-enable whose `changed` is only `status`, and a disable
+/// that also renames (`status` `disabled`, `changed` naming `name` too)
+/// are `TenantDisabled` before the row. Nothing is written and the clock is not
+/// sampled. A disable-only plan that holds on the locked row applies in the
+/// disabled tenant, without the tenant row (a tenant status write does not
+/// wait for it). Enabled again, the stale widening plan is
+/// `StaleRevision` and the re-enable applies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_disable_only_plan_skips_the_tenant_only_as_the_locked_rows_class() {
+    let (db, pool) = seeded().await;
+    let source = direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    let off = direct_create(
+        &pool,
+        &NewTrustSource {
+            status: Status::Disabled,
+            ..oidc("src_1", DISCOVERY_2)
+        },
+    )
+    .await;
+    set_policy(&pool, true, false).await;
+    // At revision 1, before the row moves: a disable-only plan, a rename,
+    // and a re-enable of the disabled source.
+    let stale_disable = update_plan(
+        "src_0",
+        &with_status(&source, Status::Disabled),
+        &["status"],
+    );
+    let rename = update_plan("src_0", &renamed(&source, "renamed"), &["name"]);
+    let reenable = update_plan("src_1", &with_status(&off, Status::Enabled), &["status"]);
+    let mut echoes = Vec::new();
+    for (id, plan) in [
+        ("op_s", stale_disable),
+        ("op_w", rename),
+        ("op_e", reenable),
+    ] {
+        echoes.push(insert_raw(&pool, &raw(id, UPDATE, 1, plan, None)).await);
+    }
+    let moved = direct_update(&pool, "src_0", 1, &renamed(&source, "moved"))
+        .await
+        .unwrap();
+    assert_eq!(moved.revision, 2);
+    // At revision 2: a plan that claims to be disable-only but names the
+    // row's earlier members, and a genuine disable-only plan.
+    let forged = TrustSourceChanges {
+        status: Status::Disabled,
+        ..changes(&source)
+    };
+    let forged = update_plan("src_0", &forged, &["status"]);
+    let genuine = update_plan("src_0", &with_status(&moved, Status::Disabled), &["status"]);
+    // A disable that also renames: `status` `disabled`, yet widening.
+    let disable_and_rename = TrustSourceChanges {
+        status: Status::Disabled,
+        ..renamed(&moved, "renamed")
+    };
+    let disable_and_rename = update_plan("src_0", &disable_and_rename, &["name", "status"]);
+    for (id, plan) in [
+        ("op_f", forged),
+        ("op_g", genuine),
+        ("op_d", disable_and_rename),
+    ] {
+        echoes.push(insert_raw(&pool, &raw(id, UPDATE, 2, plan, None)).await);
+    }
+    let ids = ["op_s", "op_w", "op_e", "op_f", "op_g", "op_d"];
+    let mut prepared = Vec::new();
+    for id in ids {
+        prepared.push(prepare(&pool, "key_sec1", id).await.unwrap());
+    }
+    set_tenant(&pool, "ten_a", "disabled").await;
+
+    let clock = TestClock::new(at(10));
+    let before = snapshot(&pool).await;
+    for (index, expected, code) in [
+        (0, "Source(Registry(StaleRevision))", "stale_revision"),
+        (1, "Source(TenantDisabled)", "tenant_disabled"),
+        (2, "Source(TenantDisabled)", "tenant_disabled"),
+        (3, "PlanIntegrity", "server_error"),
+        (5, "Source(TenantDisabled)", "tenant_disabled"),
+    ] {
+        let result = approve(&pool, "key_sec1", &prepared[index], &echoes[index], &*clock).await;
+        let status = if code == "server_error" { 500 } else { 409 };
+        assert_eq!(
+            wire(&from_approval(result.as_ref().unwrap_err())),
+            (status, code),
+            "{}",
+            ids[index]
+        );
+        refused(result, expected);
+    }
+    assert_eq!(clock.samples(), 0);
+    assert_eq!(snapshot(&pool).await, before);
+    for id in ids {
+        assert_eq!(operation(&pool, id).await.outcome, "pending", "{id}");
+    }
+
+    // The disable-only plan that holds on the locked row applies in the
+    // disabled tenant, and its approval holds no tenant row lock that a
+    // tenant status write would wait for.
+    let (mut holder, _) = connection(&pool).await;
+    let mut held = holder.begin().await.unwrap();
+    let row =
+        applied_source(approve_in(&mut held, "key_sec1", &prepared[4], &echoes[4], &*clock).await);
+    assert_eq!(
+        (row.name.as_str(), row.status, row.revision),
+        ("moved", Status::Disabled, 3)
+    );
+    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    held.commit().await.unwrap();
+    holder.close().await.unwrap();
+    assert_eq!(operation(&pool, "op_g").await.outcome, "applied");
+
+    // Enabled again: the stale rename is the write's own refusal, and the
+    // re-enable applies.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    refused(
+        approve(&pool, "key_sec1", &prepared[1], &echoes[1], &*clock).await,
+        "Source(Registry(StaleRevision))",
+    );
+    let row = applied_source(approve(&pool, "key_sec1", &prepared[2], &echoes[2], &*clock).await);
+    assert_eq!(
+        (row.id.as_str(), row.status, row.revision),
+        ("src_1", Status::Enabled, 2)
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A tenant disable committed while a source request or approval waits for
+/// the tenant row is seen by it (`READ COMMITTED`): a create and a
+/// widening update, each applied at once (the gate off) and pending (under
+/// it), and the approve of a pending create and of a pending update each
+/// wait for the uncommitted tenant status write and are then
+/// `TenantDisabled`, writing nothing. While each waits it holds no egress
+/// entry and no source row: the tenant row comes before both in the lock
+/// order. A request or an approval that holds the tenant row `FOR SHARE`
+/// makes a tenant status write wait, and another `FOR SHARE` does not.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_source_write_waits_for_a_tenant_disable_and_then_refuses() {
+    let (db, pool) = seeded().await;
+    let source = direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    set_policy(&pool, true, false).await;
+    let create_op =
+        pending(submit_create(&pool, "key_trust", "op_c", true, &oidc("src_1", DISCOVERY)).await);
+    let update_op = pending(
+        submit_update(
+            &pool,
+            "key_trust",
+            "op_u",
+            true,
+            ("src_0", 1),
+            &renamed(&source, "renamed"),
+        )
+        .await,
+    );
+    let prepared_create = prepare(&pool, "key_sec1", "op_c").await.unwrap();
+
+    // Held: a pending request and an approval each keep the tenant row
+    // `FOR SHARE` until they commit.
+    let (mut holder, _) = connection(&pool).await;
+    let mut held = holder.begin().await.unwrap();
+    let event_id = "evt_op_h".to_owned();
+    pending(
+        submit_create_source(
+            &mut held,
+            &submission("key_trust", "op_h", &event_id, true),
+            &oidc("src_2", DISCOVERY),
+        )
+        .await,
+    );
+    assert!(conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR SHARE").await);
+    held.rollback().await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    let clock = TestClock::new(at(10));
+    applied_source(
+        approve_in(
+            &mut held,
+            "key_sec1",
+            &prepared_create,
+            &echo(&create_op),
+            &*clock,
+        )
+        .await,
+    );
+    assert!(conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR SHARE").await);
+    held.rollback().await.unwrap();
+    holder.close().await.unwrap();
+
+    for case in [
+        "applied create",
+        "applied update",
+        "create",
+        "update",
+        "approve create",
+        "approve update",
+    ] {
+        // The applied cases with the gate off, the others under it.
+        set_policy(&pool, !case.starts_with("applied"), false).await;
+        let before = snapshot(&pool).await;
+        let (mut disabler, disabler_pid) = connection(&pool).await;
+        let mut disabling = disabler.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
+        )
+        .execute(&mut *disabling)
+        .await
+        .unwrap();
+        let (pid, task): (i32, JoinHandle<Result<(), String>>) = match case {
+            "create" | "applied create" => {
+                let (pid, task) =
+                    spawn_submit_create(&pool, "op_x", oidc("src_3", DISCOVERY)).await;
+                (pid, tokio::spawn(outcome_of(task)))
+            }
+            "update" | "applied update" => {
+                let (mut connection, pid) = connection(&pool).await;
+                let changes = renamed(&source, "other");
+                let task = tokio::spawn(async move {
+                    let mut transaction = connection.begin().await.unwrap();
+                    let result = submit_update_source(
+                        &mut transaction,
+                        &submission("key_trust", "op_y", "evt_op_y", true),
+                        "ten_a",
+                        "src_0",
+                        1,
+                        &changes,
+                    )
+                    .await;
+                    transaction.commit().await.unwrap();
+                    connection.close().await.unwrap();
+                    result.map(|_| ()).map_err(|e| format!("{e:?}"))
+                });
+                (pid, task)
+            }
+            approve_case => {
+                let (id, op) = if approve_case == "approve create" {
+                    ("op_c", &create_op)
+                } else {
+                    ("op_u", &update_op)
+                };
+                let prepared = prepare(&pool, "key_sec1", id).await.unwrap();
+                let (pid, task) =
+                    spawn_approve(&pool, "key_sec1", prepared, echo(op), clock.clone()).await;
+                (pid, tokio::spawn(outcome_of(task)))
+            }
+        };
+        wait_until_blocked(&pool, pid, disabler_pid, &task).await;
+        // Waiting at the tenant row: no entry and no source row held yet.
+        assert!(
+            !conflicts(
+                &pool,
+                "egress_allowlist_entry",
+                "id",
+                "egr_disc",
+                "FOR NO KEY UPDATE"
+            )
+            .await,
+            "{case}"
+        );
+        assert!(
+            !conflicts(&pool, "trust_source", "id", "src_0", "FOR NO KEY UPDATE").await,
+            "{case}"
+        );
+        disabling.commit().await.unwrap();
+        disabler.close().await.unwrap();
+        let result = finished(task).await;
+        let expected = if case.starts_with("approve") {
+            "Source(TenantDisabled)"
+        } else {
+            "TenantDisabled"
+        };
+        assert_eq!(result, Err(expected.to_owned()), "{case}");
+        assert_eq!(snapshot(&pool).await, before, "{case}");
+        set_tenant(&pool, "ten_a", "enabled").await;
+    }
+    // Only the held approval above sampled the clock, and rolled back.
+    assert_eq!(clock.samples(), 1);
+    for id in ["op_c", "op_u"] {
+        assert_eq!(operation(&pool, id).await.outcome, "pending", "{id}");
+    }
+    assert_eq!(source_row(&pool, "src_0").await.unwrap(), source);
     db.drop([pool]).await;
 }

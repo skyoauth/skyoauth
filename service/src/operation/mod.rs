@@ -151,18 +151,28 @@
 //!    refuses (an approver without the role, the requester, an operation
 //!    outside the path) learns nothing of its status. A source create: a
 //!    plan whose tenant is not the operation's is
-//!    [`ApprovalError::PlanIntegrity`] (inferred), then the create's steps
+//!    [`ApprovalError::PlanIntegrity`] (inferred), then the operation's
+//!    tenant row `FOR SHARE`, a disabled tenant being
+//!    [`SourceWriteError::TenantDisabled`] (lead ruling, 2026-12-11, as for
+//!    a keyset create), then the create's steps
 //!    (the syntax, the algorithm names, the egress entries `FOR SHARE`, the
 //!    insert). A source
-//!    update: the source row `FOR NO KEY UPDATE` at `expected_revision`, a
+//!    update: the tenant row as for a create, unless the plan is
+//!    disable-only (its `status` `disabled` and its `changed` naming no
+//!    other member; the request applies such an update at once, so only a
+//!    plan written outside the service is one), then the source row
+//!    `FOR NO KEY UPDATE` at `expected_revision`, a
 //!    plan whose `changed` is not what its changes change on that row
-//!    ([`ApprovalError::PlanIntegrity`], inferred), then the update's steps
+//!    ([`ApprovalError::PlanIntegrity`], inferred; so a plan that skipped
+//!    the tenant is disable-only against the locked row, or is refused),
+//!    then the update's steps
 //!    (the changed destinations, the algorithm names the update adds, their
 //!    entries, the compare-and-set, which
 //!    takes the row `FOR UPDATE` and may wait for a token exchange's
 //!    `FOR KEY SHARE`). The class (Q2) is not decided again (inferred: the
 //!    revision pins the row it was read from). A source write's refusal,
-//!    its stale revision included, is [`ApprovalError::Source`]. An
+//!    its stale revision and a disabled tenant included, is
+//!    [`ApprovalError::Source`]. An
 //!    operator kind reruns its direct write's checks and registry writes
 //!    from the plan ([`crate::admin::operator`], "Pending operations"):
 //!    the key's check (enrollment, rotation), the operator's existence
@@ -280,7 +290,10 @@
 //! row; `docs/proposals/signature-algorithm-policy.md`, slice 2); the
 //! `tenant` row `FOR SHARE` (a keyset request, after the
 //! policy row, and a keyset approve, after the operation row; see
-//! [`crate::trust::keyset`], "Order and locks"; a tenant role binding's
+//! [`crate::trust::keyset`], "Order and locks"; a source create's or
+//! update's request after the policy row, and its approve after the
+//! operation and policy rows but for a disable-only update plan; see
+//! [`crate::trust::source`], "Order and locks"; a tenant role binding's
 //! request after the policy row and its approve after the operation row;
 //! a cancel or a reject takes none); the `trust_keyset` row `FOR NO KEY UPDATE` (a keyset request
 //! and approve) or the `trust_source` row `FOR NO KEY UPDATE` (a source
@@ -718,7 +731,9 @@ pub enum ApprovalError {
     /// ([`RegistryError::StaleRevision`] inside), a destination that is not
     /// canonical or whose egress entry is missing or disabled, a database
     /// constraint (the `0004` checks, the unique keys, the `0011` egress
-    /// guard). The operation stays pending (D14).
+    /// guard), a tenant disabled since the request of a create or a
+    /// widening update ([`SourceWriteError::TenantDisabled`]; lead ruling,
+    /// 2026-12-11). The operation stays pending (D14).
     Source(SourceWriteError),
     /// The operator write of an approved operator kind refused it, as it
     /// refuses the direct write ([`crate::admin::operator`]): a missing
