@@ -9,7 +9,8 @@ Line numbers refer to `main` at `5b13da9`. Labels, as in
 here that no source fixes; **(inferred)** a reading of the sources that no
 text states; **(to verify)** a claim not checked in this repository;
 **(to measure)** a number nobody has measured. The lead's open points are
-marked **Decision for the lead**; this note decides none of them.
+marked **Decision for the lead** in the text; the lead's decisions on them
+are recorded in the last section ("Decisions").
 
 ## Who decided what
 
@@ -386,41 +387,41 @@ new sentence says so).
   Whether the ruling touches the browsers an SPA's users run on macOS or
   Windows is not said; read as out of scope (inferred), D9.
 
-## Decisions for the lead
+## Decisions
 
-- **D1. The hashed rows.** Keep the A41 and A64 row edits, with TEST
-  landing A1 and A2 on this branch (the `conformance-registry` job fails
-  until then), or revert the two row edits and rely on the §8 paragraph.
-  Decision for the lead.
-- **D2. The deferred legs.** Remove the macOS and Windows legs from the
-  stages and the layout's leg catalogue now (B1-B8, as proposed), or keep
-  the leg strings in the catalogue unused. With them kept,
-  `gen-conformance-registry.mjs`'s `defaultLegs` would give them to any
-  new stage without `legs` (inferred from the code). Decision for the
-  lead.
-- **D3. The env name.** Keep `native-3os` (proposed: no rename churn
-  across the registry, the layout and the scripts) or rename it. Decision
-  for the lead.
-- **D4. The `operator` job.** Keep a one-leg job for the
-  `operator/ubuntu` leg string (proposed, B9), or fold it into
-  `service-nextest` and change the leg; keep the CR check's Windows
-  self-probe or simplify it. Decision for the lead.
-- **D5. The code.** K1, K1 with K2 (recommended), or K3. Decision for the
-  lead.
-- **D6. New platform code in S9a and S9c.** Whether S9a still writes a
-  non-Unix `--key` branch (option (b)'s), and whether S9c still parses
-  `macos-keychain` and `windows-cng`. Decision for the lead.
-- **D7. The readings.** "The first release" as in T13.11 and alpha
-  releases Linux only too; "altogether" covering the M4 native Rust client
-  (ADR-017 item 14, T40.10, A41). Decision for the lead, with the user if
-  needed.
-- **D8. The crate choice for T13.11.** Whether the deferral of the
-  C-toolchain platforms changes the weight of a C-backed crate
-  (`aws-lc-rs`, `pqcrypto-mldsa`, `oqs`) against a pure-Rust one.
-  Decision for the lead (the crate choice is the user's, U7).
-- **D9. Browsers.** Whether the ruling touches the SPA library's
-  supported browsers on macOS and Windows (read here as no). Decision for
-  the lead.
+Decided by the lead (2026-12-11), on this note's points. D7 is decided as
+an inferred reading and awaits the user.
+
+- **D1. The hashed rows.** Decided by the lead: keep the A41 and A64 row
+  edits; TEST lands the two `matrix_sha256` lines (A1, A2) as one commit
+  on this branch (the `conformance-registry` job fails until then).
+- **D2. The deferred legs.** Decided by the lead: remove the macOS and
+  Windows legs from the stages and the layout's leg catalogue (B1-B8);
+  "deferred" is recorded in tasks §8 and in this note, to be restored when
+  the platforms return. These edits go in a second change after this one
+  merges.
+- **D3. The env name.** Decided by the lead: keep `native-3os` (no rename
+  churn), with a one-line note that it runs one OS for now.
+- **D4. The `operator` job.** Decided by the lead: keep a one-leg
+  `operator` job on ubuntu (B9). The CR check's Windows self-probe stays
+  unless removing it is trivial and safe, a call made in the second
+  change; this change makes no CI edit.
+- **D5. The code.** Decided by the lead: K1 with K2. The `cfg(not(unix))`
+  code is kept, nothing is deleted. The compile-only Windows-target check
+  on Linux is a separate, later item for TEST to verify the feasibility
+  of, not part of this change.
+- **D6. New platform code in S9a and S9c.** Decided by the lead: none.
+  S9a writes no non-Unix `--key` branch, and S9c does not parse
+  `macos-keychain` or `windows-cng` in the first release.
+- **D7. The readings.** Decided by the lead as inferred readings, awaiting
+  the user: "the first release" as in T13.11 and alpha releases Linux only
+  too; "altogether" covering the M4 native Rust client (ADR-017 item 14,
+  T40.10, A41). Kept labelled (inferred) in the text.
+- **D8. The crate choice for T13.11.** No change from the deferral: the
+  user already ruled one provider, `aws-lc-rs`, for TLS and for the
+  recovery pair (the migration is planned in its own note).
+- **D9. Browsers.** Decided by the lead: unaffected; the ruling does not
+  touch the SPA library's supported browsers.
 
 ## Not verified
 
