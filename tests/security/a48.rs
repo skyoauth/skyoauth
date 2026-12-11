@@ -3426,3 +3426,629 @@ async fn a48_neg_an_enrollment_whose_credential_id_is_taken_rolls_back_its_ident
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
+
+// --- operator operations at the wire (S5c wire probes) ---
+//
+// The scenario-layer wire form of the operator kinds (S5d serves their
+// routes): the four gated operator writes are requested through the admin
+// router (`skyoauth_service::admin_http::admin_router`, driven with
+// `tower::ServiceExt::oneshot` through the tests' fake acceptor
+// `admin_http::test_support::with_admin_peer`, as `security::a49_wire` and
+// `security::a22_wire` drive it) on [`operator_fixture`]'s database (the
+// gate on), and their approve, cancel and reject are probed for the bytes
+// they answer and for what those bytes do not reveal. Every error answer is
+// compared with the wire error catalogue
+// (`tests/conformance/fixtures/_wire/errors.v1.json`, through
+// `security::wire_fixture`), never with a typed code, and every refusal
+// leaves the whole database and the audit chain as they were
+// (`security::ledger`). The semantics of these refusals (which store states
+// an approve refuses, the outcomes) are the service tests'
+// (`service/tests/admin_http_operators.rs`:
+// `an_approval_the_stored_state_refuses_is_not_approvable`,
+// `operator_operations_are_cancelled_and_rejected`) and the library tests'
+// above; these tests add the answers' bytes: one 409 for the four kinds,
+// the toggle's bytes for an operator operation's cancel and reject, and a
+// tenant path's answers equal to those for an ID that does not exist.
+//
+// Not probed here: an approve that applies but whose response body is
+// compared byte for byte (its object is the service tests'), the
+// deadlock's 503, and an expired operator operation on the wire.
+
+/// The router's clock: an hour after [`at`]`(0)`, after
+/// [`operator_fixture`]'s writes and before any operation requested
+/// through the router expires (a day after its request).
+const OW_HOUR: u64 = 3_600_000_000;
+
+/// The seeds of the keys the wire requests enroll and add ([`spki`]).
+const OW_ENROLL: u8 = 0x71;
+const OW_ADD: u8 = 0x72;
+
+/// An operation ID that no row holds.
+const OW_MISSING: &str = "op_ow_missing";
+
+/// The tenant paths probed: the requester's own tenant (`adm_both` is
+/// `trust_admin` of `ten_a`), another, and one that does not exist.
+const OW_TENANTS: [&str; 3] = ["ten_a", "ten_b", "ten_missing"];
+
+/// [`operator_fixture`] and the admin router on its database, with the
+/// router's clock at [`OW_HOUR`] and its IDs from [`SequentialIds`] (a seed
+/// of its own: the fixture's IDs are literal).
+async fn ow_fixture() -> (TestDb, PgPool, axum::Router) {
+    use std::sync::Arc;
+
+    use skyoauth_service::admin_http::{AdminState, admin_router};
+
+    let (db, pool) = operator_fixture().await;
+    let state = AdminState::new(pool.clone(), Arc::new(FixedClock(at(OW_HOUR))))
+        .with_ids(Arc::new(SequentialIds::with_seed(0x5c)));
+    (db, pool, admin_router(state))
+}
+
+/// `method uri` with `body` and `Content-Type: application/json`, with the
+/// verified peer `peer` (the fake acceptor's).
+async fn ow_send(
+    router: &axum::Router,
+    peer: &str,
+    method: axum::http::Method,
+    uri: &str,
+    body: &str,
+) -> super::wire_fixture::Answer {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use skyoauth_service::admin_http::test_support::with_admin_peer;
+    use tower::ServiceExt;
+
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let request = with_admin_peer(request, peer);
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    super::wire_fixture::Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// `GET uri` with the verified peer `peer`.
+async fn ow_get(router: &axum::Router, peer: &str, uri: &str) -> super::wire_fixture::Answer {
+    super::wire_fixture::get_with(router, Some(peer), uri, &[]).await
+}
+
+/// The URI of the operation `id` on the instance path (`None`) or on the
+/// path of `tenant`, with `/action` when given.
+fn ow_uri(tenant: Option<&str>, id: &str, action: Option<&str>) -> String {
+    let path = match tenant {
+        None => format!("/admin/v1/operations/{id}"),
+        Some(tenant) => format!("/admin/v1/tenants/{tenant}/operations/{id}"),
+    };
+    match action {
+        None => path,
+        Some(action) => format!("{path}/{action}"),
+    }
+}
+
+/// Unpadded base64url (RFC 4648 section 5), written out here so the test
+/// does not share the server's codec.
+fn ow_base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut block = [0u8; 3];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from(block[0]) << 16 | u32::from(block[1]) << 8 | u32::from(block[2]);
+        for index in 0..=chunk.len() {
+            let sextet = (bits >> (18 - 6 * index)) & 0x3f;
+            text.push(char::from(ALPHABET[sextet as usize]));
+        }
+    }
+    text
+}
+
+/// The four gated operator writes at the wire, each acknowledged: the kind
+/// of its pending operation, the method, the URI and the body. The
+/// enrollment of [`spki`]`(`[`OW_ENROLL`]`)`, the rotation of `adm_target`
+/// to [`spki`]`(`[`OW_ADD`]`)`, a `trust_admin` binding of `adm_target` in
+/// `ten_a` (a tenant binding, still an instance operation) and the
+/// re-enable of `rb_target_off` at revision 1.
+fn ow_requests() -> [(&'static str, axum::http::Method, &'static str, String); 4] {
+    use axum::http::Method;
+
+    let key_body = |n: u8| {
+        json!({
+            "public_key_der": ow_base64url(&spki(n)),
+            "trust_anchor_ref": ANCHOR,
+            "acknowledge_widening": true,
+        })
+        .to_string()
+    };
+    [
+        (
+            "operator_enroll",
+            Method::POST,
+            "/admin/v1/operators",
+            key_body(OW_ENROLL),
+        ),
+        (
+            "operator_credential_add",
+            Method::POST,
+            "/admin/v1/operators/adm_target/credentials",
+            key_body(OW_ADD),
+        ),
+        (
+            "operator_role_binding_create",
+            Method::POST,
+            "/admin/v1/operator-roles",
+            json!({
+                "admin_id": "adm_target",
+                "role": "trust_admin",
+                "tenant_id": "ten_a",
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+        (
+            "operator_role_binding_enable",
+            Method::PATCH,
+            "/admin/v1/operator-roles/rb_target_off",
+            json!({
+                "status": "enabled",
+                "expected_revision": 1,
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+    ]
+}
+
+/// The pending operation of a 202 `answer` of the kind `kind` requested
+/// by `actor`: an instance operation (`tenant_id` null).
+#[track_caller]
+fn ow_pending(answer: &super::wire_fixture::Answer, kind: &str, actor: &str) -> Value {
+    assert_eq!(
+        answer.status,
+        axum::http::StatusCode::ACCEPTED,
+        "{kind}: {:?}",
+        answer.body
+    );
+    let json = answer.json();
+    assert_eq!(json["result"], "pending", "{kind}");
+    let operation = json["operation"].clone();
+    assert_eq!(operation["kind"], kind);
+    assert_eq!(operation["tenant_id"], Value::Null, "{kind}");
+    assert_eq!(operation["actor_id"], actor, "{kind}");
+    assert_eq!(operation["outcome"], "pending", "{kind}");
+    operation
+}
+
+/// Each of [`ow_requests`] by the peer `peer`, the operator `actor`: four
+/// pending operations, in that order.
+async fn ow_request_all(router: &axum::Router, peer: &str, actor: &str) -> Vec<Value> {
+    let mut operations = Vec::new();
+    for (kind, method, uri, body) in ow_requests() {
+        let answer = ow_send(router, peer, method, uri, &body).await;
+        operations.push(ow_pending(&answer, kind, actor));
+    }
+    operations
+}
+
+/// A toggle request by `peer` (`actor`) that turns the gate off at the
+/// policy's `revision`, acknowledged: a pending
+/// `instance_security_policy_update`, the operator kinds' sibling
+/// instance operation.
+async fn ow_toggle(router: &axum::Router, peer: &str, actor: &str, revision: i64) -> Value {
+    let body = json!({
+        "widening_second_approver": false,
+        "expected_revision": revision,
+        "acknowledge_widening": true,
+    })
+    .to_string();
+    let answer = ow_send(
+        router,
+        peer,
+        axum::http::Method::PATCH,
+        "/admin/v1/instance-security-policy",
+        &body,
+    )
+    .await;
+    ow_pending(&answer, "instance_security_policy_update", actor)
+}
+
+/// The ID of `operation`.
+fn ow_id(operation: &Value) -> &str {
+    operation["id"].as_str().unwrap()
+}
+
+/// The approve body that echoes `operation`.
+fn ow_echo(operation: &Value) -> String {
+    json!({
+        "request_digest": operation["request_digest"],
+        "expected_revision": operation["expected_revision"],
+    })
+    .to_string()
+}
+
+/// What an answer about `operation` must not carry: its ID, digest and
+/// requester, every string of its plan (IDs, key bytes, the trust anchor
+/// reference, the tenant), the keys and identities the requests name, the
+/// target operator, its bindings and the tenants.
+fn ow_traces(operation: &Value) -> Vec<String> {
+    let mut traces: Vec<String> = ["id", "request_digest", "actor_id"]
+        .iter()
+        .map(|member| operation[*member].as_str().unwrap().to_owned())
+        .collect();
+    let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
+    for value in plan.as_object().unwrap().values() {
+        if let Some(text) = value.as_str() {
+            traces.push(text.to_owned());
+        }
+    }
+    for n in [OW_ENROLL, OW_ADD] {
+        traces.push(ow_base64url(&spki(n)));
+        traces.push(identity_of(n));
+    }
+    for trace in [
+        "adm_target",
+        "rb_target_off",
+        "ten_a",
+        "ten_b",
+        "ten_missing",
+        ANCHOR,
+    ] {
+        traces.push(trace.to_owned());
+    }
+    traces
+}
+
+/// Neither the body nor a header of `answer` carries any of `traces`.
+#[track_caller]
+fn ow_assert_no_trace(answer: &super::wire_fixture::Answer, traces: &[String], what: &str) {
+    let body = String::from_utf8_lossy(&answer.body);
+    for trace in traces {
+        assert!(
+            !body.contains(trace.as_str()),
+            "{what}: the body carries {trace}"
+        );
+        for (name, value) in &answer.headers {
+            assert!(
+                !String::from_utf8_lossy(value.as_bytes()).contains(trace.as_str()),
+                "{what}: the header {name} carries {trace}"
+            );
+        }
+    }
+}
+
+/// A cancel or reject probe: its peer, its path's tenant (`None`: the
+/// instance path) and its action.
+type OwRevoke = (&'static str, Option<&'static str>, &'static str);
+
+/// The probe `revoke` of the operation `id`, with the body `{}`.
+async fn ow_revoke(
+    router: &axum::Router,
+    (peer, tenant, action): OwRevoke,
+    id: &str,
+) -> super::wire_fixture::Answer {
+    let uri = ow_uri(tenant, id, Some(action));
+    ow_send(router, peer, axum::http::Method::POST, &uri, "{}").await
+}
+
+/// Each of `probes` on each of `operations` answers its catalogue entry,
+/// carries none of [`ow_traces`], and is byte for byte the answer to the
+/// same probe on the toggle of `toggles` of the same index parity and, on
+/// a tenant path, the answer to the same probe on [`OW_MISSING`].
+async fn ow_check_revocations(
+    router: &axum::Router,
+    operations: &[Value],
+    toggles: &[Value; 2],
+    probes: &[(OwRevoke, &super::wire_fixture::WireError)],
+    stage: &str,
+) {
+    use super::wire_fixture::assert_wire_error;
+
+    for (index, operation) in operations.iter().enumerate() {
+        let kind = operation["kind"].as_str().unwrap();
+        let toggle = &toggles[index % 2];
+        let traces = ow_traces(operation);
+        for &(probe, expected) in probes {
+            let (peer, tenant, action) = probe;
+            let what = format!("{stage}: {kind}: {action} on {tenant:?} by {peer}");
+            let answer = ow_revoke(router, probe, ow_id(operation)).await;
+            assert_wire_error(&answer, expected, &what);
+            ow_assert_no_trace(&answer, &traces, &what);
+            let as_toggle = ow_revoke(router, probe, ow_id(toggle)).await;
+            assert_eq!(answer, as_toggle, "{what}: not the toggle's answer");
+            if tenant.is_some() {
+                let missing = ow_revoke(router, probe, OW_MISSING).await;
+                assert_eq!(answer, missing, "{what}: not a missing one's answer");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a48_neg_an_approval_the_stored_state_refuses_is_the_same_409_for_all_four_operator_kinds()
+{
+    use axum::http::{Method, StatusCode};
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let (db, pool, router) = ow_fixture().await;
+    let operations = ow_request_all(&router, REQ, "adm_req").await;
+
+    // Since the requests, the stored state refuses each plan: the
+    // enrollment's key and the rotation's key registered by another
+    // operator, the binding the create plans created, and the revision of
+    // the binding the enable plans moved (enabled, then disabled again).
+    credential(&pool, "crd_ow_enrolled", "adm_aud", &identity_of(OW_ENROLL)).await;
+    credential(&pool, "crd_ow_added", "adm_aud", &identity_of(OW_ADD)).await;
+    registry::test_support::create_admin_role_binding(
+        &pool,
+        &NewAdminRoleBinding {
+            id: "rb_ow_since".into(),
+            admin_id: "adm_target".into(),
+            role: AdminRole::TrustAdmin,
+            tenant_id: Some("ten_a".into()),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    for (revision, status) in [(1, Status::Enabled), (2, Status::Disabled)] {
+        registry::test_support::update_admin_role_binding(
+            &pool,
+            "rb_target_off",
+            revision,
+            &AdminRoleBindingChanges { status },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(binding_revision(&pool, "rb_target_off").await, 3);
+
+    // The reads before the approvals, by the approver.
+    let mut reads = Vec::new();
+    for operation in &operations {
+        let answer = ow_get(&router, SEC, &ow_uri(None, ow_id(operation), None)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        assert_eq!(answer.json(), *operation);
+        reads.push(answer);
+    }
+
+    let before = whole(&pool).await;
+    let not_approvable = wire_error("not_approvable");
+    let mut answers = Vec::new();
+    for (operation, read) in operations.iter().zip(&reads) {
+        let id = ow_id(operation);
+        let kind = operation["kind"].as_str().unwrap();
+        let traces = ow_traces(operation);
+        // Approved twice by a distinct instance security_admin: the same
+        // 409 each time, which no retry turns into anything else.
+        for attempt in 1..=2 {
+            let what = format!("{kind}: approve {attempt}");
+            let answer = ow_send(
+                &router,
+                SEC,
+                Method::POST,
+                &ow_uri(None, id, Some("approve")),
+                &ow_echo(operation),
+            )
+            .await;
+            assert_wire_error(&answer, &not_approvable, &what);
+            ow_assert_no_trace(&answer, &traces, &what);
+            answers.push(answer);
+        }
+        // Still pending: the read answers as before, byte for byte.
+        let again = ow_get(&router, SEC, &ow_uri(None, id, None)).await;
+        assert_eq!(again, *read, "{kind}: the read moved");
+        assert_eq!(again.json()["outcome"], "pending", "{kind}");
+    }
+    // One answer for the four kinds: nothing in it says which kind, which
+    // plan or which stored row refused it.
+    assert_eq!(answers.len(), 8);
+    for answer in &answers {
+        assert_eq!(*answer, answers[0]);
+    }
+    assert_unchanged("the refused approvals", &before, &whole(&pool).await);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_cancel_and_reject_of_an_operator_operation_answer_as_the_toggles_do() {
+    use axum::http::StatusCode;
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::wire_error;
+
+    let (db, pool, router) = ow_fixture().await;
+    // Requested by adm_both, instance security_admin and trust_admin of
+    // ten_a, so its cancel on ten_a's path passes the path's role check and
+    // reaches the operation.
+    let operations = ow_request_all(&router, BOTH, "adm_both").await;
+    let revision = flag(&policy(&pool).await).0;
+    // The toggle's operations: [0] is cancelled, [1] rejected.
+    let toggles = [
+        ow_toggle(&router, BOTH, "adm_both", revision).await,
+        ow_toggle(&router, BOTH, "adm_both", revision).await,
+    ];
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let not_approvable = wire_error("not_approvable");
+
+    // Pending: another's cancel and the requester's reject are 403 on the
+    // instance path; on a tenant path the operation is a missing one.
+    let before = whole(&pool).await;
+    ow_check_revocations(
+        &router,
+        &operations,
+        &toggles,
+        &[
+            ((SEC, None, "cancel"), &forbidden),
+            ((BOTH, None, "reject"), &forbidden),
+            ((BOTH, Some("ten_a"), "cancel"), &not_found),
+            ((SEC, Some("ten_a"), "reject"), &not_found),
+        ],
+        "pending",
+    )
+    .await;
+    assert_unchanged("the pending probes", &before, &whole(&pool).await);
+    for operation in operations.iter().chain(&toggles) {
+        let read = ow_get(&router, SEC, &ow_uri(None, ow_id(operation), None)).await;
+        assert_eq!(read.json()["outcome"], "pending");
+    }
+
+    // Only the requester cancels, another security_admin rejects: the
+    // even ones and toggles[0] are cancelled, the odd ones and toggles[1]
+    // rejected, each answer the toggle's but for the operation's ID.
+    let settle = |index: usize| {
+        if index.is_multiple_of(2) {
+            (BOTH, "cancel", "cancelled")
+        } else {
+            (SEC, "reject", "rejected")
+        }
+    };
+    let mut settled_toggles = Vec::new();
+    for (index, toggle) in toggles.iter().enumerate() {
+        let (peer, action, outcome) = settle(index);
+        let answer = ow_revoke(&router, (peer, None, action), ow_id(toggle)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        assert_eq!(
+            answer.json(),
+            json!({"id": ow_id(toggle), "outcome": outcome})
+        );
+        settled_toggles.push(answer);
+    }
+    for (index, operation) in operations.iter().enumerate() {
+        let (peer, action, outcome) = settle(index);
+        let kind = operation["kind"].as_str().unwrap();
+        let answer = ow_revoke(&router, (peer, None, action), ow_id(operation)).await;
+        let toggle = &settled_toggles[index % 2];
+        assert_eq!(answer.status, toggle.status, "{kind}: {:?}", answer.body);
+        assert_eq!(answer.headers, toggle.headers, "{kind}");
+        let as_toggle = String::from_utf8(toggle.body.to_vec())
+            .unwrap()
+            .replace(ow_id(&toggles[index % 2]), ow_id(operation));
+        assert_eq!(answer.body, as_toggle.as_bytes(), "{kind}");
+        let read = ow_get(&router, SEC, &ow_uri(None, ow_id(operation), None)).await;
+        assert_eq!(read.json()["outcome"], outcome, "{kind}");
+    }
+
+    // Settled (cancelled or rejected): a cancel by the requester and a
+    // reject by another reach the revoked row, 409 `not_approvable`
+    // (`check_open`: `NotApprovable(Revoked)`); the role checks before it
+    // answer as while pending.
+    let before = whole(&pool).await;
+    ow_check_revocations(
+        &router,
+        &operations,
+        &toggles,
+        &[
+            ((BOTH, None, "cancel"), &not_approvable),
+            ((SEC, None, "reject"), &not_approvable),
+            ((SEC, None, "cancel"), &forbidden),
+            ((BOTH, None, "reject"), &forbidden),
+            ((BOTH, Some("ten_a"), "cancel"), &not_found),
+            ((SEC, Some("ten_a"), "reject"), &not_found),
+        ],
+        "settled",
+    )
+    .await;
+    assert_unchanged("the settled probes", &before, &whole(&pool).await);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_operator_operation_found_on_the_instance_path_only() {
+    use axum::http::{Method, StatusCode};
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let (db, pool, router) = ow_fixture().await;
+    // Requested by adm_both, which may also act on ten_a's path.
+    let operations = ow_request_all(&router, BOTH, "adm_both").await;
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+
+    let before = whole(&pool).await;
+    for operation in &operations {
+        let id = ow_id(operation);
+        let kind = operation["kind"].as_str().unwrap();
+        let traces = ow_traces(operation);
+        // The instance path reads it, for the approver and the requester:
+        // the operation as the 202 gave it.
+        for peer in [SEC, BOTH] {
+            let read = ow_get(&router, peer, &ow_uri(None, id, None)).await;
+            assert_eq!(read.status, StatusCode::OK, "{kind}: {:?}", read.body);
+            assert_eq!(read.json(), *operation, "{kind}");
+        }
+        for tenant in OW_TENANTS {
+            let path = Some(tenant);
+            // A read: both are instance security_admins, who read every
+            // tenant's path, and are told what a missing one is.
+            for peer in [SEC, BOTH] {
+                let what = format!("{kind}: GET on {tenant} by {peer}");
+                let read = ow_get(&router, peer, &ow_uri(path, id, None)).await;
+                assert_wire_error(&read, &not_found, &what);
+                ow_assert_no_trace(&read, &traces, &what);
+                let missing = ow_get(&router, peer, &ow_uri(path, OW_MISSING, None)).await;
+                assert_eq!(read, missing, "{what}: not a missing one's answer");
+            }
+            // Acting on it there: the approve and the reject of an instance
+            // security_admin, the requester's cancel. The cancel's role on a
+            // tenant path is that tenant's trust_admin, so the requester is
+            // told what a missing one is on its own tenant's path and is
+            // refused before any row is read on another (403, the answer
+            // for a missing ID there too).
+            for (peer, action, body) in [
+                (SEC, "approve", ow_echo(operation)),
+                (SEC, "reject", "{}".to_owned()),
+                (BOTH, "cancel", "{}".to_owned()),
+            ] {
+                let expected = if peer == SEC || tenant == "ten_a" {
+                    &not_found
+                } else {
+                    &forbidden
+                };
+                let what = format!("{kind}: {action} on {tenant} by {peer}");
+                let uri = ow_uri(path, id, Some(action));
+                let answer = ow_send(&router, peer, Method::POST, &uri, &body).await;
+                assert_wire_error(&answer, expected, &what);
+                ow_assert_no_trace(&answer, &traces, &what);
+                let uri = ow_uri(path, OW_MISSING, Some(action));
+                let missing = ow_send(&router, peer, Method::POST, &uri, &body).await;
+                assert_eq!(answer, missing, "{what}: not a missing one's answer");
+            }
+        }
+        let read = ow_get(&router, SEC, &ow_uri(None, id, None)).await;
+        assert_eq!(read.json()["outcome"], "pending", "{kind}");
+    }
+    assert_unchanged("the tenant paths", &before, &whole(&pool).await);
+
+    // The instance path acts on it: a distinct security_admin approves
+    // each, and the read then shows it applied.
+    for operation in &operations {
+        let id = ow_id(operation);
+        let kind = operation["kind"].as_str().unwrap();
+        let uri = ow_uri(None, id, Some("approve"));
+        let answer = ow_send(&router, SEC, Method::POST, &uri, &ow_echo(operation)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{kind}: {:?}", answer.body);
+        let json = answer.json();
+        assert_eq!(json["result"], "applied", "{kind}");
+        assert_eq!(json["operation_id"], id, "{kind}");
+        let read = ow_get(&router, SEC, &ow_uri(None, id, None)).await;
+        assert_eq!(read.json()["outcome"], "applied", "{kind}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}

@@ -40,6 +40,13 @@
 //! `/admin/v1/tenants/{tenant}/operations/{operation}` (`ADMIN_ROUTES`).
 //! Every route is driven with an existing target and, for the single reads,
 //! a missing one, so a refusal is shown to come before any target is read.
+//! The operator routes of S5d are driven too: the six write routes
+//! (`POST /admin/v1/operators`, `PATCH /admin/v1/operators/{admin}`,
+//! `POST` and `PATCH` of an operator's credentials, `POST` and `PATCH` of
+//! `/admin/v1/operator-roles`; [`operator_writes`]) and the three operator
+//! lists (`OPERATOR_READ_ROUTES`; [`operator_lists`]), all an instance
+//! `security_admin`'s, on targets that [`seed_targets`] adds in those tests
+//! only, each write well-formed and one the admin's applies.
 //!
 //! **The wire values come from the catalogue.** The status, `Content-Type`,
 //! `Cache-Control`, the absence of `Retry-After` and the body bytes of every
@@ -127,6 +134,29 @@
 //!   committed after them moves the chain's head by one and changes the
 //!   tables `audit_chain_head` and `audit_event` and no other, so the
 //!   ledger sees such a write.
+//! - **The operator routes take no header as authority**
+//!   (`a22_neg_the_operator_write_routes_never_take_a_claim_a_token_or_a_header_as_authority`):
+//!   every header set on each operator write and list is the one 401
+//!   without a peer and with a never-registered key, and the one 403 with
+//!   `ten_a`'s `trust_admin`; with the admin as the peer, no header set
+//!   changes the answer of a list or of a write refused after the admin's
+//!   authorization (422, 404). Nothing is written. The control: the admin's
+//!   writes apply with the header sets attached.
+//! - **Each operator write needs an instance `security_admin`**
+//!   (`a22_neg_each_operator_write_needs_an_instance_security_admin`):
+//!   every other role and scope of the fixture, and the disabled
+//!   `security_admin` binding, get the one 403 `forbidden` on each operator
+//!   write and list, for an existing and a missing target alike, and no row
+//!   or operation is created. The controls: the disabled binding listed
+//!   before its lever, the admin's 404 for each missing target, and the
+//!   admin's same writes apply.
+//! - **Each lever flips an operator write**
+//!   (`a22_neg_each_lever_flips_an_operator_write_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role`):
+//!   after a control write and list that apply with the same keys, a
+//!   revoked credential and a disabled identity get on each operator write
+//!   and list the bytes of a never-registered key (401), and a disabled
+//!   binding, whose credential stays usable, the bytes of a usable key
+//!   without the role (403), writing nothing.
 //!
 //! # Not covered here
 //!
@@ -134,8 +164,10 @@
 //!   canonicalization by the server): S6 for the handshake and the chain, S7
 //!   for the canonicalization, S5 for enrolment and credential state (the
 //!   lead's split; tasks §13 does not say).
-//! - Any write: the router exposes none yet, so no write endpoint is shown
-//!   to ignore a claim (`admin_http`, "Served nowhere").
+//! - The writes other than the operator routes (approve, cancel, reject,
+//!   the widening toggle, the keyset version writes): no test here shows
+//!   them ignoring a claim; the A49 wire tests show each the one 401
+//!   without a usable peer.
 //! - What a request with the right key but an expired or untrusted
 //!   certificate gets: a handshake matter, so the acceptor's.
 //! - The router's own unknown-path, method and query answers, the plan and
@@ -149,13 +181,18 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    http::{StatusCode, header},
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
 };
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
-    admin_http::{ADMIN_ROUTES, AdminState, admin_router},
+    admin_http::{
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, AdminState, OPERATOR, OPERATOR_CREDENTIAL,
+        OPERATOR_CREDENTIALS, OPERATOR_READ_ROUTES, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
+        admin_router, test_support::with_admin_peer,
+    },
     persistence::{
         PgPool,
         registry::{
@@ -165,6 +202,8 @@ use skyoauth_service::{
         },
     },
 };
+
+use tower::ServiceExt;
 
 use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{
@@ -945,5 +984,680 @@ async fn a22_neg_a_refused_read_writes_nothing() {
         ["audit_chain_head", "audit_event"],
         "the control: the tables"
     );
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The operator routes
+
+/// `adm_target`: an enabled `auditor` of `ten_a` (`rb_target`) with the
+/// enabled credential `crd_target`, and the disabled `auditor` binding
+/// `rb_target_off` of `ten_b`, both bindings at revision 1: the targets of
+/// the operator writes ([`seed_targets`]; the other tests' fixture stays as
+/// it was).
+const TARGET: u8 = 0x30;
+/// The key of the enrollment of [`operator_writes`]: no row names it.
+const NEW_KEY: u8 = 0x31;
+/// The key of the credential add of [`operator_writes`]: no row names it.
+const ADDED_KEY: u8 = 0x32;
+
+/// One request of an operator route: the route it fills, its method, its
+/// URI and body (empty for a list), and what the admin gets when it
+/// applies or reads.
+#[derive(Debug, Clone)]
+struct Call {
+    route: &'static str,
+    method: Method,
+    uri: String,
+    body: String,
+    applied: StatusCode,
+}
+
+impl Call {
+    fn new(method: Method, route: &'static str, uri: &str, body: Value) -> Self {
+        let applied = if method == Method::POST {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        Call {
+            route,
+            method,
+            uri: uri.to_owned(),
+            body: body.to_string(),
+            applied,
+        }
+    }
+}
+
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed` repeated
+/// (RFC 8410), the key [`key`] names.
+fn spki(seed: u8) -> Vec<u8> {
+    const ED25519_SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(
+        &SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    der
+}
+
+/// Unpadded base64url (RFC 4648 section 5), written out here so the test
+/// does not share the service's decoder.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut block = [0u8; 3];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from(block[0]) << 16 | u32::from(block[1]) << 8 | u32::from(block[2]);
+        for index in 0..=chunk.len() {
+            let sextet = (bits >> (18 - 6 * index)) & 0x3f;
+            text.push(char::from(ALPHABET[sextet as usize]));
+        }
+    }
+    text
+}
+
+/// The body of an enrollment or a credential add of the key of `seed`,
+/// acknowledged or not.
+fn key_body(seed: u8, acknowledged: bool) -> Value {
+    let mut body = json!({
+        "public_key_der": base64url(&spki(seed)),
+        "trust_anchor_ref": "deployment/operator-ca",
+    });
+    if acknowledged {
+        body["acknowledge_widening"] = json!(true);
+    }
+    body
+}
+
+/// The seven operator writes on the targets of [`seed_targets`], one or two
+/// per write route, each well-formed and acknowledged where it widens, and
+/// each one the admin's applies, in this order: the enrollment of
+/// [`NEW_KEY`], the credential add of [`ADDED_KEY`] to `adm_target`, the
+/// revocation of `crd_target`, the create of a `ten_b` `trust_admin`
+/// binding of `adm_target`, the disable of `rb_target`, the enable of
+/// `rb_target_off`, and the disable of `adm_target`.
+fn operator_writes() -> Vec<Call> {
+    let disabled = json!({"status": "disabled"});
+    vec![
+        Call::new(Method::POST, OPERATORS, OPERATORS, key_body(NEW_KEY, true)),
+        Call::new(
+            Method::POST,
+            OPERATOR_CREDENTIALS,
+            "/admin/v1/operators/adm_target/credentials",
+            key_body(ADDED_KEY, true),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR_CREDENTIAL,
+            "/admin/v1/operators/adm_target/credentials/crd_target",
+            disabled.clone(),
+        ),
+        Call::new(
+            Method::POST,
+            OPERATOR_ROLES,
+            OPERATOR_ROLES,
+            json!({
+                "admin_id": "adm_target",
+                "role": "trust_admin",
+                "tenant_id": "ten_b",
+                "acknowledge_widening": true,
+            }),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR_ROLE,
+            "/admin/v1/operator-roles/rb_target",
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR_ROLE,
+            "/admin/v1/operator-roles/rb_target_off",
+            json!({"status": "enabled", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR,
+            "/admin/v1/operators/adm_target",
+            disabled,
+        ),
+    ]
+}
+
+/// The three operator lists (`OPERATOR_READ_ROUTES`), the credentials'
+/// of `adm_target`.
+fn operator_lists() -> Vec<Call> {
+    [
+        (OPERATORS, OPERATORS),
+        (
+            OPERATOR_CREDENTIALS,
+            "/admin/v1/operators/adm_target/credentials",
+        ),
+        (OPERATOR_ROLES, OPERATOR_ROLES),
+    ]
+    .into_iter()
+    .map(|(route, uri)| Call {
+        route,
+        method: Method::GET,
+        uri: uri.to_owned(),
+        body: String::new(),
+        applied: StatusCode::OK,
+    })
+    .collect()
+}
+
+/// Every write route of the operators and the lists: [`operator_writes`]
+/// and [`operator_lists`].
+fn operator_calls() -> Vec<Call> {
+    let mut calls = operator_writes();
+    calls.extend(operator_lists());
+    calls
+}
+
+/// Writes that the admin is refused only after its authorization, so with
+/// the same bytes each time, and the code: the enrollment, the credential
+/// add, the binding create and the binding enable without the
+/// acknowledgement (422 `widening_not_acknowledged`, checked after the
+/// caller's role), and the disable, the revocation and the binding disable
+/// of a missing target (404 `not_found`). One per write route, the binding
+/// `PATCH` twice.
+fn refused_operator_writes() -> Vec<(Call, &'static str)> {
+    let disabled = json!({"status": "disabled"});
+    let unacknowledged = "widening_not_acknowledged";
+    vec![
+        (
+            Call::new(Method::POST, OPERATORS, OPERATORS, key_body(NEW_KEY, false)),
+            unacknowledged,
+        ),
+        (
+            Call::new(
+                Method::POST,
+                OPERATOR_CREDENTIALS,
+                "/admin/v1/operators/adm_target/credentials",
+                key_body(ADDED_KEY, false),
+            ),
+            unacknowledged,
+        ),
+        (
+            Call::new(
+                Method::PATCH,
+                OPERATOR_CREDENTIAL,
+                "/admin/v1/operators/adm_target/credentials/crd_missing",
+                disabled.clone(),
+            ),
+            "not_found",
+        ),
+        (
+            Call::new(
+                Method::POST,
+                OPERATOR_ROLES,
+                OPERATOR_ROLES,
+                json!({"admin_id": "adm_target", "role": "trust_admin", "tenant_id": "ten_b"}),
+            ),
+            unacknowledged,
+        ),
+        (
+            Call::new(
+                Method::PATCH,
+                OPERATOR_ROLE,
+                "/admin/v1/operator-roles/rb_missing",
+                json!({"status": "disabled", "expected_revision": 1}),
+            ),
+            "not_found",
+        ),
+        (
+            Call::new(
+                Method::PATCH,
+                OPERATOR_ROLE,
+                "/admin/v1/operator-roles/rb_target_off",
+                json!({"status": "enabled", "expected_revision": 1}),
+            ),
+            unacknowledged,
+        ),
+        (
+            Call::new(
+                Method::PATCH,
+                OPERATOR,
+                "/admin/v1/operators/adm_missing",
+                disabled,
+            ),
+            "not_found",
+        ),
+    ]
+}
+
+/// The operator writes naming a missing operator, credential or binding,
+/// each well-formed and acknowledged where it widens: the admin's is the
+/// 404 `not_found` of the missing target, and a caller without the role
+/// must get the 403 it gets for an existing one, decided before any target
+/// is read.
+fn missing_target_writes() -> Vec<Call> {
+    let disabled = json!({"status": "disabled"});
+    vec![
+        Call::new(
+            Method::POST,
+            OPERATOR_CREDENTIALS,
+            "/admin/v1/operators/adm_missing/credentials",
+            key_body(ADDED_KEY, true),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR_CREDENTIAL,
+            "/admin/v1/operators/adm_target/credentials/crd_missing",
+            disabled.clone(),
+        ),
+        Call::new(
+            Method::POST,
+            OPERATOR_ROLES,
+            OPERATOR_ROLES,
+            json!({
+                "admin_id": "adm_missing",
+                "role": "trust_admin",
+                "tenant_id": "ten_b",
+                "acknowledge_widening": true,
+            }),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR_ROLE,
+            "/admin/v1/operator-roles/rb_missing",
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR_ROLE,
+            "/admin/v1/operator-roles/rb_missing",
+            json!({"status": "enabled", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        Call::new(
+            Method::PATCH,
+            OPERATOR,
+            "/admin/v1/operators/adm_missing",
+            disabled,
+        ),
+    ]
+}
+
+/// `adm_target` ([`TARGET`]) with `crd_target` and `rb_target`, and
+/// `rb_target_off`, disabled.
+async fn seed_targets(pool: &PgPool) {
+    let enabled = Some(Status::Enabled);
+    operator(
+        pool,
+        "target",
+        TARGET,
+        AdminRole::Auditor,
+        Some("ten_a"),
+        enabled,
+    )
+    .await;
+    let binding = registry::test_support::create_admin_role_binding(
+        pool,
+        &NewAdminRoleBinding {
+            id: "rb_target_off".into(),
+            admin_id: "adm_target".into(),
+            role: AdminRole::Auditor,
+            tenant_id: Some("ten_b".into()),
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(binding.revision, 1);
+}
+
+impl Fixture {
+    /// `call` through the router, with the verified peer `peer` when given
+    /// and `headers`, as [`get_with`] sends a `GET`: a write with its body
+    /// and `Content-Type: application/json`, checked to carry every header
+    /// given before it is sent.
+    async fn call(&self, peer: Option<&str>, call: &Call, headers: &[(&str, String)]) -> Answer {
+        if call.method == Method::GET {
+            return self.get(peer, &call.uri, headers).await;
+        }
+        let mut request = Request::builder()
+            .method(&call.method)
+            .uri(&call.uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let mut request = request.body(Body::from(call.body.clone())).unwrap();
+        if let Some(peer) = peer {
+            request = with_admin_peer(request, peer);
+        }
+        for (name, value) in headers {
+            assert!(
+                request
+                    .headers()
+                    .get_all(*name)
+                    .iter()
+                    .any(|sent| sent == value.as_str()),
+                "{}: the request does not carry {name}: {value}",
+                call.uri
+            );
+        }
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        Answer {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// `answer` is what the admin gets when `call` applies or reads: its
+    /// status, JSON with the catalogue's `Cache-Control`, and, for a
+    /// write, `"result":"applied"`.
+    #[track_caller]
+    fn assert_applied(&self, answer: &Answer, call: &Call, who: &str) {
+        let what = format!("{} {} as {who}", call.method, call.uri);
+        assert_eq!(answer.status, call.applied, "{what}: {:?}", answer.body);
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE).as_deref(),
+            Some("application/json"),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL).as_deref(),
+            Some(self.cache_control.as_str()),
+            "{what}"
+        );
+        if call.method != Method::GET {
+            assert_eq!(answer.json()["result"], "applied", "{what}");
+        }
+    }
+}
+
+/// The operator routes never take a claim, a token, a session or a header
+/// as operator authority. Every one of the six write routes
+/// ([`operator_writes`], well-formed and acknowledged, each one the admin's
+/// applies) and the three lists, with every header set naming the admin
+/// ([`header_sets`]), is the catalogue's 401 `unauthenticated`, the same
+/// bytes each time, without a peer and with a verified key that names no
+/// credential; with a usable credential without the role (`ten_a`'s
+/// `trust_admin`) the one 403 `forbidden`, whatever the headers. With the
+/// admin as the peer, every header set leaves the answer as it is, byte
+/// for byte: the lists (200) and a write per route refused after the
+/// admin's authorization ([`refused_operator_writes`]: 422 without the
+/// acknowledgement, 404 for a missing target). None of them writes
+/// anything. The control: the admin's writes then apply, each with every
+/// claim-shaped or every key-valued header attached.
+#[tokio::test]
+async fn a22_neg_the_operator_write_routes_never_take_a_claim_a_token_or_a_header_as_authority() {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    // The calls fill every operator route of the router.
+    let calls = operator_calls();
+    for (method, route) in ADMIN_WRITE_ROUTES
+        .iter()
+        .filter(|(_, route)| route.starts_with("/admin/v1/operator"))
+        .cloned()
+        .chain(OPERATOR_READ_ROUTES.map(|route| (Method::GET, route)))
+    {
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method == method && call.route == route),
+            "{method} {route}: not probed"
+        );
+    }
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let admin = key(ADMIN);
+    let sets = header_sets(&admin);
+    let before = ledger(&fixture.pool).await;
+
+    let unknown = key(UNKNOWN);
+    let mut first_401: Option<Answer> = None;
+    let mut first_403: Option<Answer> = None;
+    for call in &calls {
+        for (label, headers) in &sets {
+            for (who, peer) in [
+                ("without a peer", None),
+                ("as a never-registered key", Some(unknown.as_str())),
+            ] {
+                let what = format!("{} {} {who}, {label}", call.method, call.uri);
+                let answer = fixture.call(peer, call, headers).await;
+                assert_wire_error(&answer, &unauthenticated, &what);
+                let first = first_401.get_or_insert_with(|| answer.clone());
+                assert_eq!(&answer, first, "{what}: not the same 401");
+            }
+            let what = format!(
+                "{} {} as ten_a's trust_admin, {label}",
+                call.method, call.uri
+            );
+            let answer = fixture.call(Some(&key(TRUST_A)), call, headers).await;
+            assert_wire_error(&answer, &forbidden, &what);
+            let first = first_403.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the same 403");
+        }
+    }
+
+    // The admin: a header changes nothing in the answer.
+    let mut admin_calls: Vec<(Call, Option<WireError>)> = refused_operator_writes()
+        .into_iter()
+        .map(|(call, code)| (call, Some(wire_error(code))))
+        .collect();
+    admin_calls.extend(operator_lists().into_iter().map(|call| (call, None)));
+    for (call, refusal) in &admin_calls {
+        let plain = fixture.call(Some(&admin), call, &[]).await;
+        match refusal {
+            Some(refusal) => {
+                assert_wire_error(&plain, refusal, &format!("{} {}", call.method, call.uri))
+            }
+            None => fixture.assert_applied(&plain, call, "the admin"),
+        }
+        for (label, headers) in &sets {
+            let answer = fixture.call(Some(&admin), call, headers).await;
+            assert_eq!(
+                answer, plain,
+                "{} {} as the admin, {label}: a header changed the answer",
+                call.method, call.uri
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("an operator route under headers", &before, &after);
+
+    // The control: the admin's writes apply, with every claim-shaped or
+    // every key-valued header attached.
+    let attached = [claim_headers(), key_headers(&admin)];
+    for (call, headers) in operator_writes().iter().zip(attached.iter().cycle()) {
+        let answer = fixture.call(Some(&admin), call, headers).await;
+        fixture.assert_applied(&answer, call, "the admin with headers");
+    }
+    fixture.drop().await;
+}
+
+/// Each operator write and list needs an instance `security_admin`: every
+/// other role and scope of the fixture (an instance `auditor`, `ten_a`'s
+/// and `ten_b`'s `trust_admin`, `ten_b`'s `auditor`, `ten_a`'s
+/// `client_admin`, `ten_a`'s `auditor` that the writes target, and an
+/// operator whose instance `security_admin` binding is disabled, after it
+/// listed with it as the control) gets on each of the six write routes
+/// ([`operator_writes`], each one the admin's applies, and
+/// [`missing_target_writes`], naming a missing target) and the three lists
+/// the one 403 `forbidden`, the same bytes each time, for an existing and a
+/// missing target alike (the role is decided before any target is read),
+/// and no row and no operation is created: the whole database is as it
+/// was. The controls: the admin gets the 404 of each missing target, lists
+/// (200), and its same writes then apply (201, 200).
+#[tokio::test]
+async fn a22_neg_each_operator_write_needs_an_instance_security_admin() {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    let forbidden = wire_error("forbidden");
+    let admin = key(ADMIN);
+    let mut calls = operator_calls();
+    calls.extend(missing_target_writes());
+
+    // The control before the lever: the binding lists.
+    for call in operator_lists() {
+        let answer = fixture.call(Some(&key(BIND_OFF)), &call, &[]).await;
+        fixture.assert_applied(&answer, &call, "its key before the lever");
+    }
+    let binding = registry::test_support::update_admin_role_binding(
+        &fixture.pool,
+        "rb_bind_off",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+
+    let lacking = [
+        ("an instance auditor", AUD_I),
+        ("ten_a's trust_admin", TRUST_A),
+        ("ten_b's trust_admin", TRUST_B),
+        ("ten_b's auditor", AUD_B),
+        ("ten_a's client_admin", CLIENT_A),
+        ("ten_a's auditor, the writes' target", TARGET),
+        (
+            "an operator whose security_admin binding is disabled",
+            BIND_OFF,
+        ),
+    ];
+    let before = ledger(&fixture.pool).await;
+    let mut first: Option<Answer> = None;
+    for (who, seed) in lacking {
+        for call in &calls {
+            let what = format!("{} {} as {who}", call.method, call.uri);
+            let answer = fixture.call(Some(&key(seed)), call, &[]).await;
+            assert_wire_error(&answer, &forbidden, &what);
+            let first = first.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the same 403");
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("an operator write without the role", &before, &after);
+
+    // The controls: the admin gets the 404 of each missing target (writing
+    // nothing), lists, and its same writes apply.
+    let not_found = wire_error("not_found");
+    for call in missing_target_writes() {
+        let answer = fixture.call(Some(&admin), &call, &[]).await;
+        let what = format!("{} {} as the admin", call.method, call.uri);
+        assert_wire_error(&answer, &not_found, &what);
+    }
+    assert_unchanged(
+        "the admin's writes to missing targets",
+        &after,
+        &ledger(&fixture.pool).await,
+    );
+    for call in operator_lists() {
+        let answer = fixture.call(Some(&admin), &call, &[]).await;
+        fixture.assert_applied(&answer, &call, "the admin");
+    }
+    for call in operator_writes() {
+        let answer = fixture.call(Some(&admin), &call, &[]).await;
+        fixture.assert_applied(&answer, &call, "the admin");
+    }
+    fixture.drop().await;
+}
+
+/// Each lever flips an operator write or list of an instance
+/// `security_admin` to a refusal, writing nothing. The controls first:
+/// before its lever, each of the three operators enrolls a key of its own
+/// (201) and lists (200). Then, on each of the six write routes
+/// ([`operator_writes`], each one the admin's applies) and the three
+/// lists, a revoked credential and a disabled identity get, byte for byte,
+/// the answer of a never-registered key, the 401 `unauthenticated`; a
+/// disabled binding, whose credential is still usable, gets byte for byte
+/// the answer of a usable key without the role (`ten_a`'s `client_admin`),
+/// the 403 `forbidden` (`admin_http`, "401 versus 403": a usable
+/// credential without a binding of the role is 403, not 401). The whole
+/// database is as it was. The control after the levers: the admin's same
+/// writes apply.
+#[tokio::test]
+async fn a22_neg_each_lever_flips_an_operator_write_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role()
+ {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let calls = operator_calls();
+
+    // The controls: before its lever, each operator writes and reads.
+    for (seed, own_key) in [(REVOKED, 0x33), (ID_OFF, 0x34), (BIND_OFF, 0x35)] {
+        let enroll = Call::new(Method::POST, OPERATORS, OPERATORS, key_body(own_key, true));
+        let answer = fixture.call(Some(&key(seed)), &enroll, &[]).await;
+        fixture.assert_applied(&answer, &enroll, "its key before the lever");
+        for call in operator_lists() {
+            let answer = fixture.call(Some(&key(seed)), &call, &[]).await;
+            fixture.assert_applied(&answer, &call, "its key before the lever");
+        }
+    }
+    // The levers.
+    let revoked =
+        registry::test_support::revoke_admin_credential(&fixture.pool, "crd_revoked", at(2))
+            .await
+            .unwrap();
+    assert_eq!(
+        (revoked.status, revoked.revoked_at),
+        (Status::Disabled, Some(at(2)))
+    );
+    let disabled = registry::test_support::disable_admin_identity(&fixture.pool, "adm_id_off")
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let binding = registry::test_support::update_admin_role_binding(
+        &fixture.pool,
+        "rb_bind_off",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+
+    let before = ledger(&fixture.pool).await;
+    for call in &calls {
+        let request = format!("{} {}", call.method, call.uri);
+        let unknown = fixture.call(Some(&key(UNKNOWN)), call, &[]).await;
+        assert_wire_error(
+            &unknown,
+            &unauthenticated,
+            &format!("{request} as a never-registered key"),
+        );
+        let role_less = fixture.call(Some(&key(CLIENT_A)), call, &[]).await;
+        assert_wire_error(
+            &role_less,
+            &forbidden,
+            &format!("{request} as ten_a's client_admin"),
+        );
+        for (lever, seed, reference) in [
+            ("a revoked credential", REVOKED, &unknown),
+            ("a disabled identity", ID_OFF, &unknown),
+            ("a disabled binding", BIND_OFF, &role_less),
+        ] {
+            let answer = fixture.call(Some(&key(seed)), call, &[]).await;
+            assert_eq!(
+                &answer, reference,
+                "{request} as {lever}: not the same answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("an operator write after a lever", &before, &after);
+
+    // The control after the levers: the admin's same writes apply.
+    for call in operator_writes() {
+        let answer = fixture.call(Some(&key(ADMIN)), &call, &[]).await;
+        fixture.assert_applied(&answer, &call, "the admin");
+    }
     fixture.drop().await;
 }
