@@ -2476,7 +2476,7 @@ async fn more_operators(pool: &PgPool) {
         .await
         .unwrap();
     }
-    registry::revoke_admin_credential(pool, "crd_two_c", at(500))
+    registry::test_support::revoke_admin_credential(pool, "crd_two_c", at(500))
         .await
         .unwrap();
     for (id, admin, role, tenant) in [

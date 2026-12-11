@@ -1353,7 +1353,7 @@ async fn the_approver_is_another_security_admin() {
     let op = pending(&pool, "key_req", "op_1", 1, true).await;
     let prepared = prepare(&pool, "key_sec1", "op_1").await.unwrap();
     let prepared_3 = prepare(&pool, "key_sec3", "op_1").await.unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_sec3", at(3))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_sec3", at(3))
         .await
         .unwrap();
     let clock = TestClock::new(at(10));
@@ -1769,13 +1769,13 @@ async fn the_requester_must_still_hold_the_plans_credential_and_role() {
         .execute(&pool)
         .await
         .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_r2", at(2))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_r2", at(2))
         .await
         .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_r3", at(2))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_r3", at(2))
         .await
         .unwrap();
-    registry::disable_admin_identity(&pool, "adm_r4")
+    registry::test_support::disable_admin_identity(&pool, "adm_r4")
         .await
         .unwrap();
     registry::test_support::update_admin_role_binding(
@@ -1834,10 +1834,10 @@ async fn the_requester_must_still_hold_the_plans_credential_and_role() {
     );
     let prepared_7 = prepare(&pool, "key_sec1", "op_r7").await.unwrap();
     let prepared_8 = prepare(&pool, "key_sec1", "op_r8").await.unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_r7_b", at(3))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_r7_b", at(3))
         .await
         .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_r8", at(3))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_r8", at(3))
         .await
         .unwrap();
     refused(

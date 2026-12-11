@@ -2115,7 +2115,9 @@ rest) stay public: the wrappers take and return them. Nothing else moved:
 stay public (then an open decision; decided below and implemented in PR #139), so another crate could then still enroll a
 `security_admin` through them, and making the creates crate-private does
 not change that; `disable_admin_identity` and `revoke_admin_credential`,
-which only narrow, stay public. No migration, no endpoint, no new gated
+which only narrow, stay public (then; `pub(super)` since the audited
+operator writes of PR #294 replaced them, see "Still open after PRs 7, 9
+and 10"). No migration, no endpoint, no new gated
 kind, no dependency, no workflow change, and `Cargo.lock` is unchanged.
 
 `service/tests/ungated_writes_private.rs` covers the eight. Its probes
@@ -2397,7 +2399,11 @@ Still open after PRs 7, 9 and 10:
   no public registry writer (`instance.rs` reads the policy; its two egress
   writers are `pub(crate)`, called only by `crate::admin::egress`); `consume_assertion`
   and `consume_assertion_set` only insert replay records; and
-  `disable_admin_identity`, `revoke_admin_credential`,
+  `disable_admin_identity` and `revoke_admin_credential` (`operator.rs`;
+  `pub(super)` with the `expect(dead_code)` form and `test_support`
+  wrappers since the audited, authorized `crate::admin::operator` writes
+  `disable_operator` and `revoke_operator_credential` replaced them, PR
+  #294: no caller in the crate),
   `remove_resource_server_checker_tenant` (`audience.rs:321`; crate-private since the hardening PR, `pub(crate)` since T13.3, called only by `crate::admin`'s audited, authorized removal),
   `remove_service_identity_resource_server` (`grant.rs:399`; `pub(crate)`
   since S3b, called only by `crate::admin`'s audited, authorized removal),
