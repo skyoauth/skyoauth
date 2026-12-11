@@ -226,7 +226,9 @@ struct Answer {
 
 impl Answer {
     /// The response as received: its status, every header and the body's
-    /// bytes, so two answers compare equal only when no byte differs.
+    /// bytes, so two answers compare equal only when no byte differs. The
+    /// router adds no header that varies from one answer to the next; a
+    /// header that does (a request ID, say) must be left out here.
     fn raw(&self) -> (StatusCode, HeaderMap, Bytes) {
         (self.status, self.headers.clone(), self.bytes.clone())
     }
