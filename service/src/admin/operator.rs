@@ -167,14 +167,15 @@ use std::fmt;
 use sqlx::{Postgres, Transaction};
 
 use super::workload::{check_tenant, security_admin};
-use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
-use crate::identity::canonical_public_identity;
+use super::{AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_outcome};
+use crate::algorithm_enforcement::{ADMIN_CREDENTIAL_FLAGGED, warn_flagged};
+use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::{OUTCOME_SUCCESS, Requester};
 use crate::persistence::registry::{
     self, AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AdminRoleBindingChanges,
-    AuditActor, AuditEvent, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
-    NewAuditEvent, Status, append_audit_event, is_valid_trust_anchor_ref,
+    AuditActor, AuditEvent, KeyAlgorithm, NewAdminCredentialKey, NewAdminIdentity,
+    NewAdminRoleBinding, NewAuditEvent, Status, append_audit_event, is_valid_trust_anchor_ref,
 };
 use crate::trust::write::in_savepoint;
 
@@ -263,14 +264,58 @@ async fn append_operator_event(
 
 /// The checks of a credential's input, before any ID: the key derives a
 /// canonical public identity, and the trust anchor reference has the
-/// `0005` format.
-fn check_key(key: &OperatorKey) -> Result<(), AdminWriteError> {
-    canonical_public_identity(&key.public_key_der)?;
+/// `0005` format. Returns the key's algorithm, which the signature
+/// algorithm policy checks next ([`check_policy`]).
+fn check_key(key: &OperatorKey) -> Result<KeyAlgorithm, AdminWriteError> {
+    let (_, algorithm) = canonical_public_identity_with_algorithm(&key.public_key_der)?;
     if is_valid_trust_anchor_ref(&key.trust_anchor_ref) {
-        Ok(())
+        Ok(algorithm)
     } else {
         Err(AdminWriteError::InvalidTrustAnchorRef)
     }
+}
+
+/// The surface an operator enrollment or credential add names in its WARN
+/// lines.
+const CREDENTIAL_SURFACE: &str = "admin_credential.create";
+
+/// [`check_key`], then the signature algorithm policy's check of its
+/// algorithm, before any ID (`docs/proposals/signature-algorithm-policy.md`,
+/// section 5; slice 2): a refused one is
+/// [`AdminWriteError::AlgorithmRefused`]. Returns the algorithm and
+/// whether it is flagged.
+async fn check_policy(
+    transaction: &mut Transaction<'_, Postgres>,
+    key: &OperatorKey,
+) -> Result<(KeyAlgorithm, bool), AdminWriteError> {
+    let algorithm = check_key(key)?;
+    let flagged = check_identity_algorithm(transaction, algorithm, CREDENTIAL_SURFACE).await?;
+    Ok((algorithm, flagged))
+}
+
+/// After the credential's own event, when its key is flagged: the WARN
+/// `signature_algorithm.flagged` and the `admin_credential.use_flagged_algorithm`
+/// event, outcome `success` (that proposal's section 4).
+async fn append_flagged_use(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    requester: &Requester,
+    credential_id: &str,
+    (algorithm, flagged): (KeyAlgorithm, bool),
+) -> Result<(), AdminWriteError> {
+    if !flagged {
+        return Ok(());
+    }
+    warn_flagged(CREDENTIAL_SURFACE, credential_id, algorithm.policy_key());
+    let change = Change {
+        action: ADMIN_CREDENTIAL_FLAGGED,
+        object_id: credential_id,
+        previous_revision: None,
+        new_revision: None,
+        outcome: OUTCOME_SUCCESS,
+    };
+    append_operator_event(transaction, request, requester, change).await?;
+    Ok(())
 }
 
 /// After a narrowing write: an active instance `security_admin` is left,
@@ -304,7 +349,7 @@ pub async fn enroll_operator(
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
         let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
-        check_key(key)?;
+        let algorithm = check_policy(transaction, key).await?;
         let identity = NewAdminIdentity {
             id: request.ids.new_id(IdKind::AdminIdentity)?,
             status: Status::Enabled,
@@ -338,6 +383,7 @@ pub async fn enroll_operator(
         };
         let credential_event =
             append_operator_event(transaction, request, &requester, change).await?;
+        append_flagged_use(transaction, request, &requester, &credential.id, algorithm).await?;
         Ok(Enrolled {
             identity: Audited {
                 row: identity,
@@ -372,7 +418,7 @@ pub async fn add_operator_credential(
         let requester = security_admin(transaction, request).await?;
         let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
         registry::get_admin_identity(&mut **transaction, admin_id).await?;
-        check_key(key)?;
+        let algorithm = check_policy(transaction, key).await?;
         let credential = NewAdminCredentialKey {
             id: request.ids.new_id(IdKind::AdminCredential)?,
             admin_id: admin_id.into(),
@@ -389,6 +435,7 @@ pub async fn add_operator_credential(
             outcome,
         };
         let event = append_operator_event(transaction, request, &requester, change).await?;
+        append_flagged_use(transaction, request, &requester, &row.id, algorithm).await?;
         Ok(Audited { row, event })
     })
     .await

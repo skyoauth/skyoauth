@@ -138,6 +138,16 @@
 //!   `ES512`, `EdDSA`) is provisional: the set is OQ-TP-3, open for the
 //!   maintainer.
 //!
+//! The deployment's signature algorithm policy is not checked by the parse:
+//! a write checks each parsed key after it with
+//! [`PublicJwk::policy_verdict`] (`docs/proposals/signature-algorithm-policy.md`,
+//! slice 2), by the key's own policy key, an RSA key's from its modulus
+//! size (`rsa2048` for exactly 2048 bits, `rsa` otherwise), never from its
+//! `alg`. A refused key is [`JwkError::RsaSizeRefused`] for an RSA key
+//! whose other size the policy still accepts, and
+//! [`JwkError::AlgorithmNotAllowed`] or [`JwkError::NoAllowedAlgorithm`]
+//! otherwise, as for an algorithm outside the allowed set.
+//!
 //! Every accepted key gets its RFC 7638 SHA-256 [`Thumbprint`] (see the
 //! `thumbprint` submodule).
 //!

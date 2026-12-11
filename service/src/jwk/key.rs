@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::base64url::{self, Base64urlError};
 use super::point;
 use super::thumbprint::{Thumbprint, thumbprint};
-use crate::algorithm_policy::{PolicyKey, RSA2048_MODULUS_BITS};
+use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey, RSA2048_MODULUS_BITS};
 
 /// The private and symmetric key members (RFC 7518 section 6: `d`, `p`,
 /// `q`, `dp`, `dq`, `qi`, `oth`, `k`; RFC 8037 section 2: `d`), the set the
@@ -106,6 +106,21 @@ impl Algorithm {
     /// [`KNOWN_ALGORITHMS`], whatever the allowed set).
     pub fn from_name(name: &str) -> Option<Self> {
         KNOWN_ALGORITHMS.into_iter().find(|alg| alg.name() == name)
+    }
+
+    /// The signature algorithm policy keys of the keys this algorithm
+    /// verifies (`docs/proposals/signature-algorithm-policy.md`, section
+    /// 2): one curve's key for `ES*` and `EdDSA`, and both RSA sizes,
+    /// [`PolicyKey::Rsa`] and [`PolicyKey::Rsa2048`], for `RS256` and
+    /// `PS256`, which name every RSA size.
+    pub const fn policy_keys(self) -> &'static [PolicyKey] {
+        match self {
+            Self::Rs256 | Self::Ps256 => &[PolicyKey::Rsa, PolicyKey::Rsa2048],
+            Self::Es256 => &[PolicyKey::P256],
+            Self::Es384 => &[PolicyKey::P384],
+            Self::Es512 => &[PolicyKey::P521],
+            Self::EdDsa => &[PolicyKey::Ed25519],
+        }
     }
 }
 
@@ -355,6 +370,39 @@ impl PublicJwk {
     pub fn thumbprint(&self) -> &Thumbprint {
         &self.thumbprint
     }
+
+    /// The signature algorithm policy's verdict on a new use of this
+    /// parsed key (`docs/proposals/signature-algorithm-policy.md`, section
+    /// 5): the state of its policy key ([`PublicKey::policy_key`]),
+    /// `allowed` or `flagged`, or the refusal of a `refused` one, named as
+    /// the parse names a key outside the allowed set: an `EC` or `OKP` key
+    /// is [`JwkError::AlgorithmNotAllowed`] with its `alg`, or
+    /// [`JwkError::NoAllowedAlgorithm`] without one; an RSA key is
+    /// [`JwkError::AlgorithmNotAllowed`] when the policy refuses both RSA
+    /// sizes (its `alg` names both) and [`JwkError::RsaSizeRefused`] when
+    /// it refuses its own size only.
+    pub fn policy_verdict(&self, policy: &AlgorithmPolicy) -> Result<AlgorithmState, JwkError> {
+        let state = policy.state(self.key.policy_key());
+        if state != AlgorithmState::Refused {
+            return Ok(state);
+        }
+        Err(match (&self.key, self.alg) {
+            (PublicKey::Rsa { .. }, _) => {
+                let both_refused = self
+                    .algorithm
+                    .policy_keys()
+                    .iter()
+                    .all(|key| policy.state(*key) == AlgorithmState::Refused);
+                if both_refused {
+                    JwkError::AlgorithmNotAllowed(self.algorithm)
+                } else {
+                    JwkError::RsaSizeRefused
+                }
+            }
+            (_, Some(alg)) => JwkError::AlgorithmNotAllowed(alg),
+            (_, None) => JwkError::NoAllowedAlgorithm,
+        })
+    }
 }
 
 impl fmt::Debug for PublicJwk {
@@ -461,6 +509,12 @@ pub enum JwkError {
     /// RSA key), whatever the allowed set (inferred: one algorithm per key,
     /// RFC 8725 section 3.1).
     AlgorithmRequired,
+    /// An RSA key whose `alg` the signature algorithm policy leaves usable
+    /// (the other RSA size is not refused) but whose own size's policy key,
+    /// `rsa2048` or `rsa`, it refuses
+    /// (`docs/proposals/signature-algorithm-policy.md`, section 5, its
+    /// pick): checked after the parse, on the parsed key.
+    RsaSizeRefused,
 }
 
 impl fmt::Display for JwkError {
@@ -538,6 +592,7 @@ impl fmt::Display for JwkError {
             Self::AlgorithmRequired => {
                 f.write_str("alg is required: the key type admits several algorithms")
             }
+            Self::RsaSizeRefused => f.write_str("the RSA key's modulus size is not allowed"),
         }
     }
 }

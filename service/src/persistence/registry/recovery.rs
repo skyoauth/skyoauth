@@ -185,8 +185,21 @@
 //! [`RestoreError::NotRestorable`] with
 //! [`NotRestorableReason::KeyAlgorithm`] (`not_restorable` on the wire), and
 //! the savepoint rollback writes nothing; a challenge this module issued
-//! always records a value. No algorithm is refused here: a policy refusal
-//! is a later slice.
+//! always records a value.
+//!
+//! The deployment's signature algorithm policy, in the policy row, refuses
+//! or flags the algorithm (`docs/proposals/signature-algorithm-policy.md`,
+//! slice 2; the recovery key itself is exempt). The issue reads the row
+//! `FOR SHARE` at the end of its step 1: a refused algorithm is
+//! [`ChallengeError::AlgorithmRefused`] (`invalid_request` on the socket)
+//! and nothing is written; a flagged one is a WARN
+//! `signature_algorithm.flagged` only, since no credential exists yet. The
+//! restore reads the row `FOR SHARE` at its step 5, after the operation
+//! row, so a narrowing since the issue applies: a refused algorithm is
+//! [`NotRestorableReason::KeyAlgorithm`], as a `NULL` is; a flagged one is
+//! restored with one more event, `admin_credential.use_flagged_algorithm`,
+//! after the two of step 10, and a WARN. The preview reads the row without
+//! a lock and refuses the same.
 //!
 //! # Restore
 //!
@@ -229,8 +242,9 @@
 //!    retires the challenge), so both stay as defence against a row written
 //!    by other means (inferred); then reads `credential_key_algorithm` from
 //!    the locked row and refuses a `NULL` or an unknown value,
-//!    [`NotRestorableReason::KeyAlgorithm`] (see "The replacement key's
-//!    algorithm");
+//!    [`NotRestorableReason::KeyAlgorithm`], then reads the policy row
+//!    `FOR SHARE` and refuses an algorithm its signature algorithm policy
+//!    refuses the same way (see "The replacement key's algorithm");
 //! 6. revokes every credential still unrevoked, in one statement: sets
 //!    `revoked_at = now` and `status = 'disabled'` on every `admin_credential`
 //!    row whose `revoked_at` is `NULL`, enabled or not, the credential of the
@@ -271,7 +285,11 @@
 //!     `previous_revision` and `new_revision` the recovery state's before
 //!     and after the rotation. The envelope has no member for the
 //!     operation's ID, so neither event records it (the operation row's
-//!     `consumed_at` equals the events' timestamp).
+//!     `consumed_at` equals the events' timestamp). They are last but the
+//!     flagged-use event: when the policy flags the replacement key's
+//!     algorithm, `admin_credential.use_flagged_algorithm`, `object_id` the
+//!     new credential's ID, same actor, follows them
+//!     ([`restore_operator_with_flagged_event`]).
 //!
 //! The key that verifies the signature is the one the restore then
 //! rotates, read under the same lock in the same database, so no key
@@ -318,9 +336,10 @@
 //! # Locks
 //!
 //! Restore takes its locks in the `0005` order of the migrations README
-//! (credentials, the recovery state, then the operation row, at step 3)
-//! and the audit head last. An issue takes the
-//! recovery state `FOR SHARE` and then the head. A restore waits for an
+//! (credentials, the recovery state, then the operation row, at step 3),
+//! the policy row `FOR SHARE` at step 5, and the audit head last. An issue
+//! takes the recovery state `FOR SHARE`, the policy row `FOR SHARE` and
+//! then the head. A restore waits for an
 //! issue holding the row, which does not wait for the restore; an issue
 //! waits for a restore holding the row, which does not wait for the issue.
 //! Two restores wait on the credentials or the recovery state, and the
@@ -566,11 +585,15 @@ use super::{
     RECOVERY_PUBLIC_KEY_LENGTH, RegistryError, Status, append_audit_event, create_admin_identity,
     create_admin_role_binding,
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
-    insert_admin_credential, is_reserved_actor_id, micros,
+    get_signature_algorithm_policy, insert_admin_credential, is_reserved_actor_id, micros,
     model::{Origin, json, required_timestamp, since_epoch, timestamp},
     operator::{check_trust_anchor_ref, derive_public_identity},
-    recovery_key_actor,
+    recovery_key_actor, share_signature_algorithm_policy,
 };
+use crate::algorithm_enforcement::{
+    ADMIN_CREDENTIAL_FLAGGED, Refused, check_new_use, warn_flagged,
+};
+use crate::algorithm_policy::AlgorithmPolicy;
 use crate::operation::{DigestEnvelope, NotCanonical};
 
 /// The TTL of a challenge when the caller has no other: 5 minutes (LT-107;
@@ -993,6 +1016,12 @@ pub enum ChallengeError {
     /// No closed recovery state, the plan names another instance or epoch,
     /// or its new key is the current one. No detail.
     NotIssuable,
+    /// The replacement key's algorithm is one the signature algorithm
+    /// policy of the policy row refuses
+    /// (`docs/proposals/signature-algorithm-policy.md`, section 5; slice
+    /// 2), checked after step 1; the server logs a WARN
+    /// `signature_algorithm.refused` naming the algorithm. No detail.
+    AlgorithmRefused,
     /// Invalid input or a store failure. [`RegistryError::Retry`] means
     /// retry the whole transaction.
     Store(RegistryError),
@@ -1000,7 +1029,11 @@ pub enum ChallengeError {
 
 impl PartialEq for ChallengeError {
     fn eq(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::NotIssuable, Self::NotIssuable))
+        matches!(
+            (self, other),
+            (Self::NotIssuable, Self::NotIssuable)
+                | (Self::AlgorithmRefused, Self::AlgorithmRefused)
+        )
     }
 }
 
@@ -1008,6 +1041,9 @@ impl fmt::Display for ChallengeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotIssuable => f.write_str("a recovery challenge cannot be issued"),
+            Self::AlgorithmRefused => f.write_str(
+                "the replacement key's algorithm is refused by the signature algorithm policy",
+            ),
             Self::Store(err) => write!(f, "recovery challenge failed: {err}"),
         }
     }
@@ -1016,7 +1052,7 @@ impl fmt::Display for ChallengeError {
 impl std::error::Error for ChallengeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotIssuable => None,
+            Self::NotIssuable | Self::AlgorithmRefused => None,
             Self::Store(err) => Some(err),
         }
     }
@@ -1083,6 +1119,11 @@ pub struct Restored {
     pub audit_event: AuditEvent,
     /// The `recovery_state.rotate_key` event, right after it.
     pub rotation_audit_event: AuditEvent,
+    /// The `admin_credential.use_flagged_algorithm` event, last, when the
+    /// signature algorithm policy flags the replacement key's algorithm
+    /// (`docs/proposals/signature-algorithm-policy.md`, section 4; slice
+    /// 2); `None` otherwise.
+    pub flagged_audit_event: Option<AuditEvent>,
 }
 
 /// What [`preview_recovery_response`] found: a plain summary for the
@@ -1138,10 +1179,11 @@ pub enum NotRestorableReason {
     BadSignature,
     /// The challenge row records no algorithm of the replacement key
     /// (`credential_key_algorithm` is `NULL`, or not `ed25519` or `p256`),
-    /// at step 5: refused whatever the policy
+    /// refused whatever the policy, or records one the instance security
+    /// policy row's signature algorithm policy refuses (slice 2), at step 5
     /// (`docs/proposals/signature-algorithm-policy.md`, section 5,
     /// "Restore: the replacement key's algorithm"). The operator issues a
-    /// new challenge.
+    /// new challenge with an allowed key.
     KeyAlgorithm,
 }
 
@@ -1204,7 +1246,7 @@ impl fmt::Display for RestoreError {
                     "the signature does not verify with the current recovery key"
                 }
                 NotRestorableReason::KeyAlgorithm => {
-                    "the recovery challenge records no replacement key algorithm"
+                    "the recovery challenge records no replacement key algorithm the policy accepts"
                 }
             }),
             Self::RecoveryKeyUnchanged => {
@@ -1764,6 +1806,11 @@ async fn issue_steps(
     {
         return Err(ChallengeError::NotIssuable);
     }
+    // Step 1, continued: the policy row `FOR SHARE` and the replacement
+    // key's algorithm against its signature algorithm policy (slice 2).
+    let policy = share_signature_algorithm_policy(transaction).await?;
+    let flagged = check_new_use(&policy, ISSUE_SURFACE, key_algorithm.policy_key())
+        .map_err(|Refused| ChallengeError::AlgorithmRefused)?;
     // `C` from exactly the values the insert binds.
     let encoded = encode_challenge(
         request.operation_id,
@@ -1805,6 +1852,14 @@ async fn issue_steps(
         .bind(key_algorithm.as_str())
         .fetch_one(&mut **transaction)
         .await?;
+    // A flagged key: the WARN only, no event (no credential exists yet).
+    if flagged {
+        warn_flagged(
+            ISSUE_SURFACE,
+            request.operation_id,
+            key_algorithm.policy_key(),
+        );
+    }
     Ok(RecoveryChallenge {
         operation_id: row.try_get("id")?,
         expires_at: required_timestamp(
@@ -1873,6 +1928,30 @@ fn recorded_key_algorithm(row: &ChallengeRow) -> Result<KeyAlgorithm, NotRestora
         .as_deref()
         .and_then(|stored| stored.parse().ok())
         .ok_or(NotRestorableReason::KeyAlgorithm)
+}
+
+/// The surface an issue names in its WARN lines.
+const ISSUE_SURFACE: &str = "issue_challenge";
+
+/// The surface a restore names in its WARN lines.
+const RESTORE_SURFACE: &str = "restore";
+
+/// The surface a preview names in its WARN lines.
+const PREVIEW_SURFACE: &str = "preview";
+
+/// The rest of step 5, shared by the restore and the preview: the recorded
+/// algorithm against the row's signature algorithm policy (see the module
+/// docs, "The replacement key's algorithm"; slice 2). A `refused` one is
+/// [`NotRestorableReason::KeyAlgorithm`], as a `NULL` is, after a WARN on
+/// `surface`; otherwise whether it is `flagged`. This catches a narrowing
+/// applied by any start between the issue and the restore.
+fn check_restore_algorithm(
+    policy: &AlgorithmPolicy,
+    surface: &'static str,
+    key_algorithm: KeyAlgorithm,
+) -> Result<bool, NotRestorableReason> {
+    check_new_use(policy, surface, key_algorithm.policy_key())
+        .map_err(|Refused| NotRestorableReason::KeyAlgorithm)
 }
 
 /// The filter of step 3: whether an operation row is a recovery
@@ -2236,7 +2315,10 @@ async fn preview_steps(
     if state.recovery_public_key[..] == plan.new_recovery_public_key[..] {
         return Err(RestoreError::RecoveryKeyUnchanged);
     }
-    recorded_key_algorithm(&row)?;
+    let key_algorithm = recorded_key_algorithm(&row)?;
+    // The policy row read as the rest, without a lock.
+    let policy = get_signature_algorithm_policy(&mut **transaction).await?;
+    check_restore_algorithm(&policy, PREVIEW_SURFACE, key_algorithm)?;
     let new_recovery_key_epoch = state
         .recovery_key_epoch
         .checked_add(1)
@@ -2285,10 +2367,36 @@ pub async fn restore_operator(
     response: &SignedRecoveryResponse<'_>,
     request: &RestoreRequest<'_>,
 ) -> Result<Restored, RestoreError> {
+    restore_with(transaction, response, request, None).await
+}
+
+/// [`restore_operator`] with the ID of the signature algorithm policy's
+/// flagged-use event (`docs/proposals/signature-algorithm-policy.md`,
+/// section 4; slice 2): a restore whose replacement key's algorithm the
+/// policy flags appends `admin_credential.use_flagged_algorithm` last,
+/// after its two events, with `flagged_event_id`. Without one (the entry
+/// point above), such a restore is an encode error and writes nothing.
+pub async fn restore_operator_with_flagged_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    response: &SignedRecoveryResponse<'_>,
+    request: &RestoreRequest<'_>,
+    flagged_event_id: &str,
+) -> Result<Restored, RestoreError> {
+    restore_with(transaction, response, request, Some(flagged_event_id)).await
+}
+
+/// [`restore_operator`] with an optional flagged-use event ID.
+async fn restore_with(
+    transaction: &mut Transaction<'_, Postgres>,
+    response: &SignedRecoveryResponse<'_>,
+    request: &RestoreRequest<'_>,
+    flagged_event_id: Option<&str>,
+) -> Result<Restored, RestoreError> {
     // Before any statement: `now` as an interval.
     let now = audit_time(request.now)?;
     let mut savepoint = transaction.begin().await?;
-    match restore_steps(&mut savepoint, response, request, now).await {
+    let restore = (request, flagged_event_id);
+    match restore_steps(&mut savepoint, response, restore, now).await {
         Ok(restored) => {
             savepoint.commit().await?;
             Ok(restored)
@@ -2305,7 +2413,7 @@ pub async fn restore_operator(
 async fn restore_steps(
     transaction: &mut Transaction<'_, Postgres>,
     response: &SignedRecoveryResponse<'_>,
-    request: &RestoreRequest<'_>,
+    (request, flagged_event_id): (&RestoreRequest<'_>, Option<&str>),
     now: PgInterval,
 ) -> Result<Restored, RestoreError> {
     // Step 0: READ COMMITTED only.
@@ -2346,6 +2454,9 @@ async fn restore_steps(
         return Err(RestoreError::RecoveryKeyUnchanged);
     }
     let key_algorithm = recorded_key_algorithm(&row)?;
+    // The policy row `FOR SHARE`, after the operation row (slice 2).
+    let policy = share_signature_algorithm_policy(transaction).await?;
+    let flagged = check_restore_algorithm(&policy, RESTORE_SURFACE, key_algorithm)?;
 
     // Step 6: revoke every unrevoked credential, before the new one exists.
     let mut revoked_credential_ids: Vec<String> = sqlx::query_scalar(REVOKE_ALL_CREDENTIALS)
@@ -2443,6 +2554,37 @@ async fn restore_steps(
         },
     )
     .await?;
+    // Last, a flagged key's `admin_credential.use_flagged_algorithm` event,
+    // by the same key (`docs/proposals/signature-algorithm-policy.md`,
+    // section 4), and its WARN.
+    let flagged_audit_event = if flagged {
+        let Some(event_id) = flagged_event_id else {
+            return Err(encode_error(
+                "the replacement key's algorithm is flagged and the restore has no ID for its \
+                 use_flagged_algorithm event",
+            )
+            .into());
+        };
+        warn_flagged(RESTORE_SURFACE, &credential.id, key_algorithm.policy_key());
+        let event = append_audit_event(
+            transaction,
+            &NewAuditEvent {
+                id: event_id.into(),
+                tenant_id: None,
+                timestamp: request.now,
+                actor: AuditActor::Operator(recovery_key_actor(state.recovery_key_epoch)),
+                action: ADMIN_CREDENTIAL_FLAGGED.into(),
+                object_id: credential.id.clone(),
+                previous_revision: None,
+                new_revision: None,
+                outcome: SUCCESS.into(),
+            },
+        )
+        .await?;
+        Some(event)
+    } else {
+        None
+    };
 
     Ok(Restored {
         admin_id: identity.id,
@@ -2453,6 +2595,7 @@ async fn restore_steps(
         recovery_state_revision,
         audit_event,
         rotation_audit_event,
+        flagged_audit_event,
     })
 }
 

@@ -1046,6 +1046,40 @@ operator credentials and enabled checkers per flagged key
 either count when the other fails); no test-support setter writes a
 challenge without the column (a test writes that row as the owner).
 
+**Slices 2a and 2 implemented**, in one change: the lead relayed that
+the user's U1 (2026-12-04) authorises 2a and asked for it in the same
+change as slice 2, although the text above has 2a ride alone. 2a is the
+identity-registry §7.3 bullet and IR-059's paragraph, design :808 and
+tasks :1032. Slice 2 is `skyoauth_service::algorithm_enforcement` (the
+state check, the WARN lines `signature_algorithm.flagged` and
+`signature_algorithm.refused`) and its callers: the operator enroll and
+credential add (`AdminWriteError::AlgorithmRefused`, 400
+`invalid_request`), the checker create, rotation and re-enable (the same),
+bootstrap (`BootstrapError::AlgorithmRefused`, WARN only), the local
+socket's issue (`ChallengeError::AlgorithmRefused`, `invalid_request`),
+restore and preview (`NotRestorableReason::KeyAlgorithm`), the keyset
+create and enable at the request (`JwkError::RsaSizeRefused` or
+`AlgorithmNotAllowed`, 400) and the approval (409 `not_approvable`), and
+the trust source create and update (`AlgorithmNameReason::Refused`, 400,
+and 409 at the approval). Its picks where this proposal leaves a detail
+open, each (inferred): the refusal WARN's alert is
+`signature_algorithm.refused`, naming the surface and the key; a
+flagged-use event has outcome `success`, no revisions and the write's
+actor (the requester at an approval, the recovery key at a restore); an
+approval's extra event ID comes from a separate entry point
+(`approve_operation_with_flagged_event`, and the `_with_flagged_event`
+keyset and source submits), and the older entry points fail closed when
+an event would be needed; a restore draws its extra ID always, used only
+for a flagged key; a source name is flagged when any key it names is
+flagged; a checker update re-checks the key at a rotation or a
+`disabled` to `enabled` change only; a disabled keyset version's create
+is checked like an enabled one; a missing policy row is
+`PolicyUnavailable` on the administrative paths and the store's not-found
+on the local socket; the preview writes no WARN; the WARN of a direct
+keyset write follows its event, and the other writes WARN in the
+transaction before the event. No operator credential re-enable exists
+yet, so none is checked; the handshake reads no policy (slice 4).
+
 ## Questions
 
 For the user (U), decision-shaped:

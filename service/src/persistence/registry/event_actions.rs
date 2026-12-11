@@ -16,8 +16,12 @@
 //!   The startup event that mirrors the signature algorithm policy is
 //!   `instance_security_policy.change_algorithms`, by the same reasoning
 //!   (`docs/proposals/signature-algorithm-policy.md`, section 3, its pick:
-//!   one event per concern, O3). The four `<entity>.use_flagged_algorithm`
-//!   actions of that proposal land with their writer (slice 2).
+//!   one event per concern, O3). A write that enrolls or enables a key
+//!   whose algorithm the policy flags appends one more event,
+//!   `<entity>.use_flagged_algorithm`, `<entity>` the object that now uses
+//!   the key (that proposal's section 4, its pick; slice 2):
+//!   `admin_credential.`, `resource_server_checker.`,
+//!   `trust_keyset_version.` and `trust_source.use_flagged_algorithm`.
 //! - First bootstrap (IR-057; design section 7.2; T13.4) writes one
 //!   event, `recovery_state.create`, with the `instance_id` as `object_id`,
 //!   also when it inserts the policy row (provisional lead pick,
@@ -85,6 +89,7 @@
 pub const AUDIT_ACTIONS: &[&str] = &[
     "admin_credential.create",
     "admin_credential.disable",
+    "admin_credential.use_flagged_algorithm",
     "admin_identity.create",
     "admin_identity.disable",
     "admin_identity.enable",
@@ -133,6 +138,7 @@ pub const AUDIT_ACTIONS: &[&str] = &[
     "resource_server_checker.disable",
     "resource_server_checker.enable",
     "resource_server_checker.update",
+    "resource_server_checker.use_flagged_algorithm",
     "service_grant.create",
     "service_grant.delete",
     "service_grant.disable",
@@ -154,10 +160,12 @@ pub const AUDIT_ACTIONS: &[&str] = &[
     "trust_keyset_version.create",
     "trust_keyset_version.disable",
     "trust_keyset_version.enable",
+    "trust_keyset_version.use_flagged_algorithm",
     "trust_source.create",
     "trust_source.disable",
     "trust_source.enable",
     "trust_source.update",
+    "trust_source.use_flagged_algorithm",
 ];
 
 /// Whether `name` has the `<resource>.<verb>` syntax: two lowercase snake

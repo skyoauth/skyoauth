@@ -31,7 +31,7 @@ use crate::persistence::registry::{
     RecoveryChallenge, RecoveryStatus, RestoreRequest, SignedRecoveryResponse, StatusQuery,
     bootstrap_instance, get_recovery_state, is_lowercase_uuid_v7, is_valid_trust_anchor_ref,
     issue_recovery_challenge, preview_recovery_response, read_recovery_status, recovery_key,
-    restore_operator, revoked_by_restoration,
+    restore_operator_with_flagged_event, revoked_by_restoration,
 };
 
 /// Every transaction of the transport: `restore_operator` runs only at
@@ -502,6 +502,9 @@ async fn restore(shared: &Shared, wire: ResponseWire, deadline: Instant) -> Resu
     let signature = signature(&wire)?;
     let audit_event_id = new_id(shared, IdKind::AuditEvent)?;
     let rotation_audit_event_id = new_id(shared, IdKind::AuditEvent)?;
+    // Written only when the signature algorithm policy flags the
+    // replacement key's algorithm (its `use_flagged_algorithm` event).
+    let flagged_audit_event_id = new_id(shared, IdKind::AuditEvent)?;
     let response = SignedRecoveryResponse {
         operation_id: &wire.operation_id,
         signature: &signature,
@@ -517,7 +520,14 @@ async fn restore(shared: &Shared, wire: ResponseWire, deadline: Instant) -> Resu
                 rotation_audit_event_id: &rotation_audit_event_id,
                 now: shared.clock.now(),
             };
-            let result = match restore_operator(&mut transaction, &response, &request).await {
+            let restored = restore_operator_with_flagged_event(
+                &mut transaction,
+                &response,
+                &request,
+                &flagged_audit_event_id,
+            )
+            .await;
+            let result = match restored {
                 Ok(restored) => revoked_by_restoration(&mut transaction, &wire.operation_id)
                     .await
                     .map(|revoked| (restored, revoked))

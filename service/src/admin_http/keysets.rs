@@ -39,8 +39,9 @@ use crate::persistence::registry::{
 };
 use crate::trust::keyset::read_version_identity;
 use crate::trust::{
-    KeysetAudit, KeysetWriteError, NewKeysetVersion, disable_version, submit_create_version,
-    submit_enable_version, validate_upload,
+    KeysetAudit, KeysetWriteError, NewKeysetVersion, disable_version,
+    submit_create_version_with_flagged_event, submit_enable_version_with_flagged_event,
+    validate_upload,
 };
 
 /// A version's `status` on the wire, as [`status`] reads it.
@@ -268,14 +269,17 @@ pub(super) async fn create(
     let keys = validate_upload(Value::Object(public_jwks), state.allowed)
         .await
         .map_err(|err| failed(&err))?;
+    // The last ID is the signature algorithm policy's flagged-use event's,
+    // written only when an applied create uses a flagged key.
     let kinds = [
         IdKind::TrustKeysetVersion,
         IdKind::AdministrativeOperation,
         IdKind::AuditEvent,
+        IdKind::AuditEvent,
     ];
     run_write(&state, &peer, kinds, |transaction, call| {
         Box::pin(async move {
-            let [version_id, operation_id, event_id] = &call.ids;
+            let [version_id, operation_id, event_id, flagged_event_id] = &call.ids;
             let submission = Submission {
                 public_identity: call.public_identity,
                 acknowledge_widening,
@@ -293,7 +297,14 @@ pub(super) async fn create(
                 status: status.into(),
                 provenance: &provenance,
             };
-            let gated = submit_create_version(transaction, &submission, &new, call.allowed).await?;
+            let gated = submit_create_version_with_flagged_event(
+                transaction,
+                &submission,
+                &new,
+                call.allowed,
+                Some(flagged_event_id),
+            )
+            .await?;
             written(transaction, &tenant_id, gated, Written::Created).await
         })
     })
@@ -318,10 +329,15 @@ pub(super) async fn update(
     } = body;
     match status {
         WireStatus::Enabled => {
-            let kinds = [IdKind::AdministrativeOperation, IdKind::AuditEvent];
+            // The last ID is the flagged-use event's, as for a create.
+            let kinds = [
+                IdKind::AdministrativeOperation,
+                IdKind::AuditEvent,
+                IdKind::AuditEvent,
+            ];
             run_write(&state, &peer, kinds, |transaction, call| {
                 Box::pin(async move {
-                    let [operation_id, event_id] = &call.ids;
+                    let [operation_id, event_id, flagged_event_id] = &call.ids;
                     let submission = Submission {
                         public_identity: call.public_identity,
                         acknowledge_widening,
@@ -329,12 +345,12 @@ pub(super) async fn update(
                         event_id,
                         now: call.now,
                     };
-                    let result = submit_enable_version(
+                    let target = (tenant_id.as_str(), version_id.as_str(), expected_revision);
+                    let result = submit_enable_version_with_flagged_event(
                         transaction,
                         &submission,
-                        &tenant_id,
-                        &version_id,
-                        expected_revision,
+                        target,
+                        Some(flagged_event_id),
                     )
                     .await;
                     let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());

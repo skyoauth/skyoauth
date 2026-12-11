@@ -21,6 +21,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod log_capture;
 
 use std::{
     fmt::Debug,
@@ -33,15 +34,17 @@ use std::{
 
 use common::TestDb;
 use ed25519_dalek::{Signer as _, SigningKey};
+use log_capture::Captured;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{AdminHttpError, from_approval, from_source_write},
+    algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{
         Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, DigestEnvelope,
         Gated, OperationKind, PendingOperation, PreparedApproval, RevokeIds, Submission,
-        approve_operation, cancel_operation, prepare_approval, reject_operation,
-        submit_widening_toggle,
+        approve_operation, approve_operation_with_flagged_event, cancel_operation,
+        prepare_approval, reject_operation, submit_widening_toggle,
     },
     persistence::{
         self, PgPool,
@@ -59,7 +62,9 @@ use skyoauth_service::{
         },
     },
     trust::{
-        SourceAudit, SourceWriteError, submit_create_source, submit_update_source,
+        SourceAudit, SourceWriteError, submit_create_source,
+        submit_create_source_with_flagged_event, submit_update_source,
+        submit_update_source_with_flagged_event,
         test_support::{create_source, update_source},
     },
 };
@@ -3798,6 +3803,384 @@ async fn a_source_request_and_a_policy_toggle_serialize_on_the_policy_row() {
     let row = applied(finished(task).await);
     assert_eq!((row.status, row.revision), (Status::Disabled, 2));
     assert_eq!(last_event(&pool).await.7, "success");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The signature algorithm policy (`docs/proposals/signature-algorithm-policy.md`,
+// slice 2): the names a source create or update adds, at the request and at
+// the approval.
+
+/// One expected WARN line of [`Captured::take`] on the trust source
+/// `surface` (`create` or `update`).
+fn warn(state: &str, surface: &str, object_id: Option<&str>, key: &str) -> log_capture::Warn {
+    log_capture::warn(state, &format!("trust_source.{surface}"), object_id, key)
+}
+
+/// Sets the row's signature algorithm policy as the startup mirror would,
+/// without a revision bump.
+async fn set_algorithms(pool: &PgPool, policy: AlgorithmPolicy) {
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(policy.canonical())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Every key `allowed` but those of `states`.
+fn policy_of(states: &[(PolicyKey, AlgorithmState)]) -> AlgorithmPolicy {
+    states
+        .iter()
+        .fold(AlgorithmPolicy::default(), |policy, &(key, state)| {
+            policy.with(key, state)
+        })
+}
+
+/// An `uploaded_jwks` source naming `algorithms`.
+fn naming(id: &str, algorithms: &[&str]) -> NewTrustSource {
+    NewTrustSource {
+        algorithms: Some(algorithms.iter().map(|name| (*name).into()).collect()),
+        ..uploaded(id)
+    }
+}
+
+/// `source` naming `algorithms`.
+fn renaming(source: &TrustSource, algorithms: &[&str]) -> TrustSourceChanges {
+    TrustSourceChanges {
+        algorithms: Some(algorithms.iter().map(|name| (*name).into()).collect()),
+        ..changes(source)
+    }
+}
+
+/// [`submit_create_source_with_flagged_event`] by `adm_trust`, as
+/// [`submit_create`], with the flagged-use event ID `flag_<op>`.
+async fn create_flagged(pool: &PgPool, op: &str, new: &NewTrustSource) -> Submitted {
+    let (event_id, flag_id) = (format!("evt_{op}"), format!("flag_{op}"));
+    let mut transaction = pool.begin().await.unwrap();
+    let result = submit_create_source_with_flagged_event(
+        &mut transaction,
+        &submission("key_trust", op, &event_id, true),
+        new,
+        Some(&flag_id),
+    )
+    .await;
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// [`submit_update_source_with_flagged_event`] of the `ten_a` source `id`
+/// at `revision`, as [`create_flagged`].
+async fn update_flagged(
+    pool: &PgPool,
+    op: &str,
+    (id, revision): (&str, i64),
+    changes: &TrustSourceChanges,
+) -> Submitted {
+    let (event_id, flag_id) = (format!("evt_{op}"), format!("flag_{op}"));
+    let mut transaction = pool.begin().await.unwrap();
+    let result = submit_update_source_with_flagged_event(
+        &mut transaction,
+        &submission("key_trust", op, &event_id, true),
+        ("ten_a", id, revision),
+        changes,
+        Some(&flag_id),
+    )
+    .await;
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// [`approve`] by `key_sec1` through
+/// [`approve_operation_with_flagged_event`], with the flagged-use event ID
+/// `flag_<op>_key_sec1`.
+async fn approve_flagged(
+    pool: &PgPool,
+    prepared: &PreparedApproval,
+    echo: &ApprovalEcho,
+    clock: &dyn Clock,
+) -> Result<Applied, ApprovalError> {
+    let tag = format!("{}_key_sec1", prepared.operation_id());
+    let (approve_operation_id, approve_event_id, write_event_id, flag_id) = (
+        format!("appr_{tag}"),
+        format!("evt_appr_{tag}"),
+        format!("evt_write_{tag}"),
+        format!("flag_{tag}"),
+    );
+    let mut transaction = pool.begin().await.unwrap();
+    let result = approve_operation_with_flagged_event(
+        &mut transaction,
+        "key_sec1",
+        TEN_A,
+        prepared,
+        echo,
+        &ApprovalIds {
+            approve_operation_id: &approve_operation_id,
+            approve_event_id: &approve_event_id,
+            write_event_id: &write_event_id,
+        },
+        &flag_id,
+        clock,
+    )
+    .await;
+    transaction.commit().await.unwrap();
+    result
+}
+
+const NAME_REFUSED: &str = "AlgorithmName { member: \"algorithms\", reason: Refused }";
+
+/// A source create, or an update, that adds a name every policy key of
+/// which the row refuses is refused (400 `invalid_request`), in either
+/// mode, writing nothing: an RSA name only when both RSA sizes are refused
+/// (section 2), and only an added name, so an update that echoes a stored
+/// name the policy now refuses applies, and the source keeps it (U2). Each
+/// refusal logs a WARN per refused key of the name.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_source_name_is_refused_only_when_added_and_every_key_is_refused() {
+    use AlgorithmState::Refused;
+    let (db, pool) = seeded().await;
+    let stored = direct_create(&pool, &naming("src_old", &["RS256", "ES256"])).await;
+    let (logs, guard) = Captured::start();
+    // One RSA size refused: an RSA name still verifies the other.
+    for key in [PolicyKey::Rsa, PolicyKey::Rsa2048] {
+        set_algorithms(&pool, policy_of(&[(key, Refused)])).await;
+        let id = format!("src_{key}");
+        applied(create_flagged(&pool, &format!("op_{key}"), &naming(&id, &["PS256"])).await);
+    }
+    assert_eq!(logs.take(&[]), []);
+    set_algorithms(
+        &pool,
+        policy_of(&[
+            (PolicyKey::Rsa, Refused),
+            (PolicyKey::Rsa2048, Refused),
+            (PolicyKey::P256, Refused),
+        ]),
+    )
+    .await;
+    for (widening, n) in [(false, 1), (true, 2)] {
+        set_policy(&pool, widening, false).await;
+        let before = snapshot(&pool).await;
+        for (m, names) in [
+            (1, &["RS256"][..]),
+            (2, &["EdDSA", "PS256"][..]),
+            (3, &["ES256"][..]),
+        ] {
+            let result =
+                create_flagged(&pool, &format!("op_{n}_{m}"), &naming("src_new", names)).await;
+            assert_eq!(
+                wire(&from_source_write(result.as_ref().unwrap_err())),
+                (400, "invalid_request")
+            );
+            refused(result, NAME_REFUSED);
+        }
+        // An update adding a refused name.
+        refused(
+            update_flagged(
+                &pool,
+                &format!("op_{n}_4"),
+                ("src_old", 1),
+                &renaming(&stored, &["RS256", "ES256", "PS256"]),
+            )
+            .await,
+            NAME_REFUSED,
+        );
+        assert_eq!(snapshot(&pool).await, before, "{widening}");
+    }
+    let refusals = [
+        warn("refused", "create", None, "rsa"),
+        warn("refused", "create", None, "rsa2048"),
+        warn("refused", "create", None, "rsa"),
+        warn("refused", "create", None, "rsa2048"),
+        warn("refused", "create", None, "p256"),
+        warn("refused", "update", None, "rsa"),
+        warn("refused", "update", None, "rsa2048"),
+    ];
+    let both: Vec<_> = refusals.iter().chain(&refusals).cloned().collect();
+    assert_eq!(logs.take(&[]), both);
+    // The stored names, echoed, and a name removed: applied.
+    set_policy(&pool, false, false).await;
+    let row = applied(
+        update_flagged(
+            &pool,
+            "op_echo",
+            ("src_old", 1),
+            &TrustSourceChanges {
+                name: "renamed".into(),
+                ..renaming(&stored, &["ES256", "RS256"])
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        row.algorithms,
+        Some(vec!["ES256".to_owned(), "RS256".to_owned()])
+    );
+    let row = applied(
+        update_flagged(
+            &pool,
+            "op_drop",
+            ("src_old", 2),
+            &renaming(&row, &["RS256"]),
+        )
+        .await,
+    );
+    assert_eq!(row.revision, 3);
+    assert_eq!(last_event(&pool).await.3, "trust_source.update");
+    assert_eq!(logs.take(&[]), []);
+    drop(guard);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A name the policy flags is accepted: a direct create, or an update that
+/// adds it, appends `trust_source.use_flagged_algorithm` after its own
+/// event and logs a WARN per flagged key of the name; an update that only
+/// echoes it writes neither; a pending request logs its WARN and the
+/// approval appends the event.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_flagged_source_name_is_accepted_with_its_event_and_warn_line() {
+    use AlgorithmState::Flagged;
+    let (db, pool) = seeded().await;
+    let stored = direct_create(&pool, &naming("src_old", &["EdDSA"])).await;
+    set_algorithms(
+        &pool,
+        policy_of(&[(PolicyKey::Rsa2048, Flagged), (PolicyKey::P256, Flagged)]),
+    )
+    .await;
+    let (logs, guard) = Captured::start();
+    applied(create_flagged(&pool, "op_1", &naming("src_1", &["RS256", "EdDSA"])).await);
+    let row = applied(
+        update_flagged(
+            &pool,
+            "op_2",
+            ("src_old", 1),
+            &renaming(&stored, &["EdDSA", "ES256"]),
+        )
+        .await,
+    );
+    // Echoed: nothing new.
+    applied(
+        update_flagged(
+            &pool,
+            "op_3",
+            ("src_old", 2),
+            &TrustSourceChanges {
+                name: "renamed".into(),
+                ..changes(&row)
+            },
+        )
+        .await,
+    );
+    let flag = |id: &str, object: &str, at: u64| {
+        event(
+            id,
+            "adm_trust",
+            "trust_source.use_flagged_algorithm",
+            object,
+            None,
+            None,
+            "success",
+            at,
+        )
+    };
+    let all = events(&pool).await;
+    let ids: Vec<&str> = all.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "evt_direct_src_old",
+            "evt_op_1",
+            "flag_op_1",
+            "evt_op_2",
+            "flag_op_2",
+            "evt_op_3"
+        ]
+    );
+    assert_eq!(all[2], flag("flag_op_1", "src_1", 0));
+    assert_eq!(all[4], flag("flag_op_2", "src_old", 0));
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("flagged", "create", Some("src_1"), "rsa2048"),
+            warn("flagged", "update", Some("src_old"), "p256"),
+        ]
+    );
+    // Pending: the request logs, the approval appends.
+    set_policy(&pool, true, false).await;
+    let op = pending(create_flagged(&pool, "op_4", &naming("src_4", &["ES256"])).await);
+    assert_eq!(last_event(&pool).await.3, "administrative_operation.create");
+    assert_eq!(
+        logs.take(&[]),
+        [warn("flagged", "create", Some("src_4"), "p256")]
+    );
+    let prepared = prepare(&pool, "key_sec1", "op_4").await.unwrap();
+    let clock = TestClock::new(at(10));
+    applied_source(approve_flagged(&pool, &prepared, &echo(&op), &*clock).await);
+    let all = events(&pool).await;
+    assert_eq!(all[all.len() - 2].0, "evt_write_op_4_key_sec1");
+    assert_eq!(all[all.len() - 1], flag("flag_op_4_key_sec1", "src_4", 10));
+    assert_eq!(
+        logs.take(&[]),
+        [warn("flagged", "create", Some("src_4"), "p256")]
+    );
+    drop(guard);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The approval reads the policy again under its own lock (L3): a
+/// narrowing committed between the preparation and the approval refuses a
+/// pending source create and a pending update that adds a name, 409
+/// `not_approvable`, writing nothing and leaving both pending; they apply
+/// once the policy allows the names again.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_source_approval_reads_the_policy_again() {
+    let (db, pool) = seeded().await;
+    let stored = direct_create(&pool, &naming("src_old", &["EdDSA"])).await;
+    set_policy(&pool, true, false).await;
+    let create = pending(create_flagged(&pool, "op_1", &naming("src_1", &["ES256"])).await);
+    let update = pending(
+        update_flagged(
+            &pool,
+            "op_2",
+            ("src_old", 1),
+            &renaming(&stored, &["EdDSA", "ES256"]),
+        )
+        .await,
+    );
+    let prepared_create = prepare(&pool, "key_sec1", "op_1").await.unwrap();
+    let prepared_update = prepare(&pool, "key_sec1", "op_2").await.unwrap();
+    set_algorithms(
+        &pool,
+        policy_of(&[(PolicyKey::P256, AlgorithmState::Refused)]),
+    )
+    .await;
+    let clock = TestClock::new(at(10));
+    let before = snapshot(&pool).await;
+    for (prepared, op) in [(&prepared_create, &create), (&prepared_update, &update)] {
+        let result = approve_flagged(&pool, prepared, &echo(op), &*clock).await;
+        assert_eq!(
+            wire(&from_approval(result.as_ref().unwrap_err())),
+            (409, "not_approvable")
+        );
+        refused(result, &format!("Source({NAME_REFUSED})"));
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    for id in ["op_1", "op_2"] {
+        assert_eq!(operation(&pool, id).await.outcome, "pending");
+    }
+    set_algorithms(&pool, AlgorithmPolicy::default()).await;
+    applied_source(approve_flagged(&pool, &prepared_create, &echo(&create), &*clock).await);
+    let row =
+        applied_source(approve_flagged(&pool, &prepared_update, &echo(&update), &*clock).await);
+    assert_eq!(
+        row.algorithms,
+        Some(vec!["EdDSA".to_owned(), "ES256".to_owned()])
+    );
+    assert_eq!(last_event(&pool).await.3, "trust_source.update");
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

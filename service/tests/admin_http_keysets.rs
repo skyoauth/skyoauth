@@ -1353,3 +1353,94 @@ async fn an_approve_in_a_disabled_tenant_is_409_and_applies_nothing() {
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
+
+/// Sets the policy row's signature algorithm policy to `text`, without a
+/// revision bump (`docs/proposals/signature-algorithm-policy.md`).
+async fn set_algorithms(pool: &PgPool, text: &str) {
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(text)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The names of a body's members, sorted.
+fn members(body: &Value) -> Vec<String> {
+    let mut names: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
+    names.sort();
+    names
+}
+
+const P256_FLAGGED: &str =
+    "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+const P256_REFUSED: &str =
+    "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+
+/// The signature algorithm policy on the routes
+/// (`docs/proposals/signature-algorithm-policy.md`, slice 2): a refused
+/// key is 400 `invalid_request` and writes nothing; a flagged key applies
+/// with a `trust_keyset_version.use_flagged_algorithm` event after the
+/// write's, and no member is added to the body; a create pending while
+/// the key was flagged and approved after it was refused is 409
+/// `not_approvable` and applies nothing, and the same approval applies
+/// once the key is flagged again.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signature_algorithm_policy_applies_on_the_routes() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+
+    set_algorithms(&pool, P256_REFUSED).await;
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    set_algorithms(&pool, P256_FLAGGED).await;
+    let applied = post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await;
+    assert_eq!(applied.status, StatusCode::CREATED, "{:?}", applied.body);
+    assert_eq!(members(&applied.body), ["object", "result"]);
+    assert_version(&applied.body["object"], "ks_1", "enabled", 1);
+    let id = applied.body["object"]["id"].as_str().unwrap().to_owned();
+    let (actor, action, object_id, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object_id.as_str(), outcome.as_str()),
+        (
+            "trust_keyset_version.use_flagged_algorithm",
+            id.as_str(),
+            "success"
+        )
+    );
+    assert_eq!(actor, r#"{"id":"adm_trust","type":"operator"}"#);
+
+    set_policy(&pool, true, false).await;
+    let mut body = create("k2", "enabled");
+    body["public_jwks"] = json!({"keys": [p256("k2", B_X, B_Y)]});
+    let (operation, echo) = pending_operation(&post(&router, KEY_TRUST, VERSIONS_A, &body).await);
+    let approve = format!("{OP_A}/{operation}/approve");
+    set_algorithms(&pool, P256_REFUSED).await;
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_SEC, &approve, &echo).await,
+        StatusCode::CONFLICT,
+        "not_approvable",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    set_algorithms(&pool, P256_FLAGGED).await;
+    let approved = post(&router, KEY_SEC, &approve, &echo).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    assert_version(&approved.body["object"], "ks_1", "enabled", 1);
+    let id = approved.body["object"]["id"].as_str().unwrap().to_owned();
+    let (_, action, object_id, _) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object_id.as_str()),
+        ("trust_keyset_version.use_flagged_algorithm", id.as_str())
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}

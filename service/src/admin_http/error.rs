@@ -303,9 +303,12 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         }
         AdminWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         AdminWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
-        AdminWriteError::InvalidDestination | AdminWriteError::InvalidTrustAnchorRef => {
-            code(ErrorCode::InvalidRequest)
-        }
+        // A key the signature algorithm policy refuses: `invalid_request`,
+        // as every key refusal (`docs/proposals/signature-algorithm-policy.md`,
+        // section 5, "One code for a refused algorithm").
+        AdminWriteError::InvalidDestination
+        | AdminWriteError::InvalidTrustAnchorRef
+        | AdminWriteError::AlgorithmRefused => code(ErrorCode::InvalidRequest),
         // The write would leave no active instance security_admin: a
         // refusal by the stored state, which another write must change first.
         AdminWriteError::LastSecurityAdmin => code(ErrorCode::Conflict),
@@ -359,7 +362,7 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
         SourceWriteError::Unauthorized => code(ErrorCode::Forbidden),
         SourceWriteError::InvalidDestination { .. }
         | SourceWriteError::AlgorithmName {
-            reason: AlgorithmNameReason::Unknown,
+            reason: AlgorithmNameReason::Unknown | AlgorithmNameReason::Refused,
             ..
         } => code(ErrorCode::InvalidRequest),
         SourceWriteError::EgressNotAllowed { .. } => code(ErrorCode::Conflict),

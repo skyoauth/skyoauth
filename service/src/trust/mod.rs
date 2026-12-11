@@ -50,9 +50,11 @@ pub(crate) mod write;
 pub use keyset::{
     IN_TRANSACTION_WAIT, IN_TRANSACTION_WORKERS, KeysetAudit, KeysetWriteError,
     MAX_ENABLED_VERSIONS_PER_KEYSET, NewKeysetVersion, VALIDATION_WORKERS, disable_version,
-    submit_create_version, submit_enable_version, validate_upload,
+    submit_create_version, submit_create_version_with_flagged_event, submit_enable_version,
+    submit_enable_version_with_flagged_event, validate_upload,
 };
 pub use source::{
     ALGORITHMS, AlgorithmNameReason, DISCOVERY_URL, SourceAudit, SourceWriteError,
-    TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_update_source,
+    TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_create_source_with_flagged_event,
+    submit_update_source, submit_update_source_with_flagged_event,
 };

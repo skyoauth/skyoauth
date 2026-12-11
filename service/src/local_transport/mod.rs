@@ -501,6 +501,7 @@
 //! | a value the transport's checks refuse: not lowercase hexadecimal, an `instance_id` that is not a lowercase UUIDv7, a key that is not a canonical Ed25519 point of large order, a DER that is not one `SubjectPublicKeyInfo` of a valid Ed25519 or P-256 key in its accepted form, a bad `trust_anchor_ref`, an operation ID or `revoked_after` with a NUL, a `status` with `revoked_after` but no `operation_id` | `invalid_request` |
 //! | idle timeout, deadline before the transaction began, no end of stream after the line | (closed, no response, nothing written) |
 //! | the transaction not ended within the transaction timeout, or cut at shutdown (the database connection is discarded; nothing written unless the commit was sent, whose outcome is then unknown) | (closed, no response) |
+//! | `BootstrapError::AlgorithmRefused`, `ChallengeError::AlgorithmRefused`: a credential or replacement key whose algorithm the signature algorithm policy refuses (`docs/proposals/signature-algorithm-policy.md`, slice 2; a restore or preview of such a recorded algorithm is `NotRestorable(KeyAlgorithm)`, below) | `invalid_request` |
 //! | an issue whose replacement key a credential (live or revoked) already has | `conflict` |
 //! | [`BootstrapError`](crate::persistence::registry::BootstrapError) `AlreadyClosed`, `InstanceIdMismatch` | `conflict` |
 //! | [`ChallengeError`](crate::persistence::registry::ChallengeError) `NotIssuable`; no closed recovery state at the issue | `conflict` |

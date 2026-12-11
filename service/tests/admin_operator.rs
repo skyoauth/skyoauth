@@ -34,6 +34,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod log_capture;
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -42,9 +43,12 @@ use std::{
 
 use common::TestDb;
 use ed25519_dalek::SigningKey;
+use log_capture::{Captured, warn};
 use skyoauth_service::ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds};
 use skyoauth_service::{
     admin::{self, AdminRequest, AdminWriteError, OperatorKey, RoleBindingCreate},
+    admin_http::{AdminHttpError, from_admin_write},
+    algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     identity::canonical_public_identity,
     persistence::{
         self, PgPool,
@@ -2085,5 +2089,169 @@ async fn an_enrolled_credential_records_its_key_algorithm() {
             expected
         );
     }
+    db.drop([pool]).await;
+}
+
+/// Sets the row's signature algorithm policy as the startup mirror would,
+/// without a revision bump.
+async fn set_algorithms(pool: &PgPool, policy: AlgorithmPolicy) {
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(policy.canonical())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The action, object, revisions and outcome of the last `n` events,
+/// oldest first.
+async fn last_events(
+    pool: &PgPool,
+    n: i64,
+) -> Vec<(String, String, Option<i64>, Option<i64>, String)> {
+    let mut rows: Vec<_> = sqlx::query_as(
+        "SELECT action, object_id, previous_revision, new_revision, outcome \
+         FROM audit_event ORDER BY sequence DESC LIMIT $1",
+    )
+    .bind(n)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.reverse();
+    rows
+}
+
+/// The signature algorithm policy on an operator enrollment and a
+/// credential add (`docs/proposals/signature-algorithm-policy.md`, slice
+/// 2, after the 2a amendment): a refused key algorithm is
+/// `AlgorithmRefused`, 400 `invalid_request`, after the authorization and
+/// the key's own checks, with nothing written and no ID taken; the other
+/// algorithm still enrolls; a credential enrolled before the refusal stays
+/// and can be revoked (U2). A flagged one is accepted, with an
+/// `admin_credential.use_flagged_algorithm` event after the credential's
+/// own and a WARN naming the credential and the key, never its identity.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signature_algorithm_policy_gates_an_operator_key() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(151);
+    let sec = request(KEY_SEC, &ids);
+    let before_refusal = committed(&pool, async |tx| {
+        admin::add_operator_credential(tx, &sec, "adm_target", &p256_key(0), ACK).await
+    })
+    .await
+    .unwrap();
+    set_algorithms(
+        &pool,
+        AlgorithmPolicy::default().with(PolicyKey::P256, AlgorithmState::Refused),
+    )
+    .await;
+    let (logs, guard) = Captured::start();
+    let used = SequentialIds::with_seed(152);
+    let refusing = request(KEY_SEC, &used);
+    let before = snapshot(&pool).await;
+    let result = committed(&pool, async |tx| {
+        admin::enroll_operator(tx, &refusing, &p256_key(1), ACK).await
+    })
+    .await;
+    assert_eq!(
+        result.as_ref().map(|_| ()).map_err(from_admin_write),
+        Err(AdminHttpError::INVALID_REQUEST)
+    );
+    refused(result, "AlgorithmRefused");
+    refused(
+        committed(&pool, async |tx| {
+            admin::add_operator_credential(tx, &refusing, "adm_target", &p256_key(1), ACK).await
+        })
+        .await,
+        "AlgorithmRefused",
+    );
+    // The key's own checks come first.
+    let malformed = OperatorKey {
+        public_key_der: p256_key(1).public_key_der[1..].to_vec(),
+        trust_anchor_ref: ANCHOR.into(),
+    };
+    let result = committed(&pool, async |tx| {
+        admin::enroll_operator(tx, &refusing, &malformed, ACK).await
+    })
+    .await;
+    assert!(
+        matches!(result, Err(AdminWriteError::PublicKey(_))),
+        "{result:?}"
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    no_id_taken(&used, 152);
+    let p256_identity = canonical_public_identity(&p256_key(1).public_key_der).unwrap();
+    let secrets = [p256_identity.as_str()];
+    assert_eq!(
+        logs.take(&secrets),
+        [
+            warn("refused", "admin_credential.create", None, "p256"),
+            warn("refused", "admin_credential.create", None, "p256"),
+        ]
+    );
+    // Ed25519 still enrolls, with no line.
+    committed(&pool, async |tx| {
+        admin::enroll_operator(tx, &sec, &key(9), ACK).await
+    })
+    .await
+    .unwrap();
+    // The credential enrolled before stays, and is revoked as any other.
+    let stored = registry::get_admin_credential(&pool, &before_refusal.row.id)
+        .await
+        .unwrap();
+    assert_eq!(stored.status, Status::Enabled);
+    committed(&pool, async |tx| {
+        admin::revoke_operator_credential(tx, &sec, &before_refusal.row.id).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(logs.take(&secrets), []);
+
+    // Flagged: accepted, with the event and the line.
+    set_algorithms(
+        &pool,
+        AlgorithmPolicy::default().with(PolicyKey::P256, AlgorithmState::Flagged),
+    )
+    .await;
+    let enrolled = committed(&pool, async |tx| {
+        admin::enroll_operator(tx, &sec, &p256_key(1), ACK).await
+    })
+    .await
+    .unwrap();
+    let credential_id = enrolled.credential.row.id.clone();
+    let expected = |id: &str| {
+        (
+            "admin_credential.use_flagged_algorithm".to_owned(),
+            id.to_owned(),
+            None,
+            None,
+            "success".to_owned(),
+        )
+    };
+    let events = last_events(&pool, 3).await;
+    assert_eq!(
+        (events[0].0.as_str(), events[1].0.as_str()),
+        ("admin_identity.create", "admin_credential.create")
+    );
+    assert_eq!(events[2], expected(&credential_id));
+    let added = committed(&pool, async |tx| {
+        admin::add_operator_credential(tx, &sec, &enrolled.identity.row.id, &key(10), ACK).await
+    })
+    .await
+    .unwrap();
+    // An Ed25519 key: no event of its own.
+    assert_eq!(last_events(&pool, 1).await[0].0, "admin_credential.create");
+    assert_eq!(added.event.object_id, added.row.id);
+    assert_eq!(
+        logs.take(&secrets),
+        [warn(
+            "flagged",
+            "admin_credential.create",
+            Some(&credential_id),
+            "p256"
+        )]
+    );
+    drop(guard);
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

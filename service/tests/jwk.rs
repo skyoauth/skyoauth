@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use skyoauth_service::algorithm_policy::PolicyKey;
+use skyoauth_service::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
 use skyoauth_service::jwk::{
     Algorithm, Base64urlError, DEFAULT_ALLOWED_ALGORITHMS, JwkError, JwkSet, JwkSetError,
     KEY_REFERENCE_MEMBERS, KeysetVersion, MAX_KEYS, MAX_SET_BYTES, MAX_STORED_BYTES, OverlapError,
@@ -609,6 +609,90 @@ fn a_parsed_key_derives_its_signature_algorithm_policy_key() {
         reject(rsa_with("k", &modulus(256, 0x7f, 0), &e)),
         JwkError::RsaModulusTooSmall { bits: 2047 }
     );
+}
+
+/// The signature algorithm policy's verdict on a parsed key
+/// (`docs/proposals/signature-algorithm-policy.md`, sections 2 and 5): the
+/// state of its own policy key, so RSA is split by modulus size after the
+/// parse; a refused key is named as the parse names a key outside the
+/// allowed set, and an RSA key whose size alone is refused gets its own
+/// error.
+#[test]
+fn a_parsed_key_gets_the_policy_state_of_its_own_policy_key() {
+    use AlgorithmState::{Allowed, Flagged, Refused};
+    let parsed = |jwk: Value| {
+        validate_keyset(&set_of(vec![jwk]), DEFAULT_ALLOWED_ALGORITHMS).expect("accepted")
+    };
+    let verdict =
+        |jwk: Value, policy: &AlgorithmPolicy| parsed(jwk).keys()[0].policy_verdict(policy);
+    let e = [1, 0, 1];
+    let rsa2048 = || rsa_with("k", &modulus(256, 0x80, 0), &e);
+    let rsa3072 = || rsa_with("k", &modulus(384, 0x80, 0), &e);
+    let ps3072 = || with(rsa3072(), "alg", json!("PS256"));
+    let all = AlgorithmPolicy::default();
+    for key in [rsa2048(), rsa3072(), p256_key("k"), ed25519_key("k")] {
+        assert_eq!(verdict(key, &all), Ok(Allowed));
+    }
+    // RSA: each size is its own key.
+    let no_2048 = all.with(PolicyKey::Rsa2048, Refused);
+    assert_eq!(verdict(rsa2048(), &no_2048), Err(JwkError::RsaSizeRefused));
+    assert_eq!(verdict(rsa3072(), &no_2048), Ok(Allowed));
+    let no_rsa = all.with(PolicyKey::Rsa, Refused);
+    assert_eq!(verdict(rsa2048(), &no_rsa), Ok(Allowed));
+    assert_eq!(verdict(rsa3072(), &no_rsa), Err(JwkError::RsaSizeRefused));
+    let both = no_rsa.with(PolicyKey::Rsa2048, Refused);
+    assert_eq!(
+        verdict(rsa2048(), &both),
+        Err(JwkError::AlgorithmNotAllowed(Algorithm::Rs256))
+    );
+    assert_eq!(
+        verdict(ps3072(), &both),
+        Err(JwkError::AlgorithmNotAllowed(Algorithm::Ps256))
+    );
+    let flagged = all.with(PolicyKey::Rsa2048, Flagged);
+    assert_eq!(verdict(rsa2048(), &flagged), Ok(Flagged));
+    assert_eq!(verdict(rsa3072(), &flagged), Ok(Allowed));
+    // EC and OKP: named by `alg`, or without one as having no allowed
+    // algorithm.
+    let no_p256 = all.with(PolicyKey::P256, Refused);
+    assert_eq!(
+        verdict(p256_key("k"), &no_p256),
+        Err(JwkError::NoAllowedAlgorithm)
+    );
+    assert_eq!(
+        verdict(with(p256_key("k"), "alg", json!("ES256")), &no_p256),
+        Err(JwkError::AlgorithmNotAllowed(Algorithm::Es256))
+    );
+    assert_eq!(verdict(p384_key("k"), &no_p256), Ok(Allowed));
+    let no_ed25519 = all.with(PolicyKey::Ed25519, Refused);
+    assert_eq!(
+        verdict(ed25519_key("k"), &no_ed25519),
+        Err(JwkError::NoAllowedAlgorithm)
+    );
+    assert_eq!(
+        verdict(ed25519_key("k"), &all.with(PolicyKey::Ed25519, Flagged)),
+        Ok(Flagged)
+    );
+    assert_eq!(
+        JwkError::RsaSizeRefused.to_string(),
+        "the RSA key's modulus size is not allowed"
+    );
+}
+
+/// The policy keys an algorithm can verify with: both RSA sizes for the
+/// RSA algorithms, the curve's key otherwise.
+#[test]
+fn each_algorithm_names_its_policy_keys() {
+    for (algorithm, keys) in [
+        (Algorithm::Rs256, &[PolicyKey::Rsa, PolicyKey::Rsa2048][..]),
+        (Algorithm::Ps256, &[PolicyKey::Rsa, PolicyKey::Rsa2048][..]),
+        (Algorithm::Es256, &[PolicyKey::P256][..]),
+        (Algorithm::Es384, &[PolicyKey::P384][..]),
+        (Algorithm::Es512, &[PolicyKey::P521][..]),
+        (Algorithm::EdDsa, &[PolicyKey::Ed25519][..]),
+    ] {
+        assert_eq!(algorithm.policy_keys(), keys, "{algorithm}");
+    }
 }
 
 #[test]

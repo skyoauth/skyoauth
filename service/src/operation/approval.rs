@@ -20,6 +20,7 @@ use super::{
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
     toggle::{TogglePlan, apply_policy_toggle, lock_policy_at},
 };
+use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED};
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdministrativeOperation, ApprovalAuthority, AuditActor, AuthorizedOperator,
@@ -32,12 +33,13 @@ use crate::persistence::registry::{
 use crate::trust::{
     NewKeysetVersion,
     keyset::{
-        apply_create_version, apply_enable_version, check_provenance, read_version_identity,
-        require_enabled_tenant,
+        CREATE_SURFACE as KEYSET_CREATE_SURFACE, apply_create_version, apply_enable_version,
+        check_key_policy, check_provenance, read_version_identity, require_enabled_tenant,
+        warn_flagged_keys,
     },
     source::{apply_create_source, apply_locked_update, lock_source, proof_bounds_equal},
     validate_upload,
-    write::{in_savepoint, require_read_committed},
+    write::{append_flagged_use, in_savepoint, read_algorithm_policy, require_read_committed},
 };
 
 /// The kind of an approval (IR-054), of a cancel and of a reject (section
@@ -407,15 +409,53 @@ pub async fn approve_operation(
     ids: &ApprovalIds<'_>,
     clock: &dyn Clock,
 ) -> Result<Applied, ApprovalError> {
+    let approval = Approval {
+        approver_public_identity,
+        scope,
+        prepared,
+        echo,
+        ids,
+        clock,
+        flagged_event_id: None,
+    };
     in_savepoint(transaction, async |savepoint| {
-        let approval = Approval {
-            approver_public_identity,
-            scope,
-            prepared,
-            echo,
-            ids,
-            clock,
-        };
+        approve_steps(savepoint, &approval).await
+    })
+    .await
+}
+
+/// [`approve_operation`] with the ID of the signature algorithm policy's
+/// flagged-use event (`docs/proposals/signature-algorithm-policy.md`,
+/// section 4; slice 2): an approval whose write creates or enables an
+/// object that now uses a flagged key appends its
+/// `<entity>.use_flagged_algorithm` event after the write's event and
+/// before the consume, with `flagged_event_id`. Without one (the entry
+/// point above), such an approval is an encode error and writes nothing;
+/// one that uses no flagged key writes no fourth event either way.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "approve_operation's arguments and the one added ID"
+)]
+pub async fn approve_operation_with_flagged_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    approver_public_identity: &str,
+    scope: ApprovalScope<'_>,
+    prepared: &PreparedApproval,
+    echo: &ApprovalEcho,
+    ids: &ApprovalIds<'_>,
+    flagged_event_id: &str,
+    clock: &dyn Clock,
+) -> Result<Applied, ApprovalError> {
+    let approval = Approval {
+        approver_public_identity,
+        scope,
+        prepared,
+        echo,
+        ids,
+        clock,
+        flagged_event_id: Some(flagged_event_id),
+    };
+    in_savepoint(transaction, async |savepoint| {
         approve_steps(savepoint, &approval).await
     })
     .await
@@ -429,6 +469,7 @@ struct Approval<'a> {
     echo: &'a ApprovalEcho,
     ids: &'a ApprovalIds<'a>,
     clock: &'a dyn Clock,
+    flagged_event_id: Option<&'a str>,
 }
 
 async fn approve_steps(
@@ -442,6 +483,7 @@ async fn approve_steps(
         echo,
         ids,
         clock,
+        flagged_event_id,
     } = *approval;
     let id = prepared.operation_id.as_str();
     // Step 0.
@@ -514,7 +556,7 @@ async fn approve_steps(
         admin_id: requester.admin_id,
         credential_id: requester.credential_id,
     };
-    let (applied, event) = match payload {
+    let (applied, event, flagged_use) = match payload {
         Payload::TrustKeysetVersionCreate(plan) => {
             apply_create(transaction, &locked, prepared, &requester, &plan).await?
         }
@@ -536,7 +578,7 @@ async fn approve_steps(
                 plan.widening_second_approver,
             )
             .await?;
-            (Applied::InstanceSecurityPolicy(row), event)
+            (Applied::InstanceSecurityPolicy(row), event, None)
         }
     };
     // Step 6: the one clock sample (D28).
@@ -582,6 +624,12 @@ async fn approve_steps(
         &event.stamp(ids.write_event_id, now, OUTCOME_SUCCESS),
     )
     .await?;
+    // The flagged-use event, after the write's and before the consume
+    // (`docs/proposals/signature-algorithm-policy.md`, section 4).
+    if let Some(flagged_use) = flagged_use {
+        append_flagged_use::<ApprovalError>(transaction, flagged_use, flagged_event_id, now)
+            .await?;
+    }
     consume_administrative_operation(transaction, id, now, OUTCOME_APPLIED).await?;
     Ok(applied)
 }
@@ -594,6 +642,15 @@ async fn approve_steps(
 /// create's steps: a tenant disabled since the request is
 /// [`KeysetWriteError::TenantDisabled`] (lead ruling, 2026-12-11).
 ///
+/// The signature algorithm policy is read first, `FOR SHARE` after the
+/// operation row and before the tenant row (the request reads the same row
+/// in its step 4, before the tenant row, and again after it;
+/// `docs/proposals/signature-algorithm-policy.md`, section 2, L3): the
+/// plan's keys are checked against it, not against the
+/// preparation's intersection alone (F5), so a key the policy refuses since
+/// the request is [`ApprovalError::Keyset`], 409 `not_approvable`, and
+/// nothing is written.
+///
 /// [`KeysetWriteError::TenantDisabled`]: crate::trust::KeysetWriteError::TenantDisabled
 async fn apply_create(
     transaction: &mut Transaction<'_, Postgres>,
@@ -601,7 +658,7 @@ async fn apply_create(
     prepared: &PreparedApproval,
     requester: &Requester,
     plan: &CreatePlan,
-) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+) -> Result<StepApplied, ApprovalError> {
     let provenance = plan.provenance().ok_or(ApprovalError::PlanIntegrity)?;
     check_provenance(&provenance)?;
     let keys = prepared.keys.as_ref().ok_or(ApprovalError::PlanIntegrity)?;
@@ -625,9 +682,13 @@ async fn apply_create(
         status: plan.status,
         provenance: &provenance,
     };
+    let policy = read_algorithm_policy::<ApprovalError>(transaction).await?;
     require_enabled_tenant(transaction, tenant_id).await?;
+    let flagged = check_key_policy(keys, &policy, KEYSET_CREATE_SURFACE)?;
     let (row, event) = apply_create_version(transaction, requester, &new).await?;
-    Ok((Applied::KeysetVersion(row), event))
+    warn_flagged_keys(KEYSET_CREATE_SURFACE, &row.id, &flagged);
+    let flagged_use = flagged_use(&event, &flagged, KEYSET_VERSION_FLAGGED);
+    Ok((Applied::KeysetVersion(row), event, flagged_use))
 }
 
 /// Step 5 of a keyset enable's approve: the operation's tenant row
@@ -637,7 +698,9 @@ async fn apply_create(
 /// keyset and stored fingerprint must be the plan's (inferred: both are
 /// immutable, so another value is a data-integrity error,
 /// [`ApprovalError::PlanIntegrity`]), then the enable's steps at the
-/// operation's `expected_revision` (D26).
+/// operation's `expected_revision` (D26). The signature algorithm policy
+/// is read first, as for a create, and the enable's steps check the stored
+/// keys against it once parsed (F2, F5).
 ///
 /// [`KeysetWriteError::TenantDisabled`]: crate::trust::KeysetWriteError::TenantDisabled
 async fn apply_enable(
@@ -645,25 +708,26 @@ async fn apply_enable(
     locked: &AdministrativeOperation,
     requester: &Requester,
     plan: &EnablePlan,
-) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+) -> Result<StepApplied, ApprovalError> {
     let tenant_id = locked
         .tenant_id
         .as_deref()
         .ok_or(ApprovalError::PlanIntegrity)?;
+    let policy = read_algorithm_policy::<ApprovalError>(transaction).await?;
     require_enabled_tenant(transaction, tenant_id).await?;
     let identity = read_version_identity(transaction, tenant_id, &plan.version_id).await?;
     if identity.keyset_id != plan.keyset_id || identity.fingerprint != plan.fingerprint {
         return Err(ApprovalError::PlanIntegrity);
     }
-    let (row, event) = apply_enable_version(
-        transaction,
-        requester,
+    let target = (
         tenant_id,
-        &plan.version_id,
+        plan.version_id.as_str(),
         locked.expected_revision,
-    )
-    .await?;
-    Ok((Applied::KeysetVersion(row), event))
+    );
+    let (row, event, flagged) =
+        apply_enable_version(transaction, requester, target, &policy).await?;
+    let flagged_use = flagged_use(&event, &flagged, KEYSET_VERSION_FLAGGED);
+    Ok((Applied::KeysetVersion(row), event, flagged_use))
 }
 
 /// Step 5 of a trust source create's approve: the create's steps from the
@@ -673,18 +737,42 @@ async fn apply_enable(
 /// names another is [`ApprovalError::PlanIntegrity`] (inferred: the
 /// request writes the operation in the source's tenant, so another value
 /// is a data-integrity error).
+///
+/// The names are checked against the signature algorithm policy that the
+/// approve reads first, `FOR SHARE` after the operation row
+/// ([`read_algorithm_policy`]): a name the policy now refuses is
+/// [`ApprovalError::Source`], 409 `not_approvable` (F5).
 async fn apply_source_create(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &AdministrativeOperation,
     requester: &Requester,
     plan: &CreateSourcePlan,
-) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+) -> Result<StepApplied, ApprovalError> {
     let new = plan.to_new().ok_or(ApprovalError::PlanIntegrity)?;
     if locked.tenant_id.as_deref() != Some(new.tenant_id.as_str()) {
         return Err(ApprovalError::PlanIntegrity);
     }
-    let (row, event) = apply_create_source(transaction, requester, &new).await?;
-    Ok((Applied::Source(row), event))
+    let policy = read_algorithm_policy::<ApprovalError>(transaction).await?;
+    let (row, event, flagged) =
+        apply_create_source(transaction, requester, &new, Some(&policy)).await?;
+    let flagged_use = flagged_use(&event, &flagged, TRUST_SOURCE_FLAGGED);
+    Ok((Applied::Source(row), event, flagged_use))
+}
+
+/// Step 5's result: the row an approval wrote, the write's event and,
+/// when it now uses a flagged key, its `<entity>.use_flagged_algorithm`
+/// event (`docs/proposals/signature-algorithm-policy.md`, section 4), all
+/// unstamped.
+type StepApplied = (Applied, UnstampedEvent, Option<UnstampedEvent>);
+
+/// The flagged-use event `action` of the write whose event is `event`,
+/// when `flagged` holds a key.
+fn flagged_use<K>(
+    event: &UnstampedEvent,
+    flagged: &[K],
+    action: &'static str,
+) -> Option<UnstampedEvent> {
+    (!flagged.is_empty()).then(|| event.flagged_use(action))
 }
 
 /// Step 5 of a trust source update's approve: the stored row at the
@@ -699,12 +787,14 @@ async fn apply_source_update(
     locked: &AdministrativeOperation,
     requester: &Requester,
     plan: &UpdateSourcePlan,
-) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+) -> Result<StepApplied, ApprovalError> {
     let tenant_id = locked
         .tenant_id
         .as_deref()
         .ok_or(ApprovalError::PlanIntegrity)?;
     let changes = plan.to_changes().ok_or(ApprovalError::PlanIntegrity)?;
+    // The policy row before the source row, as at the request.
+    let policy = read_algorithm_policy::<ApprovalError>(transaction).await?;
     let stored = lock_source(
         transaction,
         tenant_id,
@@ -716,8 +806,11 @@ async fn apply_source_update(
     if changed_members(&stored, &changes, equal) != plan.changed {
         return Err(ApprovalError::PlanIntegrity);
     }
-    let (row, event) = apply_locked_update(transaction, requester, &stored, &changes).await?;
-    Ok((Applied::Source(row), event))
+    let update = (&changes, Some(&policy));
+    let (row, event, flagged) =
+        apply_locked_update(transaction, requester, &stored, update).await?;
+    let flagged_use = flagged_use(&event, &flagged, TRUST_SOURCE_FLAGGED);
+    Ok((Applied::Source(row), event, flagged_use))
 }
 
 /// A cancel or a reject.

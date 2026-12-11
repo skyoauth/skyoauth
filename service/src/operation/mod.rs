@@ -265,7 +265,8 @@ use std::{
 };
 
 pub use approval::{
-    PreparedApproval, approve_operation, cancel_operation, prepare_approval, reject_operation,
+    PreparedApproval, approve_operation, approve_operation_with_flagged_event, cancel_operation,
+    prepare_approval, reject_operation,
 };
 pub use digest::{
     DIGEST_PREFIX, DigestEnvelope, DigestLengthError, NotCanonical, RequestDigest, canonical_plan,
@@ -512,6 +513,21 @@ impl UnstampedEvent {
             previous_revision: self.previous_revision,
             new_revision: self.new_revision,
             outcome: outcome.into(),
+        }
+    }
+
+    /// The `<entity>.use_flagged_algorithm` event `action` of the write
+    /// whose event this is (`docs/proposals/signature-algorithm-policy.md`,
+    /// section 4): the same tenant, actor and object, and no revision,
+    /// since it records a use of the row, not a change (inferred).
+    pub(crate) fn flagged_use(&self, action: &'static str) -> Self {
+        Self {
+            tenant_id: self.tenant_id.clone(),
+            actor: self.actor.clone(),
+            action,
+            object_id: self.object_id.clone(),
+            previous_revision: None,
+            new_revision: None,
         }
     }
 }

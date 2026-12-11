@@ -574,10 +574,13 @@ use std::{fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction};
 
+use crate::algorithm_enforcement::{Refused, check_new_use};
 use crate::identity::IdentityError;
 use crate::ids::{IdError, IdGenerator};
-use crate::persistence::registry::{AuditEvent, RegistryError};
-use crate::trust::write::{GatedWriteError, Mode, WriteError, lock_policy_shared, policy_mode};
+use crate::persistence::registry::{AuditEvent, KeyAlgorithm, RegistryError};
+use crate::trust::write::{
+    GatedWriteError, Mode, WriteError, lock_policy_shared, policy_mode, read_algorithm_policy,
+};
 
 pub use egress::{
     EgressEntryCreate, MAX_DESTINATION_BYTES, create_egress_entry, disable_egress_entry,
@@ -680,6 +683,15 @@ pub enum AdminWriteError {
     /// format only; it is resolved nowhere). Checked after the key, before
     /// any ID is generated. The text never quotes the reference.
     InvalidTrustAnchorRef,
+    /// The key of an identity write (an operator enrollment or credential
+    /// add, a checker create, rotation or re-enable) is on an algorithm the
+    /// deployment's signature algorithm policy refuses
+    /// (`docs/proposals/signature-algorithm-policy.md`, section 5; slice
+    /// 2): checked against the instance security policy row after every
+    /// check of the key itself, before any ID is generated, writing
+    /// nothing. The text names neither the key nor the algorithm; the
+    /// server's WARN `signature_algorithm.refused` names the algorithm.
+    AlgorithmRefused,
     /// A narrowing operator write (an identity disable, a credential
     /// revocation, a role binding disable) would leave no active instance
     /// `security_admin` (see [`operator`], "The last instance
@@ -744,6 +756,9 @@ impl fmt::Display for AdminWriteError {
             Self::InvalidTrustAnchorRef => {
                 f.write_str("the trust anchor reference is not in the accepted format")
             }
+            Self::AlgorithmRefused => f.write_str(
+                "the public key's algorithm is refused by the signature algorithm policy",
+            ),
             Self::LastSecurityAdmin => {
                 f.write_str("the operator write would leave no active instance security_admin")
             }
@@ -778,6 +793,7 @@ impl std::error::Error for AdminWriteError {
             | Self::PrincipalKindNotAllowed
             | Self::TenantDisabled
             | Self::InvalidTrustAnchorRef
+            | Self::AlgorithmRefused
             | Self::LastSecurityAdmin
             | Self::InvalidDestination
             | Self::InvalidStoredDestination
@@ -820,6 +836,25 @@ impl WriteError for AdminWriteError {
 impl GatedWriteError for AdminWriteError {
     const WIDENING_NOT_ACKNOWLEDGED: Self = Self::WideningNotAcknowledged;
     const POLICY_UNAVAILABLE: Self = Self::PolicyUnavailable;
+}
+
+/// The signature algorithm policy's check of an identity write's key
+/// algorithm, `algorithm` (`docs/proposals/signature-algorithm-policy.md`,
+/// sections 2 and 5; slice 2): the policy read from the row, `FOR SHARE`,
+/// after the operator rows (and after the gate's own read of the row, when
+/// the write is gated); then a `refused` algorithm is
+/// [`AdminWriteError::AlgorithmRefused`] after a WARN on `surface`, and the
+/// answer is whether it is `flagged`. A missing row is
+/// [`AdminWriteError::PolicyUnavailable`] (D18). The caller checks the key
+/// itself first, and generates no ID before this check.
+pub(crate) async fn check_identity_algorithm(
+    transaction: &mut Transaction<'_, Postgres>,
+    algorithm: KeyAlgorithm,
+    surface: &'static str,
+) -> Result<bool, AdminWriteError> {
+    let policy = read_algorithm_policy::<AdminWriteError>(transaction).await?;
+    check_new_use(&policy, surface, algorithm.policy_key())
+        .map_err(|Refused| AdminWriteError::AlgorithmRefused)
 }
 
 /// The gate's request steps 3 and 4 for a widening write of this module
@@ -914,6 +949,11 @@ mod tests {
                 AdminWriteError::LastSecurityAdmin,
                 "LastSecurityAdmin",
                 "the operator write would leave no active instance security_admin",
+            ),
+            (
+                AdminWriteError::AlgorithmRefused,
+                "AlgorithmRefused",
+                "the public key's algorithm is refused by the signature algorithm policy",
             ),
         ];
         for (err, debug, display) in cases {

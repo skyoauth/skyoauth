@@ -12,14 +12,19 @@
 //! It is crate-private and adds nothing to the public API. Nothing here
 //! names a kind of write.
 
+use std::time::SystemTime;
+
 use sqlx::{Connection, Postgres, Transaction};
 
+use crate::algorithm_policy::AlgorithmPolicy;
 use crate::operation::{
-    OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING, Requester, Submission,
+    OUTCOME_SUCCESS, OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING, Requester, Submission,
+    UnstampedEvent, encode_error,
 };
 use crate::persistence::registry::{
     AdminRole, InstanceSecurityPolicy, OperatorRequest, OperatorScope, RegistryError,
-    authorize_operator_locked, authorize_roles_locked, lock_instance_security_policy_shared,
+    append_audit_event, authorize_operator_locked, authorize_roles_locked,
+    lock_instance_security_policy_shared, share_signature_algorithm_policy,
 };
 
 /// Step 0: the transaction's isolation level.
@@ -182,6 +187,45 @@ pub(crate) async fn lock_policy_shared<E: From<RegistryError>>(
         Err(err) => Err(err.into()),
     }
 }
+
+/// The signature algorithm policy of the row
+/// (`docs/proposals/signature-algorithm-policy.md`, section 2, L3): read
+/// `FOR SHARE` after request step 4's read of the same row, or after the
+/// operation row in an approval's step 5, so the value is the row's under
+/// the write's own lock, never the process's variable. A missing row is
+/// `POLICY_UNAVAILABLE` (D18), as at step 4.
+pub(crate) async fn read_algorithm_policy<E: GatedWriteError>(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<AlgorithmPolicy, E> {
+    match share_signature_algorithm_policy(transaction).await {
+        Ok(policy) => Ok(policy),
+        Err(RegistryError::NotFound) => Err(E::POLICY_UNAVAILABLE),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Appends `event`, the `<entity>.use_flagged_algorithm` event of a write
+/// that accepted a flagged key (that proposal's section 4), after the
+/// write's own event, with `event_id`, `now` and the outcome `success`. A
+/// caller that brought no ID for it (an entry point kept for callers from
+/// before slice 2) is refused with an encode error, so the write never
+/// commits without its event.
+pub(crate) async fn append_flagged_use<E: From<RegistryError>>(
+    transaction: &mut Transaction<'_, Postgres>,
+    event: UnstampedEvent,
+    event_id: Option<&str>,
+    now: SystemTime,
+) -> Result<(), E> {
+    let Some(event_id) = event_id else {
+        return Err(encode_error(FLAGGED_USE_WITHOUT_ID));
+    };
+    append_audit_event(transaction, &event.stamp(event_id, now, OUTCOME_SUCCESS)).await?;
+    Ok(())
+}
+
+/// The encode error of a flagged use whose caller brought no event ID.
+pub(crate) const FLAGGED_USE_WITHOUT_ID: &str =
+    "the write uses a flagged key algorithm and has no ID for its use_flagged_algorithm event";
 
 /// The mode of a widening write (proposal section 1, the mode table) from
 /// the policy row that step 4 read: a missing row is `POLICY_UNAVAILABLE`

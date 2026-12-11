@@ -156,6 +156,8 @@ use std::time::SystemTime;
 
 use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction, postgres::PgRow, types::Json};
 
+use crate::algorithm_policy::AlgorithmPolicy;
+
 use super::{
     AdminRole, InstanceSecurityPolicy, JsonObject, Page, RegistryError, authorize_operator,
     instance::policy_columns,
@@ -384,6 +386,12 @@ const LOCK_POLICY: &str = concat!(
     " FROM instance_security_policy FOR NO KEY UPDATE"
 );
 
+const SHARE_ALGORITHM_POLICY: &str =
+    "SELECT signature_algorithm_policy FROM instance_security_policy FOR SHARE";
+
+const READ_ALGORITHM_POLICY: &str =
+    "SELECT signature_algorithm_policy FROM instance_security_policy";
+
 /// The toggle's compare-and-set: `$1` the `instance_id`, `$2` the expected
 /// revision, `$3` the new flag. One row: the updated columns, or `NULL`s
 /// when nothing matched, and `found`, whether the row exists (as the
@@ -556,6 +564,47 @@ pub async fn lock_instance_security_policy_shared(
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(RegistryError::NotFound)
+}
+
+/// The policy row's `signature_algorithm_policy`, read `FOR SHARE`
+/// (`docs/proposals/signature-algorithm-policy.md`, section 2, L3: the
+/// row's value is the one every write enforces, never the process's
+/// variable). A write that already holds the row `FOR SHARE` reads it in a
+/// second statement under that lock, so the value is the one of its first
+/// read. [`RegistryError::NotFound`] before bootstrap (D18); a stored text
+/// that is not canonical (only with its `CHECK` dropped) is a decode error,
+/// never read as the default.
+pub async fn share_signature_algorithm_policy(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<AlgorithmPolicy, RegistryError> {
+    read_signature_algorithm_policy(&mut **transaction, SHARE_ALGORITHM_POLICY).await
+}
+
+/// [`share_signature_algorithm_policy`] without a lock: the preview of a
+/// restore reads the row as it reads the rest (that proposal's section 5,
+/// "Restore").
+pub async fn get_signature_algorithm_policy<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<AlgorithmPolicy, RegistryError> {
+    read_signature_algorithm_policy(executor, READ_ALGORITHM_POLICY).await
+}
+
+/// The column through `statement`, parsed as the canonical text.
+async fn read_signature_algorithm_policy<'e>(
+    executor: impl PgExecutor<'e>,
+    statement: &'static str,
+) -> Result<AlgorithmPolicy, RegistryError> {
+    let text: String = sqlx::query_scalar(statement)
+        .fetch_optional(executor)
+        .await?
+        .ok_or(RegistryError::NotFound)?;
+    AlgorithmPolicy::parse_canonical(&text).map_err(|source| {
+        sqlx::Error::ColumnDecode {
+            index: "signature_algorithm_policy".into(),
+            source: source.into(),
+        }
+        .into()
+    })
 }
 
 /// The policy row `FOR NO KEY UPDATE` (the toggle, both branches; D19);
@@ -771,6 +820,8 @@ mod tests {
         );
         assert!(SHARE_POLICY.ends_with(" FROM instance_security_policy FOR SHARE"));
         assert!(LOCK_POLICY.ends_with(" FROM instance_security_policy FOR NO KEY UPDATE"));
+        assert!(SHARE_ALGORITHM_POLICY.ends_with(" FROM instance_security_policy FOR SHARE"));
+        assert!(READ_ALGORITHM_POLICY.ends_with(" FROM instance_security_policy"));
         // The toggle's write sets the flag only, on the revision.
         assert!(SET_WIDENING.starts_with(
             "WITH updated AS (UPDATE instance_security_policy SET widening_second_approver = $3, \

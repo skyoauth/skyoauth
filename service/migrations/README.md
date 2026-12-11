@@ -3611,7 +3611,11 @@ that inserts nothing because another
 transaction committed a policy row meanwhile, it locks and checks again
 and is `AlreadyClosed`, adopts that row or is `InstanceIdMismatch` under
 `READ COMMITTED`, and is `Retry` under `REPEATABLE READ` or `SERIALIZABLE`,
-whose snapshot cannot see the row, never a closure; it inserts
+whose snapshot cannot see the row, never a closure; it reads the held or
+inserted row's signature algorithm policy and refuses a credential key
+whose algorithm it refuses (`AlgorithmRefused`, nothing written; a flagged
+one is a WARN line, no event; `docs/proposals/signature-algorithm-policy.md`,
+slice 2); it inserts
 `recovery_state` with `bootstrap_closed = true`, the key and
 `recovery_key_epoch = 1`; it creates the enabled operator, its enabled
 unrevoked credential and its instance `security_admin` binding with the
@@ -3720,7 +3724,12 @@ takes the replacement from the consumed plan and checks it as the issue
 does. Any refusal so far rolls the savepoint back, the consume included. It
 refuses a new key equal to the current one (`RecoveryKeyUnchanged`), and
 a challenge whose `credential_key_algorithm` is `NULL` or not `ed25519` or
-`p256` (`NotRestorable(KeyAlgorithm)`), revokes every unrevoked credential
+`p256` (`NotRestorable(KeyAlgorithm)`), and, reading the
+`instance_security_policy` row `FOR SHARE` after the operation row, one
+whose algorithm the signature algorithm policy refuses (the same reason;
+`docs/proposals/signature-algorithm-policy.md`, slice 2; the issue reads
+the row `FOR SHARE` after `recovery_state` and refuses such a key with
+`AlgorithmRefused`), revokes every unrevoked credential
 in one statement, creates the replacement operator, credential (its
 `key_algorithm` the challenge's) and instance `security_admin` binding
 with `create_admin_identity`, `insert_admin_credential` and
@@ -3728,12 +3737,14 @@ with `create_admin_identity`, `insert_admin_credential` and
 outcome `restored`, and appends `admin_identity.restore` (`object_id` the
 new operator, no revisions) and then `recovery_state.rotate_key`
 (`object_id` the `instance_id`, the `recovery_state` revisions before and
-after), both last and both with the actor `recovery_key:<old epoch>`.
+after), both last and both with the actor `recovery_key:<old epoch>`,
+but for a flagged algorithm's `admin_credential.use_flagged_algorithm`
+(`object_id` the new credential, same actor), which follows them.
 `preview_recovery_response` runs the same checks without locks in a
 savepoint it always rolls back (the `KeyAlgorithm` refusal included; it
 does not report the algorithm) and grants nothing. Its locks follow the
-`0005` order (credentials, recovery state, operation) with the audit head
-last. An issue waits for a restoration's `recovery_state` lock and sees the
+`0005` order (credentials, recovery state, operation), then the policy
+row `FOR SHARE`, with the audit head last. An issue waits for a restoration's `recovery_state` lock and sees the
 new epoch; a restoration waits for an issue's share lock. The operator
 writes that can add enabled access (`create_admin_identity`,
 `create_admin_credential`, `create_admin_role_binding` and
@@ -4046,7 +4057,10 @@ tenant `trust_admin` one, then the `instance_security_policy` row
 at once, it goes on as a direct write. Pending, it takes the same
 `trust_keyset` lock and reads for its checks, writes no version, appends
 its `administrative_operation.create` event (the audit head) and then
-inserts the pending operation, after the audit head.
+inserts the pending operation, after the audit head. Its approval reads
+the `instance_security_policy` row `FOR SHARE` again for the signature
+algorithm policy (`docs/proposals/signature-algorithm-policy.md`,
+slice 2), after the operation row and before the tenant row.
 
 One keyset per transaction: the audit head a write takes last stays held
 until the caller's transaction ends, so a second keyset's write in the same
@@ -4159,7 +4173,11 @@ source: it appends its `administrative_operation.create` event (the audit
 head) and then inserts the operation. An approval takes its operator rows,
 the operation row `FOR NO KEY UPDATE`, then the source row, the entries and
 the write as above, samples the clock once (D28), then takes the audit
-head; it takes no policy row. The order puts `instance_security_policy` and
+head. Since slice 2 of `docs/proposals/signature-algorithm-policy.md`, an
+approval also reads the `instance_security_policy` row `FOR SHARE`, after
+the operation row and before the source row, and checks the plan's names
+against the signature algorithm policy it reads then, not the request's;
+an ungated create or update without a policy row reads none. The order puts `instance_security_policy` and
 `trust_source` before `egress_allowlist_entry`, against the by-name table
 order of step 1 of "What 0005 adds", which is for writes that create an
 operation: an update reads the stored row before it knows which entry to
