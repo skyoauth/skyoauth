@@ -42,8 +42,11 @@
 //! configuration, which only the server's start writes into the policy
 //! row (IR-053; S8). These tests run that write itself: a start
 //! ([`start`]) is [`mirror::sync`], the startup mirror the server's
-//! `serve()` runs before it serves (`service/src/main.rs`;
-//! `docs/proposals/mirror-revision-rule.md`, "S8 implemented"), with a
+//! `serve()` runs before it serves, with the default signature algorithm
+//! policy (the server calls `sync_with_algorithms` with the configured
+//! one; `sync` is compiled with the `test-support` feature only;
+//! `service/src/main.rs`; `docs/proposals/mirror-revision-rule.md`,
+//! "S8 implemented"), with a
 //! configuration ([`Deployment`]), on a fresh pool of the test database's
 //! runtime login (`TestDb::runtime_pool`, the server's role), closed after
 //! it as a stop would close it. The fixture's start comes before
@@ -1263,10 +1266,10 @@ async fn a48_neg_an_approver_without_security_admin_is_refused() {
     )
     .await
     .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_revoked", at(2))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_revoked", at(2))
         .await
         .unwrap();
-    registry::disable_admin_identity(&pool, "adm_off")
+    registry::test_support::disable_admin_identity(&pool, "adm_off")
         .await
         .unwrap();
     let unchanged = written(&pool).await;

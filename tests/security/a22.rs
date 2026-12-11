@@ -361,9 +361,12 @@ impl Lever {
     async fn pull(self, conn: &mut PgConnection, operator: &Operator) {
         match self {
             Lever::DisableIdentity => {
-                let identity = registry::disable_admin_identity(&mut *conn, &operator.identity.id)
-                    .await
-                    .unwrap();
+                let identity = registry::test_support::disable_admin_identity(
+                    &mut *conn,
+                    &operator.identity.id,
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     identity,
                     AdminIdentity {
@@ -373,10 +376,13 @@ impl Lever {
                 );
             }
             Lever::RevokeCredential => {
-                let credential =
-                    registry::revoke_admin_credential(&mut *conn, &operator.credential.id, now())
-                        .await
-                        .unwrap();
+                let credential = registry::test_support::revoke_admin_credential(
+                    &mut *conn,
+                    &operator.credential.id,
+                    now(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     credential,
                     AdminCredential {
