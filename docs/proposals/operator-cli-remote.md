@@ -649,7 +649,10 @@ it itself; one write per invocation, never repeated:
   API-162).
 - **Gated writes**: list the open operations (`remote operations list`,
   instance or tenant) for one of the write's kind and plan, and read the
-  target through its family's list, as for updates (under
+  target as for updates (its family's single-object `GET` where one
+  exists, so the toggle reads
+  `GET /admin/v1/instance-security-policy`, which has no list; else the
+  family's list) (under
   `single_actor_mode` the write may have applied at once).
   An open operation found: do not send the write again; let it be
   approved or cancel it.
