@@ -2286,7 +2286,6 @@ fn source_writes(tenant: &str, source: &str) -> [(Method, String, String); 2] {
     let mut create = members.clone();
     create["kind"] = json!("oidc_discovery");
     create["jwks_keyset_id"] = Value::Null;
-    create["cluster_id"] = Value::Null;
     create["status"] = json!("enabled");
     create["acknowledge_widening"] = json!(true);
     members["expected_revision"] = json!(1);
