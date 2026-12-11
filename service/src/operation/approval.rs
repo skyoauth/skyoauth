@@ -458,9 +458,11 @@ pub async fn approve_operation(
 /// section 4; slice 2): an approval whose write creates or enables an
 /// object that now uses a flagged key appends its
 /// `<entity>.use_flagged_algorithm` event after the write's event and
-/// before the consume, with `flagged_event_id`. Without one (the entry
-/// point above), such an approval is an encode error and writes nothing;
-/// one that uses no flagged key writes no fourth event either way.
+/// before the consume, with `flagged_event_id`; the entry point above
+/// draws that ID from the production generator instead. This one exists
+/// so a caller (the admin API, which draws the ID with the approval's
+/// others, and tests) names that event. An approval that uses no flagged
+/// key writes no fourth event either way.
 #[expect(
     clippy::too_many_arguments,
     reason = "approve_operation's arguments and the one added ID"

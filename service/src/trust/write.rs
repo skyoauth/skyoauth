@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use sqlx::{Connection, Postgres, Transaction};
 
+use crate::algorithm_enforcement::flagged_use_id;
 use crate::algorithm_policy::AlgorithmPolicy;
 use crate::operation::{
     OUTCOME_SUCCESS, OUTCOME_SUCCESS_SINGLE_ACTOR, OUTCOME_SUCCESS_WIDENING, Requester, Submission,
@@ -24,7 +25,7 @@ use crate::operation::{
 use crate::persistence::registry::{
     AdminRole, InstanceSecurityPolicy, OperatorRequest, OperatorScope, RegistryError,
     append_audit_event, authorize_operator_locked, authorize_roles_locked,
-    lock_instance_security_policy_shared, share_signature_algorithm_policy,
+    lock_instance_security_policy_shared, share_available_signature_algorithm_policy,
 };
 
 /// Step 0: the transaction's isolation level.
@@ -193,39 +194,50 @@ pub(crate) async fn lock_policy_shared<E: From<RegistryError>>(
 /// `FOR SHARE` after request step 4's read of the same row, or after the
 /// operation row in an approval's step 5, so the value is the row's under
 /// the write's own lock, never the process's variable. A missing row is
-/// `POLICY_UNAVAILABLE` (D18), as at step 4.
+/// `POLICY_UNAVAILABLE` (D18), as at step 4, and so is a stored value that
+/// is not canonical ([`read_available_algorithm_policy`]).
 pub(crate) async fn read_algorithm_policy<E: GatedWriteError>(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<AlgorithmPolicy, E> {
-    match share_signature_algorithm_policy(transaction).await {
-        Ok(policy) => Ok(policy),
-        Err(RegistryError::NotFound) => Err(E::POLICY_UNAVAILABLE),
-        Err(err) => Err(err.into()),
-    }
+    read_available_algorithm_policy::<E>(transaction)
+        .await?
+        .ok_or(E::POLICY_UNAVAILABLE)
+}
+
+/// [`read_algorithm_policy`] for a write that needs the policy only for
+/// some changes (a trust source update, whose disable-only class needs
+/// none): `None` when the row is missing or its stored value is not
+/// canonical (that proposal's section 2, "Fail closed on a bad value": no
+/// policy at all, never the default), for the caller to refuse where it
+/// needs one.
+pub(crate) async fn read_available_algorithm_policy<E: From<RegistryError>>(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<Option<AlgorithmPolicy>, E> {
+    Ok(share_available_signature_algorithm_policy(transaction).await?)
 }
 
 /// Appends `event`, the `<entity>.use_flagged_algorithm` event of a write
 /// that accepted a flagged key (that proposal's section 4), after the
 /// write's own event, with `event_id`, `now` and the outcome `success`. A
-/// caller that brought no ID for it (an entry point kept for callers from
-/// before slice 2) is refused with an encode error, so the write never
-/// commits without its event.
+/// caller that brought no ID for it (an entry point kept with its
+/// signature from before slice 2) gets a new one from the production
+/// generator ([`flagged_use_id`]), so its write commits with its event; a
+/// generator that gives none is an encode error, and nothing commits.
 pub(crate) async fn append_flagged_use<E: From<RegistryError>>(
     transaction: &mut Transaction<'_, Postgres>,
     event: UnstampedEvent,
     event_id: Option<&str>,
     now: SystemTime,
 ) -> Result<(), E> {
-    let Some(event_id) = event_id else {
-        return Err(encode_error(FLAGGED_USE_WITHOUT_ID));
-    };
-    append_audit_event(transaction, &event.stamp(event_id, now, OUTCOME_SUCCESS)).await?;
+    let event_id =
+        flagged_use_id(event_id).map_err(|_| encode_error::<E>(FLAGGED_USE_WITHOUT_ID))?;
+    append_audit_event(transaction, &event.stamp(&event_id, now, OUTCOME_SUCCESS)).await?;
     Ok(())
 }
 
-/// The encode error of a flagged use whose caller brought no event ID.
+/// The encode error of a flagged use whose ID the generator could not give.
 pub(crate) const FLAGGED_USE_WITHOUT_ID: &str =
-    "the write uses a flagged key algorithm and has no ID for its use_flagged_algorithm event";
+    "the ID generator gave no ID for the use_flagged_algorithm event";
 
 /// The mode of a widening write (proposal section 1, the mode table) from
 /// the policy row that step 4 read: a missing row is `POLICY_UNAVAILABLE`

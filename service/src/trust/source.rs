@@ -461,7 +461,8 @@ use url::Url;
 use super::write::{
     GatedWriteError, Mode, WriteError, append_flagged_use, authorize_gated_requester,
     authorize_trust_admin, authorize_widening_write, in_savepoint, lock_policy_shared,
-    read_algorithm_policy, require_acknowledged, require_read_committed, widening_mode,
+    read_algorithm_policy, read_available_algorithm_policy, require_acknowledged,
+    require_read_committed, widening_mode,
 };
 use crate::algorithm_enforcement::{TRUST_SOURCE_FLAGGED, warn_flagged, warn_refused};
 use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
@@ -1211,8 +1212,10 @@ pub async fn submit_create_source(
 /// with [`AlgorithmNameReason::Refused`], and nothing is written. A name
 /// on a `flagged` key is accepted with a WARN; an applied create appends
 /// its `trust_source.use_flagged_algorithm` event after its own, with
-/// `flagged_event_id` (none is an encode error, so nothing commits), and a
-/// pending one appends none.
+/// `flagged_event_id`, or without one (as [`submit_create_source`]) an ID
+/// from the production generator, and a pending one appends none. This
+/// entry point exists so a caller (the admin API, which draws the ID with
+/// the write's others, and tests) names that event.
 pub async fn submit_create_source_with_flagged_event(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
@@ -1522,7 +1525,9 @@ pub async fn submit_update_source(
 /// [`SourceWriteError::AlgorithmName`] with
 /// [`AlgorithmNameReason::Refused`], an echoed one never is; an applied
 /// update that adds a flagged name appends its
-/// `trust_source.use_flagged_algorithm` event after its own.
+/// `trust_source.use_flagged_algorithm` event after its own, with
+/// `flagged_event_id` or, without one (as [`submit_update_source`]), an ID
+/// from the production generator.
 pub async fn submit_update_source_with_flagged_event(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
@@ -1552,12 +1557,16 @@ async fn submit_update_steps(
     // update, a disable-only one included (inferred: one lock order
     // whatever the class, which only the stored row decides).
     let policy = lock_policy_shared::<SourceWriteError>(transaction).await?;
-    // Its signature algorithm policy under the same lock. Without the row
-    // a widening update is refused below; a disable-only one adds no name.
+    // Its signature algorithm policy under the same lock. A value that is
+    // not canonical is no policy at all, as a missing row (that proposal's
+    // section 2, "Fail closed on a bad value"): a widening update is then
+    // refused below with `PolicyUnavailable`, and a disable-only one, which
+    // adds no name, still applies.
     let algorithms = match policy {
-        Some(_) => Some(read_algorithm_policy::<SourceWriteError>(transaction).await?),
+        Some(_) => read_available_algorithm_policy::<SourceWriteError>(transaction).await?,
         None => None,
     };
+    let policy = policy.filter(|_| algorithms.is_some());
     let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
     let equal = proof_bounds_equal(transaction, &stored, &changes.proof_bounds).await?;
     let mode = match classify_source_update(&stored, changes, equal) {

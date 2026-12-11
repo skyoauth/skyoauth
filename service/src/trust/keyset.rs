@@ -1406,9 +1406,11 @@ pub async fn submit_create_version(
 /// and nothing is written. A `flagged` key is accepted with a WARN per
 /// key; an applied create appends its
 /// `trust_keyset_version.use_flagged_algorithm` event after its own, with
-/// `flagged_event_id` (a create with a flagged key and no ID is an encode
-/// error, so it commits nothing), and a pending one appends none (no
-/// version exists yet; its approval does).
+/// `flagged_event_id`, or without one (as [`submit_create_version`]) an ID
+/// from the production generator, and a pending one appends none (no
+/// version exists yet; its approval does). This entry point exists so a
+/// caller (the admin API, which draws the ID with the write's others, and
+/// tests) names that event.
 pub async fn submit_create_version_with_flagged_event(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
@@ -1608,11 +1610,13 @@ pub(crate) async fn read_version_identity(
 /// is the one of the keys that go live.
 ///
 /// With `policy`, the row's signature algorithm policy that the gated
-/// request or the approval read, an enable checks the parsed stored keys
-/// against it after the fingerprint and before the overlap check
-/// ([`check_key_policy`]; `docs/proposals/signature-algorithm-policy.md`,
-/// section 5, F2): a `refused` key is [`KeysetWriteError::Upload`], and
-/// the `flagged` keys are returned with the revision. The ungated
+/// request or the approval read, an enable of a `disabled` version checks
+/// the parsed stored keys against it after the fingerprint and before the
+/// overlap check ([`check_key_policy`];
+/// `docs/proposals/signature-algorithm-policy.md`, section 5, F2): a
+/// `refused` key is [`KeysetWriteError::Upload`], and the `flagged` keys
+/// are returned with the revision. An enable of an `enabled` version is
+/// no new use (U2), so neither refused nor flagged. The ungated
 /// `enable_version`, test-only, passes none: it applies no gate either.
 async fn check_status(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1632,6 +1636,10 @@ async fn check_status(
             if previous_revision != expected_revision {
                 return Err(RegistryError::StaleRevision.into());
             }
+            // Only a `disabled` to `enabled` change is a new use of the
+            // stored keys (as a checker's re-enable, U2): an enable of an
+            // enabled version is neither refused nor recorded.
+            let new_use = stored.status == Status::Disabled;
             let rows =
                 read_enabled_keyset_versions(&mut **transaction, tenant_id, keyset_id).await?;
             check_enabled_count(&rows, id)?;
@@ -1646,8 +1654,8 @@ async fn check_status(
                 return Err(KeysetWriteError::StoredFingerprintMismatch);
             }
             let flagged = match policy {
-                Some(policy) => check_key_policy(&keys, policy, ENABLE_SURFACE)?,
-                None => Vec::new(),
+                Some(policy) if new_use => check_key_policy(&keys, policy, ENABLE_SURFACE)?,
+                Some(_) | None => Vec::new(),
             };
             check_against(&enabled(&row, keys.set()), &compared)?;
             Ok((previous_revision, flagged))
@@ -1754,10 +1762,13 @@ pub async fn submit_enable_version(
 /// the tenant's status, and check the stored keys once parsed, after the
 /// fingerprint and before the overlap check, at an applied and at a
 /// pending request alike (`docs/proposals/signature-algorithm-policy.md`,
-/// section 5, F2): a re-enable of a version with a `refused` key is
-/// [`KeysetWriteError::Upload`] and writes nothing, and a `flagged` key is
-/// accepted with a WARN, and, when applied, the
-/// `trust_keyset_version.use_flagged_algorithm` event after the enable's.
+/// section 5, F2): a re-enable of a `disabled` version with a `refused` key
+/// is [`KeysetWriteError::Upload`] and writes nothing, and a `flagged` key
+/// is accepted with a WARN, and, when applied, the
+/// `trust_keyset_version.use_flagged_algorithm` event after the enable's,
+/// with `flagged_event_id` or, without one (as [`submit_enable_version`]),
+/// an ID from the production generator. An enable of an `enabled` version
+/// is no new use, so the policy neither refuses nor records it.
 pub async fn submit_enable_version_with_flagged_event(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,

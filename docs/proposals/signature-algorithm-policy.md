@@ -1070,14 +1070,23 @@ flagged-use event has outcome `success`, no revisions and the write's
 actor (the requester at an approval, the recovery key at a restore); an
 approval's extra event ID comes from a separate entry point
 (`approve_operation_with_flagged_event`, and the `_with_flagged_event`
-keyset and source submits), and the older entry points fail closed when
-an event would be needed; a restore draws its extra ID always, used only
-for a flagged key; a source name is flagged when any key it names is
+keyset and source submits, and `restore_operator_with_flagged_event`),
+which exist so a caller names that event, and the older entry points,
+which bring none, draw it from the production generator when a flagged
+key needs it, so their flagged writes apply with the event; the local
+socket's restore draws its extra ID always, used only for a flagged key; a source name is flagged when any key it names is
 flagged; a checker update re-checks the key at a rotation or a
-`disabled` to `enabled` change only; a disabled keyset version's create
+`disabled` to `enabled` change only, and so does a keyset version enable
+(an enable of an enabled version is no new use: neither refused nor
+recorded); a disabled keyset version's create
 is checked like an enabled one; a missing policy row is
 `PolicyUnavailable` on the administrative paths and the store's not-found
-on the local socket; the preview writes no WARN; the WARN of a direct
+on the local socket, and a stored value that is not canonical is
+`PolicyUnavailable` (503) on the administrative writes that need the
+policy, as a missing row, while a disable-only trust source update, which
+needs none, still applies; the preview writes no flagged WARN, but a
+refused algorithm logs its `signature_algorithm.refused` WARN there as at
+the restore; the WARN of a direct
 keyset write follows its event, and the other writes WARN in the
 transaction before the event. No operator credential re-enable exists
 yet, so none is checked; the handshake reads no policy (slice 4).

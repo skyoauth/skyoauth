@@ -30,6 +30,7 @@
 //! the only algorithm value, and the object ID is a server-assigned ID.
 
 use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
+use crate::ids::{IdError, IdGenerator, IdKind, RandomIds};
 
 /// The alert of an accepted new use of a flagged key.
 pub const FLAGGED_ALERT: &str = "signature_algorithm.flagged";
@@ -72,6 +73,26 @@ pub fn check_new_use(
             warn_refused(surface, key);
             Err(Refused)
         }
+    }
+}
+
+/// The ID of a write's `<entity>.use_flagged_algorithm` event (section 4):
+/// `injected`, the one a `*_with_flagged_event` entry point brings (those
+/// entry points exist so a caller, a test included, names the event), or
+/// otherwise a new one from the production generator ([`RandomIds`]), for
+/// the entry points kept with their signature from before slice 2, which
+/// bring none: their flagged write applies with its event as the others'.
+/// Called only once the write accepted a flagged key, so a write without
+/// one takes no ID.
+///
+/// # Errors
+///
+/// The generator's [`IdError`]; the caller writes nothing (a server error,
+/// as for every ID it cannot get).
+pub(crate) fn flagged_use_id(injected: Option<&str>) -> Result<String, IdError> {
+    match injected {
+        Some(id) => Ok(id.to_owned()),
+        None => RandomIds::new().new_id(IdKind::AuditEvent),
     }
 }
 

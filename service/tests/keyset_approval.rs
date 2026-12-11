@@ -3094,8 +3094,7 @@ async fn a_refused_key_is_refused_at_the_keyset_request() {
 /// the version and the key; a pending request writes no such event (no
 /// version exists yet) but logs its WARN, and the approval appends the
 /// event after the write's, before the consume. An allowed key writes
-/// neither. An entry point without a flagged-use event ID refuses a flagged
-/// write rather than commit it without its event.
+/// neither.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_flagged_key_is_accepted_with_its_event_and_warn_line() {
@@ -3160,26 +3159,6 @@ async fn a_flagged_key_is_accepted_with_its_event_and_warn_line() {
         ],
     );
 
-    // Without an ID for the event: refused, nothing written.
-    let before = snapshot(&pool).await;
-    let result = submit_create(
-        &pool,
-        "key_trust",
-        "op_4",
-        true,
-        &slot("ver_4", "ks_2", &keys, Status::Enabled, 4),
-        ALLOWED,
-    )
-    .await;
-    // An encode error, as every write a caller cannot complete is.
-    assert_eq!(
-        format!("{result:?}"),
-        "Err(Registry(Other { sqlstate: None, .. }))"
-    );
-    assert_eq!(snapshot(&pool).await, before);
-    // No line either: the write did not commit.
-    assert_warns(&logs, "flagged", &[]);
-
     // Pending: the request logs, the approval appends the event.
     set_policy(&pool, true, false).await;
     let op = pending(
@@ -3219,6 +3198,303 @@ async fn a_flagged_key_is_accepted_with_its_event_and_warn_line() {
     assert_eq!(events(&pool).await.len(), count + 1);
     assert_warns(&logs, "flagged", &[]);
     drop(guard);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Asserts that `id` is an audit event ID the production generator made:
+/// `evt_` and 26 lowercase Crockford base32 digits.
+#[track_caller]
+fn assert_generated(id: &str) {
+    let body = id.strip_prefix("evt_").unwrap_or_else(|| panic!("{id}"));
+    assert_eq!(body.len(), 26, "{id}");
+    assert!(
+        body.bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{id}"
+    );
+}
+
+/// The entry points kept with their signature from before slice 2
+/// (`submit_create_version`, `submit_enable_version`, `approve_operation`)
+/// bring no flagged-use event ID: a flagged write through them still
+/// applies, with its `trust_keyset_version.use_flagged_algorithm` event
+/// right after the write's, under an ID the production generator made, one
+/// per event.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_original_entry_points_write_a_flagged_use_with_a_generated_id() {
+    let (db, pool) = seeded().await;
+    let keys = upload(key_a("k1")).await;
+    let other = upload(key_b("k2")).await;
+    set_algorithms(&pool, only(PolicyKey::P256, AlgorithmState::Flagged)).await;
+    let new = slot("ver_1", "ks_1", &keys, Status::Enabled, 1);
+    applied(submit_create(&pool, "key_trust", "op_1", true, &new, ALLOWED).await);
+    let new = slot("ver_2", "ks_1", &other, Status::Disabled, 2);
+    applied(submit_create(&pool, "key_trust", "op_2", true, &new, ALLOWED).await);
+    applied(submit_enable(&pool, "key_trust", "op_3", true, "ver_2", 1).await);
+    set_policy(&pool, true, false).await;
+    let new = slot("ver_4", "ks_2", &keys, Status::Enabled, 4);
+    let op = pending(submit_create(&pool, "key_trust", "op_4", true, &new, ALLOWED).await);
+    let prepared = prepare(&pool, "key_sec1", "op_4").await.unwrap();
+    let clock = TestClock::new(at(10));
+    applied_version(approve(&pool, "key_sec1", &prepared, &echo(&op), &*clock).await);
+    assert_eq!(operation(&pool, "op_4").await.outcome, "applied");
+
+    let all = events(&pool).await;
+    let flagged = "trust_keyset_version.use_flagged_algorithm";
+    let pairs: Vec<(&str, &str, &str)> = all
+        .windows(2)
+        .filter(|pair| pair[1].3 == flagged)
+        .map(|pair| (pair[0].0.as_str(), pair[1].4.as_str(), pair[1].7.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("evt_op_1", "ver_1", "success"),
+            ("evt_op_2", "ver_2", "success"),
+            ("evt_op_3", "ver_2", "success"),
+            ("evt_write_op_4_key_sec1", "ver_4", "success"),
+        ]
+    );
+    let ids: Vec<&str> = all
+        .iter()
+        .filter(|e| e.3 == flagged)
+        .map(|e| e.0.as_str())
+        .collect();
+    for id in &ids {
+        assert_generated(id);
+    }
+    let mut distinct = ids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4, "{ids:?}");
+    // By the requester, of the tenant, with no revisions, the approval's
+    // at its clock.
+    let last = all.iter().rfind(|e| e.3 == flagged).unwrap();
+    assert_eq!(
+        last,
+        &event(
+            &last.0,
+            "adm_trust",
+            flagged,
+            "ver_4",
+            None,
+            None,
+            "success",
+            10
+        )
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The approval reads the policy row `FOR SHARE` (L3): an approval that
+/// reaches that read while a narrowing of the policy is uncommitted waits
+/// for it, and once the narrowing commits reads the narrowed value, so a
+/// pending create of a key the narrowing refuses is refused
+/// (`ApprovalError::Keyset`, 409 `not_approvable`), nothing is applied and
+/// the operation stays pending. Without the lock the approval would read
+/// the value from before the narrowing and apply.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_approval_waits_for_an_uncommitted_narrowing() {
+    let (db, pool) = seeded().await;
+    let keys = upload(key_a("k1")).await;
+    set_policy(&pool, true, false).await;
+    let op = pending(
+        submit_create_flagged(
+            &pool,
+            "op_1",
+            &slot("ver_1", "ks_1", &keys, Status::Enabled, 1),
+        )
+        .await,
+    );
+    let prepared = prepare(&pool, "key_sec1", "op_1").await.unwrap();
+    // Every row but the policy row, which the narrowing changes.
+    let rows = async || -> Vec<String> {
+        let all = snapshot(&pool).await;
+        all.into_iter()
+            .filter(|row| !row.starts_with("instance_security_policy "))
+            .collect()
+    };
+    let before = rows().await;
+    let (mut narrowing, holder) = connection(&pool).await;
+    let mut transaction = narrowing.begin().await.unwrap();
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(only(PolicyKey::P256, AlgorithmState::Refused).canonical())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let clock = TestClock::new(at(10));
+    let (pid, task) = spawn_approve(&pool, "key_sec1", prepared, echo(&op), clock).await;
+    wait_until_blocked(&pool, pid, holder, &task).await;
+    transaction.commit().await.unwrap();
+    narrowing.close().await.unwrap();
+    match finished(task).await {
+        Err(ApprovalError::Keyset(err)) => assert_eq!(
+            key_refused::<()>(Err(err)),
+            (0, JwkError::NoAllowedAlgorithm)
+        ),
+        other => panic!("not a key refusal: {other:?}"),
+    }
+    assert_eq!(rows().await, before);
+    assert_eq!(operation(&pool, "op_1").await.outcome, "pending");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An enable of an enabled version is no new use of its keys (U2, as a
+/// checker's re-enable): under a policy that flags its key it applies with
+/// no `use_flagged_algorithm` event and no WARN, and under one that
+/// refuses it, it still applies, at once, pending and at the approval. A
+/// disabled version under the same refusal is still refused.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_enable_of_an_enabled_version_is_not_checked() {
+    let (db, pool) = seeded().await;
+    let keys = upload(key_a("k1")).await;
+    let other = upload(key_b("k2")).await;
+    direct_create(&pool, &slot("ver_on", "ks_1", &keys, Status::Enabled, 1)).await;
+    direct_create(&pool, &slot("ver_off", "ks_2", &other, Status::Disabled, 2)).await;
+    let (logs, guard) = Captured::start();
+    set_algorithms(&pool, only(PolicyKey::P256, AlgorithmState::Flagged)).await;
+    let count = events(&pool).await.len();
+    let row = applied(submit_enable_flagged(&pool, "op_1", "ver_on", 1).await);
+    assert_eq!((row.status, row.revision), (Status::Enabled, 2));
+    let all = events(&pool).await;
+    assert_eq!(all.len(), count + 1);
+    assert_eq!(all[count].3, "trust_keyset_version.enable");
+    set_algorithms(&pool, only(PolicyKey::P256, AlgorithmState::Refused)).await;
+    applied(submit_enable_flagged(&pool, "op_2", "ver_on", 2).await);
+    set_policy(&pool, true, false).await;
+    let op = pending(submit_enable_flagged(&pool, "op_3", "ver_on", 3).await);
+    let prepared = prepare(&pool, "key_sec1", "op_3").await.unwrap();
+    let clock = TestClock::new(at(10));
+    let row = applied_version(approve_flagged(&pool, &prepared, &echo(&op), &*clock).await);
+    assert_eq!((row.status, row.revision), (Status::Enabled, 4));
+    let flagged = "trust_keyset_version.use_flagged_algorithm";
+    assert!(events(&pool).await.iter().all(|e| e.3 != flagged));
+    assert_warns(&logs, "flagged", &[]);
+    // The disabled one is a new use: refused.
+    assert_eq!(
+        key_refused(submit_enable_flagged(&pool, "op_4", "ver_off", 1).await),
+        (0, JwkError::NoAllowedAlgorithm)
+    );
+    assert_warns(
+        &logs,
+        "refused",
+        &[("trust_keyset_version.enable", None, "p256")],
+    );
+    drop(guard);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A test-local unpadded base64url encoder, independent of the crate's.
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &byte in bytes {
+        acc = acc << 8 | u32::from(byte);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            out.push(ALPHABET[(acc >> bits & 63) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[(acc << (6 - bits) & 63) as usize] as char);
+    }
+    out
+}
+
+/// A set of one `RS256` key under `kid` whose odd modulus has `octets`
+/// octets and its top bit set: 2048 bits for 256 (`rsa2048`), 3072 for
+/// 384 (`rsa`).
+fn rsa_keys(kid: &str, octets: usize) -> Value {
+    let mut n = vec![0xa5; octets];
+    n[0] = 0x80;
+    n[octets - 1] = 0x01;
+    json!({"keys": [{"kty": "RSA", "kid": kid, "alg": "RS256", "n": b64(&n), "e": "AQAB"}]})
+}
+
+/// The RSA size rule on the database paths
+/// (`docs/proposals/signature-algorithm-policy.md`, sections 2 and 5):
+/// under `rsa2048 = refused` a 2048-bit key is refused, `RsaSizeRefused`,
+/// at a create, at an enable of a disabled version and at the approval of
+/// a create requested while it was allowed; a 3072-bit key, `rsa`, is
+/// still accepted at each.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_rsa_size_rule_applies_at_create_enable_and_approve() {
+    let (db, pool) = seeded().await;
+    let small = upload(rsa_keys("r1", 256)).await;
+    let large = upload(rsa_keys("r2", 384)).await;
+    direct_create(&pool, &slot("ver_s", "ks_1", &small, Status::Disabled, 1)).await;
+    direct_create(&pool, &slot("ver_l", "ks_2", &large, Status::Disabled, 2)).await;
+    set_policy(&pool, true, false).await;
+    let small_op = pending(
+        submit_create_flagged(
+            &pool,
+            "op_1",
+            &slot("ver_1", "ks_1", &small, Status::Enabled, 3),
+        )
+        .await,
+    );
+    let large_op = pending(
+        submit_create_flagged(
+            &pool,
+            "op_2",
+            &slot("ver_2", "ks_2", &large, Status::Enabled, 4),
+        )
+        .await,
+    );
+    let prepared_small = prepare(&pool, "key_sec1", "op_1").await.unwrap();
+    let prepared_large = prepare(&pool, "key_sec1", "op_2").await.unwrap();
+    set_algorithms(&pool, only(PolicyKey::Rsa2048, AlgorithmState::Refused)).await;
+
+    // At the approval.
+    let clock = TestClock::new(at(10));
+    let before = snapshot(&pool).await;
+    match approve_flagged(&pool, &prepared_small, &echo(&small_op), &*clock).await {
+        Err(ApprovalError::Keyset(err)) => {
+            assert_eq!(key_refused::<()>(Err(err)), (0, JwkError::RsaSizeRefused))
+        }
+        other => panic!("not a key refusal: {other:?}"),
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    applied_version(approve_flagged(&pool, &prepared_large, &echo(&large_op), &*clock).await);
+
+    // At the request, applied at once.
+    set_policy(&pool, false, false).await;
+    let before = snapshot(&pool).await;
+    assert_eq!(
+        key_refused(
+            submit_create_flagged(
+                &pool,
+                "op_3",
+                &slot("ver_3", "ks_1", &small, Status::Enabled, 5),
+            )
+            .await
+        ),
+        (0, JwkError::RsaSizeRefused)
+    );
+    assert_eq!(
+        key_refused(submit_enable_flagged(&pool, "op_4", "ver_s", 1).await),
+        (0, JwkError::RsaSizeRefused)
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    applied(
+        submit_create_flagged(
+            &pool,
+            "op_5",
+            &slot("ver_5", "ks_2", &large, Status::Enabled, 6),
+        )
+        .await,
+    );
+    applied(submit_enable_flagged(&pool, "op_6", "ver_l", 1).await);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

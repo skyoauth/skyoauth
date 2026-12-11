@@ -5090,9 +5090,7 @@ async fn a_refused_replacement_algorithm_is_refused_at_issue_and_restore() {
 /// challenge and writes no event of its own (no credential exists yet); the
 /// restore appends `admin_credential.use_flagged_algorithm` after its two
 /// events, by the same recovery key actor, of no tenant, with no revisions,
-/// and logs a WARN naming the credential; the preview reports as usual. An
-/// entry point without an ID for that event refuses the restore rather than
-/// commit it without the event.
+/// and logs a WARN naming the credential; the preview reports as usual.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_flagged_replacement_algorithm_is_restored_with_its_event() {
@@ -5109,14 +5107,6 @@ async fn a_flagged_replacement_algorithm_is_restored_with_its_event() {
     preview_with(&pool, "op_1", &signature, now())
         .await
         .unwrap();
-    let before = pool_snapshot(&pool).await;
-    assert_restore_encode(
-        restore_with(&pool, "op_1", &signature, &restore_request()).await,
-        "the replacement key's algorithm is flagged and the restore has no ID for its \
-         use_flagged_algorithm event",
-    );
-    assert_eq!(pool_snapshot(&pool).await, before);
-    assert_eq!(logs.take(&secrets), []);
     let mut transaction = pool.begin().await.unwrap();
     let restored = restore_operator_with_flagged_event(
         &mut transaction,
@@ -5160,6 +5150,51 @@ async fn a_flagged_replacement_algorithm_is_restored_with_its_event() {
         [warn("flagged", "restore", Some("crd_new"), "ed25519")]
     );
     drop(guard);
+    assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
+}
+
+/// [`restore_operator`], kept with its signature from before slice 2,
+/// brings no flagged-use event ID: a restore whose replacement key's
+/// algorithm the policy flags still applies, with its
+/// `admin_credential.use_flagged_algorithm` event last, after its two, by
+/// the same actor, under an ID the production generator made (`evt_` and
+/// 26 lowercase Crockford base32 digits).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_original_restore_entry_point_writes_a_flagged_use_with_a_generated_id() {
+    let (db, pool) = bootstrapped().await;
+    set_algorithms(&pool, PolicyKey::Ed25519, AlgorithmState::Flagged).await;
+    issue(&pool, "op_1", "aud_issue_1").await;
+    let signature = signature_by(&mut pool.acquire().await.unwrap(), "op_1", &SEED).await;
+    let restored = restore_with(&pool, "op_1", &signature, &restore_request())
+        .await
+        .unwrap();
+    let flagged = restored.flagged_audit_event.unwrap();
+    let body = flagged.id.strip_prefix("evt_").unwrap();
+    assert_eq!(body.len(), 26, "{}", flagged.id);
+    assert!(
+        body.bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{}",
+        flagged.id
+    );
+    assert_eq!(
+        (
+            flagged.tenant_id.as_deref(),
+            flagged.action.as_str(),
+            flagged.object_id.as_str(),
+            flagged.outcome.as_str(),
+        ),
+        (
+            None,
+            "admin_credential.use_flagged_algorithm",
+            "crd_new",
+            "success"
+        )
+    );
+    assert_eq!(flagged.actor, restored.audit_event.actor);
+    assert_eq!(flagged.sequence, restored.rotation_audit_event.sequence + 1);
     assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
     db.drop([pool]).await;
 }

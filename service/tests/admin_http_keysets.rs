@@ -185,6 +185,7 @@ async fn seeded() -> (TestDb, PgPool) {
 #[derive(Debug)]
 struct Answer {
     status: StatusCode,
+    retry_after: Option<String>,
     body: Value,
 }
 
@@ -205,11 +206,15 @@ async fn send(router: &Router, key: Option<&str>, method: Method, uri: &str, bod
         "no-store",
         "{uri}"
     );
-    assert!(response.headers().get(header::RETRY_AFTER).is_none());
     let status = response.status();
+    let retry_after = (response.headers().get(header::RETRY_AFTER))
+        .map(|value| value.to_str().unwrap().to_owned());
+    // Only a 503 may ask for a retry.
+    assert!(status == StatusCode::SERVICE_UNAVAILABLE || retry_after.is_none());
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     Answer {
         status,
+        retry_after,
         body: serde_json::from_slice(&bytes).unwrap(),
     }
 }
@@ -1081,10 +1086,12 @@ async fn on_both_paths(
 
 /// A version on another keyset's path of its own tenant is 404 whatever
 /// error the library returns after it read the version, as on success: a
-/// moved revision (enable and disable), an overlap, the cap of enabled
-/// versions, stored keys that do not match their fingerprint and a stored
-/// version that breaks the JWK set rules. On the version's own path the
-/// same requests answer the library's error (409 or 500). Nothing is
+/// moved revision (enable and disable), a stored key the signature
+/// algorithm policy refuses (an enable applied at once and a pending one),
+/// an overlap, the cap of enabled versions, stored keys that do not match
+/// their fingerprint and a stored version that breaks the JWK set rules.
+/// On the version's own path the same requests answer the library's error
+/// (409, 400 `invalid_request` for the refused key, or 500). Nothing is
 /// written. The broken rows are written with plain SQL, outside the
 /// library, as only such a row can be.
 #[tokio::test]
@@ -1104,6 +1111,18 @@ async fn a_version_on_another_keysets_path_is_404_after_every_read_error() {
     let enable = status("enabled", 5, Some(true));
     on_both_paths(both, &target, paths, &enable, stale).await;
     on_both_paths(both, &target, paths, &status("disabled", 5, None), stale).await;
+
+    // `Upload`: the target's stored P-256 key, refused by the policy since
+    // its create, checked once the keys are parsed; applied at once and
+    // pending alike.
+    set_algorithms(&pool, P256_REFUSED).await;
+    let refused = (StatusCode::BAD_REQUEST, "invalid_request");
+    let enable = status("enabled", 1, Some(true));
+    on_both_paths(both, &target, paths, &enable, refused).await;
+    set_policy(&pool, true, false).await;
+    on_both_paths(both, &target, paths, &enable, refused).await;
+    set_policy(&pool, false, false).await;
+    set_algorithms(&pool, ALL_ALLOWED).await;
 
     // `Overlap`: key B under `k1`, enabled, in the target's window.
     let mut other = create("k1", "enabled");
@@ -1375,6 +1394,46 @@ const P256_FLAGGED: &str =
     "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 const P256_REFUSED: &str =
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+const ALL_ALLOWED: &str =
+    "ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
+
+/// A stored signature algorithm policy that is not canonical (its `CHECK`
+/// dropped by hand) is no policy at all, as a missing row
+/// (`docs/proposals/signature-algorithm-policy.md`, section 2): a create
+/// and an enable answer 503 `auth_unavailable` and write nothing, never
+/// read as the default, with `Retry-After: 1`; a disable, which reads no
+/// policy, answers 200.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_unreadable_algorithm_policy_is_503_on_the_routes() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let target = created(&router, VERSIONS_A, &create("k1", "disabled")).await;
+    let other = created(&router, VERSIONS_A, &create("k2", "enabled")).await;
+    sqlx::raw_sql(
+        "ALTER TABLE instance_security_policy \
+         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_algorithms(&pool, "p256=blocked").await;
+    let before = snapshot(&pool).await;
+    let enable = status("enabled", 1, Some(true));
+    for answer in [
+        post(&router, KEY_TRUST, VERSIONS_A, &create("k3", "enabled")).await,
+        patch(&router, KEY_TRUST, &version_uri("ks_1", &target), &enable).await,
+    ] {
+        assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
+        assert_eq!(answer.retry_after.as_deref(), Some("1"));
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    let disable = status("disabled", 1, None);
+    let disabled = patch(&router, KEY_TRUST, &version_uri("ks_1", &other), &disable).await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.body);
+    db.drop([pool]).await;
+}
 
 /// The signature algorithm policy on the routes
 /// (`docs/proposals/signature-algorithm-policy.md`, slice 2): a refused

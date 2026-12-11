@@ -320,10 +320,13 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // the write cannot proceed in this state (a conflict with the
         // instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
-        // Effectively unreachable after the authorization: bootstrap writes
-        // the policy row in the transaction that enrolls the first
-        // operator, so no request before it is authorized. Mapped as a
-        // store failure that a retry may clear (D18: it never widens).
+        // A missing row is effectively unreachable after the
+        // authorization: bootstrap writes the policy row in the transaction
+        // that enrolls the first operator, so no request before it is
+        // authorized. A row whose signature algorithm policy is not
+        // canonical is the same refusal on a write that needs it (see the
+        // module docs). Mapped as a store failure that a retry may clear
+        // (D18: it never widens).
         AdminWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         AdminWriteError::PublicKey(err) => from_identity(err),
         AdminWriteError::Id(err) => from_id(err),
@@ -345,8 +348,7 @@ pub fn from_keyset_write(err: &KeysetWriteError) -> AdminHttpError {
         | KeysetWriteError::StoredFingerprintMismatch
         | KeysetWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         KeysetWriteError::WorkerUnavailable => code(ErrorCode::AuthUnavailable),
-        // `PolicyUnavailable` is effectively unreachable after the
-        // authorization (see [`from_admin_write`]).
+        // `PolicyUnavailable`: see [`from_admin_write`].
         KeysetWriteError::ValidationBusy | KeysetWriteError::PolicyUnavailable => {
             AdminHttpError::retry(ErrorCode::AuthUnavailable)
         }
@@ -368,8 +370,7 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
         SourceWriteError::EgressNotAllowed { .. } => code(ErrorCode::Conflict),
         SourceWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         SourceWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // Effectively unreachable after the authorization (see
-        // [`from_admin_write`]).
+        // See [`from_admin_write`].
         SourceWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         SourceWriteError::Registry(err) => from_registry(err),
     }
@@ -436,8 +437,7 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         ApprovalError::PlanIntegrity | ApprovalError::UnsupportedIsolation => {
             code(ErrorCode::ServerError)
         }
-        // Effectively unreachable after the authorization (see
-        // [`from_admin_write`]).
+        // See [`from_admin_write`].
         ApprovalError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         ApprovalError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
         ApprovalError::Keyset(

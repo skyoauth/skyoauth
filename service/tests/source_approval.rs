@@ -4130,6 +4130,150 @@ async fn a_flagged_source_name_is_accepted_with_its_event_and_warn_line() {
     db.drop([pool]).await;
 }
 
+/// Asserts that `id` is an audit event ID the production generator made:
+/// `evt_` and 26 lowercase Crockford base32 digits.
+#[track_caller]
+fn assert_generated(id: &str) {
+    let body = id.strip_prefix("evt_").unwrap_or_else(|| panic!("{id}"));
+    assert_eq!(body.len(), 26, "{id}");
+    assert!(
+        body.bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{id}"
+    );
+}
+
+/// The entry points kept with their signature from before slice 2
+/// (`submit_create_source`, `submit_update_source`, `approve_operation`)
+/// bring no flagged-use event ID: a write that adds a flagged name through
+/// them still applies, with its `trust_source.use_flagged_algorithm` event
+/// right after the write's, under an ID the production generator made, one
+/// per event.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_original_source_entry_points_write_a_flagged_use_with_a_generated_id() {
+    let (db, pool) = seeded().await;
+    let stored = direct_create(&pool, &naming("src_old", &["EdDSA"])).await;
+    set_algorithms(
+        &pool,
+        policy_of(&[(PolicyKey::P256, AlgorithmState::Flagged)]),
+    )
+    .await;
+    let new = naming("src_1", &["ES256"]);
+    applied(submit_create(&pool, "key_trust", "op_1", true, &new).await);
+    let added = renaming(&stored, &["EdDSA", "ES256"]);
+    applied(submit_update(&pool, "key_trust", "op_2", true, ("src_old", 1), &added).await);
+    set_policy(&pool, true, false).await;
+    let new = naming("src_3", &["ES256"]);
+    let op = pending(submit_create(&pool, "key_trust", "op_3", true, &new).await);
+    let prepared = prepare(&pool, "key_sec1", "op_3").await.unwrap();
+    let clock = TestClock::new(at(10));
+    applied_source(approve(&pool, "key_sec1", &prepared, &echo(&op), &*clock).await);
+    assert_eq!(operation(&pool, "op_3").await.outcome, "applied");
+
+    let all = events(&pool).await;
+    let flagged = "trust_source.use_flagged_algorithm";
+    let pairs: Vec<(&str, &str)> = all
+        .windows(2)
+        .filter(|pair| pair[1].3 == flagged)
+        .map(|pair| (pair[0].0.as_str(), pair[1].4.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("evt_op_1", "src_1"),
+            ("evt_op_2", "src_old"),
+            ("evt_write_op_3_key_sec1", "src_3"),
+        ]
+    );
+    let mut ids: Vec<&str> = all
+        .iter()
+        .filter(|e| e.3 == flagged)
+        .map(|e| e.0.as_str())
+        .collect();
+    for id in &ids {
+        assert_generated(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    let last = all.iter().rfind(|e| e.3 == flagged).unwrap();
+    assert_eq!(
+        last,
+        &event(
+            &last.0,
+            "adm_trust",
+            flagged,
+            "src_3",
+            None,
+            None,
+            "success",
+            10
+        )
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A stored signature algorithm policy that is not canonical (its `CHECK`
+/// dropped by hand) is no policy at all, as a missing row
+/// (`docs/proposals/signature-algorithm-policy.md`, section 2, "Fail
+/// closed on a bad value"), never read as the default: a create, a
+/// widening update and the approval of a pending create are
+/// `PolicyUnavailable`, 503 `auth_unavailable`, and write nothing; a
+/// disable-only update, which needs no policy, still applies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_unreadable_algorithm_policy_is_unavailable() {
+    let (db, pool) = seeded().await;
+    let stored = direct_create(&pool, &naming("src_old", &["EdDSA"])).await;
+    let other = direct_create(&pool, &naming("src_two", &["EdDSA"])).await;
+    set_policy(&pool, true, false).await;
+    let new = naming("src_p", &["EdDSA"]);
+    let op = pending(submit_create(&pool, "key_trust", "op_p", true, &new).await);
+    let prepared = prepare(&pool, "key_sec1", "op_p").await.unwrap();
+    set_policy(&pool, false, false).await;
+    sqlx::raw_sql(
+        "ALTER TABLE instance_security_policy \
+         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clock = TestClock::new(at(10));
+    let rename = renamed(&stored, "renamed");
+    for text in ["p256=blocked", ""] {
+        sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+            .bind(text)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = snapshot(&pool).await;
+        let new = naming("src_1", &["EdDSA"]);
+        for result in [
+            submit_create(&pool, "key_trust", "op_1", true, &new).await,
+            submit_update(&pool, "key_trust", "op_1", true, ("src_old", 1), &rename).await,
+        ] {
+            let err = result.as_ref().map(|_| ()).unwrap_err();
+            assert_eq!(wire(&from_source_write(err)), (503, "auth_unavailable"));
+            refused(result, "PolicyUnavailable");
+        }
+        let result = approve(&pool, "key_sec1", &prepared, &echo(&op), &*clock).await;
+        let err = result.as_ref().map(|_| ()).unwrap_err();
+        assert_eq!(wire(&from_approval(err)), (503, "auth_unavailable"));
+        refused(result, "PolicyUnavailable");
+        assert_eq!(snapshot(&pool).await, before, "{text:?}");
+    }
+    assert_eq!(operation(&pool, "op_p").await.outcome, "pending");
+    let disable = with_status(&other, Status::Disabled);
+    let row =
+        applied(submit_update(&pool, "key_trust", "op_2", false, ("src_two", 1), &disable).await);
+    assert_eq!((row.status, row.revision), (Status::Disabled, 2));
+    assert_eq!(last_event(&pool).await.3, "trust_source.update");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// The approval reads the policy again under its own lock (L3): a
 /// narrowing committed between the preparation and the approval refuses a
 /// pending source create and a pending update that adds a name, 409

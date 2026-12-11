@@ -2051,7 +2051,9 @@ async fn flagged_events(pool: &PgPool) -> Vec<Event> {
 /// flagged one is approved with one `admin_credential.use_flagged_algorithm`
 /// event after the write's, by the requester, with a WARN; a pending
 /// request writes no such event (only its WARN, with the planned credential
-/// ID); an allowed one writes none.
+/// ID); the original `approve_operation`, which brings no ID for it,
+/// applies with an ID from the production generator; an allowed one writes
+/// none.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_signature_algorithm_policy_gates_the_operator_kinds() {
@@ -2171,10 +2173,50 @@ async fn the_signature_algorithm_policy_gates_the_operator_kinds() {
         [warn("flagged", surface, Some(&planned), ed25519)]
     );
 
+    // Through the original `approve_operation`, which brings no ID for the
+    // event: applied, with an ID from the production generator.
+    let legacy = pending(&pool, &ids, Write::Enroll(16)).await;
+    let Applied::OperatorEnrolled { credential, .. } =
+        prepare_and_approve(&pool, KEY_SEC2, &legacy).await.unwrap()
+    else {
+        panic!("not an enrollment");
+    };
+    let flagged = flagged_events(&pool).await;
+    assert_eq!(flagged.len(), 3);
+    let generated = flagged[2].0.strip_prefix("evt_").unwrap();
+    assert_eq!(generated.len(), 26, "{}", flagged[2].0);
+    assert!(
+        generated
+            .bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{}",
+        flagged[2].0
+    );
+    assert_eq!(events(&pool).await.last(), flagged.last());
+    assert_eq!(
+        flagged[2],
+        event(
+            &flagged[2].0,
+            "adm_sec",
+            "admin_credential.use_flagged_algorithm",
+            &credential.id,
+            (None, None),
+            "success",
+            10,
+        )
+    );
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("flagged", surface, Some(&credential.id), ed25519),
+            warn("flagged", surface, Some(&credential.id), ed25519),
+        ]
+    );
+
     // Allowed again: the approval writes no flagged-use event.
     set_ed25519(&pool, AlgorithmState::Allowed).await;
     approve_flagged(&pool, &enroll).await.unwrap();
-    assert_eq!(flagged_events(&pool).await.len(), 2);
+    assert_eq!(flagged_events(&pool).await.len(), 3);
     assert_eq!(logs.take(&[]), []);
     drop(guard);
     assert_chain_intact(&pool).await;

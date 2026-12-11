@@ -288,8 +288,9 @@
 //!     `consumed_at` equals the events' timestamp). They are last but the
 //!     flagged-use event: when the policy flags the replacement key's
 //!     algorithm, `admin_credential.use_flagged_algorithm`, `object_id` the
-//!     new credential's ID, same actor, follows them
-//!     ([`restore_operator_with_flagged_event`]).
+//!     new credential's ID, same actor, follows them, with the ID
+//!     [`restore_operator_with_flagged_event`] brings, or one from the
+//!     production generator through [`restore_operator`].
 //!
 //! The key that verifies the signature is the one the restore then
 //! rotates, read under the same lock in the same database, so no key
@@ -591,7 +592,7 @@ use super::{
     recovery_key_actor, share_signature_algorithm_policy,
 };
 use crate::algorithm_enforcement::{
-    ADMIN_CREDENTIAL_FLAGGED, Refused, check_new_use, warn_flagged,
+    ADMIN_CREDENTIAL_FLAGGED, Refused, check_new_use, flagged_use_id, warn_flagged,
 };
 use crate::algorithm_policy::AlgorithmPolicy;
 use crate::operation::{DigestEnvelope, NotCanonical};
@@ -2361,7 +2362,11 @@ async fn consume(
 /// `transaction` (see the module docs for the steps). Never commits or
 /// rolls back the caller's transaction, only its own savepoint, which it
 /// rolls back on every `Err`, the consume included: the caller commits on
-/// `Ok` and rolls back on `Err`.
+/// `Ok` and rolls back on `Err`. A restore whose replacement key's
+/// algorithm the policy flags draws the ID of its
+/// `admin_credential.use_flagged_algorithm` event from the production
+/// generator; [`restore_operator_with_flagged_event`] takes it from the
+/// caller instead.
 pub async fn restore_operator(
     transaction: &mut Transaction<'_, Postgres>,
     response: &SignedRecoveryResponse<'_>,
@@ -2374,8 +2379,9 @@ pub async fn restore_operator(
 /// flagged-use event (`docs/proposals/signature-algorithm-policy.md`,
 /// section 4; slice 2): a restore whose replacement key's algorithm the
 /// policy flags appends `admin_credential.use_flagged_algorithm` last,
-/// after its two events, with `flagged_event_id`. Without one (the entry
-/// point above), such a restore is an encode error and writes nothing.
+/// after its two events, with `flagged_event_id`. It exists so a caller
+/// (the local socket, which draws the ID with the restore's others, and
+/// tests) names that event; the entry point above draws one itself.
 pub async fn restore_operator_with_flagged_event(
     transaction: &mut Transaction<'_, Postgres>,
     response: &SignedRecoveryResponse<'_>,
@@ -2557,19 +2563,17 @@ async fn restore_steps(
     // Last, a flagged key's `admin_credential.use_flagged_algorithm` event,
     // by the same key (`docs/proposals/signature-algorithm-policy.md`,
     // section 4), and its WARN.
+    // Without an injected ID ([`restore_operator`]), one from the
+    // production generator.
     let flagged_audit_event = if flagged {
-        let Some(event_id) = flagged_event_id else {
-            return Err(encode_error(
-                "the replacement key's algorithm is flagged and the restore has no ID for its \
-                 use_flagged_algorithm event",
-            )
-            .into());
-        };
+        let event_id = flagged_use_id(flagged_event_id).map_err(|_| {
+            encode_error("the ID generator gave no ID for the use_flagged_algorithm event")
+        })?;
         warn_flagged(RESTORE_SURFACE, &credential.id, key_algorithm.policy_key());
         let event = append_audit_event(
             transaction,
             &NewAuditEvent {
-                id: event_id.into(),
+                id: event_id,
                 tenant_id: None,
                 timestamp: request.now,
                 actor: AuditActor::Operator(recovery_key_actor(state.recovery_key_epoch)),

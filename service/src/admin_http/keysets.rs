@@ -187,7 +187,11 @@ async fn in_keyset(
 /// Whether a status change's `err` can only come after the library read
 /// the version (its identity, its revision or its keys), and so after it
 /// authorized the caller for the tenant: a moved revision, the overlap
-/// check, the cap and the stored keys' checks. Every other error can come
+/// check, the cap and the stored keys' checks, the signature algorithm
+/// policy's included (a status change takes no upload, so its only
+/// [`KeysetWriteError::Upload`] is a stored key the policy refuses, checked
+/// once the keys are parsed; `docs/proposals/signature-algorithm-policy.md`,
+/// section 5, F2). Every other error can come
 /// before (a refused or retryable authorization, the flag, the policy row,
 /// the tenant's status) or says the version is missing; it is answered as
 /// it is, without the keyset check, which would otherwise turn it into a
@@ -197,7 +201,8 @@ fn after_the_version_read(err: &KeysetWriteError) -> bool {
         KeysetWriteError::Overlap(_)
         | KeysetWriteError::TooManyEnabledVersions
         | KeysetWriteError::StoredVersion { .. }
-        | KeysetWriteError::StoredFingerprintMismatch => true,
+        | KeysetWriteError::StoredFingerprintMismatch
+        | KeysetWriteError::Upload(_) => true,
         KeysetWriteError::Registry(err) => match err {
             RegistryError::StaleRevision => true,
             RegistryError::NotFound
@@ -211,7 +216,6 @@ fn after_the_version_read(err: &KeysetWriteError) -> bool {
             | RegistryError::RequiredPredicate { .. } => false,
         },
         KeysetWriteError::Unauthorized
-        | KeysetWriteError::Upload(_)
         | KeysetWriteError::PrivateMemberInProvenance
         | KeysetWriteError::UnsupportedIsolation
         | KeysetWriteError::WorkerUnavailable

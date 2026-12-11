@@ -431,10 +431,14 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   assignment and changes no workload registry row. It refuses a new key
   equal to the current one; the table keeps no older key, so reusing an
   older retired key is not refused (a follow-up). It appends two events
-  last (lead ruling): `admin_identity.restore` with the new operator's ID
-  as `object_id` and no revisions, then `recovery_state.rotate_key` with
-  the `instance_id` as `object_id` and the `RecoveryState` revisions before
-  and after (inferred: the envelope has no member for the operation). The
+  last but the flagged-use event (lead ruling): `admin_identity.restore`
+  with the new operator's ID as `object_id` and no revisions, then
+  `recovery_state.rotate_key` with the `instance_id` as `object_id` and the
+  `RecoveryState` revisions before and after (inferred: the envelope has no
+  member for the operation); when the signature algorithm policy flags the
+  replacement key's algorithm, `admin_credential.use_flagged_algorithm`
+  with the new credential's ID as `object_id` follows them, by the same
+  actor (`docs/proposals/signature-algorithm-policy.md`, section 4). The
   local transport's reply carries the number of revoked credentials and a
   bounded number of their IDs (the transport's page size, pinned by the
   wire fixture), the first in byte order; `status` returns the rest. Both
@@ -878,8 +882,9 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   and the issue and restore of a recovery challenge whose replacement key
   has it. Credentials and checkers already enrolled with it keep working,
   and the handshake does not read the policy. A flagged algorithm is
-  accepted with a `use_flagged_algorithm` event (IR-059; none at bootstrap)
-  and a WARN line. The policy only narrows: it never makes an identity
+  accepted with a `use_flagged_algorithm` event (IR-059) and a WARN line,
+  except at bootstrap and at the issue of a recovery challenge, which, like
+  a pending request, write the WARN line only (no credential exists yet). The policy only narrows: it never makes an identity
   accept another algorithm.
 - Enforced by `canonical_public_identity` (`service/src/identity.rs`) before
   the hash: exactly one DER SPKI form each, Ed25519 with its parameters absent

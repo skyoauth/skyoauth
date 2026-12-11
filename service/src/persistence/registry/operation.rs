@@ -573,11 +573,28 @@ pub async fn lock_instance_security_policy_shared(
 /// second statement under that lock, so the value is the one of its first
 /// read. [`RegistryError::NotFound`] before bootstrap (D18); a stored text
 /// that is not canonical (only with its `CHECK` dropped) is a decode error,
-/// never read as the default.
+/// never read as the default. The administrative writes read it with
+/// `share_available_signature_algorithm_policy` instead, which answers
+/// both cases as no policy.
 pub async fn share_signature_algorithm_policy(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<AlgorithmPolicy, RegistryError> {
     read_signature_algorithm_policy(&mut **transaction, SHARE_ALGORITHM_POLICY).await
+}
+
+/// [`share_signature_algorithm_policy`] for the administrative writes,
+/// which treat a value they cannot read as no policy at all (that
+/// proposal's section 2, "Fail closed on a bad value"): `None` without the
+/// row (D18) and when its stored text is not canonical (only with its
+/// `CHECK` dropped), never read as the default. The caller refuses with
+/// `PolicyUnavailable` where it needs the policy.
+pub(crate) async fn share_available_signature_algorithm_policy(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<Option<AlgorithmPolicy>, RegistryError> {
+    let text: Option<String> = sqlx::query_scalar(SHARE_ALGORITHM_POLICY)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    Ok(text.and_then(|text| AlgorithmPolicy::parse_canonical(&text).ok()))
 }
 
 /// [`share_signature_algorithm_policy`] without a lock: the preview of a
