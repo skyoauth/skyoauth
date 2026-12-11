@@ -379,7 +379,7 @@
 //! | | `InvalidStoredDestination` (an enable's stored destination) | 409 | `conflict` |
 //! | | `LastSecurityAdmin` (a narrowing operator write that would leave no active instance `security_admin`) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
-//! | | `SecondApproverRequired` (gate on, no egress, grant or operator operation kind yet) | 409 | `conflict` |
+//! | | `SecondApproverRequired` (gate on, no egress or grant operation kind yet) | 409 | `conflict` |
 //! | | `PolicyUnavailable` (effectively unreachable: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |
@@ -392,8 +392,9 @@
 //! | | `PlanIntegrity`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)`, `Source(AlgorithmName)` (the stored plan's values) | 409 | `not_approvable` |
-//! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)` and `Source(_)` (D7: the constraints run at approve only) | 409 | `not_approvable` |
-//! | | any other `Keyset(_)`, `Source(_)`, `Registry(_)` | as their family | |
+//! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
+//! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
+//! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` | 409 | `conflict` |

@@ -8,9 +8,9 @@
 //! disabled credential, a disabled operator, a disabled binding, an unknown
 //! key); the generated IDs, the events and the chain, with no key or trust
 //! anchor in an event; the gate of the widening writes (the
-//! acknowledgement, the policy row, `SecondApproverRequired` with the
-//! toggle on, `success_single_actor`) and the narrowing writes it never
-//! gates; the refusal of a narrowing write that would leave no active
+//! acknowledgement, the policy row, a pending operation with the toggle on
+//! (S5c; its approval is `operator_approval.rs`'s), `success_single_actor`)
+//! and the narrowing writes it never gates; the refusal of a narrowing write that would leave no active
 //! instance `security_admin`, and the locks and the repeated check that
 //! keep two or three such writes from each removing the other; the
 //! disabled-tenant rule of a binding create
@@ -50,6 +50,7 @@ use skyoauth_service::{
     admin_http::{AdminHttpError, from_admin_write},
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     identity::canonical_public_identity,
+    operation::{Gated, OperationKind, PendingOperation},
     persistence::{
         self, PgPool,
         registry::{
@@ -396,11 +397,22 @@ fn request<'a>(key: &'a str, ids: &'a dyn IdGenerator) -> AdminRequest<'a> {
     }
 }
 
-/// What a write returned: the IDs of the rows it wrote and its events.
+/// What a write returned: the IDs of the rows it wrote and its events, or
+/// the pending operation of a gated write (no row, no domain event).
 #[derive(Debug)]
 struct Done {
     objects: Vec<String>,
     events: Vec<AuditEvent>,
+    pending: Option<PendingOperation>,
+}
+
+/// A gated write that applied at once; a pending one panics.
+#[track_caller]
+fn applied<T: std::fmt::Debug>(gated: Gated<T>) -> T {
+    match gated {
+        Gated::Applied(value) => value,
+        Gated::Pending(pending) => panic!("expected applied, got {pending:?}"),
+    }
 }
 
 async fn binding_revision(pool: &PgPool, id: &str) -> i64 {
@@ -421,19 +433,29 @@ async fn call(
 ) -> Result<Done, AdminWriteError> {
     let done = |audited: Vec<(String, AuditEvent)>| {
         let (objects, events) = audited.into_iter().unzip();
-        Done { objects, events }
+        Done {
+            objects,
+            events,
+            pending: None,
+        }
+    };
+    let pending = |pending| Done {
+        objects: Vec::new(),
+        events: Vec::new(),
+        pending: Some(pending),
     };
     Ok(match write {
         Write::Enroll => {
-            let enrolled =
-                admin::enroll_operator(transaction, request, &key(1), acknowledge).await?;
-            done(vec![
-                (enrolled.identity.row.id, enrolled.identity.event),
-                (enrolled.credential.row.id, enrolled.credential.event),
-            ])
+            match admin::enroll_operator(transaction, request, &key(1), acknowledge).await? {
+                Gated::Applied(enrolled) => done(vec![
+                    (enrolled.identity.row.id, enrolled.identity.event),
+                    (enrolled.credential.row.id, enrolled.credential.event),
+                ]),
+                Gated::Pending(operation) => pending(operation),
+            }
         }
         Write::AddCredential => {
-            let audited = admin::add_operator_credential(
+            let gated = admin::add_operator_credential(
                 transaction,
                 request,
                 "adm_target",
@@ -441,7 +463,10 @@ async fn call(
                 acknowledge,
             )
             .await?;
-            done(vec![(audited.row.id, audited.event)])
+            match gated {
+                Gated::Applied(audited) => done(vec![(audited.row.id, audited.event)]),
+                Gated::Pending(operation) => pending(operation),
+            }
         }
         Write::CreateBinding => {
             let new = RoleBindingCreate {
@@ -449,12 +474,13 @@ async fn call(
                 role: AdminRole::ClientAdmin,
                 tenant_id: Some("ten_a".into()),
             };
-            let audited =
-                admin::create_role_binding(transaction, request, &new, acknowledge).await?;
-            done(vec![(audited.row.id, audited.event)])
+            match admin::create_role_binding(transaction, request, &new, acknowledge).await? {
+                Gated::Applied(audited) => done(vec![(audited.row.id, audited.event)]),
+                Gated::Pending(operation) => pending(operation),
+            }
         }
         Write::EnableBinding => {
-            let audited = admin::enable_role_binding(
+            let gated = admin::enable_role_binding(
                 transaction,
                 request,
                 "rb_target_off",
@@ -462,7 +488,10 @@ async fn call(
                 acknowledge,
             )
             .await?;
-            done(vec![(audited.row.id, audited.event)])
+            match gated {
+                Gated::Applied(audited) => done(vec![(audited.row.id, audited.event)]),
+                Gated::Pending(operation) => pending(operation),
+            }
         }
         Write::DisableBinding => {
             let audited =
@@ -614,6 +643,7 @@ fn no_id_taken(ids: &SequentialIds, seed: u64) {
         IdKind::AdminCredential,
         IdKind::AdminRoleBinding,
         IdKind::AuditEvent,
+        IdKind::AdministrativeOperation,
     ] {
         assert_eq!(ids.new_id(kind), fresh.new_id(kind), "{kind:?}");
     }
@@ -858,13 +888,38 @@ async fn every_operator_write_refuses_every_other_operator() {
     db.drop([pool]).await;
 }
 
+/// The operator rows a gated write would change, as text: a pending write
+/// leaves them as they were.
+async fn operator_rows(pool: &PgPool) -> Vec<String> {
+    snapshot(pool)
+        .await
+        .into_iter()
+        .filter(|row| row.starts_with("admin_"))
+        .collect()
+}
+
+/// The kind of `write`'s pending operation.
+fn kind_of(write: Write) -> OperationKind {
+    match write {
+        Write::Enroll => OperationKind::OperatorEnroll,
+        Write::AddCredential => OperationKind::OperatorCredentialAdd,
+        Write::CreateBinding => OperationKind::OperatorRoleBindingCreate,
+        Write::EnableBinding => OperationKind::OperatorRoleBindingEnable,
+        Write::DisableBinding | Write::RevokeCredential | Write::DisableIdentity => {
+            unreachable!("{write:?} is never gated")
+        }
+    }
+}
+
 /// Without `acknowledge_widening` a gated write is
-/// `WideningNotAcknowledged`, writing nothing and taking no ID. With the
-/// toggle on and `single_actor_mode` off, it is `SecondApproverRequired`,
-/// acknowledged, before its input is checked, writing nothing and taking
-/// no ID; the narrowing writes still apply, with `success`. With
-/// `single_actor_mode` on too, every gated write applies at once with
-/// `success_single_actor`.
+/// `WideningNotAcknowledged`, writing nothing and taking no ID, before its
+/// input is checked. With the toggle on and `single_actor_mode` off, an
+/// acknowledged one is a pending instance operation of its kind (S5c): the
+/// plan's IDs, then the operation's and its event's, taken from the
+/// generator; one `administrative_operation.create` event; no operator row
+/// written; a key the check refuses is still refused, after the gate. The
+/// narrowing writes still apply, with `success`. With `single_actor_mode`
+/// on too, every gated write applies at once with `success_single_actor`.
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
 async fn the_gate_covers_the_widening_writes_only() {
@@ -877,23 +932,7 @@ async fn the_gate_covers_the_widening_writes_only() {
             "WideningNotAcknowledged",
         );
     }
-    assert_eq!(snapshot(&pool).await, before);
-    no_id_taken(&ids, 21);
-
-    set_policy(&pool, true, false).await;
-    let ids = SequentialIds::with_seed(22);
-    let before = snapshot(&pool).await;
-    for write in GATED {
-        refused(
-            run(&pool, &ids, write, KEY_SEC).await,
-            "SecondApproverRequired",
-        );
-        refused(
-            run_with(&pool, &ids, write, KEY_SEC, false).await,
-            "WideningNotAcknowledged",
-        );
-    }
-    // The gate comes before the key and anchor checks.
+    // The acknowledgement comes before the key and anchor checks.
     let bad = OperatorKey {
         public_key_der: vec![0x01],
         trust_anchor_ref: "a b".into(),
@@ -901,20 +940,93 @@ async fn the_gate_covers_the_widening_writes_only() {
     let sec = request(KEY_SEC, &ids);
     refused(
         committed(&pool, async |tx| {
+            admin::enroll_operator(tx, &sec, &bad, false).await
+        })
+        .await,
+        "WideningNotAcknowledged",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    no_id_taken(&ids, 21);
+
+    set_policy(&pool, true, false).await;
+    let ids = SequentialIds::with_seed(22);
+    let expected_ids = SequentialIds::with_seed(22);
+    let operators = operator_rows(&pool).await;
+    for write in GATED {
+        refused(
+            run_with(&pool, &ids, write, KEY_SEC, false).await,
+            "WideningNotAcknowledged",
+        );
+        let count = event_count(&pool).await;
+        let expected_revision = expected_of(&pool, write).await;
+        let done = run(&pool, &ids, write, KEY_SEC)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+        let pending = done.pending.expect("pending");
+        assert!(done.objects.is_empty() && done.events.is_empty());
+        assert_eq!(pending.kind, kind_of(write));
+        assert_eq!(pending.expected_revision, expected_revision, "{write:?}");
+        // The plan's IDs first (an enrollment's identity, credential and
+        // second event), then the operation's and its event's.
+        let plan_kinds: &[IdKind] = match write {
+            Write::Enroll => &[
+                IdKind::AdminIdentity,
+                IdKind::AdminCredential,
+                IdKind::AuditEvent,
+            ],
+            Write::AddCredential => &[IdKind::AdminCredential],
+            Write::CreateBinding => &[IdKind::AdminRoleBinding],
+            _ => &[],
+        };
+        for kind in plan_kinds {
+            expected_ids.new_id(*kind).unwrap();
+        }
+        let operation_id = expected_ids
+            .new_id(IdKind::AdministrativeOperation)
+            .unwrap();
+        let event_id = expected_ids.new_id(IdKind::AuditEvent).unwrap();
+        assert_eq!(pending.id, operation_id, "{write:?}");
+        assert_eq!(event_count(&pool).await, count + 1);
+        assert_eq!(last_event_ids(&pool, 1).await, [event_id]);
+        let row: (Option<String>, String, String, String, String) = sqlx::query_as(
+            "SELECT o.tenant_id, o.actor_id, o.kind, o.outcome, e.action \
+             FROM administrative_operation o JOIN audit_event e ON e.id = o.audit_id \
+             WHERE o.id = $1",
+        )
+        .bind(&pending.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                None,
+                "adm_sec".into(),
+                kind_of(write).as_str().into(),
+                "pending".into(),
+                "administrative_operation.create".into()
+            )
+        );
+    }
+    assert_eq!(operator_rows(&pool).await, operators);
+    // The gate comes before the key and anchor checks, which still refuse.
+    let sec = request(KEY_SEC, &ids);
+    let before = snapshot(&pool).await;
+    refused(
+        committed(&pool, async |tx| {
             admin::enroll_operator(tx, &sec, &bad, ACK).await
         })
         .await,
-        "SecondApproverRequired",
+        "PublicKey(Truncated)",
     );
     refused(
         committed(&pool, async |tx| {
             admin::add_operator_credential(tx, &sec, "adm_target", &bad, ACK).await
         })
         .await,
-        "SecondApproverRequired",
+        "PublicKey(Truncated)",
     );
     assert_eq!(snapshot(&pool).await, before);
-    no_id_taken(&ids, 22);
 
     let ids = SequentialIds::with_seed(23);
     for write in NARROWING {
@@ -929,6 +1041,9 @@ async fn the_gate_covers_the_widening_writes_only() {
         let done = run(&pool, &ids, write, KEY_SEC)
             .await
             .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+        // Applied at once: no operation, and every one of its events.
+        assert!(done.pending.is_none(), "{write:?}: {:?}", done.pending);
+        assert_eq!(done.events.len(), write.actions().len(), "{write:?}");
         for event in &done.events {
             assert_eq!(event.outcome, "success_single_actor", "{write:?}");
         }
@@ -1051,7 +1166,9 @@ async fn a_narrowing_write_never_removes_the_last_security_admin() {
 
     // A second credential of `adm_first`: revoking the first one applies.
     let second = committed(&pool, async |tx| {
-        admin::add_operator_credential(tx, &first, "adm_first", &key(3), ACK).await
+        admin::add_operator_credential(tx, &first, "adm_first", &key(3), ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -1081,7 +1198,9 @@ async fn a_narrowing_write_never_removes_the_last_security_admin() {
     // A second active instance `security_admin`, enrolled and bound
     // through the library.
     let enrolled = committed(&pool, async |tx| {
-        admin::enroll_operator(tx, &first, &key(4), ACK).await
+        admin::enroll_operator(tx, &first, &key(4), ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -1092,7 +1211,9 @@ async fn a_narrowing_write_never_removes_the_last_security_admin() {
             role: SEC,
             tenant_id: None,
         };
-        admin::create_role_binding(tx, &first, &new, ACK).await
+        admin::create_role_binding(tx, &first, &new, ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -1478,7 +1599,9 @@ async fn a_taken_key_a_misfit_scope_and_a_second_binding_are_refused() {
     let ids = SequentialIds::with_seed(51);
     let sec = request(KEY_SEC, &ids);
     let enrolled = committed(&pool, async |tx| {
-        admin::enroll_operator(tx, &sec, &key(1), ACK).await
+        admin::enroll_operator(tx, &sec, &key(1), ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -1709,7 +1832,9 @@ async fn a_repeated_binding_status_write_is_recorded_again() {
         let count = event_count(&pool).await;
         let done = committed(&pool, async |tx| {
             if enable {
-                admin::enable_role_binding(tx, &sec, id, 1, ACK).await
+                admin::enable_role_binding(tx, &sec, id, 1, ACK)
+                    .await
+                    .map(applied)
             } else {
                 admin::disable_role_binding(tx, &sec, id, 1).await
             }
@@ -1937,7 +2062,9 @@ async fn a_library_written_operator_authorizes_until_narrowed() {
     let ids = SequentialIds::with_seed(101);
     let sec = request(KEY_SEC, &ids);
     let enrolled = committed(&pool, async |tx| {
-        admin::enroll_operator(tx, &sec, &key(5), ACK).await
+        admin::enroll_operator(tx, &sec, &key(5), ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -1948,7 +2075,9 @@ async fn a_library_written_operator_authorizes_until_narrowed() {
         tenant_id: None,
     };
     let bound = committed(&pool, async |tx| {
-        admin::create_role_binding(tx, &sec, &new, ACK).await
+        admin::create_role_binding(tx, &sec, &new, ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -1982,7 +2111,9 @@ async fn a_library_written_operator_authorizes_until_narrowed() {
     refused(probe().await, "Unauthorized");
 
     let enrolled = committed(&pool, async |tx| {
-        admin::enroll_operator(tx, &sec, &key(6), ACK).await
+        admin::enroll_operator(tx, &sec, &key(6), ACK)
+            .await
+            .map(applied)
     })
     .await
     .unwrap();
@@ -2071,16 +2202,20 @@ async fn an_enrolled_credential_records_its_key_algorithm() {
         (key(7), p256_key(0), ["ed25519", "p256"]),
         (p256_key(1), key(8), ["p256", "ed25519"]),
     ] {
-        let enrolled = committed(&pool, async |tx| {
-            admin::enroll_operator(tx, &sec, &enroll, ACK).await
-        })
-        .await
-        .unwrap();
-        let added = committed(&pool, async |tx| {
-            admin::add_operator_credential(tx, &sec, &enrolled.identity.row.id, &add, ACK).await
-        })
-        .await
-        .unwrap();
+        let enrolled = applied(
+            committed(&pool, async |tx| {
+                admin::enroll_operator(tx, &sec, &enroll, ACK).await
+            })
+            .await
+            .unwrap(),
+        );
+        let added = applied(
+            committed(&pool, async |tx| {
+                admin::add_operator_credential(tx, &sec, &enrolled.identity.row.id, &add, ACK).await
+            })
+            .await
+            .unwrap(),
+        );
         assert_eq!(
             [
                 key_algorithm(&pool, &enrolled.credential.row.id).await,
@@ -2139,6 +2274,7 @@ async fn the_signature_algorithm_policy_gates_an_operator_key() {
         admin::add_operator_credential(tx, &sec, "adm_target", &p256_key(0), ACK).await
     })
     .await
+    .map(applied)
     .unwrap();
     set_algorithms(
         &pool,
@@ -2217,6 +2353,7 @@ async fn the_signature_algorithm_policy_gates_an_operator_key() {
         admin::enroll_operator(tx, &sec, &p256_key(1), ACK).await
     })
     .await
+    .map(applied)
     .unwrap();
     let credential_id = enrolled.credential.row.id.clone();
     let expected = |id: &str| {
@@ -2238,6 +2375,7 @@ async fn the_signature_algorithm_policy_gates_an_operator_key() {
         admin::add_operator_credential(tx, &sec, &enrolled.identity.row.id, &key(10), ACK).await
     })
     .await
+    .map(applied)
     .unwrap();
     // An Ed25519 key: no event of its own.
     assert_eq!(last_events(&pool, 1).await[0].0, "admin_credential.create");

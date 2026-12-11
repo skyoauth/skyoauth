@@ -1054,7 +1054,9 @@ tasks :1032. Slice 2 is `skyoauth_service::algorithm_enforcement` (the
 state check, the WARN lines `signature_algorithm.flagged` and
 `signature_algorithm.refused`) and its callers: the operator enroll and
 credential add (`AdminWriteError::AlgorithmRefused`, 400
-`invalid_request`), the checker create, rotation and re-enable (the same),
+`invalid_request` at the request, and 409 `not_approvable` at the approve
+of their S5c kinds `operator_enroll` and `operator_credential_add`, which
+reads the policy row again after the operation row), the checker create, rotation and re-enable (the same),
 bootstrap (`BootstrapError::AlgorithmRefused`, WARN only), the local
 socket's issue (`ChallengeError::AlgorithmRefused`, `invalid_request`),
 restore and preview (`NotRestorableReason::KeyAlgorithm`), the keyset

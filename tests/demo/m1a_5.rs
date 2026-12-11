@@ -76,19 +76,30 @@
 //!    query: no registry call lists events);
 //! 8. the same `restore` line, byte for byte, a second time:
 //!    `not_restorable`, nothing written, the replacement still the one
-//!    authorized.
+//!    authorized;
+//! 9. `status` with the restore's operation ID
+//!    (`StatusRequest::reconciling_restore`): the recovery state the
+//!    registry holds (the instance, epoch 2, revision 2, the plan's key;
+//!    `bootstrap_closed` is no member of the reply and is read with
+//!    `get_recovery_state`), the operation `restored` (`RestoreVerdict`
+//!    `Committed`) with the plan's replacement and the one credential
+//!    revoked, no credential state (none asked); nothing written, and the
+//!    reply holds no signature and no seed.
 //!
-//! Once per refusal and after the preview, [`unchanged_line`] reads every
-//! table of the database back and the audit chain, against the ledger
-//! taken before it ([`crate::security::ledger`]), and fails the journey if
-//! anything changed.
+//! Once per refusal, after the preview and after the status,
+//! [`unchanged_line`] reads every table of the database back and the
+//! audit chain, against the ledger taken before it
+//! ([`crate::security::ledger`]), and fails the journey if anything
+//! changed.
 //!
 //! The journey asserts every outcome as it goes, so it fails, whatever its
 //! golden says, if the service stops verifying the signature, accepts a
-//! replay, refuses with another code, if a refusal or the preview writes
-//! anything, if the restore enrolls another replacement than the plan's,
-//! leaves an old credential usable or rotates to another key, or if the
-//! workstation's check accepts another instance or an expired challenge.
+//! replay, refuses with another code, if a refusal, the preview or the
+//! status writes anything, if the restore enrolls another replacement
+//! than the plan's, leaves an old credential usable or rotates to another
+//! key, if the status reports another recovery state or restore than the
+//! registry's, or if the workstation's check accepts another instance or
+//! an expired challenge.
 //!
 //! It does not show the consumed-challenge check: the refusal of the
 //! replayed `restore` is `not_restorable`, the one code of every reason, so
@@ -140,8 +151,8 @@ use ed25519_dalek::SigningKey;
 use skyoauth_operator::{
     identity::public_identity_of_spki,
     local::{
-        BootstrapRequest, CallError, ErrorCode, IssueChallengeRequest, Op, Reply, Request,
-        ResponseRequest, parse_reply,
+        BootstrapRequest, CallError, ErrorCode, IssueChallengeRequest, Op, OperationState, Reply,
+        Request, ResponseRequest, RestoreVerdict, StatusRequest, parse_reply,
     },
     recovery::{
         CHALLENGE_PREFIX, Challenge, Expectations, RecoveryPublicKey, Refusal, SignedResponse,
@@ -276,6 +287,26 @@ fn test_key(name: &str) -> (SoftwareSigner, RecoveryPublicKey) {
         "the test key `{name}`: its public key is not its seed's"
     );
     (signer, public_key)
+}
+
+/// The seeds of every committed TEST-ONLY recovery key of
+/// `tests/conformance/fixtures/_recovery/recovery.test-key.json`, in
+/// lowercase hexadecimal: what no reply may hold.
+fn test_key_seeds() -> Vec<String> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/conformance/fixtures/_recovery/recovery.test-key.json"
+    );
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let seeds: Vec<String> = fixture["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["seed"].as_str().unwrap().to_ascii_lowercase())
+        .collect();
+    assert!(!seeds.is_empty(), "the test keys' seeds");
+    seeds
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1064,97 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
     );
     t.output(&lines);
     t.note("not_restorable is one code for every reason: a bad signature, a consumed, expired or unknown challenge");
+
+    // 9. The status.
+    t.caption("Status, asked with the restore's operation ID: the recovery state and the restore it reports");
+    let status = line_of(&Request::Status(StatusRequest::reconciling_restore(
+        &response_request(&response),
+    )));
+    t.command(command(
+        Op::Status,
+        "operation_id, credential_spki, revoked_after",
+    ));
+    let before = ledger(pool).await;
+    let reply = socket.send(&status).await;
+    let Reply::Status(reported) = expect_success("the status", Op::Status, &reply) else {
+        panic!("the status: another reply");
+    };
+    let state = registry::get_recovery_state(pool).await.unwrap().unwrap();
+    assert!(
+        state.recovery_key_epoch == 2
+            && state.recovery_public_key == rotated_key.as_bytes()
+            && state.revision == 2
+            && state.bootstrap_closed
+            && state.instance_id == INSTANCE_ID,
+        "the recovery state at the status"
+    );
+    assert!(
+        reported.server_time == micros(now)
+            && reported.instance_id.as_deref() == Some(INSTANCE_ID)
+            && reported.recovery_key_epoch == Some(2)
+            && reported.recovery_state_revision == Some(2)
+            && reported.recovery_public_key.as_deref() == Some(&rotated_key.as_bytes()[..])
+            && (
+                reported.instance_id.as_deref(),
+                reported.recovery_key_epoch,
+                reported.recovery_state_revision,
+                reported.recovery_public_key.as_deref(),
+            ) == (
+                Some(state.instance_id.as_str()),
+                Some(state.recovery_key_epoch),
+                Some(state.revision),
+                Some(&state.recovery_public_key[..]),
+            ),
+        "the status does not report the recovery state after the restore"
+    );
+    assert!(
+        reported.operation_state == Some(OperationState::Restored)
+            && RestoreVerdict::of(&reported) == RestoreVerdict::Committed
+            && reported.expires_at == Some(challenge.expires_at_micros())
+            && reported.settles_at.is_none()
+            && reported.restored_at == Some(micros(now))
+            && (
+                reported.admin_id.as_ref(),
+                reported.credential_id.as_ref(),
+                reported.binding_id.as_ref()
+            ) == (
+                Some(&plan.admin_id),
+                Some(&plan.credential_id),
+                Some(&plan.binding_id)
+            )
+            && reported.revoked_credential_count == Some(1)
+            && reported.revoked_credential_ids.as_deref()
+                == Some(std::slice::from_ref(&first.credential_id)),
+        "the status does not report the plan's restore"
+    );
+    assert!(
+        reported.enrolled_state.is_none()
+            && reported.enrolled_admin_id.is_none()
+            && reported.enrolled_credential_id.is_none()
+            && reported.enrolled_trust_anchor_sha256.is_none(),
+        "the status reports a credential no request asked for"
+    );
+    // No signature and no seed in the reply, whatever the transcript's
+    // redaction finds.
+    let reply_text = std::str::from_utf8(&reply).expect("a UTF-8 reply");
+    let mut held = vec![response_hex.clone(), wrong_hex.clone()];
+    held.extend([FIRST, REPLACEMENT].map(|seed| lower_hex(&[seed; 32])));
+    held.extend(test_key_seeds());
+    assert!(
+        held.iter()
+            .all(|value| !reply_text.contains(value.as_str()))
+            && super::redaction::secret_shapes(reply_text, false).is_empty(),
+        "the status reply holds a signature, a seed or a secret's shape"
+    );
+    let mut lines = vec!["the operation ID of the restore above, and no key".to_owned()];
+    lines.extend(wire_lines("request:", &status, &[]));
+    lines.extend(wire_lines("reply:", &reply, &[]));
+    lines.push(unchanged_line(pool, "the status request", &before).await);
+    t.output(&lines);
+    t.note(
+        "status writes nothing: the recovery state (epoch 2, the key of \"other\", revision 2), the restore's\n\
+         replacement and the credential it revoked; no signature, no seed",
+    );
 
     socket.stop().await;
     t.caption(

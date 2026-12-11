@@ -174,6 +174,16 @@ impl TryFrom<Applied> for AppliedObject {
             Applied::KeysetVersion(version) => Self::KeysetVersion(version.try_into()?),
             Applied::Source(source) => Self::Source(Box::new(source.into())),
             Applied::InstanceSecurityPolicy(policy) => Self::InstanceSecurityPolicy(policy.into()),
+            // The operator objects have no wire form before their routes
+            // (S5d): an approve route that applied one fails closed, and
+            // its transaction rolls back, so the operation stays pending.
+            Applied::OperatorEnrolled { .. }
+            | Applied::OperatorCredential(_)
+            | Applied::OperatorRoleBinding(_) => {
+                return Err(RegistryError::Other(sqlx::Error::Encode(
+                    "an operator object has no wire form yet".into(),
+                )));
+            }
         })
     }
 }
@@ -345,5 +355,47 @@ mod tests {
                 "widening_second_approver": true, "single_actor_mode": false, "revision": 4,
             })
         );
+    }
+
+    /// An operator object has no wire form before its routes (S5d): the
+    /// conversion fails, which rolls the approve route's write back.
+    #[test]
+    fn an_operator_object_has_no_wire_form_yet() {
+        use crate::persistence::registry::{
+            AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding,
+        };
+        let credential = AdminCredential {
+            id: "crd_1".into(),
+            admin_id: "adm_1".into(),
+            public_identity: "spki-sha256:00".into(),
+            trust_anchor_ref: "deployment/operator-ca".into(),
+            status: Status::Enabled,
+            revoked_at: None,
+        };
+        let binding = AdminRoleBinding {
+            id: "arb_1".into(),
+            admin_id: "adm_1".into(),
+            role: AdminRole::SecurityAdmin,
+            tenant_id: None,
+            status: Status::Enabled,
+            revision: 1,
+        };
+        for applied in [
+            Applied::OperatorEnrolled {
+                identity: AdminIdentity {
+                    id: "adm_1".into(),
+                    status: Status::Enabled,
+                    created_at: UNIX_EPOCH,
+                },
+                credential: credential.clone(),
+            },
+            Applied::OperatorCredential(credential),
+            Applied::OperatorRoleBinding(binding),
+        ] {
+            assert!(matches!(
+                AppliedObject::try_from(applied),
+                Err(RegistryError::Other(_))
+            ));
+        }
     }
 }
