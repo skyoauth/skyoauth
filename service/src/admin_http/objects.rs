@@ -154,6 +154,13 @@ impl From<TrustSource> for SourceObject {
     }
 }
 
+impl SourceObject {
+    /// The source's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// The instance security policy: its ID, the one member writable online
 /// (`widening_second_approver`), the deployment's `single_actor_mode` and
 /// the revision.

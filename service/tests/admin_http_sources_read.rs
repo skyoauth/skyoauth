@@ -79,13 +79,13 @@ const SOURCES_A: &str = "/admin/v1/tenants/ten_a/trust-sources";
 const SOURCES_B: &str = "/admin/v1/tenants/ten_b/trust-sources";
 const OP_A: &str = "/admin/v1/tenants/ten_a/operations";
 
-/// The page budget (public-api, the trust-sources row): 1 MiB, also the
-/// most a page body holds, but for a single source larger than that.
-const BUDGET: i64 = 1_048_576;
+/// The page budget (public-api, the trust-sources row): 1 MiB, the most a
+/// page body holds, as sent, but for a single source larger than that.
+const BUDGET: usize = 1_048_576;
 
-/// The bytes the budget counts for each source besides its measured size
-/// ([`measured`]).
-const ROW: i64 = 64;
+/// The bytes of a page body besides its sources, the commas between them
+/// and its `next`: `{"sources":[`, `],"next":` and `}`.
+const ENVELOPE: usize = 22;
 
 /// The members of a source as a write answers it, sorted.
 const SOURCE_MEMBERS: [&str; 21] = [
@@ -788,7 +788,8 @@ async fn the_trust_source_reads_are_the_tenants_trust_admins() {
     db.drop([pool]).await;
 }
 
-/// The list pages by ID with the lists' query: `limit` (default 100,
+/// The list pages by ID (never by name: the names here run the other
+/// way) with the lists' query: `limit` (default 100,
 /// clamped to `1..=500`) and the cursor `after`, compared byte-wise; `next`
 /// is the page's last ID when a source follows it and `null` otherwise, a
 /// full last page included. A malformed query, and a malformed path
@@ -809,7 +810,8 @@ async fn the_trust_sources_list_pages_by_id() {
         .into_iter()
         .enumerate()
     {
-        let mut body = uploaded(&format!("source-{n}"), "ks_1");
+        // Names in the reverse order of the IDs: the list is by ID.
+        let mut body = uploaded(&format!("source-{}", 9 - n), "ks_1");
         body["status"] = json!(status);
         ids.push(id_of(&created(&router, KEY_TRUST, SOURCES_A, &body).await));
     }
@@ -1034,9 +1036,9 @@ async fn the_trust_source_reads_need_no_write_privilege() {
 // ---------------------------------------------------------------------------
 // The page budget
 
-/// The size the page budget counts for each source of `ids`, by ID: the
-/// length in bytes of its row as PostgreSQL writes it as JSON plus that of
-/// its ID as a JSON string (read from the database).
+/// The estimate that bounds what the read fetches, for each source of
+/// `ids`, by ID: the length in bytes of its row as PostgreSQL writes it as
+/// JSON plus that of its ID as a JSON string (read from the database).
 async fn measured(pool: &PgPool, ids: &[String]) -> Vec<i64> {
     sqlx::query_scalar(
         "SELECT (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
@@ -1103,6 +1105,65 @@ fn cut(ids: &[String], ends: &[usize]) -> Vec<Vec<String>> {
     pages
 }
 
+/// The objects of `ids` (all of `ten_a`'s sources, by ID): each source's
+/// single read, and that body's length as sent, which is the source's
+/// element in a page.
+async fn objects(router: &Router, ids: &[String]) -> Vec<(Value, usize)> {
+    let mut objects = Vec::new();
+    for id in ids {
+        let one = get(router, Some(KEY_TRUST), &source_uri("ten_a", id)).await;
+        assert_eq!(one.status, StatusCode::OK, "{id}");
+        objects.push((one.body, one.body_len));
+    }
+    objects
+}
+
+/// The length of the page body of the sources `start..end` of `ids` whose
+/// elements are `lens` long: the envelope, the elements, the commas and
+/// `next`, the last ID when a source follows (no ID here holds a character
+/// JSON escapes), else `null`.
+fn body_len(ids: &[String], lens: &[usize], (start, end): (usize, usize)) -> usize {
+    let next = if end < ids.len() {
+        ids[end - 1].len() + 2
+    } else {
+        "null".len()
+    };
+    ENVELOPE + lens[start..end].iter().sum::<usize>() + (end - start - 1) + next
+}
+
+/// The pages the read answers for `ids` (all of `ten_a`'s sources, by ID)
+/// with `limit`, following `next` from the first: each page fetches the
+/// leading sources (at most `limit`) while their `estimates` sum to at
+/// most the budget, at least one, then leaves out its trailing sources
+/// while its body as written passes the budget ([`body_len`]), at least
+/// one. Also how many pages left out a fetched source.
+fn model(
+    ids: &[String],
+    estimates: &[i64],
+    lens: &[usize],
+    limit: usize,
+) -> (Vec<Vec<String>>, usize) {
+    let (mut pages, mut trims, mut start) = (Vec::new(), 0, 0);
+    while start < ids.len() {
+        let (mut end, mut total) = (start, 0);
+        while end < ids.len() && end - start < limit {
+            total += usize::try_from(estimates[end]).unwrap();
+            if end > start && total > BUDGET {
+                break;
+            }
+            end += 1;
+        }
+        let fetched = end;
+        while end - start > 1 && body_len(ids, lens, (start, end)) > BUDGET {
+            end -= 1;
+        }
+        trims += usize::from(end < fetched);
+        pages.push(ids[start..end].to_vec());
+        start = end;
+    }
+    (pages, trims)
+}
+
 /// The create body of the largest `kubernetes_token_review` source the
 /// service accepts, named after `n`, as JSON text of at most 64 KiB (the
 /// write's bound): its five free strings at their database bound of 2048
@@ -1130,15 +1191,46 @@ fn largest_create(n: usize) -> String {
     text
 }
 
+/// Walks the list of `ten_a` with each of `limits` and checks every page
+/// against [`model`]: each page body, as sent, is at most 1 MiB (each of
+/// these pages holds more than one source) and is exactly as long as the
+/// model writes it, the pages are the model's, and the walk lists every
+/// source once, by ID. Returns how many pages of the default `limit`
+/// left out a fetched source.
+async fn check_walks(router: &Router, pool: &PgPool, ids: &[String], limits: &[usize]) -> usize {
+    let estimates = measured(pool, ids).await;
+    let lens: Vec<usize> = (objects(router, ids).await)
+        .into_iter()
+        .map(|(_, len)| len)
+        .collect();
+    let mut default_trims = 0;
+    for &limit in limits {
+        let (expected, trims) = model(ids, &estimates, &lens, limit);
+        if limit == usize::try_from(DEFAULT_PAGE_SIZE).unwrap() {
+            default_trims = trims;
+        }
+        let pages = walk(router, &format!("limit={limit}&")).await;
+        let mut start = 0;
+        for (listed, len) in &pages {
+            assert!(*len <= BUDGET, "{limit}: {len}");
+            let end = start + listed.len();
+            assert_eq!(*len, body_len(ids, &lens, (start, end)), "{limit}");
+            start = end;
+        }
+        let pages: Vec<Vec<String>> = pages.into_iter().map(|(ids, _)| ids).collect();
+        assert_eq!(pages, expected, "{limit}");
+        assert_eq!(pages.concat(), ids, "{limit}");
+    }
+    default_trims
+}
+
 /// Each page body of the list, as sent, is at most 1 MiB, with the
 /// largest sources the service accepts ([`largest_create`]): twelve of
 /// them, each object about 190 KB (twelve make over 2 MiB, so no `limit`
-/// alone keeps a page within 1 MiB), are listed in pages the budget cuts
-/// (with any `limit` from 500 down), following `next` until it is `null`,
-/// every source once, by ID, each whole. The budget's count of each source
-/// is never less than its object's bytes (its single read's body), and a
-/// page stops exactly before the source that would take that count past
-/// 1 MiB.
+/// alone keeps a page within 1 MiB), are listed in the pages the budget
+/// cuts (with any `limit` from 500 down), following `next` until it is
+/// `null`, every source once, by ID, each whole, each page exactly the
+/// [`model`]'s.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn each_page_body_of_the_sources_read_is_at_most_1_mib() {
@@ -1157,45 +1249,151 @@ async fn each_page_body_of_the_sources_read_is_at_most_1_mib() {
         .await;
         ids.push(id_of(&applied(&answer, StatusCode::CREATED)));
     }
-    let sizes = measured(&pool, &ids).await;
-    let mut objects = 0;
-    for (id, size) in ids.iter().zip(&sizes) {
-        let one = get(&router, Some(KEY_TRUST), &source_uri("ten_a", id)).await;
-        assert_eq!(one.status, StatusCode::OK);
-        assert!(one.body_len > 150_000, "{id}: {}", one.body_len);
-        assert!(
-            i64::try_from(one.body_len).unwrap() <= *size,
-            "{id}: {} > {size}",
-            one.body_len
-        );
-        assert_eq!(one.body["proof_bounds"]["p"][0].as_f64(), Some(1e15));
-        assert_eq!(one.body["name"].as_str().unwrap().len(), 2048);
-        objects += one.body_len;
-    }
-    assert!(objects > 2 * 1_048_576, "{objects}");
-    // The pages the budget cuts: each page while its count fits.
-    let mut ends = Vec::new();
     let mut total = 0;
-    for (index, size) in sizes.iter().enumerate() {
-        if total > 0 && total + size + ROW > BUDGET {
-            ends.push(index);
-            total = 0;
-        }
-        total += size + ROW;
+    for (id, (object, len)) in ids.iter().zip(objects(&router, &ids).await) {
+        assert!(len > 150_000, "{id}: {len}");
+        assert_eq!(object["proof_bounds"]["p"][0].as_f64(), Some(1e15));
+        assert_eq!(object["name"].as_str().unwrap().len(), 2048);
+        total += len;
     }
-    ends.push(ids.len());
-    assert!(ends.len() >= 3, "{ends:?}");
-    let expected = cut(&ids, &ends);
+    assert!(total > 2 * BUDGET, "{total}");
+    check_walks(&router, &pool, &ids, &[100, 500, 6]).await;
+    assert!(walk_ids(&router, "").await.len() >= 3);
+    db.drop([pool]).await;
+}
 
-    for query in ["", "limit=500&", "limit=6&"] {
-        let pages = walk(&router, query).await;
-        for (_, len) in &pages {
-            assert!(*len <= 1_048_576, "{query}: {len}");
-        }
-        let pages: Vec<Vec<String>> = pages.into_iter().map(|(ids, _)| ids).collect();
-        assert_eq!(pages, expected, "{query}");
-        assert_eq!(pages.concat(), ids, "{query}");
+/// The create body of a `kubernetes_token_review` source named after `n`,
+/// as JSON text of at most 64 KiB (the write's bound), whose
+/// `proof_bounds` is an array of integers just beyond the 64-bit ones,
+/// alternately `18446744073709551616` (`u64::MAX` + 1) and
+/// `-9223372036854775809` (`i64::MIN` - 1). The service reads each as an
+/// `f64`, so PostgreSQL stores `18446744073709552000` and
+/// `-9223372036854776000` (20 bytes, and a space after each comma) and the
+/// service answers `1.8446744073709552e+19` and `-9.223372036854776e+18`
+/// (22 bytes): each object is longer than PostgreSQL's estimate of it.
+fn beyond_64_bit_create(n: usize) -> String {
+    let mut body = k8s(&format!("big-{n:02}"));
+    body["proof_bounds"] = json!({"p": []});
+    let text = body.to_string();
+    let room = 65_536 - text.len();
+    let numbers: Vec<&str> = (0..(room + 1) / 21)
+        .map(|index| {
+            if index % 2 == 0 {
+                "18446744073709551616"
+            } else {
+                "-9223372036854775809"
+            }
+        })
+        .collect();
+    let text = text.replacen(r#""p":[]"#, &format!(r#""p":[{}]"#, numbers.join(",")), 1);
+    assert!(
+        text.len() <= 65_536 && text.len() > 65_536 - 21,
+        "{}",
+        text.len()
+    );
+    text
+}
+
+/// PostgreSQL's estimate bounds what a page fetches, and so what it holds,
+/// even where the bytes would fit more: twelve sources whose
+/// `proof_bounds` is an array of `1` up to the 64 KiB body (PostgreSQL
+/// writes `1, ` where the page writes `1,`, so each estimate is about one
+/// and a half times its object) are listed in pages the estimate cuts
+/// (exactly the [`model`]'s), the first with `next` although its body
+/// leaves room for the next source.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_estimate_bounds_what_a_page_fetches() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let mut ids = Vec::new();
+    for n in 0..12 {
+        let mut body = uploaded(&format!("ones-{n:02}"), "ks_1");
+        body["proof_bounds"] = json!({"p": []});
+        let text = body.to_string();
+        let ones = vec!["1"; (65_536 - text.len()) / 2].join(",");
+        let text = text.replacen(r#""p":[]"#, &format!(r#""p":[{ones}]"#), 1);
+        let answer = send(&router, Some(KEY_TRUST), Method::POST, SOURCES_A, &text).await;
+        ids.push(id_of(&applied(&answer, StatusCode::CREATED)));
     }
+    check_walks(&router, &pool, &ids, &[100, 500]).await;
+    let lens: Vec<usize> = (objects(&router, &ids).await)
+        .into_iter()
+        .map(|(_, len)| len)
+        .collect();
+    let answer = get(&router, Some(KEY_TRUST), SOURCES_A).await;
+    let (sources, next) = page(&answer);
+    let taken = sources.len();
+    assert!(taken > 1 && taken < ids.len(), "{taken}");
+    assert_eq!(next, json!(ids[taken - 1]));
+    // The bytes alone would fit one more source.
+    assert!(body_len(&ids, &lens, (0, taken + 1)) <= BUDGET);
+    db.drop([pool]).await;
+}
+
+/// A number the service writes beyond the 64-bit integers reads back longer
+/// than PostgreSQL writes it, so PostgreSQL's estimate of a source is no
+/// bound of its object (the estimate only bounds what the read fetches):
+/// twenty sources of [`beyond_64_bit_create`], each object about 3,000
+/// bytes longer than its estimate, still make pages whose bodies, as sent,
+/// are at most 1 MiB. The read leaves out the trailing sources its estimate
+/// fetched but the body does not fit, so a page ends with `next` before
+/// one it fetched, and the walk by `next` lists every source once, by ID,
+/// with any `limit`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn numbers_beyond_64_bits_keep_each_page_body_within_1_mib() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let mut ids = Vec::new();
+    for n in 0..20 {
+        let answer = send(
+            &router,
+            Some(KEY_TRUST),
+            Method::POST,
+            SOURCES_A,
+            &beyond_64_bit_create(n),
+        )
+        .await;
+        ids.push(id_of(&applied(&answer, StatusCode::CREATED)));
+    }
+    let estimates = measured(&pool, &ids).await;
+    for ((id, (object, len)), estimate) in
+        ids.iter().zip(objects(&router, &ids).await).zip(estimates)
+    {
+        let numbers = object["proof_bounds"]["p"].as_array().unwrap();
+        assert!(numbers.len() > 3_000, "{id}");
+        assert_eq!(numbers[0].as_f64(), Some(2f64.powi(64)));
+        assert_eq!(numbers[1].as_f64(), Some(-(2f64.powi(63))));
+        let text = serde_json::to_string(&numbers[..2]).unwrap();
+        assert_eq!(text, "[1.8446744073709552e+19,-9.223372036854776e+18]");
+        // The object is longer than PostgreSQL's estimate, by about a byte
+        // a number.
+        let over = i64::try_from(len).unwrap() - estimate;
+        assert!(over > 2_500, "{id}: {len} {estimate}");
+    }
+    let trims = check_walks(&router, &pool, &ids, &[100, 500, 15, 7]).await;
+    assert!(trims > 0, "no page left out a fetched source");
+    // The first page: fetched by its estimate, cut by its bytes.
+    let (sources, next) = page(&get(&router, Some(KEY_TRUST), SOURCES_A).await);
+    assert!(sources.len() > 1 && sources.len() < ids.len());
+    assert_eq!(next, json!(id_of(sources.last().unwrap())));
+    // The last fifteen: the estimate fetches them all, the last one
+    // included (nothing follows it), and the bytes leave out at least one,
+    // so `next` is the page's own last ID.
+    let estimates = measured(&pool, &ids).await;
+    let fetched: i64 = estimates[5..].iter().sum();
+    assert!(usize::try_from(fetched).unwrap() <= BUDGET, "{fetched}");
+    let uri = format!("{SOURCES_A}?after={}", ids[4]);
+    let answer = get(&router, Some(KEY_TRUST), &uri).await;
+    assert!(answer.body_len <= BUDGET, "{}", answer.body_len);
+    let (sources, next) = page(&answer);
+    let listed: Vec<String> = sources.iter().map(id_of).collect();
+    assert!(listed.len() > 1 && listed.len() < 15, "{}", listed.len());
+    assert_eq!(listed, ids[5..5 + listed.len()]);
+    assert_eq!(next, json!(listed.last().unwrap()));
     db.drop([pool]).await;
 }
 
@@ -1226,63 +1424,75 @@ async fn insert_padded(
     .unwrap();
 }
 
-/// The budget is inclusive and counts 64 bytes for each source besides its
-/// measured size: two sources counted at exactly half of 1 MiB each, the
-/// 64 bytes included, share a page (`next` set, since one follows); a
-/// source one byte larger does not share a page with the next. Each page
-/// body is at most 1 MiB. A source whose size alone passes the budget (2
-/// MiB of `proof_bounds`, written with plain SQL) is listed alone, with
-/// `next` while one follows it and `null` when it is the last, a page body
-/// over 1 MiB only then; a small source before it ends its page there, a
-/// short page that is not the last.
+/// The budget is inclusive and counts the page body as sent: the envelope,
+/// each source's object, the commas and `next`. Five sources written with
+/// plain SQL (a pad no 64 KiB body can write): the first two make a body of
+/// exactly 1 MiB, `next` included, and share a page; the third is one
+/// byte larger, so it and the fourth make one byte more and the third is
+/// alone (its `next` its own ID); the fourth and the small fifth, the last
+/// (`next` `null`, 4 bytes, so 5 bytes less than with an ID), share the
+/// last page. PostgreSQL's estimate fetches both sources of the first two
+/// pages, so the bytes cut them. A source whose size alone passes the
+/// budget (2 MiB of `proof_bounds`) is listed alone, with `next` while one
+/// follows it and `null` when it is the last, a page body over 1 MiB only
+/// then; a small source before it ends its page there, a short page that
+/// is not the last.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_page_holds_exactly_its_budget_but_always_its_first_source() {
     let (db, pool) = seeded().await;
     let router = router(&pool);
-    // The size of a source of these IDs and names without its pad, from a
-    // source of `ten_b` of the same lengths (each pad byte one more).
-    insert_padded(&pool, ("ten_b", "ks_b"), "tsrc_p0", "p0", 0).await;
-    let base = measured(&pool, &["tsrc_p0".to_owned()]).await[0];
-    let half = BUDGET / 2 - ROW - base;
-    let ids: Vec<String> = ["tsrc_r1", "tsrc_r2", "tsrc_r3", "tsrc_r4"]
+    let ids: Vec<String> = ["tsrc_r1", "tsrc_r2", "tsrc_r3", "tsrc_r4", "tsrc_r5"]
         .map(str::to_owned)
         .into();
-    for (id, pad) in ids.iter().zip([half, half, half + 1, half]) {
+    // The object of a source of these ID and name lengths without its pad
+    // (each pad byte one more).
+    insert_padded(&pool, ("ten_a", "ks_1"), "tsrc_r5", "r5", 0).await;
+    let base = objects(&router, &ids[4..]).await[0].1;
+    // Two elements, a comma and `"tsrc_r2"` (9 bytes) in the envelope.
+    let half = (BUDGET - ENVELOPE - 1 - 9) / 2;
+    assert_eq!(2 * half + ENVELOPE + 1 + 9, BUDGET);
+    let pad = i64::try_from(half - base).unwrap();
+    for (id, pad) in ids[..4].iter().zip([pad, pad, pad + 1, pad]) {
         insert_padded(&pool, ("ten_a", "ks_1"), id, &id[5..], pad).await;
     }
-    let sizes = measured(&pool, &ids).await;
+    let lens: Vec<usize> = (objects(&router, &ids).await)
+        .into_iter()
+        .map(|(_, len)| len)
+        .collect();
+    assert_eq!(lens, [half, half, half + 1, half, base]);
+    assert_eq!(body_len(&ids, &lens, (0, 2)), BUDGET);
+    assert_eq!(body_len(&ids, &lens, (2, 4)), BUDGET + 1);
     assert_eq!(
-        sizes,
-        [
-            BUDGET / 2 - ROW,
-            BUDGET / 2 - ROW,
-            BUDGET / 2 - ROW + 1,
-            BUDGET / 2 - ROW
-        ]
+        body_len(&ids, &lens, (3, 5)),
+        half + base + ENVELOPE + 1 + 4
     );
-    assert_eq!(sizes[0] + sizes[1] + 2 * ROW, BUDGET);
+    // PostgreSQL's estimate fetches each pair: the bytes cut the pages.
+    let estimates = measured(&pool, &ids).await;
+    let fetch = |at: usize| usize::try_from(estimates[at] + estimates[at + 1]).unwrap();
+    assert!(fetch(0) <= BUDGET && fetch(2) <= BUDGET, "{estimates:?}");
 
     for query in ["", "limit=2&", "limit=500&"] {
         let pages = walk(&router, query).await;
         let lens: Vec<usize> = pages.iter().map(|(_, len)| *len).collect();
-        assert!(
-            lens.iter().all(|len| *len <= 1_048_576),
-            "{query}: {lens:?}"
-        );
-        assert!(lens[0] > 1_048_576 - 4096, "{query}: {lens:?}");
+        assert_eq!(lens[..2], [BUDGET, half + 1 + ENVELOPE + 9], "{query}");
         let pages: Vec<Vec<String>> = pages.into_iter().map(|(ids, _)| ids).collect();
-        assert_eq!(pages, cut(&ids, &[2, 3, 4]), "{query}");
+        assert_eq!(pages, cut(&ids, &[2, 3, 5]), "{query}");
     }
     assert_eq!(
         walk_ids(&router, "limit=1&").await,
-        cut(&ids, &[1, 2, 3, 4])
+        cut(&ids, &[1, 2, 3, 4, 5])
     );
-    let (sources, next) = page(&get(&router, Some(KEY_TRUST), SOURCES_A).await);
-    assert_eq!(sources.iter().map(id_of).collect::<Vec<_>>(), &ids[..2]);
-    assert_eq!(next, json!("tsrc_r2"));
-    let pad = sources[0]["proof_bounds"]["pad"].as_str().unwrap();
-    assert_eq!(i64::try_from(pad.len()).unwrap(), half);
+    for (query, expected, next) in [
+        ("", &ids[..2], json!("tsrc_r2")),
+        ("?after=tsrc_r2", &ids[2..3], json!("tsrc_r3")),
+        ("?after=tsrc_r3", &ids[3..], Value::Null),
+    ] {
+        let uri = format!("{SOURCES_A}{query}");
+        let (sources, got) = page(&get(&router, Some(KEY_TRUST), &uri).await);
+        assert_eq!(sources.iter().map(id_of).collect::<Vec<_>>(), expected);
+        assert_eq!(got, next, "{query}");
+    }
 
     // A source over the budget alone, then two small ones, then another
     // large one (IDs after the others).
@@ -1293,13 +1503,13 @@ async fn a_page_holds_exactly_its_budget_but_always_its_first_source() {
     for (id, pad) in more.iter().zip([large, 1024, 1024, large]) {
         insert_padded(&pool, ("ten_a", "ks_1"), id, &id[5..], pad).await;
     }
-    let pages = walk_after(&router, "", "after=tsrc_r4".to_owned()).await;
-    let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > 1_048_576).collect();
+    let pages = walk_after(&router, "", "after=tsrc_r5".to_owned()).await;
+    let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > BUDGET).collect();
     assert_eq!(lens, [true, false, true]);
     let pages: Vec<Vec<String>> = pages.into_iter().map(|(ids, _)| ids).collect();
     assert_eq!(pages, cut(&more, &[1, 3, 4]));
     for (query, expected, next) in [
-        ("after=tsrc_r4", &more[..1], json!("tsrc_x1")),
+        ("after=tsrc_r5", &more[..1], json!("tsrc_x1")),
         ("after=tsrc_x1", &more[1..3], json!("tsrc_x3")),
         ("after=tsrc_x2", &more[2..3], json!("tsrc_x3")),
         ("after=tsrc_x3", &more[3..], Value::Null),

@@ -331,8 +331,8 @@ fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) 
 }
 
 /// [`within_budget`] with `overhead` bytes counted for each row instead of
-/// [`VERSION_ROW_OVERHEAD`] (the trust source page counts
-/// [`SOURCE_ROW_OVERHEAD`]).
+/// [`VERSION_ROW_OVERHEAD`] (the trust source fetch counts none: its
+/// sizes are only the bound of what [`list_trust_source_page`] fetches).
 fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64, overhead: i64) -> usize {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut total: i64 = 0;
@@ -818,14 +818,14 @@ pub async fn list_trust_sources<'e>(
     )
 }
 
-/// One page of [`list_trust_source_page`]: the sources by ID, and whether
-/// the tenant holds a source after the last of them.
+/// The sources [`list_trust_source_page`] fetched, by ID, and whether the
+/// tenant holds a source after the last of them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TrustSourcePage {
     pub(crate) sources: Vec<TrustSource>,
-    /// A further source exists after the last one listed: the page was cut
-    /// by its budget, or it is full and one follows. Never set on an empty
-    /// page.
+    /// A further source exists after the last one fetched: the fetch was
+    /// cut by its budget, or it is full and one follows. Never set on an
+    /// empty fetch.
     pub(crate) more: bool,
 }
 
@@ -834,9 +834,14 @@ pub(crate) struct TrustSourcePage {
 /// byte-wise, each row only its ID and its size: the length in bytes of
 /// the row as PostgreSQL writes it as a JSON object (`row_to_json` of every
 /// column of [`TrustSource`], so the members of the admin API's source
-/// object, by the same names), plus the length of its ID as a JSON string
-/// (the page's `next` repeats the last ID). No row's `jsonb` reaches the
-/// caller.
+/// object, by the same names), plus the length of its ID as a JSON string.
+/// That size is an estimate of the source's bytes in the admin API's page,
+/// not a bound: it only bounds what is fetched, and the admin API measures
+/// the page it answers itself (PostgreSQL writes its `jsonb` with a space
+/// after each `:` and `,`, so the estimate is mostly larger, but a number
+/// beyond the 64-bit integers is written back by the service as an `f64`
+/// with an exponent, up to three bytes longer than PostgreSQL writes it).
+/// No row's `jsonb` reaches the caller.
 const SOURCE_PROBE: &str = concat!(
     "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
      FROM (SELECT ",
@@ -853,56 +858,29 @@ const SOURCE_ROWS: &str = concat!(
     " FROM trust_source WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
 );
 
-/// The bytes the page budget of [`list_trust_source_page`] counts for each
-/// source besides its size in [`SOURCE_PROBE`]: 64. Sized from the page's
-/// body as the admin API writes it, `{"sources":[<e1>,<e2>,...],"next":<n>}`:
-/// each element `<e>` is the source's object, which is never longer than
-/// the source's `row_to_json` text that the probe counts (the same member
-/// names and values: a string or a `null`, an integer and a boolean are
-/// written the same bytes by both, and PostgreSQL writes each `jsonb`
-/// member, `audiences`, `algorithms` and `proof_bounds`, with a space after
-/// each `:` and `,`, which the service's compact JSON leaves out; a number
-/// the service wrote reads back as written, and the one number it can
-/// write longer than PostgreSQL does, by one byte, is an integer of twenty
-/// digits beyond `u64`, which it reads as an `f64` and writes with an
-/// exponent, and the space after the `:` or `,` before it, or before the
-/// array it opens, pays for that byte; a number stored by other means
-/// than the service's writes, of 17 to 20 significant digits with a
-/// fraction, is written up to two bytes longer, one more than its space
-/// pays, an excess this overhead does not bound), and
-/// `<n>` is the last element's ID as a JSON string, which the probe counts
-/// again for each source, or `null`, 4 bytes, at most one more than the
-/// shortest ID string (`"x"`). What is left is the comma before each element
-/// but the first (1 byte) and the page's own 22 bytes
-/// (`{"sources":[`, `],"next":` and `}`) with that one byte of `null`:
-/// 24 bytes for a page of one source, less per source for a longer page.
-/// 64 leaves headroom. A test measures the real bodies of the largest
-/// sources the service accepts against it
-/// (`service/tests/admin_http_sources_read.rs`); every bounded column is
-/// counted by its stored value, so no column needs its worst case here.
-const SOURCE_ROW_OVERHEAD: i64 = 64;
-
-/// One page of the trust sources of `tenant_id` by ID byte-wise (the order
-/// and cursor of [`list_trust_sources`]), each row whole. The page holds at
-/// most `page.limit()` sources, and stops before the source that would take
-/// the page's size over `budget`: the sum, over its sources, of each one's
-/// size as [`SOURCE_PROBE`] measures it (an upper bound of its object in
-/// the admin API's page, and of the page's `next`) plus
-/// [`SOURCE_ROW_OVERHEAD`]; the first source is listed whatever its size.
+/// The leading trust sources of `tenant_id` by ID byte-wise (the order
+/// and cursor of [`list_trust_sources`]) that a page of the admin API may
+/// hold, each row whole: at most `page.limit()`, and while the running sum
+/// of their sizes as [`SOURCE_PROBE`] estimates them stays at most
+/// `fetch_budget`, but always the first, whatever its size.
 /// [`TrustSourcePage::more`] says whether a source follows the last one
-/// listed.
+/// fetched. The estimate only bounds what is fetched (a page of 500
+/// sources of 64 KiB bodies would otherwise load tens of MiB); it does not
+/// bound the page: the admin API measures each source's object as it
+/// writes it and leaves out the trailing sources that would take the page
+/// body over its budget.
 ///
 /// Two statements on `connection`: [`SOURCE_PROBE`] reads the IDs and
 /// sizes of up to `page.limit() + 1` sources (the extra one only says
-/// whether more follow), and [`SOURCE_ROWS`] then the listed sources by ID,
-/// so no source left out of the page is fetched. The caller runs both in
-/// one `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// whether more follow), and [`SOURCE_ROWS`] then the fetched sources by
+/// ID, so no source past the bound is fetched. The caller runs both in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
 /// trust sources read does). Takes no lock and writes nothing.
 pub(crate) async fn list_trust_source_page(
     connection: &mut PgConnection,
     tenant_id: &str,
     page: Page<'_>,
-    budget: i64,
+    fetch_budget: i64,
 ) -> Result<TrustSourcePage, RegistryError> {
     let probe: Vec<(String, i64)> = sqlx::query_as(SOURCE_PROBE)
         .bind(tenant_id)
@@ -913,8 +891,8 @@ pub(crate) async fn list_trust_source_page(
     let taken = within(
         probe.iter().map(|(_, size)| *size),
         page.limit(),
-        budget,
-        SOURCE_ROW_OVERHEAD,
+        fetch_budget,
+        0,
     );
     if taken == 0 {
         return Ok(TrustSourcePage {
@@ -1070,25 +1048,23 @@ mod tests {
         assert_eq!(within_budget(sizes, 500, 1_048_576), 16);
     }
 
-    /// The trust source page counts [`SOURCE_ROW_OVERHEAD`], 64 bytes, for
-    /// each source instead: two sources of half the budget less 64 bytes
-    /// each fit it exactly, one byte more does not, and a source over the
-    /// budget is still listed alone.
+    /// The trust source fetch counts no overhead: two sources of half the
+    /// fetch budget each are fetched, one byte more is not (with a zero
+    /// size after them, a third fits only in the first case), and a source
+    /// over the budget is still fetched alone.
     #[test]
-    fn a_source_page_counts_64_bytes_for_each_source() {
-        assert_eq!(SOURCE_ROW_OVERHEAD, 64);
-        let row = SOURCE_ROW_OVERHEAD;
-        let half = 524_288 - row;
+    fn a_source_fetch_counts_the_estimates_alone() {
+        let half = 524_288;
         for (sizes, limit, taken) in [
-            (&[half, half, 0][..], 500, 2),
-            (&[half, half + 1][..], 500, 1),
+            (&[half, half, 0][..], 500, 3),
+            (&[half, half + 1, 0][..], 500, 1),
             (&[half + 1, half][..], 500, 1),
             (&[half, half][..], 1, 1),
             (&[2 * 1_048_576, 1][..], 500, 1),
             (&[1; 501][..], 500, 500),
         ] {
             assert_eq!(
-                within(sizes.iter().copied(), limit, 1_048_576, row),
+                within(sizes.iter().copied(), limit, 1_048_576, 0),
                 taken,
                 "{sizes:?} {limit}"
             );

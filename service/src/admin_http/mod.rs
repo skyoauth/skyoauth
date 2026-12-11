@@ -454,12 +454,15 @@
 //! ID byte-wise, enabled and disabled alike, `{"sources": [...], "next":
 //! "<last ID>" | null}`, with the query of the operation lists (`limit`,
 //! default [`DEFAULT_PAGE_SIZE`], clamped to `1..=500`, and the cursor
-//! `after`; the same 400s; no filter). The page budget is 1 MiB, counting
-//! each source as PostgreSQL writes its row as JSON (`row_to_json`, never
-//! shorter than its object in the page), its ID once more (for `next`) and
-//! 64 bytes per source: a page stops before the source that would pass the
-//! budget, but always lists its first source, so a page body is at most 1
-//! MiB except a single source larger than that, which is listed alone (a
+//! `after`; the same 400s; no filter). The page budget is 1 MiB of the
+//! page body as written: the read fetches the leading sources whose
+//! PostgreSQL estimate (`row_to_json` of the row and its ID, which only
+//! bounds the fetch: a number beyond the 64-bit integers reads back longer
+//! than PostgreSQL writes it) sums to at most 1 MiB, then measures each
+//! source's object as it writes it and leaves out the trailing sources
+//! while the body, its envelope, commas and `next` included, passes the
+//! budget. A page always lists its first source, so a page body is at most
+//! 1 MiB except a single source larger than that, which is listed alone (a
 //! source's `audiences`, `algorithms` and `proof_bounds` have no bound in
 //! the database). Its `next` is as the keyset versions read's: the page's
 //! last ID exactly when a source follows it, else `null`, a full page with
