@@ -458,7 +458,13 @@ mod tests {
     fn the_kinds_of_a_path_are_its_requesters() {
         assert_eq!(
             kinds_of(ApprovalScope::Instance),
-            ["instance_security_policy_update"]
+            [
+                "instance_security_policy_update",
+                "operator_enroll",
+                "operator_credential_add",
+                "operator_role_binding_create",
+                "operator_role_binding_enable",
+            ]
         );
         assert_eq!(
             kinds_of(TEN_A),

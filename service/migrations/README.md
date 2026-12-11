@@ -3519,6 +3519,20 @@ and that the requester's credential, identity and binding of the plan
 are still enabled, and locks both operators' rows; it returns
 `ApproverNotAuthorized`, `SelfApproval` or `RequesterNotAuthorized`, in that
 order, or `Authorized`. `service/tests/registry_operation.rs` tests them.
+The operator kinds of S5c (`operator_enroll`, `operator_credential_add`,
+`operator_role_binding_create`, `operator_role_binding_enable`; the
+pending forms of the gated writes of `crate::admin::operator`) needed no
+migration: `kind` is an open, bounded name, `0005` has no kind list, no
+per-kind plan check and no kind in the open-operations index, and their
+plans are checked in code and fixed by the immutability guard and the
+digest like every other kind's. They are instance operations
+(`tenant_id` `NULL`), a tenant binding's included. Their approval writes
+through the operator writers and takes the `0005` order: both operators'
+rows `FOR SHARE`, for a binding enable the binding `FOR NO KEY UPDATE`
+(`admin_role_binding` before `administrative_operation`), the operation
+row, a tenant binding's tenant row `FOR SHARE`, the writers' own locks
+(`recovery_state` `FOR SHARE`), then the audit head.
+`service/tests/operator_approval.rs` tests them.
 
 Bootstrap (T13.4, T13.6; design §7.2; ADR-013 item 5; identity-registry
 §5.2): `bootstrap_instance(transaction, request)` runs in the caller's

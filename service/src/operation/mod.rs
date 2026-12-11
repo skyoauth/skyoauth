@@ -8,7 +8,8 @@
 //! keyset kinds, whose requests are [`crate::trust`]'s
 //! `submit_create_version` and `submit_enable_version` (PR 4), and of the
 //! trust source kinds, whose requests are its `submit_create_source` and
-//! `submit_update_source` (PR 5).
+//! `submit_update_source` (PR 5), and of the operator kinds, whose requests
+//! are the gated writes of [`crate::admin::operator`] (S5c).
 //!
 //! Every pick below is the proposal's (a lead pick, 2026-11-23, D1 to D29)
 //! unless marked (inferred). The maintainer ratified the ADRs directionally
@@ -33,14 +34,22 @@
 //! and `PATCH .../versions/{version}`) call the gated keyset requests of
 //! [`crate::trust`] ([`crate::trust::submit_create_version`],
 //! [`crate::trust::submit_enable_version`]); no route calls the gated
-//! trust source requests yet. The admin
+//! trust source requests or the operator writes yet (the operator routes
+//! are S5d), and the approve route answers no operator kind until they
+//! exist: its applied object has no wire form yet, so the route's
+//! transaction rolls back and nothing is applied (cancel and reject work).
+//! The admin
 //! router itself is served nowhere until S7 wires its listener (D5): `main`
 //! does not name it.
 //!
 //! [`OperationKind`] has the toggle, the two keyset kinds
-//! (`trust_keyset_version_create`, `_enable`) and the two trust source
-//! kinds (`trust_source_create`, `_update`); any other stored kind is
-//! [`NotApprovableReason::WrongKind`] (inferred).
+//! (`trust_keyset_version_create`, `_enable`), the two trust source
+//! kinds (`trust_source_create`, `_update`) and the four operator kinds
+//! (`operator_enroll`, `operator_credential_add`,
+//! `operator_role_binding_create`, `operator_role_binding_enable`); any
+//! other stored kind is [`NotApprovableReason::WrongKind`] (inferred).
+//! `0005` stores the kind as an open, bounded name, so a kind needs no
+//! migration (`service/migrations/README.md`).
 //!
 //! # The pending operation
 //!
@@ -62,7 +71,17 @@
 //! (section 2). A source create's plan holds every member of the new
 //! source; a source update's holds the source's ID, its fifteen mutable
 //! members and `changed`, the sorted names of the members that differ from
-//! the stored row (inferred: the member names are the registry's). No plan
+//! the stored row (inferred: the member names are the registry's). An
+//! operator kind's plan holds the IDs of the rows its write creates,
+//! generated at the request, and what the write takes: an enrollment's the
+//! identity's and the credential's IDs, the ID of the credential's event,
+//! the key's public DER `SubjectPublicKeyInfo` (unpadded base64url), its
+//! trust anchor reference and the identity's `created_at_us`; a rotation's
+//! the operator, the credential's ID and the key; a binding create's the
+//! binding's ID, operator, role and tenant; a binding enable's the binding
+//! and its stored operator, role and tenant ([`crate::admin::operator`],
+//! "Pending operations"). Every operator kind is an instance operation,
+//! a tenant binding's included. No plan
 //! holds a secret: a source names its CA bundle and reviewer credential by
 //! reference only.
 //!
@@ -97,7 +116,10 @@
 //!    ([`authorize_approval_locked`]): the approver, the requester's
 //!    submitting credential, identity and role (Q5; D21; a refusal is
 //!    [`ApprovalError::Unauthorized`], [`ApprovalError::SelfApproval`] or
-//!    [`ApprovalError::RequesterNotAuthorized`]);
+//!    [`ApprovalError::RequesterNotAuthorized`]); then, for a role binding
+//!    enable only, the binding the prepared plan names
+//!    `FOR NO KEY UPDATE`, before the operation row in the `0005` order of
+//!    the tables (`admin_role_binding` before `administrative_operation`);
 //! 4. the operation row `FOR NO KEY UPDATE`: consumed or revoked is
 //!    [`ApprovalError::NotApprovable`]; a stored digest or expected
 //!    revision unequal to the echo, or a digest unequal to the one
@@ -138,8 +160,22 @@
 //!    takes the row `FOR UPDATE` and may wait for a token exchange's
 //!    `FOR KEY SHARE`). The class (Q2) is not decided again (inferred: the
 //!    revision pins the row it was read from). A source write's refusal,
-//!    its stale revision included, is [`ApprovalError::Source`]. Each
-//!    returns the row and its domain event, unstamped;
+//!    its stale revision included, is [`ApprovalError::Source`]. An
+//!    operator kind reruns its direct write's checks and registry writes
+//!    from the plan ([`crate::admin::operator`], "Pending operations"):
+//!    the key's check (enrollment, rotation), the operator's existence
+//!    (rotation, binding create), for a tenant binding the tenant row
+//!    `FOR SHARE` after the operation row (a disabled tenant is
+//!    [`AdminWriteError::TenantDisabled`], the ruling of 2026-12-11 as for
+//!    a keyset create), for an enable the binding locked in step 3, which
+//!    must be the plan's operator, role and tenant
+//!    ([`ApprovalError::PlanIntegrity`] otherwise, inferred: all three are
+//!    immutable), at `expected_revision`. Its refusal, a key or a binding
+//!    taken since the request and a stale revision included, is the direct
+//!    write's error in [`ApprovalError::Operator`]. None of the four
+//!    narrows, so no last-`security_admin` check runs. Each
+//!    returns the row and its domain event, unstamped (an enrollment two
+//!    rows and two events);
 //! 6. **the clock** (D28): the injected [`Clock`] is sampled once, after
 //!    the registry write and before the first append, and floored to a
 //!    whole microsecond. `now >= expires_at` is
@@ -152,8 +188,10 @@
 //!    revision and the next), the `approve` operation (the approver, the
 //!    pending operation as `approves_operation_id`, its tenant, digest and
 //!    expected revision copied, plan `{}`, no expiry, outcome `success`),
-//!    the domain event (the requester as actor, outcome `success`), then
-//!    the pending row consumed at the sample with outcome `applied`.
+//!    the domain event (the requester as actor, outcome `success`; an
+//!    enrollment's second event, `admin_credential.create`, next, with the
+//!    plan's `credential_event_id`), then the pending row consumed at the
+//!    sample with outcome `applied`.
 //!
 //! One clock sample is the time of both events and the `consumed_at`.
 //!
@@ -177,7 +215,8 @@
 //!   through any enabled, unrevoked credential of that identity (section
 //!   3). The role is looked up from the path before the operation is read
 //!   (inferred: every kind of the flow on the instance path is an instance
-//!   `security_admin` write, the toggle, and on a tenant path a tenant
+//!   `security_admin` write, the toggle and the operator kinds, and on a
+//!   tenant path a tenant
 //!   `trust_admin` write, section 6), so a caller without it learns
 //!   nothing about the operation. Another operator's operation is
 //!   [`ApprovalError::NotFound`] on a tenant path, like a missing one, so
@@ -226,13 +265,15 @@
 //! # Lock order
 //!
 //! As the proposal declares ("Lock order"): the operator rows `FOR SHARE`
-//! in the `0005` order; the pending operation row `FOR NO KEY UPDATE`
+//! in the `0005` order; a role binding enable's binding
+//! `FOR NO KEY UPDATE` (its approve); the pending operation row `FOR NO KEY UPDATE`
 //! (approve, cancel, reject); the policy row `FOR NO KEY UPDATE` (the
 //! toggle, request and approve) or `FOR SHARE` (a keyset or source
 //! request); the `tenant` row `FOR SHARE` (a keyset request, after the
 //! policy row, and a keyset approve, after the operation row; see
-//! [`crate::trust::keyset`], "Order and locks"; a cancel or a reject takes
-//! none); the `trust_keyset` row `FOR NO KEY UPDATE` (a keyset request
+//! [`crate::trust::keyset`], "Order and locks"; a tenant role binding's
+//! request after the policy row and its approve after the operation row;
+//! a cancel or a reject takes none); the `trust_keyset` row `FOR NO KEY UPDATE` (a keyset request
 //! and approve) or the `trust_source` row `FOR NO KEY UPDATE` (a source
 //! update's request and approve) and then the egress entries `FOR SHARE`;
 //! the registry write; the clock sample (approve); the audit head last.
@@ -255,6 +296,7 @@
 mod approval;
 mod digest;
 pub(crate) mod keyset_plan;
+pub(crate) mod operator_plan;
 mod read;
 pub(crate) mod source_plan;
 mod toggle;
@@ -275,9 +317,11 @@ pub use read::{OperationReadError, OperationRecord, list_operations, read_operat
 pub use toggle::submit_widening_toggle;
 pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
 
+use crate::admin::AdminWriteError;
 use crate::persistence::registry::{
-    AdminRole, AuditActor, InstanceSecurityPolicy, NewAuditEvent, OperatorScope, RegistryError,
-    TrustKeysetVersion, TrustSource,
+    AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AuditActor,
+    InstanceSecurityPolicy, NewAuditEvent, OperatorScope, RegistryError, TrustKeysetVersion,
+    TrustSource,
 };
 use crate::trust::{
     KeysetWriteError, SourceWriteError,
@@ -330,6 +374,18 @@ pub enum OperationKind {
     TrustSourceUpdate,
     /// A change of `widening_second_approver` (the toggle).
     InstanceSecurityPolicyUpdate,
+    /// An operator enrollment: an identity and its first credential, one
+    /// write ([`crate::admin::enroll_operator`]; S5c).
+    OperatorEnroll,
+    /// Another credential of an existing operator, a rotation
+    /// ([`crate::admin::add_operator_credential`]).
+    OperatorCredentialAdd,
+    /// A role binding create, of any role and scope
+    /// ([`crate::admin::create_role_binding`]).
+    OperatorRoleBindingCreate,
+    /// A role binding enable, a re-enable and an enable of an enabled
+    /// binding included ([`crate::admin::enable_role_binding`]).
+    OperatorRoleBindingEnable,
 }
 
 impl OperationKind {
@@ -340,6 +396,10 @@ impl OperationKind {
         Self::TrustSourceCreate,
         Self::TrustSourceUpdate,
         Self::InstanceSecurityPolicyUpdate,
+        Self::OperatorEnroll,
+        Self::OperatorCredentialAdd,
+        Self::OperatorRoleBindingCreate,
+        Self::OperatorRoleBindingEnable,
     ];
 
     /// The `kind` column's value.
@@ -350,6 +410,10 @@ impl OperationKind {
             Self::TrustSourceCreate => "trust_source_create",
             Self::TrustSourceUpdate => "trust_source_update",
             Self::InstanceSecurityPolicyUpdate => "instance_security_policy_update",
+            Self::OperatorEnroll => "operator_enroll",
+            Self::OperatorCredentialAdd => "operator_credential_add",
+            Self::OperatorRoleBindingCreate => "operator_role_binding_create",
+            Self::OperatorRoleBindingEnable => "operator_role_binding_enable",
         }
     }
 
@@ -360,13 +424,21 @@ impl OperationKind {
 
     /// The scope and role the requester of an operation of this kind in
     /// `tenant_id` holds (section 6), or `None` when the kind does not
-    /// belong to that scope (a toggle names no tenant, a trust write always
-    /// names one).
+    /// belong to that scope (a toggle or an operator write names no tenant,
+    /// a trust write always names one). An operator write is an instance
+    /// operation of instance `security_admin`, a tenant role binding's
+    /// included (R9: the operator tables are instance authority; the
+    /// binding's tenant is in its plan).
     fn requester_role(self, tenant_id: Option<&str>) -> Option<(OperatorScope<'_>, AdminRole)> {
         match (self, tenant_id) {
-            (Self::InstanceSecurityPolicyUpdate, None) => {
-                Some((OperatorScope::Instance, AdminRole::SecurityAdmin))
-            }
+            (
+                Self::InstanceSecurityPolicyUpdate
+                | Self::OperatorEnroll
+                | Self::OperatorCredentialAdd
+                | Self::OperatorRoleBindingCreate
+                | Self::OperatorRoleBindingEnable,
+                None,
+            ) => Some((OperatorScope::Instance, AdminRole::SecurityAdmin)),
             (
                 Self::TrustKeysetVersionCreate
                 | Self::TrustKeysetVersionEnable
@@ -374,7 +446,14 @@ impl OperationKind {
                 | Self::TrustSourceUpdate,
                 Some(tenant_id),
             ) => Some((OperatorScope::Tenant(tenant_id), AdminRole::TrustAdmin)),
-            (Self::InstanceSecurityPolicyUpdate, Some(_))
+            (
+                Self::InstanceSecurityPolicyUpdate
+                | Self::OperatorEnroll
+                | Self::OperatorCredentialAdd
+                | Self::OperatorRoleBindingCreate
+                | Self::OperatorRoleBindingEnable,
+                Some(_),
+            )
             | (
                 Self::TrustKeysetVersionCreate
                 | Self::TrustKeysetVersionEnable
@@ -527,6 +606,15 @@ pub enum Applied {
     /// A trust source created or updated.
     Source(TrustSource),
     InstanceSecurityPolicy(InstanceSecurityPolicy),
+    /// An operator enrolled: its identity and its first credential.
+    OperatorEnrolled {
+        identity: AdminIdentity,
+        credential: AdminCredential,
+    },
+    /// An operator credential registered (a rotation).
+    OperatorCredential(AdminCredential),
+    /// A role binding created or enabled.
+    OperatorRoleBinding(AdminRoleBinding),
 }
 
 /// Why an operation cannot be approved, cancelled or rejected.
@@ -599,6 +687,15 @@ pub enum ApprovalError {
     /// constraint (the `0004` checks, the unique keys, the `0011` egress
     /// guard). The operation stays pending (D14).
     Source(SourceWriteError),
+    /// The operator write of an approved operator kind refused it, as it
+    /// refuses the direct write ([`crate::admin::operator`]): a missing
+    /// operator or binding, a moved binding ([`RegistryError::StaleRevision`]
+    /// inside), a key already registered, a binding the operator already
+    /// holds, a scope that does not fit the role, a key or trust anchor
+    /// reference its check refuses, a tenant disabled since the request
+    /// ([`AdminWriteError::TenantDisabled`]; lead ruling, 2026-12-11). The
+    /// operation stays pending (D14).
+    Operator(AdminWriteError),
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or a database refusal.
     Registry(RegistryError),
@@ -650,6 +747,7 @@ impl fmt::Display for ApprovalError {
             ),
             Self::Keyset(err) => write!(f, "the approved keyset write was refused: {err}"),
             Self::Source(err) => write!(f, "the approved trust source write was refused: {err}"),
+            Self::Operator(err) => write!(f, "the approved operator write was refused: {err}"),
             Self::Registry(err) => write!(f, "operation write failed: {err}"),
         }
     }
@@ -671,6 +769,7 @@ impl fmt::Debug for ApprovalError {
             Self::WideningNotAcknowledged => f.write_str("WideningNotAcknowledged"),
             Self::Keyset(err) => f.debug_tuple("Keyset").field(err).finish(),
             Self::Source(err) => f.debug_tuple("Source").field(err).finish(),
+            Self::Operator(err) => f.debug_tuple("Operator").field(err).finish(),
             Self::Registry(err) => f.debug_tuple("Registry").field(err).finish(),
         }
     }
@@ -682,8 +781,17 @@ impl std::error::Error for ApprovalError {
             Self::Registry(err) => Some(err),
             Self::Keyset(err) => err.source(),
             Self::Source(err) => err.source(),
+            // The registry error only, as the doc says, not an
+            // `IdentityError`.
+            Self::Operator(AdminWriteError::Registry(err)) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<AdminWriteError> for ApprovalError {
+    fn from(err: AdminWriteError) -> Self {
+        Self::Operator(err)
     }
 }
 
@@ -772,7 +880,30 @@ mod tests {
             );
             assert_eq!(kind.requester_role(None), None);
         }
-        assert_eq!(OperationKind::ALL.len(), 5);
+        for (kind, name) in [
+            (OperationKind::OperatorEnroll, "operator_enroll"),
+            (
+                OperationKind::OperatorCredentialAdd,
+                "operator_credential_add",
+            ),
+            (
+                OperationKind::OperatorRoleBindingCreate,
+                "operator_role_binding_create",
+            ),
+            (
+                OperationKind::OperatorRoleBindingEnable,
+                "operator_role_binding_enable",
+            ),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            // An instance operation, a tenant binding's included (R9).
+            assert_eq!(
+                kind.requester_role(None),
+                Some((OperatorScope::Instance, AdminRole::SecurityAdmin))
+            );
+            assert_eq!(kind.requester_role(Some("ten_a")), None);
+        }
+        assert_eq!(OperationKind::ALL.len(), 9);
         for name in [
             "trust_keyset_version_disable",
             "trust_keyset_version_update",
@@ -929,6 +1060,31 @@ mod tests {
         assert!(err.to_string().starts_with(
             "the approved trust source write was refused: trust source write failed: "
         ));
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// A refused operator write prints the operator error's own fixed text,
+    /// and its source is the registry error inside it only.
+    #[test]
+    fn a_refused_operator_write_prints_the_operator_error() {
+        let err = ApprovalError::from(AdminWriteError::TenantDisabled);
+        assert_eq!(format!("{err:?}"), "Operator(TenantDisabled)");
+        assert_eq!(
+            err.to_string(),
+            "the approved operator write was refused: this write is refused while its tenant \
+             is disabled"
+        );
+        assert!(std::error::Error::source(&err).is_none());
+        let err = ApprovalError::Operator(AdminWriteError::PublicKey(
+            crate::identity::IdentityError::Empty,
+        ));
+        assert!(std::error::Error::source(&err).is_none());
+        let err = ApprovalError::Operator(AdminWriteError::Registry(RegistryError::NotFound));
+        assert_eq!(format!("{err:?}"), "Operator(Registry(NotFound))");
+        assert!(
+            err.to_string()
+                .starts_with("the approved operator write was refused: operator write failed: ")
+        );
         assert!(std::error::Error::source(&err).is_some());
     }
 

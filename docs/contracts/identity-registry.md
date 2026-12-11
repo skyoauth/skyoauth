@@ -533,12 +533,16 @@ slice 1a)
     role binding create and the re-enable of a disabled role binding are
     gated as widening writes; an identity disable, a credential revocation
     and a role binding disable never are. Each gated one is an instance
-    operation (R9). Until that operation kind exists (S5c), the library
-    refuses a gated operator write that is not single-actor, before any ID
-    is taken and with nothing written (`SecondApproverRequired`), as it
-    does an egress entry or grant write; with the setting off it applies
-    with outcome `success_widening`, and single-actor with
-    `success_single_actor` (`service/src/admin/operator.rs`).
+    operation (R9): a gated operator write that is not single-actor is
+    pending as `operator_enroll`, `operator_credential_add`,
+    `operator_role_binding_create` or `operator_role_binding_enable` (S5c),
+    whose plan holds the IDs it creates and the public key, never a secret,
+    until a distinct instance `security_admin` approves it (IR-054); the
+    approval applies the plan through the direct write's checks, a tenant
+    binding's tenant read again (a disabled one refuses it), and a refusal
+    leaves it pending. With the setting off it applies with outcome
+    `success_widening`, and single-actor with `success_single_actor`
+    (`service/src/admin/operator.rs`). No route serves them yet (S5d).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,

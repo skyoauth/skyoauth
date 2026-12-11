@@ -8,7 +8,8 @@
 //! [module docs](super) for the steps they share with the other writes
 //! (isolation, the locked authorization, IDs from the generator, the
 //! savepoint, the errors); this module's own rules are below. Library-level
-//! only: no route calls them yet (S5d).
+//! only: no route calls them yet (S5d). The pending forms of the gated
+//! writes and their approval are S5c (see "Pending operations").
 //!
 //! # Who
 //!
@@ -44,13 +45,63 @@
 //! none being [`AdminWriteError::PolicyUnavailable`]; then the mode table:
 //! the toggle off applies the write with outcome `success_widening`; on,
 //! under `single_actor_mode`, with `success_single_actor` (the requester
-//! always holds instance `security_admin`, Q4); otherwise the write would be
-//! a pending instance operation (the lead's S5 ruling R9), and no operation
-//! kind of these writes exists before S5c, so it is
-//! [`AdminWriteError::SecondApproverRequired`], before any other check of
-//! the request: nothing written, no ID taken. An operator identity without
-//! a credential, which the same ruling gates, has no write here: an
-//! enrollment creates the identity and its first credential together (R3).
+//! always holds instance `security_admin`, Q4); otherwise the write is a
+//! pending instance operation (the lead's S5 ruling R9; see "Pending
+//! operations"): [`Gated::Pending`], with no operator row written and no
+//! domain event. The request's own checks (the key, the operator, the
+//! tenant, the scope, the revision) run after the gate either way, so a
+//! request the direct write would refuse is refused before an operation
+//! exists. An operator identity without a credential, which the same ruling
+//! gates, has no write here: an enrollment creates the identity and its
+//! first credential together (R3).
+//!
+//! # Pending operations
+//!
+//! Each gated write has its operation kind (S5c), an instance operation
+//! (`tenant_id` null, a tenant binding's included: the binding's tenant is
+//! in the plan) whose requester is an instance `security_admin` (the
+//! requester role of [`OperationKind`]):
+//!
+//! | Write | Kind | Plan, besides `requester_credential_id` | `expected_revision` |
+//! | ----- | ---- | --------------------------------------- | ------------------- |
+//! | [`enroll_operator`] | `operator_enroll` | `admin_id`, `credential_id`, `credential_event_id`, `public_key_der`, `trust_anchor_ref`, `created_at_us` | 0 |
+//! | [`add_operator_credential`] | `operator_credential_add` | `admin_id`, `credential_id`, `public_key_der`, `trust_anchor_ref` | 0 |
+//! | [`create_role_binding`] | `operator_role_binding_create` | `binding_id`, `admin_id`, `role`, `tenant_id` | 0 |
+//! | [`enable_role_binding`] | `operator_role_binding_enable` | `binding_id` and the stored `admin_id`, `role`, `tenant_id` | the request's |
+//!
+//! The IDs of the rows (and of an enrollment's second event, which the
+//! approval's three IDs have no room for) are generated at the request and
+//! stored in the plan, so the plan is the write: the approval takes no ID
+//! of its own for the rows, and what the approver reviews is what is
+//! written. The order: the plan's IDs, then the operation's and its
+//! `administrative_operation.create` event's. The key is stored as its DER
+//! `SubjectPublicKeyInfo` in unpadded base64url, public data; no plan holds
+//! a secret (`crate::operation::operator_plan` has the members and their
+//! bounds). An enrollment's `created_at_us` is the request's `now`, not the
+//! approval's: D28 allows no clock sample before the approval's write. A
+//! pending create checks the scope against the role at the request (the
+//! `0005` check the direct write leaves to the database), and a pending
+//! enable the stored revision; a key or a binding taken between the request
+//! and the approval is the approval's refusal.
+//!
+//! The approval ([`crate::operation::approve_operation`], by another
+//! instance `security_admin`) runs the direct write's checks again and the
+//! same registry writes, in its savepoint: the key's check; the operator
+//! (`NotFound`); a tenant binding's tenant `FOR SHARE` (a disabled one is
+//! [`AdminWriteError::TenantDisabled`]; the lead, 2026-12-11); an enable's
+//! binding, which must still be the plan's operator, role and tenant, at
+//! the operation's `expected_revision`. A refusal is the direct write's
+//! error in [`ApprovalError::Operator`] and leaves the operation pending
+//! (D14). The domain events are the requester's, outcome `success`, at the
+//! approval's time; an enrollment's identity event takes the approval's
+//! `write_event_id` and its credential event the plan's
+//! `credential_event_id`. None of the four writes narrows, so the approval
+//! has no last-`security_admin` check to repeat (a pending operation never
+//! counts as an instance `security_admin` either). Cancel and reject are
+//! the generic ones: the requester cancels, another instance
+//! `security_admin` rejects, and neither reads a tenant.
+//!
+//! [`ApprovalError::Operator`]: crate::operation::ApprovalError::Operator
 //!
 //! # The last instance `security_admin`
 //!
@@ -154,7 +205,18 @@
 //! `recovery_state` row `FOR SHARE` (the registry's "Writes and a
 //! restoration") and whose updates lock their row; for a narrowing write
 //! the active `security_admin` it finds, `FOR SHARE`; then the audit head,
-//! last.
+//! last. A pending request stops after the checks: the operation's
+//! `administrative_operation.create` event (the audit head), then the
+//! operation row.
+//!
+//! The approval of an operator kind (`crate::operation` module docs,
+//! "Approve", steps 3 to 7): both operators' rows `FOR SHARE`; for an
+//! enable, the binding `FOR NO KEY UPDATE` (before the operation row, in
+//! the `0005` order of the tables); the operation row
+//! `FOR NO KEY UPDATE`; for a tenant binding the tenant row `FOR SHARE`;
+//! the registry write, as the direct write's (the `recovery_state` row
+//! `FOR SHARE`, the foreign keys' `KEY SHARE`); the one clock sample; the
+//! audit head, last.
 //!
 //! [`RegistryError::AlreadyExists`]: crate::persistence::registry::RegistryError::AlreadyExists
 //! [`RegistryError::Invariant`]: crate::persistence::registry::RegistryError::Invariant
@@ -162,21 +224,25 @@
 //! [`RegistryError::Retry`]: crate::persistence::registry::RegistryError::Retry
 //! [`RegistryError::StaleRevision`]: crate::persistence::registry::RegistryError::StaleRevision
 
-use std::fmt;
+use std::{fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction};
 
 use super::workload::{check_tenant, security_admin};
-use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
+use super::{AdminRequest, AdminWriteError, Audited, widening_mode};
 use crate::identity::canonical_public_identity;
 use crate::ids::IdKind;
-use crate::operation::{OUTCOME_SUCCESS, Requester};
+use crate::operation::operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan};
+use crate::operation::{
+    Gated, OUTCOME_SUCCESS, OperationKind, PendingOperation, PendingRequest, Requester, Submission,
+    UnstampedEvent, encode_error, insert_pending, microseconds_since_epoch,
+};
 use crate::persistence::registry::{
     self, AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AdminRoleBindingChanges,
-    AuditActor, AuditEvent, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
-    NewAuditEvent, Status, append_audit_event, is_valid_trust_anchor_ref,
+    AuditActor, AuditEvent, InvariantKind, JsonObject, NewAdminCredentialKey, NewAdminIdentity,
+    NewAdminRoleBinding, RegistryError, Status, append_audit_event, is_valid_trust_anchor_ref,
 };
-use crate::trust::write::in_savepoint;
+use crate::trust::write::{Mode, in_savepoint};
 
 /// The audit actions of these writes (identity-registry IR-059; the names
 /// of [`AUDIT_ACTIONS`](crate::persistence::registry::AUDIT_ACTIONS)).
@@ -229,42 +295,95 @@ pub struct Enrolled {
     pub credential: Audited<AdminCredential>,
 }
 
-/// What one write's audit event records besides the request's time, the
-/// requester and the generated ID.
-struct Change<'a> {
+/// The `0005` check a binding's scope must pass for its role (see "Role
+/// bindings").
+const SCOPE_CHECK: &str = "admin_role_binding_scope_check";
+
+/// A role binding by ID, `FOR NO KEY UPDATE`: the lock the approve of an
+/// enable takes before the operation row (see "Order and locks").
+const LOCK_BINDING: &str = "SELECT id, admin_id, role, tenant_id, status, revision \
+     FROM admin_role_binding WHERE id = $1 FOR NO KEY UPDATE";
+
+/// One event of a write, without its ID, time and outcome: an instance
+/// event with the requester as actor (see "Audit events").
+fn operator_event(
+    requester: &Requester,
     action: &'static str,
-    object_id: &'a str,
+    object_id: &str,
     previous_revision: Option<i64>,
     new_revision: Option<i64>,
-    /// `success`, or for a gated write the gate's outcome.
-    outcome: &'static str,
+) -> UnstampedEvent {
+    UnstampedEvent {
+        tenant_id: None,
+        actor: AuditActor::Operator(requester.admin_id.clone()),
+        action,
+        object_id: object_id.into(),
+        previous_revision,
+        new_revision,
+    }
 }
 
-/// The last step: the write's event, an instance event with a generated ID.
+/// The last step of a write applied at once: its event with a generated
+/// ID, at the request's `now`, with `outcome` (`success`, or for a gated
+/// write the gate's outcome).
 async fn append_operator_event(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
-    requester: &Requester,
-    change: Change<'_>,
+    event: UnstampedEvent,
+    outcome: &str,
 ) -> Result<AuditEvent, AdminWriteError> {
-    let event = NewAuditEvent {
-        id: request.ids.new_id(IdKind::AuditEvent)?,
-        tenant_id: None,
-        timestamp: request.now,
-        actor: AuditActor::Operator(requester.admin_id.clone()),
-        action: change.action.into(),
-        object_id: change.object_id.into(),
-        previous_revision: change.previous_revision,
-        new_revision: change.new_revision,
-        outcome: change.outcome.into(),
+    let id = request.ids.new_id(IdKind::AuditEvent)?;
+    Ok(append_audit_event(transaction, &event.stamp(&id, request.now, outcome)).await?)
+}
+
+/// The pending branch of a gated write (S5c; the proposal's request step
+/// 8): an instance operation (R9; no `tenant_id`, a tenant binding's
+/// included, whose tenant is in the plan), with its ID and its
+/// `administrative_operation.create` event's from the generator, in that
+/// order, after the IDs the plan holds.
+async fn request_pending(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    requester: &Requester,
+    kind: OperationKind,
+    expected_revision: i64,
+    plan: JsonObject,
+) -> Result<PendingOperation, AdminWriteError> {
+    let operation_id = request.ids.new_id(IdKind::AdministrativeOperation)?;
+    let event_id = request.ids.new_id(IdKind::AuditEvent)?;
+    let submission = Submission {
+        public_identity: request.public_identity,
+        acknowledge_widening: true,
+        operation_id: &operation_id,
+        event_id: &event_id,
+        now: request.now,
     };
-    Ok(append_audit_event(transaction, &event).await?)
+    let pending = PendingRequest {
+        kind,
+        tenant_id: None,
+        expected_revision,
+        plan,
+    };
+    insert_pending::<AdminWriteError>(transaction, &submission, requester, pending).await
+}
+
+/// After an enrollment's or a rotation's checks: the credential to
+/// register, unrevoked and enabled.
+fn new_credential(admin_id: &str, credential_id: &str, key: &OperatorKey) -> NewAdminCredentialKey {
+    NewAdminCredentialKey {
+        id: credential_id.into(),
+        admin_id: admin_id.into(),
+        public_key_der: key.public_key_der.clone(),
+        trust_anchor_ref: key.trust_anchor_ref.clone(),
+        status: Status::Enabled,
+    }
 }
 
 /// The checks of a credential's input, before any ID: the key derives a
 /// canonical public identity, and the trust anchor reference has the
-/// `0005` format.
-fn check_key(key: &OperatorKey) -> Result<(), AdminWriteError> {
+/// `0005` format. The approve of `operator_enroll` and
+/// `operator_credential_add` runs it on the plan's key.
+pub(crate) fn check_key(key: &OperatorKey) -> Result<(), AdminWriteError> {
     canonical_public_identity(&key.public_key_der)?;
     if is_valid_trust_anchor_ref(&key.trust_anchor_ref) {
         Ok(())
@@ -287,6 +406,175 @@ async fn require_security_admin_left(
     }
 }
 
+/// The checks of a rotation after the gate, before any ID, at the request
+/// and again at the approve: the operator exists
+/// ([`RegistryError::NotFound`]), then [`check_key`].
+pub(crate) async fn check_credential_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    admin_id: &str,
+    key: &OperatorKey,
+) -> Result<(), AdminWriteError> {
+    registry::get_admin_identity(&mut **transaction, admin_id).await?;
+    check_key(key)
+}
+
+/// A tenant binding's tenant row `FOR SHARE`, a missing one being
+/// [`RegistryError::NotFound`] and a disabled one
+/// [`AdminWriteError::TenantDisabled`] (R5); an instance binding (`None`)
+/// reads none. At the request after the gate, before any ID; at the
+/// approve after both operators' rows and the operation row (the lead
+/// ruling of 2026-12-11).
+pub(crate) async fn check_binding_tenant(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: Option<&str>,
+) -> Result<(), AdminWriteError> {
+    match tenant_id {
+        Some(tenant_id) => check_tenant(transaction, tenant_id, false).await,
+        None => Ok(()),
+    }
+}
+
+/// The checks of a binding create after the gate, before any ID, at the
+/// request and again at the approve: the operator exists
+/// ([`RegistryError::NotFound`]), then [`check_binding_tenant`].
+pub(crate) async fn check_binding_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    new: &RoleBindingCreate,
+) -> Result<(), AdminWriteError> {
+    registry::get_admin_identity(&mut **transaction, &new.admin_id).await?;
+    check_binding_tenant(transaction, new.tenant_id.as_deref()).await
+}
+
+/// The `0005` scope check of a binding (`admin_role_binding_scope_check`),
+/// before the database runs it: a pending create checks it at the request,
+/// so a misfit is refused before an operation exists, with the error the
+/// database gives the direct write.
+fn check_scope(new: &RoleBindingCreate) -> Result<(), AdminWriteError> {
+    let fits = match new.role {
+        AdminRole::SecurityAdmin => new.tenant_id.is_none(),
+        AdminRole::TrustAdmin | AdminRole::ClientAdmin | AdminRole::ProviderAdmin => {
+            new.tenant_id.is_some()
+        }
+        AdminRole::Auditor => true,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(RegistryError::Invariant {
+            kind: InvariantKind::Check,
+            constraint: Some(SCOPE_CHECK),
+        }
+        .into())
+    }
+}
+
+/// The role binding `id` `FOR NO KEY UPDATE`, or `None`: the approve of an
+/// `operator_role_binding_enable` locks the binding it updates before the
+/// operation row (see "Order and locks"), and checks what it found after.
+pub(crate) async fn lock_role_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    id: &str,
+) -> Result<Option<AdminRoleBinding>, AdminWriteError> {
+    Ok(sqlx::query_as(LOCK_BINDING)
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await?)
+}
+
+/// A time as whole microseconds since the epoch, for a plan.
+fn plan_time(time: SystemTime) -> Result<i64, AdminWriteError> {
+    microseconds_since_epoch(time).ok_or_else(|| encode_error("the time is outside the time range"))
+}
+
+/// The registry writes of an enrollment, after its checks and with its IDs
+/// chosen (D26): the identity `admin_id`, enabled, created at
+/// `created_at`, and its credential `credential_id` for `key`. No
+/// authorization, gate, check or event of its own: [`enroll_operator`] and
+/// the approve of an `operator_enroll` run those. Returns both rows and
+/// their events, unstamped, in chain order.
+pub(crate) async fn apply_enroll(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    (admin_id, credential_id): (&str, &str),
+    key: &OperatorKey,
+    created_at: SystemTime,
+) -> Result<(AdminIdentity, AdminCredential, [UnstampedEvent; 2]), AdminWriteError> {
+    let identity = NewAdminIdentity {
+        id: admin_id.into(),
+        status: Status::Enabled,
+        created_at,
+    };
+    let identity = registry::create_admin_identity(&mut **transaction, &identity).await?;
+    let credential = new_credential(admin_id, credential_id, key);
+    let credential = registry::create_admin_credential(&mut **transaction, &credential).await?;
+    let events = [
+        operator_event(requester, IDENTITY_CREATE, &identity.id, None, None),
+        operator_event(requester, CREDENTIAL_CREATE, &credential.id, None, None),
+    ];
+    Ok((identity, credential, events))
+}
+
+/// The registry write of a rotation, after its checks, with its ID chosen
+/// (D26), as [`apply_enroll`]: the credential `credential_id` of
+/// `admin_id` for `key`, and its event, unstamped.
+pub(crate) async fn apply_credential_add(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    (admin_id, credential_id): (&str, &str),
+    key: &OperatorKey,
+) -> Result<(AdminCredential, UnstampedEvent), AdminWriteError> {
+    let credential = new_credential(admin_id, credential_id, key);
+    let row = registry::create_admin_credential(&mut **transaction, &credential).await?;
+    let event = operator_event(requester, CREDENTIAL_CREATE, &row.id, None, None);
+    Ok((row, event))
+}
+
+/// The registry write of a binding create, after its checks, with its ID
+/// `id` chosen (D26), as [`apply_enroll`]: the binding, enabled, at
+/// revision 1, and its event, unstamped.
+pub(crate) async fn apply_binding_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    id: &str,
+    new: &RoleBindingCreate,
+) -> Result<(AdminRoleBinding, UnstampedEvent), AdminWriteError> {
+    let binding = NewAdminRoleBinding {
+        id: id.into(),
+        admin_id: new.admin_id.clone(),
+        role: new.role,
+        tenant_id: new.tenant_id.clone(),
+        status: Status::Enabled,
+    };
+    let row = registry::create_admin_role_binding(&mut **transaction, &binding).await?;
+    let event = operator_event(requester, BINDING_CREATE, &row.id, None, Some(row.revision));
+    Ok((row, event))
+}
+
+/// The registry write of a binding enable, after its checks (D26), as
+/// [`apply_enroll`]: the status compare-and-set of the binding `id` at
+/// `expected_revision`, and its event, unstamped.
+pub(crate) async fn apply_binding_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(AdminRoleBinding, UnstampedEvent), AdminWriteError> {
+    let changes = AdminRoleBindingChanges {
+        status: Status::Enabled,
+    };
+    let row =
+        registry::update_admin_role_binding(&mut **transaction, id, expected_revision, &changes)
+            .await?;
+    let event = operator_event(
+        requester,
+        BINDING_ENABLE,
+        &row.id,
+        Some(expected_revision),
+        Some(row.revision),
+    );
+    Ok((row, event))
+}
+
 /// Enrolls an operator: an enabled identity ([`IdKind::AdminIdentity`])
 /// and its first credential for `key`, unrevoked and enabled
 /// ([`IdKind::AdminCredential`]), in one savepoint, and appends
@@ -294,51 +582,48 @@ async fn require_security_admin_left(
 /// module docs, "What is gated"); then a key or trust anchor reference
 /// that fails its check is refused before any ID (see "Identities and
 /// credentials"). The new operator holds no role: [`create_role_binding`]
-/// grants one.
+/// grants one. A pending enrollment is an `operator_enroll` operation whose
+/// plan holds both IDs, the ID of the credential's event, the key and the
+/// request's `now` as the identity's `created_at` (see "Pending
+/// operations").
 pub async fn enroll_operator(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     key: &OperatorKey,
     acknowledge_widening: bool,
-) -> Result<Enrolled, AdminWriteError> {
+) -> Result<Gated<Enrolled>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
+        let mode = widening_mode(transaction, acknowledge_widening, true).await?;
         check_key(key)?;
-        let identity = NewAdminIdentity {
-            id: request.ids.new_id(IdKind::AdminIdentity)?,
-            status: Status::Enabled,
-            created_at: request.now,
-        };
+        let admin_id = request.ids.new_id(IdKind::AdminIdentity)?;
         let credential_id = request.ids.new_id(IdKind::AdminCredential)?;
-        let identity = registry::create_admin_identity(&mut **transaction, &identity).await?;
-        let credential = NewAdminCredentialKey {
-            id: credential_id,
-            admin_id: identity.id.clone(),
-            public_key_der: key.public_key_der.clone(),
-            trust_anchor_ref: key.trust_anchor_ref.clone(),
-            status: Status::Enabled,
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let plan = EnrollPlan {
+                    requester_credential_id: requester.credential_id.clone(),
+                    admin_id,
+                    credential_id,
+                    credential_event_id: request.ids.new_id(IdKind::AuditEvent)?,
+                    key: key.clone(),
+                    created_at_us: plan_time(request.now)?,
+                };
+                let kind = OperationKind::OperatorEnroll;
+                let plan = plan.to_plan();
+                let pending =
+                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let credential = registry::create_admin_credential(&mut **transaction, &credential).await?;
-        let change = Change {
-            action: IDENTITY_CREATE,
-            object_id: &identity.id,
-            previous_revision: None,
-            new_revision: None,
-            outcome,
-        };
+        let ids = (admin_id.as_str(), credential_id.as_str());
+        let (identity, credential, [identity_event, credential_event]) =
+            apply_enroll(transaction, &requester, ids, key, request.now).await?;
         let identity_event =
-            append_operator_event(transaction, request, &requester, change).await?;
-        let change = Change {
-            action: CREDENTIAL_CREATE,
-            object_id: &credential.id,
-            previous_revision: None,
-            new_revision: None,
-            outcome,
-        };
+            append_operator_event(transaction, request, identity_event, outcome).await?;
         let credential_event =
-            append_operator_event(transaction, request, &requester, change).await?;
-        Ok(Enrolled {
+            append_operator_event(transaction, request, credential_event, outcome).await?;
+        Ok(Gated::Applied(Enrolled {
             identity: Audited {
                 row: identity,
                 event: identity_event,
@@ -347,7 +632,7 @@ pub async fn enroll_operator(
                 row: credential,
                 event: credential_event,
             },
-        })
+        }))
     })
     .await
 }
@@ -359,6 +644,8 @@ pub async fn enroll_operator(
 /// key or trust anchor reference that fails its check is refused, before
 /// any ID. The operator's other credentials are left as they are: a
 /// rotation that retires one revokes it ([`revoke_operator_credential`]).
+/// A pending rotation is an `operator_credential_add` operation whose plan
+/// holds the operator, the credential's ID and the key.
 ///
 /// [`RegistryError::NotFound`]: crate::persistence::registry::RegistryError::NotFound
 pub async fn add_operator_credential(
@@ -367,29 +654,32 @@ pub async fn add_operator_credential(
     admin_id: &str,
     key: &OperatorKey,
     acknowledge_widening: bool,
-) -> Result<Audited<AdminCredential>, AdminWriteError> {
+) -> Result<Gated<Audited<AdminCredential>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
-        registry::get_admin_identity(&mut **transaction, admin_id).await?;
-        check_key(key)?;
-        let credential = NewAdminCredentialKey {
-            id: request.ids.new_id(IdKind::AdminCredential)?,
-            admin_id: admin_id.into(),
-            public_key_der: key.public_key_der.clone(),
-            trust_anchor_ref: key.trust_anchor_ref.clone(),
-            status: Status::Enabled,
+        let mode = widening_mode(transaction, acknowledge_widening, true).await?;
+        check_credential_add(transaction, admin_id, key).await?;
+        let credential_id = request.ids.new_id(IdKind::AdminCredential)?;
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let plan = CredentialAddPlan {
+                    requester_credential_id: requester.credential_id.clone(),
+                    admin_id: admin_id.into(),
+                    credential_id,
+                    key: key.clone(),
+                };
+                let kind = OperationKind::OperatorCredentialAdd;
+                let plan = plan.to_plan();
+                let pending =
+                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let row = registry::create_admin_credential(&mut **transaction, &credential).await?;
-        let change = Change {
-            action: CREDENTIAL_CREATE,
-            object_id: &row.id,
-            previous_revision: None,
-            new_revision: None,
-            outcome,
-        };
-        let event = append_operator_event(transaction, request, &requester, change).await?;
-        Ok(Audited { row, event })
+        let ids = (admin_id, credential_id.as_str());
+        let (row, event) = apply_credential_add(transaction, &requester, ids, key).await?;
+        let event = append_operator_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
 }
@@ -411,14 +701,8 @@ pub async fn disable_operator(
         let requester = security_admin(transaction, request).await?;
         let row = registry::disable_enabled_admin_identity(&mut **transaction, admin_id).await?;
         require_security_admin_left(transaction, &requester).await?;
-        let change = Change {
-            action: IDENTITY_DISABLE,
-            object_id: &row.id,
-            previous_revision: None,
-            new_revision: None,
-            outcome: OUTCOME_SUCCESS,
-        };
-        let event = append_operator_event(transaction, request, &requester, change).await?;
+        let event = operator_event(&requester, IDENTITY_DISABLE, &row.id, None, None);
+        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
@@ -446,14 +730,8 @@ pub async fn revoke_operator_credential(
         )
         .await?;
         require_security_admin_left(transaction, &requester).await?;
-        let change = Change {
-            action: CREDENTIAL_DISABLE,
-            object_id: &row.id,
-            previous_revision: None,
-            new_revision: None,
-            outcome: OUTCOME_SUCCESS,
-        };
-        let event = append_operator_event(transaction, request, &requester, change).await?;
+        let event = operator_event(&requester, CREDENTIAL_DISABLE, &row.id, None, None);
+        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await
@@ -466,7 +744,10 @@ pub async fn revoke_operator_credential(
 /// is [`RegistryError::NotFound`] and a disabled one
 /// [`AdminWriteError::TenantDisabled`], all before any ID. A scope that
 /// does not fit the role, and a binding the operator already holds, are the
-/// registry's errors (see "Role bindings").
+/// registry's errors (see "Role bindings"). A pending create is an
+/// `operator_role_binding_create` operation whose plan holds the binding's
+/// ID, operator, role and tenant; a scope that does not fit the role is
+/// refused at the request, before any ID, with the registry's error.
 ///
 /// [`RegistryError::NotFound`]: crate::persistence::registry::RegistryError::NotFound
 pub async fn create_role_binding(
@@ -474,31 +755,31 @@ pub async fn create_role_binding(
     request: &AdminRequest<'_>,
     new: &RoleBindingCreate,
     acknowledge_widening: bool,
-) -> Result<Audited<AdminRoleBinding>, AdminWriteError> {
+) -> Result<Gated<Audited<AdminRoleBinding>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
-        registry::get_admin_identity(&mut **transaction, &new.admin_id).await?;
-        if let Some(tenant_id) = &new.tenant_id {
-            check_tenant(transaction, tenant_id, false).await?;
-        }
-        let binding = NewAdminRoleBinding {
-            id: request.ids.new_id(IdKind::AdminRoleBinding)?,
-            admin_id: new.admin_id.clone(),
-            role: new.role,
-            tenant_id: new.tenant_id.clone(),
-            status: Status::Enabled,
+        let mode = widening_mode(transaction, acknowledge_widening, true).await?;
+        check_binding_create(transaction, new).await?;
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                check_scope(new)?;
+                let plan = BindingPlan {
+                    requester_credential_id: requester.credential_id.clone(),
+                    binding_id: request.ids.new_id(IdKind::AdminRoleBinding)?,
+                    binding: new.clone(),
+                };
+                let kind = OperationKind::OperatorRoleBindingCreate;
+                let plan = plan.to_plan();
+                let pending =
+                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let row = registry::create_admin_role_binding(&mut **transaction, &binding).await?;
-        let change = Change {
-            action: BINDING_CREATE,
-            object_id: &row.id,
-            previous_revision: None,
-            new_revision: Some(row.revision),
-            outcome,
-        };
-        let event = append_operator_event(transaction, request, &requester, change).await?;
-        Ok(Audited { row, event })
+        let id = request.ids.new_id(IdKind::AdminRoleBinding)?;
+        let (row, event) = apply_binding_create(transaction, &requester, &id, new).await?;
+        let event = append_operator_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
 }
@@ -508,7 +789,11 @@ pub async fn create_role_binding(
 /// it is already enabled. Gated (see the module docs, "What is gated");
 /// then a missing binding is [`RegistryError::NotFound`], a tenant binding
 /// of a disabled tenant [`AdminWriteError::TenantDisabled`], and another
-/// revision [`RegistryError::StaleRevision`].
+/// revision [`RegistryError::StaleRevision`]. A pending enable is an
+/// `operator_role_binding_enable` operation at `expected_revision` whose
+/// plan holds the binding and its stored operator, role and tenant; one at
+/// a revision other than the stored one is [`RegistryError::StaleRevision`]
+/// at the request.
 ///
 /// [`RegistryError::NotFound`]: crate::persistence::registry::RegistryError::NotFound
 /// [`RegistryError::StaleRevision`]: crate::persistence::registry::RegistryError::StaleRevision
@@ -518,35 +803,47 @@ pub async fn enable_role_binding(
     id: &str,
     expected_revision: i64,
     acknowledge_widening: bool,
-) -> Result<Audited<AdminRoleBinding>, AdminWriteError> {
+) -> Result<Gated<Audited<AdminRoleBinding>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
+        let mode = widening_mode(transaction, acknowledge_widening, true).await?;
         // A binding's tenant is immutable, so the row read without a lock
         // names the tenant the compare-and-set below writes in.
         let stored = registry::get_admin_role_binding(&mut **transaction, id).await?;
-        if let Some(tenant_id) = &stored.tenant_id {
-            check_tenant(transaction, tenant_id, false).await?;
-        }
-        let changes = AdminRoleBindingChanges {
-            status: Status::Enabled,
+        check_binding_tenant(transaction, stored.tenant_id.as_deref()).await?;
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                if stored.revision != expected_revision {
+                    return Err(RegistryError::StaleRevision.into());
+                }
+                let plan = BindingPlan {
+                    requester_credential_id: requester.credential_id.clone(),
+                    binding_id: stored.id,
+                    binding: RoleBindingCreate {
+                        admin_id: stored.admin_id,
+                        role: stored.role,
+                        tenant_id: stored.tenant_id,
+                    },
+                };
+                let kind = OperationKind::OperatorRoleBindingEnable;
+                let plan = plan.to_plan();
+                let pending = request_pending(
+                    transaction,
+                    request,
+                    &requester,
+                    kind,
+                    expected_revision,
+                    plan,
+                )
+                .await?;
+                return Ok(Gated::Pending(pending));
+            }
         };
-        let row = registry::update_admin_role_binding(
-            &mut **transaction,
-            id,
-            expected_revision,
-            &changes,
-        )
-        .await?;
-        let change = Change {
-            action: BINDING_ENABLE,
-            object_id: &row.id,
-            previous_revision: Some(expected_revision),
-            new_revision: Some(row.revision),
-            outcome,
-        };
-        let event = append_operator_event(transaction, request, &requester, change).await?;
-        Ok(Audited { row, event })
+        let (row, event) =
+            apply_binding_enable(transaction, &requester, id, expected_revision).await?;
+        let event = append_operator_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
     })
     .await
 }
@@ -580,14 +877,14 @@ pub async fn disable_role_binding(
         )
         .await?;
         require_security_admin_left(transaction, &requester).await?;
-        let change = Change {
-            action: BINDING_DISABLE,
-            object_id: &row.id,
-            previous_revision: Some(expected_revision),
-            new_revision: Some(row.revision),
-            outcome: OUTCOME_SUCCESS,
-        };
-        let event = append_operator_event(transaction, request, &requester, change).await?;
+        let event = operator_event(
+            &requester,
+            BINDING_DISABLE,
+            &row.id,
+            Some(expected_revision),
+            Some(row.revision),
+        );
+        let event = append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
         Ok(Audited { row, event })
     })
     .await

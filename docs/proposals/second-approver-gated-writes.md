@@ -204,11 +204,11 @@ column (D3):
 | Column                                    | Pending gated write                                                                                                                                                             |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`                                      | caller-generated (T10.2)                                                                                                                                                        |
-| `tenant_id`                               | the target's tenant; `NULL` for the toggle (README:969-970: the tenant of its audit event)                                                                                      |
+| `tenant_id`                               | the target's tenant; `NULL` for the toggle and the operator kinds (README:969-970: the tenant of its audit event)                                                              |
 | `actor_id`                                | the requester's `admin_id`                                                                                                                                                      |
-| `kind`                                    | `trust_keyset_version_create`, `trust_keyset_version_enable`, `trust_source_create`, `trust_source_update` or `instance_security_policy_update` (inferred names)                |
+| `kind`                                    | `trust_keyset_version_create`, `_enable`, `trust_source_create`, `_update`, `instance_security_policy_update` or an operator kind (S5c, below; inferred names)                 |
 | `request_digest`                          | SHA-256 of the canonical request, 32 bytes (below)                                                                                                                              |
-| `expected_revision`                       | the target's revision: the version (an enable), the source (an update), the policy row (the toggle); 0 for a create (README:946)                                                |
+| `expected_revision`                       | the target's revision: the version (an enable), the source (an update), the policy row (the toggle), the binding (an operator binding enable); 0 for a create (README:946)     |
 | `immutable_plan`                          | the validated payload (below)                                                                                                                                                   |
 | `expires_at`                              | the request's `now` plus 24 hours (D5; OQ-API-14; Q1)                                                                                                                           |
 | `consumed_at`                             | set once, by the approve                                                                                                                                                        |
@@ -241,11 +241,31 @@ unrevoked (D21).
   (`proof_bounds` as text) and `changed`, the sorted names of the members
   that differ from the stored row at the request, for the reviewer.
 - `instance_security_policy_update`: `widening_second_approver`.
+- The operator kinds (S5c; the gated writes of `service/src/admin/operator.rs`,
+  all instance operations, requested and approved by instance
+  `security_admin`; the lead's ruling R9). The IDs of the rows the write
+  creates are generated at the request and stored, so the approve writes
+  exactly the plan (inferred, as a keyset create stores `version_id`):
+  - `operator_enroll`: `admin_id`, `credential_id`, `credential_event_id`
+    (the ID of the second domain event, `admin_credential.create`, which
+    the approve's three IDs have no room for), `public_key_der` (the DER
+    `SubjectPublicKeyInfo`, unpadded base64url, at most 4096 bytes),
+    `trust_anchor_ref` (at most 2048 bytes) and `created_at_us` (the
+    request's `now`: D28 allows no clock sample before the approve's
+    write);
+  - `operator_credential_add`: `admin_id`, `credential_id`,
+    `public_key_der`, `trust_anchor_ref`;
+  - `operator_role_binding_create`: `binding_id`, `admin_id`, `role`,
+    `tenant_id` (`null` for an instance binding);
+  - `operator_role_binding_enable`: `binding_id` and the binding's stored
+    `admin_id`, `role` and `tenant_id`, at the binding's revision as
+    `expected_revision`.
 
 No member holds a secret: the projection is public-only, provenance naming
-a JWK private member is refused (`keyset.rs:89-94`), and the source's
+a JWK private member is refused (`keyset.rs:89-94`), the source's
 `ca_bundle_ref` and `reviewer_credential_ref` are references
-(README:973-975).
+(README:973-975), and an operator plan holds a public key and a trust
+anchor reference.
 
 **The digest.**
 
@@ -603,7 +623,8 @@ identity-registry:423-427; ADR-008:100-103).
 - **Out of scope.** Provider plan commits, links, route-bundle approvals,
   security-disable and enrollment resume keep their own paths (ADR-008
   item 15; OQ-API-15, public-api:729-735). `approve_operation` refuses any
-  kind outside its five (`NotApprovable(WrongKind)`), an
+  kind outside its nine (five, plus the four operator kinds of S5c;
+  `NotApprovable(WrongKind)`), an
   `operator_restoration` challenge included.
 
 ### 7. Audit trail
@@ -1076,14 +1097,17 @@ CREATE INDEX administrative_operation_open_by_tenant
       AND expires_at IS NOT NULL;
 
 -- The read query (D22): the index predicate, then the caller's clock and
--- the five approvable kinds. Outcome stays 'pending' after expiry.
+-- the approvable kinds (nine since S5c; the code lists each path's own,
+-- the kinds whose requester it holds). Outcome stays 'pending' after expiry.
 SELECT ... FROM administrative_operation
  WHERE tenant_id = $1  -- a second statement for the instance: IS NULL
    AND consumed_at IS NULL AND revoked_at IS NULL
    AND expires_at IS NOT NULL AND expires_at > $2
    AND kind IN ('trust_keyset_version_create', 'trust_keyset_version_enable',
                 'trust_source_create', 'trust_source_update',
-                'instance_security_policy_update')
+                'instance_security_policy_update',
+                'operator_enroll', 'operator_credential_add',
+                'operator_role_binding_create', 'operator_role_binding_enable')
  ORDER BY id;
 ```
 
@@ -1121,11 +1145,15 @@ The `0005` order puts the operator rows first and the audit head last
 
 1. both actors' operator rows `FOR SHARE`, in the `0005` order: the
    identities by ID, the two credentials by ID (the approver's and the
-   requester's submitting one), the bindings by ID;
+   requester's submitting one), the bindings by ID; for an
+   `operator_role_binding_enable` (S5c) then the target binding
+   `FOR NO KEY UPDATE`, which sorts before the operation row in the `0005`
+   order (`admin_role_binding` is the fourth table);
 2. the pending operation row `FOR NO KEY UPDATE` (`administrative_operation`
    is the fifth `0005` table, README:1043-1045);
 3. the module's rows, as request step 3 (for the toggle, the policy row
-   `FOR NO KEY UPDATE`);
+   `FOR NO KEY UPDATE`; for a keyset kind or a tenant operator role
+   binding, the tenant row `FOR SHARE`, the lead's ruling of 2026-12-11);
 4. the registry write (a source compare-and-set takes the source row
    `FOR UPDATE` here);
 5. the one clock sample and the expiry check (D28), with every row the
@@ -1451,7 +1479,8 @@ OF revocation_operation_id` variant) is folded into migration `0005` itself,
     is revoked (a write into another subsystem's path).
 22. **D22.** **The open-operations index and read query**: index predicate
     `consumed_at IS NULL AND revoked_at IS NULL AND expires_at IS NOT NULL`;
-    the query adds `expires_at > now` and the five kinds; `outcome` stays
+    the query adds `expires_at > now` and the approvable kinds (five,
+    nine with the operator kinds of S5c); `outcome` stays
     `pending` after expiry and readers derive "expired". Rejected: a job
     that writes `expired` (a writer with no actor, and the `0005` set-once
     columns need none).
@@ -2454,6 +2483,38 @@ Still open after PRs 7, 9 and 10:
 - Decided (the user, 2026-11-24): `acknowledge_widening` applies to the
   toggle turned off; a toggle off without it gets `WideningNotAcknowledged`,
   like every other widening write. The library implements it; T13.3 wires it.
+
+**S5c as implemented** (`service/src/admin/operator.rs`,
+`service/src/operation/`; the operator kinds; picks marked inferred in
+the module docs). The four gated operator writes (an enrollment, a
+credential rotation, a role binding create and the re-enable of a role
+binding; the user, 2026-12-04) go pending as `operator_enroll`,
+`operator_credential_add`, `operator_role_binding_create` and
+`operator_role_binding_enable`, instance operations of instance
+`security_admin` (R9), with the plans of section 2; the narrowing writes
+stay ungated. No migration: `0005` stores `kind` as an open, bounded name
+with no kind list, no per-kind plan check and no kind in the open index
+(the read query adds each path's kinds in code), so the kinds needed no
+`0005` amendment, and the plans are checked in code
+(`service/src/operation/operator_plan.rs`, exact members and bounds) and
+fixed by the immutability guard and the digest, as every kind's. The
+request keeps the gate's order (the authorization,
+`WideningNotAcknowledged`, the policy row `FOR SHARE`, the mode table),
+then the direct write's checks (the key; the operator; a tenant binding's
+tenant `FOR SHARE`; for a pending create the scope against the role, for
+a pending enable the stored revision), then the plan's IDs, the
+operation's and its event's. The approve reruns the same checks and
+registry writers in its savepoint, with the lock order of "Lock order"
+above; a refusal is the direct write's `AdminWriteError` in
+`ApprovalError::Operator` and leaves the operation pending (D14); a
+tenant binding's disabled tenant is `TenantDisabled` (the lead's ruling,
+2026-12-11). None of the four writes narrows, so the approve repeats no
+last-`security_admin` check. The domain events are the direct write's,
+the requester's, outcome `success`; an enrollment's second event takes the
+plan's `credential_event_id`, since `ApprovalIds` stays three IDs. No
+route requests or approves them yet (S5d): the approve route's wire form
+of an applied operator object does not exist, so it fails closed and
+rolls back; cancel and reject work.
 
 **Line numbers.** Line numbers into the code and the migrations README
 refer to `f5adb74` (before PR 1), except the PR 4 row below, recomputed
