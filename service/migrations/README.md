@@ -3373,10 +3373,14 @@ update; tests reach all four through the `#[doc(hidden)]`
 `persistence::registry::test_support`, compiled only with the
 `test-support` feature. `bootstrap_instance`, `issue_recovery_challenge`
 and `restore_operator` stay public, so that alone does not keep a caller
-outside the crate from enrolling a `security_admin`; the identity disable
-and the credential revocation, which only narrow, stay public too, for
-now (the `tests/security` callers; they are also in `test_support`, and
-narrowing them is a follow-up). Rows
+outside the crate from enrolling a `security_admin`. The identity disable
+`disable_admin_identity` and the credential revocation
+`revoke_admin_credential`, which only narrow but authorize no one and
+write no audit event, are private to the registry (`pub(super)`, with the
+`expect(dead_code)` of a writer that nothing in the crate calls): the
+audited, authorized `disable_operator` and `revoke_operator_credential`
+of `crate::admin::operator` replace them, and tests reach them through
+`test_support`. Rows
 are read by their own ID. Identities and credentials have no revision
 (identity-registry OQ-IR-16). S5b adds two crate-private status
 compare-and-sets for the audited writes, `disable_enabled_admin_identity`

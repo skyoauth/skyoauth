@@ -42,9 +42,11 @@
 //! `create_egress_allowlist_entry` and `update_egress_allowlist_entry`,
 //! which only `crate::admin::egress` calls. Its other writers of those
 //! tables (the principal binding writers, the grant's binding and audience
-//! set changes, and the trust keyset writers) have no caller in the crate,
-//! so they take the form `update_admin_role_binding` had before S5b
-//! ([`REGISTRY_DEAD`]).
+//! set changes, and the trust keyset writers) and its operator writers that
+//! only narrow, `disable_admin_identity` and `revoke_admin_credential`
+//! (which the audited writes of `crate::admin::operator` replace), have no
+//! caller in the crate, so they take the form `update_admin_role_binding`
+//! had before S5b ([`REGISTRY_DEAD`]).
 //! Only the `#[doc(hidden)]` modules `trust::test_support` and
 //! `persistence::registry::test_support`, compiled with the feature, expose
 //! them to tests. The same feature gates `ids::test_support`, whose
@@ -168,7 +170,9 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// authorized writes of `crate::admin::operator` too, and so are the
 /// identity disable's and the credential revocation's status
 /// compare-and-sets, which only `crate::admin::operator` calls;
-/// `insert_admin_credential` stays `pub(super)`), the audit append and the
+/// `insert_admin_credential` stays `pub(super)`, as do the unconditional
+/// identity disable and credential revocation, which nothing in the crate
+/// calls), the audit append and the
 /// operation-row writers
 /// (`pub(crate)`: `crate::operation`, `crate::trust` and `crate::admin` call
 /// the append, the first the operation-row writers), the resource server,
@@ -179,7 +183,7 @@ const REGISTRY_UNGATED: [&str; 4] = [
 /// the principal binding, grant list-set and trust keyset writers that
 /// nothing in the crate calls (`pub(super)`, each with the update's
 /// `expect(dead_code)`).
-const REGISTRY_PRIVATE: [(&str, &str); 42] = [
+const REGISTRY_PRIVATE: [(&str, &str); 44] = [
     ("operator", "create_admin_identity"),
     ("operator", "create_admin_credential"),
     ("operator", "insert_admin_credential"),
@@ -187,6 +191,8 @@ const REGISTRY_PRIVATE: [(&str, &str); 42] = [
     ("operator", "update_admin_role_binding"),
     ("operator", "disable_enabled_admin_identity"),
     ("operator", "revoke_unrevoked_admin_credential"),
+    ("operator", "disable_admin_identity"),
+    ("operator", "revoke_admin_credential"),
     ("events", "append_audit_event"),
     ("operation", "insert_administrative_operation"),
     ("operation", "consume_administrative_operation"),
@@ -229,8 +235,10 @@ const REGISTRY_PRIVATE: [(&str, &str); 42] = [
 /// file under `src`. The resource server, assignment, checker, action,
 /// tenant, principal, service identity and grant create, update and delete
 /// writers are not here: `crate::admin` calls them; nor, since S5b, is
-/// `update_admin_role_binding`, which `crate::admin::operator` calls.
-const REGISTRY_DEAD: [(&str, &str); 8] = [
+/// `update_admin_role_binding`, which `crate::admin::operator` calls. The
+/// unconditional `disable_admin_identity` and `revoke_admin_credential` are
+/// here: `crate::admin::operator` calls the status compare-and-sets instead.
+const REGISTRY_DEAD: [(&str, &str); 10] = [
     ("persistence/registry/grant.rs", "create_principal_binding"),
     ("persistence/registry/grant.rs", "update_principal_binding"),
     ("persistence/registry/grant.rs", "add_service_grant_binding"),
@@ -248,6 +256,11 @@ const REGISTRY_DEAD: [(&str, &str); 8] = [
     ),
     ("persistence/registry/trust.rs", "create_trust_keyset"),
     ("persistence/registry/trust.rs", "update_trust_keyset"),
+    ("persistence/registry/operator.rs", "disable_admin_identity"),
+    (
+        "persistence/registry/operator.rs",
+        "revoke_admin_credential",
+    ),
 ];
 
 /// The crate-private steps of the trust write path that apply a write
@@ -456,15 +469,16 @@ const REGISTRY_PUBLIC: [&str; 88] = [
 ];
 
 /// The registry writers that deliberately stay public (the proposal's
-/// "Still open after PRs 7, 9 and 10"): bootstrap, a separate decision, the
-/// two operator writers that only narrow, and the two replay-record writers,
-/// which can refuse a replay and never widen access. A change that made one
-/// of them crate-private would be a decision this test does not take; the
-/// control probe fails on it.
-const REGISTRY_KEPT_PUBLIC: [&str; 5] = [
+/// "Still open after PRs 7, 9 and 10"): bootstrap, a separate decision, and
+/// the two replay-record writers, which can refuse a replay and never widen
+/// access. A change that made one of them crate-private would be a decision
+/// this test does not take; the control probe fails on it. The two operator
+/// writers that only narrow, `disable_admin_identity` and
+/// `revoke_admin_credential`, stayed public here until the audited writes of
+/// `crate::admin::operator` replaced them; they are in [`REGISTRY_PRIVATE`]
+/// and [`REGISTRY_DEAD`] now.
+const REGISTRY_KEPT_PUBLIC: [&str; 3] = [
     "bootstrap_instance",
-    "disable_admin_identity",
-    "revoke_admin_credential",
     "consume_assertion",
     "consume_assertion_set",
 ];
@@ -900,6 +914,8 @@ persistence/registry/tenant.rs | pub(crate) async fn create_tenant<'e>( | create
 persistence/registry/tenant.rs | pub(crate) async fn create_principal<'e>( | create_principal | 1
 persistence/registry/trust.rs | pub(super) async fn create_trust_keyset<'e>( | create_trust_keyset | 1
 persistence/registry/trust.rs | pub(super) async fn update_trust_keyset<'e>( | update_trust_keyset | 1
+persistence/registry/operator.rs | pub(super) async fn disable_admin_identity<'e>( | disable_admin_identity | 1
+persistence/registry/operator.rs | pub(super) async fn revoke_admin_credential<'e>( | revoke_admin_credential | 1
 persistence/registry/test_support.rs | pub async fn create_resource_server<'e>( | create_resource_server | 2
 persistence/registry/test_support.rs | pub async fn update_resource_server<'e>( | update_resource_server | 2
 persistence/registry/test_support.rs | pub async fn create_audience_tenant_assignment<'e>( | create_audience_tenant_assignment | 2
@@ -921,6 +937,8 @@ persistence/registry/test_support.rs | pub async fn create_tenant<'e>( | create_
 persistence/registry/test_support.rs | pub async fn create_principal<'e>( | create_principal | 2
 persistence/registry/test_support.rs | pub async fn create_trust_keyset<'e>( | create_trust_keyset | 2
 persistence/registry/test_support.rs | pub async fn update_trust_keyset<'e>( | update_trust_keyset | 2
+persistence/registry/test_support.rs | pub async fn disable_admin_identity<'e>( | disable_admin_identity | 2
+persistence/registry/test_support.rs | pub async fn revoke_admin_credential<'e>( | revoke_admin_credential | 2
 trust/keyset.rs |         impl Drop for Db { | create_tenant | 1
 trust/keyset.rs |         impl Drop for Db { | create_trust_keyset | 1
 operation/approval.rs | async fn apply_create( | apply_create | 1

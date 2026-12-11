@@ -416,11 +416,11 @@ async fn seeded_with(bootstrap: bool) -> (TestDb, PgPool) {
         operator(&pool, admin, key, &[(role, tenant)], true).await;
     }
     operator(&pool, "adm_revoked", "key_revoked", &both, true).await;
-    registry::revoke_admin_credential(&pool, "crd_adm_revoked", at(1))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_revoked", at(1))
         .await
         .unwrap();
     operator(&pool, "adm_disabled", "key_disabled", &both, true).await;
-    registry::disable_admin_identity(&pool, "adm_disabled")
+    registry::test_support::disable_admin_identity(&pool, "adm_disabled")
         .await
         .unwrap();
     operator(&pool, "adm_bind_off", "key_bind_off", &both, false).await;
@@ -1885,9 +1885,10 @@ async fn a_write_holds_its_locks_until_the_transaction_ends() {
             .execute(&mut *revoke)
             .await
             .unwrap();
-        let err = registry::revoke_admin_credential(&mut *revoke, "crd_adm_trust_a", at(9))
-            .await
-            .unwrap_err();
+        let err =
+            registry::test_support::revoke_admin_credential(&mut *revoke, "crd_adm_trust_a", at(9))
+                .await
+                .unwrap_err();
         assert!(format!("{err:?}").contains("55P03"), "{write:?}: {err:?}");
         revoke.rollback().await.unwrap();
         let mut tenant = pool.begin().await.unwrap();
