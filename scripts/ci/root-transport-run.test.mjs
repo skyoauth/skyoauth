@@ -346,9 +346,10 @@ const stringLiterals = (src) => lex(src).literals;
 
 // Whether a `cfg(...)` predicate holds in the root step's build: Linux on
 // x86_64 (unix), `--all-features`, a test build. Any other predicate
-// throws, to be classified here by hand. `cfg_attr(P, Q)`, no predicate of
-// Rust's, is the cfg a cfg_attr applies (attribute): where P does not hold
-// the attribute is discarded and Q is not read; where it does, Q.
+// throws, to be classified here by hand; the literals `true` and `false`
+// hold and do not. `cfg_attr(P, Q)`, no predicate of Rust's, is the cfg a
+// cfg_attr applies (attribute): where P does not hold the attribute is
+// discarded and Q is not read; where it does, Q.
 function cfgOn(expr) {
   const tokens = expr.match(/\w+|"[^"]*"|[(),=]/g) ?? [];
   let k = 0;
@@ -393,8 +394,8 @@ function cfgOn(expr) {
       if (name === 'feature') return true;
       throw new Error(`cfg(${expr}): ${name} = ${JSON.stringify(value)} is not classified: add it to cfgOn`);
     }
-    if (name === 'unix' || name === 'test') return true;
-    if (name === 'windows') return false;
+    if (name === 'unix' || name === 'test' || name === 'true') return true;
+    if (name === 'windows' || name === 'false') return false;
     throw new Error(`cfg(${expr}): ${name} is not classified: add it to cfgOn`);
   };
   const value = parse();
@@ -438,10 +439,11 @@ const macroCalls = cached((file) => {
 // `generator`, one that makes tests it cannot count: any other attribute
 // with a path segment that says test (`test_case`, `test_log::test`,
 // `async_std::test`, `wasm_bindgen_test`), the attribute macros of rstest
-// and the like, or a `cfg_attr` that applies one of these. A `cfg_attr`'s
-// `predicate` and the paths of the attributes it `applied` are its
-// top-level arguments, split at the commas outside nested lists and string
-// literals (`allow(dead_code, clippy::x)` is one attribute, `allow`).
+// and the like, or a `cfg_attr` that applies one of these (through a
+// nested `cfg_attr` too). A `cfg_attr`'s `predicate` and the paths of the
+// attributes it `applied` are its top-level arguments, split at the commas
+// outside nested lists and string literals (`allow(dead_code, clippy::x)`
+// is one attribute, `allow`).
 // `cfg` is a `cfg`'s predicate, or that of the `cfg`s a `cfg_attr` applies:
 // `cfg_attr(P, cfg(Q))` is `cfg_attr(P, all(Q))`, which cfgOn reads as Q
 // where P holds and as no cfg where it does not.
@@ -481,8 +483,9 @@ function attribute(text, inner, line) {
     const [first = null, ...rest] = topLevel(args.slice(1, -1));
     predicate = first;
     applied = rest.map(pathOf);
-    if (applied.some((p) => COUNTED_TESTS.includes(p) || generating(p))) generator = true;
-    const cfgs = rest.map((r) => attribute(r, inner, line).cfg).filter((c) => c !== null);
+    const parts = rest.map((r) => attribute(r, inner, line));
+    if (parts.some((a) => a.test || a.generator)) generator = true;
+    const cfgs = parts.map((a) => a.cfg).filter((c) => c !== null);
     if (cfgs.length) cfg = `cfg_attr(${predicate}, all(${cfgs.join(', ')}))`;
   }
   return {
@@ -526,9 +529,10 @@ const fileAttributes = cached((file) => {
 // string or a key's value (`feature = "test-support"`). Code under it is
 // test code; under `cfg(not(test))` it is not. The guard of a
 // `cfg_attr(P, Q)` (cfgOn) is read as negated: it is `any(not(P), Q)`; a
-// guard false on every build (constants only: `any()` is false, `all()`
-// true) discards the attribute, and nothing in it is read. A guard with a
-// name in it may hold, whatever names (`all(unix, windows)` too).
+// guard false on every build (constants only: `any()` and `false` are
+// false, `all()` and `true` true) discards the attribute, and nothing in
+// it is read. A guard with a name in it may hold, whatever names
+// (`all(unix, windows)` too).
 function cfgNamesTest(expr) {
   const tokens = expr.match(/\w+|"(?:[^"\\]|\\.)*"|[(),=]/g) ?? [];
   let k = 0;
@@ -555,6 +559,7 @@ function cfgNamesTest(expr) {
     }
     if (tokens[k] === '=') k += 2;
     else if (name === 'test' && !negated) found = true;
+    else if (name === 'true' || name === 'false') return name === 'true';
     return null;
   };
   while (k < tokens.length) {
@@ -894,7 +899,8 @@ const functionAt = (file, line) => functions(file).filter((f) => f.start <= line
 // `src/bin/*` binaries, `tests/*.rs` and `tests/*/main.rs` unless
 // `autotests = false`, and each `[[test]]`. A manifest table or a
 // directory of targets this does not read (`[lib]`, `[[bin]]`, examples,
-// benches) throws, to be added here.
+// benches; a dependency's own table, `[target.*]` too) throws, to be added
+// here.
 // A manifest's text with each table header alone on its line (a trailing
 // `# comment` dropped), so that the line-anchored reads below see every
 // table. A line that starts with `[` and is no table header throws.
@@ -916,7 +922,7 @@ function workspaceTargets() {
     const toml = manifest(join(dir, 'Cargo.toml'));
     const pkg = /^\[package\]\nname = "([^"]+)"$/m.exec(toml)[1];
     for (const table of toml.match(/^\[\[?[^\]]+\]\]?$/gm)) {
-      if (!['[package]', '[dependencies]', '[dev-dependencies]', '[build-dependencies]', '[features]', '[lints]', '[[test]]', '[[bin]]'].includes(table) && !/^\[(target\.|lints\.|package\.metadata)/.test(table)) throw new Error(`${dir}/Cargo.toml: ${table}: a table the target discovery does not read`);
+      if (!['[package]', '[dependencies]', '[dev-dependencies]', '[build-dependencies]', '[features]', '[lints]', '[[test]]', '[[bin]]'].includes(table) && !/^\[(?:target\.(?:'[^']*'|"[^"]*"|[^.'"]+)\.(?:dev-|build-)?dependencies\]$|lints\.|package\.metadata)/.test(table)) throw new Error(`${dir}/Cargo.toml: ${table}: a table the target discovery does not read`);
     }
     for (const d of ['examples', 'benches']) if (exists(join(dir, d))) throw new Error(`${dir}/${d}: targets the discovery does not read`);
     const at = (f) => exists(join(dir, f));
@@ -2404,6 +2410,12 @@ describe('the workspace\'s Rust sources', () => {
       ['any()', false],
       ['all()', true],
       ['not(unix)', false],
+      // The literals Rust accepts as predicates, as `all()` and `any()`.
+      ['true', true],
+      ['false', false],
+      ['not(false)', true],
+      ['any(false, unix)', true],
+      ['all(true, windows)', false],
     ]) {
       assert.equal(cfgOn(expr), on, expr);
     }
@@ -2690,17 +2702,21 @@ describe('the workspace\'s Rust sources', () => {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(minProblems(), [], text));
     }
     // Still test code, or a test applied: `test` under two `not`s, in an
-    // `all`; a cfg_attr that applies a test after a nested list.
+    // `all`; a cfg_attr that applies a test after a nested list, or through
+    // a nested cfg_attr.
     for (const [text, re] of [
       ['#[cfg(not(not(test)))]\nfn helper() {}\n', /#\[cfg\(not\(not\(test\)\)\)\] in a file no test target/],
       ['#[cfg(all(unix, test))]\nmod tests {}\n', /#\[cfg\(all\(unix, test\)\)\] in a file no test target/],
       ['#[cfg_attr(unix, allow(dead_code), test)]\nfn never_runs() {}\n', /#\[cfg_attr\(unix, allow\(dead_code\), test\)\] in a file no test target/],
+      ['#[cfg_attr(unix, cfg_attr(unix, test))]\nfn never_runs() {}\n', /#\[cfg_attr\(unix, cfg_attr\(unix, test\)\)\] in a file no test target/],
     ]) {
       withSources({ [bin]: `${read(bin)}\n${text}` }, () => assert.match(notInATargetProblems().join('\n'), re, text));
     }
     withSources({ [socket]: `${read(socket)}\n#[cfg(test)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the five selections \(no function\)/));
     withSources({ [socket]: `${read(socket)}\n#[cfg(all(unix, test))]\nmod more {\n    fn as_root() -> bool {\n        ${branch}\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the five selections \(fn as_root\)/));
-    withSources({ [lp]: `${read(lp)}\n#[cfg_attr(unix, allow(dead_code), test)]\nfn c() {}\n` }, () => assert.throws(() => minProblems(), /applies a test attribute under a condition/));
+    for (const attr of ['#[cfg_attr(unix, allow(dead_code), test)]', '#[cfg_attr(unix, cfg_attr(unix, test))]']) {
+      withSources({ [lp]: `${read(lp)}\n${attr}\nfn c() {}\n` }, () => assert.throws(() => minProblems(), /applies a test attribute under a condition/, attr));
+    }
   });
 
   // Vicaya's #217 item 2: a cfg holds for the module or item it is on. An
@@ -2889,6 +2905,13 @@ describe('the workspace\'s Rust sources', () => {
     }
     // A dependency's own table is no table the target discovery reads.
     withSources({ [op]: `${read(op)}\n[dev-dependencies.skyoauth-service]\npath = "../service"\n` }, () => assert.throws(() => librariesOf('operator'), /\[dev-dependencies\.skyoauth-service\]: a table the target discovery does not read/));
+    // The same under a [target.*] table, which is read as the plain one.
+    withSources({ [op]: `${read(op)}\n[target.'cfg(unix)'.dev-dependencies.skyoauth-service]\npath = "../service"\n` }, () => assert.throws(() => librariesOf('operator'), /\[target\.'cfg\(unix\)'\.dev-dependencies\.skyoauth-service\]: a table the target discovery does not read/));
+    for (const table of ['dev-dependencies', 'dependencies']) {
+      withSources({ [op]: `${read(op)}\n[target.'cfg(unix)'.${table}]\nskyoauth-service = { path = "../service" }\n` }, () => assert.deepEqual(ids(), ['skyoauth-operator', 'skyoauth-service'], table));
+    }
+    // A dependency named `dependencies` has its own table too.
+    withSources({ [op]: `${read(op)}\n[target.'cfg(unix)'.dev-dependencies.dependencies]\npath = "../service"\n` }, () => assert.throws(() => librariesOf('operator'), /dev-dependencies\.dependencies\]: a table the target discovery does not read/));
   });
 
   // Review of #241, F1: a macro whose body calls a test macro (a wrapper,
@@ -2983,7 +3006,7 @@ describe('the workspace\'s Rust sources', () => {
     }
     // The same with the other `Guard` in a module file of its own.
     withSources({ [lp]: `${read(lp)}\nmod extra;\nstruct Guard;\n${drop}`, 'operator/tests/local_path/extra.rs': `struct Guard;\n${armedIn()}` }, () => assert.deepEqual(rootOnlyProblems(), []));
-    for (const text of [armed(''), siblings, `struct Guard;\n${drop}struct Other;\nimpl Other {\n    pub fn armed() -> Self {\n        Self\n    }\n}\n`, `struct Guard;\nstruct SelfCheck;\nimpl Guard {\n    pub fn check(_: SelfCheck) {}\n}\n${drop}`]) {
+    for (const text of [armed(''), siblings, `struct Guard;\n${drop}struct Other;\nimpl Other {\n    pub fn armed() -> Self {\n        Self\n    }\n}\n`, `struct Guard;\nstruct SelfCheck;\nimpl Guard {\n    pub fn check(_: SelfCheck) {}\n}\n${drop}`, `struct Guard;\nimpl Guard {\n    pub fn armed() -> Self {\n        Self\n    }\n    fn as_root(&self) -> bool {\n        ${branch}\n    }\n}\n`]) {
       withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.deepEqual(rootOnlyProblems(), [], text));
     }
   });
@@ -3049,11 +3072,40 @@ describe('the workspace\'s Rust sources', () => {
       ['cfg_attr(not(any()), cfg(test))', true],
       ['cfg_attr(any(unix, any()), cfg(test))', true],
       ['cfg_attr(not(any(unix)), cfg(test))', true],
+      ['cfg_attr(false, cfg(test))', false],
+      ['cfg_attr(not(true), cfg(test))', false],
+      ['cfg_attr(all(unix, false), cfg(test))', false],
+      ['cfg_attr(true, cfg(test))', true],
+      ['cfg_attr(not(false), cfg(test))', true],
+      ['cfg_attr(any(false, unix), cfg(test))', true],
     ]) {
       assert.equal(cfgNamesTest(attribute(text, false, 0).cfg), want, text);
     }
     const root = 'operator/tests/operator.rs';
     withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg_attr(unix, cfg(windows))]\nmod local_path;') }, () => assert.equal(count(), 0));
+    // A module file's own inner cfg_attr, and an inline module's on the
+    // module files under it.
+    withSources({ [lp]: `#![cfg_attr(unix, cfg(windows))]\n${read(lp)}` }, () => assert.equal(count(), 0));
+    withSources({ [lp]: `#![cfg_attr(windows, cfg(windows))]\n${read(lp)}` }, () => assert.equal(count(), base));
+    const total = () => sourceTests('skyoauth-operator::operator', '').length;
+    const all = total();
+    for (const [inner, want] of [['    #![cfg_attr(unix, cfg(windows))]\n', all], ['', all + 1]]) {
+      withSources({ [root]: `${read(root)}\nmod extra {\n${inner}    mod sub;\n}\n`, 'operator/tests/extra/sub.rs': '#[test]\nfn w() {}\n' }, () => assert.equal(total(), want, inner));
+    }
+    // vicaya on 587fac0: the literals `true` and `false` are predicates, in
+    // a cfg and as a cfg_attr's guard (a `false` guard discards it, and what
+    // it would apply is not read).
+    for (const [text, want] of [
+      ['#[cfg(false)]\n#[test]\nfn w() {}\n', base],
+      ['#[cfg(true)]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg(not(false))]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg(any(false, unix))]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg_attr(false, cfg(target_env = "msvc"))]\n#[test]\nfn w() {}\n', base + 1],
+      ['#[cfg_attr(true, cfg(windows))]\n#[test]\nfn w() {}\n', base],
+    ]) {
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.equal(count(), want, text));
+    }
+    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(false)]\nmod local_path;') }, () => assert.equal(count(), 0));
     const helper = (attr) => `${attr}\nfn helper() -> bool {\n    rustix::process::geteuid().as_raw() == 0\n}\n`;
     withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(unix, cfg(windows))]')}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the five selections \(fn helper\)/));
     withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(windows, cfg(windows))]')}` }, () => assert.deepEqual(rootOnlyProblems(), []));
