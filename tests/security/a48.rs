@@ -4504,3 +4504,458 @@ async fn a48_pos_an_operator_operation_approved_a_microsecond_before_its_expiry_
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
+
+// --- trust source writes at the wire (S4-2, open task (j)) ---
+//
+// The trust source writes on the admin router (`POST` and `PATCH` of
+// `/admin/v1/tenants/{tenant}/trust-sources`, `admin_http::sources`), a
+// tenant kind beside the keyset version create probed above, on
+// [`operator_fixture`]'s database (the gate on) through the same router
+// and fake acceptor ([`ow_fixture`], [`ow_send`]). A source is created as
+// an outsider can create it: the create of `adm_trust` ([`TRUST`]) is
+// pending (every create is widening) and [`OW_APPROVER`] approves it on
+// `ten_a`'s path ([`sw_source`]). What these tests add to the service tests
+// (`service/tests/admin_http_sources.rs`, the `short_disable` tests, and
+// `service/tests/source_approval.rs`), which pin the semantics, is the
+// outsider's view: every error answer compared with the wire error
+// catalogue, the whole ledger unchanged by every refusal, the operation
+// lists, and the short disable's 409 compared byte for byte with the
+// full replace's and with a stale approve's. No route reads a source, so a
+// source's state is observed only through the answers of the writes and
+// the operation reads.
+
+/// `ten_a`'s trust sources, or its source `source`.
+fn sw_uri(source: Option<&str>) -> String {
+    match source {
+        None => "/admin/v1/tenants/ten_a/trust-sources".to_owned(),
+        Some(source) => format!("/admin/v1/tenants/ten_a/trust-sources/{source}"),
+    }
+}
+
+/// The create body of an `uploaded_jwks` source of `ten_a` on the keyset
+/// `ks_a` ([`ow_tenant_operations`] creates it) with `status`,
+/// acknowledged: no destination, so no egress entry is needed.
+fn sw_create_body(status: &str) -> String {
+    json!({
+        "name": "sw-source",
+        "kind": "uploaded_jwks",
+        "exact_issuer": "https://issuer.example",
+        "discovery_url": null,
+        "jwks_keyset_id": "ks_a",
+        "token_review_endpoint": null,
+        "ca_bundle_ref": null,
+        "ca_fingerprint": null,
+        "reviewer_credential_ref": null,
+        "review_timeout_ms": null,
+        "audiences": ["https://identity.example.com"],
+        "algorithms": ["ES256"],
+        "proof_bounds": {"max_ttl_s": 600},
+        "assertion_profile": "reusable_jwt",
+        "stale_revocation_acknowledged": null,
+        "replay_mode": "reusable",
+        "status": status,
+        "acknowledge_widening": true,
+    })
+    .to_string()
+}
+
+/// The short disable (public-api API-157's exception) at
+/// `expected_revision`.
+fn sw_short(expected_revision: i64) -> String {
+    json!({"status": "disabled", "expected_revision": expected_revision}).to_string()
+}
+
+/// The full replace that echoes the fifteen mutable members of `object` (a
+/// source as a write answers it) with `changes` applied, at
+/// `expected_revision`, with `acknowledge_widening` when `acknowledge`.
+fn sw_replace(
+    object: &Value,
+    changes: &[(&str, Value)],
+    expected_revision: i64,
+    acknowledge: bool,
+) -> String {
+    let mut body = json!({"expected_revision": expected_revision});
+    for member in [
+        "name",
+        "exact_issuer",
+        "discovery_url",
+        "token_review_endpoint",
+        "ca_bundle_ref",
+        "ca_fingerprint",
+        "reviewer_credential_ref",
+        "review_timeout_ms",
+        "audiences",
+        "algorithms",
+        "proof_bounds",
+        "assertion_profile",
+        "stale_revocation_acknowledged",
+        "replay_mode",
+        "status",
+    ] {
+        body[member] = object[member].clone();
+    }
+    for (member, value) in changes {
+        body[*member] = value.clone();
+    }
+    if acknowledge {
+        body["acknowledge_widening"] = json!(true);
+    }
+    body.to_string()
+}
+
+/// The `PATCH` of `body` on `ten_a`'s source `source` by [`TRUST`].
+async fn sw_patch(router: &axum::Router, source: &str, body: &str) -> super::wire_fixture::Answer {
+    ow_send(
+        router,
+        TRUST,
+        axum::http::Method::PATCH,
+        &sw_uri(Some(source)),
+        body,
+    )
+    .await
+}
+
+/// `object` with `status` and `revision` set: the source a write answers.
+fn sw_object(object: &Value, status: &str, revision: i64) -> Value {
+    let mut object = object.clone();
+    object["status"] = json!(status);
+    object["revision"] = json!(revision);
+    object
+}
+
+/// The open operations of `ten_a` as [`OW_APPROVER`] lists them (its
+/// tenant path, `GET .../operations`): `(kind, id)`, by ID.
+async fn sw_open(router: &axum::Router) -> Vec<(String, String)> {
+    let answer = ow_get(router, OW_APPROVER, "/admin/v1/tenants/ten_a/operations").await;
+    assert_eq!(
+        answer.status,
+        axum::http::StatusCode::OK,
+        "{:?}",
+        answer.body
+    );
+    let page = answer.json();
+    assert_eq!(page["next"], Value::Null);
+    page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|operation| {
+            assert_eq!(operation["outcome"], "pending");
+            (
+                operation["kind"].as_str().unwrap().to_owned(),
+                ow_id(operation).to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The last audit event, but its ID.
+async fn sw_last_event(pool: &PgPool) -> Event {
+    let mut last = events(pool).await.pop().unwrap();
+    last.0 = String::new();
+    last
+}
+
+/// The `trust_source.update` event of `adm_trust` on `source` from
+/// `revision` to the next, outcome `success`, at the router's clock, but
+/// its ID.
+fn sw_updated(source: &str, revision: i64) -> Event {
+    event(
+        "",
+        "adm_trust",
+        "trust_source.update",
+        source,
+        Some(revision),
+        Some(revision + 1),
+        "success",
+        OW_HOUR,
+    )
+}
+
+/// A source of `ten_a` with `status`, as an outsider creates it under the
+/// gate: the create by [`TRUST`] is 202 with a pending
+/// `trust_source_create` (every create is widening), listed among `ten_a`'s
+/// open operations; until it is approved, the source its plan names is not
+/// an object: its short disable is the 404 of a source that does not exist,
+/// byte for byte, and writes nothing. [`OW_APPROVER`] then approves it on
+/// `ten_a`'s path (200 `applied`), whose object, revision 1, is returned.
+async fn sw_source(router: &axum::Router, pool: &PgPool, status: &str) -> Value {
+    use axum::http::{Method, StatusCode};
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let answer = ow_send(
+        router,
+        TRUST,
+        Method::POST,
+        &sw_uri(None),
+        &sw_create_body(status),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.body);
+    let json = answer.json();
+    assert_eq!(json["result"], "pending");
+    let operation = json["operation"].clone();
+    assert_eq!(operation["kind"], "trust_source_create");
+    assert_eq!(operation["tenant_id"], "ten_a");
+    assert_eq!(operation["actor_id"], "adm_trust");
+    assert_eq!(operation["outcome"], "pending");
+    let id = ow_id(&operation).to_owned();
+    assert!(
+        sw_open(router)
+            .await
+            .contains(&("trust_source_create".to_owned(), id.clone())),
+        "{id} is not listed"
+    );
+    let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
+    let planned = plan["id"].as_str().unwrap().to_owned();
+
+    let before = whole(pool).await;
+    let missing = sw_patch(router, "tsrc_sw_missing", &sw_short(1)).await;
+    assert_wire_error(&missing, &wire_error("not_found"), "an unknown source");
+    let answer = sw_patch(router, &planned, &sw_short(1)).await;
+    assert_eq!(answer, missing, "the pending create's source is an object");
+    assert_unchanged("the pending create's source", &before, &whole(pool).await);
+
+    let answer = ow_act(router, &operation, OwBy::Approver, "approve").await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let json = answer.json();
+    assert_eq!(json["result"], "applied");
+    assert_eq!(json["operation_id"], id.as_str());
+    let object = json["object"].clone();
+    assert_eq!(object["id"], planned.as_str());
+    assert_eq!(object["tenant_id"], "ten_a");
+    assert_eq!(object["status"], status);
+    assert_eq!(object["revision"], 1);
+    object
+}
+
+/// The short disable of a source already disabled, at the wire, under the
+/// gate: a source created disabled (revision 1, [`sw_source`]) takes the
+/// short disable at its revision n, 200 `{"result":"applied","object":...}`
+/// with the object as created but for the revision, n + 1, never 202, with
+/// one `trust_source.update` event of `adm_trust` from n to n + 1, outcome
+/// `success` (a disable-only update: `submit_disable_source`, the class
+/// `DisableOnly` of `classify_source_update`, `Mode::Apply(OUTCOME_SUCCESS)`
+/// in `submit_update_steps`), and no operation (`ten_a`'s open list stays
+/// empty); again at n + 1, the same with n + 2. A short disable at any
+/// other revision, the previous one or one ahead, is 409 `stale_revision`
+/// (`lock_source`'s `RegistryError::StaleRevision`, mapped by
+/// `admin_http::error::from_source_write`), the catalogue's bytes, byte
+/// for byte the answer of the full-replace disable at the same revision,
+/// writing nothing (the whole ledger). The full-replace disable that
+/// echoes the disabled source at its revision, without the
+/// acknowledgement, is treated as the short disable: the same answer but
+/// the revision, the same event.
+#[tokio::test]
+async fn a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_the_revision() {
+    use axum::http::StatusCode;
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let (db, pool, router) = ow_fixture().await;
+    ow_tenant_operations(&router, &pool, &[]).await;
+    let object = sw_source(&router, &pool, "disabled").await;
+    let source = object["id"].as_str().unwrap().to_owned();
+    assert_eq!(sw_open(&router).await, []);
+
+    // Twice at the stored revision: applied at once, the revision one more.
+    let mut applied = Vec::new();
+    for revision in [1, 2] {
+        let count = events(&pool).await.len();
+        let answer = sw_patch(&router, &source, &sw_short(revision)).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "{revision}: {:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.json(),
+            json!({"result": "applied", "object": sw_object(&object, "disabled", revision + 1)}),
+            "{revision}"
+        );
+        assert_eq!(events(&pool).await.len(), count + 1, "{revision}");
+        assert_eq!(sw_last_event(&pool).await, sw_updated(&source, revision));
+        assert_eq!(sw_open(&router).await, [], "{revision}");
+        applied.push(answer);
+    }
+
+    // Stored at 3: the previous revision and one ahead are stale, as the
+    // full-replace disable at the same revision, and write nothing.
+    let stale = wire_error("stale_revision");
+    let before = whole(&pool).await;
+    for revision in [2, 4] {
+        let what = format!("the short disable at {revision}");
+        let answer = sw_patch(&router, &source, &sw_short(revision)).await;
+        assert_wire_error(&answer, &stale, &what);
+        let replace = sw_replace(&object, &[], revision, false);
+        let as_replace = sw_patch(&router, &source, &replace).await;
+        assert_eq!(answer, as_replace, "{what}: not the full replace's answer");
+    }
+    assert_unchanged("the stale disables", &before, &whole(&pool).await);
+    assert_eq!(sw_open(&router).await, []);
+
+    // The full-replace disable of the disabled source at 3: the short
+    // disable's answer but the revision, and the same event.
+    let answer = sw_patch(&router, &source, &sw_replace(&object, &[], 3, false)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(answer.headers, applied[1].headers);
+    assert_eq!(
+        answer.json(),
+        json!({"result": "applied", "object": sw_object(&object, "disabled", 4)})
+    );
+    assert_eq!(sw_last_event(&pool).await, sw_updated(&source, 3));
+    assert_eq!(sw_open(&router).await, []);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A short disable leaves a pending source update stale, at the wire: with
+/// the gate on, two widening full updates (a rename, acknowledged) of an
+/// enabled source at revision 1 are each 202 with a pending
+/// `trust_source_update` at expected revision 1. The short disable at 1
+/// then applies at once (200, never gated: disable-only), the source
+/// disabled at revision 2 under its old name, and writes no operation:
+/// `ten_a`'s open list is the two updates and two keyset version creates
+/// ([`ow_tenant_operations`]), still pending. Each update's approve, by
+/// [`OW_APPROVER`] and by another instance `security_admin` ([`SEC_2`]),
+/// is then 409 `stale_revision`: `apply_source_update` locks the source at
+/// the operation's expected revision (`lock_source`), and
+/// `admin_http::error::from_approval` maps `Source(Registry(StaleRevision))`
+/// through `from_applied_registry` to `stale_revision`, not to the
+/// `not_approvable` of the operator kinds (tasks, S4 write router open task
+/// (g), open): this assertion is the tripwire for that item, to be changed
+/// with it if the two answers are ever made one. It is the catalogue's
+/// bytes, byte for byte the stale short
+/// disable's answer, writes nothing (the whole ledger), and leaves the
+/// operation pending. The requester's cancel and another
+/// `security_admin`'s reject still answer 200, each the keyset version
+/// create's answer to the same revocation but for the operation's ID; the
+/// open list is then empty. The source is as the short disable left it:
+/// a short disable at revision 2 applies with its old name, revision 3.
+#[tokio::test]
+async fn a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revocable() {
+    use axum::http::StatusCode;
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let (db, pool, router) = ow_fixture().await;
+    let tenants = ow_tenant_operations(
+        &router,
+        &pool,
+        &[
+            ("op_sw_tk_c", "tkv_sw_c", P256_G),
+            ("op_sw_tk_r", "tkv_sw_r", P256_2G),
+        ],
+    )
+    .await;
+    let object = sw_source(&router, &pool, "enabled").await;
+    let source = object["id"].as_str().unwrap().to_owned();
+
+    // Two widening updates, each pending at revision 1.
+    let mut updates = Vec::new();
+    for name in ["sw-renamed-1", "sw-renamed-2"] {
+        let rename = sw_replace(&object, &[("name", json!(name))], 1, true);
+        let answer = sw_patch(&router, &source, &rename).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::ACCEPTED,
+            "{name}: {:?}",
+            answer.body
+        );
+        let json = answer.json();
+        assert_eq!(json["result"], "pending", "{name}");
+        let operation = json["operation"].clone();
+        assert_eq!(operation["kind"], "trust_source_update", "{name}");
+        assert_eq!(operation["tenant_id"], "ten_a", "{name}");
+        assert_eq!(operation["actor_id"], "adm_trust", "{name}");
+        assert_eq!(operation["expected_revision"], 1, "{name}");
+        updates.push(operation);
+    }
+
+    // The short disable at 1: applied at once, no operation.
+    let answer = sw_patch(&router, &source, &sw_short(1)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(
+        answer.json(),
+        json!({"result": "applied", "object": sw_object(&object, "disabled", 2)})
+    );
+    assert_eq!(sw_last_event(&pool).await, sw_updated(&source, 1));
+    let mut open: Vec<(String, String)> = updates
+        .iter()
+        .chain(&tenants)
+        .map(|operation| {
+            (
+                operation["kind"].as_str().unwrap().to_owned(),
+                ow_id(operation).to_owned(),
+            )
+        })
+        .collect();
+    open.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+    assert_eq!(sw_open(&router).await, open);
+
+    // Each update's approve: the stale short disable's 409, nothing
+    // written, still pending.
+    let stale = wire_error("stale_revision");
+    let before = whole(&pool).await;
+    let stale_short = sw_patch(&router, &source, &sw_short(1)).await;
+    assert_wire_error(&stale_short, &stale, "the short disable at 1");
+    for operation in &updates {
+        let id = ow_id(operation);
+        for by in [OwBy::Approver, OwBy::Other] {
+            let what = format!("{id}: approve by {by:?}");
+            let answer = ow_act(&router, operation, by, "approve").await;
+            assert_wire_error(&answer, &stale, &what);
+            assert_eq!(
+                answer, stale_short,
+                "{what}: not the stale disable's answer"
+            );
+        }
+        let read = ow_read(&router, operation).await;
+        assert_eq!(read.status, StatusCode::OK, "{id}: {:?}", read.body);
+        assert_eq!(read.json()["outcome"], "pending", "{id}");
+    }
+    assert_unchanged("the stale approvals", &before, &whole(&pool).await);
+    assert_eq!(sw_open(&router).await, open);
+
+    // Still revocable: the requester cancels one, another security_admin
+    // rejects the other, each as the keyset version create's revocation.
+    for ((update, tenant), (by, action, outcome)) in updates.iter().zip(&tenants).zip([
+        (OwBy::Requester, "cancel", "cancelled"),
+        (OwBy::Other, "reject", "rejected"),
+    ]) {
+        let as_tenant = ow_act(&router, tenant, by, action).await;
+        assert_eq!(as_tenant.status, StatusCode::OK, "{:?}", as_tenant.body);
+        assert_eq!(
+            as_tenant.json(),
+            json!({"id": ow_id(tenant), "outcome": outcome})
+        );
+        let answer = ow_act(&router, update, by, action).await;
+        ow_assert_but_id(
+            &answer,
+            &as_tenant,
+            (ow_id(tenant), ow_id(update)),
+            &format!("{}: {action}", ow_id(update)),
+        );
+        for operation in [update, tenant] {
+            let read = ow_read(&router, operation).await;
+            assert_eq!(read.json()["outcome"], outcome, "{}", ow_id(operation));
+        }
+    }
+    assert_eq!(sw_open(&router).await, []);
+
+    // Nothing of the updates applied: disabled at 2 under the old name.
+    let answer = sw_patch(&router, &source, &sw_short(2)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(
+        answer.json(),
+        json!({"result": "applied", "object": sw_object(&object, "disabled", 3)})
+    );
+    assert_eq!(object["name"], "sw-source");
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
