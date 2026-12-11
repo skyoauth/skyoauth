@@ -44,7 +44,10 @@ use crate::trust::{
         check_key_policy, check_provenance, read_version_identity, require_enabled_tenant,
         warn_flagged_keys,
     },
-    source::{apply_create_source, apply_locked_update, lock_source, proof_bounds_equal},
+    source::{
+        UpdateClass, apply_create_source, apply_locked_update, lock_source, proof_bounds_equal,
+        require_enabled_tenant as require_enabled_source_tenant, update_class,
+    },
     validate_upload,
     write::{append_flagged_use, in_savepoint, read_algorithm_policy, require_read_committed},
 };
@@ -818,7 +821,13 @@ async fn apply_enable(
 /// The names are checked against the signature algorithm policy that the
 /// approve reads first, `FOR SHARE` after the operation row
 /// ([`read_algorithm_policy`]): a name the policy now refuses is
-/// [`ApprovalError::Source`], 409 `not_approvable` (F5).
+/// [`ApprovalError::Source`], 409 `not_approvable` (F5). Then the
+/// operation's tenant row `FOR SHARE`, before the create's steps: a tenant
+/// disabled since the request is
+/// [`SourceWriteError::TenantDisabled`] (lead ruling, 2026-12-11, as for a
+/// keyset create).
+///
+/// [`SourceWriteError::TenantDisabled`]: crate::trust::SourceWriteError::TenantDisabled
 async fn apply_source_create(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &AdministrativeOperation,
@@ -830,6 +839,7 @@ async fn apply_source_create(
         return Err(ApprovalError::PlanIntegrity);
     }
     let policy = read_algorithm_policy::<ApprovalError>(transaction).await?;
+    require_enabled_source_tenant(transaction, &new.tenant_id).await?;
     let (row, event, flagged) =
         apply_create_source(transaction, requester, &new, Some(&policy)).await?;
     let flagged_use = flagged_use(&event, &flagged, TRUST_SOURCE_FLAGGED);
@@ -859,6 +869,23 @@ fn flagged_use<K>(
 /// data-integrity error, [`ApprovalError::PlanIntegrity`]); then the
 /// update's steps (D26). The class is not computed again: the revision
 /// binds the row the request classified.
+///
+/// Before the source row, after the policy row: the operation's tenant row
+/// `FOR SHARE` unless the plan is disable-only (lead ruling, 2026-12-11), a
+/// tenant disabled since the request being
+/// [`SourceWriteError::TenantDisabled`]. The request applies a
+/// disable-only update at once, so a pending plan is widening unless it was
+/// written outside the service; its class is the plan's own
+/// ([`update_class`] of its `status` and `changed`), read before the row is
+/// locked, since the tenant row comes first in the lock order. A plan that
+/// claims to be disable-only skips the tenant only to be held to it: the
+/// row is locked at the operation's revision (another revision is
+/// `StaleRevision`) and the plan's `changed` must be what its changes
+/// change on that row (`PlanIntegrity` otherwise), so a plan the approval
+/// applies without the tenant's status is disable-only against the locked
+/// row, and a stale or forged one is refused, never applied.
+///
+/// [`SourceWriteError::TenantDisabled`]: crate::trust::SourceWriteError::TenantDisabled
 async fn apply_source_update(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &AdministrativeOperation,
@@ -872,6 +899,9 @@ async fn apply_source_update(
     let changes = plan.to_changes().ok_or(ApprovalError::PlanIntegrity)?;
     // The policy row before the source row, as at the request.
     let policy = read_algorithm_policy::<ApprovalError>(transaction).await?;
+    if update_class(changes.status, &plan.changed) == UpdateClass::Widening {
+        require_enabled_source_tenant(transaction, tenant_id).await?;
+    }
     let stored = lock_source(
         transaction,
         tenant_id,
