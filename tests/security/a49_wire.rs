@@ -16,11 +16,16 @@
 //! request without a usable peer, and the six approve, cancel and reject
 //! routes for a cross-tenant operation answered as a missing one, writing
 //! nothing. The toggle names no tenant or operation, so it has no
-//! cross-tenant probe. The full write semantics (an approve that applies,
-//! the toggle's 200 and 202 and its acknowledgement, stale revisions and
-//! echoes, expiry, a second revocation, the request layer's 400s) are the
-//! service tests' (`service/tests/admin_http_writes.rs`, the unit tests of
-//! `admin_http`), which claim no scenario.
+//! cross-tenant probe. The two S4-3 keyset version routes (the create, and
+//! the enable and disable) likewise: the one 401, another tenant's path as
+//! the 403 of a tenant that does not exist, and a version of another keyset
+//! as the 404 of a missing one, writing nothing. The full write semantics
+//! (an approve that applies, the toggle's 200 and 202 and its
+//! acknowledgement, a gated keyset create or enable and its 202, stale
+//! revisions and echoes, expiry, a second revocation, the request layer's
+//! 400s) are the service tests' (`service/tests/admin_http_writes.rs`,
+//! `service/tests/admin_http_keysets.rs`, the unit tests of `admin_http`),
+//! which claim no scenario.
 //!
 //! **What they prove, and what they do not.** They drive the router with
 //! `tower::ServiceExt::oneshot` through
@@ -31,7 +36,10 @@
 //! (`operation::read_operation`, `operation::list_operations`), and of the
 //! approve, cancel and reject routes by the approval library's scope checks
 //! (`operation::prepare_approval`, `operation::cancel_operation`,
-//! `operation::reject_operation`), not the
+//! `operation::reject_operation`), and of the keyset version routes by the
+//! trust library's authorization (`trust::submit_create_version`,
+//! `trust::submit_enable_version`, `trust::disable_version`) and the
+//! router's check that a version is on the path's keyset, not the
 //! mTLS leg: no TLS handshake runs and no certificate chain is verified
 //! (slices S5 to S7; the router is served nowhere until S7 serves it; S6 is the handshake
 //! and chain library). The keys are
@@ -67,6 +75,19 @@
 //! cancel, are the one 404 `not_found`. A path segment with a NUL is 400,
 //! from the request's bytes.
 //!
+//! **The keyset version rules** (module docs of `admin_http`, "Keyset
+//! versions"): the same peer, body and credential order (a create's body
+//! is the upload's, with its own bound). Only the tenant's `trust_admin`
+//! creates, enables or disables a version, authorized by the library
+//! before any target is read, so another tenant's path and a tenant that
+//! does not exist are the one 403 `forbidden`. On the caller's own path a
+//! keyset or version missing from the tenant is 404 `not_found`, and so is
+//! a version of another keyset: the router checks the version's keyset
+//! after the library call and rolls the write back. A create and an enable
+//! are widening; the bootstrapped policy has `widening_second_approver`
+//! off, so here they apply at once (201, 200), and a disable is never
+//! gated (200).
+//!
 //! **The wire values come from the catalogue.** The status,
 //! `Content-Type`, `Cache-Control`, the absence of `Retry-After` and the
 //! body bytes of every 401, 403, 404 and 500 are read from
@@ -86,8 +107,11 @@
 //! event. Each tenant's plans carry a marker of their tenant, so a body that
 //! leaked another tenant's plan would show it. The plans are no real plan
 //! of their kind, so no approve applies here. The cross-tenant write test
-//! adds the two rows of [`CROSS`]. A write that must leave the database as
-//! it was is checked against the whole of it ([`super::ledger`]).
+//! adds the two rows of [`CROSS`], and the keyset tests the keysets and
+//! versions of [`KEYSETS`] (two keysets per tenant, one enabled version
+//! each, written with `registry::test_support`; [`seed_keysets`]). A write
+//! that must leave the database as it was is checked against the whole of
+//! it ([`super::ledger`]).
 //!
 //! - **Positive** (`a49_pos_each_reader_reads_its_own_tenants_operations`):
 //!   every reader reads, single and listed, exactly the operations the
@@ -146,6 +170,38 @@
 //!   controls: each caller cancels or rejects its own operations on its own
 //!   path (200, read back), the rows no control revoked stay `pending`, and
 //!   an approve on a row's own path reaches the row (not the 404).
+//! - **A write on another tenant's path is the 403 of a tenant that does
+//!   not exist**
+//!   (`a49_neg_a_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist`):
+//!   each tenant's `trust_admin`'s cancel, approve and reject on the other
+//!   tenant's path and on unknown-tenant forms get the 403 of the same
+//!   write on `ten_zzz`, with no trace of the other tenant, writing nothing.
+//! - **A keyset write without a usable peer is one 401**
+//!   (`a49_neg_a_keyset_write_without_a_usable_peer_is_one_401`): the
+//!   create, the disable and the enable on `ten_a`'s, `ten_b`'s and an
+//!   unknown tenant's path, naming either tenant's keyset and version or
+//!   missing ones, with no peer (a well-formed body, and `[]`) or a key that
+//!   names no credential, get the 401 of a read without a peer, byte for
+//!   byte, and write nothing. The controls: usable credentials (the other
+//!   tenant's `trust_admin`, the tenant's `auditor`, its `trust_admin` on a
+//!   missing keyset) get their 403 or 404, not the 401.
+//! - **A keyset write on another tenant's path is the 403 of a tenant that
+//!   does not exist**
+//!   (`a49_neg_a_keyset_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist`):
+//!   each tenant's `trust_admin`'s create, disable and enable on the other
+//!   tenant's path and on unknown-tenant forms, naming the other tenant's
+//!   keysets and versions, its own or missing ones, get the 403 of the same
+//!   write on `ten_zzz`, with no trace of the other tenant, and the
+//!   database is unchanged. The controls: each disables its own version
+//!   (200) and creates one in its own keyset (201), read back.
+//! - **A version on another keyset's path is the 404 of a missing one**
+//!   (`a49_neg_a_version_on_another_keysets_path_is_the_404_of_a_missing_one`):
+//!   on its own tenant's path, each `trust_admin`'s disable and enable (at
+//!   the version's revision and a stale one) of the tenant's other keyset's
+//!   version and of the other tenant's versions get the 404 of a missing
+//!   version on that path, and the database is unchanged. The controls: on
+//!   its own keyset's path, each version is disabled and enabled again
+//!   (200, read back).
 //!
 //! # Not covered here
 //!
@@ -153,14 +209,15 @@
 //!   canonicalization by the server): S6 for the handshake and the chain, S7
 //!   for the canonicalization, S5 for enrolment and credential state (the
 //!   lead's split; tasks §13 does not say).
-//! - The other writes: the router exposes no write of an object yet (none
-//!   of `admin`'s audited writes, none of `trust`'s gated ones), so no
-//!   cross-tenant probe of one goes over the wire; the typed write probe is
-//!   [`super::a49`]'s
+//! - The other writes: the router exposes no write of an object but the
+//!   keyset version writes (none of `admin`'s audited writes, no trust
+//!   source or keyset write), so no cross-tenant probe of one goes over the
+//!   wire; the typed write probe is [`super::a49`]'s
 //!   (`a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one`).
-//! - Of the S4-1 routes, everything but what an answer tells of another
-//!   tenant (see above): an approve that applies (the fixture's plans are
-//!   no real plans), the toggle's own behaviour, and the routes' other
+//! - Of the S4-1 and S4-3 routes, everything but what an answer tells of
+//!   another tenant (see above): an approve that applies (the fixture's
+//!   plans are no real plans), the toggle's own behaviour, a gated keyset
+//!   create or enable (202) and its approval, and the routes' other
 //!   refusals are the service tests'.
 //! - Export and reapply (T10.5, T14.8): not built.
 //! - The exchange rejecting names instead of generated IDs: A49's M2
@@ -168,7 +225,7 @@
 //! - Timing: the same bytes do not show the same latency; no test measures
 //!   it.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::UNIX_EPOCH};
 
 use axum::{
     Router,
@@ -180,14 +237,16 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, AdminState, INSTANCE_SECURITY_POLICY, TENANT_CANCEL, admin_router,
-        test_support::with_admin_peer,
+        ADMIN_WRITE_ROUTES, AdminState, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS,
+        TENANT_CANCEL, admin_router, test_support::with_admin_peer,
     },
+    jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::{
         PgPool,
         registry::{
             self, AdminRole, BootstrapRequest, JsonObject, NewAdminCredential, NewAdminIdentity,
-            NewAdminRoleBinding, NewTenant, Status, bootstrap_instance,
+            NewAdminRoleBinding, NewTenant, NewTrustKeyset, NewTrustKeysetVersion, Status,
+            bootstrap_instance,
         },
     },
 };
@@ -1177,10 +1236,8 @@ fn write_uri(route: &str, tenant: &str, operation: &str) -> String {
 /// ([`INSTANCE_SECURITY_POLICY`]). The router's other write routes (the
 /// keyset version routes `POST .../keysets/{keyset}/versions` and
 /// `PATCH .../versions/{version}`) name no operation, and [`write_uri`] and
-/// [`write_body`] do not know them: their authentication (the one 401
-/// without a usable peer) and their writes are the service tests' (the 401
-/// sweep of `service/tests/admin_http_writes.rs`, and
-/// `service/tests/admin_http_keysets.rs`).
+/// [`write_body`] do not know them: the keyset tests below probe them with
+/// helpers of their own ([`keyset_writes`]).
 fn operation_write_routes() -> Vec<(Method, &'static str)> {
     ADMIN_WRITE_ROUTES
         .iter()
@@ -1625,5 +1682,506 @@ async fn a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing
     fixture
         .assert_reads(AUD_B, &op_uri("ten_b", "op_b2"), "op_b2", "ten_b's auditor")
         .await;
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The keyset version routes
+
+/// One keyset the keyset tests seed, with its one version.
+struct Keyset {
+    tenant: &'static str,
+    id: &'static str,
+    version: &'static str,
+}
+
+/// The keysets the keyset version tests seed besides the fixture
+/// ([`seed_keysets`]; the other tests' views stay as they were): two in
+/// each tenant, each with one enabled version at revision 1.
+const KEYSETS: [Keyset; 4] = [
+    Keyset {
+        tenant: "ten_a",
+        id: "ks_a1",
+        version: "kv_a1",
+    },
+    Keyset {
+        tenant: "ten_a",
+        id: "ks_a2",
+        version: "kv_a2",
+    },
+    Keyset {
+        tenant: "ten_b",
+        id: "ks_b1",
+        version: "kv_b1",
+    },
+    Keyset {
+        tenant: "ten_b",
+        id: "ks_b2",
+        version: "kv_b2",
+    },
+];
+
+/// The keysets of [`KEYSETS`] in `tenant`.
+fn keysets_of(tenant: &str) -> Vec<&'static Keyset> {
+    KEYSETS
+        .iter()
+        .filter(|keyset| keyset.tenant == tenant)
+        .collect()
+}
+
+// The RFC 7517 appendix A.1 P-256 key (A) and a second P-256 key (B), as
+// `service/tests/admin_http_keysets.rs` has them.
+const A_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+const A_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
+const B_X: &str = "60KU-t7I0SkALarT8sfRB5iNa5QkWCUlbefzbW7OlQw";
+const B_Y: &str = "AB530pP2cpYhadpS5FNwg9m8w4UgWFlJJkxIxFl_MPk";
+
+/// A JWK set of the one P-256 key `x`, `y` as `kid`.
+fn jwks(kid: &str, x: &str, y: &str) -> Value {
+    json!({"keys": [{"kty": "EC", "kid": kid, "crv": "P-256", "x": x, "y": y}]})
+}
+
+/// Writes [`KEYSETS`] with `registry::test_support`'s unaudited writers:
+/// each keyset enabled, and its version enabled, of the key A as the
+/// version's ID, stored as the create stores it (the projection and
+/// fingerprint of `jwk::validate_keyset`), from the bootstrap time with no
+/// expiry.
+async fn seed_keysets(pool: &PgPool) {
+    for keyset in &KEYSETS {
+        registry::test_support::create_trust_keyset(
+            pool,
+            &NewTrustKeyset {
+                id: keyset.id.into(),
+                tenant_id: keyset.tenant.into(),
+                name: format!("keyset-{}", keyset.id),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        let keys = validate_keyset(&jwks(keyset.version, A_X, A_Y), &KNOWN_ALGORITHMS).unwrap();
+        let Value::Object(provenance) = json!({"supplied_by": "a49"}) else {
+            unreachable!()
+        };
+        registry::test_support::create_trust_keyset_version(
+            pool,
+            &NewTrustKeysetVersion {
+                id: keyset.version.into(),
+                tenant_id: keyset.tenant.into(),
+                keyset_id: keyset.id.into(),
+                public_jwks: serde_json::from_str(keys.public_json()).unwrap(),
+                fingerprint: keys.fingerprint().as_str().into(),
+                effective_at: at(0),
+                expires_at: None,
+                status: Status::Enabled,
+                provenance,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// The create route on `tenant`'s `keyset`.
+fn versions_uri(tenant: &str, keyset: &str) -> String {
+    KEYSET_VERSIONS
+        .replace("{tenant}", tenant)
+        .replace("{keyset}", keyset)
+}
+
+/// The enable and disable route of `tenant`'s `keyset`'s `version`.
+fn version_uri(tenant: &str, keyset: &str, version: &str) -> String {
+    KEYSET_VERSION
+        .replace("{tenant}", tenant)
+        .replace("{keyset}", keyset)
+        .replace("{version}", version)
+}
+
+/// A well-formed create, under the upload's bound: the key B as `kid`,
+/// enabled, from the bootstrap time with no expiry, acknowledged (every
+/// create is widening).
+fn create_body(kid: &str) -> String {
+    let effective_at = at(0).duration_since(UNIX_EPOCH).unwrap().as_micros();
+    json!({
+        "public_jwks": jwks(kid, B_X, B_Y),
+        "effective_at": i64::try_from(effective_at).unwrap(),
+        "expires_at": null,
+        "status": "enabled",
+        "provenance": {"supplied_by": "a49"},
+        "acknowledge_widening": true,
+    })
+    .to_string()
+}
+
+/// A well-formed enable or disable at `revision`; an enable acknowledged.
+fn status_body(status: &str, revision: i64) -> String {
+    let mut body = json!({"status": status, "expected_revision": revision});
+    if status == "enabled" {
+        body["acknowledge_widening"] = json!(true);
+    }
+    body.to_string()
+}
+
+/// The three keyset writes on `tenant`'s path naming `keyset` and
+/// `version`, each with a well-formed body: the create, and the disable and
+/// the enable at revision 1 (every seeded version's).
+fn keyset_writes(tenant: &str, keyset: &str, version: &str) -> [(Method, String, String); 3] {
+    [
+        (
+            Method::POST,
+            versions_uri(tenant, keyset),
+            create_body("kv_new"),
+        ),
+        (
+            Method::PATCH,
+            version_uri(tenant, keyset, version),
+            status_body("disabled", 1),
+        ),
+        (
+            Method::PATCH,
+            version_uri(tenant, keyset, version),
+            status_body("enabled", 1),
+        ),
+    ]
+}
+
+/// [`assert_no_trace_of`] `tenant`, and no ID of its keysets or versions.
+#[track_caller]
+fn assert_no_keyset_trace_of(answer: &Answer, tenant: &str, what: &str) {
+    assert_no_trace_of(answer, tenant, what);
+    let body = String::from_utf8(answer.body.to_vec()).unwrap();
+    for keyset in keysets_of(tenant) {
+        for id in [keyset.id, keyset.version] {
+            assert!(!body.contains(id), "{what}: the body shows {id}: {body}");
+        }
+    }
+}
+
+impl Fixture {
+    /// `answer` is an applied keyset write with `status` (201 for a create,
+    /// 200 for an enable or a disable): the version's object, which is
+    /// returned.
+    #[track_caller]
+    fn assert_applied(&self, answer: &Answer, status: StatusCode, what: &str) -> Value {
+        assert_eq!(answer.status, status, "{what}: {:?}", answer.body);
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE).as_deref(),
+            Some("application/json"),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL).as_deref(),
+            Some(self.cache_control.as_str()),
+            "{what}"
+        );
+        let json = answer.json();
+        assert_eq!(json["result"], "applied", "{what}");
+        json["object"].clone()
+    }
+
+    /// The stored status and revision of `tenant`'s version `id`.
+    async fn version_state(&self, tenant: &str, id: &str) -> (String, Status, i64) {
+        let version = registry::get_trust_keyset_version(&self.pool, tenant, id)
+            .await
+            .unwrap();
+        (version.keyset_id, version.status, version.revision)
+    }
+}
+
+/// The keyset version create and the enable and disable, on the other
+/// tenant's path, are the 403 `forbidden` of a tenant that does not exist,
+/// byte for byte: `ten_a`'s and `ten_b`'s `trust_admin`, naming every
+/// keyset and version of both tenants or missing ones, on the other
+/// tenant's path and on unknown-tenant forms, get the answer of the same
+/// write on `ten_zzz`, with no trace of the other tenant, and the whole
+/// database is as it was. The controls: each disables its own version and
+/// creates one in its own keyset (200 and 201: the bootstrapped policy has
+/// `widening_second_approver` off, so a create applies at once), read
+/// back.
+#[tokio::test]
+async fn a49_neg_a_keyset_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist()
+ {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    let forbidden = wire_error("forbidden");
+    let before = ledger(&fixture.pool).await;
+    let mut targets: Vec<(&str, &str)> = KEYSETS
+        .iter()
+        .map(|keyset| (keyset.id, keyset.version))
+        .collect();
+    targets.push(("ks_missing", "kv_missing"));
+    let callers = [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", "ten_b"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "ten_a"),
+    ];
+    let tenants = |other| [other, "TEN_B", "Ten_a", "ten_b%20", "ten_%D0%B0"];
+    let mut probed = 0;
+    for (who, seed, _, other) in callers {
+        for (keyset, version) in &targets {
+            let mut references = Vec::new();
+            for (method, uri, body) in keyset_writes("ten_zzz", keyset, version) {
+                let answer = fixture.send(Some(&key(seed)), &method, &uri, &body).await;
+                assert_wire_error(&answer, &forbidden, &format!("{who} {method} {uri}"));
+                references.push(answer);
+            }
+            for tenant in tenants(other) {
+                let writes = keyset_writes(tenant, keyset, version);
+                for ((method, uri, body), reference) in writes.iter().zip(&references) {
+                    let what = format!("{who} {method} {uri} {body}");
+                    let answer = fixture.send(Some(&key(seed)), method, uri, body).await;
+                    assert_wire_error(&answer, &forbidden, &what);
+                    assert_eq!(
+                        &answer, reference,
+                        "{what}: not the 403 of an unknown tenant"
+                    );
+                    assert_no_keyset_trace_of(&answer, other, &what);
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(probed, callers.len() * targets.len() * 5 * 3);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a keyset write on the other tenant's path", &before, &after);
+
+    // The controls: each caller's own writes on its own path take effect.
+    for (who, seed, tenant, other) in callers {
+        let [first, second] = keysets_of(tenant)[..] else {
+            unreachable!()
+        };
+        let uri = version_uri(tenant, first.id, first.version);
+        let what = format!("{who} PATCH {uri}");
+        let answer = fixture
+            .send(
+                Some(&key(seed)),
+                &Method::PATCH,
+                &uri,
+                &status_body("disabled", 1),
+            )
+            .await;
+        let object = fixture.assert_applied(&answer, StatusCode::OK, &what);
+        assert_eq!(
+            [&object["id"], &object["tenant_id"], &object["keyset_id"]],
+            [first.version, tenant, first.id],
+            "{what}"
+        );
+        assert_eq!(object["status"], "disabled", "{what}");
+        assert_no_keyset_trace_of(&answer, other, &what);
+        assert_eq!(
+            fixture.version_state(tenant, first.version).await,
+            (first.id.to_owned(), Status::Disabled, 2),
+            "{what}"
+        );
+
+        let uri = versions_uri(tenant, second.id);
+        let what = format!("{who} POST {uri}");
+        let answer = fixture
+            .send(
+                Some(&key(seed)),
+                &Method::POST,
+                &uri,
+                &create_body("kv_new"),
+            )
+            .await;
+        let object = fixture.assert_applied(&answer, StatusCode::CREATED, &what);
+        assert_eq!(
+            [
+                &object["tenant_id"],
+                &object["keyset_id"],
+                &object["status"]
+            ],
+            [tenant, second.id, "enabled"],
+            "{what}"
+        );
+        assert_no_keyset_trace_of(&answer, other, &what);
+        let id = object["id"].as_str().unwrap();
+        assert_eq!(
+            fixture.version_state(tenant, id).await,
+            (second.id.to_owned(), Status::Enabled, 1),
+            "{what}"
+        );
+    }
+    fixture.drop().await;
+}
+
+/// On its own tenant's path, a `trust_admin`'s enable or disable of a
+/// version that is not on the path's keyset (the tenant's other keyset's,
+/// and the other tenant's versions) is the 404 `not_found` of a missing
+/// version on that path, byte for byte, at the version's revision and at a
+/// stale one, and the whole database is as it was. The controls: the same
+/// disable, then an enable, on the version's own keyset path applies (200),
+/// read back.
+#[tokio::test]
+async fn a49_neg_a_version_on_another_keysets_path_is_the_404_of_a_missing_one() {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    let not_found = wire_error("not_found");
+    let before = ledger(&fixture.pool).await;
+    let callers = [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", "ten_b"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "ten_a"),
+    ];
+    let bodies = [
+        status_body("disabled", 1),
+        status_body("enabled", 1),
+        status_body("disabled", 9),
+    ];
+    let mut probed = 0;
+    for (who, seed, tenant, other) in callers {
+        for keyset in keysets_of(tenant) {
+            for body in &bodies {
+                let reference_uri = version_uri(tenant, keyset.id, "kv_missing");
+                let reference = fixture
+                    .send(Some(&key(seed)), &Method::PATCH, &reference_uri, body)
+                    .await;
+                let what = format!("{who} PATCH {reference_uri} {body}");
+                assert_wire_error(&reference, &not_found, &what);
+                for foreign in KEYSETS.iter().filter(|other| other.id != keyset.id) {
+                    let uri = version_uri(tenant, keyset.id, foreign.version);
+                    let what = format!("{who} PATCH {uri} {body}");
+                    let answer = fixture
+                        .send(Some(&key(seed)), &Method::PATCH, &uri, body)
+                        .await;
+                    assert_wire_error(&answer, &not_found, &what);
+                    assert_eq!(answer, reference, "{what}: not the 404 of a missing one");
+                    assert_no_keyset_trace_of(&answer, other, &what);
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(probed, callers.len() * 2 * bodies.len() * 3);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a version on another keyset's path", &before, &after);
+
+    // The controls: on its own keyset's path, the version is disabled and
+    // enabled again.
+    for (who, seed, tenant, _) in callers {
+        for keyset in keysets_of(tenant) {
+            let uri = version_uri(tenant, keyset.id, keyset.version);
+            for (status, revision, stored) in [
+                ("disabled", 1, Status::Disabled),
+                ("enabled", 2, Status::Enabled),
+            ] {
+                let what = format!("{who} PATCH {uri} {status}");
+                let answer = fixture
+                    .send(
+                        Some(&key(seed)),
+                        &Method::PATCH,
+                        &uri,
+                        &status_body(status, revision),
+                    )
+                    .await;
+                let object = fixture.assert_applied(&answer, StatusCode::OK, &what);
+                assert_eq!(object["status"], status, "{what}");
+                assert_eq!(
+                    fixture.version_state(tenant, keyset.version).await,
+                    (keyset.id.to_owned(), stored, revision + 1),
+                    "{what}"
+                );
+            }
+        }
+    }
+    fixture.drop().await;
+}
+
+/// Without a usable peer, the keyset version create and the enable and
+/// disable are one 401 `unauthenticated`, byte for byte the 401 of a read
+/// without a peer, on `ten_a`'s, `ten_b`'s and an unknown tenant's path,
+/// naming either tenant's keyset and version or missing ones: with no peer
+/// (a well-formed body, and `[]`), and with a verified key that names no
+/// credential (a well-formed body: with a peer, the body is read first).
+/// None of them writes anything. The controls: usable credentials get the
+/// 403 or 404 of their authority there, not the 401, and write nothing
+/// either.
+#[tokio::test]
+async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        for (keyset, version) in [
+            ("ks_a1", "kv_a1"),
+            ("ks_b1", "kv_b1"),
+            ("ks_missing", "kv_missing"),
+        ] {
+            for (method, uri, body) in keyset_writes(tenant, keyset, version) {
+                for (who, peer, body) in [
+                    ("no peer", None, body.as_str()),
+                    ("no peer", None, "[]"),
+                    (
+                        "an unenrolled key",
+                        Some(unenrolled.as_str()),
+                        body.as_str(),
+                    ),
+                ] {
+                    let what = format!("{method} {uri} {body} with {who}");
+                    let answer = fixture.send(peer, &method, &uri, body).await;
+                    assert_wire_error(&answer, &unauthenticated, &what);
+                    assert_eq!(answer, reference, "{what}: not the 401 of a read");
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(probed, 3 * 3 * 3 * 3);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a keyset write without a usable peer", &before, &after);
+
+    // The controls: usable credentials are not 401 on these routes.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (who, seed, tenant, keyset, version, expected) in [
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_b",
+            "ks_b1",
+            "kv_b1",
+            &forbidden,
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_zzz",
+            "ks_a1",
+            "kv_a1",
+            &forbidden,
+        ),
+        (
+            "ten_a's auditor",
+            AUD_A,
+            "ten_a",
+            "ks_a1",
+            "kv_a1",
+            &forbidden,
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_a",
+            "ks_missing",
+            "kv_missing",
+            &not_found,
+        ),
+    ] {
+        for (method, uri, body) in keyset_writes(tenant, keyset, version) {
+            let what = format!("{who} {method} {uri}");
+            let answer = fixture.send(Some(&key(seed)), &method, &uri, &body).await;
+            assert_wire_error(&answer, expected, &what);
+        }
+    }
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the refused controls", &after, &controls);
     fixture.drop().await;
 }
