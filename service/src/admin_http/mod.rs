@@ -441,12 +441,16 @@
 //! authorization, 404, 409 `stale_revision`, audit event and answer as an
 //! echoed disable. A body with any member more, the acknowledgement
 //! included, is the full replace (400 for the members it lacks), and
-//! `"enabled"` with the revision alone is 400. On a row whose stored
-//! `proof_bounds` holds a number beyond `f64` precision or range (raw SQL
-//! only), the short disable applies and the stored value keeps its bytes;
+//! `"enabled"` with the revision alone is 400. Whatever the stored
+//! `proof_bounds` holds, the short disable applies (lead ruling,
+//! 2026-12-11) and the stored value keeps its bytes. On a row whose
+//! bounds hold a number beyond `f64` precision or range (raw SQL only),
 //! its answer renders a number beyond precision rounded and one beyond
-//! range clamped to the largest finite `f64` of its sign. The `GET` and the
-//! full replace of a row beyond range stay 500.
+//! range clamped to the largest finite `f64` of its sign; bounds it cannot
+//! render (nested to `serde_json`'s recursion limit of 128 or deeper, or
+//! otherwise undecodable) answer `"proof_bounds": null`, in this answer
+//! only. The `GET` of a row beyond range or too deep, the list `GET` of
+//! the page holding it and the full replace of it stay 500.
 //!
 //! The object a create, an update and the approve of either answer is the
 //! source (see "Objects"), built by one type. Before the authorization,

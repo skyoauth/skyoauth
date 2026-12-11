@@ -19,8 +19,10 @@
 //!   create and a widening update applied at once or pending, a
 //!   disable-only update applied at once as not widening;
 //!   [`submit_disable_source`] is the `PATCH`'s short disable, a
-//!   status-only update that sets `status` `disabled` and reads no other
-//!   member, disable-only by construction. Each
+//!   status-only update that sets `status` `disabled` and decides on no
+//!   other member, disable-only by construction, and always applies (its
+//!   answer renders the stored `proof_bounds`, or `null` for bounds it
+//!   cannot render: [`DisabledSource`]). Each
 //!   authorizes
 //!   the operator, checks the source's egress destinations against the
 //!   egress allowlist and the algorithm names it adds against the known
@@ -60,7 +62,7 @@ pub use keyset::{
     submit_enable_version_with_flagged_event, validate_upload,
 };
 pub use source::{
-    ALGORITHMS, AlgorithmNameReason, DISCOVERY_URL, SourceAudit, SourceWriteError,
+    ALGORITHMS, AlgorithmNameReason, DISCOVERY_URL, DisabledSource, SourceAudit, SourceWriteError,
     TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_create_source_with_flagged_event,
     submit_disable_source, submit_update_source, submit_update_source_with_flagged_event,
 };

@@ -397,8 +397,10 @@
 //!
 //! [`submit_disable_source`], the `PATCH`'s body of exactly
 //! `{"status":"disabled","expected_revision":n}` (public-api API-157's
-//! exception), is a status-only update (lead ruling, 2026-12-11), so that
-//! the incident path never depends on the other members of the row. Under
+//! exception), is a status-only update (lead ruling, 2026-12-11): it never
+//! reads, compares or classifies the other members, so whether it applies
+//! does not depend on them (only its answer reads `proof_bounds`, below).
+//! Under
 //! the update's locks in its order (the operator rows, the policy row
 //! `FOR SHARE`, the tenant row `FOR SHARE`, never refused, then the source
 //! row `FOR NO KEY UPDATE`), it reads the source row's revision alone
@@ -415,14 +417,21 @@
 //! column of a unique key, so its row lock stays `FOR NO KEY UPDATE`
 //! (step 4): a `principal_binding` or `consumed_assertion` insert that
 //! references the source neither waits for it nor makes it wait. And it
-//! never reads `proof_bounds` through `f64`: a stored number beyond `f64`
-//! precision or range (only a row written outside the service holds one)
-//! keeps its bytes, and the row is still disabled. Its answer is the row as
-//! written, `proof_bounds` rendered from its `jsonb` text as every answer
-//! renders it (a number beyond precision rounded) and a number beyond
-//! range, which no answer can hold, clamped to the largest finite `f64` of
-//! its sign; the stored value is unchanged. The `GET` and every full
-//! replace of a row beyond range still fail to decode it (500).
+//! never writes `proof_bounds` or reads it through `f64`: a stored number
+//! beyond `f64` precision or range, or bounds nested deeper than
+//! `serde_json` reads (only a row written outside the service holds
+//! either), keep their bytes, and the row is still disabled. Its answer is
+//! the row as written, `proof_bounds` rendered from its `jsonb` text as
+//! every answer renders it (a number beyond precision rounded) and a number
+//! beyond range, which no answer can hold, clamped to the largest finite
+//! `f64` of its sign; bounds that still cannot be rendered (nesting that
+//! reaches `serde_json`'s recursion limit of 128, or any other parse
+//! failure) answer `null` (lead ruling, 2026-12-11: the disable always
+//! applies; a valid source never stores `null` there). The stored value is
+//! unchanged either way. Any other column that fails to decode is still an
+//! error, and the write rolls back. The `GET` of such a row, the list `GET`
+//! of the page holding it and every full replace of it still fail to
+//! decode it (500; tasks, "S4 write router: open tasks", note (k)).
 //!
 //! `FOR SHARE` on the entry conflicts with the `UPDATE` that disables it,
 //! which takes a `FOR NO KEY UPDATE` row lock, and not with another
@@ -1518,11 +1527,22 @@ async fn lock_source_revision(
 /// The row [`DISABLE_SOURCE`] returns, as the short disable answers it:
 /// every column as [`TrustSource`] reads it, but `proof_bounds`, which
 /// [`rendered_bounds`] reads from its `jsonb` text.
-fn disabled_source(row: &PgRow) -> Result<TrustSource, SourceWriteError> {
+///
+/// Any other column that does not decode is an error, as for any read: the
+/// write rolls back. Stored bounds that cannot be rendered are not: the
+/// source is answered with
+/// [`DisabledSource::proof_bounds_rendered`] false and an empty
+/// `proof_bounds`, and the write stands.
+fn disabled_source(row: &PgRow) -> Result<DisabledSource, SourceWriteError> {
     let mut source = TrustSource::from_row(row)?;
     let text: &str = row.try_get("proof_bounds_text")?;
-    source.proof_bounds = rendered_bounds(text)?;
-    Ok(source)
+    let rendered = rendered_bounds(text);
+    let proof_bounds_rendered = rendered.is_some();
+    source.proof_bounds = rendered.unwrap_or_default();
+    Ok(DisabledSource {
+        source,
+        proof_bounds_rendered,
+    })
 }
 
 /// The short disable's answer of a stored `proof_bounds`, from its `jsonb`
@@ -1532,13 +1552,14 @@ fn disabled_source(row: &PgRow) -> Result<TrustSource, SourceWriteError> {
 /// holds, renders as the largest finite `f64` of its sign
 /// ([`saturated_numbers`]). The stored value is never written: the answer
 /// may show a rounded or clamped number, the row keeps the stored one.
-fn rendered_bounds(text: &str) -> Result<JsonObject, SourceWriteError> {
-    serde_json::from_str(&saturated_numbers(text)).map_err(|err| {
-        SourceWriteError::Registry(RegistryError::from(sqlx::Error::ColumnDecode {
-            index: "proof_bounds".into(),
-            source: Box::new(err),
-        }))
-    })
+///
+/// `None` when the text still does not parse into a JSON object: nesting
+/// that reaches `serde_json`'s recursion limit (128 levels; 127 parse, and
+/// PostgreSQL's `jsonb` takes far deeper), or any other parse failure (lead
+/// ruling, 2026-12-11: the disable always applies, and its answer then
+/// carries `null`).
+fn rendered_bounds(text: &str) -> Option<JsonObject> {
+    serde_json::from_str(&saturated_numbers(text)).ok()
 }
 
 /// `text`, JSON, with each number token outside every string whose value
@@ -1842,7 +1863,9 @@ pub async fn submit_update_source_with_flagged_event(
     check_update_request(changes)?;
     let members = UpdateMembers::Replace(changes);
     in_savepoint(transaction, async |savepoint| {
-        submit_update_steps(savepoint, submission, target, members, flagged_event_id).await
+        submit_update_steps(savepoint, submission, target, members, flagged_event_id)
+            .await
+            .map(|(gated, _)| gated)
     })
     .await
 }
@@ -1867,22 +1890,52 @@ pub async fn submit_update_source_with_flagged_event(
 ///
 /// It never reads, compares or classifies the other members: no class, no
 /// acknowledgement (`submission.acknowledge_widening` is not read), no
-/// tenant check, never pending, and D27 has nothing to check. So a stored
-/// `proof_bounds` number beyond `f64` precision or range (only a row
-/// written outside the service holds one) keeps its stored bytes, and the
-/// row is still disabled. The answer is the row as written, as every
-/// answer renders it, but `proof_bounds` from its `jsonb` text: a number
-/// beyond precision rounded, one beyond range clamped to the largest
-/// finite `f64` of its sign (see the module docs, "The short disable").
+/// tenant check, never pending, and D27 has nothing to check. So stored
+/// `proof_bounds` holding a number beyond `f64` precision or range, or
+/// nested deeper than `serde_json` reads (only a row written outside the
+/// service holds either), keep their stored bytes, and the row is still
+/// disabled. The answer is the row as written, as every answer renders it,
+/// but `proof_bounds` from its `jsonb` text: a number beyond precision
+/// rounded, one beyond range clamped to the largest finite `f64` of its
+/// sign; bounds that still cannot be rendered (nesting that reaches
+/// `serde_json`'s recursion limit of 128, or any other parse failure) are
+/// no error: the disable is written all the same, and the answer says so
+/// ([`DisabledSource::proof_bounds_rendered`] false, answered `null`; see
+/// the module docs, "The short disable"). Any other column that fails to
+/// decode is an error, and the savepoint rolls back.
 pub async fn submit_disable_source(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     target: (&str, &str, i64),
-) -> Result<Gated<TrustSource>, SourceWriteError> {
-    in_savepoint(transaction, async |savepoint| {
+) -> Result<DisabledSource, SourceWriteError> {
+    let (gated, proof_bounds_rendered) = in_savepoint(transaction, async |savepoint| {
         submit_update_steps(savepoint, submission, target, UpdateMembers::Disable, None).await
     })
-    .await
+    .await?;
+    match gated {
+        Gated::Applied(source) => Ok(DisabledSource {
+            source,
+            proof_bounds_rendered,
+        }),
+        Gated::Pending(_) => unreachable!("the short disable has no class and never goes pending"),
+    }
+}
+
+/// What the short disable ([`submit_disable_source`]) answers: the source
+/// as written, and whether its stored `proof_bounds` could be rendered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisabledSource {
+    /// The row as written. Its `proof_bounds` is the stored value as the
+    /// answer renders it (a number beyond `f64` precision rounded, one
+    /// beyond its range clamped), or, when `proof_bounds_rendered` is
+    /// false, an empty object that stands for nothing stored.
+    pub source: TrustSource,
+    /// False when the stored `proof_bounds` cannot be rendered (nesting
+    /// that reaches `serde_json`'s recursion limit of 128, or any other
+    /// parse failure): the
+    /// answer then carries `null` for it. The stored value is unchanged
+    /// either way.
+    pub proof_bounds_rendered: bool,
 }
 
 /// What an update writes: the caller's members (a full replace), or the
@@ -1896,14 +1949,16 @@ enum UpdateMembers<'a> {
 /// Request steps 0 to 8 of [`submit_update_source`] and
 /// [`submit_disable_source`], in its savepoint. The short disable is a
 /// branch of its own after the policy row, which shares only the audit
-/// append with the full replace.
+/// append with the full replace. Returns the write and whether the
+/// answer's `proof_bounds` could be rendered (true but for a short disable
+/// of stored bounds that cannot be: [`DisabledSource`]).
 async fn submit_update_steps(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     members: UpdateMembers<'_>,
     flagged_event_id: Option<&str>,
-) -> Result<Gated<TrustSource>, SourceWriteError> {
+) -> Result<(Gated<TrustSource>, bool), SourceWriteError> {
     require_read_committed::<SourceWriteError>(transaction).await?;
     let gated =
         authorize_gated_requester::<SourceWriteError>(transaction, submission, tenant_id).await?;
@@ -1912,12 +1967,13 @@ async fn submit_update_steps(
     // whatever the class, which only the stored row decides).
     let policy = lock_policy_shared::<SourceWriteError>(transaction).await?;
     let requester = &gated.requester;
-    let (source, event, flagged, outcome) = match members {
+    let (source, event, flagged, outcome, proof_bounds_rendered) = match members {
         UpdateMembers::Disable => {
             // The short disable, status-only (lead ruling, 2026-12-11): the
             // tenant row `FOR SHARE`, for the one lock order, never refused;
             // the source row's revision under `FOR NO KEY UPDATE`; then the
-            // status and the revision alone. Nothing else of the row is read.
+            // status and the revision alone. Nothing else of the row is read
+            // before the write; its returned row is read for the answer only.
             lock_tenant_enabled(transaction, tenant_id).await?;
             lock_source_revision(transaction, tenant_id, id, expected_revision).await?;
             let row = sqlx::query(DISABLE_SOURCE)
@@ -1925,9 +1981,21 @@ async fn submit_update_steps(
                 .bind(id)
                 .fetch_one(&mut **transaction)
                 .await?;
-            let source = disabled_source(&row)?;
+            // Stored bounds the answer cannot render are no error: the
+            // disable stands, its event too, and the answer says so.
+            let DisabledSource {
+                source,
+                proof_bounds_rendered,
+            } = disabled_source(&row)?;
             let event = unstamped(requester, UPDATE_ACTION, Some(expected_revision), &source);
-            (source, event, Vec::new(), OUTCOME_SUCCESS)
+            let flagged = Vec::new();
+            (
+                source,
+                event,
+                flagged,
+                OUTCOME_SUCCESS,
+                proof_bounds_rendered,
+            )
         }
         UpdateMembers::Replace(changes) => {
             // Its signature algorithm policy under the same lock. A value
@@ -1965,7 +2033,7 @@ async fn submit_update_steps(
                     let update = (changes, algorithms.as_ref());
                     let (source, event, flagged) =
                         apply_locked_update(transaction, requester, &stored, update).await?;
-                    (source, event, flagged, outcome)
+                    (source, event, flagged, outcome, true)
                 }
                 Mode::Pending => {
                     let flagged =
@@ -1986,7 +2054,7 @@ async fn submit_update_steps(
                     )
                     .await?;
                     warn_flagged_keys(UPDATE_SURFACE, &stored.id, &flagged);
-                    return Ok(Gated::Pending(pending));
+                    return Ok((Gated::Pending(pending), true));
                 }
             }
         }
@@ -2002,7 +2070,7 @@ async fn submit_update_steps(
     .await?;
     let flagged_id = (flagged_event_id, submission.now);
     append_flagged_names(transaction, &flagged, flagged_use, flagged_id).await?;
-    Ok(Gated::Applied(source))
+    Ok((Gated::Applied(source), proof_bounds_rendered))
 }
 
 #[cfg(test)]
@@ -2414,7 +2482,8 @@ mod tests {
     /// The answer of stored bounds: within range, exactly what the read of
     /// the `jsonb` column gives (`serde_json` of the same text); beyond
     /// range, the largest finite `f64`; a string beyond range is a string.
-    /// Text that is not a JSON object is a decode error, never a panic.
+    /// Text that is not a JSON object is not rendered (`None`), never a
+    /// panic.
     #[test]
     fn the_rendered_bounds_clamp_only_numbers_beyond_range() {
         let huge = digits("1", 400);
@@ -2430,12 +2499,49 @@ mod tests {
             serde_json::Value::Object(clamped),
             serde_json::json!({"a": [f64::MAX, -f64::MAX], "s": huge})
         );
-        for text in ["[1]", "{\"a\": 1e}", ""] {
-            assert!(
-                matches!(rendered_bounds(text), Err(SourceWriteError::Registry(_))),
-                "{text}"
-            );
+        for text in [
+            "[1]",
+            "{\"a\": 1e}",
+            "",
+            "{\"a\": 1} x",
+            "\"unterminated \\",
+        ] {
+            assert_eq!(rendered_bounds(text), None, "{text}");
         }
+    }
+
+    /// `{"a": ` then `depth` nested arrays, as `jsonb` prints them: the
+    /// object is one more level.
+    fn nested(depth: usize, inner: &str) -> String {
+        format!(
+            "{{\"a\": {}{inner}{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    }
+
+    /// Bounds nested to `serde_json`'s recursion limit (128) or beyond are
+    /// not rendered (`None`), whatever they hold, and nothing panics or
+    /// overflows the stack; bounds within it are, beyond-range numbers
+    /// clamped. The edge is `serde_json`'s: its limit of 128 counts the
+    /// level that reaches it, so 127 levels render and 128 do not.
+    #[test]
+    fn the_rendered_bounds_of_nesting_beyond_the_recursion_limit_are_none() {
+        let huge = digits("1", 400);
+        for depth in [127, 199, 10_000] {
+            assert_eq!(rendered_bounds(&nested(depth, "1")), None, "{depth}");
+            assert_eq!(rendered_bounds(&nested(depth, &huge)), None, "{depth}");
+        }
+        let within = rendered_bounds(&nested(126, &huge)).unwrap();
+        let mut value = &within["a"];
+        for _ in 0..126 {
+            value = &value[0];
+        }
+        assert_eq!(value.as_f64(), Some(f64::MAX));
+        assert_eq!(
+            rendered_bounds(&nested(100, "1")).unwrap(),
+            serde_json::from_str::<JsonObject>(&nested(100, "1")).unwrap()
+        );
     }
 
     /// Q2: a disable that changes nothing else is not widening; an enable,

@@ -658,10 +658,12 @@ it itself; one write per invocation, never repeated:
   `GET /admin/v1/instance-security-policy`, which has no list; else the
   family's list). A gated create, a trust source's or a keyset version's,
   does not know the ID the server generated, so it cannot use the
-  single-object `GET`: it follows the **Creates** rule above, listing the
-  family and finding the new object by its natural key (a trust source by
-  its tenant and `name`, a keyset version by its `fingerprint`) before it
-  sends the create again.
+  single-object `GET`: it follows the **Creates** rule above before it
+  sends the create again: a trust source is found by its natural key (its
+  tenant and `name`) in the family's list; a keyset version, which has no
+  natural key, is reconciled by comparing its `fingerprint` together with
+  its `effective_at` and `expires_at` in the keyset's versions read, and
+  more than one match is left to the operator to reconcile.
 - **Approve, cancel and reject**: read the operation (`remote operations
   get`): `applied` (or, after a cancel, `cancelled`, after a reject,
   `rejected`) means it committed; still

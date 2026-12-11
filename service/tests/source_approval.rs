@@ -65,7 +65,7 @@ use skyoauth_service::{
         },
     },
     trust::{
-        SourceAudit, SourceWriteError, submit_create_source,
+        DisabledSource, SourceAudit, SourceWriteError, submit_create_source,
         submit_create_source_with_flagged_event, submit_disable_source, submit_update_source,
         submit_update_source_with_flagged_event,
         test_support::{create_source, update_source},
@@ -558,6 +558,15 @@ fn applied(result: Submitted) -> TrustSource {
         Ok(Gated::Applied(source)) => source,
         other => panic!("not applied: {other:?}"),
     }
+}
+
+/// A short disable's result as a [`Submitted`]: the rows here hold
+/// renderable `proof_bounds`, so an applied disable carries them rendered.
+fn disable_submitted(result: Result<DisabledSource, SourceWriteError>) -> Submitted {
+    result.map(|disabled| {
+        assert!(disabled.proof_bounds_rendered, "{disabled:?}");
+        Gated::Applied(disabled.source)
+    })
 }
 
 /// An ungated write's audit input.
@@ -3192,7 +3201,7 @@ async fn submit_disable(
     let result =
         submit_disable_source(&mut transaction, &submission, ("ten_a", id, revision)).await;
     transaction.commit().await.unwrap();
-    result
+    disable_submitted(result)
 }
 
 /// The short disable is status-only: it reads neither the acknowledgement
@@ -3286,7 +3295,7 @@ async fn a_short_disable_holds_its_locks_in_order() {
     let mut held = pool.begin().await.unwrap();
     let submission = submission("key_trust", "op_held", "evt_held", false);
     let result = submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await;
-    assert_eq!(applied(result).status, Status::Disabled);
+    assert_eq!(applied(disable_submitted(result)).status, Status::Disabled);
     for (table, column, id) in [
         ("admin_identity", "id", "adm_trust"),
         ("admin_credential", "id", "crd_adm_trust"),
@@ -3336,7 +3345,7 @@ async fn a_short_disable_waits_for_the_tenant_row_and_the_source_row() {
                     .await;
             transaction.commit().await.unwrap();
             connection.close().await.unwrap();
-            result
+            disable_submitted(result)
         })
     };
 
@@ -4880,7 +4889,9 @@ async fn a_disable_only_update_waits_for_the_tenant_row_and_then_applies() {
         let event_id = format!("evt_held_{case}");
         let submission = submission("key_trust", "op_held", &event_id, false);
         let result = if case == "short" {
-            submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await
+            disable_submitted(
+                submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await,
+            )
         } else {
             let changes = with_status(&full, Status::Disabled);
             submit_update_source(&mut held, &submission, "ten_a", "src_1", 1, &changes).await
@@ -4917,7 +4928,10 @@ async fn a_disable_only_update_waits_for_the_tenant_row_and_then_applies() {
             let submission = submission("key_trust", &op, &event_id, false);
             let mut transaction = connection.begin().await.unwrap();
             let result = if case == "short" {
-                submit_disable_source(&mut transaction, &submission, ("ten_a", "src_0", 1)).await
+                disable_submitted(
+                    submit_disable_source(&mut transaction, &submission, ("ten_a", "src_0", 1))
+                        .await,
+                )
             } else {
                 submit_update_source(&mut transaction, &submission, "ten_a", "src_1", 1, &changes)
                     .await

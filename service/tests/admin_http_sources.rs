@@ -2147,13 +2147,13 @@ const HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e400, \"nested\": [-1e400, [1e400], 
 /// The full replace is unchanged: its echo of the imprecise row is
 /// widening (422 without the acknowledgement; 409 `tenant_disabled` with it
 /// in a disabled tenant), and a row beyond range does not decode, so the
-/// `GET` and every full replace of it are 500 (the tasks' note (k)).
+/// `GET` of it, the list `GET` of the page holding it and every full
+/// replace of it are 500 (the tasks' note (k)).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
     let (db, pool) = seeded().await;
     let router = router(&pool);
-    set_policy(&pool, true, false).await;
     let max = f64::MAX;
     let precise: Value = serde_json::from_str(PRECISE_BOUNDS).unwrap();
     let huge = json!({
@@ -2169,6 +2169,8 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
             cases.push((object, id, bounds, answered, tenant));
         }
     }
+    // Under the gate (each create above sets the policy without it).
+    set_policy(&pool, true, false).await;
     let precise_id = cases[0].1.clone();
     let huge_id = cases[2].1.clone();
 
@@ -2210,8 +2212,10 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
         );
-        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
-        assert_error(&get, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        for read in [uri.as_str(), SOURCES_A] {
+            let get = send(&router, Some(KEY_TRUST), Method::GET, read, "").await;
+            assert_error(&get, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
     }
     assert_eq!(snapshot(&pool).await, before);
 
@@ -2274,6 +2278,114 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
                     ("trust_source.update", id.as_str(), "success")
                 );
             }
+        }
+    }
+    assert_eq!(operations(&pool).await, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The levels of [`deep_bounds`]: PostgreSQL's `jsonb` takes them,
+/// `serde_json` stops at its recursion limit of 128.
+const DEEP: usize = 200;
+
+/// Stored bounds nested [`DEEP`] levels (arrays in an object, a number at
+/// the bottom), beside a member within range.
+fn deep_bounds() -> String {
+    format!(
+        "{{\"max_ttl_s\": 600, \"deep\": {}1{}}}",
+        "[".repeat(DEEP),
+        "]".repeat(DEEP)
+    )
+}
+
+/// The short disable always applies (lead ruling, 2026-12-11): on a row
+/// whose stored `proof_bounds` nests deeper than `serde_json`'s recursion
+/// limit (written by raw SQL), in an enabled tenant and in a disabled one,
+/// under the gate, it applies at once (200, the revision one more,
+/// `status` `disabled`, its `trust_source.update` event with outcome
+/// `success`, no operation), and every other column, `proof_bounds`
+/// included, keeps its stored text byte for byte. Its answer is the source
+/// as written but `proof_bounds`, `null`: the stored bounds cannot be
+/// rendered. Again on the disabled source, it applies the same way. The
+/// `GET` of the row, the list `GET` of the page holding it and the full
+/// replace of it stay 500 `server_error` and write nothing (the tasks'
+/// note (k)).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let deep = deep_bounds();
+    let mut cases = Vec::new();
+    for tenant in ["enabled", "disabled"] {
+        let object = created(&router, &pool, &oidc(&format!("issuer-deep-{tenant}"))).await;
+        let id = object["id"].as_str().unwrap().to_owned();
+        set_raw_bounds(&pool, &id, &deep).await;
+        cases.push((object, id, tenant));
+    }
+    set_policy(&pool, true, false).await;
+    for (object, id, tenant) in &cases {
+        set_tenant(&pool, "ten_a", tenant).await;
+        let uri = source_uri("ten_a", id);
+        let before = snapshot(&pool).await;
+        for read in [uri.as_str(), SOURCES_A] {
+            let get = send(&router, Some(KEY_TRUST), Method::GET, read, "").await;
+            assert_error(&get, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
+        for ack in [false, true] {
+            let body = with(
+                with(
+                    with(echo(object), "expected_revision", json!(2)),
+                    "status",
+                    json!("disabled"),
+                ),
+                "acknowledge_widening",
+                json!(ack),
+            );
+            assert_error(
+                &patch(&router, KEY_TRUST, &uri, &body).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+            );
+        }
+        assert_eq!(snapshot(&pool).await, before, "{tenant}");
+
+        let kept = kept_columns(&pool, id).await;
+        assert!(kept.1.contains(&"[".repeat(DEEP)), "{}", kept.1);
+        for revision in [2, 3] {
+            let answer = patch(&router, KEY_TRUST, &uri, &short_disable(revision)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{tenant} {:?}", answer.body);
+            let expected = with(
+                with(
+                    with(object.clone(), "status", json!("disabled")),
+                    "revision",
+                    json!(revision + 1),
+                ),
+                "proof_bounds",
+                Value::Null,
+            );
+            assert_eq!(
+                answer.body,
+                json!({"result": "applied", "object": expected}),
+                "{tenant}"
+            );
+            assert_eq!(kept_columns(&pool, id).await, kept, "{tenant}");
+            assert_eq!(
+                stored(&pool, id).await,
+                (
+                    "ten_a".into(),
+                    object["name"].as_str().unwrap().into(),
+                    "disabled".into(),
+                    revision + 1
+                )
+            );
+            let (_, _, action, object_id, outcome) = last_event(&pool).await;
+            assert_eq!(
+                (action.as_str(), object_id.as_str(), outcome.as_str()),
+                ("trust_source.update", id.as_str(), "success"),
+                "{tenant}"
+            );
         }
     }
     assert_eq!(operations(&pool).await, 0);
