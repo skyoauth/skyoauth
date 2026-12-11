@@ -33,15 +33,17 @@
 //!   T13.8, T11.6, T10.4 and T10.2). [`submit_create_version`] and
 //!   [`submit_enable_version`] put this module's widening writes through
 //!   it (see "The gate").
-//! - **Endpoints.** No route requests a keyset version write yet:
-//!   nothing calls [`submit_create_version`], [`submit_enable_version`] or
-//!   [`disable_version`] outside tests. The approve routes of S4-1
-//!   (`POST /admin/v1/tenants/{tenant}/operations/{operation}/approve`, on
-//!   the request layer of [`crate::admin_http`]) apply a pending create or
-//!   enable through [`crate::operation::approve_operation`], which calls
-//!   this module's `apply_*` steps; the admin router is served nowhere
-//!   until S7 wires its listener (D5). A route that requests these writes
-//!   calls the `submit_*` functions, never the ungated ones.
+//! - **Endpoints.** The keyset version routes of S4-3
+//!   (`POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions` and
+//!   `PATCH .../versions/{version}`, on the request layer of
+//!   [`crate::admin_http`]) call [`validate_upload`],
+//!   [`submit_create_version`], [`submit_enable_version`] and
+//!   [`disable_version`], never the ungated writes. The approve routes of
+//!   S4-1 (`POST /admin/v1/tenants/{tenant}/operations/{operation}/approve`)
+//!   apply a pending create or enable through
+//!   [`crate::operation::approve_operation`], which calls this module's
+//!   `apply_*` steps. The admin router is served nowhere until S7 wires its
+//!   listener (D5).
 //! - **Ungated writes.** `create_version` and `enable_version` take
 //!   effect at once on one operator's authority: with
 //!   `widening_second_approver` on, they would apply a widening write
@@ -90,7 +92,12 @@
 //!    [`KeysetWriteError::WideningNotAcknowledged`];
 //! 3. the policy row `FOR SHARE`; missing (before bootstrap), it is
 //!    [`KeysetWriteError::PolicyUnavailable`] (D18);
-//! 4. the mode. `widening_second_approver` off: the write is applied at
+//! 4. the version's tenant row `FOR SHARE`: a disabled tenant is
+//!    [`KeysetWriteError::TenantDisabled`] (lead decision, 2026-12-10;
+//!    after the authorization, so it is no oracle of the tenant's status).
+//!    A disable, never gated, does not read it: a disabled tenant's
+//!    versions can still be disabled;
+//! 5. the mode. `widening_second_approver` off: the write is applied at
 //!    once, its event's outcome `success_widening` (D23).
 //!    `single_actor_mode` on and the requester also an instance
 //!    `security_admin`: applied at once, outcome `success_single_actor`
@@ -307,8 +314,16 @@
 //! change), then the audit head. A gated request (see "The gate") takes
 //! step 1 through `authorize_roles_locked`, with the instance
 //! `security_admin` binding in the same ordered statement as the tenant
-//! one, then the `instance_security_policy` row `FOR SHARE`, between the
-//! operator rows and the `trust_keyset` row. Applied at once, it goes on
+//! one, then the `instance_security_policy` row `FOR SHARE` and the
+//! `tenant` row `FOR SHARE` (step 4 of "The gate"), between the operator
+//! rows and the `trust_keyset` row; the event's append then takes
+//! `FOR KEY SHARE` on that tenant row, already held more strongly. A
+//! tenant status write (an `UPDATE` of the tenant row, whose row lock
+//! conflicts with `FOR SHARE`) waits for a gated request that holds the
+//! row, or the request waits for it. That this order is free of deadlock
+//! is not shown (no test exercises the tenant row lock); a deadlock would
+//! abort one side with the retryable `40P01`, as in "One keyset per
+//! transaction". Applied at once, it goes on
 //! as above. Pending, it runs steps 2 to 5, writes no version, appends its
 //! `administrative_operation.create` event (the audit head) and inserts
 //! the operation row after the audit head.
@@ -371,11 +386,16 @@
 //!
 //! # Not done here
 //!
-//! - Wiring to an endpoint (see "Not wired").
-//! - The raw request-body bound before the upload is parsed.
+//! - The raw request-body bound before the upload is parsed: the route's
+//!   ([`crate::admin_http`], 128 KiB), not this module's.
 //! - The keyset's own status: a version of a disabled keyset is written
 //!   like any other (inferred: the verifier reads the keyset's status).
-//! - Tenant status (the operator lookup does not read it).
+//! - Tenant status at the approval: a gated request checks it (step 4 of
+//!   "The gate"), but [`crate::operation::approve_operation`] does not
+//!   read it again, so a create or enable requested before its tenant was
+//!   disabled can still be approved after (an open question for the lead).
+//!   The ungated `create_version` and `enable_version` (tests only) do not
+//!   read it either.
 //! - Import and restore paths (T10.5): they must run the same overlap
 //!   check where a version becomes enabled.
 //! - What the design section 5.7 export carries of a version (OQ-IR-6).
@@ -477,6 +497,12 @@ const VERSION_ID_CHECK: &str = "trust_keyset_version_id_check";
 /// other column is fetched.
 const TARGET_REVISION: &str =
     "SELECT revision FROM trust_keyset_version WHERE tenant_id = $1 AND id = $2";
+
+/// Step 4 of a gated create or enable (see "The gate"): whether the version's tenant
+/// is enabled, its row `FOR SHARE` (as the audited operator writes of
+/// [`crate::admin`] lock a tenant they write in), held until the
+/// transaction ends once the write succeeds.
+const TENANT_ENABLED: &str = "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE";
 
 /// Step 3: the parent keyset, locked for the rest of the transaction.
 const LOCK_KEYSET: &str =
@@ -586,6 +612,13 @@ pub enum KeysetWriteError {
     /// A gated write found no `instance_security_policy` row (D18).
     /// Retryable once the instance is bootstrapped.
     PolicyUnavailable,
+    /// A gated write ([`submit_create_version`], [`submit_enable_version`])
+    /// in a disabled tenant: a create or an enable widens, and a disabled
+    /// tenant takes no widening write (lead decision, 2026-12-10). Checked
+    /// after the authorization and the gate's steps, so a caller refused
+    /// before it learns nothing of the tenant's status. A disable
+    /// ([`disable_version`]) is allowed.
+    TenantDisabled,
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or the write's own outcome, such as
     /// [`RegistryError::NotFound`], [`RegistryError::StaleRevision`],
@@ -644,6 +677,9 @@ impl fmt::Display for KeysetWriteError {
                 f.write_str("the trust keyset version write is widening and was not acknowledged")
             }
             Self::PolicyUnavailable => f.write_str("the instance security policy is unavailable"),
+            Self::TenantDisabled => {
+                f.write_str("the keyset version's tenant is disabled and takes no widening write")
+            }
             Self::Registry(err) => write!(f, "trust keyset version write failed: {err}"),
         }
     }
@@ -664,6 +700,7 @@ impl fmt::Debug for KeysetWriteError {
             Self::ValidationBusy => f.write_str("ValidationBusy"),
             Self::WideningNotAcknowledged => f.write_str("WideningNotAcknowledged"),
             Self::PolicyUnavailable => f.write_str("PolicyUnavailable"),
+            Self::TenantDisabled => f.write_str("TenantDisabled"),
             Self::Registry(err) => f.debug_tuple("Registry").field(err).finish(),
         }
     }
@@ -973,6 +1010,28 @@ fn names_a_private_member(provenance: &JsonObject) -> bool {
     }
 }
 
+/// Step 4 of a gated create or enable (see "The gate"), after the
+/// authorization, the flag and the policy row and before the version's
+/// identity or the parent lock: the tenant row `FOR SHARE`; a disabled
+/// tenant is
+/// [`KeysetWriteError::TenantDisabled`]. A tenant that does not exist is
+/// [`RegistryError::NotFound`], which the authorization before it makes
+/// unreachable (a `trust_admin` binding names an existing tenant).
+async fn require_enabled_tenant(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+) -> Result<(), KeysetWriteError> {
+    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
+        .bind(tenant_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    match enabled {
+        Some(true) => Ok(()),
+        Some(false) => Err(KeysetWriteError::TenantDisabled),
+        None => Err(RegistryError::NotFound.into()),
+    }
+}
+
 /// Step 3: the parent keyset `FOR NO KEY UPDATE`.
 async fn lock_keyset(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1206,7 +1265,9 @@ pub(crate) async fn apply_create_version(
 /// `READ COMMITTED`: the requester's rows `FOR SHARE` (with its instance
 /// `security_admin` binding, if any; Q4), `acknowledge_widening`
 /// ([`KeysetWriteError::WideningNotAcknowledged`]), the policy row
-/// `FOR SHARE` ([`KeysetWriteError::PolicyUnavailable`]), and the mode:
+/// `FOR SHARE` ([`KeysetWriteError::PolicyUnavailable`]), the tenant row
+/// `FOR SHARE` ([`KeysetWriteError::TenantDisabled`] for a disabled
+/// tenant, whatever the mode), and the mode:
 ///
 /// - `widening_second_approver` off: applied at once, as
 ///   `create_version`, with the event's outcome `success_widening` (D23);
@@ -1243,6 +1304,7 @@ async fn submit_create_steps(
     let (requester, mode) =
         authorize_widening_write::<KeysetWriteError>(transaction, submission, new.tenant_id)
             .await?;
+    require_enabled_tenant(transaction, new.tenant_id).await?;
     match mode {
         Mode::Apply(outcome) => {
             let (version, event) = apply_create_version(transaction, &requester, new).await?;
@@ -1498,9 +1560,9 @@ pub(crate) async fn apply_enable_version(
 /// `expected_revision` (proposal section 3, "Request"): a widening write,
 /// a re-enable and an enable of an enabled version included, for the
 /// `trust_admin` whose credential has `submission.public_identity`. In a
-/// savepoint, only under `READ COMMITTED`: the requester's rows, the flag
-/// and the policy row as [`submit_create_version`], then the version's
-/// keyset and fingerprint and the mode:
+/// savepoint, only under `READ COMMITTED`: the requester's rows, the flag,
+/// the policy row and the tenant's status as [`submit_create_version`],
+/// then the version's keyset and fingerprint and the mode:
 ///
 /// - applied at once, as `enable_version`, with the event's outcome
 ///   `success_widening` or `success_single_actor` (D23; Q4);
@@ -1535,6 +1597,7 @@ async fn submit_enable_steps(
     require_read_committed::<KeysetWriteError>(transaction).await?;
     let (requester, mode) =
         authorize_widening_write::<KeysetWriteError>(transaction, submission, tenant_id).await?;
+    require_enabled_tenant(transaction, tenant_id).await?;
     let identity = read_version_identity(transaction, tenant_id, id).await?;
     match mode {
         Mode::Apply(outcome) => {
