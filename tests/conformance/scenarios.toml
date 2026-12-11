@@ -1346,6 +1346,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_write_without_a_usable_peer_is_one_401_whatever_it_names",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_write_to_another_tenants_operation_is_the_answer_to_a_missing_one",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_keyset_write_without_a_usable_peer_is_one_401",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_keyset_write_on_the_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_version_on_another_keysets_path_is_the_404_of_a_missing_one",
 ]
 
 [[scenario.stage]]
