@@ -18,7 +18,8 @@ use std::{fmt, time::SystemTime};
 
 use sqlx::{Postgres, Transaction, types::Json};
 
-use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
+use super::{AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_outcome};
+use crate::algorithm_enforcement::{CHECKER_FLAGGED, warn_flagged};
 use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::{OUTCOME_SUCCESS, Requester};
@@ -1117,6 +1118,7 @@ pub async fn create_resource_server_checker(
         let requester = security_admin(transaction, request).await?;
         let (public_mtls_identity, key_algorithm) =
             canonical_public_identity_with_algorithm(&new.public_key_der)?;
+        let flagged = check_identity_algorithm(transaction, key_algorithm, CHECKER_SURFACE).await?;
         let new = NewResourceServerChecker {
             id: request.ids.new_id(IdKind::Checker)?,
             resource_server_id: new.resource_server_id.clone(),
@@ -1127,9 +1129,41 @@ pub async fn create_resource_server_checker(
         let row = registry::create_resource_server_checker(&mut **transaction, &new).await?;
         let change = created(&CHECKER, None, &row.id, row.revision);
         let event = append_event(transaction, request, &requester, change).await?;
+        append_flagged_checker(transaction, request, &requester, &row, flagged).await?;
         Ok(Audited { row, event })
     })
     .await
+}
+
+/// The surface a checker create, rotation or re-enable names in its WARN
+/// lines.
+const CHECKER_SURFACE: &str = "resource_server_checker";
+
+/// After the checker's own event, when its key is flagged: the WARN
+/// `signature_algorithm.flagged` and the
+/// `resource_server_checker.use_flagged_algorithm` event, outcome
+/// `success` (`docs/proposals/signature-algorithm-policy.md`, section 4).
+async fn append_flagged_checker(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    requester: &Requester,
+    row: &ResourceServerChecker,
+    flagged: bool,
+) -> Result<(), AdminWriteError> {
+    if !flagged {
+        return Ok(());
+    }
+    warn_flagged(CHECKER_SURFACE, &row.id, row.key_algorithm.policy_key());
+    let change = Change {
+        tenant_id: None,
+        action: CHECKER_FLAGGED,
+        object_id: &row.id,
+        previous_revision: None,
+        new_revision: None,
+        outcome: OUTCOME_SUCCESS,
+    };
+    append_event(transaction, request, requester, change).await?;
+    Ok(())
 }
 
 /// The update of the checker `id` from `before` to `changes`.
@@ -1193,13 +1227,25 @@ pub async fn update_resource_server_checker(
         // A rotation rewrites the identity and its algorithm together.
         let (public_mtls_identity, key_algorithm) =
             rotated.unwrap_or_else(|| (before.public_mtls_identity.clone(), before.key_algorithm));
+        // A new use of the resulting key: a rotation to another identity,
+        // or a re-enable of the stored one (slice 2).
+        let new_use = public_mtls_identity != before.public_mtls_identity
+            || (before.status == Status::Disabled && changes.status == Status::Enabled);
+        let flagged = if new_use {
+            check_identity_algorithm(transaction, key_algorithm, CHECKER_SURFACE).await?
+        } else {
+            false
+        };
         let changes = ResourceServerCheckerChanges {
             public_mtls_identity,
             key_algorithm,
             status: changes.status,
         };
         let target = (id, expected_revision, &before);
-        write_checker(transaction, request, &requester, target, &changes, false).await
+        let written =
+            write_checker(transaction, request, &requester, target, &changes, false).await?;
+        append_flagged_checker(transaction, request, &requester, &written.row, flagged).await?;
+        Ok(written)
     })
     .await
 }

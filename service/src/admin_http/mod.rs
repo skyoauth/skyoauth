@@ -380,7 +380,7 @@
 //! | | `LastSecurityAdmin` (a narrowing operator write that would leave no active instance `security_admin`) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `SecondApproverRequired` (gate on, no egress or grant operation kind yet) | 409 | `conflict` |
-//! | | `PolicyUnavailable` (effectively unreachable: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `PolicyUnavailable` (a missing row is effectively unreachable; an unreadable signature algorithm policy: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |
 //! | [`ApprovalError`](crate::operation::ApprovalError) (the approve, cancel, reject and toggle routes; an object body's `UnreadableTimestamp` and the 202's read-back as `Registry(_)`) | `Unauthorized` (a cancel of another operator's operation on the instance path included), `SelfApproval` (a reject by the requester included) | 403 | `forbidden` |
@@ -435,10 +435,15 @@
 //! whole request may succeed (the proposal's mapping).
 //!
 //! `PolicyUnavailable` (no instance security policy row, D18) is effectively
-//! unreachable after the authorization: bootstrap writes the policy row in
-//! the transaction that enrolls the first operator, so before it no
-//! credential authorizes anything. It keeps its retryable 503 (a store
-//! state that never widens) rather than a 500.
+//! unreachable for a missing row after the authorization: bootstrap writes
+//! the policy row in the transaction that enrolls the first operator, so
+//! before it no credential authorizes anything. It is also the answer when
+//! the row's signature algorithm policy is not canonical (its `CHECK`
+//! dropped by hand), on every write that needs that policy, never read as
+//! the default (`docs/proposals/signature-algorithm-policy.md`, section 2,
+//! "Fail closed on a bad value"); a disable-only trust source update needs
+//! none and still applies. It keeps its retryable 503 (a store state that
+//! never widens, cleared once the row is readable) rather than a 500.
 //!
 //! This is the proposed mapping of the S4 PR (lead decision, 2026-11-24,
 //! "the admin error-to-HTTP mapping is proposed in the S4 PR"); every row

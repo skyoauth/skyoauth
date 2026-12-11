@@ -96,7 +96,9 @@
 //!
 //! The approval ([`crate::operation::approve_operation`], by another
 //! instance `security_admin`) runs the direct write's checks again and the
-//! same registry writes, in its savepoint: the key's check; the operator
+//! same registry writes, in its savepoint: the key's check and its
+//! algorithm against the signature algorithm policy, read again (see
+//! "Identities and credentials"); the operator
 //! (`NotFound`); a tenant binding's tenant `FOR SHARE` (a disabled one is
 //! [`AdminWriteError::TenantDisabled`]; the lead, 2026-12-11); an enable's
 //! binding, which must still be the plan's operator, role and tenant, at
@@ -148,6 +150,24 @@
 //! generated. A key already registered to any credential, revoked or not,
 //! is [`RegistryError::AlreadyExists`] naming
 //! `admin_credential_public_identity_key`.
+//!
+//! The key's algorithm is then checked against the deployment's signature
+//! algorithm policy (`docs/proposals/signature-algorithm-policy.md`, slice
+//! 2; identity-registry §7.3), read from the policy row: a refused one is
+//! [`AdminWriteError::AlgorithmRefused`] (400 `invalid_request`), also
+//! before any ID, so a pending request is refused before its operation
+//! exists. The approval of an `operator_enroll` or
+//! `operator_credential_add` reads the policy again, after the operation
+//! row, and checks the plan's key: an algorithm refused since the request is
+//! the same error in [`ApprovalError::Operator`] (409 `not_approvable`),
+//! and the operation stays pending. A flagged algorithm is accepted: the
+//! write that registers the credential, applied at once or at the approval,
+//! logs a WARN `signature_algorithm.flagged` and appends
+//! `admin_credential.use_flagged_algorithm` after its own events (see "Audit
+//! events"); a pending request logs the WARN only, with the credential ID
+//! its plan holds, and writes no such event. Credentials enrolled before a
+//! refusal keep working (U2). Role bindings carry no key and are not
+//! checked.
 //!
 //! The two tables have no revision (OQ-IR-16): [`disable_operator`] and
 //! [`revoke_operator_credential`] take none, and change the row only from
@@ -206,12 +226,26 @@
 //! | [`enable_role_binding`] | `admin_role_binding.enable` | expected, new |
 //! | [`disable_role_binding`] | `admin_role_binding.disable` | expected, new |
 //!
+//! An enrollment or a rotation of a key whose algorithm the signature
+//! algorithm policy flags appends one more event, last:
+//! `admin_credential.use_flagged_algorithm`, `object_id` the credential,
+//! no revisions, outcome `success`, the requester as actor (also at the
+//! approval). The shared apply steps build it; applied at once it takes a
+//! generated ID, and at the approval the flagged-use event ID of
+//! [`approve_operation_with_flagged_event`] (an approval through
+//! [`approve_operation`], which has none, of such a key is an encode error
+//! and writes nothing).
+//!
+//! [`approve_operation_with_flagged_event`]: crate::operation::approve_operation_with_flagged_event
+//! [`approve_operation`]: crate::operation::approve_operation
+//!
 //! # Order and locks
 //!
 //! In the write's savepoint: the isolation check; the requester's operator
 //! rows `FOR SHARE` (the `0005` order); for a gated write the policy row
-//! `FOR SHARE`; for a tenant binding create or enable the tenant row
-//! `FOR SHARE`; the write, whose creates and binding update take the
+//! `FOR SHARE` (an enrollment or a rotation reads its signature algorithm
+//! policy from the row it holds); for a tenant binding create or enable the
+//! tenant row `FOR SHARE`; the write, whose creates and binding update take the
 //! `recovery_state` row `FOR SHARE` (the registry's "Writes and a
 //! restoration") and whose updates lock their row; for a narrowing write
 //! the active `security_admin` it finds, `FOR SHARE`; then the audit head,
@@ -223,7 +257,9 @@
 //! "Approve", steps 3 to 7): both operators' rows `FOR SHARE`; for an
 //! enable, the binding `FOR NO KEY UPDATE` (before the operation row, in
 //! the `0005` order of the tables); the operation row
-//! `FOR NO KEY UPDATE`; for a tenant binding the tenant row `FOR SHARE`;
+//! `FOR NO KEY UPDATE`; for an enrollment or a rotation the policy row
+//! `FOR SHARE`, for its signature algorithm policy (see "Identities and
+//! credentials"); for a tenant binding the tenant row `FOR SHARE`;
 //! the registry write, as the direct write's (the `recovery_state` row
 //! `FOR SHARE`, the foreign keys' `KEY SHARE`); the one clock sample; the
 //! audit head, last.
@@ -251,8 +287,9 @@ use std::{fmt, time::SystemTime};
 use sqlx::{Postgres, Transaction};
 
 use super::workload::{check_tenant, security_admin};
-use super::{AdminRequest, AdminWriteError, Audited, widening_mode};
-use crate::identity::canonical_public_identity;
+use super::{AdminRequest, AdminWriteError, Audited, check_identity_algorithm, widening_mode};
+use crate::algorithm_enforcement::{ADMIN_CREDENTIAL_FLAGGED, warn_flagged};
+use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan};
 use crate::operation::{
@@ -261,8 +298,9 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     self, AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AdminRoleBindingChanges,
-    AuditActor, AuditEvent, InvariantKind, JsonObject, NewAdminCredentialKey, NewAdminIdentity,
-    NewAdminRoleBinding, RegistryError, Status, append_audit_event, is_valid_trust_anchor_ref,
+    AuditActor, AuditEvent, InvariantKind, JsonObject, KeyAlgorithm, NewAdminCredentialKey,
+    NewAdminIdentity, NewAdminRoleBinding, RegistryError, Status, append_audit_event,
+    is_valid_trust_anchor_ref,
 };
 use crate::trust::write::{Mode, in_savepoint};
 
@@ -403,14 +441,83 @@ fn new_credential(admin_id: &str, credential_id: &str, key: &OperatorKey) -> New
 
 /// The checks of a credential's input, before any ID: the key derives a
 /// canonical public identity, and the trust anchor reference has the
-/// `0005` format. The approve of `operator_enroll` and
-/// `operator_credential_add` runs it on the plan's key.
-pub(crate) fn check_key(key: &OperatorKey) -> Result<(), AdminWriteError> {
-    canonical_public_identity(&key.public_key_der)?;
+/// `0005` format. Returns the key's algorithm, which the signature
+/// algorithm policy checks next ([`check_policy`], which runs this).
+fn check_key(key: &OperatorKey) -> Result<KeyAlgorithm, AdminWriteError> {
+    let (_, algorithm) = canonical_public_identity_with_algorithm(&key.public_key_der)?;
     if is_valid_trust_anchor_ref(&key.trust_anchor_ref) {
-        Ok(())
+        Ok(algorithm)
     } else {
         Err(AdminWriteError::InvalidTrustAnchorRef)
+    }
+}
+
+/// The surface an operator enrollment or credential add names in its WARN
+/// lines.
+const CREDENTIAL_SURFACE: &str = "admin_credential.create";
+
+/// A credential key's algorithm and whether the signature algorithm policy
+/// flags it ([`check_policy`]).
+pub(crate) type KeyPolicy = (KeyAlgorithm, bool);
+
+/// [`check_key`], then the signature algorithm policy's check of its
+/// algorithm (`docs/proposals/signature-algorithm-policy.md`, section 5;
+/// slice 2; see "Identities and credentials"): a refused one is
+/// [`AdminWriteError::AlgorithmRefused`]. At the request after the gate and
+/// before any ID; at the approve of an `operator_enroll` or
+/// `operator_credential_add` on the plan's key, after the operation row,
+/// with the policy row read again `FOR SHARE`, never the request's.
+/// Returns the algorithm and whether it is flagged.
+pub(crate) async fn check_policy(
+    transaction: &mut Transaction<'_, Postgres>,
+    key: &OperatorKey,
+) -> Result<KeyPolicy, AdminWriteError> {
+    let algorithm = check_key(key)?;
+    let flagged = check_identity_algorithm(transaction, algorithm, CREDENTIAL_SURFACE).await?;
+    Ok((algorithm, flagged))
+}
+
+/// Built by the shared apply steps once the credential `credential_id`
+/// exists, when its key is flagged: the WARN `signature_algorithm.flagged`
+/// and the `admin_credential.use_flagged_algorithm` event, unstamped, with
+/// the requester as actor (that proposal's section 4), which the caller
+/// appends after the write's events, outcome `success`. `None` otherwise.
+fn flagged_use(
+    requester: &Requester,
+    credential_id: &str,
+    (algorithm, flagged): KeyPolicy,
+) -> Option<UnstampedEvent> {
+    flagged.then(|| {
+        warn_flagged(CREDENTIAL_SURFACE, credential_id, algorithm.policy_key());
+        operator_event(
+            requester,
+            ADMIN_CREDENTIAL_FLAGGED,
+            credential_id,
+            None,
+            None,
+        )
+    })
+}
+
+/// A write applied at once: its flagged-use event, if any, after its own
+/// events, with a generated ID, outcome `success`.
+async fn append_flagged_use(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    flagged: Option<UnstampedEvent>,
+) -> Result<(), AdminWriteError> {
+    if let Some(event) = flagged {
+        append_operator_event(transaction, request, event, OUTCOME_SUCCESS).await?;
+    }
+    Ok(())
+}
+
+/// A pending enrollment or rotation of a flagged key: the WARN only, with
+/// the credential ID the plan holds; the event waits for the approval,
+/// since no credential exists yet (that proposal's section 4).
+fn warn_flagged_pending(credential_id: &str, (algorithm, flagged): KeyPolicy) {
+    if flagged {
+        warn_flagged(CREDENTIAL_SURFACE, credential_id, algorithm.policy_key());
     }
 }
 
@@ -430,14 +537,14 @@ async fn require_security_admin_left(
 
 /// The checks of a rotation after the gate, before any ID, at the request
 /// and again at the approve: the operator exists
-/// ([`RegistryError::NotFound`]), then [`check_key`].
+/// ([`RegistryError::NotFound`]), then [`check_policy`].
 pub(crate) async fn check_credential_add(
     transaction: &mut Transaction<'_, Postgres>,
     admin_id: &str,
     key: &OperatorKey,
-) -> Result<(), AdminWriteError> {
+) -> Result<KeyPolicy, AdminWriteError> {
     registry::get_admin_identity(&mut **transaction, admin_id).await?;
-    check_key(key)
+    check_policy(transaction, key).await
 }
 
 /// A tenant binding's tenant row `FOR SHARE`, a missing one being
@@ -513,14 +620,16 @@ fn plan_time(time: SystemTime) -> Result<i64, AdminWriteError> {
 /// `created_at`, and its credential `credential_id` for `key`. No
 /// authorization, gate, check or event of its own: [`enroll_operator`] and
 /// the approve of an `operator_enroll` run those. Returns both rows and
-/// their events, unstamped, in chain order.
+/// their events, unstamped, in chain order, then the flagged-use event when
+/// `key_policy` ([`check_policy`]'s answer) flags the key (see
+/// [`flagged_use`]), which follows them.
 pub(crate) async fn apply_enroll(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
     (admin_id, credential_id): (&str, &str),
-    key: &OperatorKey,
+    (key, key_policy): (&OperatorKey, KeyPolicy),
     created_at: SystemTime,
-) -> Result<(AdminIdentity, AdminCredential, [UnstampedEvent; 2]), AdminWriteError> {
+) -> Result<EnrollApplied, AdminWriteError> {
     let identity = NewAdminIdentity {
         id: admin_id.into(),
         status: Status::Enabled,
@@ -533,22 +642,34 @@ pub(crate) async fn apply_enroll(
         operator_event(requester, IDENTITY_CREATE, &identity.id, None, None),
         operator_event(requester, CREDENTIAL_CREATE, &credential.id, None, None),
     ];
-    Ok((identity, credential, events))
+    let flagged = flagged_use(requester, &credential.id, key_policy);
+    Ok((identity, credential, events, flagged))
 }
+
+/// What [`apply_enroll`] returns: the identity, the credential, their two
+/// events and the optional flagged-use event, all unstamped.
+pub(crate) type EnrollApplied = (
+    AdminIdentity,
+    AdminCredential,
+    [UnstampedEvent; 2],
+    Option<UnstampedEvent>,
+);
 
 /// The registry write of a rotation, after its checks, with its ID chosen
 /// (D26), as [`apply_enroll`]: the credential `credential_id` of
-/// `admin_id` for `key`, and its event, unstamped.
+/// `admin_id` for `key`, its event, unstamped, and the flagged-use event
+/// when `key_policy` flags the key.
 pub(crate) async fn apply_credential_add(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
     (admin_id, credential_id): (&str, &str),
-    key: &OperatorKey,
-) -> Result<(AdminCredential, UnstampedEvent), AdminWriteError> {
+    (key, key_policy): (&OperatorKey, KeyPolicy),
+) -> Result<(AdminCredential, UnstampedEvent, Option<UnstampedEvent>), AdminWriteError> {
     let credential = new_credential(admin_id, credential_id, key);
     let row = registry::create_admin_credential(&mut **transaction, &credential).await?;
     let event = operator_event(requester, CREDENTIAL_CREATE, &row.id, None, None);
-    Ok((row, event))
+    let flagged = flagged_use(requester, &row.id, key_policy);
+    Ok((row, event, flagged))
 }
 
 /// The registry write of a binding create, after its checks, with its ID
@@ -617,12 +738,13 @@ pub async fn enroll_operator(
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
         let mode = widening_mode(transaction, acknowledge_widening, true).await?;
-        check_key(key)?;
+        let key_policy = check_policy(transaction, key).await?;
         let admin_id = request.ids.new_id(IdKind::AdminIdentity)?;
         let credential_id = request.ids.new_id(IdKind::AdminCredential)?;
         let outcome = match mode {
             Mode::Apply(outcome) => outcome,
             Mode::Pending => {
+                warn_flagged_pending(&credential_id, key_policy);
                 let plan = EnrollPlan {
                     requester_credential_id: requester.credential_id.clone(),
                     admin_id,
@@ -639,12 +761,13 @@ pub async fn enroll_operator(
             }
         };
         let ids = (admin_id.as_str(), credential_id.as_str());
-        let (identity, credential, [identity_event, credential_event]) =
-            apply_enroll(transaction, &requester, ids, key, request.now).await?;
+        let (identity, credential, [identity_event, credential_event], flagged) =
+            apply_enroll(transaction, &requester, ids, (key, key_policy), request.now).await?;
         let identity_event =
             append_operator_event(transaction, request, identity_event, outcome).await?;
         let credential_event =
             append_operator_event(transaction, request, credential_event, outcome).await?;
+        append_flagged_use(transaction, request, flagged).await?;
         Ok(Gated::Applied(Enrolled {
             identity: Audited {
                 row: identity,
@@ -680,11 +803,12 @@ pub async fn add_operator_credential(
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
         let mode = widening_mode(transaction, acknowledge_widening, true).await?;
-        check_credential_add(transaction, admin_id, key).await?;
+        let key_policy = check_credential_add(transaction, admin_id, key).await?;
         let credential_id = request.ids.new_id(IdKind::AdminCredential)?;
         let outcome = match mode {
             Mode::Apply(outcome) => outcome,
             Mode::Pending => {
+                warn_flagged_pending(&credential_id, key_policy);
                 let plan = CredentialAddPlan {
                     requester_credential_id: requester.credential_id.clone(),
                     admin_id: admin_id.into(),
@@ -699,8 +823,10 @@ pub async fn add_operator_credential(
             }
         };
         let ids = (admin_id, credential_id.as_str());
-        let (row, event) = apply_credential_add(transaction, &requester, ids, key).await?;
+        let (row, event, flagged) =
+            apply_credential_add(transaction, &requester, ids, (key, key_policy)).await?;
         let event = append_operator_event(transaction, request, event, outcome).await?;
+        append_flagged_use(transaction, request, flagged).await?;
         Ok(Gated::Applied(Audited { row, event }))
     })
     .await

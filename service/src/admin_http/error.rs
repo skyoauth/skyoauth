@@ -303,9 +303,12 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         }
         AdminWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         AdminWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
-        AdminWriteError::InvalidDestination | AdminWriteError::InvalidTrustAnchorRef => {
-            code(ErrorCode::InvalidRequest)
-        }
+        // A key the signature algorithm policy refuses: `invalid_request`,
+        // as every key refusal (`docs/proposals/signature-algorithm-policy.md`,
+        // section 5, "One code for a refused algorithm").
+        AdminWriteError::InvalidDestination
+        | AdminWriteError::InvalidTrustAnchorRef
+        | AdminWriteError::AlgorithmRefused => code(ErrorCode::InvalidRequest),
         // The write would leave no active instance security_admin: a
         // refusal by the stored state, which another write must change first.
         AdminWriteError::LastSecurityAdmin => code(ErrorCode::Conflict),
@@ -317,10 +320,13 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // the write cannot proceed in this state (a conflict with the
         // instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
-        // Effectively unreachable after the authorization: bootstrap writes
-        // the policy row in the transaction that enrolls the first
-        // operator, so no request before it is authorized. Mapped as a
-        // store failure that a retry may clear (D18: it never widens).
+        // A missing row is effectively unreachable after the
+        // authorization: bootstrap writes the policy row in the transaction
+        // that enrolls the first operator, so no request before it is
+        // authorized. A row whose signature algorithm policy is not
+        // canonical is the same refusal on a write that needs it (see the
+        // module docs). Mapped as a store failure that a retry may clear
+        // (D18: it never widens).
         AdminWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         AdminWriteError::PublicKey(err) => from_identity(err),
         AdminWriteError::Id(err) => from_id(err),
@@ -342,8 +348,7 @@ pub fn from_keyset_write(err: &KeysetWriteError) -> AdminHttpError {
         | KeysetWriteError::StoredFingerprintMismatch
         | KeysetWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         KeysetWriteError::WorkerUnavailable => code(ErrorCode::AuthUnavailable),
-        // `PolicyUnavailable` is effectively unreachable after the
-        // authorization (see [`from_admin_write`]).
+        // `PolicyUnavailable`: see [`from_admin_write`].
         KeysetWriteError::ValidationBusy | KeysetWriteError::PolicyUnavailable => {
             AdminHttpError::retry(ErrorCode::AuthUnavailable)
         }
@@ -359,14 +364,13 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
         SourceWriteError::Unauthorized => code(ErrorCode::Forbidden),
         SourceWriteError::InvalidDestination { .. }
         | SourceWriteError::AlgorithmName {
-            reason: AlgorithmNameReason::Unknown,
+            reason: AlgorithmNameReason::Unknown | AlgorithmNameReason::Refused,
             ..
         } => code(ErrorCode::InvalidRequest),
         SourceWriteError::EgressNotAllowed { .. } => code(ErrorCode::Conflict),
         SourceWriteError::UnsupportedIsolation => code(ErrorCode::ServerError),
         SourceWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // Effectively unreachable after the authorization (see
-        // [`from_admin_write`]).
+        // See [`from_admin_write`].
         SourceWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         SourceWriteError::Registry(err) => from_registry(err),
     }
@@ -433,8 +437,7 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         ApprovalError::PlanIntegrity | ApprovalError::UnsupportedIsolation => {
             code(ErrorCode::ServerError)
         }
-        // Effectively unreachable after the authorization (see
-        // [`from_admin_write`]).
+        // See [`from_admin_write`].
         ApprovalError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
         ApprovalError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
         ApprovalError::Keyset(
@@ -447,9 +450,12 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         // it, and a plan naming an operator or a binding that does not
         // exist: a refusal by the stored state, which no retry of the
         // approve fixes. Not 404, which would read as the operation missing.
+        // So is a key the signature algorithm policy refuses since the
+        // request (`docs/proposals/signature-algorithm-policy.md`, slice 2).
         ApprovalError::Operator(
             AdminWriteError::PublicKey(_)
             | AdminWriteError::InvalidTrustAnchorRef
+            | AdminWriteError::AlgorithmRefused
             | AdminWriteError::Registry(RegistryError::NotFound),
         ) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
@@ -858,7 +864,7 @@ mod tests {
                 .into_iter()
                 .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
         );
-        check(from_admin_write, rows, 14);
+        check(from_admin_write, rows, 15);
     }
 
     /// Every [`AdminWriteError`] but a registry error, with its response.
@@ -876,6 +882,7 @@ mod tests {
             (AdminWriteError::SecondApproverRequired, CONFLICT),
             (AdminWriteError::PolicyUnavailable, RETRY),
             (AdminWriteError::PublicKey(IdentityError::NotDer), INVALID),
+            (AdminWriteError::AlgorithmRefused, INVALID),
             (AdminWriteError::Id(IdError::SourceFailed), SERVER),
             (AdminWriteError::Id(IdError::Exhausted), SERVER),
         ]
@@ -1047,9 +1054,9 @@ mod tests {
         // direct write's.
         rows.extend(admin_write_rows().into_iter().map(|(err, expected)| {
             let expected = match &err {
-                AdminWriteError::PublicKey(_) | AdminWriteError::InvalidTrustAnchorRef => {
-                    NOT_APPROVABLE
-                }
+                AdminWriteError::PublicKey(_)
+                | AdminWriteError::InvalidTrustAnchorRef
+                | AdminWriteError::AlgorithmRefused => NOT_APPROVABLE,
                 _ => expected,
             };
             (ApprovalError::Operator(err), expected)

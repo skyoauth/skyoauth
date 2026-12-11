@@ -26,8 +26,8 @@ use crate::ids::IdKind;
 use crate::jwk::base64url;
 use crate::operation::{
     ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, OUTCOME_CANCELLED, OUTCOME_REJECTED,
-    RequestDigest, RevokeIds, approve_operation, cancel_operation, prepare_approval,
-    reject_operation,
+    RequestDigest, RevokeIds, approve_operation_with_flagged_event, cancel_operation,
+    prepare_approval, reject_operation,
 };
 
 /// The body of an approve: the pending operation's `request_digest`
@@ -124,26 +124,35 @@ async fn approve(
         request_digest: body.request_digest,
         expected_revision: body.expected_revision,
     };
+    // The last ID is the signature algorithm policy's flagged-use event's,
+    // written only when the approved write uses a flagged key.
     let kinds = [
         IdKind::AdministrativeOperation,
+        IdKind::AuditEvent,
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
     let object = run_write(state, peer, kinds, |transaction, call| {
         Box::pin(async move {
-            let [approve_operation_id, approve_event_id, write_event_id] = &call.ids;
+            let [
+                approve_operation_id,
+                approve_event_id,
+                write_event_id,
+                flagged_event_id,
+            ] = &call.ids;
             let ids = ApprovalIds {
                 approve_operation_id,
                 approve_event_id,
                 write_event_id,
             };
-            let applied = approve_operation(
+            let applied = approve_operation_with_flagged_event(
                 transaction,
                 call.public_identity,
                 scope_of(tenant_id.as_deref()),
                 &prepared,
                 &echo,
                 &ids,
+                flagged_event_id,
                 call.clock,
             )
             .await?;

@@ -91,7 +91,16 @@
 //! 2. `acknowledge_widening`: a request without it is
 //!    [`KeysetWriteError::WideningNotAcknowledged`];
 //! 3. the policy row `FOR SHARE`; missing (before bootstrap), it is
-//!    [`KeysetWriteError::PolicyUnavailable`] (D18);
+//!    [`KeysetWriteError::PolicyUnavailable`] (D18). Its signature
+//!    algorithm policy (`docs/proposals/signature-algorithm-policy.md`,
+//!    slice 2) is read from the same row after step 4, and every parsed key
+//!    checked against it (`check_key_policy`): a refused key, an RSA key
+//!    by its modulus size (`rsa2048` or `rsa`), is
+//!    [`KeysetWriteError::Upload`], 400 `invalid_request`, applied or
+//!    pending alike; a flagged key is logged (WARN
+//!    `signature_algorithm.flagged`) and, once a version is written, gets a
+//!    `trust_keyset_version.use_flagged_algorithm` event after the write's.
+//!    An enable checks the stored keys once parsed;
 //! 4. the version's tenant row `FOR SHARE`: a disabled tenant is
 //!    [`KeysetWriteError::TenantDisabled`] (lead decision, 2026-12-10;
 //!    after the authorization, so it is no oracle of the tenant's status).
@@ -339,9 +348,11 @@
 //!
 //! The approval of a pending create or enable takes, after the operator
 //! rows `FOR SHARE` and the operation row `FOR NO KEY UPDATE`, the
-//! operation's `tenant` row `FOR SHARE`, then the `trust_keyset` row and
-//! the rest as above: the request's order with the operation row in place
-//! of the policy row, and the `0005` order of "What 0005 adds" in the
+//! `instance_security_policy` row `FOR SHARE` for its signature algorithm
+//! policy (read again, never the request's: a key refused since the
+//! request is 409 `not_approvable`, F5), then the operation's `tenant` row
+//! `FOR SHARE`, then the `trust_keyset` row and the rest as above: the
+//! request's order with the operation row before the policy row, and the `0005` order of "What 0005 adds" in the
 //! migrations README (`administrative_operation` before the `0002` to
 //! `0004` tables, `tenant` before `trust_keyset` by name). No step of the
 //! approval asks for a stronger lock on the tenant row later (its inserts'
@@ -442,9 +453,11 @@ use sqlx::{Postgres, Transaction};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::write::{
-    GatedWriteError, Mode, WriteError, authorize_trust_admin, authorize_widening_write,
-    in_savepoint, require_read_committed,
+    GatedWriteError, Mode, WriteError, append_flagged_use, authorize_trust_admin,
+    authorize_widening_write, in_savepoint, read_algorithm_policy, require_read_committed,
 };
+use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, warn_flagged, warn_refused};
+use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
 use crate::jwk::{
     Algorithm, JwkError, JwkSet, JwkSetError, KNOWN_ALGORITHMS, KeysetFingerprint, KeysetVersion,
     OverlapError, PRIVATE_MEMBERS, ValidatedKeyset, VersionStatus, check_version_overlap,
@@ -1130,6 +1143,68 @@ fn check_create_request(
     Ok(())
 }
 
+/// The surface a keyset version create names in its WARN lines.
+pub(crate) const CREATE_SURFACE: &str = "trust_keyset_version.create";
+
+/// The surface a keyset version enable names in its WARN lines.
+const ENABLE_SURFACE: &str = "trust_keyset_version.enable";
+
+/// The signature algorithm policy's check of every key of `keys`
+/// (`docs/proposals/signature-algorithm-policy.md`, section 5), after the
+/// parse: the first key, in the set's `kid` order, whose policy key is
+/// `refused` is [`KeysetWriteError::Upload`] with its index and
+/// [`PublicJwk::policy_verdict`]'s error, after a WARN on `surface`;
+/// otherwise the policy keys of the `flagged` keys, each once, in
+/// canonical order.
+///
+/// [`PublicJwk::policy_verdict`]: crate::jwk::PublicJwk::policy_verdict
+pub(crate) fn check_key_policy(
+    keys: &ValidatedKeyset,
+    policy: &AlgorithmPolicy,
+    surface: &'static str,
+) -> Result<Vec<PolicyKey>, KeysetWriteError> {
+    let mut flagged = Vec::new();
+    for (index, key) in keys.keys().iter().enumerate() {
+        let policy_key = key.key().policy_key();
+        match key.policy_verdict(policy) {
+            Ok(AlgorithmState::Flagged) => flagged.push(policy_key),
+            Ok(_) => {}
+            Err(error) => {
+                warn_refused(surface, policy_key);
+                return Err(KeysetWriteError::Upload(JwkSetError::Key { index, error }));
+            }
+        }
+    }
+    flagged.sort_unstable();
+    flagged.dedup();
+    Ok(flagged)
+}
+
+/// The WARN `signature_algorithm.flagged` of each flagged key of the
+/// version `version_id` (that proposal's section 4): also at a pending
+/// request, which writes no event, since no version exists yet.
+pub(crate) fn warn_flagged_keys(surface: &'static str, version_id: &str, flagged: &[PolicyKey]) {
+    for key in flagged {
+        warn_flagged(surface, version_id, *key);
+    }
+}
+
+/// A direct write's flagged-use event: after the write's own event, when
+/// `flagged` holds a key, its `trust_keyset_version.use_flagged_algorithm`
+/// event `flagged_use` (the write event's [`UnstampedEvent::flagged_use`])
+/// with `event_id` (that proposal's section 4).
+async fn append_flagged_keys(
+    transaction: &mut Transaction<'_, Postgres>,
+    flagged: &[PolicyKey],
+    flagged_use: UnstampedEvent,
+    (event_id, now): (Option<&str>, SystemTime),
+) -> Result<(), KeysetWriteError> {
+    if flagged.is_empty() {
+        return Ok(());
+    }
+    append_flagged_use(transaction, flagged_use, event_id, now).await
+}
+
 /// A step function's event of a write by `requester` of `version`,
 /// unstamped (D26).
 fn unstamped(
@@ -1319,9 +1394,33 @@ pub async fn submit_create_version(
     new: &NewKeysetVersion<'_>,
     allowed: &[Algorithm],
 ) -> Result<Gated<TrustKeysetVersion>, KeysetWriteError> {
+    submit_create_version_with_flagged_event(transaction, submission, new, allowed, None).await
+}
+
+/// [`submit_create_version`] with the signature algorithm policy's
+/// flagged-use event ID (`docs/proposals/signature-algorithm-policy.md`,
+/// sections 4 and 5; slice 2). Both read the policy from the row the
+/// request locked at step 4, after the tenant's status: a key whose
+/// policy key is `refused` is [`KeysetWriteError::Upload`]
+/// (`check_key_policy`), at an applied and at a pending request alike,
+/// and nothing is written. A `flagged` key is accepted with a WARN per
+/// key; an applied create appends its
+/// `trust_keyset_version.use_flagged_algorithm` event after its own, with
+/// `flagged_event_id`, or without one (as [`submit_create_version`]) an ID
+/// from the production generator, and a pending one appends none (no
+/// version exists yet; its approval does). This entry point exists so a
+/// caller (the admin API, which draws the ID with the write's others, and
+/// tests) names that event.
+pub async fn submit_create_version_with_flagged_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    submission: &Submission<'_>,
+    new: &NewKeysetVersion<'_>,
+    allowed: &[Algorithm],
+    flagged_event_id: Option<&str>,
+) -> Result<Gated<TrustKeysetVersion>, KeysetWriteError> {
     check_create_request(new, allowed)?;
     in_savepoint(transaction, async |savepoint| {
-        submit_create_steps(savepoint, submission, new, allowed).await
+        submit_create_steps(savepoint, submission, new, allowed, flagged_event_id).await
     })
     .await
 }
@@ -1332,15 +1431,19 @@ async fn submit_create_steps(
     submission: &Submission<'_>,
     new: &NewKeysetVersion<'_>,
     allowed: &[Algorithm],
+    flagged_event_id: Option<&str>,
 ) -> Result<Gated<TrustKeysetVersion>, KeysetWriteError> {
     require_read_committed::<KeysetWriteError>(transaction).await?;
     let (requester, mode) =
         authorize_widening_write::<KeysetWriteError>(transaction, submission, new.tenant_id)
             .await?;
     require_enabled_tenant(transaction, new.tenant_id).await?;
+    let policy = read_algorithm_policy::<KeysetWriteError>(transaction).await?;
+    let flagged = check_key_policy(new.keys, &policy, CREATE_SURFACE)?;
     match mode {
         Mode::Apply(outcome) => {
             let (version, event) = apply_create_version(transaction, &requester, new).await?;
+            let flagged_use = event.flagged_use(KEYSET_VERSION_FLAGGED);
             append_stamped(
                 transaction,
                 event,
@@ -1349,6 +1452,9 @@ async fn submit_create_steps(
                 outcome,
             )
             .await?;
+            let flagged_id = (flagged_event_id, submission.now);
+            append_flagged_keys(transaction, &flagged, flagged_use, flagged_id).await?;
+            warn_flagged_keys(CREATE_SURFACE, &version.id, &flagged);
             Ok(Gated::Applied(version))
         }
         Mode::Pending => {
@@ -1376,6 +1482,7 @@ async fn submit_create_steps(
             let pending =
                 insert_pending::<KeysetWriteError>(transaction, submission, &requester, request)
                     .await?;
+            warn_flagged_keys(CREATE_SURFACE, new.id, &flagged);
             Ok(Gated::Pending(pending))
         }
     }
@@ -1459,7 +1566,8 @@ async fn status_steps(
     let requester =
         authorize_trust_admin::<KeysetWriteError>(transaction, public_identity, target.0).await?;
     let identity = read_version_identity(transaction, target.0, target.1).await?;
-    let (version, event) = apply_status(transaction, &requester, target, &identity, status).await?;
+    let (version, event, _) =
+        apply_status(transaction, &requester, target, &identity, (status, None)).await?;
     append_stamped(transaction, event, audit.event_id, audit.now, SUCCESS).await?;
     Ok(version)
 }
@@ -1500,12 +1608,23 @@ pub(crate) async fn read_version_identity(
 /// Returns the stored revision. A gated enable's pending request and its
 /// approval run exactly these (D7, D26), so the fingerprint a plan names
 /// is the one of the keys that go live.
+///
+/// With `policy`, the row's signature algorithm policy that the gated
+/// request or the approval read, an enable of a `disabled` version checks
+/// the parsed stored keys against it after the fingerprint and before the
+/// overlap check ([`check_key_policy`];
+/// `docs/proposals/signature-algorithm-policy.md`, section 5, F2): a
+/// `refused` key is [`KeysetWriteError::Upload`], and the `flagged` keys
+/// are returned with the revision. An enable of an `enabled` version is
+/// no new use (U2), so neither refused nor flagged. The ungated
+/// `enable_version`, test-only, passes none: it applies no gate either.
 async fn check_status(
     transaction: &mut Transaction<'_, Postgres>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     identity: &VersionIdentity,
     status: Status,
-) -> Result<i64, KeysetWriteError> {
+    policy: Option<&AlgorithmPolicy>,
+) -> Result<(i64, Vec<PolicyKey>), KeysetWriteError> {
     let keyset_id = identity.keyset_id.as_str();
     lock_keyset(transaction, tenant_id, keyset_id).await?;
     match status {
@@ -1517,6 +1636,10 @@ async fn check_status(
             if previous_revision != expected_revision {
                 return Err(RegistryError::StaleRevision.into());
             }
+            // Only a `disabled` to `enabled` change is a new use of the
+            // stored keys (as a checker's re-enable, U2): an enable of an
+            // enabled version is neither refused nor recorded.
+            let new_use = stored.status == Status::Disabled;
             let rows =
                 read_enabled_keyset_versions(&mut **transaction, tenant_id, keyset_id).await?;
             check_enabled_count(&rows, id)?;
@@ -1530,8 +1653,12 @@ async fn check_status(
             if keys.fingerprint().as_str() != identity.fingerprint {
                 return Err(KeysetWriteError::StoredFingerprintMismatch);
             }
+            let flagged = match policy {
+                Some(policy) if new_use => check_key_policy(&keys, policy, ENABLE_SURFACE)?,
+                Some(_) | None => Vec::new(),
+            };
             check_against(&enabled(&row, keys.set()), &compared)?;
-            Ok(previous_revision)
+            Ok((previous_revision, flagged))
         }
         Status::Disabled => {
             let previous_revision: i64 = sqlx::query_scalar(TARGET_REVISION)
@@ -1543,21 +1670,27 @@ async fn check_status(
             if previous_revision != expected_revision {
                 return Err(RegistryError::StaleRevision.into());
             }
-            Ok(previous_revision)
+            Ok((previous_revision, Vec::new()))
         }
     }
 }
 
-/// Steps 3 to 6 of a status change by `requester`: [`check_status`], then
-/// the compare-and-set. Returns the row and its event, unstamped.
+/// A status change's row, its event (unstamped) and the policy keys of its
+/// flagged keys ([`check_status`]).
+type StatusApplied = (TrustKeysetVersion, UnstampedEvent, Vec<PolicyKey>);
+
+/// Steps 3 to 6 of a status change by `requester`: [`check_status`] (with
+/// `policy`), then the compare-and-set. Returns the row, its event,
+/// unstamped, and the flagged keys.
 async fn apply_status(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
     target: (&str, &str, i64),
     identity: &VersionIdentity,
-    status: Status,
-) -> Result<(TrustKeysetVersion, UnstampedEvent), KeysetWriteError> {
-    let previous_revision = check_status(transaction, target, identity, status).await?;
+    (status, policy): (Status, Option<&AlgorithmPolicy>),
+) -> Result<StatusApplied, KeysetWriteError> {
+    let (previous_revision, flagged) =
+        check_status(transaction, target, identity, status, policy).await?;
     let (tenant_id, id, expected_revision) = target;
     let version =
         update_trust_keyset_version(&mut **transaction, tenant_id, id, expected_revision, status)
@@ -1567,26 +1700,31 @@ async fn apply_status(
         Status::Disabled => DISABLE_ACTION,
     };
     let event = unstamped(requester, action, Some(previous_revision), &version);
-    Ok((version, event))
+    Ok((version, event, flagged))
 }
 
 /// The post-authorization steps of an enable (D26): steps 2 to 6 of the
 /// version `id` of `tenant_id` at `expected_revision`, by `requester`,
 /// whom the caller authorized: the version's keyset, the parent lock, the
-/// target and its revision, the count, the overlap check of its stored
-/// keys on the in-transaction pool, and the compare-and-set. Returns the
-/// row and its `trust_keyset_version.enable` event, unstamped; the caller
-/// appends it.
+/// target and its revision, the count, the parse and the policy check of
+/// its stored keys against `policy` (the row's, which the approval read
+/// after the operation row), the overlap check on the in-transaction pool,
+/// and the compare-and-set. Returns the row, its
+/// `trust_keyset_version.enable` event, unstamped (the caller appends it),
+/// and the policy keys of its flagged keys, whose WARN it has logged.
 pub(crate) async fn apply_enable_version(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
-    tenant_id: &str,
-    id: &str,
-    expected_revision: i64,
-) -> Result<(TrustKeysetVersion, UnstampedEvent), KeysetWriteError> {
+    (tenant_id, id, expected_revision): (&str, &str, i64),
+    policy: &AlgorithmPolicy,
+) -> Result<StatusApplied, KeysetWriteError> {
     let identity = read_version_identity(transaction, tenant_id, id).await?;
     let target = (tenant_id, id, expected_revision);
-    apply_status(transaction, requester, target, &identity, Status::Enabled).await
+    let applied = (Status::Enabled, Some(policy));
+    let (version, event, flagged) =
+        apply_status(transaction, requester, target, &identity, applied).await?;
+    warn_flagged_keys(ENABLE_SURFACE, &version.id, &flagged);
+    Ok((version, event, flagged))
 }
 
 /// Requests the enable of the keyset version `id` of `tenant_id` at
@@ -1614,8 +1752,31 @@ pub async fn submit_enable_version(
     expected_revision: i64,
 ) -> Result<Gated<TrustKeysetVersion>, KeysetWriteError> {
     let target = (tenant_id, id, expected_revision);
+    submit_enable_version_with_flagged_event(transaction, submission, target, None).await
+}
+
+/// [`submit_enable_version`] of `target` (the tenant, the version ID and
+/// the expected revision) with the signature algorithm policy's
+/// flagged-use event ID, as [`submit_create_version_with_flagged_event`]:
+/// both read the policy from the row the request locked at step 4, after
+/// the tenant's status, and check the stored keys once parsed, after the
+/// fingerprint and before the overlap check, at an applied and at a
+/// pending request alike (`docs/proposals/signature-algorithm-policy.md`,
+/// section 5, F2): a re-enable of a `disabled` version with a `refused` key
+/// is [`KeysetWriteError::Upload`] and writes nothing, and a `flagged` key
+/// is accepted with a WARN, and, when applied, the
+/// `trust_keyset_version.use_flagged_algorithm` event after the enable's,
+/// with `flagged_event_id` or, without one (as [`submit_enable_version`]),
+/// an ID from the production generator. An enable of an `enabled` version
+/// is no new use, so the policy neither refuses nor records it.
+pub async fn submit_enable_version_with_flagged_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    submission: &Submission<'_>,
+    target: (&str, &str, i64),
+    flagged_event_id: Option<&str>,
+) -> Result<Gated<TrustKeysetVersion>, KeysetWriteError> {
     in_savepoint(transaction, async |savepoint| {
-        submit_enable_steps(savepoint, submission, target).await
+        submit_enable_steps(savepoint, submission, target, flagged_event_id).await
     })
     .await
 }
@@ -1625,17 +1786,21 @@ async fn submit_enable_steps(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     target: (&str, &str, i64),
+    flagged_event_id: Option<&str>,
 ) -> Result<Gated<TrustKeysetVersion>, KeysetWriteError> {
     let (tenant_id, id, expected_revision) = target;
     require_read_committed::<KeysetWriteError>(transaction).await?;
     let (requester, mode) =
         authorize_widening_write::<KeysetWriteError>(transaction, submission, tenant_id).await?;
     require_enabled_tenant(transaction, tenant_id).await?;
+    let policy = read_algorithm_policy::<KeysetWriteError>(transaction).await?;
     let identity = read_version_identity(transaction, tenant_id, id).await?;
+    let enable = (Status::Enabled, Some(&policy));
     match mode {
         Mode::Apply(outcome) => {
-            let (version, event) =
-                apply_status(transaction, &requester, target, &identity, Status::Enabled).await?;
+            let (version, event, flagged) =
+                apply_status(transaction, &requester, target, &identity, enable).await?;
+            let flagged_use = event.flagged_use(KEYSET_VERSION_FLAGGED);
             append_stamped(
                 transaction,
                 event,
@@ -1644,10 +1809,20 @@ async fn submit_enable_steps(
                 outcome,
             )
             .await?;
+            let flagged_id = (flagged_event_id, submission.now);
+            append_flagged_keys(transaction, &flagged, flagged_use, flagged_id).await?;
+            warn_flagged_keys(ENABLE_SURFACE, &version.id, &flagged);
             Ok(Gated::Applied(version))
         }
         Mode::Pending => {
-            check_status(transaction, target, &identity, Status::Enabled).await?;
+            let (_, flagged) = check_status(
+                transaction,
+                target,
+                &identity,
+                Status::Enabled,
+                Some(&policy),
+            )
+            .await?;
             let plan = EnablePlan {
                 requester_credential_id: requester.credential_id.clone(),
                 version_id: id.into(),
@@ -1663,6 +1838,7 @@ async fn submit_enable_steps(
             let pending =
                 insert_pending::<KeysetWriteError>(transaction, submission, &requester, request)
                     .await?;
+            warn_flagged_keys(ENABLE_SURFACE, id, &flagged);
             Ok(Gated::Pending(pending))
         }
     }

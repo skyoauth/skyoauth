@@ -23,7 +23,14 @@
 //!    a policy row another transaction committed meanwhile; bootstrap then
 //!    locks the row and reads the recovery state again, as above, and is
 //!    `AlreadyClosed`, adopts the row or is
-//!    [`BootstrapError::InstanceIdMismatch`] (see "Closure").
+//!    [`BootstrapError::InstanceIdMismatch`] (see "Closure"). Then read
+//!    the held or inserted row's signature algorithm policy
+//!    (`docs/proposals/signature-algorithm-policy.md`, slice 2) and check
+//!    the credential key's algorithm against it: a refused one is
+//!    [`BootstrapError::AlgorithmRefused`], after a WARN
+//!    `signature_algorithm.refused`, and nothing is written; a flagged one
+//!    is a WARN `signature_algorithm.flagged` once the credential exists,
+//!    and no event (bootstrap is one event, below).
 //! 2. Insert the `recovery_state` row: the effective `instance_id`,
 //!    `bootstrap_closed = true`, the recovery public key and
 //!    `recovery_key_epoch = 1` (the first epoch, `0005`), at revision 1.
@@ -254,13 +261,15 @@ use super::{
     NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, RegistryError, Status,
     append_audit_event, create_admin_credential, create_admin_identity, create_admin_role_binding,
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
-    is_reserved_actor_id,
+    get_signature_algorithm_policy, is_reserved_actor_id,
     model::since_epoch,
     operator::{check_trust_anchor_ref, derive_public_identity},
     recovery::recovery_key,
 };
 #[cfg(feature = "test-support")]
 use super::{NewAdminCredential, insert_admin_credential};
+use crate::algorithm_enforcement::{Refused, check_new_use, warn_flagged};
+use crate::algorithm_policy::PolicyKey;
 
 /// The length of a raw Ed25519 public key, the only recovery key bootstrap
 /// accepts (identity-registry section 5.2, provisional lead pick,
@@ -471,6 +480,12 @@ pub enum BootstrapError {
     /// is not the request's. Neither value is carried. Bootstrap is still
     /// open.
     InstanceIdMismatch,
+    /// The credential key's algorithm is one the signature algorithm policy
+    /// of the policy row refuses (`docs/proposals/signature-algorithm-policy.md`,
+    /// section 5; slice 2), checked after step 1 locked the row; the server
+    /// logs a WARN `signature_algorithm.refused` naming the algorithm. No
+    /// detail, no value. Bootstrap is still open.
+    AlgorithmRefused,
     /// Invalid input or a store failure; see the module docs.
     /// [`RegistryError::Retry`] means retry the whole transaction.
     Store(RegistryError),
@@ -483,6 +498,9 @@ impl fmt::Display for BootstrapError {
             Self::InstanceIdMismatch => f.write_str(
                 "the instance security policy holds another instance ID; bootstrap is still open",
             ),
+            Self::AlgorithmRefused => f.write_str(
+                "the credential key's algorithm is refused by the signature algorithm policy",
+            ),
             Self::Store(err) => write!(f, "bootstrap failed: {err}"),
         }
     }
@@ -491,7 +509,7 @@ impl fmt::Display for BootstrapError {
 impl std::error::Error for BootstrapError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::AlreadyClosed | Self::InstanceIdMismatch => None,
+            Self::AlreadyClosed | Self::InstanceIdMismatch | Self::AlgorithmRefused => None,
             Self::Store(err) => Some(err),
         }
     }
@@ -725,6 +743,36 @@ pub async fn bootstrap_instance<R: BootstrapInput>(
     }
 }
 
+/// The surface bootstrap names in its WARN lines.
+const BOOTSTRAP_SURFACE: &str = "bootstrap";
+
+/// The end of step 1: the signature algorithm policy of the policy row,
+/// which step 1 holds `FOR UPDATE` or inserted (with the column's default),
+/// so it is read without a lock of its own
+/// (`docs/proposals/signature-algorithm-policy.md`, section 2, L3), and the
+/// credential key's algorithm checked against it: a `refused` one is
+/// [`BootstrapError::AlgorithmRefused`], after a WARN. Returns the policy
+/// key of a `flagged` one, which bootstrap logs once it has enrolled the
+/// credential; it appends no event for it (bootstrap is one event; that
+/// proposal's section 4). The test-only identity string has no key and is
+/// checked as the `ed25519` it records.
+async fn check_algorithm(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &sealed::Fields<'_>,
+) -> Result<Option<PolicyKey>, BootstrapError> {
+    let algorithm = match request.credential {
+        Credential::Key(der) => derive_public_identity(der)?.1,
+        #[cfg(feature = "test-support")]
+        Credential::Identity(_) => KeyAlgorithm::Ed25519,
+    };
+    let policy = get_signature_algorithm_policy(&mut **transaction).await?;
+    let key = algorithm.policy_key();
+    match check_new_use(&policy, BOOTSTRAP_SURFACE, key) {
+        Ok(flagged) => Ok(flagged.then_some(key)),
+        Err(Refused) => Err(BootstrapError::AlgorithmRefused),
+    }
+}
+
 /// Steps 1 to 4, in the savepoint of [`bootstrap_instance`].
 async fn bootstrap_steps(
     transaction: &mut Transaction<'_, Postgres>,
@@ -732,6 +780,9 @@ async fn bootstrap_steps(
 ) -> Result<BootstrapOutcome, BootstrapError> {
     // Step 1: lock, adopt or insert the policy row, after checking closure.
     let instance_id = claim_policy(transaction, request).await?;
+    // Then the signature algorithm policy of that row, which bootstrap
+    // holds `FOR UPDATE` or inserted (slice 2).
+    let key = check_algorithm(transaction, request).await?;
 
     // Step 2: the recovery state closes bootstrap.
     let recovery = sqlx::query(INSERT_RECOVERY_STATE)
@@ -814,6 +865,10 @@ async fn bootstrap_steps(
         },
     )
     .await?;
+    // A flagged key: the WARN only, no event (bootstrap is one event).
+    if let Some(key) = key {
+        warn_flagged(BOOTSTRAP_SURFACE, &credential.id, key);
+    }
 
     Ok(BootstrapOutcome {
         instance_id,

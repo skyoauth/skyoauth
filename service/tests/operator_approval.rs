@@ -28,6 +28,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod log_capture;
 
 use std::{
     fmt::Debug,
@@ -36,17 +37,19 @@ use std::{
 
 use common::TestDb;
 use ed25519_dalek::SigningKey;
+use log_capture::{Captured, warn};
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin::{self, AdminRequest, AdminWriteError, OperatorKey, RoleBindingCreate},
-    admin_http::{AdminHttpError, from_approval},
+    admin_http::{AdminHttpError, from_admin_write, from_approval},
+    algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     identity::canonical_public_identity,
     ids::{IdGenerator, IdKind, test_support::SequentialIds},
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{
         Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, DigestEnvelope,
         Gated, OperationKind, PendingOperation, PreparedApproval, RevokeIds, approve_operation,
-        cancel_operation, prepare_approval, reject_operation,
+        approve_operation_with_flagged_event, cancel_operation, prepare_approval, reject_operation,
     },
     persistence::{
         self, PgPool,
@@ -1965,4 +1968,257 @@ async fn every_operator_kind_applies_as_the_runtime_role() {
     }
     assert_chain_intact(&pool).await;
     db.drop([pool, runtime]).await;
+}
+
+/// Sets the row's signature algorithm policy to `ed25519 = state`, the
+/// others allowed, as the startup mirror would, without a revision bump.
+async fn set_ed25519(pool: &PgPool, state: AlgorithmState) {
+    let policy = AlgorithmPolicy::default().with(PolicyKey::Ed25519, state);
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(policy.canonical())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// No ID of the kinds a gated operator write draws was taken from `ids`.
+fn no_id_taken(ids: &SequentialIds, seed: u64) {
+    let fresh = SequentialIds::with_seed(seed);
+    for kind in [
+        IdKind::AdminIdentity,
+        IdKind::AdminCredential,
+        IdKind::AdminRoleBinding,
+        IdKind::AuditEvent,
+        IdKind::AdministrativeOperation,
+    ] {
+        assert_eq!(ids.new_id(kind), fresh.new_id(kind), "{kind:?}");
+    }
+}
+
+/// The ID [`approve_flagged`] gives the flagged-use event of `op`.
+fn flagged_event_id(op: &str) -> String {
+    format!("evt_flag_{op}")
+}
+
+/// Prepares and approves `pending` by [`KEY_SEC2`] at `at(10)` through
+/// the entry point that carries a flagged-use event ID, in a transaction
+/// committed either way.
+async fn approve_flagged(
+    pool: &PgPool,
+    pending: &PendingOperation,
+) -> Result<Applied, ApprovalError> {
+    let prepared = prepare(pool, KEY_SEC2, &pending.id).await?;
+    let (approve_operation_id, approve_event_id, write_event_id) =
+        approval_ids(&pending.id, KEY_SEC2);
+    let flagged = flagged_event_id(&pending.id);
+    let mut transaction = pool.begin().await.unwrap();
+    let result = approve_operation_with_flagged_event(
+        &mut transaction,
+        KEY_SEC2,
+        INSTANCE,
+        &prepared,
+        &echo(pending),
+        &ApprovalIds {
+            approve_operation_id: &approve_operation_id,
+            approve_event_id: &approve_event_id,
+            write_event_id: &write_event_id,
+        },
+        &flagged,
+        &Fixed(at(10)),
+    )
+    .await;
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// The events of the action `admin_credential.use_flagged_algorithm`.
+async fn flagged_events(pool: &PgPool) -> Vec<Event> {
+    events(pool)
+        .await
+        .into_iter()
+        .filter(|event| event.3 == "admin_credential.use_flagged_algorithm")
+        .collect()
+}
+
+/// The signature algorithm policy on the operator kinds
+/// (`docs/proposals/signature-algorithm-policy.md`, slice 2, on S5c's
+/// flow). A refused key algorithm refuses an enrollment's and a
+/// rotation's request, `AlgorithmRefused`, 400 `invalid_request`, with no
+/// operation, no event and no ID taken; a binding carries no key and is
+/// not checked. The approval reads the policy again after the operation
+/// row: an algorithm refused since the request is `AlgorithmRefused`, 409
+/// `not_approvable`, nothing written and the operation still pending. A
+/// flagged one is approved with one `admin_credential.use_flagged_algorithm`
+/// event after the write's, by the requester, with a WARN; a pending
+/// request writes no such event (only its WARN, with the planned credential
+/// ID); the original `approve_operation`, which brings no ID for it,
+/// applies with an ID from the production generator; an allowed one writes
+/// none.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signature_algorithm_policy_gates_the_operator_kinds() {
+    let (db, pool) = seeded().await;
+    let (logs, guard) = Captured::start();
+    let ed25519 = "ed25519";
+    let surface = "admin_credential.create";
+
+    // Refused at the request.
+    set_ed25519(&pool, AlgorithmState::Refused).await;
+    let before = snapshot(&pool).await;
+    let refusing = SequentialIds::with_seed(71);
+    for write in [Write::Enroll(11), Write::AddCredential(12)] {
+        let result = submit(&pool, &refusing, KEY_SEC, write).await;
+        let err = result.as_ref().map(|_| ()).unwrap_err();
+        assert_eq!(
+            (
+                from_admin_write(err).status().as_u16(),
+                from_admin_write(err).code().as_str()
+            ),
+            (400, "invalid_request")
+        );
+        refused(result, "AlgorithmRefused");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    no_id_taken(&refusing, 71);
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("refused", surface, None, ed25519),
+            warn("refused", surface, None, ed25519),
+        ]
+    );
+    // A binding carries no key: still pending.
+    let ids = SequentialIds::new();
+    pending(&pool, &ids, Write::CreateBinding(AUD, None)).await;
+
+    // Requested while allowed, approved after a narrowing: 409, pending.
+    set_ed25519(&pool, AlgorithmState::Allowed).await;
+    let enroll = pending(&pool, &ids, Write::Enroll(13)).await;
+    let add = pending(&pool, &ids, Write::AddCredential(14)).await;
+    assert_eq!(logs.take(&[]), []);
+    set_ed25519(&pool, AlgorithmState::Refused).await;
+    let before = snapshot(&pool).await;
+    for pending in [&enroll, &add] {
+        let err = approve_flagged(&pool, pending).await.unwrap_err();
+        assert_eq!(format!("{err:?}"), "Operator(AlgorithmRefused)");
+        assert_eq!(wire(&from_approval(&err)), (409, "not_approvable"));
+        assert_pending(&pool, &pending.id).await;
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("refused", surface, None, ed25519),
+            warn("refused", surface, None, ed25519),
+        ]
+    );
+
+    // Flagged: the same operations apply, each with its event.
+    set_ed25519(&pool, AlgorithmState::Flagged).await;
+    let Applied::OperatorEnrolled { credential, .. } =
+        approve_flagged(&pool, &enroll).await.unwrap()
+    else {
+        panic!("not an enrollment");
+    };
+    let enrolled = credential.id;
+    let tail = events(&pool).await;
+    let (_, _, write_event_id) = approval_ids(&enroll.id, KEY_SEC2);
+    let flag = event(
+        &flagged_event_id(&enroll.id),
+        "adm_sec",
+        "admin_credential.use_flagged_algorithm",
+        &enrolled,
+        (None, None),
+        "success",
+        10,
+    );
+    // The identity's event, the credential's (the plan's ID), then the
+    // flagged use, last.
+    let last = &tail[tail.len() - 3..];
+    assert_eq!(
+        (last[0].0.as_str(), last[1].3.as_str()),
+        (write_event_id.as_str(), "admin_credential.create")
+    );
+    assert_eq!(last[2], flag);
+    let Applied::OperatorCredential(added) = approve_flagged(&pool, &add).await.unwrap() else {
+        panic!("not a rotation");
+    };
+    let tail = events(&pool).await;
+    let last = &tail[tail.len() - 2..];
+    assert_eq!(
+        (last[0].3.as_str(), last[0].4.as_str()),
+        ("admin_credential.create", added.id.as_str())
+    );
+    assert_eq!(last[1].0, flagged_event_id(&add.id));
+    assert_eq!(
+        last[1].2,
+        AuditActor::Operator("adm_sec".into()).canonical_json()
+    );
+    assert_eq!(flagged_events(&pool).await.len(), 2);
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("flagged", surface, Some(&enrolled), ed25519),
+            warn("flagged", surface, Some(&added.id), ed25519),
+        ]
+    );
+
+    // A pending request writes no flagged-use event, only its WARN.
+    let enroll = pending(&pool, &ids, Write::Enroll(15)).await;
+    assert_eq!(flagged_events(&pool).await.len(), 2);
+    let plan = operation(&pool, &enroll.id).await.immutable_plan;
+    let planned = plan["credential_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        logs.take(&[]),
+        [warn("flagged", surface, Some(&planned), ed25519)]
+    );
+
+    // Through the original `approve_operation`, which brings no ID for the
+    // event: applied, with an ID from the production generator.
+    let legacy = pending(&pool, &ids, Write::Enroll(16)).await;
+    let Applied::OperatorEnrolled { credential, .. } =
+        prepare_and_approve(&pool, KEY_SEC2, &legacy).await.unwrap()
+    else {
+        panic!("not an enrollment");
+    };
+    let flagged = flagged_events(&pool).await;
+    assert_eq!(flagged.len(), 3);
+    let generated = flagged[2].0.strip_prefix("evt_").unwrap();
+    assert_eq!(generated.len(), 26, "{}", flagged[2].0);
+    assert!(
+        generated
+            .bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{}",
+        flagged[2].0
+    );
+    assert_eq!(events(&pool).await.last(), flagged.last());
+    assert_eq!(
+        flagged[2],
+        event(
+            &flagged[2].0,
+            "adm_sec",
+            "admin_credential.use_flagged_algorithm",
+            &credential.id,
+            (None, None),
+            "success",
+            10,
+        )
+    );
+    assert_eq!(
+        logs.take(&[]),
+        [
+            warn("flagged", surface, Some(&credential.id), ed25519),
+            warn("flagged", surface, Some(&credential.id), ed25519),
+        ]
+    );
+
+    // Allowed again: the approval writes no flagged-use event.
+    set_ed25519(&pool, AlgorithmState::Allowed).await;
+    approve_flagged(&pool, &enroll).await.unwrap();
+    assert_eq!(flagged_events(&pool).await.len(), 3);
+    assert_eq!(logs.take(&[]), []);
+    drop(guard);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
 }

@@ -556,12 +556,14 @@ pub use model::{
 pub(crate) use model::{EARLIEST_MICROSECONDS, LATEST_MICROSECONDS, floor_to_microsecond};
 pub use operation::{
     AdministrativeOperation, ApprovalAuthority, NewAdministrativeOperation, RolesHeld,
-    authorize_approval_locked, authorize_roles_locked, lock_administrative_operation,
-    lock_instance_security_policy, lock_instance_security_policy_shared,
+    authorize_approval_locked, authorize_roles_locked, get_signature_algorithm_policy,
+    lock_administrative_operation, lock_instance_security_policy,
+    lock_instance_security_policy_shared, share_signature_algorithm_policy,
 };
 pub(crate) use operation::{
     consume_administrative_operation, insert_administrative_operation,
     revoke_administrative_operation, set_widening_second_approver,
+    share_available_signature_algorithm_policy,
 };
 pub use operation::{get_administrative_operation, list_open_administrative_operations};
 pub use operator::{
@@ -597,7 +599,7 @@ pub use recovery::{
     RecoveryState, RecoveryStatus, Restoration, RestoreError, RestoreRequest, Restored,
     RevokedPage, SignedRecoveryResponse, StatusError, StatusQuery, get_recovery_state,
     issue_recovery_challenge, preview_recovery_response, read_recovery_status, restore_operator,
-    revoked_by_restoration,
+    restore_operator_with_flagged_event, revoked_by_restoration,
 };
 pub use selection::{Selection, SelectionError, select_grant};
 pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};

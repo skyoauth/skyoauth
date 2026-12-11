@@ -372,7 +372,11 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   (`NotRestorableReason::KeyAlgorithm`) and writes nothing, and the preview
   refuses it the same way (`docs/proposals/signature-algorithm-policy.md`,
   "Restore: the replacement key's algorithm", its pick under L5, built in
-  slice 1b).
+  slice 1b). Since slice 2 the issue refuses a replacement key whose
+  algorithm the signature algorithm policy refuses (`invalid_request` on
+  the local socket), and the restoration and the preview, reading the
+  policy row again, refuse such a recorded algorithm as `not_restorable`
+  with the same reason as a `NULL` one (§7.3).
 - **Single use.** The consume statement is the only single-use
   mechanism, and only the restoration runs it (lead ruling: no consume
   function of its own). One statement marks the challenge consumed only
@@ -427,10 +431,14 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   assignment and changes no workload registry row. It refuses a new key
   equal to the current one; the table keeps no older key, so reusing an
   older retired key is not refused (a follow-up). It appends two events
-  last (lead ruling): `admin_identity.restore` with the new operator's ID
-  as `object_id` and no revisions, then `recovery_state.rotate_key` with
-  the `instance_id` as `object_id` and the `RecoveryState` revisions before
-  and after (inferred: the envelope has no member for the operation). The
+  last but the flagged-use event (lead ruling): `admin_identity.restore`
+  with the new operator's ID as `object_id` and no revisions, then
+  `recovery_state.rotate_key` with the `instance_id` as `object_id` and the
+  `RecoveryState` revisions before and after (inferred: the envelope has no
+  member for the operation); when the signature algorithm policy flags the
+  replacement key's algorithm, `admin_credential.use_flagged_algorithm`
+  with the new credential's ID as `object_id` follows them, by the same
+  actor (`docs/proposals/signature-algorithm-policy.md`, section 4). The
   local transport's reply carries the number of revoked credentials and a
   bounded number of their IDs (the transport's page size, pinned by the
   wire fixture), the first in byte order; `status` returns the rest. Both
@@ -760,6 +768,14 @@ slice 1a)
   credential or checker, and a recovery challenge's
   `credential_key_algorithm` (§5.2, §7.3), add no action name and no
   envelope member: the events of those writes are unchanged (inferred).
+  A write that enrolls or enables a key whose algorithm the signature
+  algorithm policy flags appends one more event after its own,
+  `<entity>.use_flagged_algorithm`, `<entity>` the object that now uses
+  the key: `admin_credential`, `resource_server_checker`,
+  `trust_keyset_version` and `trust_source`, with the write's actor and
+  object and no revisions; bootstrap writes none
+  (`docs/proposals/signature-algorithm-policy.md`, section 4, its picks;
+  slice 2).
 
 ## 6. Scopes
 
@@ -858,6 +874,18 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   uncompressed point). It MUST refuse RSA, other curves and Ed448, at
   enrollment and at the handshake (the user, 2026-11-27, relayed by the
   lead).
+- A deployment's signature algorithm policy MAY refuse either accepted
+  algorithm, or both (the user, 2026-12-04, U1;
+  `docs/proposals/signature-algorithm-policy.md`, slice 2a). A refused
+  algorithm refuses new use only (U2): an operator enrollment, credential
+  add or bootstrap, a checker create, a checker key rotation or re-enable,
+  and the issue and restore of a recovery challenge whose replacement key
+  has it. Credentials and checkers already enrolled with it keep working,
+  and the handshake does not read the policy. A flagged algorithm is
+  accepted with a `use_flagged_algorithm` event (IR-059) and a WARN line,
+  except at bootstrap and at the issue of a recovery challenge, which, like
+  a pending request, write the WARN line only (no credential exists yet). The policy only narrows: it never makes an identity
+  accept another algorithm.
 - Enforced by `canonical_public_identity` (`service/src/identity.rs`) before
   the hash: exactly one DER SPKI form each, Ed25519 with its parameters absent
   and a 32-octet key, P-256 with the `prime256v1` named curve and a 65-octet

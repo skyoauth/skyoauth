@@ -272,7 +272,11 @@
 //! `FOR NO KEY UPDATE` (its approve); the pending operation row `FOR NO KEY UPDATE`
 //! (approve, cancel, reject); the policy row `FOR NO KEY UPDATE` (the
 //! toggle, request and approve) or `FOR SHARE` (a keyset or source
-//! request); the `tenant` row `FOR SHARE` (a keyset request, after the
+//! request; and, read again for the signature algorithm policy, the
+//! approve of a keyset create or enable, a source create or update, an
+//! `operator_enroll` or an `operator_credential_add`, after the operation
+//! row; `docs/proposals/signature-algorithm-policy.md`, slice 2); the
+//! `tenant` row `FOR SHARE` (a keyset request, after the
 //! policy row, and a keyset approve, after the operation row; see
 //! [`crate::trust::keyset`], "Order and locks"; a tenant role binding's
 //! request after the policy row and its approve after the operation row;
@@ -318,7 +322,8 @@ use std::{
 };
 
 pub use approval::{
-    PreparedApproval, approve_operation, cancel_operation, prepare_approval, reject_operation,
+    PreparedApproval, approve_operation, approve_operation_with_flagged_event, cancel_operation,
+    prepare_approval, reject_operation,
 };
 pub use digest::{
     DIGEST_PREFIX, DigestEnvelope, DigestLengthError, NotCanonical, RequestDigest, canonical_plan,
@@ -602,6 +607,21 @@ impl UnstampedEvent {
             previous_revision: self.previous_revision,
             new_revision: self.new_revision,
             outcome: outcome.into(),
+        }
+    }
+
+    /// The `<entity>.use_flagged_algorithm` event `action` of the write
+    /// whose event this is (`docs/proposals/signature-algorithm-policy.md`,
+    /// section 4): the same tenant, actor and object, and no revision,
+    /// since it records a use of the row, not a change (inferred).
+    pub(crate) fn flagged_use(&self, action: &'static str) -> Self {
+        Self {
+            tenant_id: self.tenant_id.clone(),
+            actor: self.actor.clone(),
+            action,
+            object_id: self.object_id.clone(),
+            previous_revision: None,
+            new_revision: None,
         }
     }
 }

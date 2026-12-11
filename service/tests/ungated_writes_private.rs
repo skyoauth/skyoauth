@@ -709,7 +709,7 @@ persistence/registry/recovery.rs | async fn issue_steps( | append_audit_event | 
 persistence/registry/recovery.rs | async fn restore_steps( | create_admin_identity | 1
 persistence/registry/recovery.rs | async fn restore_steps( | insert_admin_credential | 1
 persistence/registry/recovery.rs | async fn restore_steps( | create_admin_role_binding | 1
-persistence/registry/recovery.rs | async fn restore_steps( | append_audit_event | 2
+persistence/registry/recovery.rs | async fn restore_steps( | append_audit_event | 3
 operation/approval.rs | use crate::persistence::registry::{ | append_audit_event | 1
 operation/approval.rs | use crate::persistence::registry::{ | consume_administrative_operation | 1
 operation/approval.rs | use crate::persistence::registry::{ | insert_administrative_operation | 1
@@ -732,6 +732,8 @@ trust/keyset.rs |         impl Drop for Db { | create_admin_credential | 1
 trust/keyset.rs |         impl Drop for Db { | create_admin_role_binding | 1
 trust/source.rs | use crate::persistence::registry::{ | append_audit_event | 1
 trust/source.rs | async fn append_stamped( | append_audit_event | 1
+trust/write.rs | use crate::persistence::registry::{ | append_audit_event | 1
+trust/write.rs | pub(crate) async fn append_flagged_use<E: From<RegistryError>>( | append_audit_event | 1
 audit_sink/forward.rs |     impl Drop for Db { | append_audit_event | 1
 persistence/registry/mirror.rs | use super::{ | append_audit_event | 1
 persistence/registry/mirror.rs | async fn append_mirror_event( | append_audit_event | 1
@@ -845,6 +847,7 @@ admin/workload.rs | pub async fn update_resource_server( | update_resource_serve
 admin/workload.rs | pub async fn update_resource_server( | write_resource_server | 1
 admin/workload.rs | pub async fn update_resource_server_checker( | update_resource_server_checker | 1
 admin/workload.rs | pub async fn update_resource_server_checker( | write_checker | 1
+admin/workload.rs | async fn append_flagged_checker( | append_event | 1
 admin/workload.rs | pub async fn update_tenant( | append_event | 1
 admin/workload.rs | pub async fn update_tenant( | update_tenant | 2
 admin/workload.rs | pub async fn add_service_identity_resource_server( | add_service_identity_resource_server | 2
@@ -897,6 +900,7 @@ admin/operator.rs | pub async fn create_role_binding( | append_operator_event | 
 admin/operator.rs | pub async fn enable_role_binding( | append_operator_event | 1
 admin/operator.rs | pub async fn disable_role_binding( | update_admin_role_binding | 1
 admin/operator.rs | pub async fn disable_role_binding( | append_operator_event | 1
+admin/operator.rs | async fn append_flagged_use( | append_operator_event | 1
 persistence/registry/instance.rs | pub(crate) async fn create_egress_allowlist_entry<'e>( | create_egress_allowlist_entry | 1
 persistence/registry/instance.rs | pub(crate) async fn update_egress_allowlist_entry<'e>( | update_egress_allowlist_entry | 1
 persistence/registry/mod.rs | pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist_entry}; | create_egress_allowlist_entry | 1
@@ -964,6 +968,7 @@ operation/approval.rs | async fn approve_steps( | apply_operator_enable | 1
 operation/approval.rs | async fn approve_steps( | approve_steps | 1
 operation/approval.rs | async fn revoke_steps( | revoke_steps | 1
 operation/approval.rs | pub async fn approve_operation( | approve_steps | 1
+operation/approval.rs | pub async fn approve_operation_with_flagged_event( | approve_steps | 1
 admin/operator.rs | async fn request_pending( | request_pending | 1
 admin/operator.rs | pub(crate) async fn apply_enroll( | apply_enroll | 1
 admin/operator.rs | pub(crate) async fn apply_credential_add( | apply_credential_add | 1
@@ -999,7 +1004,7 @@ persistence/registry/bootstrap.rs | pub async fn bootstrap_instance<R: Bootstrap
 persistence/registry/recovery.rs | async fn issue_steps( | issue_steps | 1
 persistence/registry/recovery.rs | async fn restore_steps( | restore_steps | 1
 persistence/registry/recovery.rs | pub async fn issue_recovery_challenge<R: IssueInput>( | issue_steps | 1
-persistence/registry/recovery.rs | pub async fn restore_operator( | restore_steps | 1
+persistence/registry/recovery.rs | async fn restore_with( | restore_steps | 1
 trust/keyset.rs | async fn append_stamped( | append_stamped | 1
 trust/keyset.rs | async fn create_steps( | append_stamped | 1
 trust/keyset.rs | async fn create_steps( | create_steps | 1
@@ -1014,8 +1019,8 @@ trust/keyset.rs | async fn submit_enable_steps( | append_stamped | 1
 trust/keyset.rs | async fn submit_enable_steps( | insert_pending | 1
 trust/keyset.rs | async fn submit_enable_steps( | submit_enable_steps | 1
 trust/keyset.rs | pub async fn disable_version( | set_status | 1
-trust/keyset.rs | pub async fn submit_create_version( | submit_create_steps | 1
-trust/keyset.rs | pub async fn submit_enable_version( | submit_enable_steps | 1
+trust/keyset.rs | pub async fn submit_create_version_with_flagged_event( | submit_create_steps | 1
+trust/keyset.rs | pub async fn submit_enable_version_with_flagged_event( | submit_enable_steps | 1
 trust/keyset.rs | pub(super) async fn create_version( | create_steps | 1
 trust/keyset.rs | pub(super) async fn enable_version( | set_status | 1
 trust/keyset.rs | use crate::operation::{ | insert_pending | 1
@@ -1030,8 +1035,8 @@ trust/source.rs | async fn submit_update_steps( | insert_pending | 1
 trust/source.rs | async fn submit_update_steps( | submit_update_steps | 1
 trust/source.rs | async fn update_steps( | append_stamped | 1
 trust/source.rs | async fn update_steps( | update_steps | 1
-trust/source.rs | pub async fn submit_create_source( | submit_create_steps | 1
-trust/source.rs | pub async fn submit_update_source( | submit_update_steps | 1
+trust/source.rs | pub async fn submit_create_source_with_flagged_event( | submit_create_steps | 1
+trust/source.rs | pub async fn submit_update_source_with_flagged_event( | submit_update_steps | 1
 trust/source.rs | pub(super) async fn create_source( | create_steps | 1
 trust/source.rs | pub(super) async fn update_source( | update_steps | 1
 trust/source.rs | use crate::operation::{ | insert_pending | 1

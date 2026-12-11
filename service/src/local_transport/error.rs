@@ -134,6 +134,10 @@ pub(super) fn from_registry(err: &RegistryError) -> ErrorCode {
 pub(super) fn from_bootstrap(err: &BootstrapError) -> ErrorCode {
     match err {
         BootstrapError::AlreadyClosed | BootstrapError::InstanceIdMismatch => ErrorCode::Conflict,
+        // A key the signature algorithm policy refuses: `invalid_request`,
+        // as every key refusal (`docs/proposals/signature-algorithm-policy.md`,
+        // section 5).
+        BootstrapError::AlgorithmRefused => ErrorCode::InvalidRequest,
         BootstrapError::Store(err) => from_registry(err),
     }
 }
@@ -142,6 +146,8 @@ pub(super) fn from_bootstrap(err: &BootstrapError) -> ErrorCode {
 pub(super) fn from_challenge(err: &ChallengeError) -> ErrorCode {
     match err {
         ChallengeError::NotIssuable => ErrorCode::Conflict,
+        // As a bootstrap's.
+        ChallengeError::AlgorithmRefused => ErrorCode::InvalidRequest,
         ChallengeError::Store(err) => from_registry(err),
     }
 }
@@ -364,8 +370,16 @@ mod tests {
             ErrorCode::AuthUnavailable
         );
         assert_eq!(
+            from_bootstrap(&BootstrapError::AlgorithmRefused),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
             from_challenge(&ChallengeError::NotIssuable),
             ErrorCode::Conflict
+        );
+        assert_eq!(
+            from_challenge(&ChallengeError::AlgorithmRefused),
+            ErrorCode::InvalidRequest
         );
         assert_eq!(
             from_challenge(&ChallengeError::Store(RegistryError::Other(

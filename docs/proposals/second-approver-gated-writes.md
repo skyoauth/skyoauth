@@ -2533,7 +2533,17 @@ the other's `security_admin` binding at once deadlock, and one fails with
 refused). None of the four writes narrows, so the approve repeats no
 last-`security_admin` check. The domain events are the direct write's,
 the requester's, outcome `success`; an enrollment's second event takes the
-plan's `credential_event_id`, since `ApprovalIds` stays three IDs. No
+plan's `credential_event_id`, since `ApprovalIds` stays three IDs.
+Since slice 2 of `docs/proposals/signature-algorithm-policy.md`, an
+enrollment's and a rotation's request also refuse a key whose algorithm
+the signature algorithm policy refuses (`AlgorithmRefused`, 400, before
+any ID), and their approve reads the policy row `FOR SHARE` again after
+the operation row and refuses such a key with the same error (409
+`not_approvable`, the operation still pending); a flagged key's
+`admin_credential.use_flagged_algorithm` event, by the requester, follows
+the write's events when the write applies, at once or at the approve
+(whose ID comes from `approve_operation_with_flagged_event`), never at a
+pending request. No
 route requests or approves them yet (S5d): the approve route's wire form
 of an applied operator object does not exist, so it fails closed and
 rolls back; cancel and reject work.

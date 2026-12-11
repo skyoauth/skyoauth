@@ -148,6 +148,17 @@
 //!   The database checks only that the names are non-empty strings
 //!   (`0004`); the bare registry writers check nothing more.
 //!
+//!   The same names, a create's every name and an update's added ones,
+//!   are then checked against the deployment's signature algorithm policy
+//!   (slice 2 of that proposal, section 2, "Per trust source kind"): a name
+//!   is refused only when the policy refuses every policy key it verifies,
+//!   so `RS256` and `PS256` only when both `rsa2048` and `rsa` are
+//!   refused: [`AlgorithmNameReason::Refused`], 400 `invalid_request` at
+//!   the request and 409 `not_approvable` at an approval, which reads the
+//!   policy row again. A name with a flagged key is accepted with a WARN
+//!   `signature_algorithm.flagged` and, once the source is written, a
+//!   `trust_source.use_flagged_algorithm` event after the write's.
+//!
 //! No error's `Display` or `Debug` contains a destination or an algorithm
 //! name: errors name the member, never its value.
 //!
@@ -304,7 +315,9 @@
 //! audit head) and then inserts the operation. An approval takes its
 //! operator rows, then the operation row `FOR NO KEY UPDATE`, then the
 //! source row, the entries and the write as above, then samples the clock,
-//! then takes the audit head; it takes no policy row. This differs from
+//! then takes the audit head. It also reads the policy row `FOR SHARE`,
+//! after the operation row and before the source row, for the signature
+//! algorithm policy (see "Algorithm names"). This differs from
 //! step 1 of "What 0005 adds" in the migrations README, which orders the
 //! `0002` to `0004` tables by name (`egress_allowlist_entry` before
 //! `instance_security_policy` and `trust_source`) for a write that creates
@@ -446,10 +459,13 @@ use sqlx::{Postgres, Row, Transaction, types::Json};
 use url::Url;
 
 use super::write::{
-    GatedWriteError, Mode, WriteError, authorize_gated_requester, authorize_trust_admin,
-    authorize_widening_write, in_savepoint, lock_policy_shared, require_acknowledged,
+    GatedWriteError, Mode, WriteError, append_flagged_use, authorize_gated_requester,
+    authorize_trust_admin, authorize_widening_write, in_savepoint, lock_policy_shared,
+    read_algorithm_policy, read_available_algorithm_policy, require_acknowledged,
     require_read_committed, widening_mode,
 };
+use crate::algorithm_enforcement::{TRUST_SOURCE_FLAGGED, warn_flagged, warn_refused};
+use crate::algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey};
 use crate::jwk::Algorithm;
 use crate::operation::{
     Gated, OUTCOME_SUCCESS, OperationKind, PendingRequest, Requester, Submission, UnstampedEvent,
@@ -596,6 +612,13 @@ impl fmt::Display for SourceWriteError {
                 f,
                 "trust source {member} names an algorithm outside the known set"
             ),
+            Self::AlgorithmName {
+                member,
+                reason: AlgorithmNameReason::Refused,
+            } => write!(
+                f,
+                "trust source {member} names an algorithm the signature algorithm policy refuses"
+            ),
             Self::UnsupportedIsolation => {
                 f.write_str("trust source writes run only at READ COMMITTED")
             }
@@ -641,9 +664,7 @@ impl GatedWriteError for SourceWriteError {
 
 /// Why [`SourceWriteError::AlgorithmName`] refuses a name.
 ///
-/// The enum is `#[non_exhaustive]`: the signature algorithm policy
-/// (`docs/proposals/signature-algorithm-policy.md`, slice 2) is to add a
-/// reason for a known name the deployment refuses.
+/// The enum is `#[non_exhaustive]`: a later rule may add a reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AlgorithmNameReason {
@@ -652,6 +673,11 @@ pub enum AlgorithmNameReason {
     /// [`Algorithm::from_name`]): `none`, a symmetric `HS256` or any other
     /// spelling.
     Unknown,
+    /// A known name every policy key of which the deployment's signature
+    /// algorithm policy refuses (`docs/proposals/signature-algorithm-policy.md`,
+    /// slice 2): `RS256` and `PS256` only when both `rsa` and `rsa2048` are
+    /// refused.
+    Refused,
 }
 
 /// A member to check: its name, the purpose of the entries that may match
@@ -767,12 +793,7 @@ fn check_algorithm_names(
     algorithms: Option<&[String]>,
     stored: Option<&[String]>,
 ) -> Result<(), SourceWriteError> {
-    let added = algorithms
-        .unwrap_or_default()
-        .iter()
-        .filter(|name| !name.is_empty())
-        .filter(|name| !stored.is_some_and(|stored| stored.contains(name)));
-    for name in added {
+    for name in added_names(algorithms, stored) {
         if Algorithm::from_name(name).is_none() {
             return Err(SourceWriteError::AlgorithmName {
                 member: ALGORITHMS,
@@ -781,6 +802,79 @@ fn check_algorithm_names(
         }
     }
     Ok(())
+}
+
+/// The surface a trust source create names in its WARN lines.
+const CREATE_SURFACE: &str = "trust_source.create";
+
+/// The surface a trust source update names in its WARN lines.
+const UPDATE_SURFACE: &str = "trust_source.update";
+
+/// The signature algorithm policy's check of the names of `algorithms`
+/// that `stored` does not hold, as [`check_algorithm_names`] selects them
+/// (`docs/proposals/signature-algorithm-policy.md`, section 2, "Per trust
+/// source kind", and section 5; slice 2), after that check: a name is
+/// refused when the policy refuses every policy key it verifies
+/// ([`Algorithm::policy_keys`]), so `RS256` and `PS256` only when both
+/// `rsa` and `rsa2048` are refused (a 2048-bit key under `rsa2048 =
+/// refused` alone is refused one by one, at its keyset version), with
+/// [`AlgorithmNameReason::Refused`] after a WARN on `surface`. Otherwise
+/// returns the flagged policy keys of the added names, each once, in
+/// canonical order (this slice's pick: a name is flagged when it verifies
+/// a flagged key and is not refused). A name this check does not parse is
+/// [`check_algorithm_names`]'s to refuse, so it is skipped here.
+fn check_algorithm_policy(
+    algorithms: Option<&[String]>,
+    stored: Option<&[String]>,
+    policy: &AlgorithmPolicy,
+    surface: &'static str,
+) -> Result<Vec<PolicyKey>, SourceWriteError> {
+    let mut flagged = Vec::new();
+    for name in added_names(algorithms, stored) {
+        let Some(algorithm) = Algorithm::from_name(name) else {
+            continue;
+        };
+        let keys = algorithm.policy_keys();
+        let refused = |key: &PolicyKey| policy.state(*key) == AlgorithmState::Refused;
+        if keys.iter().all(refused) {
+            for key in keys {
+                warn_refused(surface, *key);
+            }
+            return Err(SourceWriteError::AlgorithmName {
+                member: ALGORITHMS,
+                reason: AlgorithmNameReason::Refused,
+            });
+        }
+        flagged.extend(
+            keys.iter()
+                .filter(|key| policy.state(**key) == AlgorithmState::Flagged),
+        );
+    }
+    flagged.sort_unstable();
+    flagged.dedup();
+    Ok(flagged)
+}
+
+/// The names of `algorithms` that `stored` does not hold, but an empty
+/// one (see [`check_algorithm_names`]).
+fn added_names<'a>(
+    algorithms: Option<&'a [String]>,
+    stored: Option<&'a [String]>,
+) -> impl Iterator<Item = &'a String> {
+    algorithms
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| !name.is_empty())
+        .filter(move |name| !stored.is_some_and(|stored| stored.contains(name)))
+}
+
+/// The WARN `signature_algorithm.flagged` of each flagged key of the
+/// source `source_id` (that proposal's section 4): also at a pending
+/// request, which writes no event, since no row exists yet or changes.
+fn warn_flagged_keys(surface: &'static str, source_id: &str, flagged: &[PolicyKey]) {
+    for key in flagged {
+        warn_flagged(surface, source_id, *key);
+    }
 }
 
 /// The new value of a member, when it differs byte-wise from the stored one.
@@ -982,12 +1076,26 @@ fn check_update_request(changes: &TrustSourceChanges) -> Result<(), SourceWriteE
 /// checked in this transaction), each entry `FOR SHARE` and the insert.
 /// Returns the row and
 /// its `trust_source.create` event, unstamped; the caller appends it.
+///
+/// With `policy`, the row's signature algorithm policy that the gated
+/// request or the approval read, the names are checked against it after
+/// the syntax and before the entries ([`check_algorithm_policy`]); the
+/// flagged policy keys are returned with the row, and their WARN logged.
+/// The ungated `create_source`, test-only, passes none: it applies no
+/// gate either.
 pub(crate) async fn apply_create_source(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
     new: &NewTrustSource,
-) -> Result<(TrustSource, UnstampedEvent), SourceWriteError> {
+    policy: Option<&AlgorithmPolicy>,
+) -> Result<SourceApplied, SourceWriteError> {
     check_create_syntax(new)?;
+    let flagged = match policy {
+        Some(policy) => {
+            check_algorithm_policy(new.algorithms.as_deref(), None, policy, CREATE_SURFACE)?
+        }
+        None => Vec::new(),
+    };
     let destinations = destinations(
         new.discovery_url.as_deref(),
         new.token_review_endpoint.as_deref(),
@@ -995,7 +1103,27 @@ pub(crate) async fn apply_create_source(
     check_egress(transaction, &destinations).await?;
     let source = create_trust_source(&mut **transaction, new).await?;
     let event = unstamped(requester, CREATE_ACTION, None, &source);
-    Ok((source, event))
+    warn_flagged_keys(CREATE_SURFACE, &source.id, &flagged);
+    Ok((source, event, flagged))
+}
+
+/// A write's row, its event (unstamped) and the policy keys of the
+/// flagged algorithm names it added.
+pub(crate) type SourceApplied = (TrustSource, UnstampedEvent, Vec<PolicyKey>);
+
+/// A direct write's flagged-use event: after the write's own event, when
+/// `flagged` holds a key, its `trust_source.use_flagged_algorithm` event
+/// `flagged_use` with `event_id` (that proposal's section 4).
+async fn append_flagged_names(
+    transaction: &mut Transaction<'_, Postgres>,
+    flagged: &[PolicyKey],
+    flagged_use: UnstampedEvent,
+    (event_id, now): (Option<&str>, SystemTime),
+) -> Result<(), SourceWriteError> {
+    if flagged.is_empty() {
+        return Ok(());
+    }
+    append_flagged_use(transaction, flagged_use, event_id, now).await
 }
 
 /// Creates the trust source `new` at revision 1 for the operator whose
@@ -1038,7 +1166,7 @@ async fn create_steps(
     let requester =
         authorize_trust_admin::<SourceWriteError>(transaction, public_identity, &new.tenant_id)
             .await?;
-    let (source, event) = apply_create_source(transaction, &requester, new).await?;
+    let (source, event, _) = apply_create_source(transaction, &requester, new, None).await?;
     append_stamped(transaction, event, audit.event_id, audit.now, SUCCESS).await?;
     Ok(source)
 }
@@ -1071,9 +1199,32 @@ pub async fn submit_create_source(
     submission: &Submission<'_>,
     new: &NewTrustSource,
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
+    submit_create_source_with_flagged_event(transaction, submission, new, None).await
+}
+
+/// [`submit_create_source`] with the signature algorithm policy's
+/// flagged-use event ID (`docs/proposals/signature-algorithm-policy.md`,
+/// sections 4 and 5; slice 2). Both read the policy from the row the
+/// request locked at step 4 and check every algorithm name against it
+/// (`check_algorithm_policy`), at an applied and at a pending request
+/// alike, after the names' parse and before the entries: a name whose
+/// every policy key is `refused` is [`SourceWriteError::AlgorithmName`]
+/// with [`AlgorithmNameReason::Refused`], and nothing is written. A name
+/// on a `flagged` key is accepted with a WARN; an applied create appends
+/// its `trust_source.use_flagged_algorithm` event after its own, with
+/// `flagged_event_id`, or without one (as [`submit_create_source`]) an ID
+/// from the production generator, and a pending one appends none. This
+/// entry point exists so a caller (the admin API, which draws the ID with
+/// the write's others, and tests) names that event.
+pub async fn submit_create_source_with_flagged_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    submission: &Submission<'_>,
+    new: &NewTrustSource,
+    flagged_event_id: Option<&str>,
+) -> Result<Gated<TrustSource>, SourceWriteError> {
     check_create_request(new)?;
     in_savepoint(transaction, async |savepoint| {
-        submit_create_steps(savepoint, submission, new).await
+        submit_create_steps(savepoint, submission, new, flagged_event_id).await
     })
     .await
 }
@@ -1083,14 +1234,18 @@ async fn submit_create_steps(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     new: &NewTrustSource,
+    flagged_event_id: Option<&str>,
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
     require_read_committed::<SourceWriteError>(transaction).await?;
     let (requester, mode) =
         authorize_widening_write::<SourceWriteError>(transaction, submission, &new.tenant_id)
             .await?;
+    let policy = read_algorithm_policy::<SourceWriteError>(transaction).await?;
     match mode {
         Mode::Apply(outcome) => {
-            let (source, event) = apply_create_source(transaction, &requester, new).await?;
+            let (source, event, flagged) =
+                apply_create_source(transaction, &requester, new, Some(&policy)).await?;
+            let flagged_use = event.flagged_use(TRUST_SOURCE_FLAGGED);
             append_stamped(
                 transaction,
                 event,
@@ -1099,9 +1254,13 @@ async fn submit_create_steps(
                 outcome,
             )
             .await?;
+            let flagged_id = (flagged_event_id, submission.now);
+            append_flagged_names(transaction, &flagged, flagged_use, flagged_id).await?;
             Ok(Gated::Applied(source))
         }
         Mode::Pending => {
+            let flagged =
+                check_algorithm_policy(new.algorithms.as_deref(), None, &policy, CREATE_SURFACE)?;
             let destinations = destinations(
                 new.discovery_url.as_deref(),
                 new.token_review_endpoint.as_deref(),
@@ -1119,6 +1278,7 @@ async fn submit_create_steps(
             let pending =
                 insert_pending::<SourceWriteError>(transaction, submission, &requester, request)
                     .await?;
+            warn_flagged_keys(CREATE_SURFACE, &new.id, &flagged);
             Ok(Gated::Pending(pending))
         }
     }
@@ -1152,11 +1312,20 @@ pub(crate) async fn lock_source(
 /// that the stored list does not hold; then each changed destination's
 /// entry `FOR SHARE`, enabled. A gated update's pending request runs
 /// exactly this (D7).
+///
+/// With `policy`, the row's signature algorithm policy that the gated
+/// request or the approval read, each added name is checked against it
+/// after the names' parse and before the entries
+/// ([`check_algorithm_policy`]); a name the stored list holds is never
+/// refused, so a disable-only update stays possible. Returns the flagged
+/// policy keys of the added names. The ungated `update_source`, test-only,
+/// passes none.
 async fn check_update(
     transaction: &mut Transaction<'_, Postgres>,
     stored: &TrustSource,
     changes: &TrustSourceChanges,
-) -> Result<(), SourceWriteError> {
+    policy: Option<&AlgorithmPolicy>,
+) -> Result<Vec<PolicyKey>, SourceWriteError> {
     let destinations = destinations(
         changed(&changes.discovery_url, stored.discovery_url.as_deref()),
         changed(
@@ -1167,21 +1336,31 @@ async fn check_update(
     for destination in &destinations {
         check_syntax(*destination)?;
     }
-    check_algorithm_names(changes.algorithms.as_deref(), stored.algorithms.as_deref())?;
-    check_egress(transaction, &destinations).await
+    let (algorithms, stored_algorithms) =
+        (changes.algorithms.as_deref(), stored.algorithms.as_deref());
+    check_algorithm_names(algorithms, stored_algorithms)?;
+    let flagged = match policy {
+        Some(policy) => {
+            check_algorithm_policy(algorithms, stored_algorithms, policy, UPDATE_SURFACE)?
+        }
+        None => Vec::new(),
+    };
+    check_egress(transaction, &destinations).await?;
+    Ok(flagged)
 }
 
 /// Steps 3 and 4 of an update of `stored`, the row [`lock_source`]
-/// locked, by `requester`: [`check_update`], then the compare-and-set at
-/// the stored revision. Returns the row and its `trust_source.update`
-/// event, unstamped (D26).
+/// locked, by `requester`: [`check_update`] (with `policy`), then the
+/// compare-and-set at the stored revision. Returns the row, its
+/// `trust_source.update` event, unstamped (D26), and the flagged policy
+/// keys of the names it added, whose WARN it has logged.
 pub(crate) async fn apply_locked_update(
     transaction: &mut Transaction<'_, Postgres>,
     requester: &Requester,
     stored: &TrustSource,
-    changes: &TrustSourceChanges,
-) -> Result<(TrustSource, UnstampedEvent), SourceWriteError> {
-    check_update(transaction, stored, changes).await?;
+    (changes, policy): (&TrustSourceChanges, Option<&AlgorithmPolicy>),
+) -> Result<SourceApplied, SourceWriteError> {
+    let flagged = check_update(transaction, stored, changes, policy).await?;
     let source = update_trust_source(
         &mut **transaction,
         &stored.tenant_id,
@@ -1191,7 +1370,8 @@ pub(crate) async fn apply_locked_update(
     )
     .await?;
     let event = unstamped(requester, UPDATE_ACTION, Some(stored.revision), &source);
-    Ok((source, event))
+    warn_flagged_keys(UPDATE_SURFACE, &source.id, &flagged);
+    Ok((source, event, flagged))
 }
 
 /// What a source update is (Q2, ruled by the user, 2026-11-23).
@@ -1295,7 +1475,8 @@ async fn update_steps(
     let requester =
         authorize_trust_admin::<SourceWriteError>(transaction, public_identity, tenant_id).await?;
     let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
-    let (source, event) = apply_locked_update(transaction, &requester, &stored, changes).await?;
+    let (source, event, _) =
+        apply_locked_update(transaction, &requester, &stored, (changes, None)).await?;
     append_stamped(transaction, event, audit.event_id, audit.now, SUCCESS).await?;
     Ok(source)
 }
@@ -1331,10 +1512,32 @@ pub async fn submit_update_source(
     expected_revision: i64,
     changes: &TrustSourceChanges,
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
-    check_update_request(changes)?;
     let target = (tenant_id, id, expected_revision);
+    submit_update_source_with_flagged_event(transaction, submission, target, changes, None).await
+}
+
+/// [`submit_update_source`] of `target` (the tenant, the ID and the
+/// expected revision) with the signature algorithm policy's flagged-use
+/// event ID, as [`submit_create_source_with_flagged_event`]: when the
+/// policy row exists, both read the signature algorithm policy from it
+/// right after its `FOR SHARE` read, before the source row, and check each
+/// name the update adds (`check_update`): a refused one is
+/// [`SourceWriteError::AlgorithmName`] with
+/// [`AlgorithmNameReason::Refused`], an echoed one never is; an applied
+/// update that adds a flagged name appends its
+/// `trust_source.use_flagged_algorithm` event after its own, with
+/// `flagged_event_id` or, without one (as [`submit_update_source`]), an ID
+/// from the production generator.
+pub async fn submit_update_source_with_flagged_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    submission: &Submission<'_>,
+    target: (&str, &str, i64),
+    changes: &TrustSourceChanges,
+    flagged_event_id: Option<&str>,
+) -> Result<Gated<TrustSource>, SourceWriteError> {
+    check_update_request(changes)?;
     in_savepoint(transaction, async |savepoint| {
-        submit_update_steps(savepoint, submission, target, changes).await
+        submit_update_steps(savepoint, submission, target, changes, flagged_event_id).await
     })
     .await
 }
@@ -1345,6 +1548,7 @@ async fn submit_update_steps(
     submission: &Submission<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     changes: &TrustSourceChanges,
+    flagged_event_id: Option<&str>,
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
     require_read_committed::<SourceWriteError>(transaction).await?;
     let gated =
@@ -1353,6 +1557,16 @@ async fn submit_update_steps(
     // update, a disable-only one included (inferred: one lock order
     // whatever the class, which only the stored row decides).
     let policy = lock_policy_shared::<SourceWriteError>(transaction).await?;
+    // Its signature algorithm policy under the same lock. A value that is
+    // not canonical is no policy at all, as a missing row (that proposal's
+    // section 2, "Fail closed on a bad value"): a widening update is then
+    // refused below with `PolicyUnavailable`, and a disable-only one, which
+    // adds no name, still applies.
+    let algorithms = match policy {
+        Some(_) => read_available_algorithm_policy::<SourceWriteError>(transaction).await?,
+        None => None,
+    };
+    let policy = policy.filter(|_| algorithms.is_some());
     let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
     let equal = proof_bounds_equal(transaction, &stored, &changes.proof_bounds).await?;
     let mode = match classify_source_update(&stored, changes, equal) {
@@ -1365,8 +1579,10 @@ async fn submit_update_steps(
     let requester = gated.requester;
     match mode {
         Mode::Apply(outcome) => {
-            let (source, event) =
-                apply_locked_update(transaction, &requester, &stored, changes).await?;
+            let update = (changes, algorithms.as_ref());
+            let (source, event, flagged) =
+                apply_locked_update(transaction, &requester, &stored, update).await?;
+            let flagged_use = event.flagged_use(TRUST_SOURCE_FLAGGED);
             append_stamped(
                 transaction,
                 event,
@@ -1375,10 +1591,12 @@ async fn submit_update_steps(
                 outcome,
             )
             .await?;
+            let flagged_id = (flagged_event_id, submission.now);
+            append_flagged_names(transaction, &flagged, flagged_use, flagged_id).await?;
             Ok(Gated::Applied(source))
         }
         Mode::Pending => {
-            check_update(transaction, &stored, changes).await?;
+            let flagged = check_update(transaction, &stored, changes, algorithms.as_ref()).await?;
             let plan = UpdateSourcePlan::new(&requester.credential_id, &stored, changes, equal);
             let request = PendingRequest {
                 kind: OperationKind::TrustSourceUpdate,
@@ -1389,6 +1607,7 @@ async fn submit_update_steps(
             let pending =
                 insert_pending::<SourceWriteError>(transaction, submission, &requester, request)
                     .await?;
+            warn_flagged_keys(UPDATE_SURFACE, &stored.id, &flagged);
             Ok(Gated::Pending(pending))
         }
     }

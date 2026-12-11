@@ -5051,10 +5051,11 @@ async fn status_reports_each_challenge_state() {
     // What the writes drew, of every kind: the bootstrap an admin, a
     // credential and a binding, each issue those of its replacement and an
     // operation, and an audit event per write (two of the restore's: the
-    // restoration and the key rotation); the reads nothing.
+    // restoration and the key rotation, and one drawn for a flagged-use
+    // event, unused when the key is not flagged); the reads nothing.
     let mut expected = vec![0; IdKind::ALL.len()];
     for (kind, count) in [
-        (IdKind::AuditEvent, 5),
+        (IdKind::AuditEvent, 6),
         (IdKind::AdminIdentity, 3),
         (IdKind::AdminCredential, 3),
         (IdKind::AdminRoleBinding, 3),

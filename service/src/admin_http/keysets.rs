@@ -39,8 +39,9 @@ use crate::persistence::registry::{
 };
 use crate::trust::keyset::read_version_identity;
 use crate::trust::{
-    KeysetAudit, KeysetWriteError, NewKeysetVersion, disable_version, submit_create_version,
-    submit_enable_version, validate_upload,
+    KeysetAudit, KeysetWriteError, NewKeysetVersion, disable_version,
+    submit_create_version_with_flagged_event, submit_enable_version_with_flagged_event,
+    validate_upload,
 };
 
 /// A version's `status` on the wire, as [`status`] reads it.
@@ -186,7 +187,11 @@ async fn in_keyset(
 /// Whether a status change's `err` can only come after the library read
 /// the version (its identity, its revision or its keys), and so after it
 /// authorized the caller for the tenant: a moved revision, the overlap
-/// check, the cap and the stored keys' checks. Every other error can come
+/// check, the cap and the stored keys' checks, the signature algorithm
+/// policy's included (a status change takes no upload, so its only
+/// [`KeysetWriteError::Upload`] is a stored key the policy refuses, checked
+/// once the keys are parsed; `docs/proposals/signature-algorithm-policy.md`,
+/// section 5, F2). Every other error can come
 /// before (a refused or retryable authorization, the flag, the policy row,
 /// the tenant's status) or says the version is missing; it is answered as
 /// it is, without the keyset check, which would otherwise turn it into a
@@ -196,7 +201,8 @@ fn after_the_version_read(err: &KeysetWriteError) -> bool {
         KeysetWriteError::Overlap(_)
         | KeysetWriteError::TooManyEnabledVersions
         | KeysetWriteError::StoredVersion { .. }
-        | KeysetWriteError::StoredFingerprintMismatch => true,
+        | KeysetWriteError::StoredFingerprintMismatch
+        | KeysetWriteError::Upload(_) => true,
         KeysetWriteError::Registry(err) => match err {
             RegistryError::StaleRevision => true,
             RegistryError::NotFound
@@ -210,7 +216,6 @@ fn after_the_version_read(err: &KeysetWriteError) -> bool {
             | RegistryError::RequiredPredicate { .. } => false,
         },
         KeysetWriteError::Unauthorized
-        | KeysetWriteError::Upload(_)
         | KeysetWriteError::PrivateMemberInProvenance
         | KeysetWriteError::UnsupportedIsolation
         | KeysetWriteError::WorkerUnavailable
@@ -268,14 +273,17 @@ pub(super) async fn create(
     let keys = validate_upload(Value::Object(public_jwks), state.allowed)
         .await
         .map_err(|err| failed(&err))?;
+    // The last ID is the signature algorithm policy's flagged-use event's,
+    // written only when an applied create uses a flagged key.
     let kinds = [
         IdKind::TrustKeysetVersion,
         IdKind::AdministrativeOperation,
         IdKind::AuditEvent,
+        IdKind::AuditEvent,
     ];
     run_write(&state, &peer, kinds, |transaction, call| {
         Box::pin(async move {
-            let [version_id, operation_id, event_id] = &call.ids;
+            let [version_id, operation_id, event_id, flagged_event_id] = &call.ids;
             let submission = Submission {
                 public_identity: call.public_identity,
                 acknowledge_widening,
@@ -293,7 +301,14 @@ pub(super) async fn create(
                 status: status.into(),
                 provenance: &provenance,
             };
-            let gated = submit_create_version(transaction, &submission, &new, call.allowed).await?;
+            let gated = submit_create_version_with_flagged_event(
+                transaction,
+                &submission,
+                &new,
+                call.allowed,
+                Some(flagged_event_id),
+            )
+            .await?;
             written(transaction, &tenant_id, gated, Written::Created).await
         })
     })
@@ -318,10 +333,15 @@ pub(super) async fn update(
     } = body;
     match status {
         WireStatus::Enabled => {
-            let kinds = [IdKind::AdministrativeOperation, IdKind::AuditEvent];
+            // The last ID is the flagged-use event's, as for a create.
+            let kinds = [
+                IdKind::AdministrativeOperation,
+                IdKind::AuditEvent,
+                IdKind::AuditEvent,
+            ];
             run_write(&state, &peer, kinds, |transaction, call| {
                 Box::pin(async move {
-                    let [operation_id, event_id] = &call.ids;
+                    let [operation_id, event_id, flagged_event_id] = &call.ids;
                     let submission = Submission {
                         public_identity: call.public_identity,
                         acknowledge_widening,
@@ -329,12 +349,12 @@ pub(super) async fn update(
                         event_id,
                         now: call.now,
                     };
-                    let result = submit_enable_version(
+                    let target = (tenant_id.as_str(), version_id.as_str(), expected_revision);
+                    let result = submit_enable_version_with_flagged_event(
                         transaction,
                         &submission,
-                        &tenant_id,
-                        &version_id,
-                        expected_revision,
+                        target,
+                        Some(flagged_event_id),
                     )
                     .await;
                     let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());

@@ -29,6 +29,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod log_capture;
 
 use std::{
     collections::BTreeMap,
@@ -38,9 +39,11 @@ use std::{
 
 use common::TestDb;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use log_capture::{Captured, warn};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use skyoauth_service::{
+    algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     identity::{IdentityError, canonical_public_identity},
     operation::{DIGEST_PREFIX, DigestEnvelope},
     persistence::{
@@ -55,7 +58,7 @@ use skyoauth_service::{
             RecoveryState, RegistryError, RestoreError, RestoreRequest, Restored,
             SignedRecoveryResponse, Status, bootstrap_instance, get_recovery_state,
             issue_recovery_challenge, preview_recovery_response, restore_operator,
-            verify_audit_chain,
+            restore_operator_with_flagged_event, verify_audit_chain,
         },
     },
 };
@@ -653,7 +656,7 @@ fn reason_text(reason: NotRestorableReason) -> &'static str {
             "the signature does not verify with the current recovery key"
         }
         NotRestorableReason::KeyAlgorithm => {
-            "the recovery challenge records no replacement key algorithm"
+            "the recovery challenge records no replacement key algorithm the policy accepts"
         }
     }
 }
@@ -5004,4 +5007,194 @@ async fn the_runtime_role_never_updates_a_recorded_key_algorithm() {
         .unwrap();
     assert_eq!(credential_key_algorithm(&pool, "crd_new").await, "ed25519");
     db.drop([pool, runtime]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The signature algorithm policy (`docs/proposals/signature-algorithm-policy.md`,
+// slice 2): the replacement key's algorithm at the issue, the restore and the
+// preview.
+
+/// Sets the row's signature algorithm policy as the startup mirror would,
+/// without a revision bump: every key `allowed` but `key`, in `state`.
+async fn set_algorithms(pool: &PgPool, key: PolicyKey, state: AlgorithmState) {
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(AlgorithmPolicy::default().with(key, state).canonical())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An issue whose replacement key the row's policy refuses is
+/// `AlgorithmRefused` (`invalid_request` on the socket) and writes
+/// nothing. A challenge issued before the narrowing is refused by the
+/// preview and the restore as `NotRestorable(KeyAlgorithm)`, as a `NULL`
+/// is, writing nothing and leaving it unconsumed; once the policy allows
+/// the algorithm again it restores. Each refusal logs a WARN naming its
+/// surface and the key, never the identity; the recovery key itself is
+/// exempt (an Ed25519 key, used throughout).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_refused_replacement_algorithm_is_refused_at_issue_and_restore() {
+    let (db, pool) = issued().await;
+    insert_raw_challenge(&pool, "op_p256", Some("p256")).await;
+    set_algorithms(&pool, PolicyKey::Ed25519, AlgorithmState::Refused).await;
+    let (logs, guard) = Captured::start();
+    let secrets = ["spki-sha256:new"];
+    let before = pool_snapshot(&pool).await;
+    let plan = good_plan();
+    match issue_on(&pool, &issue_request("op_2", "aud_issue_2", &plan)).await {
+        Err(err @ ChallengeError::AlgorithmRefused) => assert_eq!(
+            err.to_string(),
+            "the replacement key's algorithm is refused by the signature algorithm policy"
+        ),
+        other => panic!("expected AlgorithmRefused: {other:?}"),
+    }
+    assert_eq!(pool_snapshot(&pool).await, before);
+    assert_eq!(
+        logs.take(&secrets),
+        [warn("refused", "issue_challenge", None, "ed25519")]
+    );
+    // `op_1` (`ed25519`) is refused; `op_p256` is not.
+    assert_refused_signed(&pool, "op_1", now(), NotRestorableReason::KeyAlgorithm).await;
+    assert_eq!(pool_operation(&pool, "op_1").await.consumed_us, None);
+    assert_eq!(
+        logs.take(&secrets),
+        [
+            warn("refused", "preview", None, "ed25519"),
+            warn("refused", "restore", None, "ed25519"),
+        ]
+    );
+    let p256 = signature_by(&mut pool.acquire().await.unwrap(), "op_p256", &SEED).await;
+    preview_with(&pool, "op_p256", &p256, now()).await.unwrap();
+    // Allowed again: `op_1` restores.
+    set_algorithms(&pool, PolicyKey::P256, AlgorithmState::Refused).await;
+    assert_refused(
+        &pool,
+        "op_p256",
+        &p256,
+        now(),
+        NotRestorableReason::KeyAlgorithm,
+    )
+    .await;
+    logs.take(&secrets);
+    let restored = restore_on(&pool, "op_1", &restore_request()).await.unwrap();
+    assert_eq!(restored.flagged_audit_event, None);
+    assert_eq!(credential_key_algorithm(&pool, "crd_new").await, "ed25519");
+    assert_eq!(logs.take(&secrets), []);
+    drop(guard);
+    assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
+}
+
+/// A flagged replacement key is accepted: the issue logs a WARN naming the
+/// challenge and writes no event of its own (no credential exists yet); the
+/// restore appends `admin_credential.use_flagged_algorithm` after its two
+/// events, by the same recovery key actor, of no tenant, with no revisions,
+/// and logs a WARN naming the credential; the preview reports as usual.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_flagged_replacement_algorithm_is_restored_with_its_event() {
+    let (db, pool) = bootstrapped().await;
+    set_algorithms(&pool, PolicyKey::Ed25519, AlgorithmState::Flagged).await;
+    let (logs, guard) = Captured::start();
+    let secrets = ["spki-sha256:new"];
+    issue(&pool, "op_1", "aud_issue_1").await;
+    assert_eq!(
+        logs.take(&secrets),
+        [warn("flagged", "issue_challenge", Some("op_1"), "ed25519")]
+    );
+    let signature = signature_by(&mut pool.acquire().await.unwrap(), "op_1", &SEED).await;
+    preview_with(&pool, "op_1", &signature, now())
+        .await
+        .unwrap();
+    let mut transaction = pool.begin().await.unwrap();
+    let restored = restore_operator_with_flagged_event(
+        &mut transaction,
+        &response("op_1", &signature),
+        &restore_request(),
+        "aud_flag",
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let flagged = restored.flagged_audit_event.unwrap();
+    assert_eq!(
+        (
+            flagged.id.as_str(),
+            flagged.tenant_id.as_deref(),
+            flagged.action.as_str(),
+            flagged.object_id.as_str(),
+            flagged.previous_revision,
+            flagged.new_revision,
+            flagged.outcome.as_str(),
+        ),
+        (
+            "aud_flag",
+            None,
+            "admin_credential.use_flagged_algorithm",
+            "crd_new",
+            None,
+            None,
+            "success"
+        )
+    );
+    assert_eq!(flagged.actor, restored.audit_event.actor);
+    assert_eq!(flagged.timestamp, restored.rotation_audit_event.timestamp);
+    assert_eq!(flagged.sequence, restored.rotation_audit_event.sequence + 1);
+    assert_eq!(
+        restored.rotation_audit_event.sequence,
+        restored.audit_event.sequence + 1
+    );
+    assert_eq!(
+        logs.take(&secrets),
+        [warn("flagged", "restore", Some("crd_new"), "ed25519")]
+    );
+    drop(guard);
+    assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
+}
+
+/// [`restore_operator`], kept with its signature from before slice 2,
+/// brings no flagged-use event ID: a restore whose replacement key's
+/// algorithm the policy flags still applies, with its
+/// `admin_credential.use_flagged_algorithm` event last, after its two, by
+/// the same actor, under an ID the production generator made (`evt_` and
+/// 26 lowercase Crockford base32 digits).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_original_restore_entry_point_writes_a_flagged_use_with_a_generated_id() {
+    let (db, pool) = bootstrapped().await;
+    set_algorithms(&pool, PolicyKey::Ed25519, AlgorithmState::Flagged).await;
+    issue(&pool, "op_1", "aud_issue_1").await;
+    let signature = signature_by(&mut pool.acquire().await.unwrap(), "op_1", &SEED).await;
+    let restored = restore_with(&pool, "op_1", &signature, &restore_request())
+        .await
+        .unwrap();
+    let flagged = restored.flagged_audit_event.unwrap();
+    let body = flagged.id.strip_prefix("evt_").unwrap();
+    assert_eq!(body.len(), 26, "{}", flagged.id);
+    assert!(
+        body.bytes()
+            .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b)),
+        "{}",
+        flagged.id
+    );
+    assert_eq!(
+        (
+            flagged.tenant_id.as_deref(),
+            flagged.action.as_str(),
+            flagged.object_id.as_str(),
+            flagged.outcome.as_str(),
+        ),
+        (
+            None,
+            "admin_credential.use_flagged_algorithm",
+            "crd_new",
+            "success"
+        )
+    );
+    assert_eq!(flagged.actor, restored.audit_event.actor);
+    assert_eq!(flagged.sequence, restored.rotation_audit_event.sequence + 1);
+    assert!(matches!(verify(&pool).await, ChainVerdict::Intact { .. }));
+    db.drop([pool]).await;
 }

@@ -21,6 +21,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod log_capture;
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -29,12 +30,15 @@ use std::{
 
 use common::TestDb;
 use ed25519_dalek::SigningKey;
+use log_capture::{Captured, warn};
 use serde_json::json;
 use skyoauth_service::{
     admin::{
         self, ActionCreate, AdminRequest, AdminWriteError, AssignmentCreate, Audited,
         CheckerChanges, CheckerCreate, PrincipalCreate, ResourceServerCreate, TenantCreate,
     },
+    admin_http::{AdminHttpError, from_admin_write},
+    algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     identity::{IdentityError, canonical_public_identity},
     ids::{IdError, IdGenerator, IdKind, test_support::SequentialIds},
     persistence::{
@@ -3040,5 +3044,181 @@ async fn errors_omit_the_requests_values() {
             "UnsupportedIsolation",
         ]
     );
+    db.drop([pool]).await;
+}
+
+/// Sets the row's signature algorithm policy as the startup mirror would,
+/// without a revision bump.
+async fn set_algorithms(pool: &PgPool, key: PolicyKey, state: AlgorithmState) {
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(AlgorithmPolicy::default().with(key, state).canonical())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The signature algorithm policy on a checker's key
+/// (`docs/proposals/signature-algorithm-policy.md`, slice 2, after the 2a
+/// amendment): a create, a rotation to another key and a re-enable each
+/// put a key to a new use, so a refused algorithm is `AlgorithmRefused`
+/// (400 `invalid_request`) after the key's own checks, with nothing written
+/// and no ID taken; a disable, or any write that keeps an enabled checker's
+/// key, does not check it, so a checker enrolled before the refusal keeps
+/// working (U2). A flagged one is accepted with a
+/// `resource_server_checker.use_flagged_algorithm` event after the write's
+/// own, of no tenant, and a WARN naming the checker and the key.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signature_algorithm_policy_gates_a_checker_key() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(171);
+    let sec = request(KEY_SEC, &ids);
+    // `chk_2`, recorded `p256` and enabled, from before the refusal.
+    set_algorithms(&pool, PolicyKey::P256, AlgorithmState::Refused).await;
+    let (logs, guard) = Captured::start();
+    let secrets = [P256_IDENTITY, "d0c88e"];
+    let used = SequentialIds::with_seed(172);
+    let refusing = request(KEY_SEC, &used);
+    let p256 = CheckerCreate {
+        resource_server_id: "rs_2".into(),
+        public_key_der: P256_SPKI.to_vec(),
+        status: Status::Enabled,
+    };
+    let before = snapshot(&pool).await;
+    let result = committed(&pool, async |tx| {
+        admin::create_resource_server_checker(tx, &refusing, &p256).await
+    })
+    .await;
+    assert_eq!(
+        result.as_ref().map(|_| ()).map_err(from_admin_write),
+        Err(AdminHttpError::INVALID_REQUEST)
+    );
+    refused(result, "AlgorithmRefused");
+    // A disabled create too: the key is in use once enabled.
+    let disabled = CheckerCreate {
+        status: Status::Disabled,
+        ..p256.clone()
+    };
+    refused(
+        committed(&pool, async |tx| {
+            admin::create_resource_server_checker(tx, &refusing, &disabled).await
+        })
+        .await,
+        "AlgorithmRefused",
+    );
+    let rotation = CheckerChanges {
+        public_key_der: Some(P256_SPKI.to_vec()),
+        status: Status::Enabled,
+    };
+    refused(
+        committed(&pool, async |tx| {
+            admin::update_resource_server_checker(tx, &refusing, "chk_1", 2, &rotation).await
+        })
+        .await,
+        "AlgorithmRefused",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    let fresh = SequentialIds::with_seed(172);
+    for kind in IdKind::ALL {
+        assert_eq!(used.new_id(kind), fresh.new_id(kind), "{kind:?}");
+    }
+    // The existing `chk_2`: a write that keeps it enabled with its key, a
+    // disable, then a re-enable, refused.
+    let keep = CheckerChanges {
+        public_key_der: None,
+        status: Status::Enabled,
+    };
+    let revision = registry::get_resource_server_checker(&pool, "chk_2")
+        .await
+        .unwrap()
+        .revision;
+    let kept = committed(&pool, async |tx| {
+        admin::update_resource_server_checker(tx, &sec, "chk_2", revision, &keep).await
+    })
+    .await
+    .unwrap();
+    let disabled = committed(&pool, async |tx| {
+        admin::disable_resource_server_checker(tx, &sec, "chk_2", kept.row.revision).await
+    })
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    refused(
+        committed(&pool, async |tx| {
+            admin::update_resource_server_checker(tx, &sec, "chk_2", disabled.row.revision, &keep)
+                .await
+        })
+        .await,
+        "AlgorithmRefused",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    // Ed25519 still enrolls.
+    let ed = CheckerCreate {
+        public_key_der: ED25519_SPKI.to_vec(),
+        ..p256.clone()
+    };
+    committed(&pool, async |tx| {
+        admin::create_resource_server_checker(tx, &sec, &ed).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        logs.take(&secrets),
+        [
+            warn("refused", "resource_server_checker", None, "p256"),
+            warn("refused", "resource_server_checker", None, "p256"),
+            warn("refused", "resource_server_checker", None, "p256"),
+            warn("refused", "resource_server_checker", None, "p256"),
+        ]
+    );
+
+    // Flagged: the re-enable and a create, each with its event.
+    set_algorithms(&pool, PolicyKey::P256, AlgorithmState::Flagged).await;
+    let enabled = committed(&pool, async |tx| {
+        admin::update_resource_server_checker(tx, &sec, "chk_2", disabled.row.revision, &keep).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(enabled.event.action, "resource_server_checker.enable");
+    let flag = |id: &str| {
+        (
+            None::<String>,
+            AuditActor::Operator("adm_sec".into()).canonical_json(),
+            "resource_server_checker.use_flagged_algorithm".to_owned(),
+            id.to_owned(),
+            None::<i64>,
+            None::<i64>,
+            "success".to_owned(),
+        )
+    };
+    let last = last_event(&pool).await;
+    assert_eq!(
+        (last.1, last.2, last.3, last.4, last.5, last.6, last.7),
+        flag("chk_2")
+    );
+    let created = committed(&pool, async |tx| {
+        admin::create_resource_server_checker(tx, &sec, &p256).await
+    })
+    .await
+    .unwrap();
+    let last = last_event(&pool).await;
+    assert_eq!(
+        (last.1, last.2, last.3, last.4, last.5, last.6, last.7),
+        flag(&created.row.id)
+    );
+    assert_eq!(
+        logs.take(&secrets),
+        [
+            warn("flagged", "resource_server_checker", Some("chk_2"), "p256"),
+            warn(
+                "flagged",
+                "resource_server_checker",
+                Some(&created.row.id),
+                "p256"
+            ),
+        ]
+    );
+    drop(guard);
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
