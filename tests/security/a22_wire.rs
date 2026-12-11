@@ -46,7 +46,11 @@
 //! `/admin/v1/operator-roles`; [`operator_writes`]) and the three operator
 //! lists (`OPERATOR_READ_ROUTES`; [`operator_lists`]), all an instance
 //! `security_admin`'s, on targets that [`seed_targets`] adds in those tests
-//! only, each write well-formed and one the admin's applies.
+//! only, each write well-formed and one the admin's applies. The keyset
+//! versions read (`GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`,
+//! `KEYSET_READ_ROUTES`, a tenant's `trust_admin`'s) is driven on the
+//! keysets that `a49_wire::seed_keysets` adds in those tests only: `ten_a`'s
+//! `ks_a1` and a missing keyset.
 //!
 //! **The wire values come from the catalogue.** The status, `Content-Type`,
 //! `Cache-Control`, the absence of `Retry-After` and the body bytes of every
@@ -174,6 +178,22 @@
 //!   stays `pending` and no object exists (the operator lists as before).
 //!   The control: `adm_sec_two`'s approve of each is 200 `applied`, and
 //!   the lists then hold the objects the plans name.
+//! - **Only the tenant's `trust_admin` reads its keyset versions**
+//!   (`a22_neg_the_keyset_versions_read_is_one_403_for_every_credential_but_the_tenants_trust_admin`):
+//!   `ten_a`'s `trust_admin` reads `ten_a`'s keyset (200) and gets the 404
+//!   of a missing one, the same bytes with every header set; the instance
+//!   `security_admin`, an instance `auditor`, `ten_a`'s `auditor` and
+//!   `client_admin`, and `ten_b`'s `trust_admin` and `auditor` get on both,
+//!   with every header set, the 403 of a read on a tenant that does not
+//!   exist; no peer and a never-registered key, with every header set, the
+//!   one 401. Nothing is written.
+//! - **Each lever flips the keyset versions read**
+//!   (`a22_neg_each_lever_flips_the_keyset_versions_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role`):
+//!   three `trust_admin`s of `ten_a` read as its `trust_admin` does (200,
+//!   404) before their levers; then a revoked credential and a disabled
+//!   identity get the bytes of a never-registered key (401, also on the
+//!   missing keyset), and a disabled binding those of a usable key without
+//!   the role (403), writing nothing.
 //!
 //! # Not covered here
 //!
@@ -184,7 +204,9 @@
 //! - The writes other than the operator routes (approve, cancel, reject,
 //!   the widening toggle, the keyset version writes): no test here shows
 //!   them ignoring a claim; the A49 wire tests show each the one 401
-//!   without a usable peer.
+//!   without a usable peer. The keyset versions read's paging, objects and
+//!   cross-tenant answers are the A49 wire tests' and the service tests'
+//!   (`service/tests/admin_http_keysets.rs`).
 //! - What a request with the right key but an expired or untrusted
 //!   certificate gets: a handshake matter, so the acceptor's.
 //! - The router's own unknown-path, method and query answers, the plan and
@@ -222,6 +244,7 @@ use skyoauth_service::{
 
 use tower::ServiceExt;
 
+use super::a49_wire::{seed_keysets, versions_uri};
 use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{
     Answer, FixedClock, SeededOperation, WireError, assert_wire_error, at, get_with, key,
@@ -1982,5 +2005,287 @@ async fn a22_neg_the_requester_never_approves_its_own_operator_write_on_the_wire
             && binding["revision"] == 2),
         "rb_target_off is not enabled"
     );
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The keyset versions read
+
+/// `adm_kv_revoked`: a `trust_admin` of `ten_a` whose credential the keyset
+/// lever test revokes.
+const KV_REVOKED: u8 = 0x36;
+/// `adm_kv_id_off`: a `trust_admin` of `ten_a` whose identity the keyset
+/// lever test disables.
+const KV_ID_OFF: u8 = 0x37;
+/// `adm_kv_bind_off`: a `trust_admin` of `ten_a` whose binding the keyset
+/// lever test disables.
+const KV_BIND_OFF: u8 = 0x38;
+
+/// The versions reads the keyset tests drive, on `ten_a`'s path: its
+/// keyset `ks_a1` (one enabled version, `kv_a1`; [`seed_keysets`]) and a
+/// missing keyset.
+fn keyset_reads() -> [String; 2] {
+    [
+        versions_uri("ten_a", "ks_a1"),
+        versions_uri("ten_a", "ks_missing"),
+    ]
+}
+
+impl Fixture {
+    /// `answer` is the versions read of a keyset holding the one version
+    /// `id`: 200, JSON with the catalogue's `Cache-Control`, that version
+    /// alone and `next` `null`.
+    #[track_caller]
+    fn assert_reads_version(&self, answer: &Answer, id: &str, what: &str) {
+        assert_eq!(answer.status, StatusCode::OK, "{what}: {:?}", answer.body);
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE).as_deref(),
+            Some("application/json"),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL).as_deref(),
+            Some(self.cache_control.as_str()),
+            "{what}"
+        );
+        let json = answer.json();
+        let versions = json["versions"].as_array().expect("versions");
+        let ids: Vec<&str> = versions
+            .iter()
+            .map(|version| version["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [id], "{what}");
+        assert_eq!(json["next"], Value::Null, "{what}");
+    }
+}
+
+/// The keyset versions read is the path's tenant's `trust_admin`'s alone,
+/// and no claim, token, session or header makes it anyone else's. `ten_a`'s
+/// `trust_admin` reads `ten_a`'s keyset (200, its one version) and gets the
+/// 404 `not_found` of a missing one, the same bytes with every header set
+/// ([`header_sets`], each naming that `trust_admin`'s exact key);
+/// `ten_b`'s reads its own. Every other usable credential of the fixture
+/// (the instance `security_admin`, which holds no tenant binding, an
+/// instance `auditor`, `ten_a`'s `auditor`, `ten_a`'s `client_admin`,
+/// `ten_b`'s `trust_admin` and `auditor`) gets on `ten_a`'s keyset and on
+/// the missing one, with every header set, byte for byte the 403
+/// `forbidden` of a read on a tenant that does not exist, decided before
+/// any row is read; no peer and a key no row names get, with every header
+/// set, the 401 `unauthenticated` of an operation list without a peer.
+/// Nothing is written.
+#[tokio::test]
+async fn a22_neg_the_keyset_versions_read_is_one_403_for_every_credential_but_the_tenants_trust_admin()
+ {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    seed_targets(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let trust_a = key(TRUST_A);
+    let sets = header_sets(&trust_a);
+    let [read_uri, missing_uri] = keyset_reads();
+
+    // The controls: the tenants' trust_admins read.
+    let read = fixture.get(Some(&trust_a), &read_uri, &[]).await;
+    fixture.assert_reads_version(
+        &read,
+        "kv_a1",
+        &format!("ten_a's trust_admin GET {read_uri}"),
+    );
+    let missing = fixture.get(Some(&trust_a), &missing_uri, &[]).await;
+    assert_wire_error(
+        &missing,
+        &fixture.not_found,
+        &format!("ten_a's trust_admin GET {missing_uri}"),
+    );
+    let b_uri = versions_uri("ten_b", "ks_b1");
+    let b_read = fixture.get(Some(&key(TRUST_B)), &b_uri, &[]).await;
+    fixture.assert_reads_version(
+        &b_read,
+        "kv_b1",
+        &format!("ten_b's trust_admin GET {b_uri}"),
+    );
+    let before = ledger(&fixture.pool).await;
+    for (label, headers) in &sets {
+        for (uri, plain) in [(&read_uri, &read), (&missing_uri, &missing)] {
+            let answer = fixture.get(Some(&trust_a), uri, headers).await;
+            assert_eq!(
+                &answer, plain,
+                "GET {uri} as ten_a's trust_admin, {label}: a header changed the answer"
+            );
+        }
+    }
+
+    // The 403 of a tenant that does not exist.
+    let unknown_tenant = versions_uri("ten_zzz", "ks_a1");
+    let reference_403 = fixture.get(Some(&key(ADMIN)), &unknown_tenant, &[]).await;
+    assert_wire_error(
+        &reference_403,
+        &forbidden,
+        &format!("the instance security_admin GET {unknown_tenant}"),
+    );
+    let lacking = [
+        ("the instance security_admin", ADMIN),
+        ("an instance auditor", AUD_I),
+        ("ten_a's auditor", TARGET),
+        ("ten_a's client_admin", CLIENT_A),
+        ("ten_b's trust_admin", TRUST_B),
+        ("ten_b's auditor", AUD_B),
+    ];
+    let mut probed = 0;
+    for (who, seed) in lacking {
+        for uri in [&read_uri, &missing_uri] {
+            for (label, headers) in &sets {
+                let what = format!("GET {uri} as {who}, {label}");
+                let answer = fixture.get(Some(&key(seed)), uri, headers).await;
+                assert_eq!(answer, reference_403, "{what}: not the one 403");
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, lacking.len() * 2 * sets.len());
+
+    // No peer, and a key no row names: the 401 of a read without a peer.
+    let list = "/admin/v1/tenants/ten_a/operations";
+    let reference_401 = fixture.get(None, list, &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        &format!("GET {list} without a peer"),
+    );
+    let unknown = key(UNKNOWN);
+    for (who, peer) in [
+        ("without a peer", None),
+        ("as a never-registered key", Some(unknown.as_str())),
+    ] {
+        for uri in [&read_uri, &missing_uri] {
+            for (label, headers) in &sets {
+                let answer = fixture.get(peer, uri, headers).await;
+                assert_eq!(
+                    answer, reference_401,
+                    "GET {uri} {who}, {label}: not the one 401"
+                );
+            }
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the versions reads", &before, &after);
+    fixture.drop().await;
+}
+
+/// Each lever flips the keyset versions read of a `trust_admin` of
+/// `ten_a`. The controls first: before its lever, each of three such
+/// operators reads `ten_a`'s keyset and the missing one byte for byte as
+/// `ten_a`'s `trust_admin` does (200, 404). Then, on both, a revoked
+/// credential and a disabled identity get byte for byte the answer of a
+/// never-registered key, the 401 `unauthenticated`, so the missing keyset
+/// is no 404 to them; a disabled binding, whose credential is still usable,
+/// gets byte for byte the answer of a usable key without the role
+/// (`ten_a`'s `client_admin`), the 403 `forbidden`, as for the operator
+/// writes. Nothing is written. The control after the levers: `ten_a`'s
+/// `trust_admin` still reads the same bytes.
+#[tokio::test]
+async fn a22_neg_each_lever_flips_the_keyset_versions_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role()
+ {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    let levered = [
+        ("kv_revoked", KV_REVOKED),
+        ("kv_id_off", KV_ID_OFF),
+        ("kv_bind_off", KV_BIND_OFF),
+    ];
+    for (name, seed) in levered {
+        operator(
+            &fixture.pool,
+            name,
+            seed,
+            AdminRole::TrustAdmin,
+            Some("ten_a"),
+            Some(Status::Enabled),
+        )
+        .await;
+    }
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let reads = keyset_reads();
+
+    // The controls: before its lever, each reads as ten_a's trust_admin.
+    let mut trust_answers = Vec::new();
+    for uri in &reads {
+        let reference = fixture.get(Some(&key(TRUST_A)), uri, &[]).await;
+        for (name, seed) in levered {
+            let answer = fixture.get(Some(&key(seed)), uri, &[]).await;
+            assert_eq!(
+                answer, reference,
+                "GET {uri} as adm_{name} before its lever: not the trust_admin's answer"
+            );
+        }
+        trust_answers.push(reference);
+    }
+    fixture.assert_reads_version(&trust_answers[0], "kv_a1", &reads[0]);
+    assert_wire_error(&trust_answers[1], &fixture.not_found, &reads[1]);
+
+    // The levers.
+    let revoked =
+        registry::test_support::revoke_admin_credential(&fixture.pool, "crd_kv_revoked", at(2))
+            .await
+            .unwrap();
+    assert_eq!(
+        (revoked.status, revoked.revoked_at),
+        (Status::Disabled, Some(at(2)))
+    );
+    let disabled = registry::test_support::disable_admin_identity(&fixture.pool, "adm_kv_id_off")
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let binding = registry::test_support::update_admin_role_binding(
+        &fixture.pool,
+        "rb_kv_bind_off",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+
+    let before = ledger(&fixture.pool).await;
+    for uri in &reads {
+        let unknown = fixture.get(Some(&key(UNKNOWN)), uri, &[]).await;
+        assert_wire_error(
+            &unknown,
+            &unauthenticated,
+            &format!("GET {uri} as a never-registered key"),
+        );
+        let role_less = fixture.get(Some(&key(CLIENT_A)), uri, &[]).await;
+        assert_wire_error(
+            &role_less,
+            &forbidden,
+            &format!("GET {uri} as ten_a's client_admin"),
+        );
+        for (lever, seed, reference) in [
+            ("a revoked credential", KV_REVOKED, &unknown),
+            ("a disabled identity", KV_ID_OFF, &unknown),
+            ("a disabled binding", KV_BIND_OFF, &role_less),
+        ] {
+            let answer = fixture.get(Some(&key(seed)), uri, &[]).await;
+            assert_eq!(
+                &answer, reference,
+                "GET {uri} as {lever}: not the same answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a versions read after a lever", &before, &after);
+
+    // The control after the levers.
+    for (uri, reference) in reads.iter().zip(&trust_answers) {
+        let answer = fixture.get(Some(&key(TRUST_A)), uri, &[]).await;
+        assert_eq!(
+            &answer, reference,
+            "GET {uri} as ten_a's trust_admin after the levers"
+        );
+    }
     fixture.drop().await;
 }
