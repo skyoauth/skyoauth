@@ -273,7 +273,7 @@ async fn inactive_operators(pool: &PgPool) {
     operator(pool, "adm_aud_a", "key_aud_a", &[(AUD, ten_a)], true).await;
     let sec = [(SEC, None)];
     operator(pool, "adm_revoked", "key_revoked", &sec, true).await;
-    registry::revoke_admin_credential(pool, "crd_adm_revoked", at(1))
+    registry::test_support::revoke_admin_credential(pool, "crd_adm_revoked", at(1))
         .await
         .unwrap();
     operator(pool, "adm_cred_off", "key_cred_off", &sec, true).await;
@@ -282,7 +282,7 @@ async fn inactive_operators(pool: &PgPool) {
         .await
         .unwrap();
     operator(pool, "adm_disabled", "key_disabled", &sec, true).await;
-    registry::disable_admin_identity(pool, "adm_disabled")
+    registry::test_support::disable_admin_identity(pool, "adm_disabled")
         .await
         .unwrap();
     operator(pool, "adm_bind_off", "key_bind_off", &sec, false).await;

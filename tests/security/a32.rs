@@ -11,9 +11,9 @@
 //! [`bootstrap_instance`], [`issue_recovery_challenge`],
 //! [`preview_recovery_response`], [`restore_operator`],
 //! [`get_recovery_state`], the operator getters,
-//! `disable_admin_identity` and `revoke_admin_credential`,
 //! [`authorize_operator`], [`get_instance_security_policy`] and
-//! [`verify_audit_chain`]; and, through `registry::test_support`, a
+//! [`verify_audit_chain`]; and, through `registry::test_support`,
+//! `disable_admin_identity`, `revoke_admin_credential` and a
 //! `#[doc(hidden)]` module behind the `test-support` feature, the operator
 //! creates, `update_admin_role_binding` and [`append_audit_event`] for the
 //! event that holds the audit chain head in the failure tests) against a

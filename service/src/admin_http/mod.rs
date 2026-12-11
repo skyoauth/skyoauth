@@ -199,7 +199,12 @@
 //! applied write's event), `approve_operation` with the state's clock, and
 //! `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
 //! `{"result":"applied","operation_id":"<the approved operation>",
-//! "object":{...}}`, the object the approval applied (see "Objects").
+//! "object":{...}}`, the object the approval applied (see "Objects"). The
+//! approve of a pending keyset version create or enable whose tenant was
+//! disabled since the request is 409 `tenant_disabled`, checked by the
+//! library after the approval's authorization (an approver without the
+//! role, or the requester, is 403 first); nothing is applied and the
+//! operation stays pending (lead ruling, 2026-12-11).
 //!
 //! **The cancel and the reject** take exactly `{}`, two IDs (the revoking
 //! operation and its event), and answer 200 `{"id":"<the operation>",
@@ -207,7 +212,8 @@
 //! operation; another operator's cancel is 404 on a tenant path (one
 //! `trust_admin` learns nothing of another's operations) and 403 on the
 //! instance path, where the caller may read it anyway. An instance
-//! `security_admin` other than the requester rejects.
+//! `security_admin` other than the requester rejects. Both stay allowed in a
+//! disabled tenant: they narrow.
 //!
 //! # The widening toggle
 //!
@@ -278,7 +284,9 @@
 //!
 //! A create or an enable in a disabled tenant is 409 `tenant_disabled`,
 //! checked by the library after the authorization and the gate's flag and
-//! policy steps, before any target is read; a disable is allowed.
+//! policy steps, before any target is read; a disable is allowed. The
+//! approve of a pending create or enable is checked again (see "Approve,
+//! cancel and reject").
 //!
 //! A tenant that does not exist is 403, as any tenant on which the caller
 //! holds no `trust_admin` binding: the library authorizes before it reads
@@ -389,7 +397,7 @@
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` | 409 | `conflict` |
-//! | | `TenantDisabled` (a create or an enable in a disabled tenant) | 409 | `tenant_disabled` |
+//! | | `TenantDisabled` (a create or an enable in a disabled tenant, at the request or at the approve) | 409 | `tenant_disabled` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `StoredVersion`, `StoredFingerprintMismatch`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `WorkerUnavailable` | 503 | `auth_unavailable` |

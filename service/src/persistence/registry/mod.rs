@@ -402,7 +402,15 @@
 //!   each carries the `expect(dead_code)` that `update_admin_role_binding`
 //!   carried before S5b (inferred: the narrowest visibility; the
 //!   follow-up of the same survey; the scenario tests under
-//!   `tests/security` name them through `test_support` too).
+//!   `tests/security` name them through `test_support` too);
+//! - the operator writers that only narrow, `disable_admin_identity` and
+//!   `revoke_admin_credential` (unconditional and idempotent, unlike the
+//!   status compare-and-sets), `pub(super)` with no caller in the crate
+//!   and the same `expect(dead_code)`: the audited, authorized writes
+//!   [`crate::admin::operator::disable_operator`] and
+//!   [`crate::admin::operator::revoke_operator_credential`] replace them
+//!   (R8 of the lead's S5 rulings; the scenario tests under
+//!   `tests/security` name them through `test_support`).
 //!
 //! Tests, which are crates of their own, reach each through a wrapper of
 //! the same name in the `#[doc(hidden)]` module `test_support`, compiled
@@ -417,13 +425,9 @@
 //! 2026-11-24). Of the writers that enroll a `security_admin`, only
 //! [`bootstrap_instance`] remains callable without a signature, and only
 //! before the instance is bootstrapped (a separate decision).
-//! [`disable_admin_identity`] and [`revoke_admin_credential`], which only
-//! narrow, unaudited, stay public for now (scenario tests call them at this
-//! path; `test_support` has the same two, for their move before the pair
-//! becomes crate-private, R8 of the lead's S5 rulings), and so do the
-//! replay records' [`consume_assertion`]
-//! and [`consume_assertion_set`], which only insert replay records: they
-//! can refuse a replay and never widen access.
+//! The replay records' [`consume_assertion`] and [`consume_assertion_set`]
+//! stay public too: they only insert replay records, so they can refuse a
+//! replay and never widen access.
 //!
 //! # Not done here
 //!
@@ -565,10 +569,9 @@ pub use operator::{
     AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, MAX_TRUST_ANCHOR_REF,
     NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
     OperatorRequest, OperatorScope, RECOVERY_KEY_ACTOR_PREFIX, authenticate_operator,
-    authorize_operator, authorize_operator_locked, disable_admin_identity, get_admin_credential,
-    get_admin_identity, get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
+    authorize_operator, authorize_operator_locked, get_admin_credential, get_admin_identity,
+    get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
-    revoke_admin_credential,
 };
 // Private to the registry: `recovery` enrolls a restoration's replacement
 // with it, whose identity string the signed plan holds; tests reach it

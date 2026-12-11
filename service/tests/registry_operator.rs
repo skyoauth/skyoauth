@@ -278,9 +278,13 @@ async fn seeded() -> (TestDb, PgPool) {
             )
             .await;
             if suffix == "rev" {
-                registry::revoke_admin_credential(&pool, &format!("crd_{admin}"), at(T0 + 1))
-                    .await
-                    .unwrap();
+                registry::test_support::revoke_admin_credential(
+                    &pool,
+                    &format!("crd_{admin}"),
+                    at(T0 + 1),
+                )
+                .await
+                .unwrap();
             }
         }
     }
@@ -652,11 +656,12 @@ async fn the_operator_writers_run_as_the_runtime_role() {
             .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(locked, Some(hit("adm_1", AdminRole::TrustAdmin)));
-    let revoked = registry::revoke_admin_credential(&runtime, "crd_adm_1", at(T0 + 1))
-        .await
-        .unwrap();
+    let revoked =
+        registry::test_support::revoke_admin_credential(&runtime, "crd_adm_1", at(T0 + 1))
+            .await
+            .unwrap();
     assert_eq!(revoked.status, D);
-    let disabled = registry::disable_admin_identity(&runtime, "adm_1")
+    let disabled = registry::test_support::disable_admin_identity(&runtime, "adm_1")
         .await
         .unwrap();
     assert_eq!(disabled.status, D);
@@ -749,7 +754,7 @@ async fn disabling_an_identity_is_idempotent() {
         .await
         .unwrap();
     for _ in 0..2 {
-        let disabled = registry::disable_admin_identity(&pool, "adm_1")
+        let disabled = registry::test_support::disable_admin_identity(&pool, "adm_1")
             .await
             .unwrap();
         assert_eq!(
@@ -757,7 +762,7 @@ async fn disabling_an_identity_is_idempotent() {
             ("adm_1", Status::Disabled, at(T0))
         );
     }
-    assert_not_found(registry::disable_admin_identity(&pool, "adm_x").await);
+    assert_not_found(registry::test_support::disable_admin_identity(&pool, "adm_x").await);
     db.drop([pool]).await;
 }
 
@@ -777,7 +782,7 @@ async fn revocation_sets_revoked_at_once_and_disables() {
         .unwrap();
     }
     let first = at(T0 + 10) + Duration::from_nanos(999);
-    let revoked = registry::revoke_admin_credential(&pool, "crd_1", first)
+    let revoked = registry::test_support::revoke_admin_credential(&pool, "crd_1", first)
         .await
         .unwrap();
     assert_eq!(
@@ -793,21 +798,21 @@ async fn revocation_sets_revoked_at_once_and_disables() {
     // Revoking again keeps the first time; earlier or later alike.
     for again in [at(T0 + 20), at(T0)] {
         assert_eq!(
-            registry::revoke_admin_credential(&pool, "crd_1", again)
+            registry::test_support::revoke_admin_credential(&pool, "crd_1", again)
                 .await
                 .unwrap(),
             revoked
         );
     }
     // A disabled, unrevoked credential is revoked the same way.
-    let revoked = registry::revoke_admin_credential(&pool, "crd_2", at(T0 + 30))
+    let revoked = registry::test_support::revoke_admin_credential(&pool, "crd_2", at(T0 + 30))
         .await
         .unwrap();
     assert_eq!(
         (revoked.status, revoked.revoked_at),
         (Status::Disabled, Some(at(T0 + 30)))
     );
-    assert_not_found(registry::revoke_admin_credential(&pool, "crd_x", at(T0)).await);
+    assert_not_found(registry::test_support::revoke_admin_credential(&pool, "crd_x", at(T0)).await);
     db.drop([pool]).await;
 }
 
@@ -826,7 +831,7 @@ async fn revocation_is_one_way_in_the_database() {
     )
     .await
     .unwrap();
-    let revoked = registry::revoke_admin_credential(&pool, "crd_1", at(T0))
+    let revoked = registry::test_support::revoke_admin_credential(&pool, "crd_1", at(T0))
         .await
         .unwrap();
     // admin_credential_set_once: revoked_at is never cleared or changed.
@@ -918,7 +923,7 @@ async fn a_revoked_public_identity_is_never_registered_again() {
             .unwrap(),
         Some(hit("adm_1", AdminRole::SecurityAdmin))
     );
-    registry::revoke_admin_credential(&pool, "crd_adm_1", at(T0))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_1", at(T0))
         .await
         .unwrap();
     for _ in 0..2 {
@@ -1006,7 +1011,7 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
     registry::test_support::create_admin_identity(&pool, &identity("adm_2", E))
         .await
         .unwrap();
-    let revoked = registry::revoke_admin_credential(&pool, "crd_adm_1", at(T0))
+    let revoked = registry::test_support::revoke_admin_credential(&pool, "crd_adm_1", at(T0))
         .await
         .unwrap();
     let before = operator_row_counts(&pool).await;
@@ -1755,7 +1760,7 @@ async fn the_lookup_follows_the_rows_and_writes_nothing() {
     )
     .await
     .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_trust", at(T0))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_trust", at(T0))
         .await
         .unwrap();
     assert_eq!(trust().await.unwrap(), None);
@@ -1770,7 +1775,7 @@ async fn the_lookup_follows_the_rows_and_writes_nothing() {
             role: AdminRole::TrustAdmin,
         })
     );
-    registry::disable_admin_identity(&pool, "adm_trust")
+    registry::test_support::disable_admin_identity(&pool, "adm_trust")
         .await
         .unwrap();
     assert_eq!(
@@ -1849,7 +1854,7 @@ async fn a_revoked_credential_is_refused_even_without_the_status_check() {
         )
         .await;
     }
-    registry::revoke_admin_credential(&pool, "crd_adm_1", at(T0))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_1", at(T0))
         .await
         .unwrap();
     sqlx::raw_sql(
@@ -1934,12 +1939,16 @@ impl Change {
     async fn apply(self, conn: &mut PgConnection, admin: &str) {
         match self {
             Change::Revoke => {
-                registry::revoke_admin_credential(&mut *conn, &format!("crd_{admin}"), at(T0))
-                    .await
-                    .unwrap();
+                registry::test_support::revoke_admin_credential(
+                    &mut *conn,
+                    &format!("crd_{admin}"),
+                    at(T0),
+                )
+                .await
+                .unwrap();
             }
             Change::DisableIdentity => {
-                registry::disable_admin_identity(&mut *conn, admin)
+                registry::test_support::disable_admin_identity(&mut *conn, admin)
                     .await
                     .unwrap();
             }
@@ -2614,7 +2623,7 @@ async fn the_operator_lists_page_by_id_and_leave_the_key_out() {
         .await
         .unwrap();
     }
-    registry::revoke_admin_credential(&pool, "crd_2", at(T0 + 1))
+    registry::test_support::revoke_admin_credential(&pool, "crd_2", at(T0 + 1))
         .await
         .unwrap();
     for (id, admin, role) in [

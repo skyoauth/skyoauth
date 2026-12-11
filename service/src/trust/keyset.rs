@@ -108,7 +108,16 @@
 //!    (D25), never the raw upload; an enable's names the version, its
 //!    keyset and its stored fingerprint.
 //!
-//! The approval ([`crate::operation::approve_operation`]) reruns the
+//! The approval ([`crate::operation::approve_operation`]) reads the
+//! tenant's status again (lead ruling, 2026-12-11): after both operators'
+//! rows and the operation row are locked, so a caller its authorization
+//! refuses learns nothing of the tenant's status, it locks the operation's
+//! tenant row `FOR SHARE` as request step 4 does, and a disabled tenant is
+//! [`KeysetWriteError::TenantDisabled`]: nothing is applied and the
+//! operation stays pending, as for any refused approval (D14), so it can
+//! be approved once the tenant is enabled again. A cancel or a reject of
+//! the operation reads no tenant: both narrow, so both stay allowed in a
+//! disabled tenant. Then the approval reruns the
 //! write's steps 3 to 6 below under the approval's locks, from the locked
 //! plan, and samples the clock once, after the registry write (D28). The
 //! steps are split for it (D26): `apply_create_version` and
@@ -328,6 +337,21 @@
 //! `administrative_operation.create` event (the audit head) and inserts
 //! the operation row after the audit head.
 //!
+//! The approval of a pending create or enable takes, after the operator
+//! rows `FOR SHARE` and the operation row `FOR NO KEY UPDATE`, the
+//! operation's `tenant` row `FOR SHARE`, then the `trust_keyset` row and
+//! the rest as above: the request's order with the operation row in place
+//! of the policy row, and the `0005` order of "What 0005 adds" in the
+//! migrations README (`administrative_operation` before the `0002` to
+//! `0004` tables, `tenant` before `trust_keyset` by name). No step of the
+//! approval asks for a stronger lock on the tenant row later (its inserts'
+//! foreign-key checks and the append take `FOR KEY SHARE`), so two
+//! approvals or an approval and a request that each hold it `FOR SHARE`
+//! do not wait for each other there. A tenant status write waits for an
+//! approval that holds the row, or the approval for it, before either
+//! takes the audit head. As for the request, no test exercises a deadlock
+//! there; one would be the retryable `40P01`.
+//!
 //! `FOR NO KEY UPDATE` conflicts with another `FOR NO KEY UPDATE` and with
 //! a keyset update, not with the `FOR KEY SHARE` of a trust source insert's
 //! or update's foreign-key check. A trust source update holds its own source row `FOR UPDATE`
@@ -390,12 +414,12 @@
 //!   ([`crate::admin_http`], 128 KiB), not this module's.
 //! - The keyset's own status: a version of a disabled keyset is written
 //!   like any other (inferred: the verifier reads the keyset's status).
-//! - Tenant status at the approval: a gated request checks it (step 4 of
-//!   "The gate"), but [`crate::operation::approve_operation`] does not
-//!   read it again, so a create or enable requested before its tenant was
-//!   disabled can still be approved after (an open question for the lead).
-//!   The ungated `create_version` and `enable_version` (tests only) do not
-//!   read it either.
+//! - Tenant status in the ungated `create_version` and `enable_version`
+//!   (tests only) and in [`disable_version`]: they do not read it (a
+//!   gated request and its approval do, see "The gate"). The trust source
+//!   writes ([`crate::trust::source`]) read it neither at the request nor
+//!   at the approval: an open item, kept out of scope by the lead's ruling
+//!   of 2026-12-11 (tasks section 13, "Tenant status at the approve").
 //! - Import and restore paths (T10.5): they must run the same overlap
 //!   check where a version becomes enabled.
 //! - What the design section 5.7 export carries of a version (OQ-IR-6).
@@ -617,7 +641,10 @@ pub enum KeysetWriteError {
     /// tenant takes no widening write (lead decision, 2026-12-10). Checked
     /// after the authorization and the gate's steps, so a caller refused
     /// before it learns nothing of the tenant's status. A disable
-    /// ([`disable_version`]) is allowed.
+    /// ([`disable_version`]) is allowed. The approval of a pending create
+    /// or enable in a tenant disabled since its request is refused with it
+    /// too, after the approval's authorization, and the operation stays
+    /// pending (lead ruling, 2026-12-11; see "The gate").
     TenantDisabled,
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or the write's own outcome, such as
@@ -1017,7 +1044,13 @@ fn names_a_private_member(provenance: &JsonObject) -> bool {
 /// [`KeysetWriteError::TenantDisabled`]. A tenant that does not exist is
 /// [`RegistryError::NotFound`], which the authorization before it makes
 /// unreachable (a `trust_admin` binding names an existing tenant).
-async fn require_enabled_tenant(
+///
+/// The approval of a pending create or enable
+/// ([`crate::operation::approve_operation`]) runs it again, in its step 5,
+/// after both operators' rows and the operation row are locked and before
+/// the version's identity or the parent lock (see "The gate"); there the
+/// operation's tenant exists by the `0005` foreign key.
+pub(crate) async fn require_enabled_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
 ) -> Result<(), KeysetWriteError> {

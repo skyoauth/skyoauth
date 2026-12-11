@@ -31,8 +31,9 @@
 //!   rollback leaves the hit as it was
 //!   (`a22_pos_locked_lookup_equals_the_plain_lookup_and_the_same_none_for_every_lever`).
 //! - **Negative.** Each lever, pulled alone on a fresh operator through the
-//!   registry's own mutator (`disable_admin_identity`,
-//!   `revoke_admin_credential`, `update_admin_role_binding` to `disabled`),
+//!   registry's unaudited mutators, reached through `registry::test_support`
+//!   (`disable_admin_identity`, `revoke_admin_credential`;
+//!   `update_admin_role_binding` to `disabled`),
 //!   turns its hit into `None`, the same `None` as a never-registered key's,
 //!   and leaves the other operators' hits standing; an operator whose
 //!   credential is created `disabled` (never revoked), with its identity and

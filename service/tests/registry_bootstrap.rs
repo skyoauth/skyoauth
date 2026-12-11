@@ -1268,7 +1268,7 @@ async fn collisions_of_caller_ids_stay_already_exists() {
     )
     .await
     .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_old", stored_now())
+    registry::test_support::revoke_admin_credential(&pool, "crd_old", stored_now())
         .await
         .unwrap();
     let before = state(&pool).await;
