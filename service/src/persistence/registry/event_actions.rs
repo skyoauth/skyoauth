@@ -181,6 +181,8 @@ mod tests {
         for name in AUDIT_ACTIONS {
             assert!(is_audit_action_syntax(name), "{name}");
             assert!(is_audit_action(name), "{name}");
+            // The 0002 bound audit_event_action_octet_length_check.
+            assert!(name.len() <= 255, "{name}");
         }
         // The revocations of a pending gated write.
         for name in [
