@@ -371,9 +371,10 @@ fn of_operation(id: &str) -> StatusRequest {
 /// and five digits; returns their IDs.
 async fn insert_credentials(pool: &PgPool, prefix: &str, count: usize) -> Vec<String> {
     sqlx::query_scalar(
-        "INSERT INTO admin_credential (id, admin_id, public_identity, trust_anchor_ref, status) \
+        "INSERT INTO admin_credential \
+         (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
          SELECT $1 || lpad(g::text, 5, '0'), (SELECT min(id) FROM admin_identity), \
-         'bulk-identity/' || $1 || g, 'deployment/bulk', 'enabled' \
+         'bulk-identity/' || $1 || g, 'ed25519', 'deployment/bulk', 'enabled' \
          FROM generate_series(1, $2::bigint) AS g RETURNING id",
     )
     .bind(prefix)
