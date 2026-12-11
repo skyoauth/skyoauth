@@ -803,6 +803,20 @@ jobs:
       - name: Test
         run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci
 
+      # A compile-only guard for the cfg(not(unix)) code, kept while macOS
+      # and Windows are deferred (docs/skyoauth-tasks.md §8, "Platforms of
+      # the first release"): the crate must still check and lint for a
+      # Windows target. Nothing is linked or run. REVISIT when S9a adds
+      # aws-lc-rs or ring to the operator closure: a C dependency needs a
+      # cross C toolchain for this step, or the step must be dropped or
+      # adjusted.
+      - name: Check and lint for a Windows target
+        run: |
+          rustup component add --toolchain stable clippy
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+          cargo check --locked -p skyoauth-operator --all-targets --target x86_64-pc-windows-msvc
+          cargo clippy --locked -p skyoauth-operator --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
   # The release build's guard for `test-support`, the feature that exposes
   # the ungated registry and trust writers to tests
   # (scripts/ci/check-release-features.mjs): the feature resolution of a
