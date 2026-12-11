@@ -289,7 +289,8 @@ const STEPS: [(&str, &str); 6] = [
 /// `bootstrap_steps`, `issue_steps` and `restore_steps`, and the policy
 /// mirror's `append_mirror_event`, which appends the startup mirror's
 /// events; `crate::trust`'s
-/// `append_stamped` and `*_steps`; `crate::operation`'s approval steps,
+/// `append_stamped` and `*_steps`; `crate::operation`'s approval steps (the
+/// trust `apply_*` and the operator `apply_operator_*` of `approve_steps`),
 /// `toggle_steps` and `insert_pending`, the pending branch of every gated
 /// `submit_*`; `crate::admin`'s `append_event` and the `write_*` helpers of
 /// its updates, whose public writes authorize first, and
@@ -303,7 +304,7 @@ const STEPS: [(&str, &str); 6] = [
 /// ungated write as surely as a forwarder of the writer: the source check
 /// counts where each is named too, and the probes require each to be
 /// unreachable from outside the crate.
-const CALLERS: [(&str, &str, &str); 37] = [
+const CALLERS: [(&str, &str, &str); 39] = [
     ("admin::egress", "admin", "append_egress_event"),
     ("admin::egress", "admin", "write_egress_status"),
     ("admin::operator", "admin", "append_operator_event"),
@@ -346,6 +347,8 @@ const CALLERS: [(&str, &str, &str); 37] = [
     ("operation::approval", "operation", "apply_enable"),
     ("operation::approval", "operation", "apply_source_create"),
     ("operation::approval", "operation", "apply_source_update"),
+    ("operation::approval", "operation", "apply_operator_enroll"),
+    ("operation::approval", "operation", "apply_operator_enable"),
     ("trust::keyset", "trust", "append_stamped"),
     ("trust::keyset", "trust", "create_steps"),
     ("trust::keyset", "trust", "submit_create_steps"),
@@ -956,6 +959,8 @@ operation/approval.rs | async fn approve_steps( | apply_create | 1
 operation/approval.rs | async fn approve_steps( | apply_enable | 1
 operation/approval.rs | async fn approve_steps( | apply_source_create | 1
 operation/approval.rs | async fn approve_steps( | apply_source_update | 1
+operation/approval.rs | async fn approve_steps( | apply_operator_enroll | 1
+operation/approval.rs | async fn approve_steps( | apply_operator_enable | 1
 operation/approval.rs | async fn approve_steps( | approve_steps | 1
 operation/approval.rs | async fn revoke_steps( | revoke_steps | 1
 operation/approval.rs | pub async fn approve_operation( | approve_steps | 1
@@ -979,7 +984,9 @@ operation/approval.rs | use crate::admin::operator::{ | apply_binding_enable | 1
 operation/approval.rs | async fn approve_steps( | apply_credential_add | 1
 operation/approval.rs | async fn approve_steps( | apply_binding_create | 1
 operation/approval.rs | async fn apply_operator_enroll( | apply_enroll | 1
+operation/approval.rs | async fn apply_operator_enroll( | apply_operator_enroll | 1
 operation/approval.rs | async fn apply_operator_enable( | apply_binding_enable | 1
+operation/approval.rs | async fn apply_operator_enable( | apply_operator_enable | 1
 operation/approval.rs | pub async fn cancel_operation( | revoke_steps | 1
 operation/approval.rs | pub async fn reject_operation( | revoke_steps | 1
 operation/mod.rs | pub(crate) use toggle::{PendingRequest, encode_error, insert_pending}; | insert_pending | 1
