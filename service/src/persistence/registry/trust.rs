@@ -6,16 +6,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row, postgres::PgRow, types::Json};
+use sqlx::{
+    Connection as _, FromRow, PgConnection, PgExecutor, PgPool, Row, postgres::PgRow, types::Json,
+};
 
 use crate::{algorithm_policy::PolicyKey, jwk::parse_stored};
 
 use super::{
-    KeyAlgorithm, NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError,
-    Status, TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges,
-    micros,
+    JsonObject, KeyAlgorithm, NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page,
+    RegistryError, Status, TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource,
+    TrustSourceChanges, micros,
     mirror::{CloseUnlessKept, SET_TIMEOUTS},
-    model::{Origin, optional_since_epoch, required_timestamp, since_epoch, text, timestamp},
+    model::{Origin, json, optional_since_epoch, required_timestamp, since_epoch, text, timestamp},
     tenant_compare_and_set, tenant_list_page, updated,
 };
 
@@ -29,6 +31,20 @@ macro_rules! version_columns {
     () => {
         concat!(
             "id, tenant_id, keyset_id, public_jwks, fingerprint, ",
+            micros!("effective_at"),
+            ", ",
+            micros!("expires_at"),
+            ", status, provenance, revision"
+        )
+    };
+}
+
+/// The columns of a [`TrustKeysetVersionSummary`]: those of
+/// `version_columns!` but `public_jwks`.
+macro_rules! summary_columns {
+    () => {
+        concat!(
+            "id, tenant_id, keyset_id, fingerprint, ",
             micros!("effective_at"),
             ", ",
             micros!("expires_at"),
@@ -215,6 +231,159 @@ pub async fn list_trust_keyset_versions<'e>(
     .bind(i64::from(page.limit()))
     .fetch_all(executor)
     .await?)
+}
+
+/// A keyset version without its key set: every column of
+/// [`TrustKeysetVersion`] but `public_jwks`, which
+/// [`list_trust_keyset_version_summaries`] never selects (the admin API's
+/// versions read answers the stored `fingerprint`, never the key set).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrustKeysetVersionSummary {
+    pub(crate) id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) keyset_id: String,
+    pub(crate) fingerprint: String,
+    pub(crate) effective_at: SystemTime,
+    pub(crate) expires_at: Option<SystemTime>,
+    pub(crate) status: Status,
+    pub(crate) provenance: JsonObject,
+    pub(crate) revision: i64,
+}
+
+impl FromRow<'_, PgRow> for TrustKeysetVersionSummary {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        const ORIGIN: Origin = Origin::new("trust_keyset_version");
+        Ok(Self {
+            id: row.try_get("id")?,
+            tenant_id: row.try_get("tenant_id")?,
+            keyset_id: row.try_get("keyset_id")?,
+            fingerprint: row.try_get("fingerprint")?,
+            effective_at: required_timestamp(row, ORIGIN, "effective_at")?,
+            expires_at: timestamp(row, ORIGIN, "expires_at")?,
+            status: text(row, "status")?,
+            provenance: json(row, "provenance")?,
+            revision: row.try_get("revision")?,
+        })
+    }
+}
+
+/// A full version without its key set.
+impl From<TrustKeysetVersion> for TrustKeysetVersionSummary {
+    fn from(version: TrustKeysetVersion) -> Self {
+        Self {
+            id: version.id,
+            tenant_id: version.tenant_id,
+            keyset_id: version.keyset_id,
+            fingerprint: version.fingerprint,
+            effective_at: version.effective_at,
+            expires_at: version.expires_at,
+            status: version.status,
+            provenance: version.provenance,
+            revision: version.revision,
+        }
+    }
+}
+
+/// One page of [`list_trust_keyset_version_summaries`]: the versions by
+/// ID, and whether the keyset holds a version after the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrustKeysetVersionSummaries {
+    pub(crate) versions: Vec<TrustKeysetVersionSummary>,
+    /// A further version exists after the last one listed: the page was
+    /// cut by its provenance budget, or it is full and one follows. Never
+    /// set on an empty page.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_trust_keyset_version_summaries`]: the versions of
+/// the keyset `$2` of the tenant `$1` after the ID `$3` (`NULL`: from the
+/// first), at most `$4`, by ID byte-wise, each row only its ID and the
+/// length in bytes of its `provenance` as text, so no `jsonb` reaches the
+/// caller.
+const SUMMARY_PROBE: &str = "SELECT id, octet_length(provenance::text)::bigint \
+     FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
+     AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4";
+
+/// The rows of [`list_trust_keyset_version_summaries`]: the summary
+/// columns (no `public_jwks`) of the versions of the keyset `$2` of the
+/// tenant `$1` whose IDs are in `$3`, by ID byte-wise.
+const SUMMARY_ROWS: &str = concat!(
+    "SELECT ",
+    summary_columns!(),
+    " FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 AND id = ANY($3) \
+     ORDER BY id COLLATE \"C\""
+);
+
+/// How many of the leading `sizes` a page takes: at most `limit`, and
+/// while the running sum of their sizes stays at most `budget`, but always
+/// the first (a page never stops short of one row).
+fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut total: i64 = 0;
+    let mut taken = 0;
+    for size in sizes.into_iter().take(limit) {
+        total = total.saturating_add(size);
+        if taken > 0 && total > budget {
+            break;
+        }
+        taken += 1;
+    }
+    taken
+}
+
+/// One page of the versions of the keyset `keyset_id` of `tenant_id` by ID
+/// byte-wise (the order and cursor of [`list_trust_keyset_versions`]), as
+/// [`TrustKeysetVersionSummary`] rows: no statement selects `public_jwks`.
+/// The page holds at most `page.limit()` versions, and stops before the
+/// version that would take the sum of the page's `provenance` sizes (each
+/// the length in bytes of its text, as PostgreSQL prints it) over
+/// `provenance_budget`; the first version is listed whatever its size.
+/// [`TrustKeysetVersionSummaries::more`] says whether a version follows the
+/// last one listed.
+///
+/// Two statements on `connection`: [`SUMMARY_PROBE`] reads the IDs and
+/// sizes of up to `page.limit() + 1` versions (the extra one only says
+/// whether more follow), and [`SUMMARY_ROWS`] then the listed versions by
+/// ID, so neither the key sets nor the `provenance` of a version left out
+/// is fetched. The caller runs both in one `REPEATABLE READ` transaction to
+/// read one snapshot (the admin API's versions read does). Takes no lock
+/// and writes nothing.
+pub(crate) async fn list_trust_keyset_version_summaries(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    keyset_id: &str,
+    page: Page<'_>,
+    provenance_budget: i64,
+) -> Result<TrustKeysetVersionSummaries, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(SUMMARY_PROBE)
+        .bind(tenant_id)
+        .bind(keyset_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within_budget(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        provenance_budget,
+    );
+    if taken == 0 {
+        return Ok(TrustKeysetVersionSummaries {
+            versions: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let versions = sqlx::query_as(SUMMARY_ROWS)
+        .bind(tenant_id)
+        .bind(keyset_id)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(TrustKeysetVersionSummaries {
+        versions,
+        more: taken < probe.len(),
+    })
 }
 
 /// One version of a keyset as the keyset write path
@@ -714,5 +883,342 @@ mod tests {
             "{COUNT_PAGE_ROWS}"
         );
         assert!(!COUNT_PAGE_ROWS.contains("$3"), "{COUNT_PAGE_ROWS}");
+    }
+
+    /// A page takes rows while the running sum of their sizes is at most
+    /// the budget (a sum equal to it fits), never more than `limit`, and
+    /// always the first row, however large.
+    #[test]
+    fn a_page_takes_rows_while_their_provenance_fits_the_budget() {
+        for (sizes, limit, taken) in [
+            (&[][..], 10, 0),
+            (&[40, 60, 1][..], 10, 2),
+            (&[40, 61][..], 10, 1),
+            (&[100][..], 10, 1),
+            (&[101, 1][..], 10, 1),
+            (&[0, 0, 0, 0][..], 3, 3),
+            (&[10, 10, 10, 10][..], 4, 4),
+            (&[10, 10][..], 1, 1),
+            (&[i64::MAX, i64::MAX][..], 10, 1),
+            (&[1, i64::MAX, 1][..], 10, 1),
+        ] {
+            assert_eq!(
+                within_budget(sizes.iter().copied(), limit, 100),
+                taken,
+                "{sizes:?} {limit}"
+            );
+        }
+    }
+
+    /// Neither statement of the summaries names the key set; the probe
+    /// returns no `jsonb`, only each version's ID and size.
+    #[test]
+    fn the_summary_statements_never_read_the_key_set() {
+        for statement in [SUMMARY_PROBE, SUMMARY_ROWS] {
+            assert!(!statement.contains("public_jwks"), "{statement}");
+        }
+        assert!(
+            SUMMARY_PROBE.starts_with(
+                "SELECT id, octet_length(provenance::text)::bigint FROM trust_keyset_version "
+            ),
+            "{SUMMARY_PROBE}"
+        );
+    }
+
+    /// The summaries against a real PostgreSQL server. Needs
+    /// `SKYOAUTH_IT_DATABASE_URL`, as the `service/tests` database tests
+    /// (see `service/tests/common/mod.rs`).
+    mod database {
+        use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use sqlx::{
+            AssertSqlSafe, Connection, PgPool,
+            postgres::{PgConnectOptions, PgPoolOptions},
+        };
+
+        use super::*;
+        use crate::persistence;
+
+        /// A database of its own, dropped by [`Db::drop`] or, after a
+        /// failure, by `Drop`.
+        struct Db {
+            admin_url: String,
+            name: String,
+            pool: Option<PgPool>,
+        }
+
+        impl Db {
+            /// A fresh database, migrated.
+            async fn create() -> Self {
+                let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
+                    .ok()
+                    .filter(|url| !url.is_empty())
+                    .expect("SKYOAUTH_IT_DATABASE_URL must be set to run this database test");
+                static COUNTER: AtomicUsize = AtomicUsize::new(0);
+                let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let nanos = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let name = format!(
+                    "skyoauth_test_{}_summaries_{count}_{nanos}",
+                    std::process::id()
+                );
+                let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+                // The name is digits, letters and underscores.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'"
+                )))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+                admin.close().await.unwrap();
+                let mut db = Self {
+                    admin_url,
+                    name,
+                    pool: None,
+                };
+                let connect = PgConnectOptions::from_str(&db.admin_url)
+                    .unwrap()
+                    .database(&db.name);
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .acquire_timeout(Duration::from_secs(10))
+                    .connect_with(connect)
+                    .await
+                    .unwrap();
+                persistence::migrate(&pool).await.unwrap();
+                db.pool = Some(pool);
+                db
+            }
+
+            fn pool(&self) -> &PgPool {
+                self.pool.as_ref().unwrap()
+            }
+
+            async fn drop(mut self) {
+                if let Some(pool) = self.pool.take() {
+                    pool.close().await;
+                }
+                drop_database(&self.admin_url, &self.name).await;
+                self.name.clear();
+            }
+        }
+
+        /// A test that fails before [`Db::drop`] drops its database on a
+        /// thread with a runtime of its own; errors are ignored.
+        impl Drop for Db {
+            fn drop(&mut self) {
+                if self.name.is_empty() {
+                    return;
+                }
+                let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+                let cleanup = std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    runtime.block_on(drop_database(&admin_url, &name));
+                    Some(())
+                });
+                let _ = cleanup.join();
+            }
+        }
+
+        /// `DROP DATABASE … WITH (FORCE)`, retried for up to 5 s while it
+        /// is refused with 42501 (as `trust::keyset`'s database tests).
+        async fn drop_database(admin_url: &str, name: &str) {
+            let Ok(mut admin) = PgConnection::connect(admin_url).await else {
+                return;
+            };
+            let start = std::time::Instant::now();
+            loop {
+                let result = sqlx::raw_sql(AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&mut admin)
+                .await;
+                let Err(err) = result else { return };
+                let denied = err
+                    .as_database_error()
+                    .and_then(|err| err.code())
+                    .is_some_and(|code| code == "42501");
+                if !denied || start.elapsed() >= Duration::from_secs(5) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// The budget of the page tests: 100 bytes of `provenance` text.
+        const BUDGET: i64 = 100;
+
+        /// The versions of `ks_1` (and two of `ks_2`, and one of `ten_b`'s
+        /// `ks_b`) in plain SQL, each `provenance` `{"pad": "x…x"}` of
+        /// exactly the size given (its text is the pad's length plus 11
+        /// bytes), the sizes checked by the database.
+        async fn seed(pool: &PgPool) {
+            sqlx::raw_sql(
+                "INSERT INTO tenant (id, name, secret_namespace, status) VALUES \
+                   ('ten_a', 'Tenant A', 'ns_a', 'enabled'), \
+                   ('ten_b', 'Tenant B', 'ns_b', 'enabled'); \
+                 INSERT INTO trust_keyset (id, tenant_id, name, status) VALUES \
+                   ('ks_1', 'ten_a', 'keyset-1', 'enabled'), \
+                   ('ks_2', 'ten_a', 'keyset-2', 'enabled'), \
+                   ('ks_b', 'ten_b', 'keyset-b', 'enabled'); \
+                 INSERT INTO trust_keyset_version (id, tenant_id, keyset_id, public_jwks, \
+                   fingerprint, effective_at, status, provenance) \
+                 SELECT v.id, v.tenant_id, v.keyset_id, '{\"keys\": [{\"kty\": \"EC\"}]}', \
+                   'fp_' || v.id, timestamptz '2026-01-01 00:00:00+00', 'disabled', \
+                   jsonb_build_object('pad', repeat('x', v.size - 11)) \
+                 FROM (VALUES ('kv_1', 'ten_a', 'ks_1', 40), ('kv_2', 'ten_a', 'ks_1', 60), \
+                   ('kv_3', 'ten_a', 'ks_1', 30), ('kv_4', 'ten_a', 'ks_1', 200), \
+                   ('kv_5', 'ten_a', 'ks_1', 11), ('kv_6', 'ten_a', 'ks_1', 12), \
+                   ('kv_7', 'ten_a', 'ks_2', 100), ('kv_9', 'ten_a', 'ks_2', 200), \
+                   ('kv_8', 'ten_b', 'ks_b', 11)) \
+                   AS v (id, tenant_id, keyset_id, size);",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let sizes: Vec<(String, i32)> = sqlx::query_as(
+                "SELECT id, octet_length(provenance::text) FROM trust_keyset_version \
+                 WHERE keyset_id = 'ks_1' ORDER BY id COLLATE \"C\"",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let expected = [40, 60, 30, 200, 11, 12];
+            let expected: Vec<(String, i32)> = (1..=6)
+                .zip(expected)
+                .map(|(n, size)| (format!("kv_{n}"), size))
+                .collect();
+            assert_eq!(sizes, expected);
+        }
+
+        /// The IDs and `more` of one page of `keyset_id` of `tenant_id`.
+        async fn ids(
+            pool: &PgPool,
+            tenant_id: &str,
+            keyset_id: &str,
+            page: Page<'_>,
+        ) -> (Vec<String>, bool) {
+            let mut connection = pool.acquire().await.unwrap();
+            let summaries = list_trust_keyset_version_summaries(
+                &mut connection,
+                tenant_id,
+                keyset_id,
+                page,
+                BUDGET,
+            )
+            .await
+            .unwrap();
+            let ids = summaries.versions.into_iter().map(|v| v.id).collect();
+            (ids, summaries.more)
+        }
+
+        /// A page stops before the version that would take its provenance
+        /// over the budget (a sum equal to it fits), lists its first
+        /// version whatever its size, and holds at most `limit`; `more` is
+        /// set exactly when a version follows the page's last, a full page
+        /// with none behind it included. Each summary is the version's row
+        /// without its key set; another keyset's or tenant's versions are
+        /// never listed.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_summaries_are_bounded_by_the_provenance_budget() {
+            let db = Db::create().await;
+            let pool = db.pool();
+            seed(pool).await;
+            let read = |page: Page<'static>| ids(pool, "ten_a", "ks_1", page);
+            let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+
+            // 40 + 60 is the budget exactly; 30 more is over it.
+            assert_eq!(
+                read(Page::first(10)).await,
+                (owned(&["kv_1", "kv_2"]), true)
+            );
+            assert_eq!(
+                read(Page::after("kv_2", 10)).await,
+                (owned(&["kv_3"]), true)
+            );
+            // Over the budget alone: listed alone.
+            assert_eq!(
+                read(Page::after("kv_3", 10)).await,
+                (owned(&["kv_4"]), true)
+            );
+            // The last page: short, under the budget, nothing behind.
+            assert_eq!(
+                read(Page::after("kv_4", 10)).await,
+                (owned(&["kv_5", "kv_6"]), false)
+            );
+            // `limit` under the budget's count.
+            assert_eq!(read(Page::first(1)).await, (owned(&["kv_1"]), true));
+            // A full page with nothing behind it, and with one behind it.
+            assert_eq!(
+                read(Page::after("kv_4", 2)).await,
+                (owned(&["kv_5", "kv_6"]), false)
+            );
+            assert_eq!(read(Page::after("kv_4", 1)).await, (owned(&["kv_5"]), true));
+            assert_eq!(
+                read(Page::after("kv_5", 1)).await,
+                (owned(&["kv_6"]), false)
+            );
+            assert_eq!(read(Page::after("kv_6", 10)).await, (Vec::new(), false));
+            assert_eq!(read(Page::after("zzz", 10)).await, (Vec::new(), false));
+            // Only the path's keyset of the path's tenant. In `ks_2`, a
+            // version of exactly the budget, then one over it: the last
+            // page, although over the budget, has nothing behind it.
+            assert_eq!(
+                ids(pool, "ten_a", "ks_2", Page::first(10)).await,
+                (owned(&["kv_7"]), true)
+            );
+            assert_eq!(
+                ids(pool, "ten_a", "ks_2", Page::after("kv_7", 10)).await,
+                (owned(&["kv_9"]), false)
+            );
+            for (tenant, keyset) in [("ten_a", "ks_b"), ("ten_b", "ks_1"), ("ten_a", "ks_x")] {
+                assert_eq!(
+                    ids(pool, tenant, keyset, Page::first(10)).await,
+                    (Vec::new(), false)
+                );
+            }
+
+            // Each summary is the full row without its key set.
+            let full = list_trust_keyset_versions(pool, "ten_a", "ks_1", Page::first(10))
+                .await
+                .unwrap();
+            let mut connection = pool.acquire().await.unwrap();
+            let mut summaries = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = match after.as_deref() {
+                    Some(after) => Page::after(after, 10),
+                    None => Page::first(10),
+                };
+                let listed = list_trust_keyset_version_summaries(
+                    &mut connection,
+                    "ten_a",
+                    "ks_1",
+                    page,
+                    BUDGET,
+                )
+                .await
+                .unwrap();
+                let more = listed.more;
+                summaries.extend(listed.versions);
+                if !more {
+                    break;
+                }
+                after = summaries.last().map(|last| last.id.clone());
+            }
+            drop(connection);
+            assert_eq!(full.len(), 6);
+            let full: Vec<TrustKeysetVersionSummary> = full.into_iter().map(Into::into).collect();
+            assert_eq!(summaries, full);
+            db.drop().await;
+        }
     }
 }

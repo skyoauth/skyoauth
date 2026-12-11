@@ -315,7 +315,17 @@
 //! of the keyset's versions by ID byte-wise, enabled and disabled alike,
 //! `{"versions": [...], "next": "<last ID>" | null}`, with the query of the
 //! operation lists (`limit`, default [`DEFAULT_PAGE_SIZE`], clamped to
-//! `1..=500`, and the cursor `after`; the same 400s). Each element is the
+//! `1..=500`, and the cursor `after`; the same 400s). A page also holds at
+//! most 1 MiB of `provenance` (each version's counted as the length of its
+//! text as PostgreSQL prints it): it stops before the version that would
+//! pass the budget, but always lists its first version, whatever its size.
+//! Its `next` is the page's last ID exactly when a version follows it, and
+//! `null` otherwise: unlike the other lists, a full page with nothing
+//! behind it has `next` `null`, and a short page is the last only when its
+//! `next` is `null`; a client follows `next` until it is `null`. The page
+//! is read without the key sets (the registry's version summaries: no
+//! statement selects `public_jwks`), and no version's `provenance` beyond
+//! the page is fetched (its size is measured in SQL). Each element is the
 //! object a create, an enable, a disable and the approve of a version
 //! answer, built by the same type (see "Objects"), so the shapes cannot
 //! drift: `fingerprint`, `effective_at`, `expires_at`, `status`,

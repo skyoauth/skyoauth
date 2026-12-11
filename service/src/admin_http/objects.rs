@@ -23,7 +23,8 @@ use serde::Serialize;
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
-    InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion, TrustSource,
+    InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion,
+    TrustKeysetVersionSummary, TrustSource,
 };
 
 /// A stored time as whole microseconds since the Unix epoch (as
@@ -59,10 +60,22 @@ pub(super) struct KeysetVersionObject {
     revision: i64,
 }
 
+/// A write's answer: the version as the versions read lists it (its key
+/// set dropped).
 impl TryFrom<TrustKeysetVersion> for KeysetVersionObject {
     type Error = RegistryError;
 
     fn try_from(version: TrustKeysetVersion) -> Result<Self, RegistryError> {
+        Self::try_from(TrustKeysetVersionSummary::from(version))
+    }
+}
+
+/// The versions read's element, and through the conversion above every
+/// write's answer: one type for both, so the shapes cannot drift.
+impl TryFrom<TrustKeysetVersionSummary> for KeysetVersionObject {
+    type Error = RegistryError;
+
+    fn try_from(version: TrustKeysetVersionSummary) -> Result<Self, RegistryError> {
         const TABLE: &str = "trust_keyset_version";
         let effective_at = microseconds(version.effective_at, TABLE, "effective_at", &version.id)?;
         let expires_at = version
