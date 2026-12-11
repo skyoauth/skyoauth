@@ -90,11 +90,17 @@
 //! verified the recovery key's signature itself, and
 //! `issue_recovery_challenge` enrolls no one
 //! (`docs/proposals/recovery-verified-response.md`).
-//! [`disable_admin_identity`] and [`revoke_admin_credential`] only narrow
-//! and stay public for now: tests under `tests/security` call them at this
-//! path (they are also reachable as `test_support::disable_admin_identity`
-//! and `test_support::revoke_admin_credential`, so those tests can move
-//! before the two become crate-private; the lead, 2026-12-04, R8).
+//! [`disable_admin_identity`] and [`revoke_admin_credential`] only narrow,
+//! but they authorize no one and write no audit event either, so they are
+//! not public: the audited, authorized writes are
+//! [`crate::admin::operator::disable_operator`] and
+//! [`crate::admin::operator::revoke_operator_credential`], which call the
+//! status compare-and-sets of "One-way state" instead. Nothing in the crate
+//! calls the two, so they are visible only within the registry
+//! (`pub(super)`) with the `expect(dead_code)` of the registry's other
+//! writers that nothing calls, and tests reach them as
+//! `test_support::disable_admin_identity` and
+//! `test_support::revoke_admin_credential` (the lead, 2026-12-04, R8).
 //!
 //! A second row with the same ID, or a credential whose `public_identity`
 //! is already registered, is [`RegistryError::AlreadyExists`] naming only
@@ -483,7 +489,8 @@ pub fn is_reserved_actor_id(id: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminIdentity {
     pub id: String,
-    /// Set `disabled` by [`disable_admin_identity`]; never enabled again by
+    /// Set `disabled` when the identity is disabled (the audited write is
+    /// [`crate::admin::operator::disable_operator`]); never enabled again by
     /// the registry.
     pub status: Status,
     /// Immutable.
@@ -525,7 +532,8 @@ pub struct AdminCredential {
     pub trust_anchor_ref: String,
     /// `disabled` once revoked.
     pub status: Status,
-    /// Set once, by [`revoke_admin_credential`].
+    /// Set once, when the credential is revoked (the audited write is
+    /// [`crate::admin::operator::revoke_operator_credential`]).
     pub revoked_at: Option<SystemTime>,
 }
 
@@ -941,8 +949,14 @@ pub async fn list_admin_identities<'e>(
 
 /// Disables an operator identity. Disabling a disabled identity changes
 /// nothing and returns it. There is no function that enables it again (see
-/// the module documentation, "One-way state").
-pub async fn disable_admin_identity<'e>(
+/// the module documentation, "One-way state"). Unauthorized and unaudited:
+/// nothing in the crate calls it, and tests reach it through
+/// `test_support`.
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(dead_code, reason = "ungated: tests only, through test_support")
+)]
+pub(super) async fn disable_admin_identity<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,
 ) -> Result<AdminIdentity, RegistryError> {
@@ -1065,8 +1079,14 @@ pub async fn list_admin_credentials<'e>(
 /// first `revoked_at` and is returned unchanged (inferred). Revocation is
 /// permanent, and the database guards keep it so (see the module
 /// documentation, "One-way state"). A `now` outside the `0007` range is
-/// [`RegistryError::Other`] before any statement runs.
-pub async fn revoke_admin_credential<'e>(
+/// [`RegistryError::Other`] before any statement runs. Unauthorized and
+/// unaudited: nothing in the crate calls it, and tests reach it through
+/// `test_support`.
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(dead_code, reason = "ungated: tests only, through test_support")
+)]
+pub(super) async fn revoke_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,
     now: SystemTime,

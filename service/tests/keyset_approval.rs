@@ -1369,10 +1369,10 @@ async fn only_a_trust_admin_of_the_tenant_requests() {
         .execute(&pool)
         .await
         .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_other_b", at(2))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_other_b", at(2))
         .await
         .unwrap();
-    registry::disable_admin_identity(&pool, "adm_both")
+    registry::test_support::disable_admin_identity(&pool, "adm_both")
         .await
         .unwrap();
     let before = snapshot(&pool).await;
@@ -2068,7 +2068,7 @@ async fn the_requester_must_still_be_a_trust_admin_with_its_credential() {
         .execute(&pool)
         .await
         .unwrap();
-    registry::revoke_admin_credential(&pool, "crd_adm_both", at(2))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_both", at(2))
         .await
         .unwrap();
     let clock = TestClock::new(at(10));

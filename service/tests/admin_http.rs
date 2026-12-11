@@ -357,7 +357,7 @@ async fn seeded() -> (TestDb, PgPool) {
     // identity.
     let readers = [(SEC, None, true), (AUDITOR, a, true), (TRUST, a, true)];
     operator(&pool, "adm_revoked", KEY_REVOKED, &readers).await;
-    registry::revoke_admin_credential(&pool, "crd_adm_revoked", at(1))
+    registry::test_support::revoke_admin_credential(&pool, "crd_adm_revoked", at(1))
         .await
         .unwrap();
     operator_with(
@@ -369,7 +369,7 @@ async fn seeded() -> (TestDb, PgPool) {
     )
     .await;
     operator(&pool, "adm_id_off", KEY_ID_OFF, &readers).await;
-    registry::disable_admin_identity(&pool, "adm_id_off")
+    registry::test_support::disable_admin_identity(&pool, "adm_id_off")
         .await
         .unwrap();
     let ops = [
