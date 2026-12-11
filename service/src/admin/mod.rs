@@ -539,9 +539,10 @@
 //! - An operator identity without a credential: the user's gate ruling
 //!   (2026-12-04) names it, but an enrollment ([`operator::enroll_operator`])
 //!   creates the identity and its first credential together (R3), so no
-//!   write creates one alone. Not done either: the routes of the operator
-//!   writes and of their pending operations (S5d); the operations
-//!   themselves are S5c ([`operator`], "Pending operations").
+//!   write creates one alone. The routes of the operator writes and of
+//!   their pending operations are S5d ([`crate::admin_http`], "Operators and
+//!   role bindings"); the operations themselves are S5c ([`operator`],
+//!   "Pending operations").
 //! - The scope, profile and constraint vocabulary of a resource server, an
 //!   assignment or an action, and the T14.4 range rules of an action
 //!   (IR-101); leaving a disabled assignment's tenant out of a checker's

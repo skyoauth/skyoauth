@@ -14,7 +14,9 @@
 //! of a lost create by `fingerprint`, `effective_at` and `expires_at`
 //! (public-api API-162); 401, 403 (another role or tenant, a tenant that
 //! does not exist) and 404 (a keyset the tenant does not hold), a disabled
-//! tenant still read, and no read writing anything.
+//! tenant still read, and no read writing anything. A version's
+//! `fingerprint` is the digest public-api states for clients, recomputed
+//! from the upload with an encoder and a projection written in the test.
 //!
 //! The operators, tenants, keysets and policy row are seeded with plain SQL;
 //! every version comes from the routes.
@@ -40,6 +42,7 @@ use axum::{
 };
 use common::TestDb;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use skyoauth_service::{
     admin_http::{AdminState, admin_router, test_support::with_admin_peer},
     ids::test_support::SequentialIds,
@@ -1923,5 +1926,129 @@ async fn the_versions_read_is_the_tenants_trust_admins() {
     let answer = get(&unreachable, Some(KEY_TRUST), VERSIONS_A).await;
     assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
     assert_eq!(answer.retry_after, None);
+    db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The fingerprint a client recomputes
+
+/// The members a key keeps in the projection the fingerprint hashes
+/// (public-api, the keyset versions row).
+const PROJECTED: [&str; 8] = ["alg", "crv", "e", "kid", "kty", "n", "x", "y"];
+
+/// The projection of `upload` as the contract states it, written here from
+/// that text and not with the crate: each key with only the [`PROJECTED`]
+/// members it has, in byte order, their values as uploaded; the keys
+/// sorted by `kid` in byte order, joined by `,` in `{"keys":[...]}`; no
+/// whitespace.
+fn documented_projection(upload: &Value) -> String {
+    let mut keys: Vec<&serde_json::Map<String, Value>> = upload["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_object().unwrap())
+        .collect();
+    keys.sort_by(|a, b| {
+        let kid = |key: &serde_json::Map<String, Value>| key["kid"].as_str().unwrap().to_owned();
+        kid(a).into_bytes().cmp(&kid(b).into_bytes())
+    });
+    let keys: Vec<String> = keys
+        .into_iter()
+        .map(|key| {
+            let mut names: Vec<&str> = key
+                .keys()
+                .map(String::as_str)
+                .filter(|name| PROJECTED.contains(name))
+                .collect();
+            names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            let members: Vec<String> = names
+                .into_iter()
+                .map(|name| format!(r#""{name}":"{}""#, key[name].as_str().unwrap()))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        })
+        .collect();
+    format!(r#"{{"keys":[{}]}}"#, keys.join(","))
+}
+
+/// Unpadded base64url (RFC 4648 section 5), written here, not the crate's.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut group = [0_u8; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        // 1, 2 or 3 octets give 2, 3 or 4 characters.
+        for index in 0..=chunk.len() {
+            let sextet = (bits >> (18 - 6 * index)) & 63;
+            text.push(char::from(ALPHABET[usize::try_from(sextet).unwrap()]));
+        }
+    }
+    text
+}
+
+/// The fingerprint of [`fingerprint_upload`], computed with Python
+/// (`json.dumps` with `sort_keys=True` and `separators=(",", ":")` over the
+/// kept members of the keys sorted by `kid`, then `hashlib.sha256` and
+/// unpadded `base64.urlsafe_b64encode`), never from this crate.
+const DOCUMENTED_FINGERPRINT: &str = "agBjXIp0qzPtHZFkKmrtVkT4XaCtb-Dwg22WPFJmDo4";
+
+/// An upload whose keys are out of `kid` order, one with `alg` and members
+/// the projection drops (`use`, `key_ops`), one without `alg`.
+fn fingerprint_upload() -> Value {
+    json!({"keys": [
+        {
+            "kty": "RSA", "kid": "r1", "alg": "RS256", "n": RSA_N, "e": "AQAB",
+            "use": "sig", "key_ops": ["verify"],
+        },
+        p256("e1", A_X, A_Y),
+    ]})
+}
+
+/// A version's `fingerprint`, in the create's answer and in the versions
+/// read, is the algorithm public-api states for clients: the unpadded
+/// base64url of the SHA-256 of the canonical public projection of the
+/// upload, recomputed here from the contract's text alone (and pinned by an
+/// independent computation), so a client that lost a create's answer can
+/// recompute it from what it uploaded (API-162).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_versions_fingerprint_is_the_documented_digest_of_its_upload() {
+    let upload = fingerprint_upload();
+    let projection = documented_projection(&upload);
+    assert!(
+        projection.starts_with(r#"{"keys":[{"crv":"P-256","kid":"e1","kty":"EC","x":""#),
+        "{projection}"
+    );
+    assert_eq!(
+        base64url(&Sha256::digest(projection.as_bytes())),
+        DOCUMENTED_FINGERPRINT
+    );
+    // The independent encoder against RFC 4648's vectors (base64url).
+    for (bytes, text) in [
+        (&b""[..], ""),
+        (b"f", "Zg"),
+        (b"fo", "Zm8"),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg"),
+        (&[0xfb, 0xff][..], "-_8"),
+    ] {
+        assert_eq!(base64url(bytes), text);
+    }
+
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let body = with(create("e1", "enabled"), "public_jwks", upload);
+    let created = post(&router, KEY_TRUST, VERSIONS_A, &body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(
+        created.body["object"]["fingerprint"],
+        DOCUMENTED_FINGERPRINT
+    );
+    let versions = listed(&router, KEY_TRUST, VERSIONS_A).await;
+    assert_eq!(versions.len(), 1, "{versions:?}");
+    assert_eq!(versions[0]["fingerprint"], DOCUMENTED_FINGERPRINT);
     db.drop([pool]).await;
 }

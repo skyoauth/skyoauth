@@ -1,6 +1,9 @@
 //! The operation reads of D4: one operation by ID and one page of the open
 //! ones, on the instance path and on a tenant's (see the module docs of
-//! [`crate::admin_http`], "Routes").
+//! [`crate::admin_http`], "Routes"), and what the other lists (the operator
+//! lists of `operators`, the keyset versions read of `keysets`) share with
+//! them: the query, and the one read transaction, authorization and cursor
+//! of a list of registry rows.
 
 use axum::{
     Json,
@@ -10,7 +13,7 @@ use axum::{
     },
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::{AdminHttpError, AdminPeer, AdminState, error::from_operation_read};
 use crate::jwk::base64url;
@@ -18,7 +21,10 @@ use crate::operation::{
     ApprovalScope, OperationReadError, OperationRecord, PendingOperation, canonical_plan,
     list_operations, microseconds_since_epoch, read_operation,
 };
-use crate::persistence::registry::{Page, RegistryError, get_administrative_operation};
+use crate::persistence::registry::{
+    AdminRole, OperatorRequest, OperatorScope, Page, RegistryError, authenticate_operator,
+    authorize_operator, get_administrative_operation,
+};
 
 /// The page size of a list that names no `limit` (inferred).
 pub const DEFAULT_PAGE_SIZE: u32 = 100;
@@ -134,8 +140,8 @@ impl ListQuery {
     }
 }
 
-/// The query, or 400 `invalid_request`. The keyset version list
-/// (`keysets`) takes the same query.
+/// The query, or 400 `invalid_request`. The operator lists (`operators`)
+/// and the keyset versions read (`keysets`) take the same query.
 pub(super) fn list_query(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<ListQuery, AdminHttpError> {
@@ -150,6 +156,72 @@ pub(super) fn list_query(
         return Err(AdminHttpError::INVALID_REQUEST);
     }
     Ok(query)
+}
+
+/// The one transaction of a list of registry rows (the operator lists and
+/// the keyset versions read): the caller's binding, then the page, so both
+/// see one snapshot.
+const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+/// A list's store failure, mapped as [`RegistryError`]: a
+/// [`RegistryError::Retry`] the retryable 503 with `Retry-After`, any other
+/// a 404, 500 or 503 as its family says. A `Retry` is unreachable in
+/// practice here (a `READ ONLY`, `REPEATABLE READ` transaction that takes
+/// no row lock); it is mapped as on every other route all the same.
+pub(super) fn store(err: RegistryError) -> AdminHttpError {
+    super::write::failed(&err)
+}
+
+/// The transaction of a list of registry rows, once the caller holds an
+/// enabled `role` binding on `scope` in it: 401 for a credential that
+/// authenticates no one, 403 for a usable one without that binding, both
+/// before any row is read.
+pub(super) async fn read_as(
+    state: &AdminState,
+    peer: &AdminPeer,
+    scope: OperatorScope<'_>,
+    role: AdminRole,
+) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
+    let mut transaction = state.pool.begin().await.map_err(|err| store(err.into()))?;
+    sqlx::query(READ_TRANSACTION)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|err| store(err.into()))?;
+    let request = OperatorRequest {
+        public_identity: peer.public_identity(),
+        scope,
+        role,
+    };
+    if authorize_operator(&mut *transaction, &request)
+        .await
+        .map_err(store)?
+        .is_some()
+    {
+        return Ok(transaction);
+    }
+    let usable = authenticate_operator(&mut *transaction, peer.public_identity())
+        .await
+        .map_err(store)?;
+    Err(if usable {
+        AdminHttpError::FORBIDDEN
+    } else {
+        AdminHttpError::UNAUTHENTICATED
+    })
+}
+
+/// Ends a list's transaction, which wrote nothing: the commit only ends the
+/// snapshot.
+pub(super) async fn end_read(
+    transaction: Transaction<'static, Postgres>,
+) -> Result<(), AdminHttpError> {
+    transaction.commit().await.map_err(|err| store(err.into()))
+}
+
+/// The cursor of the next page: the last ID when the page of `ids` is full,
+/// else `None` (as the operation lists).
+pub(super) fn next(page: Page<'_>, ids: &[&str]) -> Option<String> {
+    let full = ids.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
+    ids.last().filter(|_| full).map(|last| (*last).to_owned())
 }
 
 /// The response of a read error, logged first when it is a server-side

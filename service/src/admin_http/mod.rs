@@ -2,8 +2,9 @@
 //! router with the operation reads of D4, the typed peer identity of D5,
 //! the request layer of the writes (S4-0), the approve, cancel and reject
 //! of a pending operation and the widening toggle (S4-1), the keyset
-//! version create, enable and disable (S4-3) and the keyset's versions
-//! read (S4 write router open task (c)), and the mapping
+//! version create, enable and disable (S4-3), the keyset's versions read
+//! (S4 write router open task (c)), the operator and role binding writes
+//! and lists (S5d), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -26,8 +27,9 @@
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
-//! keyset versions read ([`KEYSET_READ_ROUTES`]) and the writes of S4-1 and
-//! S4-3 ([`ADMIN_WRITE_ROUTES`]):
+//! keyset versions read ([`KEYSET_READ_ROUTES`]), the operator lists
+//! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-3 and S5d
+//! ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -45,16 +47,26 @@
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | enable: 200 applied, 202 pending; disable: 200 |
+//! | `GET` | `/admin/v1/operators` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/operators` | instance `security_admin` | 201 applied, 202 pending |
+//! | `PATCH` | `/admin/v1/operators/{admin}` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/operators/{admin}/credentials` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/operators/{admin}/credentials` | instance `security_admin` | 201 applied, 202 pending |
+//! | `PATCH` | `/admin/v1/operators/{admin}/credentials/{credential}` | instance `security_admin` | 200 |
+//! | `GET` | `/admin/v1/operator-roles` | instance `security_admin` | 200 |
+//! | `POST` | `/admin/v1/operator-roles` | instance `security_admin` | 201 applied, 202 pending |
+//! | `PATCH` | `/admin/v1/operator-roles/{binding}` | instance `security_admin` | enable: 200 applied, 202 pending; disable: 200 |
 //!
 //! No other write is exposed: none of the twenty-three audited writes of
 //! [`crate::admin`] (the twenty workload writes of S3a and the three egress
 //! allowlist writes of S2a), not the checker writes ([`crate::admin`], "Not
 //! done here"), not the tenant create, which needs the IR-034 generator,
-//! not the trust source writes of [`crate::trust`], and not a keyset
-//! parent's create or update (no writer and no operation kind yet); the
-//! policy's `GET` and every object `GET` but the keyset versions read
-//! (one page of a keyset's versions; no single version is read, the page
-//! holds each version's revision) are not served either. Later slices add their routes in [`admin_router`]
+//! not the trust source writes of [`crate::trust`], not a keyset
+//! parent's create or update (no writer and no operation kind yet), and no
+//! operator identity re-enable (no such write exists); the
+//! policy's `GET` and every single-object `GET` are not served either (the
+//! keyset versions read is one page of a keyset's versions; no single
+//! version is read, the page holds each version's revision). Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
 //! to the other), each on the request layer
 //! of "Writes" below and with its error family's mapping below.
@@ -94,21 +106,21 @@
 //! to ERR-053 ask of the other credential-bearing responses). An unknown
 //! path or method under the router is 401 without a peer and 404
 //! `not_found` with one (inferred). `GET` is the only method of a read
-//! route (the keyset versions path also takes its create's `POST`):
-//! `HEAD`, which `axum` would otherwise answer with the `GET` handler, goes
-//! to that same fallback (inferred: a `HEAD` would run the whole read for
-//! no body).
+//! route (a path that is also a write's, such as `/admin/v1/operators` or
+//! the keyset versions path, has that write's one method too): `HEAD`,
+//! which `axum` would otherwise answer with the `GET` handler, goes to that
+//! same fallback (inferred: a `HEAD` would run the whole read for no body).
 //!
 //! # Writes
 //!
 //! The request layer every write route is built on (S4-0; the contract's
-//! write conventions, public-api section 7.1). The routes of S4-1 and S4-3
-//! use it;
+//! write conventions, public-api section 7.1). The routes of S4-1, S4-3
+//! and S5d use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
-//! fallback's, but a read's `GET` on the same path (the keyset versions
-//! read).
+//! fallback's, but for a `GET` of a read on the same path (an operator
+//! list, the keyset versions read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -322,6 +334,94 @@
 //! tenant exists. A keyset or a version missing from the path's tenant is
 //! 404.
 //!
+//! # Operators and role bindings
+//!
+//! In `operators` (S5d), for an instance `security_admin` only, on the
+//! [`crate::admin`] operator writes, which authorize, gate, check and audit
+//! (see their module docs); a route adds the request layer and nothing else
+//! but a credential's path check. IDs are generated, never the body's; an
+//! operator's identity string is derived from its key, never the body's.
+//! Every create, credential add and enable is widening: it needs
+//! `acknowledge_widening` (422 without it, under the gate or not), and the
+//! library's gate decides whether it applies at once (`widening_second_approver`
+//! off, or `single_actor_mode`) or is a pending instance operation (202, the
+//! operation as the reads return it), which another instance
+//! `security_admin` approves on the instance approve path. A disable and a
+//! revocation narrow: never gated, no acknowledgement, 200.
+//!
+//! **The enrollment** (`POST /admin/v1/operators`) and **the credential
+//! add** (`POST /admin/v1/operators/{admin}/credentials`, a rotation; the
+//! operator may be disabled) take `{"public_key_der":"<base64url>",
+//! "trust_anchor_ref":"<reference>"}` and the optional
+//! `acknowledge_widening`: the key's DER `SubjectPublicKeyInfo` in canonical
+//! unpadded base64url (anything else is 400; a key the server does not
+//! accept, or whose algorithm the signature algorithm policy refuses, is
+//! 400 too) and the reference, whose format only is checked (400). Applied,
+//! the enrollment is 201 `{"result":"applied","object":{"operator":{...},
+//! "credential":{...}}}`, the two rows it creates, and the add 201 with the
+//! credential; a key already enrolled is 409 `conflict`.
+//!
+//! **The disable** (`PATCH /admin/v1/operators/{admin}`) and **the
+//! revocation** (`PATCH /admin/v1/operators/{admin}/credentials/{credential}`)
+//! take exactly `{"status":"disabled"}`: no route enables either row again
+//! (no identity re-enable exists, and a revocation is permanent), so
+//! `"enabled"` is 400. They answer 200 with the operator or the
+//! credential. A repeated one is 409 `stale_revision` (the row has no
+//! revision: its status is what moved); one that would leave no active
+//! instance `security_admin` is 409 `conflict`. A credential that is not
+//! the path operator's is 404, the bytes of a missing one: as for a keyset
+//! version, the check runs after the library call, on its `Ok` and on the
+//! two errors that only come after the credential was read
+//! (`StaleRevision`, `LastSecurityAdmin`), never on another.
+//!
+//! **The role binding create** (`POST /admin/v1/operator-roles`) takes
+//! `{"admin_id":"...","role":"<role>","tenant_id":"..."|null}`, all
+//! required (`null` is the instance scope), and the optional
+//! `acknowledge_widening`; 201 applied with the binding, and 409 `conflict`
+//! for a binding that exists already. A role is one of
+//! the five stored names (400 otherwise); a role whose scope the registry
+//! refuses (a `client_admin` of the instance, say) is 400. **The enable and
+//! the disable** (`PATCH /admin/v1/operator-roles/{binding}`) take
+//! `{"status":"enabled"|"disabled","expected_revision":<integer>}` and the
+//! optional `acknowledge_widening`, as a keyset version's (a binding's
+//! operator, role and scope are immutable): 200 with the binding and its
+//! new `revision`, a moved revision 409 `stale_revision`. A create or an
+//! enable of a binding in a disabled tenant is 409 `tenant_disabled`.
+//!
+//! An operator, credential, binding or tenant that does not exist is 404:
+//! the caller is an instance `security_admin`, who may read them all.
+//!
+//! **The lists** (`GET /admin/v1/operators`,
+//! `GET /admin/v1/operators/{admin}/credentials`,
+//! `GET /admin/v1/operator-roles`) take `limit` and `after` as the operation
+//! lists and return `{"operators":[...],"next":...}`,
+//! `{"credentials":[...],"next":...}` and
+//! `{"operator_roles":[...],"next":...}`, by ID byte-wise, disabled and
+//! revoked rows included, `next` set when the page is full. A credential
+//! is listed as a summary (its IDs, status and revocation time), without
+//! its public identity and trust anchor reference; an operator that does
+//! not exist is 404. Each list reads in one `REPEATABLE READ`, `READ ONLY`
+//! transaction: the caller's binding, then the page; a credential that
+//! authenticates no one is 401, a usable one without the role 403. There
+//! is no single-object `GET` (inferred: the narrowest form the contract
+//! allows).
+//!
+//! **Their operations** (`operator_enroll`, `operator_credential_add`,
+//! `operator_role_binding_create`, `operator_role_binding_enable`) are
+//! instance operations: read, approved, cancelled and rejected on the
+//! instance paths as any other. Their `plan` is the library's closed plan,
+//! verbatim, whose only key material is the public key (the same
+//! base64url DER as the request's); the approve answers with the object
+//! the direct write would (the enrollment's two rows, the credential, the
+//! binding). An approve whose plan the stored state now refuses (an
+//! operator or binding gone, a binding moved since the request, a key or
+//! binding already taken, at the request or since (under the gate the
+//! request checks no unique key), a key or algorithm refused) is 409
+//! `not_approvable`: the approver cannot fix it, so cancel or reject it
+//! (see "Errors"). A deadlock or serialization failure, two approvals that
+//! each enable the other's `security_admin` binding say, is the retryable
+//! 503.
+//!
 //! # Objects
 //!
 //! An object body (in `objects`) is built member by member from the
@@ -332,7 +432,12 @@
 //! leaves out the audit sink's digest and validation time (deployment
 //! configuration, not the toggle's). A source names its CA bundle and
 //! reviewer credential by reference, as its row does. Every object carries
-//! its `revision`.
+//! its `revision`, but an operator and a credential, whose rows have none
+//! (OQ-IR-16): an operator is `{"id","status","created_at"}`, a credential
+//! `{"id","admin_id","public_identity","trust_anchor_ref","status",
+//! "revoked_at"}` (its public identity the `spki-sha256:` digest the server
+//! derived, never the key's bytes), and a role binding
+//! `{"id","admin_id","role","tenant_id","status","revision"}`.
 //!
 //! # Errors
 //!
@@ -383,6 +488,8 @@
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
 //! | (request) | a keyset version create's time outside the registry's range, or an `expires_at` not after its `effective_at` | 400 | `invalid_request` |
+//! | (request) | an operator key's `public_key_der` that is not canonical unpadded base64url; a `role` that is not a stored role name; a disable's or revocation's `status` other than `"disabled"` | 400 | `invalid_request` |
+//! | (operator credential) | a credential that is not the path operator's (after the library call authorized the caller; on its `Ok`, and on `StaleRevision` and `LastSecurityAdmin`) | 404 | `not_found` |
 //! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller; on its `Ok`, and on the errors only a read of the version can give: `StaleRevision`, `Overlap`, `TooManyEnabledVersions`, `StoredVersion`, `StoredFingerprintMismatch`) | 404 | `not_found` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
@@ -404,7 +511,7 @@
 //! | | `ReservedActorId`, `RequiredPredicate` | 400 | `invalid_request` |
 //! | [`AdminWriteError`](crate::admin::AdminWriteError) | `Unauthorized`, `PrincipalKindNotAllowed` | 403 | `forbidden` |
 //! | | `TenantDisabled` | 409 | `tenant_disabled` |
-//! | | `InvalidDestination` (a create's submitted destination), `InvalidTrustAnchorRef` (an operator credential's submitted reference) | 400 | `invalid_request` |
+//! | | `InvalidDestination` (a create's submitted destination), `InvalidTrustAnchorRef` (an operator credential's submitted reference), `AlgorithmRefused` (a submitted operator key whose algorithm the signature algorithm policy refuses) | 400 | `invalid_request` |
 //! | | `InvalidStoredDestination` (an enable's stored destination) | 409 | `conflict` |
 //! | | `LastSecurityAdmin` (a narrowing operator write that would leave no active instance `security_admin`) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
@@ -422,7 +529,9 @@
 //! | | `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)`, `Source(AlgorithmName)` (the stored plan's values) | 409 | `not_approvable` |
 //! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
-//! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
+//! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(AlgorithmRefused)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
+//! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved since the request, or a key or binding already taken, at the request or since: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
+//! | | `Operator(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
@@ -463,6 +572,21 @@
 //! unavailable store or worker, with `Retry-After` when a retry of the
 //! whole request may succeed (the proposal's mapping).
 //!
+//! "Whatever the stored state" is the class of the code, not an order: a
+//! submitted value's 400 can still come after a check of the stored state
+//! that refuses first. The operator writes run the library's order: the
+//! caller's authorization (403), the acknowledgement (422) and the policy
+//! row, then the target's checks, then the submitted values. So a
+//! credential add to an operator that does not exist is 404 even with a
+//! key the server does not accept or a trust anchor reference of another
+//! format (a `public_key_der` that is not base64url, a malformed body, is
+//! 400 before anything); a role binding create checks
+//! the operator (404) and then a tenant binding's tenant (404, or 409
+//! `tenant_disabled`) before its scope (400 for a role its scope does not
+//! allow); and an enrollment's or credential add's key whose algorithm the
+//! signature algorithm policy refuses (`AlgorithmRefused`, 400) depends on
+//! the policy row as stored, not on the request's bytes alone.
+//!
 //! `PolicyUnavailable` (no instance security policy row, D18) is effectively
 //! unreachable for a missing row after the authorization: bootstrap writes
 //! the policy row in the transaction that enrolls the first operator, so
@@ -498,6 +622,7 @@ mod error;
 mod keysets;
 mod objects;
 mod operations;
+mod operators;
 mod peer;
 mod policy;
 mod write;
@@ -572,10 +697,28 @@ pub const KEYSET_VERSION: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/ve
 /// stays the operation reads' (its wire tests read an operation on each).
 pub const KEYSET_READ_ROUTES: [&str; 1] = [KEYSET_VERSIONS];
 
+/// `GET`: one page of operators; `POST`: enroll one.
+pub const OPERATORS: &str = "/admin/v1/operators";
+/// `PATCH`: disable the operator `{admin}`.
+pub const OPERATOR: &str = "/admin/v1/operators/{admin}";
+/// `GET`: one page of the credentials of `{admin}`; `POST`: add one.
+pub const OPERATOR_CREDENTIALS: &str = "/admin/v1/operators/{admin}/credentials";
+/// `PATCH`: revoke the credential `{credential}` of `{admin}`.
+pub const OPERATOR_CREDENTIAL: &str = "/admin/v1/operators/{admin}/credentials/{credential}";
+/// `GET`: one page of role bindings; `POST`: create one.
+pub const OPERATOR_ROLES: &str = "/admin/v1/operator-roles";
+/// `PATCH`: enable or disable the role binding `{binding}`.
+pub const OPERATOR_ROLE: &str = "/admin/v1/operator-roles/{binding}";
+
+/// Every operator read route of [`admin_router`], all `GET` (see the module
+/// docs, "Operators and role bindings"): a table of its own, beside
+/// [`ADMIN_ROUTES`], which stays the operation reads'.
+pub const OPERATOR_READ_ROUTES: [&str; 3] = [OPERATORS, OPERATOR_CREDENTIALS, OPERATOR_ROLES];
+
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
-/// [`ADMIN_ROUTES`], which stays the reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 9] = [
+/// [`ADMIN_ROUTES`], which stays the operation reads'.
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 15] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -585,6 +728,12 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 9] = [
     (Method::PATCH, INSTANCE_SECURITY_POLICY),
     (Method::POST, KEYSET_VERSIONS),
     (Method::PATCH, KEYSET_VERSION),
+    (Method::POST, OPERATORS),
+    (Method::PATCH, OPERATOR),
+    (Method::POST, OPERATOR_CREDENTIALS),
+    (Method::PATCH, OPERATOR_CREDENTIAL),
+    (Method::POST, OPERATOR_ROLES),
+    (Method::PATCH, OPERATOR_ROLE),
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
@@ -631,18 +780,19 @@ pub fn admin_router(state: AdminState) -> Router {
 }
 
 /// One route of [`registered`]: the method it is listed with (`GET` for a
-/// read of [`ADMIN_ROUTES`] or [`KEYSET_READ_ROUTES`], its one method for a
-/// write of [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path
-/// that is both a read and a write is two routes, whose method routers
+/// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`] or
+/// [`OPERATOR_READ_ROUTES`], its one method for a write of
+/// [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path that is
+/// a read and a write is two routes, whose method routers
 /// [`routes`] merges.
 type Route = (Method, &'static str, MethodRouter<AdminState>);
 
 /// Every route of [`admin_router`], the one source of [`routes`]. A unit
 /// test pins its methods and paths to [`ADMIN_ROUTES`],
-/// [`KEYSET_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
-/// from the tables (which drive the tests that every route is 401 without a
-/// peer) fails it.
-fn registered() -> [Route; 14] {
+/// [`KEYSET_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
+/// [`ADMIN_WRITE_ROUTES`], so a route missing from the tables (which drive
+/// the tests that every route is 401 without a peer) fails it.
+fn registered() -> [Route; 23] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -658,6 +808,15 @@ fn registered() -> [Route; 14] {
         write_patch(INSTANCE_SECURITY_POLICY, policy::toggle),
         write_post(KEYSET_VERSIONS, keysets::create),
         write_patch(KEYSET_VERSION, keysets::update),
+        read(OPERATORS, operators::list_operators),
+        read(OPERATOR_CREDENTIALS, operators::list_credentials),
+        read(OPERATOR_ROLES, operators::list_roles),
+        write_post(OPERATORS, operators::enroll),
+        write_patch(OPERATOR, operators::disable),
+        write_post(OPERATOR_CREDENTIALS, operators::add_credential),
+        write_patch(OPERATOR_CREDENTIAL, operators::revoke),
+        write_post(OPERATOR_ROLES, operators::create_binding),
+        write_patch(OPERATOR_ROLE, operators::update_binding),
     ]
 }
 
@@ -747,18 +906,19 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the three tables, each
-    /// once: every read of [`ADMIN_ROUTES`] and [`KEYSET_READ_ROUTES`] on
-    /// `GET` and every write of [`ADMIN_WRITE_ROUTES`] on its one method,
-    /// and nothing else. The table-driven tests (`write::tests`) prove every
-    /// listed route 401 without a peer; this one leaves no route outside
-    /// them.
+    /// The router registers exactly the routes of the four tables, each
+    /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`] and
+    /// [`OPERATOR_READ_ROUTES`] on `GET` and every write of
+    /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
+    /// table-driven tests (`write::tests`) prove every listed route 401
+    /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_three_tables() {
+    fn the_router_registers_exactly_the_four_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
                 .chain(KEYSET_READ_ROUTES)
+                .chain(OPERATOR_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
                 .collect(),
@@ -784,6 +944,7 @@ mod tests {
         let mut paths: Vec<String> = ADMIN_ROUTES
             .into_iter()
             .chain(KEYSET_READ_ROUTES)
+            .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(filled)
             .collect();
@@ -799,6 +960,8 @@ mod tests {
                 "/admin/v1/tenants/ten_a/operations/op_1/cancel",
                 "/admin/v1/resource-servers",
                 "/admin/v1/instance-security-policy",
+                "/admin/v1/operators/adm_1/credentials/acr_1/x",
+                "/admin/v1/operator-roles/rb_1/x",
             ]
             .map(String::from),
         );
@@ -812,6 +975,9 @@ mod tests {
             .replace("{operation}", "op_1")
             .replace("{keyset}", "ks_1")
             .replace("{version}", "tkv_1")
+            .replace("{admin}", "adm_1")
+            .replace("{credential}", "acr_1")
+            .replace("{binding}", "rb_1")
     }
 
     const METHODS: [Method; 6] = [
@@ -932,10 +1098,24 @@ mod tests {
                 Method::GET,
                 "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1",
             ),
+            // An operator, a credential and a binding have no single read,
+            // and no route deletes or replaces one.
+            (Method::GET, "/admin/v1/operators/adm_1"),
+            (Method::DELETE, "/admin/v1/operators/adm_1"),
+            (Method::PUT, "/admin/v1/operators/adm_1"),
+            (Method::PATCH, "/admin/v1/operators"),
+            (Method::DELETE, "/admin/v1/operators/adm_1/credentials"),
+            (Method::GET, "/admin/v1/operators/adm_1/credentials/acr_1"),
+            (Method::POST, "/admin/v1/operators/adm_1/credentials/acr_1"),
+            (Method::GET, "/admin/v1/operator-roles/rb_1"),
+            (Method::DELETE, "/admin/v1/operator-roles/rb_1"),
+            (Method::PATCH, "/admin/v1/operator-roles"),
+            (Method::GET, "/admin/v1/operator-roles/rb_1/x"),
         ];
         let heads = ADMIN_ROUTES
             .into_iter()
             .chain(KEYSET_READ_ROUTES)
+            .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
         for (method, path) in heads {
@@ -972,6 +1152,9 @@ mod tests {
                 "/admin/v1/operations",
                 "/admin/v1/tenants/ten_a/operations",
                 "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
+                OPERATORS,
+                "/admin/v1/operators/adm_1/credentials",
+                OPERATOR_ROLES,
             ] {
                 let uri = format!("{path}?{query}");
                 let response = admin_router(state())

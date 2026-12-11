@@ -39,7 +39,7 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
 use super::objects::KeysetVersionObject;
-use super::operations::{ListQuery, OperationBody, list_query};
+use super::operations::{ListQuery, OperationBody, end_read, list_query, next, read_as, store};
 use super::write::{
     AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
     required, run_write,
@@ -48,9 +48,8 @@ use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission, from_microseconds};
 use crate::persistence::registry::{
-    AdminRole, EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, OperatorRequest,
-    OperatorScope, RegistryError, Status, TrustKeysetVersion, authenticate_operator,
-    authorize_operator, get_trust_keyset, list_trust_keyset_versions,
+    AdminRole, EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, OperatorScope,
+    RegistryError, Status, TrustKeysetVersion, get_trust_keyset, list_trust_keyset_versions,
 };
 use crate::trust::keyset::read_version_identity;
 use crate::trust::{
@@ -71,7 +70,9 @@ pub(super) enum WireStatus {
 /// strings `"enabled"` and `"disabled"` and nothing else. No derived
 /// `Deserialize`: serde's enum forms (`{"enabled":null}` and the like) are
 /// not a string, and a malformed body (400).
-fn status<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireStatus, D::Error> {
+/// The operator role binding's enable and disable (`operators`) read their
+/// `status` with it too.
+pub(super) fn status<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireStatus, D::Error> {
     let text = String::deserialize(deserializer)?;
     match Status::from_str(&text) {
         Ok(Status::Enabled) => Ok(WireStatus::Enabled),
@@ -421,52 +422,24 @@ pub(super) struct VersionsPage {
     next: Option<String>,
 }
 
-/// The one transaction of the versions read (see the module docs).
-const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
-
-/// A read's store failure, mapped as [`RegistryError`]: a `40001` a
-/// retryable 503, any other a 500 or 503 as its family says.
-fn store(err: RegistryError) -> AdminHttpError {
-    failed(&err)
-}
-
-/// The transaction of the versions read, once the caller holds an enabled
-/// `trust_admin` binding on `tenant_id` in it: 401 for a credential that
-/// authenticates no one, 403 for a usable one without that binding (on a
-/// tenant that does not exist too: no binding names one), both before any
-/// row of the tenant is read. The tenant's status is not read: a disabled
-/// tenant's versions stay readable, as its versions' disable stays allowed
-/// (inferred: a read narrows nothing).
+/// The transaction of the versions read (see the module docs), once the
+/// caller holds an enabled `trust_admin` binding on `tenant_id` in it: 401
+/// or 403 before any row of the tenant is read, as [`read_as`] says (403 on
+/// a tenant that does not exist too: no binding names one). The tenant's
+/// status is not read: a disabled tenant's versions stay readable, as its
+/// versions' disable stays allowed (inferred: a read narrows nothing).
 async fn trust_admin_read(
     state: &AdminState,
     peer: &AdminPeer,
     tenant_id: &str,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    let mut transaction = state.pool.begin().await.map_err(|err| store(err.into()))?;
-    sqlx::query(READ_TRANSACTION)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|err| store(err.into()))?;
-    let request = OperatorRequest {
-        public_identity: peer.public_identity(),
-        scope: OperatorScope::Tenant(tenant_id),
-        role: AdminRole::TrustAdmin,
-    };
-    if authorize_operator(&mut *transaction, &request)
-        .await
-        .map_err(store)?
-        .is_some()
-    {
-        return Ok(transaction);
-    }
-    let usable = authenticate_operator(&mut *transaction, peer.public_identity())
-        .await
-        .map_err(store)?;
-    Err(if usable {
-        AdminHttpError::FORBIDDEN
-    } else {
-        AdminHttpError::UNAUTHENTICATED
-    })
+    read_as(
+        state,
+        peer,
+        OperatorScope::Tenant(tenant_id),
+        AdminRole::TrustAdmin,
+    )
+    .await
 }
 
 /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: one page of
@@ -489,13 +462,9 @@ pub(super) async fn list(
     let rows = list_trust_keyset_versions(&mut *transaction, &tenant_id, &keyset_id, page)
         .await
         .map_err(store)?;
-    // It wrote nothing: the commit only ends the snapshot.
-    transaction
-        .commit()
-        .await
-        .map_err(|err| store(err.into()))?;
-    let full = rows.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
-    let next = rows.last().filter(|_| full).map(|last| last.id.clone());
+    end_read(transaction).await?;
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let next = next(page, &ids);
     let versions = rows
         .into_iter()
         .map(KeysetVersionObject::try_from)

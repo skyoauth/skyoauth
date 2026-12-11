@@ -454,11 +454,28 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         // approve fixes. Not 404, which would read as the operation missing.
         // So is a key the signature algorithm policy refuses since the
         // request (`docs/proposals/signature-algorithm-policy.md`, slice 2).
+        //
+        // A binding that moved since the request (`StaleRevision`: the
+        // operation's expected revision is fixed, and a binding's revision
+        // only grows) and a key or a binding already taken
+        // (`AlreadyExists`, the unique keys the request does not read) are
+        // refusals of the same kind: the approver cannot fix either, and
+        // the operation stays pending until it is cancelled, rejected or
+        // expires. So they are not `stale_revision` or `conflict`, which
+        // read as the approver's own conflict to retry, but
+        // `not_approvable`: this operation can no longer be applied, cancel
+        // or reject it (S5d). A `Retry` (`40001`,
+        // `40P01`, two approvals that each enable the other's
+        // `security_admin` binding included) stays the retryable 503.
         ApprovalError::Operator(
             AdminWriteError::PublicKey(_)
             | AdminWriteError::InvalidTrustAnchorRef
             | AdminWriteError::AlgorithmRefused
-            | AdminWriteError::Registry(RegistryError::NotFound),
+            | AdminWriteError::Registry(
+                RegistryError::NotFound
+                | RegistryError::StaleRevision
+                | RegistryError::AlreadyExists { .. },
+            ),
         ) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
@@ -1064,10 +1081,15 @@ mod tests {
             (ApprovalError::Operator(err), expected)
         }));
         // A plan naming a missing operator or binding is 409
-        // `not_approvable` too, not the 404 of a missing operation.
+        // `not_approvable` too, not the 404 of a missing operation, and so
+        // are a binding that moved and a key or binding already taken, not
+        // the approver's `stale_revision` or `conflict` (S5d). A `Retry`
+        // stays the retryable 503.
         for (err, expected) in registry_rows() {
             let expected = match &err {
-                RegistryError::NotFound => NOT_APPROVABLE,
+                RegistryError::NotFound
+                | RegistryError::StaleRevision
+                | RegistryError::AlreadyExists { .. } => NOT_APPROVABLE,
                 _ => stored(&err, expected),
             };
             rows.push((
@@ -1076,6 +1098,39 @@ mod tests {
             ));
         }
         check(from_approval, rows, 15);
+        // The operator kinds' approval refusals that no approver can fix,
+        // against the same errors elsewhere: the direct operator write keeps
+        // `stale_revision` and `conflict`, a keyset kind's approval
+        // `stale_revision`, and a deadlock of two approvals is retryable.
+        let operator = |err| ApprovalError::Operator(AdminWriteError::Registry(err));
+        let taken = || RegistryError::AlreadyExists {
+            constraint: "admin_credential_public_identity_key",
+        };
+        assert_eq!(
+            seen(from_approval(&operator(RegistryError::StaleRevision))),
+            NOT_APPROVABLE
+        );
+        assert_eq!(seen(from_approval(&operator(taken()))), NOT_APPROVABLE);
+        assert_eq!(
+            seen(from_admin_write(&AdminWriteError::Registry(
+                RegistryError::StaleRevision
+            ))),
+            STALE
+        );
+        assert_eq!(
+            seen(from_admin_write(&AdminWriteError::Registry(taken()))),
+            CONFLICT
+        );
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Keyset(
+                KeysetWriteError::Registry(RegistryError::StaleRevision)
+            ))),
+            STALE
+        );
+        assert_eq!(
+            seen(from_approval(&operator(database("40P01", None)))),
+            RETRY
+        );
         // The direct writes keep their 400 for the same errors.
         let check_kind = |kind| RegistryError::Invariant {
             kind,
