@@ -1540,18 +1540,79 @@ pub async fn submit_update_source_with_flagged_event(
     flagged_event_id: Option<&str>,
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
     check_update_request(changes)?;
+    let members = UpdateMembers::Replace(changes);
     in_savepoint(transaction, async |savepoint| {
-        submit_update_steps(savepoint, submission, target, changes, flagged_event_id).await
+        submit_update_steps(savepoint, submission, target, members, flagged_event_id).await
     })
     .await
 }
 
-/// Request steps 0 to 8 of [`submit_update_source`], in its savepoint.
+/// [`submit_update_source`] of `target` (the tenant, the ID and the
+/// expected revision) to the stored row's own members with `status`
+/// `disabled`: the short disable of the trust source `PATCH` (public-api
+/// API-157's exception), which names no member but the status and the
+/// revision. The changes are built from the row the update locks, after
+/// the authorization and the policy row, in the same step and under the
+/// same lock as [`submit_update_source`]'s, and then take its every step
+/// unchanged: the class (Q2) of an enabled or a disabled source written
+/// with its stored members is disable-only, so the update is applied at
+/// once with outcome `success`, without the acknowledgement, whatever the
+/// gate and the policy. D27 has nothing to check: every member is the
+/// stored row's.
+///
+/// One row is the exception: a stored `proof_bounds` number beyond `f64`
+/// precision (only a row written outside the service holds one) is
+/// rounded when the row is read, so the rebuilt members differ from the
+/// stored ones, the class is widening and, without the acknowledgement,
+/// the answer is [`SourceWriteError::WideningNotAcknowledged`] (as for a
+/// full-replace disable that echoes the row).
+pub async fn submit_disable_source(
+    transaction: &mut Transaction<'_, Postgres>,
+    submission: &Submission<'_>,
+    target: (&str, &str, i64),
+) -> Result<Gated<TrustSource>, SourceWriteError> {
+    in_savepoint(transaction, async |savepoint| {
+        submit_update_steps(savepoint, submission, target, UpdateMembers::Disable, None).await
+    })
+    .await
+}
+
+/// The members an update writes: the caller's, or the stored row's with
+/// `status` `disabled` ([`submit_disable_source`]).
+#[derive(Clone, Copy)]
+enum UpdateMembers<'a> {
+    Replace(&'a TrustSourceChanges),
+    Disable,
+}
+
+/// The mutable members of `stored` with `status` `disabled`.
+fn disabled_members(stored: &TrustSource) -> TrustSourceChanges {
+    TrustSourceChanges {
+        name: stored.name.clone(),
+        exact_issuer: stored.exact_issuer.clone(),
+        discovery_url: stored.discovery_url.clone(),
+        token_review_endpoint: stored.token_review_endpoint.clone(),
+        ca_bundle_ref: stored.ca_bundle_ref.clone(),
+        ca_fingerprint: stored.ca_fingerprint.clone(),
+        reviewer_credential_ref: stored.reviewer_credential_ref.clone(),
+        review_timeout_ms: stored.review_timeout_ms,
+        audiences: stored.audiences.clone(),
+        algorithms: stored.algorithms.clone(),
+        proof_bounds: stored.proof_bounds.clone(),
+        assertion_profile: stored.assertion_profile,
+        stale_revocation_acknowledged: stored.stale_revocation_acknowledged,
+        replay_mode: stored.replay_mode,
+        status: Status::Disabled,
+    }
+}
+
+/// Request steps 0 to 8 of [`submit_update_source`] and
+/// [`submit_disable_source`], in its savepoint.
 async fn submit_update_steps(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
-    changes: &TrustSourceChanges,
+    members: UpdateMembers<'_>,
     flagged_event_id: Option<&str>,
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
     require_read_committed::<SourceWriteError>(transaction).await?;
@@ -1572,6 +1633,14 @@ async fn submit_update_steps(
     };
     let policy = policy.filter(|_| algorithms.is_some());
     let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
+    let disable;
+    let changes = match members {
+        UpdateMembers::Replace(changes) => changes,
+        UpdateMembers::Disable => {
+            disable = disabled_members(&stored);
+            &disable
+        }
+    };
     let equal = proof_bounds_equal(transaction, &stored, &changes.proof_bounds).await?;
     let mode = match classify_source_update(&stored, changes, equal) {
         UpdateClass::DisableOnly => Mode::Apply(OUTCOME_SUCCESS),

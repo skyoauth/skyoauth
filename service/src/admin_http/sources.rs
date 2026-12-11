@@ -6,8 +6,9 @@
 //! no source ID (the path names the first, the server generates the
 //! second, [`IdKind::TrustSource`]). A write is the request layer
 //! ([`AdminWrite`] with the default bound, [`parameter`], [`no_nul`]), then
-//! [`run_write`] with [`submit_create_source_with_flagged_event`] or
-//! [`submit_update_source_with_flagged_event`], which decide everything
+//! [`run_write`] with [`submit_create_source_with_flagged_event`],
+//! [`submit_update_source_with_flagged_event`] or, for the short disable
+//! ([`DisableBody`]), [`submit_disable_source`], which decide everything
 //! else: the authorization (the tenant's `trust_admin`, before any target
 //! is read), the class of an update (Q2: disable-only or widening, from
 //! the stored row, never the caller), the gate (`acknowledge_widening`, the
@@ -36,7 +37,7 @@ use crate::persistence::registry::{
     TrustSourceKind,
 };
 use crate::trust::{
-    SourceWriteError, submit_create_source_with_flagged_event,
+    SourceWriteError, submit_create_source_with_flagged_event, submit_disable_source,
     submit_update_source_with_flagged_event,
 };
 
@@ -198,6 +199,43 @@ impl UpdateBody {
     }
 }
 
+/// The short disable of an update (public-api API-157's exception):
+/// exactly `{"status":"disabled","expected_revision":n}`, no other member,
+/// `acknowledge_widening` included. A `status` other than `"disabled"` is
+/// not this body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DisableBody {
+    #[serde(deserialize_with = "disabled")]
+    #[expect(dead_code, reason = "read to refuse every other status")]
+    status: (),
+    expected_revision: i64,
+}
+
+/// The `deserialize_with` of [`DisableBody`]'s `status`: the string
+/// `"disabled"` ([`status`]) and nothing else.
+fn disabled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    match status(deserializer)? {
+        WireStatus::Disabled => Ok(()),
+        WireStatus::Enabled => Err(de::Error::invalid_value(
+            Unexpected::Str("enabled"),
+            &r#""disabled""#,
+        )),
+    }
+}
+
+/// The body of `PATCH .../trust-sources/{source}`: the short disable when
+/// the body is exactly that shape, else the full replace, whose every
+/// member is then required. So a body with one more member than the short
+/// disable, or `"status":"enabled"` and the revision alone, is a full
+/// replace with members missing (400).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum PatchBody {
+    Disable(DisableBody),
+    Replace(Box<UpdateBody>),
+}
+
 /// The answer of a gated write: the applied source, as `applied` wraps it
 /// (201 for a create, 200 for an update), or the pending operation (202),
 /// read back in the write's transaction. The source is the object an
@@ -273,11 +311,12 @@ pub(super) async fn create(
 /// `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`: a
 /// disable-only update applies at once (200), without the acknowledgement;
 /// a widening one applies (200) or waits for a second approver (202), as a
-/// create.
+/// create. The short disable ([`DisableBody`]) is the disable-only update
+/// of the stored members ([`submit_disable_source`]).
 pub(super) async fn update(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
-    write: AdminWrite<UpdateBody>,
+    write: AdminWrite<PatchBody>,
 ) -> Result<Written<SourceObject, OperationBody>, AdminHttpError> {
     let AdminWrite { peer, body } = write;
     let Path((tenant_id, source_id)) = parameter(path)?;
@@ -291,23 +330,34 @@ pub(super) async fn update(
     run_write(&state, &peer, kinds, |transaction, call| {
         Box::pin(async move {
             let [operation_id, event_id, flagged_event_id] = &call.ids;
-            let (changes, expected_revision, acknowledge_widening) = body.into_changes();
-            let submission = Submission {
+            let mut submission = Submission {
                 public_identity: call.public_identity,
-                acknowledge_widening,
+                acknowledge_widening: false,
                 operation_id,
                 event_id,
                 now: call.now,
             };
-            let target = (tenant_id.as_str(), source_id.as_str(), expected_revision);
-            let gated = submit_update_source_with_flagged_event(
-                transaction,
-                &submission,
-                target,
-                &changes,
-                Some(flagged_event_id),
-            )
-            .await?;
+            let gated = match body {
+                PatchBody::Disable(DisableBody {
+                    expected_revision, ..
+                }) => {
+                    let target = (tenant_id.as_str(), source_id.as_str(), expected_revision);
+                    submit_disable_source(transaction, &submission, target).await?
+                }
+                PatchBody::Replace(body) => {
+                    let (changes, expected_revision, acknowledge_widening) = body.into_changes();
+                    submission.acknowledge_widening = acknowledge_widening;
+                    let target = (tenant_id.as_str(), source_id.as_str(), expected_revision);
+                    submit_update_source_with_flagged_event(
+                        transaction,
+                        &submission,
+                        target,
+                        &changes,
+                        Some(flagged_event_id),
+                    )
+                    .await?
+                }
+            };
             written(transaction, &tenant_id, gated, Written::Updated).await
         })
     })
@@ -596,6 +646,68 @@ mod tests {
         for body in updates {
             assert_eq!(
                 parse::<UpdateBody>(&body).await.unwrap_err(),
+                AdminHttpError::INVALID_REQUEST,
+                "{body}"
+            );
+            // The route's body too: none of these is the short disable.
+            assert_eq!(
+                parse::<PatchBody>(&body).await.unwrap_err(),
+                AdminHttpError::INVALID_REQUEST,
+                "{body}"
+            );
+        }
+    }
+
+    /// The `PATCH` body is the short disable only when it is exactly
+    /// `{"status":"disabled","expected_revision":n}`; anything else is the
+    /// full replace, a disable with every member included.
+    #[tokio::test]
+    async fn a_patch_body_is_the_short_disable_or_the_full_replace() {
+        let short = r#"{"status":"disabled","expected_revision":7}"#;
+        let Ok(PatchBody::Disable(body)) = parse::<PatchBody>(short).await else {
+            panic!("{short}");
+        };
+        assert_eq!(body.expected_revision, 7);
+        let spaced = "{ \"expected_revision\" : -1 , \"status\" : \"disabled\" }";
+        let Ok(PatchBody::Disable(body)) = parse::<PatchBody>(spaced).await else {
+            panic!("{spaced}");
+        };
+        assert_eq!(body.expected_revision, -1);
+        // A full body, a disable among them, is the full replace, as
+        // `UpdateBody` reads it.
+        for body in [
+            update_value().to_string(),
+            with(update_value(), "status", json!("enabled")),
+            with(update_value(), "acknowledge_widening", json!(true)),
+        ] {
+            let Ok(PatchBody::Replace(patch)) = parse::<PatchBody>(&body).await else {
+                panic!("{body}");
+            };
+            let update: UpdateBody = parse(&body).await.unwrap();
+            assert_eq!(patch.into_changes(), update.into_changes(), "{body}");
+        }
+        // Not the short disable, and not a full body either: 400.
+        for body in [
+            r#"{"status":"enabled","expected_revision":7}"#,
+            r#"{"expected_revision":7}"#,
+            r#"{"status":"disabled"}"#,
+            r#"{"status":"disabled","expected_revision":7,"name":"issuer"}"#,
+            r#"{"status":"disabled","expected_revision":7,"acknowledge_widening":true}"#,
+            r#"{"status":"disabled","expected_revision":7,"acknowledge_widening":false}"#,
+            r#"{"status":"disabled","expected_revision":7,"revision":7}"#,
+            r#"{"status":"disabled","expected_revision":"7"}"#,
+            r#"{"status":"disabled","expected_revision":7.0}"#,
+            r#"{"status":"disabled","expected_revision":null}"#,
+            r#"{"status":null,"expected_revision":7}"#,
+            r#"{"status":"DISABLED","expected_revision":7}"#,
+            r#"{"status":"disabled","status":"disabled","expected_revision":7}"#,
+            r#"{"status":"disabled","expected_revision":7,"expected_revision":7}"#,
+            r#"{"status":"disab\u0000led","expected_revision":7}"#,
+            r#"[{"status":"disabled","expected_revision":7}]"#,
+            "{}",
+        ] {
+            assert_eq!(
+                parse::<PatchBody>(body).await.unwrap_err(),
                 AdminHttpError::INVALID_REQUEST,
                 "{body}"
             );

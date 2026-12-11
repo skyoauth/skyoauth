@@ -17,7 +17,10 @@
 //!   [`submit_create_source`] and [`submit_update_source`] are the audited
 //!   write path of a trust source, through the second-approver gate: a
 //!   create and a widening update applied at once or pending, a
-//!   disable-only update applied at once as not widening. Each authorizes
+//!   disable-only update applied at once as not widening;
+//!   [`submit_disable_source`] is that update with the stored row's own
+//!   members and `status` `disabled` (the `PATCH`'s short disable). Each
+//!   authorizes
 //!   the operator, checks the source's egress destinations against the
 //!   egress allowlist and the algorithm names it adds against the known
 //!   set and, when the write is applied, writes the row and
@@ -58,5 +61,5 @@ pub use keyset::{
 pub use source::{
     ALGORITHMS, AlgorithmNameReason, DISCOVERY_URL, SourceAudit, SourceWriteError,
     TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_create_source_with_flagged_event,
-    submit_update_source, submit_update_source_with_flagged_event,
+    submit_disable_source, submit_update_source, submit_update_source_with_flagged_event,
 };
