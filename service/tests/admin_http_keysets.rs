@@ -10,11 +10,11 @@
 //! the approve (409); and the audit chain intact after the writes. The
 //! keyset's versions read (`GET .../versions`): each element the object
 //! the create, the enable or disable and the approve answer, enabled and
-//! disabled alike, only the path's keyset, paged by ID; each page bounded by
-//! its 1 MiB budget (`provenance` plus 512 bytes per version; its first
-//! version whatever its size), each page body at most 1 MiB, `next` set
-//! exactly when a version follows, and no key set read (the runtime role
-//! denied the column); the reconciliation
+//! disabled alike, only the path's keyset, paged by ID; each page body, as
+//! written, bounded by its 1 MiB budget (its first version whatever its
+//! size), numbers beyond the 64-bit integers included, `next` set exactly
+//! when a version follows, and no key set read (the runtime role denied
+//! the column); the reconciliation
 //! of a lost create by `fingerprint`, `effective_at` and `expires_at`
 //! (public-api API-162); 401, 403 (another role or tenant, a tenant that
 //! does not exist) and 404 (a keyset the tenant does not hold), a disabled
@@ -49,7 +49,7 @@ use common::TestDb;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{AdminState, DEFAULT_PAGE_SIZE, admin_router, test_support::with_admin_peer},
     ids::test_support::SequentialIds,
     jwk::{DEFAULT_ALLOWED_ALGORITHMS, validate_keyset},
     operation::Clock,
@@ -1948,19 +1948,22 @@ async fn the_versions_read_is_the_tenants_trust_admins() {
 // ---------------------------------------------------------------------------
 // The versions read's provenance budget
 
-/// The page budget (public-api, the keyset versions row): 1 MiB, counting
-/// each version's `provenance` text plus [`ROW`] bytes; also the most a
-/// page body holds, but for a single version larger than that.
-const BUDGET: i64 = 1_048_576;
+/// The page budget (public-api, the keyset versions row): 1 MiB of the
+/// page body as written, but for a single version larger than that; also
+/// the bound of what a page fetches, by each version's `provenance` text
+/// as PostgreSQL prints it (an estimate).
+const BUDGET: usize = 1_048_576;
 
-/// The bytes the budget counts for each version besides its `provenance`.
-const ROW: i64 = 512;
+/// The bytes of a page body besides its versions, the commas between them
+/// and its `next`: `{"versions":[`, `],"next":` and `}`.
+const ENVELOPE: usize = 23;
 
 const KIB: usize = 1024;
 
 /// A disabled create body (key A as `kid`) whose `provenance` is
 /// `{"pad": "x…x"}`, exactly `bytes` bytes of text as PostgreSQL prints it
-/// (the pad's length plus 11), which is what the budget counts.
+/// (the pad's length plus 11), which is what the fetch bound counts; the
+/// page writes it one byte shorter (no space after the `:`).
 fn padded(kid: &str, bytes: usize) -> Value {
     with(
         create(kid, "disabled"),
@@ -1970,16 +1973,20 @@ fn padded(kid: &str, bytes: usize) -> Value {
 }
 
 /// The `provenance` text length of each version of `ids`, by ID, as the
-/// budget counts it (read from the database).
-async fn provenance_sizes(pool: &PgPool, ids: &[String]) -> Vec<i64> {
-    sqlx::query_scalar(
+/// fetch bound counts it (read from the database): an estimate.
+async fn provenance_sizes(pool: &PgPool, ids: &[String]) -> Vec<usize> {
+    let sizes: Vec<i64> = sqlx::query_scalar(
         "SELECT octet_length(provenance::text)::bigint FROM trust_keyset_version \
          WHERE id = ANY($1) ORDER BY id COLLATE \"C\"",
     )
     .bind(ids)
     .fetch_all(pool)
     .await
-    .unwrap()
+    .unwrap();
+    sizes
+        .into_iter()
+        .map(|size| usize::try_from(size).unwrap())
+        .collect()
 }
 
 /// The IDs of every page of `uri` read by `KEY_TRUST` with `query` (which
@@ -1994,22 +2001,146 @@ async fn walk(router: &Router, uri: &str, query: &str) -> Vec<Vec<String>> {
 
 /// As [`walk`], each page with the length in bytes of its body as sent.
 async fn walk_sized(router: &Router, uri: &str, query: &str) -> Vec<(Vec<String>, usize)> {
+    (walk_versions(router, uri, query).await.into_iter())
+        .map(|(versions, len)| {
+            let ids = (versions.iter())
+                .map(|version| version["id"].as_str().unwrap().to_owned())
+                .collect();
+            (ids, len)
+        })
+        .collect()
+}
+
+/// As [`walk_sized`], each page with its versions whole.
+async fn walk_versions(router: &Router, uri: &str, query: &str) -> Vec<(Vec<Value>, usize)> {
     let mut pages = Vec::new();
     let mut after = String::new();
     loop {
         assert!(pages.len() < 50, "the pages never end");
         let answer = get(router, Some(KEY_TRUST), &format!("{uri}?{query}{after}")).await;
         let (versions, next) = page(&answer);
-        let ids: Vec<String> = (versions.iter())
-            .map(|version| version["id"].as_str().unwrap().to_owned())
-            .collect();
-        let next = next.as_str().map(str::to_owned);
-        pages.push((ids.clone(), answer.body_len));
-        let Some(next) = next else { break };
-        assert_eq!(Some(&next), ids.last(), "{uri}?{query}{after}");
+        let last = (versions.last()).map(|version| version["id"].as_str().unwrap().to_owned());
+        pages.push((versions, answer.body_len));
+        let Some(next) = next.as_str().map(str::to_owned) else {
+            break;
+        };
+        assert_eq!(Some(&next), last.as_ref(), "{uri}?{query}{after}");
         after = format!("after={next}");
     }
     pages
+}
+
+/// Each version of `uri`, by ID, and the length of its object as a page
+/// writes it (read one version a page: a version's object as `Value`,
+/// written again, is the bytes the server wrote, members in another order).
+async fn element_lens(router: &Router, uri: &str) -> (Vec<String>, Vec<usize>) {
+    let mut ids = Vec::new();
+    let mut lens = Vec::new();
+    for (versions, len) in walk_versions(router, uri, "limit=1&").await {
+        assert_eq!(versions.len(), 1, "{uri}");
+        let written = serde_json::to_string(&versions[0]).unwrap().len();
+        // A page of one version: the envelope, the object and `next`.
+        let id = versions[0]["id"].as_str().unwrap().to_owned();
+        let next = len - ENVELOPE - written;
+        assert!(next == "null".len() || next == id.len() + 2, "{uri}: {len}");
+        ids.push(id);
+        lens.push(written);
+    }
+    (ids, lens)
+}
+
+/// The length of the page body of the versions `ids[start..end]`, each of
+/// the length in `lens`, as the server writes it: the envelope, the
+/// objects, the commas between them and `next`, the last ID when a version
+/// follows (`ids` needs no escape), else `null`.
+fn body_len(ids: &[String], lens: &[usize], (start, end): (usize, usize)) -> usize {
+    let next = if end < ids.len() {
+        ids[end - 1].len() + 2
+    } else {
+        "null".len()
+    };
+    ENVELOPE + lens[start..end].iter().sum::<usize>() + (end - start - 1) + next
+}
+
+/// The pages of `ids` with `limit`, as the read cuts them: it fetches the
+/// leading versions (at most `limit`) whose `estimates` sum to at most the
+/// budget, but always the first, then leaves out trailing fetched versions
+/// while the body as written ([`body_len`]) passes the budget, but never
+/// the first. Also how many pages left out a fetched version.
+fn model(
+    ids: &[String],
+    estimates: &[usize],
+    lens: &[usize],
+    limit: usize,
+) -> (Vec<Vec<String>>, usize) {
+    let mut pages = Vec::new();
+    let mut trims = 0;
+    let mut start = 0;
+    while start < ids.len() {
+        let mut fetched = 0;
+        let mut total = 0;
+        for estimate in &estimates[start..] {
+            total += estimate;
+            if fetched == limit || (fetched > 0 && total > BUDGET) {
+                break;
+            }
+            fetched += 1;
+        }
+        let mut end = start + fetched;
+        while end - start > 1 && body_len(ids, lens, (start, end)) > BUDGET {
+            end -= 1;
+        }
+        trims += usize::from(end < start + fetched);
+        pages.push(ids[start..end].to_vec());
+        start = end;
+    }
+    (pages, trims)
+}
+
+/// Walks the versions of `uri` (its versions `ids`, by ID) with each of
+/// `limits` and checks every page against [`model`]: each page body, as
+/// sent, is at most the budget, or holds one version, and is exactly as
+/// long as [`body_len`] writes it, the pages are the model's, and the walk
+/// lists every version once, by ID. Returns how many pages of the default
+/// `limit` left out a fetched version.
+async fn check_walks(
+    (router, pool): (&Router, &PgPool),
+    uri: &str,
+    ids: &[String],
+    limits: &[usize],
+) -> usize {
+    let estimates = provenance_sizes(pool, ids).await;
+    let (listed, lens) = element_lens(router, uri).await;
+    assert_eq!(listed, ids, "{uri}");
+    let mut default_trims = 0;
+    for &limit in limits {
+        let (expected, trims) = model(ids, &estimates, &lens, limit);
+        if limit == usize::try_from(DEFAULT_PAGE_SIZE).unwrap() {
+            default_trims = trims;
+        }
+        let pages = walk_sized(router, uri, &format!("limit={limit}&")).await;
+        let mut start = 0;
+        for (listed, len) in &pages {
+            assert!(*len <= BUDGET || listed.len() == 1, "{uri} {limit}: {len}");
+            let end = start + listed.len();
+            assert_eq!(*len, body_len(ids, &lens, (start, end)), "{uri} {limit}");
+            start = end;
+        }
+        let pages: Vec<Vec<String>> = pages.into_iter().map(|(ids, _)| ids).collect();
+        assert_eq!(pages, expected, "{uri} {limit}");
+        assert_eq!(pages.concat(), ids, "{uri} {limit}");
+    }
+    default_trims
+}
+
+/// The IDs listed by the page of `uri` with `query`, and its `next`.
+async fn page_of(router: &Router, uri: &str, query: &str) -> (Vec<String>, Value, usize) {
+    let answer = get(router, Some(KEY_TRUST), &format!("{uri}?{query}")).await;
+    let (versions, next) = page(&answer);
+    let ids = (versions.iter())
+        .map(|version| version["id"].as_str().unwrap().to_owned())
+        .collect();
+    (ids, next, answer.body_len)
 }
 
 /// The pages of `ids`, cut at each of `ends` (exclusive).
@@ -2023,10 +2154,11 @@ fn cut(ids: &[String], ends: &[usize]) -> Vec<Vec<String>> {
     pages
 }
 
-/// The versions read is bounded by its provenance budget: with twelve
-/// versions of 100 KiB of `provenance` each, the first page holds ten (1000
-/// KiB and ten times 512 bytes; an eleventh would pass 1 MiB), its body at
-/// most 1 MiB, and names the tenth as `next`, and
+/// The versions read is bounded by its budget: with twelve versions of 100
+/// KiB of `provenance` each, the first page holds ten (1000 KiB of
+/// `provenance` text, and a body of about as much; an eleventh would pass
+/// 1 MiB, by the fetch's estimate and as written), its body at most 1 MiB
+/// and exactly as [`body_len`] writes it, and names the tenth as `next`, and
 /// following `next` lists every version once, by ID, until a page whose
 /// `next` is `null`. `limit` still applies under the budget, a full last
 /// page has no `next`, a short page under the budget is the last, and the
@@ -2044,7 +2176,7 @@ async fn the_versions_read_pages_within_its_provenance_budget() {
     }
     assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
     let sizes = provenance_sizes(&pool, &ids).await;
-    assert_eq!(sizes, [i64::try_from(100 * KIB).unwrap(); 12]);
+    assert_eq!(sizes, [100 * KIB; 12]);
     let before = snapshot(&pool).await;
 
     // The budget cuts the default page (limit 100) after ten versions.
@@ -2055,13 +2187,13 @@ async fn the_versions_read_pages_within_its_provenance_budget() {
         .collect();
     assert_eq!(first, &ids[..10]);
     assert_eq!(next, json!(ids[9]));
-    let held: i64 = (provenance_sizes(&pool, &first).await.iter())
-        .map(|size| size + ROW)
-        .sum();
-    assert_eq!(held, 10 * (100 * 1024 + ROW));
-    assert!(held <= BUDGET && held + sizes[10] + ROW > BUDGET, "{held}");
+    let held: usize = sizes[..10].iter().sum();
+    assert!(held <= BUDGET && held + sizes[10] > BUDGET, "{held}");
+    let (_, lens) = element_lens(&router, VERSIONS_A).await;
+    assert_eq!(answer.body_len, body_len(&ids, &lens, (0, 10)));
+    assert!(body_len(&ids, &lens, (0, 11)) > BUDGET);
     assert!(
-        answer.body_len > 10 * 100 * KIB && answer.body_len <= 1_048_576,
+        answer.body_len > 10 * 100 * KIB && answer.body_len <= BUDGET,
         "{}",
         answer.body_len
     );
@@ -2088,6 +2220,7 @@ async fn the_versions_read_pages_within_its_provenance_budget() {
         let all: Vec<String> = pages.concat();
         assert_eq!(all, ids, "{query}");
     }
+    check_walks((&router, &pool), VERSIONS_A, &ids, &[100, 11, 3]).await;
 
     // The cursor on a page the budget cut, before it and after it.
     for (query, expected, next) in [
@@ -2114,53 +2247,115 @@ async fn the_versions_read_pages_within_its_provenance_budget() {
     db.drop([pool]).await;
 }
 
-/// The budget is inclusive: sixteen versions of exactly 64 KiB less 512
-/// bytes of `provenance` fill 1 MiB with their 512 bytes each and share a
-/// page, with `next` set only while a version follows; sixteen of them with
-/// none behind are the last page, `next` `null`, although they fill the
-/// budget. Each page body is at most 1 MiB.
+/// Nine versions of `uri`, the tenth of 1 KiB, whose first nine make a page
+/// body (with the tenth's ID as `next`) of exactly 1 MiB plus `over`
+/// bytes: the first of 116 KiB of `provenance`, the next eight sharing the
+/// rest. Returns the IDs and each object's length as written.
+async fn filled(router: &Router, uri: &str, over: usize) -> (Vec<String>, Vec<usize>) {
+    let first = 116 * KIB;
+    let id = created(router, uri, &padded("k0", first)).await;
+    let (_, lens) = element_lens(router, uri).await;
+    // Each object is its `provenance` text as PostgreSQL prints it plus a
+    // fixed length (the IDs are of one length).
+    let base = lens[0] - first;
+    let elements = BUDGET + over - ENVELOPE - 8 - (id.len() + 2);
+    let rest = elements - 9 * base - first;
+    let mut bytes: Vec<usize> = vec![rest / 8; 8];
+    bytes[7] = rest - 7 * (rest / 8);
+    bytes.push(KIB);
+    for (n, size) in bytes.iter().enumerate() {
+        created(router, uri, &padded(&format!("k{}", n + 1), *size)).await;
+    }
+    let (ids, lens) = element_lens(router, uri).await;
+    assert_eq!(ids.len(), 10);
+    assert!(ids.iter().all(|other| other.len() == id.len()), "{ids:?}");
+    let expected: Vec<usize> = (std::iter::once(&first).chain(&bytes))
+        .map(|size| size + base)
+        .collect();
+    assert_eq!(lens, expected);
+    (ids, lens)
+}
+
+/// The budget is inclusive, of the page body as written: nine versions
+/// whose body (the envelope, the objects, the commas and the ninth's ID as
+/// `next`) is exactly 1 MiB share a page, `next` set; one byte more and
+/// the page holds eight. In both, the fetch's estimate takes all ten
+/// versions (`provenance` alone, under 1 MiB), so the measure of the body
+/// cuts the page, and `next` is set by that cut although nothing follows
+/// the fetch. A full page with nothing behind it has `next` `null`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_page_holds_exactly_its_provenance_budget() {
+async fn a_page_holds_exactly_its_budget() {
     let (db, pool) = seeded().await;
     let router = router(&pool);
     set_policy(&pool, false, false).await;
-    let size = 64 * KIB - 512;
-    let mut ids = Vec::new();
-    for n in 0..17 {
-        ids.push(created(&router, VERSIONS_A, &padded(&format!("k{n}"), size)).await);
+    let at = "/admin/v1/tenants/ten_a/keysets/ks_1/versions";
+    let over = "/admin/v1/tenants/ten_a/keysets/ks_2/versions";
+    let (ids, lens) = filled(&router, at, 0).await;
+    assert_eq!(body_len(&ids, &lens, (0, 9)), BUDGET);
+    let (over_ids, over_lens) = filled(&router, over, 1).await;
+    assert_eq!(body_len(&over_ids, &over_lens, (0, 9)), BUDGET + 1);
+    for each in [&ids, &over_ids] {
+        let sizes = provenance_sizes(&pool, each).await;
+        assert!(sizes.iter().sum::<usize>() <= BUDGET, "{sizes:?}");
     }
-    let sizes = provenance_sizes(&pool, &ids).await;
-    assert_eq!(sizes, [i64::try_from(size).unwrap(); 17]);
-    let counted: Vec<i64> = sizes.iter().map(|size| size + ROW).collect();
-    assert_eq!(counted.iter().take(16).sum::<i64>(), BUDGET);
 
-    for query in ["", "limit=16&", "limit=17&"] {
-        let pages = walk_sized(&router, VERSIONS_A, query).await;
-        let (pages, lens): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
-        assert_eq!(pages, cut(&ids, &[16, 17]), "{query}");
-        assert!(
-            lens.iter().all(|len| *len <= 1_048_576),
-            "{query}: {lens:?}"
-        );
+    for query in ["", "limit=9&", "limit=10&", "limit=500&"] {
+        let pages = walk_sized(&router, at, query).await;
+        let (pages, sent): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
+        assert_eq!(pages, cut(&ids, &[9, 10]), "{query}");
+        assert_eq!(sent, [BUDGET, body_len(&ids, &lens, (9, 10))], "{query}");
+        let pages = walk_sized(&router, over, query).await;
+        let (pages, sent): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
+        assert_eq!(pages, cut(&over_ids, &[8, 10]), "{query}");
+        let expected = [
+            body_len(&over_ids, &over_lens, (0, 8)),
+            body_len(&over_ids, &over_lens, (8, 10)),
+        ];
+        assert_eq!(sent, expected, "{query}");
     }
-    assert_eq!(
-        walk(&router, VERSIONS_A, "limit=15&").await,
-        cut(&ids, &[15, 17])
-    );
-    let uri = format!("{VERSIONS_A}?after={}", ids[0]);
-    let (versions, next) = page(&get(&router, Some(KEY_TRUST), &uri).await);
-    assert_eq!(versions.len(), 16);
-    assert_eq!(versions[15]["id"], json!(ids[16]));
-    assert_eq!(next, Value::Null);
+    check_walks((&router, &pool), at, &ids, &[100, 9, 8, 1]).await;
+    check_walks((&router, &pool), over, &over_ids, &[100, 9, 8, 1]).await;
+
+    // `next` after the cut is the page's new last ID; with nothing behind
+    // a full page, `null`.
+    for (uri, query, expected, next) in [
+        (at, String::new(), &ids[..9], json!(ids[8])),
+        (over, String::new(), &over_ids[..8], json!(over_ids[7])),
+        (at, format!("after={}", ids[0]), &ids[1..], Value::Null),
+        (
+            at,
+            format!("after={}&limit=9", ids[0]),
+            &ids[1..],
+            Value::Null,
+        ),
+        (
+            over,
+            format!("after={}", over_ids[0]),
+            &over_ids[1..],
+            Value::Null,
+        ),
+        (
+            over,
+            format!("after={}&limit=8", over_ids[0]),
+            &over_ids[1..9],
+            json!(over_ids[8]),
+        ),
+    ] {
+        let (listed, got, len) = page_of(&router, uri, &query).await;
+        assert_eq!(listed, expected, "{uri}?{query}");
+        assert_eq!(got, next, "{uri}?{query}");
+        assert!(len <= BUDGET, "{uri}?{query}: {len}");
+    }
     db.drop([pool]).await;
 }
 
 /// Each page body of the versions read, as sent, is at most 1 MiB: sixteen
 /// versions of exactly 64 KiB of `provenance` (1 MiB of `provenance` text
-/// alone, which on one page would make a body over 1 MiB) are listed
-/// fifteen, then one, following `next` until it is `null`, every version
-/// once, by ID, each with its whole `provenance`.
+/// alone, so the fetch's estimate takes all sixteen, which on one page
+/// would make a body over 1 MiB) are listed fifteen, the measure of the
+/// body leaving out the sixteenth, then one, following `next` until it is
+/// `null`, every version once, by ID, each with its whole `provenance`.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn each_page_body_of_the_versions_read_is_at_most_1_mib() {
@@ -2173,8 +2368,10 @@ async fn each_page_body_of_the_versions_read_is_at_most_1_mib() {
     }
     assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
     let sizes = provenance_sizes(&pool, &ids).await;
-    assert_eq!(sizes, [i64::try_from(64 * KIB).unwrap(); 16]);
-    assert_eq!(sizes.iter().sum::<i64>(), BUDGET);
+    assert_eq!(sizes, [64 * KIB; 16]);
+    assert_eq!(sizes.iter().sum::<usize>(), BUDGET);
+    let trims = check_walks((&router, &pool), VERSIONS_A, &ids, &[100, 500, 16, 15]).await;
+    assert_eq!(trims, 1);
 
     for query in ["", "limit=16&", "limit=500&"] {
         let mut pages = Vec::new();
@@ -2183,7 +2380,7 @@ async fn each_page_body_of_the_versions_read_is_at_most_1_mib() {
             assert!(pages.len() < 20, "the pages never end");
             let uri = format!("{VERSIONS_A}?{query}{after}");
             let answer = get(&router, Some(KEY_TRUST), &uri).await;
-            assert!(answer.body_len <= 1_048_576, "{uri}: {}", answer.body_len);
+            assert!(answer.body_len <= BUDGET, "{uri}: {}", answer.body_len);
             let (versions, next) = page(&answer);
             let mut listed = Vec::new();
             for version in &versions {
@@ -2241,7 +2438,6 @@ async fn a_version_over_the_provenance_budget_is_listed_alone() {
     .unwrap();
     let ids: Vec<String> = ["kv_a", "kv_b", "kv_c", "kv_d"].map(str::to_owned).into();
     let sizes = provenance_sizes(&pool, &ids).await;
-    let large = i64::try_from(large).unwrap();
     assert_eq!(sizes, [large, 1024, 1024, large]);
 
     for query in ["", "limit=2&", "limit=500&"] {
@@ -2267,11 +2463,137 @@ async fn a_version_over_the_provenance_budget_is_listed_alone() {
     }
     let (versions, _) = page(&get(&router, Some(KEY_TRUST), VERSIONS_A).await);
     let pad = versions[0]["provenance"]["pad"].as_str().unwrap();
-    assert_eq!(i64::try_from(pad.len()).unwrap(), large - 11);
+    assert_eq!(pad.len(), large - 11);
     // Only a page of a single version larger than 1 MiB has a larger body.
     let pages = walk_sized(&router, VERSIONS_A, "").await;
-    let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > 1_048_576).collect();
+    let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > BUDGET).collect();
     assert_eq!(lens, [true, false, true]);
+    check_walks((&router, &pool), VERSIONS_A, &ids, &[100, 2, 1]).await;
+    db.drop([pool]).await;
+}
+
+/// PostgreSQL's estimate bounds what a page fetches, and so what it holds,
+/// even where the bytes would fit more: ten versions whose `provenance` is
+/// `{"nums":[1,1,...]}`, 64000 ones (PostgreSQL writes `1, ` where the page
+/// writes `1,`, so each estimate is about one and a half times its
+/// object), are listed in pages of five, the [`model`]'s, the first with
+/// `next` although its body leaves room for three more.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_estimate_bounds_what_a_page_fetches() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let mut ids = Vec::new();
+    for n in 0..10 {
+        let body = numbers_create(&format!("k{n}"), "1", 64_000);
+        let answer = send(&router, Some(KEY_TRUST), Method::POST, VERSIONS_A, &body).await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+        ids.push(answer.body["object"]["id"].as_str().unwrap().to_owned());
+    }
+    let trims = check_walks((&router, &pool), VERSIONS_A, &ids, &[100, 500]).await;
+    assert_eq!(trims, 0);
+    let (_, lens) = element_lens(&router, VERSIONS_A).await;
+    let (listed, next, _) = page_of(&router, VERSIONS_A, "").await;
+    assert_eq!(listed, &ids[..5]);
+    assert_eq!(next, json!(ids[4]));
+    // The bytes alone would fit three more.
+    assert!(body_len(&ids, &lens, (0, 8)) <= BUDGET);
+    db.drop([pool]).await;
+}
+
+/// A disabled create body (key A as `kid`) whose `provenance` is
+/// `{"nums":[...]}`, `count` times `number` (JSON text), within the
+/// create's 128 KiB bound.
+fn numbers_create(kid: &str, number: &str, count: usize) -> String {
+    let body = with(create(kid, "disabled"), "provenance", json!({"nums": []}));
+    let numbers = vec![number; count].join(",");
+    let text = body
+        .to_string()
+        .replacen(r#""nums":[]"#, &format!(r#""nums":[{numbers}]"#), 1);
+    assert!(text.len() <= 128 * KIB, "{}", text.len());
+    text
+}
+
+/// A number the service writes beyond the 64-bit integers reads back
+/// longer than PostgreSQL's estimate of it, and each page body, as sent,
+/// stays at most 1 MiB: nine versions of 5933 numbers each, all
+/// `18446744073709551616` (`u64::MAX` + 1) in `ks_1` and all
+/// `-9223372036854775809` (`i64::MIN` - 1) in `ks_2`. The service reads
+/// each as an `f64`, so PostgreSQL stores `18446744073709552000` or
+/// `-9223372036854776000` (20 bytes, and a space after each comma) and the
+/// page writes `1.8446744073709552e+19` or `-9.223372036854776e+18` (22
+/// bytes). Eight versions' estimates fit 1 MiB (the fetch takes eight)
+/// while their body as written does not, so the first page holds seven,
+/// `next` the seventh; every walk is the [`model`]'s, losing and repeating
+/// nothing; `next` after a cut is the page's new last ID, also where the
+/// fetch reached the last version, and a full page with nothing behind it
+/// has `next` `null`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn numbers_beyond_64_bits_keep_each_versions_page_within_1_mib() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    for (keyset, number, written, value) in [
+        (
+            "ks_1",
+            "18446744073709551616",
+            "[1.8446744073709552e+19,",
+            18_446_744_073_709_551_616.0,
+        ),
+        (
+            "ks_2",
+            "-9223372036854775809",
+            "[-9.223372036854776e+18,",
+            -9_223_372_036_854_775_808.0,
+        ),
+    ] {
+        let uri = format!("/admin/v1/tenants/ten_a/keysets/{keyset}/versions");
+        let mut ids = Vec::new();
+        for n in 0..9 {
+            let body = numbers_create(&format!("k{n}"), number, 5933);
+            let answer = send(&router, Some(KEY_TRUST), Method::POST, &uri, &body).await;
+            assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+            ids.push(answer.body["object"]["id"].as_str().unwrap().to_owned());
+        }
+        let estimates = provenance_sizes(&pool, &ids).await;
+        let (_, lens) = element_lens(&router, &uri).await;
+        for (version, _) in walk_versions(&router, &uri, "limit=1&").await {
+            let numbers = version[0]["provenance"]["nums"].as_array().unwrap();
+            assert_eq!(numbers.len(), 5933);
+            assert!(numbers.iter().all(|n| n.as_f64() == Some(value)), "{uri}");
+            let text = serde_json::to_string(&version[0]["provenance"]).unwrap();
+            assert!(text.starts_with(&format!(r#"{{"nums":{written}"#)), "{uri}");
+        }
+        for (estimate, len) in estimates.iter().zip(&lens) {
+            assert!(*len > estimate + 5000, "{uri}: {estimate} {len}");
+        }
+        // The estimate fits eight; the body as written does not.
+        assert!(
+            estimates[..8].iter().sum::<usize>() <= BUDGET,
+            "{estimates:?}"
+        );
+        assert!(body_len(&ids, &lens, (0, 8)) > BUDGET);
+        assert!(body_len(&ids, &lens, (0, 7)) <= BUDGET);
+
+        let trims = check_walks((&router, &pool), &uri, &ids, &[100, 500, 8, 7, 3]).await;
+        assert!(trims > 0, "{uri}");
+        assert_eq!(walk(&router, &uri, "").await, cut(&ids, &[7, 9]), "{uri}");
+        for (query, expected, next) in [
+            (String::new(), &ids[..7], json!(ids[6])),
+            // The fetch reaches the last version (eight, within the
+            // estimate); the cut leaves it out, so `next` is set.
+            (format!("after={}", ids[0]), &ids[1..8], json!(ids[7])),
+            (format!("after={}&limit=7", ids[1]), &ids[2..], Value::Null),
+            (format!("after={}", ids[6]), &ids[7..], Value::Null),
+        ] {
+            let (listed, got, len) = page_of(&router, &uri, &query).await;
+            assert_eq!(listed, expected, "{uri}?{query}");
+            assert_eq!(got, next, "{uri}?{query}");
+            assert!(len <= BUDGET, "{uri}?{query}: {len}");
+        }
+    }
     db.drop([pool]).await;
 }
 

@@ -32,7 +32,15 @@
 //! exist, another tenant's source on the caller's path as the 404 of a
 //! missing one, the short disable answered as the full body, and a
 //! short-shaped body that is no short disable refused in the request
-//! layer's order, writing nothing. The six S5d operator write
+//! layer's order, writing nothing. The two trust source reads (the `GET`s
+//! of the source paths, #331) are probed in full for isolation: a tenant's
+//! `trust_admin` lists, pages and reads its own sources, each the object
+//! its write answered, another tenant's path is the 403 of a tenant that
+//! does not exist, another tenant's source on its own path the 404 of a
+//! missing one, another tenant's source ID as the cursor the cursor of a
+//! missing ID, a request without a usable peer the one 401, and the
+//! unserved and malformed shapes the router's own answers. The six S5d
+//! operator write
 //! routes (the enrollment, the identity disable, the credential add, the
 //! revocation, the role binding create and its enable and disable) name no
 //! tenant: they are probed for the one 401, and the operations of their
@@ -72,7 +80,10 @@
 //! a source by the path's tenant and its ID
 //! (`trust::submit_create_source_with_flagged_event`,
 //! `trust::submit_update_source_with_flagged_event`,
-//! `trust::submit_disable_source`), not the
+//! `trust::submit_disable_source`), and of the trust source reads by
+//! their `trust_admin` binding check and their read of a source and of a
+//! page by the path's tenant (`admin_http::sources::read`,
+//! `admin_http::sources::list`), not the
 //! mTLS leg: no TLS handshake runs and no certificate chain is verified
 //! (slices S5 to S7; the router is served nowhere until S7 serves it; S6 is the handshake
 //! and chain library). The keys are
@@ -130,6 +141,19 @@
 //! each the object a write answers. The query is the operation lists'
 //! (`limit`, and the cursor `after`, a plain ID compared byte-wise).
 //!
+//! **The trust source reads** (module docs of `admin_http`, "Trust
+//! sources", "The reads"): only the path's tenant's `trust_admin` reads, in
+//! one `REPEATABLE READ`, `READ ONLY` transaction: its binding first (401
+//! for a credential that authenticates no one, 403 for a usable one
+//! without it, also on a tenant that does not exist), then the source or
+//! the page, by the path's tenant. The single read is the bare source, the
+//! object a write answers, and ignores a query; a source the path's tenant
+//! does not hold is the 404 of a missing one. The list is one page by ID
+//! byte-wise, enabled and disabled alike, `{"sources": [...], "next": ...}`,
+//! with the operation lists' query (the same 400s, decided from the request
+//! before the credential); its `next` is the page's last ID exactly when a
+//! source follows it, and a page is also cut by its 1 MiB body budget.
+//!
 //! **The wire values come from the catalogue.** The status,
 //! `Content-Type`, `Cache-Control`, the absence of `Retry-After` and the
 //! body bytes of every 401, 403, 404 and 500 are read from
@@ -167,7 +191,14 @@
 //! must change the operation and audit tables only. The three trust source
 //! tests after the trust source 401 test add one source of each tenant
 //! ([`SOURCES`], enabled, at revision 1, and that URL's egress entry;
-//! [`seed_sources`]).
+//! [`seed_sources`]). The trust source read tests add those and the sources
+//! of [`READ_SOURCES`] (a disabled one in each tenant, and a third of
+//! `ten_a` whose ID sorts after `ten_b`'s; [`seed_read_sources`]), each
+//! with an issuer, discovery URL and audience on a host that names its
+//! tenant, and that host's egress entry; the page budget test instead adds
+//! four large sources of `ten_a` and two of `ten_b` ([`seed_read_source`]).
+//! A source read test that writes does so over the wire, as `ten_a`'s
+//! `trust_admin`.
 //!
 //! - **Positive** (`a49_pos_each_reader_reads_its_own_tenants_operations`):
 //!   every reader reads, single and listed, exactly the operations the
@@ -378,6 +409,50 @@
 //!   missing one, with and without a query, get the 401 of an operation
 //!   list without a peer, byte for byte, and write nothing. The controls:
 //!   usable credentials get their 403, 404 or 200.
+//! - **Each `trust_admin` lists, pages and reads its own trust sources**
+//!   (`a49_pos_each_trust_admin_lists_pages_and_reads_its_own_trust_sources`):
+//!   each tenant's `trust_admin`s (`ten_a` has two, with the same bytes)
+//!   list exactly their tenant's sources by ID, enabled and disabled, with
+//!   `next` `null`, each listed source its single read (which ignores a
+//!   query); paged one at a time, `next` is each page's ID while a source
+//!   follows and `null` on the last, a full page with nothing behind it
+//!   included; no body shows a trace of the other tenant's sources; nothing
+//!   is written; once `ten_a` is disabled, the same bytes.
+//! - **A trust source read across tenants is the answer to a missing
+//!   tenant or source**
+//!   (`a49_neg_a_trust_source_read_across_tenants_is_the_answer_to_a_missing_tenant_or_source`):
+//!   each tenant's `trust_admin` on the other tenant's path and on
+//!   unknown-tenant forms, for the list and the single read of the other's
+//!   sources, its own and a missing one, gets the 403 of the same read on
+//!   `ten_zzz`; on its own path, the other tenant's sources and near-miss
+//!   IDs get the 404 of `tsrc_missing`; the other tenant's source IDs as
+//!   the cursor give the page after a missing ID at the same place. No
+//!   trace of the other tenant; nothing is written.
+//! - **The trust source reads without a usable peer are one 401**
+//!   (`a49_neg_the_trust_source_reads_without_a_usable_peer_are_one_401`):
+//!   no peer and a key that names no credential, on `ten_a`'s, `ten_b`'s
+//!   and an unknown tenant's path, on the list and the single read of
+//!   either tenant's source or a missing one, get the 401 of an operation
+//!   list without a peer, byte for byte, and write nothing. The controls:
+//!   usable credentials get their 403, 404 or 200.
+//! - **A trust source reads as the object its write answered**
+//!   (`a49_pos_a_trust_source_reads_as_the_object_its_write_answered`):
+//!   after each applied create (enabled, disabled), full replace (widening,
+//!   disable-only) and short disable, the single read of the source is byte
+//!   for byte the write's `object`; the list's elements are those objects
+//!   and the single reads.
+//! - **An unserved or malformed trust source read shows no source**
+//!   (`a49_neg_an_unserved_or_malformed_trust_source_read_shows_no_source`):
+//!   a trailing slash is the router's 404 of an unknown path (401 without a
+//!   peer); a malformed list query the one 400 before the credential and
+//!   the binding; an empty tenant segment the 403 of a tenant that does not
+//!   exist; a store that cannot be reached 503 `auth_unavailable` without
+//!   `Retry-After`.
+//! - **A trimmed page has `next` and its walk misses no source**
+//!   (`a49_pos_a_trimmed_trust_sources_page_has_next_and_its_walk_misses_no_source`):
+//!   with sources of about 400 KB, a page cut by the 1 MiB budget holds
+//!   fewer than its `limit` and has `next`, and the pages followed by
+//!   `next` list each of the tenant's sources once, none of the other's.
 //!
 //! # Not covered here
 //!
@@ -401,6 +476,13 @@
 //!   `service/tests/admin_http_sources.rs`: the classes, the gate, the
 //!   stale revisions, the destinations, the algorithm policy, the short
 //!   disable's own semantics and its 422 of a stored row).
+//! - Of the trust source reads, what is not about another tenant or the
+//!   wire shapes above is the service tests'
+//!   (`service/tests/admin_http_sources_read.rs`): every kind of source (a
+//!   TokenReview source's `cluster_id`, an `uploaded_jwks` source), the
+//!   `limit` clamp, where the 1 MiB budget cuts a page and the body sizes,
+//!   PostgreSQL's estimate and numbers beyond 64 bits, a read without any
+//!   write privilege, a `HEAD`, and a malformed path segment (400).
 //! - Export and reapply (T10.5, T14.8): not built.
 //! - The exchange rejecting names instead of generated IDs: A49's M2
 //!   stage (T21.1).
@@ -431,7 +513,7 @@ use skyoauth_service::{
             self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose, JsonObject,
             NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewEgressAllowlistEntry,
             NewTenant, NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, ReplayMode, Status,
-            TrustSourceKind, bootstrap_instance,
+            TenantPatch, TrustSourceKind, bootstrap_instance,
         },
     },
 };
@@ -3003,9 +3085,9 @@ async fn seed_sources(pool: &PgPool) {
     .await
     .unwrap();
     for (tenant, id) in SOURCES {
-        let source = registry::test_support::create_trust_source(
+        insert_source(
             pool,
-            &NewTrustSource {
+            NewTrustSource {
                 id: id.into(),
                 tenant_id: tenant.into(),
                 name: source_name(tenant),
@@ -3030,10 +3112,18 @@ async fn seed_sources(pool: &PgPool) {
                 status: Status::Enabled,
             },
         )
+        .await;
+    }
+}
+
+/// Writes `source` with `registry::test_support`'s unaudited writer, at
+/// revision 1.
+async fn insert_source(pool: &PgPool, source: NewTrustSource) {
+    let id = source.id.clone();
+    let source = registry::test_support::create_trust_source(pool, &source)
         .await
         .unwrap();
-        assert_eq!(source.revision, 1, "{id}");
-    }
+    assert_eq!(source.revision, 1, "{id}");
 }
 
 /// The short disable (public-api API-157's exception) at `revision`:
@@ -4784,5 +4874,1041 @@ async fn a49_neg_a_tenant_write_pending_over_the_wire_shows_on_its_tenants_path_
     }
     assert_eq!(singles, probes.len() * 4);
     assert_unchanged("the reads", &after, &ledger(&fixture.pool).await);
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The trust source reads
+
+/// The trust sources list (the `GET` of `TRUST_SOURCES`) of `tenant`, with
+/// `query` (empty for none).
+fn sources_read_uri(tenant: &str, query: &str) -> String {
+    let uri = TRUST_SOURCES.replace("{tenant}", tenant);
+    if query.is_empty() {
+        uri
+    } else {
+        format!("{uri}?{query}")
+    }
+}
+
+/// The single read (the `GET` of `TRUST_SOURCE`) of `tenant`'s `source`.
+fn source_read_uri(tenant: &str, source: &str) -> String {
+    TRUST_SOURCE
+        .replace("{tenant}", tenant)
+        .replace("{source}", source)
+}
+
+/// The sources the read tests add to [`SOURCES`] ([`seed_read_sources`]):
+/// `(tenant, ID, status)`. With [`SOURCES`], `ten_a` holds `tsrc_a1`,
+/// `tsrc_a2` (disabled) and `tsrc_c1`, and `ten_b` `tsrc_b1` and `tsrc_b2`
+/// (disabled): by ID byte-wise `ten_b`'s fall between `ten_a`'s second and
+/// third, so each tenant's IDs as a cursor fall inside the other's list.
+const READ_SOURCES: [(&str, &str, Status); 3] = [
+    ("ten_a", "tsrc_a2", Status::Disabled),
+    ("ten_a", "tsrc_c1", Status::Enabled),
+    ("ten_b", "tsrc_b2", Status::Disabled),
+];
+
+/// The IDs of `tenant`'s sources in the read tests ([`SOURCES`] and
+/// [`READ_SOURCES`]), by ID byte-wise.
+fn read_sources_of(tenant: &str) -> Vec<&'static str> {
+    let mut ids: Vec<&str> = SOURCES
+        .iter()
+        .map(|(owner, id)| (*owner, *id))
+        .chain(READ_SOURCES.iter().map(|(owner, id, _)| (*owner, *id)))
+        .filter(|(owner, _)| *owner == tenant)
+        .map(|(_, id)| id)
+        .collect();
+    ids.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    ids
+}
+
+/// The stored status of the read tests' source `id` ([`SOURCES`] are
+/// enabled).
+fn read_status(id: &str) -> &'static str {
+    match READ_SOURCES.iter().find(|(_, source, _)| *source == id) {
+        Some((_, _, status)) => status.as_str(),
+        None => "enabled",
+    }
+}
+
+/// The host of every URL of a source [`seed_read_source`] writes in
+/// `tenant`: its issuer, discovery URL and audience name the tenant, so a
+/// body that showed one of them would show it.
+fn read_host(tenant: &str) -> String {
+    format!("{}.issuer.example", tenant.replace('_', "-"))
+}
+
+/// The discovery URL of a source [`seed_read_source`] writes in `tenant`.
+fn read_discovery(tenant: &str) -> String {
+    format!(
+        "https://{}/.well-known/openid-configuration",
+        read_host(tenant)
+    )
+}
+
+/// The name of the source `id` that [`seed_read_source`] writes in
+/// `tenant`.
+fn read_name(tenant: &str, id: &str) -> String {
+    format!("a49-read-{id}-of-{tenant}")
+}
+
+/// The enabled egress allowlist entries of [`read_discovery`] of both
+/// tenants (the database's backstop refuses a source without one).
+async fn seed_read_entries(pool: &PgPool) {
+    for tenant in ["ten_a", "ten_b"] {
+        registry::test_support::create_egress_allowlist_entry(
+            pool,
+            &NewEgressAllowlistEntry {
+                id: format!("egr_a49_read_{tenant}"),
+                purpose: EgressPurpose::OidcDiscovery,
+                exact_destination: read_discovery(tenant),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Writes the `oidc_discovery` source `id` of `tenant` with `status`, at
+/// revision 1, with `registry::test_support`'s unaudited writer: named
+/// [`read_name`], its issuer, discovery URL and audience on
+/// [`read_host`], and a `proof_bounds` of `{"pad": "x…x"}` with `pad`
+/// bytes of pad (`{}` for none). Needs [`seed_read_entries`].
+async fn seed_read_source(pool: &PgPool, tenant: &str, id: &str, status: Status, pad: usize) {
+    let mut proof_bounds = JsonObject::new();
+    if pad > 0 {
+        proof_bounds.insert("pad".into(), json!("x".repeat(pad)));
+    }
+    insert_source(
+        pool,
+        NewTrustSource {
+            id: id.into(),
+            tenant_id: tenant.into(),
+            name: read_name(tenant, id),
+            kind: TrustSourceKind::OidcDiscovery,
+            exact_issuer: format!("https://{}", read_host(tenant)),
+            discovery_url: Some(read_discovery(tenant)),
+            jwks_keyset_id: None,
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec![format!("https://{}/audience", read_host(tenant))],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds,
+            assertion_profile: AssertionProfile::OnDemandJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::SingleUse,
+            status,
+        },
+    )
+    .await;
+}
+
+/// [`seed_sources`], then [`READ_SOURCES`] ([`seed_read_source`], no pad).
+async fn seed_read_sources(pool: &PgPool) {
+    seed_sources(pool).await;
+    seed_read_entries(pool).await;
+    for (tenant, id, status) in READ_SOURCES {
+        seed_read_source(pool, tenant, id, status, 0).await;
+    }
+}
+
+/// [`assert_no_source_trace_of`] `tenant`, and neither the ID, the name nor
+/// [`read_host`] of any of `ids`, `tenant`'s sources.
+#[track_caller]
+fn assert_no_read_trace_of(answer: &Answer, tenant: &str, ids: &[&str], what: &str) {
+    assert_no_source_trace_of(answer, tenant, what);
+    let body = String::from_utf8(answer.body.to_vec()).unwrap();
+    let mut traces = vec![read_host(tenant)];
+    for id in ids {
+        traces.extend([(*id).to_owned(), read_name(tenant, id)]);
+    }
+    for trace in traces {
+        assert!(
+            !body.contains(&trace),
+            "{what}: the body shows {trace} of {tenant}"
+        );
+    }
+}
+
+/// The IDs of `sources`, in order.
+fn source_ids(sources: &[Value]) -> Vec<&str> {
+    sources.iter().map(id_of).collect()
+}
+
+impl Fixture {
+    /// `answer` is a trust sources list's 200: JSON with the catalogue's
+    /// `Cache-Control`, of the members `next` and `sources` only, which are
+    /// returned.
+    #[track_caller]
+    fn assert_sources(&self, answer: &Answer, what: &str) -> (Vec<Value>, Value) {
+        let json = self.assert_ok(answer, what);
+        assert_eq!(members_of(&json), ["next", "sources"], "{what}");
+        let sources = json["sources"].as_array().expect("sources").clone();
+        (sources, json["next"].clone())
+    }
+}
+
+/// Each tenant's `trust_admin`s list, page and read their own trust
+/// sources, and only those. The list of each tenant (`ten_a`'s two
+/// `trust_admin`s get the same bytes) is 200 with exactly its sources by ID
+/// byte-wise, enabled and disabled alike, each of its tenant at revision 1,
+/// and `next` `null`; each listed source is the very object its single read
+/// answers, and a query on the single read (well-formed or not) is ignored,
+/// the same bytes (as an operation read ignores one). Paged with `limit=1`,
+/// each page is the next source and its `next` that source's ID while a
+/// source follows it, `null` on the last; the page after the last is empty
+/// with `next` `null`; a full page with nothing behind it has `next`
+/// `null`, one source short of it its last ID. No body shows an ID, name,
+/// issuer, destination or audience of the other tenant's sources, nor any
+/// other trace of the other tenant. No read writes anything. The tenant's
+/// status is not read: once `ten_a` is disabled, its `trust_admin`s read
+/// the same bytes.
+#[tokio::test]
+async fn a49_pos_each_trust_admin_lists_pages_and_reads_its_own_trust_sources() {
+    let fixture = fixture().await;
+    seed_read_sources(&fixture.pool).await;
+    let tenants = [
+        (
+            "ten_a",
+            "ten_b",
+            vec![
+                ("ten_a's trust_admin", TRUST_A),
+                ("ten_a's second trust_admin", SECOND_A),
+            ],
+        ),
+        ("ten_b", "ten_a", vec![("ten_b's trust_admin", TRUST_B)]),
+    ];
+    let before = ledger(&fixture.pool).await;
+    // (who, seed, URI) and the answer, for ten_a, read again once it is
+    // disabled.
+    let mut ten_a_answers: Vec<(String, u8, String, Answer)> = Vec::new();
+    for (tenant, other, readers) in &tenants {
+        let ids = read_sources_of(tenant);
+        let other_ids = read_sources_of(other);
+        let mut first: Option<Answer> = None;
+        for (who, seed) in readers {
+            let mut record = |uri: &str, answer: &Answer| {
+                if *tenant == "ten_a" {
+                    ten_a_answers.push(((*who).to_owned(), *seed, uri.to_owned(), answer.clone()));
+                }
+            };
+            let uri = sources_read_uri(tenant, "");
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(*seed, &uri).await;
+            let (sources, next) = fixture.assert_sources(&answer, &what);
+            assert_eq!(source_ids(&sources), ids, "{what}");
+            for source in &sources {
+                let id = id_of(source);
+                assert_eq!(
+                    [&source["tenant_id"], &source["status"]],
+                    [*tenant, read_status(id)],
+                    "{what}: {id}"
+                );
+                assert_eq!(source["revision"], 1, "{what}: {id}");
+            }
+            assert_eq!(next, Value::Null, "{what}: next");
+            assert_no_read_trace_of(&answer, other, &other_ids, &what);
+            let first = first.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the tenant's one page");
+            record(&uri, &answer);
+
+            // Each listed source is its single read; a query there is
+            // ignored.
+            for source in &sources {
+                let uri = source_read_uri(tenant, id_of(source));
+                let what = format!("{who} GET {uri}");
+                let single = fixture.get(*seed, &uri).await;
+                assert_eq!(&fixture.assert_ok(&single, &what), source, "{what}");
+                assert_no_read_trace_of(&single, other, &other_ids, &what);
+                for query in ["limit=1", "after=zzz", "x=1&limit=x&limit=y", "after=a%00b"] {
+                    let uri = format!("{uri}?{query}");
+                    let answer = fixture.get(*seed, &uri).await;
+                    assert_eq!(answer, single, "{who} GET {uri}: the query was not ignored");
+                }
+                record(&uri, &single);
+            }
+
+            // Paged one at a time.
+            let mut after: Option<&str> = None;
+            for (position, id) in ids.iter().enumerate() {
+                let query = match after {
+                    Some(after) => format!("limit=1&after={after}"),
+                    None => "limit=1".to_owned(),
+                };
+                let uri = sources_read_uri(tenant, &query);
+                let what = format!("{who} GET {uri}");
+                let answer = fixture.get(*seed, &uri).await;
+                let (page, next) = fixture.assert_sources(&answer, &what);
+                assert_eq!(page, [sources[position].clone()], "{what}");
+                let want_next = if position + 1 < ids.len() {
+                    json!(id)
+                } else {
+                    Value::Null
+                };
+                assert_eq!(next, want_next, "{what}: next");
+                assert_no_read_trace_of(&answer, other, &other_ids, &what);
+                after = Some(id);
+            }
+            let uri = sources_read_uri(tenant, &format!("limit=1&after={}", after.unwrap()));
+            let what = format!("{who} GET {uri}");
+            let (page, next) = fixture.assert_sources(&fixture.get(*seed, &uri).await, &what);
+            assert!(page.is_empty(), "{what}: {page:?}");
+            assert_eq!(next, Value::Null, "{what}: next");
+
+            // A full page with nothing behind it, and one source short.
+            let full = ids.len();
+            for (limit, listed, next) in [
+                (full, &ids[..], Value::Null),
+                (full - 1, &ids[..full - 1], json!(ids[full - 2])),
+            ] {
+                let uri = sources_read_uri(tenant, &format!("limit={limit}"));
+                let what = format!("{who} GET {uri}");
+                let answer = fixture.get(*seed, &uri).await;
+                let (page, got) = fixture.assert_sources(&answer, &what);
+                assert_eq!(source_ids(&page), listed, "{what}");
+                assert_eq!(got, next, "{what}: next");
+            }
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the trust source reads", &before, &after);
+
+    // A disabled tenant's sources stay readable, the same bytes.
+    let disabled = registry::test_support::update_tenant(
+        &fixture.pool,
+        "ten_a",
+        1,
+        &TenantPatch {
+            name: None,
+            status: Some(Status::Disabled),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let before = ledger(&fixture.pool).await;
+    assert!(ten_a_answers.len() > 4, "{}", ten_a_answers.len());
+    for (who, seed, uri, answer) in &ten_a_answers {
+        let again = fixture.get(*seed, uri).await;
+        assert_eq!(&again, answer, "{who} GET {uri} in the disabled tenant");
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the reads of a disabled tenant", &before, &after);
+    fixture.drop().await;
+}
+
+/// The trust source reads tell a tenant's `trust_admin` nothing of another
+/// tenant's sources.
+///
+/// - On the other tenant's path and on unknown-tenant forms (`TEN_B`,
+///   `Ten_a`, `ten_b%20`, `ten_` with a Cyrillic `а`), the list (no query,
+///   `limit=1`, and the other tenant's first source as the cursor) and the
+///   single read of each of the other tenant's sources, of the caller's own
+///   first source and of `tsrc_missing` are byte for byte the 403
+///   `forbidden` of the same read on `ten_zzz`, a tenant that does not
+///   exist: the binding is checked before any row is read.
+/// - On the caller's own path, the single read of each of the other
+///   tenant's sources and of the near-miss IDs of [`foreign_source_ids`]
+///   (case, padded, look-alike, truncated and extended forms of the other
+///   tenant's source and of the caller's own, and the other tenant's tenant
+///   and operation IDs) is byte for byte the 404 `not_found` of
+///   `tsrc_missing` there: the source is read by the path's tenant and its
+///   ID.
+/// - On the caller's own list, each of the other tenant's source IDs as the
+///   cursor `after` is a plain ID compared byte-wise, as any string is
+///   (`ListQuery::page`, the tenant-bound page of `list_trust_source_page`):
+///   the page after it is the caller's sources after it, byte for byte the
+///   page after the ID just behind it that no tenant holds (`<id>0`). That
+///   a cursor is a position and not a lookup is inferred, not
+///   contract-stated (as for the keyset versions read's cursor).
+///
+/// No answer holds a trace of the other tenant or of its sources, and the
+/// whole database is as it was.
+#[tokio::test]
+async fn a49_neg_a_trust_source_read_across_tenants_is_the_answer_to_a_missing_tenant_or_source() {
+    let fixture = fixture().await;
+    seed_read_sources(&fixture.pool).await;
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let before = ledger(&fixture.pool).await;
+    let callers = [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", "ten_b"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "ten_a"),
+    ];
+    let tenants = |other| [other, "TEN_B", "Ten_a", "ten_b%20", "ten_%D0%B0"];
+    let mut first_403: Option<Answer> = None;
+    let mut forbidden_probes = 0;
+    let mut missing_probes = 0;
+    let mut cursors = 0;
+    for (who, seed, own, other) in callers {
+        let own_ids = read_sources_of(own);
+        let other_ids = read_sources_of(other);
+        let reads = |tenant: &str| {
+            let mut uris = vec![
+                sources_read_uri(tenant, ""),
+                sources_read_uri(tenant, "limit=1"),
+                sources_read_uri(tenant, &format!("after={}", other_ids[0])),
+            ];
+            uris.extend(other_ids.iter().map(|id| source_read_uri(tenant, id)));
+            uris.push(source_read_uri(tenant, own_ids[0]));
+            uris.push(source_read_uri(tenant, "tsrc_missing"));
+            uris
+        };
+
+        // Another tenant's path, and tenants that do not exist: the 403.
+        let mut references = Vec::new();
+        for uri in reads("ten_zzz") {
+            let answer = fixture.get(seed, &uri).await;
+            let what = format!("{who} GET {uri}");
+            assert_wire_error(&answer, &forbidden, &what);
+            let first = first_403.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the one 403");
+            references.push(answer);
+        }
+        for tenant in tenants(other) {
+            for (uri, reference) in reads(tenant).iter().zip(&references) {
+                let what = format!("{who} GET {uri}");
+                let answer = fixture.get(seed, uri).await;
+                assert_eq!(
+                    &answer, reference,
+                    "{what}: not the 403 of an unknown tenant"
+                );
+                assert_no_read_trace_of(&answer, other, &other_ids, &what);
+                forbidden_probes += 1;
+            }
+        }
+
+        // The caller's own path, a source it does not hold: the 404.
+        let reference_uri = source_read_uri(own, "tsrc_missing");
+        let reference = fixture.get(seed, &reference_uri).await;
+        assert_wire_error(
+            &reference,
+            &not_found,
+            &format!("{who} GET {reference_uri}"),
+        );
+        let mut foreign: Vec<String> = other_ids.iter().map(|id| (*id).to_owned()).collect();
+        foreign.extend(foreign_source_ids(own, other));
+        for id in &foreign {
+            let uri = source_read_uri(own, id);
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(seed, &uri).await;
+            assert_eq!(answer, reference, "{what}: not the 404 of a missing one");
+            assert_no_read_trace_of(&answer, other, &other_ids, &what);
+            missing_probes += 1;
+        }
+
+        // The other tenant's IDs as the cursor of the caller's own list.
+        for cursor in &other_ids {
+            let expected: Vec<&str> = own_ids
+                .iter()
+                .copied()
+                .filter(|id| id.as_bytes() > cursor.as_bytes())
+                .collect();
+            let missing_uri = sources_read_uri(own, &format!("after={cursor}0"));
+            let missing = fixture.get(seed, &missing_uri).await;
+            let what = format!("{who} GET {missing_uri}");
+            let (page, next) = fixture.assert_sources(&missing, &what);
+            assert_eq!(source_ids(&page), expected, "{what}");
+            assert_eq!(next, Value::Null, "{what}: next");
+            let uri = sources_read_uri(own, &format!("after={cursor}"));
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(seed, &uri).await;
+            assert_eq!(answer, missing, "{what}: not the page after a missing ID");
+            assert_no_read_trace_of(&answer, other, &other_ids, &what);
+            cursors += usize::from(!expected.is_empty());
+        }
+    }
+    // Per tenant form, three lists and the single reads of the other
+    // tenant's sources (two of ten_b's, three of ten_a's), the caller's own
+    // and a missing one.
+    assert_eq!(forbidden_probes, 5 * (3 + 2 + 2) + 5 * (3 + 3 + 2));
+    assert_eq!(
+        missing_probes,
+        2 + 3 + 2 * foreign_source_ids("ten_a", "ten_b").len()
+    );
+    // ten_b's two IDs fall before ten_a's `tsrc_c1`; ten_a's first two
+    // before ten_b's sources: four cursors with a page behind them.
+    assert_eq!(cursors, 4);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the trust source reads across tenants", &before, &after);
+    fixture.drop().await;
+}
+
+/// Without a usable peer the trust source reads are one 401
+/// `unauthenticated`, byte for byte the 401 of an operation list without a
+/// peer: with no peer and with a verified key that names no credential, on
+/// `ten_a`'s, `ten_b`'s and an unknown tenant's path, for the list (with and
+/// without a query) and the single read of either tenant's source and of a
+/// missing one. The credential is decided before any row is read, so a
+/// missing source is no 404 here. Nothing is written. The controls: usable
+/// credentials get the 403 (another tenant's path, a tenant that does not
+/// exist, the tenant's `auditor`), the 404 (a missing source) or the 200 of
+/// their authority there, not the 401.
+#[tokio::test]
+async fn a49_neg_the_trust_source_reads_without_a_usable_peer_are_one_401() {
+    let fixture = fixture().await;
+    seed_read_sources(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        let mut uris = vec![
+            sources_read_uri(tenant, ""),
+            sources_read_uri(tenant, "limit=1&after=tsrc_a1"),
+        ];
+        uris.extend(
+            ["tsrc_a1", "tsrc_b1", "tsrc_missing"]
+                .iter()
+                .map(|source| source_read_uri(tenant, source)),
+        );
+        for uri in &uris {
+            for (who, peer) in [
+                ("no peer", None),
+                ("an unenrolled key", Some(unenrolled.as_str())),
+            ] {
+                let what = format!("GET {uri} with {who}");
+                let answer = get_with(&fixture.router, peer, uri, &[]).await;
+                assert_wire_error(&answer, &unauthenticated, &what);
+                assert_eq!(answer, reference, "{what}: not the 401 of a read");
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, 3 * 5 * 2);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a trust source read without a usable peer", &before, &after);
+
+    // The controls: usable credentials are not 401 on these routes.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (who, seed, uri, expected) in [
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            sources_read_uri("ten_b", ""),
+            &forbidden,
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            source_read_uri("ten_zzz", "tsrc_a1"),
+            &forbidden,
+        ),
+        (
+            "ten_a's auditor",
+            AUD_A,
+            sources_read_uri("ten_a", ""),
+            &forbidden,
+        ),
+        (
+            "ten_a's auditor",
+            AUD_A,
+            source_read_uri("ten_a", "tsrc_a1"),
+            &forbidden,
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            source_read_uri("ten_a", "tsrc_missing"),
+            &not_found,
+        ),
+    ] {
+        let answer = fixture.get(seed, &uri).await;
+        assert_wire_error(&answer, expected, &format!("{who} GET {uri}"));
+    }
+    let uri = sources_read_uri("ten_a", "");
+    let what = format!("ten_a's trust_admin GET {uri}");
+    let (sources, _) = fixture.assert_sources(&fixture.get(TRUST_A, &uri).await, &what);
+    assert_eq!(source_ids(&sources), read_sources_of("ten_a"), "{what}");
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the controls", &after, &controls);
+    fixture.drop().await;
+}
+
+/// The bytes of the object of an applied write's body,
+/// `{"result":"applied","object":<object>}`, as the body wrote them.
+#[track_caller]
+fn written_object<'a>(answer: &'a Answer, what: &str) -> &'a [u8] {
+    let body = &answer.body[..];
+    let prefix = br#"{"result":"applied","object":"#;
+    assert!(
+        body.starts_with(prefix) && body.ends_with(b"}"),
+        "{what}: {:?}",
+        answer.body
+    );
+    &body[prefix.len()..body.len() - 1]
+}
+
+/// The fifteen mutable members of `object` (a source as a write answers
+/// it), with `changes` applied, at `revision`, and the acknowledgement
+/// when `acknowledge`: a full-replace update body.
+fn replace_body(
+    object: &Value,
+    changes: &[(&str, Value)],
+    revision: i64,
+    acknowledge: bool,
+) -> String {
+    let mut body = json!({"expected_revision": revision});
+    for member in [
+        "name",
+        "exact_issuer",
+        "discovery_url",
+        "token_review_endpoint",
+        "ca_bundle_ref",
+        "ca_fingerprint",
+        "reviewer_credential_ref",
+        "review_timeout_ms",
+        "audiences",
+        "algorithms",
+        "proof_bounds",
+        "assertion_profile",
+        "stale_revocation_acknowledged",
+        "replay_mode",
+        "status",
+    ] {
+        body[member] = object[member].clone();
+    }
+    for (member, value) in changes {
+        body[*member] = value.clone();
+    }
+    if acknowledge {
+        body["acknowledge_widening"] = json!(true);
+    }
+    body.to_string()
+}
+
+impl Fixture {
+    /// `ten_a`'s `trust_admin`'s trust source write `method uri body`,
+    /// applied with `status`; then its single read of the written source,
+    /// which must be byte for byte the object the write answered (and so
+    /// member for member), writing nothing. The object is returned.
+    async fn write_and_read_source(
+        &self,
+        method: Method,
+        uri: &str,
+        body: &str,
+        status: StatusCode,
+    ) -> Value {
+        let what = format!("ten_a's trust_admin {method} {uri} {body}");
+        let answer = self.send(Some(&key(TRUST_A)), &method, uri, body).await;
+        let object = self.assert_applied(&answer, status, &what);
+        let written = written_object(&answer, &what);
+        assert_eq!(
+            serde_json::from_slice::<Value>(written).unwrap(),
+            object,
+            "{what}"
+        );
+        let read_uri = source_read_uri("ten_a", id_of(&object));
+        let before = ledger(&self.pool).await;
+        let read = self.get(TRUST_A, &read_uri).await;
+        let read_what = format!("ten_a's trust_admin GET {read_uri} after {what}");
+        let json = self.assert_ok(&read, &read_what);
+        assert_eq!(members_of(&json), members_of(&object), "{read_what}");
+        assert_eq!(json, object, "{read_what}");
+        assert_eq!(
+            &read.body[..],
+            written,
+            "{read_what}: not the write's bytes"
+        );
+        assert_unchanged(&read_what, &before, &ledger(&self.pool).await);
+        object
+    }
+}
+
+/// A trust source reads as the object its last write answered: one type
+/// (`SourceObject` of `admin_http::objects`) builds both. After each applied write of `ten_a`'s `trust_admin` (a
+/// create of an enabled source, 201; a create of a disabled one, 201; a
+/// widening full replace, a rename, acknowledged, 200; the disable-only full
+/// replace of the renamed source, 200; the short disable of the seeded
+/// `tsrc_a1`, 200), the single read of the written source is 200 with the
+/// bare object, byte for byte the `object` the write's body held (so the
+/// same members, in the same order, with the same values), and writes
+/// nothing. The list then holds each of `ten_a`'s sources by ID, each
+/// element the object of that source's last write and the single read of
+/// it, two of them disabled.
+#[tokio::test]
+async fn a49_pos_a_trust_source_reads_as_the_object_its_write_answered() {
+    let fixture = fixture().await;
+    seed_sources(&fixture.pool).await;
+    let [(post, create_uri, create), _] = source_writes("ten_a", "tsrc_a1");
+    let mut objects: BTreeMap<String, Value> = BTreeMap::new();
+
+    let created = fixture
+        .write_and_read_source(post.clone(), &create_uri, &create, StatusCode::CREATED)
+        .await;
+    assert_eq!(
+        [&created["status"], &created["name"]],
+        ["enabled", "a49-source"]
+    );
+    let mut off: Value = serde_json::from_str(&create).unwrap();
+    off["name"] = json!("a49-source-off");
+    off["status"] = json!("disabled");
+    let off = fixture
+        .write_and_read_source(post, &create_uri, &off.to_string(), StatusCode::CREATED)
+        .await;
+    assert_eq!(off["status"], "disabled");
+    objects.insert(id_of(&off).to_owned(), off);
+
+    let uri = source_read_uri("ten_a", id_of(&created));
+    let renamed = fixture
+        .write_and_read_source(
+            Method::PATCH,
+            &uri,
+            &replace_body(&created, &[("name", json!("a49-source-renamed"))], 1, true),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(renamed["name"], "a49-source-renamed");
+    assert_eq!(renamed["revision"], 2);
+    let disabled = fixture
+        .write_and_read_source(
+            Method::PATCH,
+            &uri,
+            &replace_body(&renamed, &[("status", json!("disabled"))], 2, false),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(disabled["status"], "disabled");
+    assert_eq!(disabled["revision"], 3);
+    objects.insert(id_of(&disabled).to_owned(), disabled);
+
+    let short = fixture
+        .write_and_read_source(
+            Method::PATCH,
+            &source_read_uri("ten_a", "tsrc_a1"),
+            &short_disable(1),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!([&short["id"], &short["status"]], ["tsrc_a1", "disabled"]);
+    assert_eq!(short["revision"], 2);
+    objects.insert("tsrc_a1".to_owned(), short);
+
+    // The list: each source as its last write answered it, by ID byte-wise
+    // (`BTreeMap` orders `String`s byte-wise), each its single read.
+    let before = ledger(&fixture.pool).await;
+    let uri = sources_read_uri("ten_a", "");
+    let what = format!("ten_a's trust_admin GET {uri}");
+    let (sources, next) = fixture.assert_sources(&fixture.get(TRUST_A, &uri).await, &what);
+    assert_eq!(next, Value::Null, "{what}: next");
+    let expected: Vec<Value> = objects.values().cloned().collect();
+    assert_eq!(sources, expected, "{what}");
+    for source in &sources {
+        let uri = source_read_uri("ten_a", id_of(source));
+        let json = fixture.assert_ok(&fixture.get(TRUST_A, &uri).await, &uri);
+        assert_eq!(&json, source, "{uri}: not the listed object");
+        assert_eq!(members_of(&json), members_of(source), "{uri}");
+    }
+    assert_unchanged("the list", &before, &ledger(&fixture.pool).await);
+    fixture.drop().await;
+}
+
+/// A trust source read the router does not serve, or whose request is
+/// malformed, shows no source, as the router-wide rules say
+/// (module docs of `admin_http`, "Routes" and "Errors"; lead rulings on the
+/// reads' shapes):
+///
+/// - A trailing slash (`.../trust-sources/`, on `ten_a`'s, `ten_b`'s and an
+///   unknown tenant's path) is no route: with any peer (the tenant's
+///   `trust_admin`, another tenant's, an `auditor`, a key that names no
+///   credential) byte for byte the 404 `not_found` of an unknown path
+///   (`/admin/v1/no-such-route`), and without a peer the 401.
+/// - A list query with another parameter, a repeated `limit` or `after`, a
+///   `limit` that is not an unsigned 32-bit integer or a cursor with a NUL
+///   is byte for byte the catalogue's 400 `invalid_request`, from the
+///   request alone: for the tenant's `trust_admin` on its own path, for it
+///   on the other tenant's and an unknown tenant's path, and for another
+///   tenant's `trust_admin` and a key that names no credential on `ten_a`'s
+///   (the query before the credential and the binding); without a peer the
+///   401.
+/// - An empty tenant segment (`/admin/v1/tenants//trust-sources`, and the
+///   single read under it) is a tenant that does not exist: with a usable
+///   credential byte for byte the 403 of the list of `ten_zzz`; with a key
+///   that names no credential and without a peer, the 401.
+/// - A store that cannot be reached (a router on a closed pool) answers the
+///   list and the single read of the tenant's `trust_admin` with 503
+///   `auth_unavailable`, the catalogue's `Content-Type` and `Cache-Control`,
+///   the body `{"error":"auth_unavailable"}` alone and no `Retry-After` (the
+///   catalogue allows one on that code, so `wire_error` does not serve it:
+///   it is checked here member by member); without a peer the 401 still.
+///
+/// Nothing is written.
+#[tokio::test]
+async fn a49_neg_an_unserved_or_malformed_trust_source_read_shows_no_source() {
+    let fixture = fixture().await;
+    seed_read_sources(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let invalid = wire_error("invalid_request");
+    let before = ledger(&fixture.pool).await;
+    let reference_401 = get_with(&fixture.router, None, &list_uri("ten_a", ""), &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        "an operation list without a peer",
+    );
+    let unenrolled = key(UNENROLLED);
+    let peers = [
+        ("ten_a's trust_admin", key(TRUST_A)),
+        ("ten_b's trust_admin", key(TRUST_B)),
+        ("ten_a's auditor", key(AUD_A)),
+        ("an unenrolled key", unenrolled.clone()),
+    ];
+    let traces = |answer: &Answer, what: &str| {
+        for tenant in ["ten_a", "ten_b"] {
+            assert_no_read_trace_of(answer, tenant, &read_sources_of(tenant), what);
+        }
+    };
+    let without_peer = |uri: &str| {
+        let router = fixture.router.clone();
+        let uri = uri.to_owned();
+        async move { get_with(&router, None, &uri, &[]).await }
+    };
+
+    // A trailing slash: the router-wide 404.
+    let unknown_uri = "/admin/v1/no-such-route";
+    let reference_404 = fixture.get(TRUST_A, unknown_uri).await;
+    assert_wire_error(&reference_404, &not_found, unknown_uri);
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        let uri = format!("{}/", sources_read_uri(tenant, ""));
+        for (who, peer) in &peers {
+            let what = format!("{who} GET {uri}");
+            let answer = get_with(&fixture.router, Some(peer), &uri, &[]).await;
+            assert_eq!(answer, reference_404, "{what}: not the router's 404");
+            traces(&answer, &what);
+        }
+        assert_eq!(
+            without_peer(&uri).await,
+            reference_401,
+            "GET {uri} without a peer"
+        );
+    }
+
+    // A malformed list query: the one 400, from the request alone.
+    let queries = [
+        "x=1",
+        "cursor=tsrc_a1",
+        "tenant=ten_b",
+        "status=enabled",
+        "limit=1&limit=2",
+        "after=tsrc_a1&after=tsrc_b1",
+        "limit=x",
+        "limit=-1",
+        "limit=1.0",
+        "limit=4294967296",
+        "limit=",
+        "after=tsrc%00a1",
+    ];
+    let mut first_400: Option<Answer> = None;
+    for query in queries {
+        let mut probes: Vec<(&str, &str, String)> = peers
+            .iter()
+            .filter(|(who, _)| *who != "ten_a's auditor")
+            .map(|(who, peer)| (*who, peer.as_str(), sources_read_uri("ten_a", query)))
+            .collect();
+        let trust_a = &peers[0].1;
+        for tenant in ["ten_b", "ten_zzz"] {
+            probes.push((
+                "ten_a's trust_admin",
+                trust_a.as_str(),
+                sources_read_uri(tenant, query),
+            ));
+        }
+        for (who, peer, uri) in probes {
+            let what = format!("{who} GET {uri}");
+            let answer = get_with(&fixture.router, Some(peer), &uri, &[]).await;
+            assert_wire_error(&answer, &invalid, &what);
+            let first = first_400.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the one 400");
+        }
+        let uri = sources_read_uri("ten_a", query);
+        assert_eq!(
+            without_peer(&uri).await,
+            reference_401,
+            "GET {uri} without a peer"
+        );
+    }
+
+    // An empty tenant segment: the 403 of a tenant that does not exist.
+    let reference_403 = fixture.get(TRUST_A, &sources_read_uri("ten_zzz", "")).await;
+    assert_wire_error(&reference_403, &forbidden, "ten_a's trust_admin on ten_zzz");
+    let empty = [
+        sources_read_uri("", ""),
+        sources_read_uri("", "limit=1"),
+        source_read_uri("", "tsrc_a1"),
+        source_read_uri("", "tsrc_missing"),
+    ];
+    for uri in &empty {
+        assert!(uri.contains("/tenants//trust-sources"), "{uri}");
+        for (who, peer) in &peers {
+            let what = format!("{who} GET {uri}");
+            let answer = get_with(&fixture.router, Some(peer), uri, &[]).await;
+            if peer == &unenrolled {
+                assert_eq!(answer, reference_401, "{what}: not the one 401");
+            } else {
+                assert_eq!(answer, reference_403, "{what}: not the 403 of no tenant");
+            }
+            traces(&answer, &what);
+        }
+        assert_eq!(
+            without_peer(uri).await,
+            reference_401,
+            "GET {uri} without a peer"
+        );
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the unserved and malformed reads", &before, &after);
+
+    // A store that cannot be reached: 503, no Retry-After.
+    let closed = fixture.db.pool().await;
+    let unreachable = admin_router(AdminState::new(closed.clone(), Arc::new(FixedClock)));
+    closed.close().await;
+    for uri in [
+        sources_read_uri("ten_a", ""),
+        source_read_uri("ten_a", "tsrc_a1"),
+    ] {
+        let what = format!("ten_a's trust_admin GET {uri} on a closed pool");
+        let answer = get_with(&unreachable, Some(&key(TRUST_A)), &uri, &[]).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{what}: {:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE),
+            reference_403.header(header::CONTENT_TYPE),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL).as_deref(),
+            Some(fixture.cache_control.as_str()),
+            "{what}"
+        );
+        assert!(
+            !answer.headers.contains_key(header::RETRY_AFTER),
+            "{what}: Retry-After"
+        );
+        assert_eq!(
+            answer.json(),
+            json!({"error": "auth_unavailable"}),
+            "{what}"
+        );
+        let answer = get_with(&unreachable, None, &uri, &[]).await;
+        assert_eq!(
+            answer, reference_401,
+            "GET {uri} without a peer on a closed pool"
+        );
+    }
+    assert_unchanged(
+        "a read of a closed pool",
+        &after,
+        &ledger(&fixture.pool).await,
+    );
+    fixture.drop().await;
+}
+
+/// A page of trust sources trimmed by the page budget (1 MiB of the body
+/// as written) has a `next`, and walking the pages by `next` lists every
+/// source of the tenant once, by ID, and none of another's. Four sources
+/// of `ten_a` and two of `ten_b`, interleaved by ID, each with about
+/// 400 KB of `proof_bounds` (so two of them fit in the budget, three do
+/// not):
+/// walked with no `limit`, `limit=500` and `limit=3`, `ten_a`'s first page
+/// holds fewer sources than its `limit` and than the tenant holds, and its
+/// `next` is its last ID; the pages, followed by `next` until it is `null`,
+/// are each of `ten_a`'s sources exactly once in ID order, and no page shows
+/// an ID, name or host of `ten_b`'s; `ten_b`'s walk likewise. Only these
+/// stable properties are pinned: where a page is cut, and the body bytes,
+/// are the service tests' (`service/tests/admin_http_sources_read.rs`).
+/// Nothing is written.
+#[tokio::test]
+async fn a49_pos_a_trimmed_trust_sources_page_has_next_and_its_walk_misses_no_source() {
+    let fixture = fixture().await;
+    seed_read_entries(&fixture.pool).await;
+    const PAD: usize = 400_000;
+    let large = [
+        ("ten_a", "tsrc_p1"),
+        ("ten_b", "tsrc_p2"),
+        ("ten_a", "tsrc_p3"),
+        ("ten_b", "tsrc_p4"),
+        ("ten_a", "tsrc_p5"),
+        ("ten_a", "tsrc_p7"),
+    ];
+    for (tenant, id) in large {
+        seed_read_source(&fixture.pool, tenant, id, Status::Enabled, PAD).await;
+    }
+    let of = |tenant: &str| -> Vec<&str> {
+        large
+            .iter()
+            .filter(|(owner, _)| *owner == tenant)
+            .map(|(_, id)| *id)
+            .collect()
+    };
+    let before = ledger(&fixture.pool).await;
+    for (who, seed, tenant, other) in [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", "ten_b"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "ten_a"),
+    ] {
+        let ids = of(tenant);
+        let other_ids = of(other);
+        for (query, limit) in [("", 100), ("limit=500&", 500), ("limit=3&", 3)] {
+            let mut pages: Vec<Vec<String>> = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                assert!(pages.len() <= ids.len(), "{who} {query}: {pages:?}");
+                let cursor = after
+                    .as_deref()
+                    .map(|id| format!("after={id}"))
+                    .unwrap_or_default();
+                let uri = sources_read_uri(tenant, &format!("{query}{cursor}"));
+                let what = format!("{who} GET {uri}");
+                let answer = fixture.get(seed, &uri).await;
+                let (sources, next) = fixture.assert_sources(&answer, &what);
+                assert_no_read_trace_of(&answer, other, &other_ids, &what);
+                let page: Vec<String> = sources.iter().map(|s| id_of(s).to_owned()).collect();
+                assert!(!page.is_empty(), "{what}: an empty page before the end");
+                match next.as_str() {
+                    Some(next) => {
+                        assert_eq!(Some(next), page.last().map(String::as_str), "{what}: next");
+                        after = Some(next.to_owned());
+                        pages.push(page);
+                    }
+                    None => {
+                        assert!(next.is_null(), "{what}: next {next}");
+                        pages.push(page);
+                        break;
+                    }
+                }
+            }
+            let walked: Vec<String> = pages.concat();
+            assert_eq!(walked, ids, "{who} {query}: the walk {pages:?}");
+            if tenant == "ten_a" {
+                // Trimmed: fewer than its limit and than the tenant holds,
+                // with a next.
+                assert!(pages.len() > 1, "{who} {query}: {pages:?}");
+                assert!(
+                    pages[0].len() < limit.min(ids.len()),
+                    "{who} {query}: {pages:?}"
+                );
+            }
+        }
+    }
+    assert_unchanged("the walks", &before, &ledger(&fixture.pool).await);
     fixture.drop().await;
 }

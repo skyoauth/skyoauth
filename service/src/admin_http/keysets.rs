@@ -22,11 +22,10 @@
 //! (401 for a credential that authenticates no one, 403 for a usable one
 //! without it, both before any row is read), then the keyset in that
 //! tenant (404), then the page, so all three see one snapshot. The page is
-//! read without the key sets and holds at most `limit` versions within
-//! [`VERSIONS_PAGE_BUDGET`]: 1 MiB, counting each version's `provenance` as
-//! PostgreSQL prints the `jsonb` text plus 512 bytes per version; a page
-//! body is at most 1 MiB except a single version larger than that, which is
-//! listed alone. Its `next` is set exactly when a version follows.
+//! read without the key sets and holds at most `limit` versions and its
+//! body, as written, at most [`VERSIONS_PAGE_BUDGET`] bytes (1 MiB) but for
+//! a single larger version, which is listed alone. Its `next` is set
+//! exactly when a version follows.
 
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -45,6 +44,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::objects::KeysetVersionObject;
 use super::operations::{ListQuery, OperationBody, end_read, list_query, read_as, store};
+use super::page_body::{trim, unwritable};
 use super::write::{
     AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
     required, run_write,
@@ -431,17 +431,40 @@ pub(super) struct VersionsPage {
     next: Option<String>,
 }
 
-/// The page budget of the versions read: 1 MiB, counting each version's
-/// `provenance` as PostgreSQL prints the `jsonb` text plus 512 bytes per
-/// version (for the element's other members and the page's own; see
-/// [`list_trust_keyset_version_summaries`]). A page stops before the
-/// version that would take it over, but always lists its first version, so
-/// a page body is at most 1 MiB except a single version larger than that,
-/// which is listed alone (one version's `provenance` is at most the
-/// create's 128 KiB body bound, unless written outside the service). With
-/// the limit of 500 versions, a page could otherwise load and answer tens
-/// of MiB (S4 write router, open item (c)).
-pub(super) const VERSIONS_PAGE_BUDGET: i64 = 1_048_576;
+/// The page budget of the versions read: 1 MiB, the most bytes a page body
+/// holds, measured as [`trimmed`] writes it, but for a single version
+/// larger than that, which is listed alone (one version's `provenance` is
+/// at most the create's 128 KiB body bound, unless written outside the
+/// service). The same number bounds what
+/// [`list_trust_keyset_version_summaries`] fetches, by each version's
+/// `provenance` as PostgreSQL prints the `jsonb` text, an estimate only.
+/// With the limit of 500 versions, a page could otherwise load and answer
+/// tens of MiB (S4 write router, open item (c)).
+pub(super) const VERSIONS_PAGE_BUDGET: usize = 1_048_576;
+
+/// The bytes of a page body besides its versions, the commas between them
+/// and its `next`: `{"versions":[` (13), `],"next":` (9) and `}` (1).
+const PAGE_ENVELOPE: usize = 23;
+
+/// The page of `versions`, the fetched versions by ID, where `more` says
+/// whether a version follows the last of them: the leading versions whose
+/// page body, `{"versions":[<e1>,...],"next":<n>}` with each element and
+/// `<n>` measured as written, is at most `budget` bytes, but always the
+/// first, and `next` the last listed ID exactly when a version follows it
+/// ([`trim`]).
+fn trimmed(
+    versions: Vec<KeysetVersionObject>,
+    more: bool,
+    budget: usize,
+) -> Result<VersionsPage, serde_json::Error> {
+    let (versions, next) = trim(
+        versions,
+        more,
+        (budget, PAGE_ENVELOPE),
+        KeysetVersionObject::id,
+    )?;
+    Ok(VersionsPage { versions, next })
+}
 
 /// The transaction of the versions read (see the module docs), and of the
 /// trust sources reads (`sources`), once the caller holds an enabled
@@ -467,10 +490,12 @@ pub(super) async fn trust_admin_read(
 /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: one page of
 /// the keyset's versions by ID byte-wise, enabled and disabled alike, each
 /// as a write answers it; a keyset the path's tenant does not hold is 404.
-/// The page is read without the key sets and bounded by
-/// [`VERSIONS_PAGE_BUDGET`] as well as `limit`
-/// ([`list_trust_keyset_version_summaries`]); `next` is set exactly when a
-/// version follows the page's last.
+/// The page is read without the key sets and bounded by `limit` and by
+/// [`VERSIONS_PAGE_BUDGET`]: [`list_trust_keyset_version_summaries`]
+/// fetches the versions whose `provenance`, by PostgreSQL's estimate, fits
+/// in it, then [`trimmed`] leaves out the trailing ones the page body as
+/// written does not fit; `next` is set exactly when a version follows the
+/// page's last.
 pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
@@ -485,26 +510,25 @@ pub(super) async fn list(
     get_trust_keyset(&mut *transaction, &tenant_id, &keyset_id)
         .await
         .map_err(store)?;
+    let fetch_budget = i64::try_from(VERSIONS_PAGE_BUDGET).unwrap_or(i64::MAX);
     let summaries = list_trust_keyset_version_summaries(
         &mut transaction,
         &tenant_id,
         &keyset_id,
         page,
-        VERSIONS_PAGE_BUDGET,
+        fetch_budget,
     )
     .await
     .map_err(store)?;
     end_read(transaction).await?;
-    // Not the lists' `next`: a full page with nothing behind it ends here.
-    let next = (summaries.more)
-        .then(|| summaries.versions.last().map(|last| last.id.clone()))
-        .flatten();
     let versions = (summaries.versions)
         .into_iter()
         .map(KeysetVersionObject::try_from)
         .collect::<Result<_, _>>()
         .map_err(store)?;
-    Ok(Json(VersionsPage { versions, next }))
+    // Not the lists' `next`: a full page with nothing behind it ends here.
+    let page = trimmed(versions, summaries.more, VERSIONS_PAGE_BUDGET).map_err(unwritable)?;
+    Ok(Json(page))
 }
 
 #[cfg(test)]
@@ -519,6 +543,7 @@ mod tests {
     use super::*;
     use crate::admin_http::AdminPeer;
     use crate::admin_http::write::WRITE_BODY_LIMIT;
+    use crate::persistence::registry::TrustKeysetVersionSummary;
 
     /// `body` as the request layer reads a write body with the bound
     /// `LIMIT` (with a peer).
@@ -814,6 +839,79 @@ mod tests {
         }
         assert_eq!(EARLIEST_MICROSECONDS, -210_866_803_200_000_000);
         assert_eq!(LATEST_MICROSECONDS, i64::MAX - 1);
+    }
+
+    /// The object of a disabled version `n` whose ID has a character JSON
+    /// escapes and grows with `n`, and whose `provenance` holds a pad of
+    /// `pad` bytes and a number beyond `u64`, which is written with an
+    /// exponent.
+    fn page_version(n: usize, pad: usize) -> KeysetVersionObject {
+        let provenance = serde_json::json!({"pad": "x".repeat(pad), "big": 1.8446744073709552e19});
+        KeysetVersionObject::try_from(TrustKeysetVersionSummary {
+            id: format!("tkv_\\{}{n}", "a".repeat(n)),
+            tenant_id: "ten_a".into(),
+            keyset_id: "ks_1".into(),
+            fingerprint: "fp".into(),
+            effective_at: from_microseconds(1_790_000_000_123_456).unwrap(),
+            expires_at: None,
+            status: Status::Disabled,
+            provenance: provenance.as_object().unwrap().clone(),
+            revision: 1,
+        })
+        .unwrap()
+    }
+
+    /// A page holds the most leading versions whose body, as the page is
+    /// written (the envelope, each element, the commas and `next`), is at
+    /// most the budget, and at least the first: for every budget at, one
+    /// byte below and one byte above each prefix's written body, the page
+    /// is that prefix, written exactly as measured, and its `next` is its
+    /// last ID exactly when a version follows it (one left out, or `more`).
+    #[test]
+    fn a_page_holds_the_versions_its_written_body_fits() {
+        let pads = [100, 0, 300, 50, 7];
+        let count = pads.len();
+        let versions = || -> Vec<KeysetVersionObject> {
+            (pads.iter().enumerate())
+                .map(|(n, pad)| page_version(n, *pad))
+                .collect()
+        };
+        let ids: Vec<String> = versions().iter().map(|v| v.id().to_owned()).collect();
+        for more in [false, true] {
+            let written = |taken: usize| {
+                let next = (more || taken < count).then(|| ids[taken - 1].clone());
+                let versions = versions().into_iter().take(taken).collect();
+                serde_json::to_vec(&VersionsPage { versions, next })
+                    .unwrap()
+                    .len()
+            };
+            let lens: Vec<usize> = (1..=count).map(written).collect();
+            let budgets = lens.iter().flat_map(|len| [len - 1, *len, len + 1]);
+            for budget in budgets.chain([0, PAGE_ENVELOPE, usize::MAX]) {
+                let expected = (1..=count)
+                    .filter(|taken| lens[taken - 1] <= budget)
+                    .max()
+                    .unwrap_or(1);
+                let page = trimmed(versions(), more, budget).unwrap();
+                let body = serde_json::to_vec(&page).unwrap().len();
+                assert_eq!(page.versions.len(), expected, "{more} {budget}");
+                assert_eq!(body, lens[expected - 1], "{more} {budget}");
+                assert!(expected == 1 || body <= budget, "{more} {budget}");
+                let next = (more || expected < count).then(|| ids[expected - 1].clone());
+                assert_eq!(page.next, next, "{more} {budget}");
+            }
+        }
+        // No version: the envelope and `null`.
+        let page = trimmed(Vec::new(), false, 0).unwrap();
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"versions":[],"next":null}"#
+        );
+        assert_eq!(PAGE_ENVELOPE, r#"{"versions":[],"next":}"#.len());
+        assert_eq!(VERSIONS_PAGE_BUDGET, 1_048_576);
+        // The number beyond `u64` is written with an exponent.
+        let one = serde_json::to_string(&page_version(0, 0)).unwrap();
+        assert!(one.contains(r#""big":1.8446744073709552e+19"#), "{one}");
     }
 
     #[test]
