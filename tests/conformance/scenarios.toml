@@ -1307,6 +1307,17 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_pending_toggle_survives_a_mirror_resync",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_the_startup_mirror_sets_single_actor_mode_and_one_admin_toggles_at_once",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_a_mirror_write_never_bumps_the_revision_or_takes_a_security_admin_s_place",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_distinct_security_admin_approval_applies_each_operator_write_once",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_self_approval_of_an_operator_write_is_refused_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_a_cancelled_or_rejected_operator_write_is_never_applied",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_a_replayed_operator_approval_is_consumed_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_operator_write_approved_at_or_after_its_expiry_is_never_applied",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_operator_write_is_found_only_on_the_instance_path",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_operator_write_approver_without_instance_security_admin_is_refused",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_operator_plan_rewritten_after_the_request_is_plan_integrity",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_enable_whose_binding_changed_after_the_request_is_plan_integrity",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_approval_whose_planned_row_ids_are_taken_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_enrollment_whose_credential_id_is_taken_rolls_back_its_identity",
 ]
 
 [[scenario.stage]]

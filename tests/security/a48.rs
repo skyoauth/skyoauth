@@ -71,8 +71,11 @@
 //! bootstrap event, those tests do not need.
 //!
 //! The SQL of the module is read-only, documented where it is:
-//! [`events`], [`startup_events`] and [`operation_ids`], since the
-//! registry lists neither audit events nor operations.
+//! [`events`], [`startup_events`], [`operation_ids`] and
+//! [`operator_rows`], since the registry lists neither audit events,
+//! operations nor operator rows, except for two operator-kind tests that
+//! write a row past `0005`'s immutability triggers as the database owner
+//! ([`rewrite_plan`], [`rewrite_binding`]; see "The operator kinds").
 //!
 //! - **Positive, a distinct approver.** With `single_actor_mode` off (as
 //!   bootstrap leaves it), a `security_admin`'s request to turn
@@ -209,6 +212,74 @@
 //!   without the flag is not refused, and with the flag a toggle off goes
 //!   pending, or applies at once under `single_actor_mode`, as before.
 //!
+//! # The operator kinds
+//!
+//! With `widening_second_approver` on, the four gated operator writes of
+//! `skyoauth_service::admin` (`enroll_operator`, `add_operator_credential`,
+//! `create_role_binding`, `enable_role_binding`; S5c) are pending instance
+//! operations of the kinds `operator_enroll`, `operator_credential_add`,
+//! `operator_role_binding_create` and `operator_role_binding_enable`, which
+//! another instance `security_admin` approves through the same
+//! [`prepare_approval`] and [`approve_operation`]. The fixture
+//! ([`operator_fixture`]) turns the gate on through the toggle and adds the
+//! writes' target `adm_target`, a tenant `auditor` of `ten_a` with two
+//! disabled bindings, and `adm_both`, `trust_admin` of `ten_a` and instance
+//! `security_admin`. Each test loops over one write of each kind
+//! ([`OPERATOR_WRITES`]), with IDs from [`SequentialIds`]:
+//!
+//! - **Positive, a distinct approver.** The request writes the operation
+//!   and its `administrative_operation.create` event only; the approval by
+//!   another instance `security_admin` writes exactly the rows whose IDs
+//!   the plan holds (the enrollment's identity and credential, the
+//!   rotation's credential, the new binding, the re-enabled binding), with
+//!   the events request, approve, then the requester's domain event(s) in
+//!   chain order, and consumes the operation as `applied` with an `approve`
+//!   operation of the approver
+//!   (`a48_pos_a_distinct_security_admin_approval_applies_each_operator_write_once`).
+//! - **Negative, self-approval.** The requester, by either credential, is
+//!   `SelfApproval` at the preparation, the approval and a reject; nothing
+//!   is written and the operations stay pending, until another
+//!   `security_admin` applies them
+//!   (`a48_neg_self_approval_of_an_operator_write_is_refused_and_writes_nothing`).
+//! - **Negative, cancel and reject.** A cancelled or rejected operator
+//!   operation is `NotApprovable(Revoked)` at an approval prepared before
+//!   the revocation and at a fresh preparation, and no operator row ever
+//!   changes (`a48_neg_a_cancelled_or_rejected_operator_write_is_never_applied`).
+//! - **Negative, replay and expiry.** After its approval, the same
+//!   approval again, another approver's earlier preparation, a fresh
+//!   preparation, a reject and a cancel are `NotApprovable(Consumed)` and
+//!   write nothing
+//!   (`a48_neg_a_replayed_operator_approval_is_consumed_and_writes_nothing`);
+//!   at and after the expiry a preparation and an approval are
+//!   `NotApprovable(Expired)`, nothing is written and the operation stays
+//!   pending (`a48_neg_an_operator_write_approved_at_or_after_its_expiry_is_never_applied`).
+//! - **Negative, the path.** An operator kind is an instance operation: on
+//!   a tenant's path (its requester's tenant, another, or one that does not
+//!   exist) its preparation, approval, reject and its requester's cancel
+//!   are `NotFound`, as for an unknown operation, writing nothing
+//!   (`a48_neg_an_operator_write_is_found_only_on_the_instance_path`). The
+//!   API takes no instance ID, so no other instance's path can be named.
+//! - **Negative, the approver's role.** A tenant `trust_admin` (also on its
+//!   tenant's path), an instance `auditor`, a tenant `auditor` and an
+//!   unknown key are `Unauthorized` at the preparation, the approval and a
+//!   reject, writing nothing
+//!   (`a48_neg_an_operator_write_approver_without_instance_security_admin_is_refused`).
+//! - **Negative, plan integrity.** A plan rewritten after the request
+//!   (another operator, another credential's owner, a wider role, another
+//!   binding) is `PlanIntegrity` at an approval prepared before or after
+//!   the rewrite
+//!   (`a48_neg_an_operator_plan_rewritten_after_the_request_is_plan_integrity`),
+//!   and so is an enable whose binding's role, tenant or operator changed
+//!   after the request
+//!   (`a48_neg_an_enable_whose_binding_changed_after_the_request_is_plan_integrity`);
+//!   nothing is written and the operation stays pending. Both write their
+//!   row as the database owner past `0005`'s triggers ([`rewrite_plan`],
+//!   [`rewrite_binding`]), the only way to such a row. A row the plan
+//!   creates whose ID was taken since the request is no plan integrity
+//!   error but the write's own `AlreadyExists` on the table's primary key,
+//!   again writing nothing and leaving the operation pending
+//!   (`a48_neg_an_approval_whose_planned_row_ids_are_taken_writes_nothing`).
+//!
 //! # Spec and flow picks
 //!
 //! The spec's rules these tests pin through the library: turning
@@ -327,13 +398,25 @@
 //! of `service/tests/policy_mirror.rs` (S8): the new tests here repeat
 //! three of their cases (a pending toggle across a re-sync, the mode a
 //! toggle runs in after a restart, an operator toggle that still bumps)
-//! on A48's fixture and operators, through the toggle's full flow.
+//! on A48's fixture and operators, through the toggle's full flow. The
+//! operator kinds' own tests are the service tests of
+//! `service/tests/operator_approval.rs` (S5c): the plans and digests, the
+//! lock order, the D14 refusals, the runtime role and the narrowing
+//! writes, which the tests here do not repeat. Their approver, cancel,
+//! reject, consumed and plan-integrity cases overlap the operator-kind
+//! tests here, which repeat them on A48's fixture over all four kinds, with
+//! the whole ledger compared (the policy row, the operations, the events
+//! and every operator row), and add the replay by a second approver, the
+//! expiry, the tenant paths and the taken IDs.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
+    admin::{self, AdminRequest, AdminWriteError, OperatorKey, RoleBindingCreate},
+    identity::canonical_public_identity,
     ids::{IdGenerator, IdKind, test_support::SequentialIds},
     jwk::DEFAULT_ALLOWED_ALGORITHMS,
     operation::{
@@ -2234,6 +2317,1112 @@ async fn a48_neg_a_mirror_write_never_bumps_the_revision_or_takes_a_security_adm
             ),
         ]
     );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+// The operator kinds (S5c): `operator_enroll`, `operator_credential_add`,
+// `operator_role_binding_create` and `operator_role_binding_enable`, the
+// pending forms of the four gated writes of `skyoauth_service::admin`.
+
+/// The key of `adm_target`, the target of the operator writes: the
+/// `auditor` of `ten_a` (`rb_target`), so a tenant-scoped operator too.
+const TARGET: &str = "spki-sha256:target";
+
+/// The trust anchor reference of the credentials the operator writes
+/// register.
+const ANCHOR: &str = "deployment/enrolled-anchor";
+
+/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of the seed `n`: an
+/// enrollment and a rotation take a real key, from which the registry
+/// derives the credential's `public_identity`.
+fn spki(n: u8) -> Vec<u8> {
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(&SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes());
+    der
+}
+
+fn operator_key(n: u8) -> OperatorKey {
+    OperatorKey {
+        public_key_der: spki(n),
+        trust_anchor_ref: ANCHOR.into(),
+    }
+}
+
+/// The `public_identity` the registry derives from [`spki`]`(n)`.
+fn identity_of(n: u8) -> String {
+    canonical_public_identity(&spki(n)).unwrap()
+}
+
+/// A gated operator write and its input.
+#[derive(Debug, Clone, Copy)]
+enum OperatorWrite {
+    /// The enrollment of [`operator_key`]`(n)`.
+    Enroll(u8),
+    /// A rotation: [`operator_key`]`(n)` for `adm_target`.
+    AddCredential(u8),
+    /// A binding of `adm_target`.
+    CreateBinding(AdminRole, Option<&'static str>),
+    /// The re-enable of the binding, at its current revision.
+    EnableBinding(&'static str),
+}
+
+impl OperatorWrite {
+    fn kind(self) -> OperationKind {
+        match self {
+            Self::Enroll(_) => OperationKind::OperatorEnroll,
+            Self::AddCredential(_) => OperationKind::OperatorCredentialAdd,
+            Self::CreateBinding(..) => OperationKind::OperatorRoleBindingCreate,
+            Self::EnableBinding(_) => OperationKind::OperatorRoleBindingEnable,
+        }
+    }
+}
+
+/// One write of each operator kind: none conflicts with another, so all
+/// four apply in any order.
+const OPERATOR_WRITES: [OperatorWrite; 4] = [
+    OperatorWrite::Enroll(1),
+    OperatorWrite::AddCredential(2),
+    OperatorWrite::CreateBinding(AdminRole::TrustAdmin, Some("ten_a")),
+    OperatorWrite::EnableBinding("rb_target_off"),
+];
+
+/// [`fixture`] ([`Policy::Bootstrapped`]) with `widening_second_approver`
+/// turned on through the toggle (`op_gate`, requested by `adm_req` at
+/// `at(0)`, approved by `adm_sec2` at `at(2)`), so every operator write is
+/// pending, and with the tenant `ten_b`; the target `adm_target`
+/// ([`TARGET`]: the enabled `auditor` binding of `ten_a` `rb_target`, the
+/// disabled instance `auditor` binding `rb_target_off` and the disabled
+/// `client_admin` binding of `ten_a` `rb_target_ten`, each at revision 1);
+/// and `adm_both` ([`BOTH`]), `trust_admin` of `ten_a` and instance
+/// `security_admin`.
+async fn operator_fixture() -> (TestDb, PgPool) {
+    let (db, pool) = fixture(Policy::Bootstrapped).await;
+    let gate = pending(&pool, REQ, "op_gate", 1, true, at(0)).await;
+    let prepared = prepare(&pool, SEC_2, "op_gate", at(1)).await.unwrap();
+    approve(&pool, SEC_2, &prepared, &gate, at(2))
+        .await
+        .unwrap();
+    assert_eq!(flag(&policy(&pool).await), (2, true));
+    registry::test_support::create_tenant(
+        &pool,
+        &NewTenant {
+            id: "ten_b".into(),
+            name: "Tenant B".into(),
+            secret_namespace: "ns_b".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let auditor = AdminRole::Auditor;
+    operator(
+        &pool,
+        "adm_target",
+        TARGET,
+        &[("rb_target", auditor, Some("ten_a"))],
+    )
+    .await;
+    for (id, role, tenant_id) in [
+        ("rb_target_off", auditor, None),
+        ("rb_target_ten", AdminRole::ClientAdmin, Some("ten_a")),
+    ] {
+        registry::test_support::create_admin_role_binding(
+            &pool,
+            &NewAdminRoleBinding {
+                id: id.into(),
+                admin_id: "adm_target".into(),
+                role,
+                tenant_id: tenant_id.map(Into::into),
+                status: Status::Disabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    operator(
+        &pool,
+        "adm_both",
+        BOTH,
+        &[
+            ("rb_both_trust", AdminRole::TrustAdmin, Some("ten_a")),
+            ("rb_both_sec", AdminRole::SecurityAdmin, None),
+        ],
+    )
+    .await;
+    (db, pool)
+}
+
+async fn binding_revision(pool: &PgPool, id: &str) -> i64 {
+    registry::get_admin_role_binding(pool, id)
+        .await
+        .unwrap()
+        .revision
+}
+
+/// `write` by `key` with `acknowledge_widening`, at `now`, in a transaction
+/// committed either way; what an applied write returned is left out.
+async fn request_operator_write(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    key: &str,
+    write: OperatorWrite,
+    now: SystemTime,
+) -> Result<Gated<()>, AdminWriteError> {
+    fn without_row<T>(gated: Gated<T>) -> Gated<()> {
+        match gated {
+            Gated::Applied(_) => Gated::Applied(()),
+            Gated::Pending(pending) => Gated::Pending(pending),
+        }
+    }
+    let expected_revision = match write {
+        OperatorWrite::EnableBinding(id) => binding_revision(pool, id).await,
+        _ => 0,
+    };
+    let request = AdminRequest {
+        public_identity: key,
+        ids,
+        now,
+    };
+    let mut transaction = pool.begin().await.unwrap();
+    let tx = &mut transaction;
+    let result = match write {
+        OperatorWrite::Enroll(n) => admin::enroll_operator(tx, &request, &operator_key(n), true)
+            .await
+            .map(without_row),
+        OperatorWrite::AddCredential(n) => {
+            admin::add_operator_credential(tx, &request, "adm_target", &operator_key(n), true)
+                .await
+                .map(without_row)
+        }
+        OperatorWrite::CreateBinding(role, tenant_id) => {
+            let new = RoleBindingCreate {
+                admin_id: "adm_target".into(),
+                role,
+                tenant_id: tenant_id.map(Into::into),
+            };
+            admin::create_role_binding(tx, &request, &new, true)
+                .await
+                .map(without_row)
+        }
+        OperatorWrite::EnableBinding(id) => {
+            admin::enable_role_binding(tx, &request, id, expected_revision, true)
+                .await
+                .map(without_row)
+        }
+    };
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// [`request_operator_write`] by `key` at `at(5)`, which must go pending.
+async fn operator_pending(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    key: &str,
+    write: OperatorWrite,
+) -> PendingOperation {
+    match request_operator_write(pool, ids, key, write, at(5)).await {
+        Ok(Gated::Pending(pending)) => {
+            assert_eq!(pending.kind, write.kind(), "{write:?}");
+            pending
+        }
+        other => panic!("{write:?}: not pending: {other:?}"),
+    }
+}
+
+/// Each of [`OPERATOR_WRITES`] pending by `key` ([`operator_pending`]) and
+/// prepared on the instance path by [`SEC`] at `at(6)`.
+async fn prepared_operator_writes(
+    pool: &PgPool,
+    ids: &dyn IdGenerator,
+    key: &str,
+) -> Vec<(OperatorWrite, PendingOperation, PreparedApproval)> {
+    let mut operations = Vec::new();
+    for write in OPERATOR_WRITES {
+        let pending = operator_pending(pool, ids, key, write).await;
+        let prepared = prepare(pool, SEC, &pending.id, at(6)).await.unwrap();
+        assert_eq!(prepared.kind(), write.kind());
+        operations.push((write, pending, prepared));
+    }
+    operations
+}
+
+/// The IDs [`approve_on`] writes for `op`: the approve operation, its
+/// event and the write's event.
+fn approval_ids(op: &str) -> (String, String, String) {
+    (
+        format!("appr_{op}"),
+        format!("evt_appr_{op}"),
+        format!("evt_write_{op}"),
+    )
+}
+
+/// An operator row: its table, ID and the row as JSON text.
+type OperatorRow = (String, String, String);
+
+/// Every operator identity, credential and role binding, ordered by table
+/// and ID. Read-only SQL: the registry lists none of them.
+async fn operator_rows(pool: &PgPool) -> Vec<OperatorRow> {
+    sqlx::query_as(
+        "SELECT r.tbl, r.id, r.row FROM ( \
+         SELECT 'admin_identity'::text AS tbl, id, to_jsonb(t)::text AS row \
+         FROM admin_identity AS t \
+         UNION ALL SELECT 'admin_credential', id, to_jsonb(t)::text FROM admin_credential AS t \
+         UNION ALL SELECT 'admin_role_binding', id, to_jsonb(t)::text \
+         FROM admin_role_binding AS t) AS r \
+         ORDER BY r.tbl COLLATE \"C\", r.id COLLATE \"C\"",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The table and ID of each row of `after` that `before` does not hold as
+/// it is: the rows written in between.
+fn rows_written(before: &[OperatorRow], after: &[OperatorRow]) -> Vec<(String, String)> {
+    after
+        .iter()
+        .filter(|row| !before.contains(row))
+        .map(|(table, id, _)| (table.clone(), id.clone()))
+        .collect()
+}
+
+/// The table and ID of each row of `before` that `after` no longer holds
+/// under that ID: the rows removed in between (a changed row keeps its ID).
+fn rows_gone(before: &[OperatorRow], after: &[OperatorRow]) -> Vec<(String, String)> {
+    before
+        .iter()
+        .filter(|(table, id, _)| !after.iter().any(|(t, i, _)| t == table && i == id))
+        .map(|(table, id, _)| (table.clone(), id.clone()))
+        .collect()
+}
+
+/// Every operation row as JSON text, ordered by ID: its revision, state and
+/// outcome too, which [`operation_ids`] does not carry. Read-only SQL.
+async fn operation_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(t)::text FROM administrative_operation AS t \
+         ORDER BY t.id COLLATE \"C\"",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// What a refused operator approval, cancel or reject must leave unchanged:
+/// [`written`], the operator rows and the operations as whole rows.
+type Ledger = (
+    (InstanceSecurityPolicy, Vec<String>, Vec<Event>),
+    Vec<OperatorRow>,
+    Vec<String>,
+);
+
+async fn ledger(pool: &PgPool) -> Ledger {
+    (
+        written(pool).await,
+        operator_rows(pool).await,
+        operation_rows(pool).await,
+    )
+}
+
+/// The `administrative_operation.create` event of `pending`, requested by
+/// `actor` at `at(5)`, with the ID its row records.
+async fn operator_created(pool: &PgPool, pending: &PendingOperation, actor: &str) -> Event {
+    let row = operation(pool, &pending.id).await;
+    event(
+        &row.audit_id,
+        actor,
+        "administrative_operation.create",
+        &pending.id,
+        None,
+        Some(1),
+        "success",
+        5,
+    )
+}
+
+#[tokio::test]
+async fn a48_pos_a_distinct_security_admin_approval_applies_each_operator_write_once() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let off_revision = binding_revision(&pool, "rb_target_off").await;
+    assert_eq!(off_revision, 1);
+    for write in OPERATOR_WRITES {
+        let rows = operator_rows(&pool).await;
+        let chain = events(&pool).await;
+
+        // The request is a pending instance operation of the requester and
+        // writes no operator row.
+        let pending = operator_pending(&pool, &ids, REQ, write).await;
+        let op = pending.id.clone();
+        assert_eq!(pending.expires_at, at(5 + DAY));
+        let request_row = operation(&pool, &op).await;
+        assert_eq!(
+            (
+                request_row.tenant_id.as_deref(),
+                request_row.actor_id.as_str(),
+                request_row.kind.as_str(),
+            ),
+            (None, "adm_req", write.kind().as_str()),
+            "{write:?}"
+        );
+        assert_eq!(state(&pool, &op).await, open());
+        assert_eq!(operator_rows(&pool).await, rows, "{write:?}");
+        let created = operator_created(&pool, &pending, "adm_req").await;
+        assert_eq!(
+            &events(&pool).await[chain.len()..],
+            std::slice::from_ref(&created)
+        );
+        let plan = request_row.immutable_plan;
+        let member = |name: &str| plan[name].as_str().unwrap().to_owned();
+
+        // Another instance security_admin's approval applies it.
+        let prepared = prepare(&pool, SEC, &op, at(6)).await.unwrap();
+        let applied = approve(&pool, SEC, &prepared, &pending, at(10))
+            .await
+            .unwrap();
+        let (approve_id, approve_event_id, write_event_id) = approval_ids(&op);
+        let (mut planned, domain_events) = match (write, applied) {
+            (
+                OperatorWrite::Enroll(n),
+                Applied::OperatorEnrolled {
+                    identity,
+                    credential,
+                },
+            ) => {
+                let (admin_id, credential_id) = (member("admin_id"), member("credential_id"));
+                assert_eq!(
+                    (identity.id.as_str(), identity.status, identity.created_at),
+                    (admin_id.as_str(), Status::Enabled, at(5))
+                );
+                assert_eq!(
+                    (
+                        credential.id.as_str(),
+                        credential.admin_id.as_str(),
+                        credential.public_identity.clone(),
+                        credential.trust_anchor_ref.as_str(),
+                        credential.status,
+                        credential.revoked_at,
+                    ),
+                    (
+                        credential_id.as_str(),
+                        admin_id.as_str(),
+                        identity_of(n),
+                        ANCHOR,
+                        Status::Enabled,
+                        None
+                    )
+                );
+                assert_eq!(
+                    registry::get_admin_identity(&pool, &admin_id)
+                        .await
+                        .unwrap(),
+                    identity
+                );
+                assert_eq!(
+                    registry::get_admin_credential(&pool, &credential_id)
+                        .await
+                        .unwrap(),
+                    credential
+                );
+                let events = vec![
+                    event(
+                        &write_event_id,
+                        "adm_req",
+                        "admin_identity.create",
+                        &admin_id,
+                        None,
+                        None,
+                        "success",
+                        10,
+                    ),
+                    event(
+                        &member("credential_event_id"),
+                        "adm_req",
+                        "admin_credential.create",
+                        &credential_id,
+                        None,
+                        None,
+                        "success",
+                        10,
+                    ),
+                ];
+                (
+                    vec![
+                        ("admin_identity".to_owned(), admin_id),
+                        ("admin_credential".to_owned(), credential_id),
+                    ],
+                    events,
+                )
+            }
+            (OperatorWrite::AddCredential(n), Applied::OperatorCredential(credential)) => {
+                let credential_id = member("credential_id");
+                assert_eq!(
+                    (
+                        credential.id.as_str(),
+                        credential.admin_id.as_str(),
+                        credential.public_identity.clone(),
+                        credential.trust_anchor_ref.as_str(),
+                        credential.status,
+                        credential.revoked_at,
+                    ),
+                    (
+                        credential_id.as_str(),
+                        "adm_target",
+                        identity_of(n),
+                        ANCHOR,
+                        Status::Enabled,
+                        None
+                    )
+                );
+                assert_eq!(
+                    registry::get_admin_credential(&pool, &credential_id)
+                        .await
+                        .unwrap(),
+                    credential
+                );
+                let events = vec![event(
+                    &write_event_id,
+                    "adm_req",
+                    "admin_credential.create",
+                    &credential_id,
+                    None,
+                    None,
+                    "success",
+                    10,
+                )];
+                (vec![("admin_credential".to_owned(), credential_id)], events)
+            }
+            (OperatorWrite::CreateBinding(role, tenant_id), Applied::OperatorRoleBinding(row)) => {
+                let binding_id = member("binding_id");
+                assert_eq!(
+                    (
+                        row.id.as_str(),
+                        row.admin_id.as_str(),
+                        row.role.as_str(),
+                        row.tenant_id.as_deref(),
+                        row.status,
+                        row.revision,
+                    ),
+                    (
+                        binding_id.as_str(),
+                        "adm_target",
+                        role.as_str(),
+                        tenant_id,
+                        Status::Enabled,
+                        1
+                    )
+                );
+                assert_eq!(
+                    registry::get_admin_role_binding(&pool, &binding_id)
+                        .await
+                        .unwrap(),
+                    row
+                );
+                let events = vec![event(
+                    &write_event_id,
+                    "adm_req",
+                    "admin_role_binding.create",
+                    &binding_id,
+                    None,
+                    Some(1),
+                    "success",
+                    10,
+                )];
+                (vec![("admin_role_binding".to_owned(), binding_id)], events)
+            }
+            (OperatorWrite::EnableBinding(id), Applied::OperatorRoleBinding(row)) => {
+                assert_eq!(member("binding_id"), id);
+                assert_eq!(
+                    (row.id.as_str(), row.status, row.revision),
+                    (id, Status::Enabled, off_revision + 1)
+                );
+                assert_eq!(
+                    registry::get_admin_role_binding(&pool, id).await.unwrap(),
+                    row
+                );
+                let events = vec![event(
+                    &write_event_id,
+                    "adm_req",
+                    "admin_role_binding.enable",
+                    id,
+                    Some(off_revision),
+                    Some(off_revision + 1),
+                    "success",
+                    10,
+                )];
+                (
+                    vec![("admin_role_binding".to_owned(), id.to_owned())],
+                    events,
+                )
+            }
+            (write, other) => panic!("{write:?} applied {other:?}"),
+        };
+
+        // Exactly the plan's rows, nothing else, and no row removed.
+        planned.sort();
+        let after_rows = operator_rows(&pool).await;
+        assert_eq!(rows_written(&rows, &after_rows), planned, "{write:?}");
+        assert_eq!(
+            rows_gone(&rows, &after_rows),
+            Vec::<(String, String)>::new(),
+            "{write:?} removed a row"
+        );
+        // The request's event, the approver's, then the requester's write.
+        let mut expected = vec![
+            created,
+            event(
+                &approve_event_id,
+                "adm_sec",
+                "administrative_operation.approve",
+                &op,
+                Some(1),
+                Some(2),
+                "success",
+                10,
+            ),
+        ];
+        expected.extend(domain_events);
+        assert_eq!(events(&pool).await[chain.len()..], expected, "{write:?}");
+        // Consumed, by an approve operation of the approver that names it.
+        assert_eq!(
+            state(&pool, &op).await,
+            ("applied".into(), Some(at(10)), None, None)
+        );
+        let approval = operation(&pool, &approve_id).await;
+        assert_eq!(
+            (
+                approval.kind.as_str(),
+                approval.actor_id.as_str(),
+                approval.approves_operation_id.as_deref(),
+                approval.tenant_id.as_deref(),
+                approval.outcome.as_str(),
+            ),
+            ("approve", "adm_sec", Some(op.as_str()), None, "success")
+        );
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_self_approval_of_an_operator_write_is_refused_and_writes_nothing() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operations = prepared_operator_writes(&pool, &ids, REQ).await;
+    let unchanged = ledger(&pool).await;
+    for (write, pending, prepared) in &operations {
+        // The requester, by the credential it requested with or by its
+        // other one: at the preparation, at the approval with another
+        // approver's preparation, and at a reject.
+        for key in [REQ, REQ_B] {
+            refused(
+                prepare(&pool, key, &pending.id, at(7)).await,
+                "SelfApproval",
+            );
+            refused(
+                approve(&pool, key, prepared, pending, at(8)).await,
+                "SelfApproval",
+            );
+            refused(reject(&pool, key, &pending.id, at(9)).await, "SelfApproval");
+        }
+        assert_eq!(state(&pool, &pending.id).await, open(), "{write:?}");
+    }
+    assert_eq!(ledger(&pool).await, unchanged);
+
+    // Another security_admin may.
+    for (write, pending, prepared) in &operations {
+        approve(&pool, SEC, prepared, pending, at(10))
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+        assert_eq!(state(&pool, &pending.id).await.0, "applied");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_a_cancelled_or_rejected_operator_write_is_never_applied() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operators = operator_rows(&pool).await;
+    for write in OPERATOR_WRITES {
+        let cancelled = operator_pending(&pool, &ids, REQ, write).await;
+        let rejected = operator_pending(&pool, &ids, REQ, write).await;
+        let (c, r) = (cancelled.id.as_str(), rejected.id.as_str());
+        // Prepared before the revocation.
+        let prepared_c = prepare(&pool, SEC, c, at(6)).await.unwrap();
+        let prepared_r = prepare(&pool, SEC_2, r, at(6)).await.unwrap();
+        let chain = events(&pool).await;
+
+        // The requester cancels (by its other credential), another
+        // security_admin rejects.
+        cancel(&pool, REQ_B, c, at(7)).await.unwrap();
+        reject(&pool, SEC, r, at(8)).await.unwrap();
+        assert_eq!(
+            state(&pool, c).await,
+            (
+                "cancelled".into(),
+                None,
+                Some(at(7)),
+                Some(format!("cancel_{c}"))
+            )
+        );
+        assert_eq!(
+            state(&pool, r).await,
+            (
+                "rejected".into(),
+                None,
+                Some(at(8)),
+                Some(format!("reject_{r}"))
+            )
+        );
+        assert_eq!(
+            events(&pool).await[chain.len()..],
+            [
+                event(
+                    &format!("evt_cancel_{c}"),
+                    "adm_req",
+                    "administrative_operation.cancel",
+                    c,
+                    Some(1),
+                    Some(2),
+                    "success",
+                    7
+                ),
+                event(
+                    &format!("evt_reject_{r}"),
+                    "adm_sec",
+                    "administrative_operation.reject",
+                    r,
+                    Some(1),
+                    Some(2),
+                    "success",
+                    8
+                ),
+            ]
+        );
+        assert_eq!(operator_rows(&pool).await, operators, "{write:?}");
+
+        // Neither then applies: with the preparation made before, or a
+        // fresh one.
+        let unchanged = ledger(&pool).await;
+        for (op, key, prepared, pending) in [
+            (c, SEC, &prepared_c, &cancelled),
+            (r, SEC_2, &prepared_r, &rejected),
+        ] {
+            refused(
+                approve(&pool, key, prepared, pending, at(10)).await,
+                "NotApprovable(Revoked)",
+            );
+            refused(
+                prepare(&pool, FIRST, op, at(10)).await,
+                "NotApprovable(Revoked)",
+            );
+        }
+        assert_eq!(ledger(&pool).await, unchanged, "{write:?}");
+    }
+    assert_eq!(operator_rows(&pool).await, operators);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_a_replayed_operator_approval_is_consumed_and_writes_nothing() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    for write in OPERATOR_WRITES {
+        let pending = operator_pending(&pool, &ids, REQ, write).await;
+        let op = pending.id.as_str();
+        // Two approvers prepare; the first applies it.
+        let prepared = prepare(&pool, SEC, op, at(6)).await.unwrap();
+        let prepared_2 = prepare(&pool, SEC_2, op, at(6)).await.unwrap();
+        approve(&pool, SEC, &prepared, &pending, at(10))
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+        let unchanged = ledger(&pool).await;
+
+        // The same approval again, the other approver's, a fresh one, and a
+        // revocation: each finds it consumed.
+        refused(
+            approve(&pool, SEC, &prepared, &pending, at(11)).await,
+            "NotApprovable(Consumed)",
+        );
+        refused(
+            approve(&pool, SEC_2, &prepared_2, &pending, at(11)).await,
+            "NotApprovable(Consumed)",
+        );
+        refused(
+            prepare(&pool, FIRST, op, at(11)).await,
+            "NotApprovable(Consumed)",
+        );
+        refused(
+            reject(&pool, SEC_2, op, at(11)).await,
+            "NotApprovable(Consumed)",
+        );
+        refused(
+            cancel(&pool, REQ, op, at(11)).await,
+            "NotApprovable(Consumed)",
+        );
+        assert_eq!(ledger(&pool).await, unchanged, "{write:?}");
+        assert_eq!(
+            state(&pool, op).await,
+            ("applied".into(), Some(at(10)), None, None)
+        );
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_operator_write_approved_at_or_after_its_expiry_is_never_applied() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let expiry = 5 + DAY;
+    let mut operations = Vec::new();
+    for write in OPERATOR_WRITES {
+        let pending = operator_pending(&pool, &ids, REQ, write).await;
+        assert_eq!(pending.expires_at, at(expiry));
+        // A preparation a microsecond before the expiry still succeeds.
+        let prepared = prepare(&pool, SEC, &pending.id, at(expiry - 1))
+            .await
+            .unwrap();
+        operations.push((write, pending, prepared));
+    }
+    let unchanged = ledger(&pool).await;
+    for (write, pending, prepared) in &operations {
+        refused(
+            prepare(&pool, SEC, &pending.id, at(expiry)).await,
+            "NotApprovable(Expired)",
+        );
+        for now in [at(expiry), at(expiry + 1), at(expiry + DAY)] {
+            refused(
+                approve(&pool, SEC, prepared, pending, now).await,
+                "NotApprovable(Expired)",
+            );
+        }
+        // Expired, the operation stays pending (D22).
+        assert_eq!(state(&pool, &pending.id).await, open(), "{write:?}");
+    }
+    assert_eq!(ledger(&pool).await, unchanged);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_operator_write_is_found_only_on_the_instance_path() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    // Requested by adm_both, which may also act on ten_a's path.
+    let operations = prepared_operator_writes(&pool, &ids, BOTH).await;
+    for (_, pending, _) in &operations {
+        assert_eq!(operation(&pool, &pending.id).await.tenant_id, None);
+    }
+    let unchanged = ledger(&pool).await;
+    for (write, pending, prepared) in &operations {
+        let op = pending.id.as_str();
+        // On a tenant's path, an instance operation is NotFound, as an
+        // unknown operation is: its tenant, another, or none that exists.
+        for tenant in ["ten_a", "ten_b", "ten_missing"] {
+            let scope = ApprovalScope::Tenant(tenant);
+            for id in [op, "op_none"] {
+                refused(prepare_on(&pool, SEC, scope, id, at(7)).await, "NotFound");
+                refused(
+                    revoke(&pool, Revocation::Reject, SEC, scope, id, at(7)).await,
+                    "NotFound",
+                );
+            }
+            refused(
+                approve_on(&pool, SEC, scope, prepared, pending, at(8)).await,
+                "NotFound",
+            );
+        }
+        // The requester's cancel on the path of the tenant where it holds
+        // trust_admin.
+        let ten_a = ApprovalScope::Tenant("ten_a");
+        for id in [op, "op_none"] {
+            refused(
+                revoke(&pool, Revocation::Cancel, BOTH, ten_a, id, at(7)).await,
+                "NotFound",
+            );
+        }
+        assert_eq!(state(&pool, op).await, open(), "{write:?}");
+    }
+    assert_eq!(ledger(&pool).await, unchanged);
+
+    // On the instance path each is found, and applies.
+    for (write, pending, prepared) in &operations {
+        approve(&pool, SEC, prepared, pending, at(10))
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_operator_write_approver_without_instance_security_admin_is_refused() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operations = prepared_operator_writes(&pool, &ids, REQ).await;
+    let unchanged = ledger(&pool).await;
+    for (write, pending, prepared) in &operations {
+        let op = pending.id.as_str();
+        // A tenant trust_admin, an instance auditor, a tenant auditor (the
+        // write's own target) and an unknown key, on the instance path.
+        for key in [TRUST, AUDITOR, TARGET, UNKNOWN] {
+            refused(prepare(&pool, key, op, at(7)).await, "Unauthorized");
+            refused(
+                approve(&pool, key, prepared, pending, at(8)).await,
+                "Unauthorized",
+            );
+            refused(reject(&pool, key, op, at(9)).await, "Unauthorized");
+        }
+        // The trust_admin on its own tenant's path.
+        let ten_a = ApprovalScope::Tenant("ten_a");
+        refused(
+            prepare_on(&pool, TRUST, ten_a, op, at(7)).await,
+            "Unauthorized",
+        );
+        refused(
+            approve_on(&pool, TRUST, ten_a, prepared, pending, at(8)).await,
+            "Unauthorized",
+        );
+        refused(
+            revoke(&pool, Revocation::Reject, TRUST, ten_a, op, at(9)).await,
+            "Unauthorized",
+        );
+        assert_eq!(state(&pool, op).await, open(), "{write:?}");
+    }
+    assert_eq!(ledger(&pool).await, unchanged);
+
+    // An instance security_admin then applies each.
+    for (write, pending, prepared) in &operations {
+        approve(&pool, SEC, prepared, pending, at(10))
+            .await
+            .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Runs `statements` in one transaction, binding `binds` to the one that
+/// starts with `UPDATE`: raw SQL as the database owner, the only way past
+/// `0005`'s immutability triggers (no write of the service can).
+async fn owner_update(pool: &PgPool, statements: &[String], binds: [&str; 2]) {
+    let mut transaction = pool.begin().await.unwrap();
+    for statement in statements {
+        let query = sqlx::query(sqlx::AssertSqlSafe(statement.clone()));
+        let query = if statement.starts_with("UPDATE") {
+            query.bind(binds[0]).bind(binds[1])
+        } else {
+            query
+        };
+        query.execute(&mut *transaction).await.unwrap();
+    }
+    transaction.commit().await.unwrap();
+}
+
+/// Sets the member `member` of the stored plan of the operation `id` to
+/// `value`, past the immutability guard (`administrative_operation_immutable`),
+/// and leaves its digest as it was (as `service/tests/operator_approval.rs`
+/// does).
+async fn rewrite_plan(pool: &PgPool, id: &str, member: &str, value: Value) {
+    let mut plan = operation(pool, id).await.immutable_plan;
+    plan.insert(member.into(), value);
+    let plan = Value::Object(plan).to_string();
+    let statements = [
+        "ALTER TABLE administrative_operation DISABLE TRIGGER administrative_operation_immutable",
+        "UPDATE administrative_operation SET immutable_plan = $2::jsonb, \
+         revision = revision + 1 WHERE id = $1",
+        "ALTER TABLE administrative_operation \
+         ENABLE ALWAYS TRIGGER administrative_operation_immutable",
+    ]
+    .map(String::from);
+    owner_update(pool, &statements, [id, &plan]).await;
+}
+
+/// Sets `column` of the role binding `id` to `value`, past its immutability
+/// and revision triggers, so the binding keeps its revision (as
+/// `service/tests/operator_approval.rs` does).
+async fn rewrite_binding(pool: &PgPool, id: &str, column: &str, value: &str) {
+    let statements = [
+        "ALTER TABLE admin_role_binding DISABLE TRIGGER admin_role_binding_immutable".to_owned(),
+        "ALTER TABLE admin_role_binding DISABLE TRIGGER admin_role_binding_revision".to_owned(),
+        format!("UPDATE admin_role_binding SET {column} = $2 WHERE id = $1"),
+        "ALTER TABLE admin_role_binding ENABLE ALWAYS TRIGGER admin_role_binding_immutable"
+            .to_owned(),
+        "ALTER TABLE admin_role_binding ENABLE ALWAYS TRIGGER admin_role_binding_revision"
+            .to_owned(),
+    ];
+    owner_update(pool, &statements, [id, value]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_operator_plan_rewritten_after_the_request_is_plan_integrity() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operations = prepared_operator_writes(&pool, &ids, REQ).await;
+    // Another operator, another credential's owner, a wider role, another
+    // binding.
+    let rewrites = [
+        ("admin_id", json!("adm_planted")),
+        ("admin_id", json!("adm_aud")),
+        ("role", json!("security_admin")),
+        ("binding_id", json!("rb_target_ten")),
+    ];
+    for ((write, pending, prepared), (member, value)) in operations.iter().zip(rewrites) {
+        let op = pending.id.as_str();
+        rewrite_plan(&pool, op, member, value).await;
+        let unchanged = ledger(&pool).await;
+        // With the preparation made before the rewrite.
+        refused(
+            approve(&pool, SEC, prepared, pending, at(10)).await,
+            "PlanIntegrity",
+        );
+        // Prepared again from the row as it is: its digest does not match.
+        let again = prepare(&pool, SEC, op, at(11)).await.unwrap();
+        refused(
+            approve(&pool, SEC, &again, pending, at(12)).await,
+            "PlanIntegrity",
+        );
+        assert_eq!(ledger(&pool).await, unchanged, "{write:?}");
+        assert_eq!(state(&pool, op).await, open(), "{write:?}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_enable_whose_binding_changed_after_the_request_is_plan_integrity() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    for (binding, column, value) in [
+        ("rb_target_off", "role", "security_admin"),
+        ("rb_target_ten", "tenant_id", "ten_b"),
+        ("rb_target_off", "admin_id", "adm_aud"),
+    ] {
+        let enable =
+            operator_pending(&pool, &ids, REQ, OperatorWrite::EnableBinding(binding)).await;
+        let prepared = prepare(&pool, SEC, &enable.id, at(6)).await.unwrap();
+        let revision = binding_revision(&pool, binding).await;
+        rewrite_binding(&pool, binding, column, value).await;
+        assert_eq!(binding_revision(&pool, binding).await, revision);
+        let unchanged = ledger(&pool).await;
+        refused(
+            approve(&pool, SEC, &prepared, &enable, at(10)).await,
+            "PlanIntegrity",
+        );
+        assert_eq!(ledger(&pool).await, unchanged, "{column}");
+        assert_eq!(state(&pool, &enable.id).await, open(), "{column}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_approval_whose_planned_row_ids_are_taken_writes_nothing() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operations = prepared_operator_writes(&pool, &ids, REQ).await;
+    // The ID of a row the plan creates, taken since the request by a row of
+    // another operator (the registry's bare writers).
+    for (write, pending, prepared) in &operations[..3] {
+        let plan = operation(&pool, &pending.id).await.immutable_plan;
+        let member = |name: &str| plan[name].as_str().unwrap().to_owned();
+        let expected = match write {
+            OperatorWrite::Enroll(_) => {
+                registry::test_support::create_admin_identity(
+                    &pool,
+                    &NewAdminIdentity {
+                        id: member("admin_id"),
+                        status: Status::Enabled,
+                        created_at: at(0),
+                    },
+                )
+                .await
+                .unwrap();
+                "admin_identity_pkey"
+            }
+            OperatorWrite::AddCredential(_) => {
+                credential(
+                    &pool,
+                    &member("credential_id"),
+                    "adm_aud",
+                    "spki-sha256:taken",
+                )
+                .await;
+                "admin_credential_pkey"
+            }
+            OperatorWrite::CreateBinding(..) => {
+                registry::test_support::create_admin_role_binding(
+                    &pool,
+                    &NewAdminRoleBinding {
+                        id: member("binding_id"),
+                        admin_id: "adm_aud".into(),
+                        role: AdminRole::Auditor,
+                        tenant_id: Some("ten_a".into()),
+                        status: Status::Enabled,
+                    },
+                )
+                .await
+                .unwrap();
+                "admin_role_binding_pkey"
+            }
+            OperatorWrite::EnableBinding(_) => unreachable!("an enable creates no row"),
+        };
+        let unchanged = ledger(&pool).await;
+        refused(
+            approve(&pool, SEC, prepared, pending, at(10)).await,
+            &format!("Operator(Registry(AlreadyExists {{ constraint: \"{expected}\" }}))"),
+        );
+        assert_eq!(ledger(&pool).await, unchanged, "{write:?}");
+        assert_eq!(state(&pool, &pending.id).await, open(), "{write:?}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_enrollment_whose_credential_id_is_taken_rolls_back_its_identity() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operations = prepared_operator_writes(&pool, &ids, REQ).await;
+    let (write, pending, prepared) = &operations[0];
+    assert!(matches!(write, OperatorWrite::Enroll(_)));
+    // Only the credential's planned ID is taken, since the request, by a
+    // credential of another operator: the enrollment's identity insert comes
+    // first and succeeds, its credential insert then fails.
+    let plan = operation(&pool, &pending.id).await.immutable_plan;
+    let member = |name: &str| plan[name].as_str().unwrap().to_owned();
+    credential(
+        &pool,
+        &member("credential_id"),
+        "adm_aud",
+        "spki-sha256:taken-credential",
+    )
+    .await;
+    let unchanged = ledger(&pool).await;
+    refused(
+        approve(&pool, SEC, prepared, pending, at(10)).await,
+        "Operator(Registry(AlreadyExists { constraint: \"admin_credential_pkey\" }))",
+    );
+    assert_eq!(ledger(&pool).await, unchanged);
+    // The identity the enrollment would have created first is absent.
+    let identity: Option<String> =
+        sqlx::query_scalar("SELECT id FROM admin_identity WHERE id = $1")
+            .bind(member("admin_id"))
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(identity, None, "the identity survived the failed approval");
+    assert_eq!(state(&pool, &pending.id).await, open());
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
