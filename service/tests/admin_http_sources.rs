@@ -1554,6 +1554,89 @@ async fn an_unreadable_algorithm_policy_is_503_on_the_routes() {
     db.drop([pool]).await;
 }
 
+/// The order of a disabled tenant and an unreadable signature algorithm
+/// policy (lead ruling, 2026-12-11; the code's order): a create reads the
+/// tenant before the algorithm policy, so in a disabled tenant it is 409
+/// `tenant_disabled`, not the policy's retryable 503, applied or gated
+/// alike, while in an enabled tenant the same create is 503. A widening
+/// update reads the algorithm policy with the policy row, before the
+/// source row that decides its class, and is refused for it (503) before
+/// the tenant (409); the approve of a pending create or update reads the
+/// algorithm policy after the operation row and before the tenant, so it is
+/// 503 too, and 409 `tenant_disabled` once the policy is readable again.
+/// Nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_create_in_a_disabled_tenant_is_409_before_an_unreadable_algorithm_policy() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    let uri = source_uri("ten_a", object["id"].as_str().unwrap());
+    let rename = with(
+        with(echo(&object), "name", json!("renamed")),
+        "acknowledge_widening",
+        json!(true),
+    );
+    set_policy(&pool, true, false).await;
+    let (create_op, create_echo, _) = pending_operation(
+        &post(&router, KEY_TRUST, SOURCES_A, &oidc("pending")).await,
+        ("trust_source_create", "adm_trust", 0),
+    );
+    let (update_op, update_echo, _) = pending_operation(
+        &patch(&router, KEY_TRUST, &uri, &rename).await,
+        ("trust_source_update", "adm_trust", 1),
+    );
+    sqlx::raw_sql(
+        "ALTER TABLE instance_security_policy \
+         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_algorithms(&pool, "p256=blocked").await;
+    let unavailable = |answer: &Answer| {
+        assert_error(answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
+        assert_eq!(answer.retry_after.as_deref(), Some("1"));
+    };
+
+    // An enabled tenant: the create is refused for the policy.
+    for (widening, single) in [(false, false), (true, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        for key in [KEY_TRUST, KEY_BOTH] {
+            unavailable(&post(&router, key, SOURCES_A, &oidc("new")).await);
+        }
+    }
+
+    set_tenant(&pool, "ten_a", "disabled").await;
+    for (widening, single) in [(false, false), (true, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
+        for key in [KEY_TRUST, KEY_BOTH] {
+            // A create: the tenant first.
+            let answer = post(&router, key, SOURCES_A, &oidc("new")).await;
+            assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+            assert_eq!(answer.retry_after, None);
+            // A widening update: the policy first.
+            unavailable(&patch(&router, key, &uri, &rename).await);
+        }
+        // The approve: the policy first.
+        for (id, echo) in [(&create_op, &create_echo), (&update_op, &update_echo)] {
+            unavailable(&post(&router, KEY_SEC, &approve_uri(id), echo).await);
+            assert_eq!(outcome(&pool, id).await, "pending", "{id}");
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
+
+    // The policy readable again: the approve reaches the tenant.
+    set_algorithms(&pool, ALL_ALLOWED).await;
+    for (id, echo) in [(&create_op, &create_echo), (&update_op, &update_echo)] {
+        let answer = post(&router, KEY_SEC, &approve_uri(id), echo).await;
+        assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+        assert_eq!(outcome(&pool, id).await, "pending", "{id}");
+    }
+    db.drop([pool]).await;
+}
+
 /// A create whose answer was lost: replayed after it applied, it is 409
 /// `conflict` (the name is the source's natural key in its tenant) and
 /// writes nothing; replayed after it went pending (202), it is a second

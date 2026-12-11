@@ -753,7 +753,11 @@
 //! the default (`docs/proposals/signature-algorithm-policy.md`, section 2,
 //! "Fail closed on a bad value"); a disable-only trust source update needs
 //! none and still applies. It keeps its retryable 503 (a store state that
-//! never widens, cleared once the row is readable) rather than a 500.
+//! never widens, cleared once the row is readable) rather than a 500. A
+//! trust source create reads its tenant before that policy, so in a
+//! disabled tenant it is 409 `tenant_disabled` instead; a widening update
+//! and every approve read the policy before the tenant, so the 503 comes
+//! first there (see "Trust sources").
 //!
 //! This is the proposed mapping of the S4 PR (lead decision, 2026-11-24,
 //! "the admin error-to-HTTP mapping is proposed in the S4 PR"); every row
