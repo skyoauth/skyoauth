@@ -26,9 +26,26 @@ fixes; **(inferred)** a reading of the sources that no text states;
 - **User rulings of 2026-12-11** (relayed by the lead): the recovery key
   moves to ML-DSA, a hybrid of Ed25519 and ML-DSA, or SLH-DSA, as a
   release gate (tasks T13.11); the migration path, per-use rotation, is a
-  lead proposal accepted with that ruling, not separately ruled.
-  Its format is in
-  [the recovery-key signature format note](recovery-key-signature-format.md).
+  lead proposal accepted with that ruling, not separately ruled. Its
+  scheme part is replaced by the owner's ruling below (inferred: the
+  later ruling governs).
+- **The owner's rulings of 2026-12-11** (relayed by the lead):
+  - the recovery key moves to a "hybrid ML-DSA-87 + ECDSA P-384 (CNSA
+    2.0 aligned)", a release gate (T13.11), not a milestone gate;
+    Ed25519 stays acceptable for the alpha; ML-KEM does not apply. Its
+    format is in
+    [the recovery-key signature format note](recovery-key-signature-format.md)
+    (revised 2026-12-11);
+  - "option A: one crypto provider, aws-lc-rs, the most tested
+    implementation for the latest releases", for TLS and the recovery
+    pair (planned in `docs/proposals/aws-lc-rs-migration-plan.md`, PR
+    #318, not on `main` when this was written);
+  - question 3 below: "blocking is at combo level". Read here (inferred)
+    as: a hybrid is **one policy unit**, refused or blocked as a whole;
+    refusing or blocking one of its component algorithms does not by
+    itself refuse or block a hybrid that contains it, and refusing or
+    blocking the hybrid does not by itself refuse or block its
+    components. Questions 1, 2 and 4 stay open.
 - **Earlier rulings it keeps:** the canonical public identity accepts
   exactly Ed25519 and P-256 (the user, 2026-11-27; tasks §13,
   "Canonical public identity"); IR-053, deployment configuration is
@@ -70,7 +87,11 @@ What it gives once slice 2 lands, with no recompile:
 - **The vocabulary:** six keys, `ed25519`, `p256`, `p384`, `p521`, `rsa`,
   `rsa2048` (`POLICY_KEYS`, :92-99), three states, `allowed`, `flagged`,
   `refused` (`ALGORITHM_STATES`, :150; `blocked` is an unknown state,
-  :166-167).
+  :166-167). `p384` names ordinary keys only: keyset keys on P-384
+  (`ES384`; `service/src/jwk/key.rs`:120, :265 at `c357af1`), since no
+  identity accepts P-384 (the identity ruling). It does not name the
+  P-384 half of the recovery pair, which stays exempt (U1, unchanged;
+  section 3, "Hybrids").
 - **Online:** nothing. The one online policy write is the `PATCH` of
   `/admin/v1/instance-security-policy`, which writes only
   `widening_second_approver` and rejects any other field (public-api
@@ -134,9 +155,11 @@ operators' writes needs code today.
   they expire: access tokens at most 300 seconds, internal evidence at
   most 30 seconds (ADR-010, tasks §11) (inferred). A live check (design
   §6.1) could deny them sooner (inferred; not specified).
-- **The recovery key** stays exempt (U1). After T13.11, a hybrid
-  recovery key stays secure while either half holds, so blocking
-  `ed25519` should not block a hybrid (pick; section 3).
+- **The recovery key** stays exempt (U1). After T13.11 it is the pair
+  ML-DSA-87 + ECDSA P-384; blocking `p384` does not by itself block it,
+  since "blocking is at combo level" (the owner, 2026-12-11; section 3,
+  "Hybrids"). Whether the pair comes under the policy at all is question
+  4, open.
 
 ### An emergency path at restart, with no migration
 
@@ -218,10 +241,48 @@ before"), but sets a new key's default, which U1 did not rule.
 
 ### Hybrids, JWKS and the recovery format
 
-- **Hybrids** (pick): a hybrid is a registry row of its own with its
-  components, and a policy key of its own. Refusing a component does not
-  refuse the hybrid, since a hybrid holds while either half holds;
-  refusing the hybrid's own key does.
+- **Hybrids** (decided 2026-12-11, question 3: "blocking is at combo
+  level", the owner, relayed by the lead; the rest of this bullet is
+  read from it or picked here):
+  - **One policy unit** (inferred from the ruling): a hybrid is a
+    registry row of its own with its components, and the vocabulary
+    names it as **its own key**. Its state is that key's state alone.
+    Refusing or blocking a component's key (`ed25519`, `p384`) does not
+    by itself refuse or block a hybrid that contains it, and refusing or
+    blocking the hybrid's key does not by itself refuse or block its
+    components' own keys. A hybrid is refused or blocked as a whole, by
+    its own key. (This spike had proposed the component half of this as
+    a pick, since a hybrid holds while either half holds; the ruling now
+    decides it.)
+  - **The recovery pair:** ML-DSA-87 + ECDSA P-384 would have a key such
+    as `mldsa87+p384` (pick; the exact name is to define, and the
+    recovery note uses the same text for its algorithm member,
+    [format note](recovery-key-signature-format.md) section 3). Adding it
+    is a seventh key, with what section 3, "The policy text when the
+    vocabulary grows", says about that, and an introduction state
+    (question 2, open). Flagging, refusing or blocking `p384` leaves the
+    pair's key as it is; `p384` keeps naming ordinary (non-recovery)
+    P-384 keys, keyset keys today.
+  - **The recovery pair stays exempt** (U1, unchanged): the policy does
+    not govern the recovery key today, and the owner's rulings do not
+    change that. A key for the pair in the vocabulary would only name
+    it; whether its state governs the recovery key is question 4, open.
+  - **The nothing-usable rule** (`check_usable`, :375-386: a policy that
+    refuses every key, or both identity keys `ed25519` and `p256`,
+    refuses the start). A hybrid key counts as usable exactly when its
+    own key is not `refused` (or `blocked`); its components' states do
+    not count for it or against it (inferred from "combo level"). It
+    counts only on the surfaces that accept it (pick): no identity and
+    no keyset surface accepts a hybrid today, so an `allowed` hybrid key
+    does not make a policy that refuses every identity and keyset key
+    usable, and the rule's two checks keep their effect; the "every key
+    refused" check reads the keys of those surfaces, not the hybrid
+    (pick). If question 4 brings the recovery key under the policy, the
+    rule gains a third check: refusing the key of the stored recovery
+    algorithm would leave no way to restore (no online path,
+    OQ-TM-15), so the start refuses it, or needs an acknowledgement
+    (pick; the [format note](recovery-key-signature-format.md),
+    decision 3).
 - **The served JWKS** (M2; OQ-TP-3 open): each key's `alg` comes from the
   registry; a blocked issuer algorithm stops signing at once and leaves
   the JWKS after the longest token lifetime plus clock skew (inferred).
@@ -279,10 +340,17 @@ For the user (through the lead):
 2. **The introduction state of a key added after the first release:**
    `allowed` (as U1's defaults) or `refused` until a W1-acknowledged
    widening?
-3. **Hybrids:** does refusing or blocking a component (`ed25519`) leave
-   a hybrid that contains it usable (proposed), or refuse it too?
-4. **The recovery key** after T13.11: stay exempt, or gain a policy key?
-   (Also [format note](recovery-key-signature-format.md), decision 3.)
+3. **Hybrids. Decided** (the owner, 2026-12-11, relayed by the lead):
+   "blocking is at combo level". Read as in section 3, "Hybrids": a
+   hybrid is one policy unit with its own key; refusing or blocking a
+   component does not by itself refuse or block the hybrid, and the
+   reverse. Original question: does refusing or blocking a component
+   (`ed25519`) leave a hybrid that contains it usable (proposed), or
+   refuse it too?
+4. **The recovery key** after T13.11: stay exempt, or gain a policy key
+   (which, under question 3's ruling, would be the pair's own key, not
+   `p384`)? Open. (Also [format note](recovery-key-signature-format.md),
+   decision 3.)
 
 For the lead:
 
@@ -299,9 +367,9 @@ For the lead:
 
 - The policy proposal (being edited in another slice): section 7's slice
   4 row and U2's text if the user promotes slice 4; section 3's "Fail
-  closed on a bad value" if the policy text becomes forward-compatible;
-  U7, now partly decided (2026-12-11: the schemes allowed, the release
-  gate, the migration path).
+  closed on a bad value" if the policy text becomes forward-compatible.
+  Its U7 line ("partly decided", 2026-12-11) is added with this spike's
+  revision.
 - identity-registry §7.3 (being edited in another slice): nothing from
   this spike unless an identity algorithm is added.
 
@@ -313,3 +381,24 @@ For the lead:
 - The test files of section 4 were found by search, not read in full.
 - The JOSE names for ML-DSA and the token lifetimes' effect on cached
   JWKS at receivers.
+- The reading of "blocking is at combo level" in section 3 ("Hybrids")
+  is this spike's; the lead confirms it with the owner.
+
+## Open questions
+
+Still open after the owner's rulings of 2026-12-11 (question 3 is
+decided):
+
+- **Question 1**, promoting slice 4 (`blocked`) to release scope (O2),
+  or O3: the user's.
+- **Question 2**, the introduction state of a key added after the first
+  release, which the pair's key would be: the user's.
+- **Question 4**, the recovery key under the policy: the user's.
+- **The exact policy key name for the hybrid**: `mldsa87+p384` is a
+  working name, to define (section 3, "Hybrids").
+- **Randomized signing** of the recovery pair, which `aws-lc-rs` does
+  for both halves as the migration plan read it: the lead is putting it
+  to the owner ([format note](recovery-key-signature-format.md#open-question-randomized-signing)).
+- **The P-384 public-key encoding** of the recovery pair: the raw point
+  is only recommended
+  ([format note](recovery-key-signature-format.md#open-questions)).

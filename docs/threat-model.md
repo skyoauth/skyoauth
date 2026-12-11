@@ -935,7 +935,15 @@ holder.
   by the lead; T13.11): the recovery key moves to ML-DSA, to a hybrid of
   Ed25519 and ML-DSA, or to SLH-DSA before the first release; ML-KEM does
   not apply (a key encapsulation mechanism, not a signature; the lead's
-  correction, which the user agreed). **Migration
+  correction, which the user agreed). **Scheme and provider** (the owner,
+  2026-12-11, relayed by the lead; T13.11): a "hybrid ML-DSA-87 + ECDSA
+  P-384 (CNSA 2.0 aligned)", a release gate, not a milestone gate,
+  replacing the scheme range above (inferred: the later ruling governs);
+  both halves must verify, so a forger needs both ML-DSA-87 and P-384
+  forgeries over the same message (inferred). The provider is "option A:
+  one crypto provider, aws-lc-rs, the most tested implementation for the
+  latest releases", for TLS and the recovery pair; `aws-lc-rs` is not a
+  dependency yet. **Migration
   path** (lead proposal, accepted with the 2026-12-11 release-gate ruling;
   not separately ruled): the per-use rotation
   above (OQ-TM-8). A break-glass transaction signed by the enrolled key
@@ -944,12 +952,19 @@ holder.
   an operator restoration, so the move also revokes every operator
   credential and enrolls a replacement `security_admin` (T13.5). The
   enrolled key is trusted until that transaction commits, so the move must
-  happen before Ed25519 forgery is practical. The scheme, its encoding and
-  the versioned format are open:
+  happen before Ed25519 forgery is practical. The pair's encoding and the
+  versioned format are open:
   [recovery-key signature format](proposals/recovery-key-signature-format.md).
+- Randomized recovery signing: the provider signs ML-DSA-87 and P-384
+  with a random nonce as read (the format note), so the workstation's
+  recovery signer would draw on the OS random source; whether that is
+  accepted is open (the lead is putting it to the owner; the format
+  note's open question).
 
-**Gaps.** OQ-TM-8, OQ-TM-9 and OQ-TM-15 are decided. Open: the recovery
-key's signature scheme and format for the T13.11 release gate (above).
+**Gaps.** OQ-TM-8, OQ-TM-9 and OQ-TM-15 are decided. The recovery key's
+scheme and provider for the T13.11 release gate are decided (above).
+Open: the pair's encoding and versioned format, and randomized signing
+(the format note).
 
 ### TM-16 — Runtime and database compromise
 

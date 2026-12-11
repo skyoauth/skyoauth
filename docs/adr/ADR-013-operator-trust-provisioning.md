@@ -75,6 +75,14 @@ tenant preparation and instance approval (design §4.2).
    small-order, non-canonical and undecodable keys at every enrollment point; user ruling, 2026-11-24). The
    service binary keeps only the deployment-local bootstrap and the recovery
    transport (design §7.2; tasks §1; docs/proposals/recovery-verified-response.md).
+   Amended (the owner, 2026-12-11, relayed by the lead: a "hybrid
+   ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)", a release gate, not a
+   milestone gate; "option A: one crypto provider, aws-lc-rs, the most
+   tested implementation for the latest releases"): Ed25519 via
+   `ed25519-dalek` holds for alpha releases; before the first release the
+   recovery signature becomes that pair, both halves verified with
+   `aws-lc-rs` inside `restore_operator` (T13.11). Its format is open:
+   docs/proposals/recovery-key-signature-format.md.
 8. **Break-glass recovery.** The restricted local service emits a
    short-lived, single-use challenge with the instance identity, the
    operation/arguments digest and the expected revision. The workstation

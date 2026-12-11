@@ -72,7 +72,8 @@ replacement key's DER (#287) and moved their lines.
   `allowed`, `p256` flaggable, and a 2048-bit RSA key is flaggable on its
   own (the `rsa2048` key, section 2); the recovery key stays exempt and
   Ed25519 for the first alpha release and must eventually move to ML-DSA
-  or a hybrid scheme (tasks T13.11; when and how is U7, open); refusing
+  or a hybrid scheme (tasks T13.11; when and how is U7, partly decided
+  on 2026-12-11); refusing
   an identity algorithm by deployment policy is allowed (slice 2a). U2,
   `refused` means refuse new only. U3, W1 as proposed. U4, TLS out of
   scope. U5, deployment-wide. U6, metrics: logs and audit only until an
@@ -359,10 +360,16 @@ recovery key, the plan's `new_recovery_public_key` and the current key at
 verification keep exactly today's checks (`recovery.rs`:1417-1429,
 :1435-1446). A start WARN says so whenever `ed25519` is not `allowed`.
 Ed25519 is accepted for the first alpha release; the recovery key must
-eventually move to ML-DSA or a hybrid scheme (tasks T13.11), and that
-move has no date yet (when: U7, open). Which scheme, the revisit of
-ADR-013 item 7 and the migration of an enrolled recovery key are U7 too.
-The exemption stays until then.
+eventually move to ML-DSA or a hybrid scheme (tasks T13.11). Since
+2026-12-11 the scheme is a hybrid ML-DSA-87 + ECDSA P-384, due before the
+first release (the owner's ruling; U7, now partly decided). The
+exemption stays: the owner's rulings do not change it, and whether the
+recovery key comes under the policy after the move is still open (U7;
+question 4 of [the crypto-agility spike](crypto-agility.md#questions)).
+`p384` names ordinary P-384 keys (keysets) only, not the P-384 half of
+the recovery pair; under the owner's "blocking is at combo level", a
+policy key for the pair would be the pair's own
+([crypto agility](crypto-agility.md), section 3, "Hybrids").
 
 ### States
 
@@ -894,9 +901,9 @@ even with every key `allowed`:
   disable then create) leaves no overlap and fits a same-algorithm key
   replacement only. A checker rotates its key (`workload.rs`:1169-1180);
   an operator credential: enrol a new one, then disable the old (not
-  served); the recovery key is exempt (its move to ML-DSA or a hybrid is
-  U7). An RSA keyset key moves from 2048 bits to a larger modulus by the
-  same fresh-`kid` path, or under the same `kid` and algorithm by the
+  served); the recovery key is exempt (its move to the hybrid
+  ML-DSA-87 + ECDSA P-384 is T13.11; U7). An RSA keyset key moves from
+  2048 bits to a larger modulus by the same fresh-`kid` path, or under the same `kid` and algorithm by the
   same-`kid` path. Under `refused` the old object
   keeps working until it is disabled, and cannot be re-enabled (under
   `blocked`, slice 4: deferred (blocked state not adopted), it would stop
@@ -1132,8 +1139,25 @@ For the user (U), decision-shaped:
    document's pick, consistent with U6 (section 4, L6), and U6 does not
    rule out the slice 3 listing. Original question: logs and audit
    only, or build an exporter for this?
-7. **U7. The recovery key's move off Ed25519** (open; follows from U1):
-   when, and how? Which scheme (ML-DSA alone, or which hybrid with
+7. **U7. The recovery key's move off Ed25519** (partly decided; follows
+   from U1). **Partly decided** (2026-12-11, relayed by the lead): the
+   owner's rulings are recorded: the allowed scheme is a "hybrid
+   ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)"; it is a release gate, not
+   a milestone gate (tasks T13.11); the provider is "option A: one crypto
+   provider, aws-lc-rs"; and the migration path is the per-use rotation
+   as in [the recovery-key signature format note](recovery-key-signature-format.md)
+   section 8 (a lead proposal, accepted with the release-gate ruling).
+   What remains open of the question below: the pair's encoding, which
+   revisits the raw 32-byte encoding (the note recommends a raw 97-byte
+   P-384 point beside the 2592-byte ML-DSA-87 key, the lead's to
+   confirm); the versioned challenge format, whose format of `M` goes to
+   the user for confirmation; whether the recovery signer may sign with
+   randomness (the provider's signing is randomized; the lead is putting
+   it to the owner); and whether the recovery key comes under this
+   policy after the move (question 4 of
+   [the crypto-agility spike](crypto-agility.md#questions); the user's).
+   ADR-013 item 7 carries a dated amendment line for the rulings.
+   Original question: when, and how? Which scheme (ML-DSA alone, or which hybrid with
    Ed25519, and its encoding); the revisit of ADR-013 item 7 ("Ed25519
    via `ed25519-dalek`") and of the raw 32-byte encoding
    (identity-registry :639-641), with any new dependency it needs; and
@@ -1259,3 +1283,21 @@ Each slice changes these with its code (section 7; not edited here):
 - Which TLS alert the S6 acceptor would send, and which key agreement
   groups the `ring` default offers: not built, not checked.
 - The sizes in section 7: estimates from the size of comparable modules.
+
+## Open questions
+
+Added 2026-12-11 for the recovery key's rulings; the questions of
+[Questions](#questions) not listed here are unchanged.
+
+- **U7, what remains** (above): the pair's encoding, the versioned
+  challenge format, and whether the recovery key comes under this policy
+  (also question 4 of [the crypto-agility spike](crypto-agility.md#questions)).
+- **Randomized signing** of the recovery pair: the lead is putting it to
+  the owner
+  ([format note](recovery-key-signature-format.md#open-question-randomized-signing)).
+- **Crypto agility questions 1 and 2** (promoting slice 4; the
+  introduction state of a new key): open; question 3 is decided
+  ("blocking is at combo level", the owner, 2026-12-11).
+- **The exact policy key name for the hybrid** (`mldsa87+p384` is a
+  working name) and **the P-384 public-key encoding** (the raw point is
+  only recommended): [format note](recovery-key-signature-format.md#open-questions).
