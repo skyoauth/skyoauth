@@ -58,7 +58,10 @@
 //! applies. The two trust source reads (`GET` of both source paths,
 //! `SOURCE_READ_ROUTES`, a tenant `trust_admin`'s; [`source_reads`]) are
 //! driven on the same seeded sources: `ten_a`'s list, the single read of
-//! one of its sources and that of a missing source.
+//! one of its sources and that of a missing source. The instance security
+//! policy's read (`GET /admin/v1/instance-security-policy`,
+//! `POLICY_READ_ROUTES`, an instance `security_admin`'s; [`policy_reads`])
+//! is driven without and with a query, which it ignores.
 //!
 //! **The wire values come from the catalogue.** The status, `Content-Type`,
 //! `Cache-Control`, the absence of `Retry-After` and the body bytes of every
@@ -80,7 +83,9 @@
 //! operation-row writer after its audit event. The levers (revoke a
 //! credential, disable an identity, disable a binding) are pulled inside the
 //! tests, through the registry's own mutators, after a control shows the
-//! same key reading.
+//! same key reading. One test needs the instance before bootstrap and
+//! builds its own database instead: no bootstrap, so no policy row, and
+//! its operators written with `registry::test_support`.
 //!
 //! **The headers** ([`claim_headers`], [`key_headers`], [`header_sets`]):
 //! an `Authorization: Bearer` ID-token-shaped JWT whose claims name the
@@ -240,6 +245,29 @@
 //!   on the missing source), and a disabled binding those of a usable key
 //!   without the role (403), on the list and both single reads, writing
 //!   nothing.
+//! - **Only an instance `security_admin` reads the policy**
+//!   (`a22_neg_the_policy_read_is_one_403_for_every_credential_but_an_instance_security_admin`):
+//!   the admin reads the bootstrapped policy (200, exactly its six
+//!   members), without and with a query, the same bytes with every header
+//!   set; an instance `auditor` and the `trust_admin`, `auditor` and
+//!   `client_admin` of `ten_a` and of `ten_b` get, with every header set,
+//!   the 403 of an instance `auditor`'s operator list; no peer and a
+//!   never-registered key, with every header set, the one 401. Nothing is
+//!   written.
+//! - **Each lever flips the policy read**
+//!   (`a22_neg_each_lever_flips_the_policy_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role`):
+//!   the fixture's three levered instance `security_admin`s read the
+//!   admin's bytes before their levers; then a revoked credential and a
+//!   disabled identity get the bytes of a never-registered key (401), and
+//!   a disabled binding those of a usable key without the role (403),
+//!   writing nothing; the admin, still bound, reads the same bytes.
+//! - **Before bootstrap, the policy read refuses first**
+//!   (`a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential_before_its_503`):
+//!   with no policy row, no peer, a never-registered key and a credential
+//!   created disabled get the one 401 and usable keys without the role the
+//!   one 403, as with the row; only the instance `security_admin` reaches
+//!   the missing row, 503 `auth_unavailable` with `Retry-After: 1`, the
+//!   very answer of its toggle. Nothing is written.
 //!
 //! # Not covered here
 //!
@@ -254,7 +282,10 @@
 //!   without a usable peer. The keyset versions read's paging, objects and
 //!   cross-tenant answers are the A49 wire tests' and the service tests'
 //!   (`service/tests/admin_http_keysets.rs`), and so are the trust source
-//!   reads' (`service/tests/admin_http_sources_read.rs`).
+//!   reads' (`service/tests/admin_http_sources_read.rs`). The policy read's
+//!   object, query and router shapes are the A49 wire tests' and the
+//!   service tests' (`service/tests/admin_http_policy_read.rs`), and so are
+//!   an operator with no binding at all and a store that cannot be reached.
 //! - What a request with the right key but an expired or untrusted
 //!   certificate gets: a handshake matter, so the acceptor's.
 //! - The router's own unknown-path, method and query answers, the plan and
@@ -294,7 +325,7 @@ use skyoauth_service::{
 
 use tower::ServiceExt;
 
-use super::a49_wire::{seed_keysets, versions_uri};
+use super::a49_wire::{assert_no_audit_sink, assert_policy_members, seed_keysets, versions_uri};
 use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{
     Answer, FixedClock, SeededOperation, WireError, assert_wire_error, at, get_with, key,
@@ -637,6 +668,9 @@ async fn seed_path_operation(pool: &PgPool, path: Path) {
     .await;
 }
 
+/// The instance ID [`fixture`] bootstraps.
+const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22e1";
+
 /// The instance bootstrapped with `adm_first` ([`ADMIN`], instance
 /// `security_admin`); tenants `ten_a` and `ten_b`; the operators of the
 /// seed constants above, each with an enabled identity, credential and
@@ -649,7 +683,7 @@ async fn fixture() -> Fixture {
     bootstrap_instance(
         &mut transaction,
         &BootstrapRequest {
-            instance_id: "019a9f3c-5b2e-7c41-9d8e-0000000a22e1",
+            instance_id: INSTANCE_ID,
             admin_id: "adm_first",
             credential_id: "crd_first",
             public_identity: &key(ADMIN),
@@ -1841,7 +1875,9 @@ impl Fixture {
     /// `adm_sec_two` ([`SEC_TWO`]), then `widening_second_approver` turned
     /// on over the wire: the admin's toggle at the bootstrapped policy's
     /// revision 1 is a pending `instance_security_policy_update` (202), and
-    /// `adm_sec_two` approves it (200: the flag on, revision 2).
+    /// `adm_sec_two` approves it (200: the policy, exactly its six members,
+    /// the flag on, revision 2, the audit sink's two members present and
+    /// `null`).
     async fn gate_on(&self) {
         operator(
             &self.pool,
@@ -1864,6 +1900,9 @@ impl Fixture {
         let answer = self.call(Some(&key(SEC_TWO)), &approve, &[]).await;
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
         let policy = &answer.json()["object"];
+        let what = "the approve of the toggle on";
+        assert_policy_members(policy, what);
+        assert_no_audit_sink(policy, what);
         assert_eq!(policy["widening_second_approver"], true);
         assert_eq!(policy["revision"], 2);
     }
@@ -3071,4 +3110,403 @@ async fn a22_neg_each_lever_flips_the_trust_source_reads_to_the_answer_of_a_key_
         );
     }
     fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The instance security policy's read
+
+/// `adm_pol_client_b`: `ten_b`'s `client_admin`, seeded by the policy read
+/// test only.
+const POL_CLIENT_B: u8 = 0x46;
+
+/// The policy reads the policy tests drive: without and with a query
+/// (which the read ignores).
+fn policy_reads() -> [String; 2] {
+    [
+        INSTANCE_SECURITY_POLICY.to_owned(),
+        format!("{INSTANCE_SECURITY_POLICY}?x=1"),
+    ]
+}
+
+/// The bootstrapped policy of [`fixture`] as the read answers it.
+fn bootstrapped_policy() -> Value {
+    json!({
+        "instance_id": INSTANCE_ID,
+        "widening_second_approver": false,
+        "single_actor_mode": false,
+        "audit_sink_config_digest": null,
+        "audit_sink_validated_at": null,
+        "revision": 1,
+    })
+}
+
+impl Fixture {
+    /// `answer` is the admin's policy read: 200, JSON with the catalogue's
+    /// `Cache-Control`, the bootstrapped policy of exactly six members.
+    #[track_caller]
+    fn assert_reads_policy(&self, answer: &Answer, what: &str) {
+        let policy = self.assert_read_ok(answer, what);
+        assert_policy_members(&policy, what);
+        assert_no_audit_sink(&policy, what);
+        assert_eq!(policy, bootstrapped_policy(), "{what}");
+    }
+}
+
+/// The policy read is an instance `security_admin`'s alone, and no claim,
+/// token, session or header makes it anyone else's. The admin reads the
+/// bootstrapped policy (200, exactly its six members), without and with a
+/// query, the same bytes with every header set ([`header_sets`], each
+/// naming the admin's exact key). Every other usable credential (an
+/// instance `auditor`; `ten_a`'s `trust_admin`, `auditor` and
+/// `client_admin`; `ten_b`'s `trust_admin`, `auditor` and `client_admin`)
+/// gets, with every header set, byte for byte the 403 `forbidden` of an
+/// instance `auditor`'s operator list, another instance `security_admin`'s
+/// read; no peer and a key no row names get, with every header set, the
+/// 401 `unauthenticated` of an operation list without a peer. Nothing is
+/// written.
+#[tokio::test]
+async fn a22_neg_the_policy_read_is_one_403_for_every_credential_but_an_instance_security_admin() {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    operator(
+        &fixture.pool,
+        "pol_client_b",
+        POL_CLIENT_B,
+        AdminRole::ClientAdmin,
+        Some("ten_b"),
+        Some(Status::Enabled),
+    )
+    .await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let admin = key(ADMIN);
+    let sets = header_sets(&admin);
+    let reads = policy_reads();
+    let before = ledger(&fixture.pool).await;
+
+    // The controls: the admin reads, whatever the headers.
+    let plain = fixture.get(Some(&admin), &reads[0], &[]).await;
+    fixture.assert_reads_policy(&plain, &format!("GET {} as the admin", reads[0]));
+    for uri in &reads {
+        for (label, headers) in &sets {
+            let answer = fixture.get(Some(&admin), uri, headers).await;
+            assert_eq!(
+                answer, plain,
+                "GET {uri} as the admin, {label}: a header or the query changed the answer"
+            );
+        }
+    }
+
+    // The 403 of another instance security_admin's read.
+    let reference_403 = fixture.get(Some(&key(AUD_I)), OPERATORS, &[]).await;
+    assert_wire_error(
+        &reference_403,
+        &forbidden,
+        &format!("an instance auditor GET {OPERATORS}"),
+    );
+    let lacking = [
+        ("an instance auditor", AUD_I),
+        ("ten_a's trust_admin", TRUST_A),
+        ("ten_a's auditor", TARGET),
+        ("ten_a's client_admin", CLIENT_A),
+        ("ten_b's trust_admin", TRUST_B),
+        ("ten_b's auditor", AUD_B),
+        ("ten_b's client_admin", POL_CLIENT_B),
+    ];
+    let mut probed = 0;
+    for (who, seed) in lacking {
+        for uri in &reads {
+            for (label, headers) in &sets {
+                let what = format!("GET {uri} as {who}, {label}");
+                let answer = fixture.get(Some(&key(seed)), uri, headers).await;
+                assert_eq!(answer, reference_403, "{what}: not the one 403");
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, lacking.len() * reads.len() * sets.len());
+
+    // No peer, and a key no row names: the 401 of a read without a peer.
+    let list = "/admin/v1/tenants/ten_a/operations";
+    let reference_401 = fixture.get(None, list, &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        &format!("GET {list} without a peer"),
+    );
+    let unknown = key(UNKNOWN);
+    for (who, peer) in [
+        ("without a peer", None),
+        ("as a never-registered key", Some(unknown.as_str())),
+    ] {
+        for uri in &reads {
+            for (label, headers) in &sets {
+                let answer = fixture.get(peer, uri, headers).await;
+                assert_eq!(
+                    answer, reference_401,
+                    "GET {uri} {who}, {label}: not the one 401"
+                );
+            }
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the policy reads", &before, &after);
+    fixture.drop().await;
+}
+
+/// Each lever flips the policy read of an instance `security_admin`. The
+/// controls first: before its lever, each of the fixture's three levered
+/// instance `security_admin`s (`adm_revoked`, `adm_id_off`, `adm_bind_off`)
+/// reads byte for byte the admin's policy, without and with a query. Then a
+/// revoked credential and a disabled identity get byte for byte the answer
+/// of a never-registered key, the 401 `unauthenticated`, and a disabled
+/// binding, whose credential is still usable, the answer of a usable key
+/// without the role (`ten_a`'s `client_admin`), the 403 `forbidden`, as for
+/// the operator writes. Nothing is written. The control after the levers:
+/// the admin, still bound, reads the same bytes.
+#[tokio::test]
+async fn a22_neg_each_lever_flips_the_policy_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role()
+ {
+    let fixture = fixture().await;
+    let levered = [
+        ("adm_revoked", REVOKED),
+        ("adm_id_off", ID_OFF),
+        ("adm_bind_off", BIND_OFF),
+    ];
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let reads = policy_reads();
+
+    // The controls: before its lever, each reads as the admin.
+    let mut admin_answers = Vec::new();
+    for uri in &reads {
+        let reference = fixture.get(Some(&key(ADMIN)), uri, &[]).await;
+        fixture.assert_reads_policy(&reference, &format!("GET {uri} as the admin"));
+        for (name, seed) in levered {
+            let answer = fixture.get(Some(&key(seed)), uri, &[]).await;
+            assert_eq!(
+                answer, reference,
+                "GET {uri} as {name} before its lever: not the admin's answer"
+            );
+        }
+        admin_answers.push(reference);
+    }
+
+    // The levers.
+    let revoked =
+        registry::test_support::revoke_admin_credential(&fixture.pool, "crd_revoked", at(2))
+            .await
+            .unwrap();
+    assert_eq!(
+        (revoked.status, revoked.revoked_at),
+        (Status::Disabled, Some(at(2)))
+    );
+    let disabled = registry::test_support::disable_admin_identity(&fixture.pool, "adm_id_off")
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let binding = registry::test_support::update_admin_role_binding(
+        &fixture.pool,
+        "rb_bind_off",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+
+    let before = ledger(&fixture.pool).await;
+    for uri in &reads {
+        let unknown = fixture.get(Some(&key(UNKNOWN)), uri, &[]).await;
+        assert_wire_error(
+            &unknown,
+            &unauthenticated,
+            &format!("GET {uri} as a never-registered key"),
+        );
+        let role_less = fixture.get(Some(&key(CLIENT_A)), uri, &[]).await;
+        assert_wire_error(
+            &role_less,
+            &forbidden,
+            &format!("GET {uri} as ten_a's client_admin"),
+        );
+        for (lever, seed, reference) in [
+            ("a revoked credential", REVOKED, &unknown),
+            ("a disabled identity", ID_OFF, &unknown),
+            ("a disabled binding", BIND_OFF, &role_less),
+        ] {
+            let answer = fixture.get(Some(&key(seed)), uri, &[]).await;
+            assert_eq!(
+                &answer, reference,
+                "GET {uri} as {lever}: not the same answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a policy read after a lever", &before, &after);
+
+    // The control after the levers.
+    for (uri, reference) in reads.iter().zip(&admin_answers) {
+        let answer = fixture.get(Some(&key(ADMIN)), uri, &[]).await;
+        assert_eq!(
+            &answer, reference,
+            "GET {uri} as the admin after the levers"
+        );
+    }
+    fixture.drop().await;
+}
+
+/// Before bootstrap has inserted the policy row, the policy read still
+/// decides on the credential and the role first: on a database with no
+/// bootstrap (no policy row; the operators written with
+/// `registry::test_support`), no peer, a key no row names and a credential
+/// created disabled get the 401 `unauthenticated` of an operation list
+/// without a peer, and a usable credential without the role (an instance
+/// `auditor`, `ten_a`'s `trust_admin` and `client_admin`) the one 403
+/// `forbidden` of an instance `auditor`'s operator list, byte for byte,
+/// without and with a query; only the instance `security_admin` reaches
+/// the missing row: 503 `auth_unavailable` with `Retry-After: 1`, JSON with
+/// the catalogue's `Cache-Control`, and byte for byte the answer of its
+/// toggle (the toggle's `PolicyUnavailable`, through the same mapping;
+/// module docs of `admin_http`, "The instance security policy"). Nothing
+/// is written.
+#[tokio::test]
+async fn a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential_before_its_503() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    registry::test_support::create_tenant(
+        &pool,
+        &NewTenant {
+            id: "ten_a".into(),
+            name: "Tenant ten_a".into(),
+            secret_namespace: "ns_a".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let enabled = Some(Status::Enabled);
+    for (name, seed, role, tenant, credential) in [
+        ("first", ADMIN, AdminRole::SecurityAdmin, None, enabled),
+        ("aud_i", AUD_I, AdminRole::Auditor, None, enabled),
+        (
+            "trust_a",
+            TRUST_A,
+            AdminRole::TrustAdmin,
+            Some("ten_a"),
+            enabled,
+        ),
+        (
+            "client_a",
+            CLIENT_A,
+            AdminRole::ClientAdmin,
+            Some("ten_a"),
+            enabled,
+        ),
+        (
+            "cred_off",
+            CRED_OFF,
+            AdminRole::SecurityAdmin,
+            None,
+            Some(Status::Disabled),
+        ),
+    ] {
+        operator(&pool, name, seed, role, tenant, credential).await;
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM instance_security_policy")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "a policy row before bootstrap");
+    let router = admin_router(AdminState::new(pool.clone(), Arc::new(FixedClock)));
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let before = ledger(&pool).await;
+
+    let list = "/admin/v1/tenants/ten_a/operations";
+    let reference_401 = get_with(&router, None, list, &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        &format!("GET {list} without a peer"),
+    );
+    let reference_403 = get_with(&router, Some(&key(AUD_I)), OPERATORS, &[]).await;
+    assert_wire_error(
+        &reference_403,
+        &forbidden,
+        &format!("an instance auditor GET {OPERATORS}"),
+    );
+    let (unknown, cred_off) = (key(UNKNOWN), key(CRED_OFF));
+    let mut unavailable: Option<Answer> = None;
+    for uri in policy_reads() {
+        for (who, peer) in [
+            ("without a peer", None),
+            ("as a never-registered key", Some(unknown.as_str())),
+            ("as a credential created disabled", Some(cred_off.as_str())),
+        ] {
+            let answer = get_with(&router, peer, &uri, &[]).await;
+            assert_eq!(answer, reference_401, "GET {uri} {who}: not the one 401");
+        }
+        for (who, seed) in [
+            ("an instance auditor", AUD_I),
+            ("ten_a's trust_admin", TRUST_A),
+            ("ten_a's client_admin", CLIENT_A),
+        ] {
+            let answer = get_with(&router, Some(&key(seed)), &uri, &[]).await;
+            assert_eq!(answer, reference_403, "GET {uri} as {who}: not the one 403");
+        }
+        let what = format!("GET {uri} as the instance security_admin");
+        let answer = get_with(&router, Some(&key(ADMIN)), &uri, &[]).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{what}: {:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE),
+            reference_403.header(header::CONTENT_TYPE),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL),
+            reference_403.header(header::CACHE_CONTROL),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::RETRY_AFTER).as_deref(),
+            Some("1"),
+            "{what}"
+        );
+        assert_eq!(
+            &answer.body[..],
+            br#"{"error":"auth_unavailable"}"#,
+            "{what}"
+        );
+        let first = unavailable.get_or_insert_with(|| answer.clone());
+        assert_eq!(&answer, first, "{what}: not the one 503");
+    }
+    let unavailable = unavailable.unwrap();
+
+    // The toggle answers the same, through the same mapping.
+    let mut request = Request::builder()
+        .method(Method::PATCH)
+        .uri(INSTANCE_SECURITY_POLICY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"widening_second_approver": true, "expected_revision": 1}).to_string(),
+        ))
+        .unwrap();
+    request = with_admin_peer(request, &key(ADMIN));
+    let response = router.clone().oneshot(request).await.unwrap();
+    let toggle = Answer {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: to_bytes(response.into_body(), 1 << 20).await.unwrap(),
+    };
+    assert_eq!(toggle, unavailable, "the toggle before bootstrap");
+    let after = ledger(&pool).await;
+    assert_unchanged("the policy reads before bootstrap", &before, &after);
+    db.drop([pool]).await;
 }
