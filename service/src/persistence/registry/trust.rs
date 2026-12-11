@@ -11,8 +11,9 @@ use sqlx::{Connection as _, FromRow, PgExecutor, PgPool, Row, postgres::PgRow, t
 use crate::{algorithm_policy::PolicyKey, jwk::parse_stored};
 
 use super::{
-    NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError, Status,
-    TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges, micros,
+    KeyAlgorithm, NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, RegistryError,
+    Status, TrustKeyset, TrustKeysetChanges, TrustKeysetVersion, TrustSource, TrustSourceChanges,
+    micros,
     mirror::{CloseUnlessKept, SET_TIMEOUTS},
     model::{Origin, optional_since_epoch, required_timestamp, since_epoch, text, timestamp},
     tenant_compare_and_set, tenant_list_page, updated,
@@ -335,9 +336,9 @@ pub(crate) async fn update_trust_keyset_version<'e>(
 
 /// How many enabled keyset versions, of every tenant, hold a key on each
 /// signature algorithm policy key: the objects the start's WARN counts per
-/// flagged key (`docs/proposals/signature-algorithm-policy.md`, section 4;
-/// slice 1a counts keyset versions only, credentials and checkers have no
-/// stored algorithm yet).
+/// flagged key (`docs/proposals/signature-algorithm-policy.md`, section 4).
+/// The operator credentials and checkers on each key are counted apart
+/// ([`IdentityKeyCounts`], slice 1b).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyKeyCounts {
     /// Per policy key, the enabled versions with at least one key on it; a
@@ -458,6 +459,85 @@ pub async fn count_keyset_versions_by_policy_key(
             break;
         }
         after = rows.last().map(|(id, _, _)| id.clone());
+    }
+    transaction.commit().await?;
+    guard.keep();
+    Ok(counts)
+}
+
+/// How many enabled operator credentials and enabled resource server
+/// checkers hold a key on each signature algorithm policy key, by their
+/// stored `key_algorithm` (`0005`, `0003`): the rest of the start's WARN
+/// count per flagged key (`docs/proposals/signature-algorithm-policy.md`,
+/// section 4, slice 1b). Only `ed25519` and `p256` can be stored, so the
+/// other keys are never present.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityKeyCounts {
+    /// Per policy key, the enabled `admin_credential` rows on it (a revoked
+    /// credential is disabled, so never counted); a key with none is
+    /// absent.
+    pub admin_credentials: BTreeMap<PolicyKey, u64>,
+    /// Per policy key, the enabled `resource_server_checker` rows on it; a
+    /// key with none is absent.
+    pub checkers: BTreeMap<PolicyKey, u64>,
+}
+
+impl IdentityKeyCounts {
+    /// The enabled operator credentials with a key on `key`.
+    pub fn admin_credentials_on(&self, key: PolicyKey) -> u64 {
+        self.admin_credentials.get(&key).copied().unwrap_or(0)
+    }
+
+    /// The enabled checkers with a key on `key`.
+    pub fn checkers_on(&self, key: PolicyKey) -> u64 {
+        self.checkers.get(&key).copied().unwrap_or(0)
+    }
+}
+
+/// The statement of [`count_identities_by_policy_key`]: per table and
+/// stored `key_algorithm`, the number of enabled rows. One statement, so
+/// one snapshot.
+const COUNT_IDENTITY_KEYS: &str = "SELECT 'admin_credential' AS kind, key_algorithm, count(*) \
+     FROM admin_credential WHERE status = 'enabled' GROUP BY key_algorithm \
+     UNION ALL SELECT 'resource_server_checker', key_algorithm, count(*) \
+     FROM resource_server_checker WHERE status = 'enabled' GROUP BY key_algorithm";
+
+/// Counts the enabled operator credentials and the enabled checkers on
+/// each policy key ([`IdentityKeyCounts`]), by the algorithm each row
+/// stores. Bounded, cancel-safe and read only as
+/// [`count_keyset_versions_by_policy_key`]; takes no lock and writes
+/// nothing.
+///
+/// # Errors
+///
+/// [`RegistryError`] of the read, a timeout among them, or a decode error
+/// for a stored `key_algorithm` that is not `ed25519` or `p256` (which
+/// the columns' `CHECK` constraints refuse).
+pub async fn count_identities_by_policy_key(
+    pool: &PgPool,
+    bound: Duration,
+) -> Result<IdentityKeyCounts, RegistryError> {
+    let mut guard = CloseUnlessKept::acquire(pool).await?;
+    let mut transaction = guard.connection().begin_with(COUNT_BEGIN).await?;
+    sqlx::query(SET_TIMEOUTS)
+        .bind(format!("{}ms", bound.as_millis().max(1)))
+        .execute(&mut *transaction)
+        .await?;
+    let rows = sqlx::query(COUNT_IDENTITY_KEYS)
+        .fetch_all(&mut *transaction)
+        .await?;
+    let mut counts = IdentityKeyCounts::default();
+    for row in &rows {
+        let kind: String = row.try_get("kind")?;
+        let key_algorithm: KeyAlgorithm = text(row, "key_algorithm")?;
+        let count: i64 = row.try_get("count")?;
+        let counted = if kind == "admin_credential" {
+            &mut counts.admin_credentials
+        } else {
+            &mut counts.checkers
+        };
+        *counted.entry(key_algorithm.policy_key()).or_default() +=
+            u64::try_from(count).unwrap_or(0);
     }
     transaction.commit().await?;
     guard.keep();

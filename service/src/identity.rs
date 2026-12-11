@@ -78,6 +78,22 @@
 //! identity is a string of the signed plan, which the deployment-local
 //! transport derived here when it built the plan.
 //!
+//! # The key's algorithm
+//!
+//! The identity is a hash, so the algorithm of an enrolled key cannot be
+//! read back from it. [`canonical_public_identity_with_algorithm`] returns
+//! it with the identity ([`KeyAlgorithm`]: the accepted form the key
+//! passed), and every enrollment stores it beside the identity
+//! (`docs/proposals/signature-algorithm-policy.md`, section 4, slice 1):
+//! `admin_credential.key_algorithm` (immutable), at bootstrap, at an
+//! operator enrollment or credential add, and at a restore, which copies
+//! the value its challenge's issue recorded in
+//! `administrative_operation.credential_key_algorithm`, outside the signed
+//! plan; and `resource_server_checker.key_algorithm`, written at a
+//! checker's create and rewritten with its key at a rotation.
+//! [`canonical_public_identity`] keeps its signature and refuses exactly the
+//! same keys.
+//!
 //! # Key validity
 //!
 //! Weak, non-canonical and undecodable keys are refused at every enrollment
@@ -176,7 +192,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::jwk::EcCurve;
 use crate::jwk::point::check_ec;
-use crate::persistence::registry::recovery_key;
+use crate::persistence::registry::{KeyAlgorithm, recovery_key};
 
 /// The largest accepted DER `SubjectPublicKeyInfo`: 4 KiB covers RSA keys
 /// up to 16384 bits (about 2.1 KB) and ML-DSA-87 keys (about 2.6 KB)
@@ -269,14 +285,32 @@ const UNCOMPRESSED_POINT: u8 = 0x04;
 
 /// The canonical public identity of the key whose DER
 /// `SubjectPublicKeyInfo` is `spki_der` (see the module documentation).
+/// [`canonical_public_identity_with_algorithm`] also returns the key's
+/// algorithm.
 pub fn canonical_public_identity(spki_der: &[u8]) -> Result<String, IdentityError> {
+    canonical_public_identity_with_algorithm(spki_der).map(|(identity, _)| identity)
+}
+
+/// The canonical public identity of the key whose DER
+/// `SubjectPublicKeyInfo` is `spki_der`, as [`canonical_public_identity`]
+/// derives it, with the key's algorithm, the accepted form it passed (see
+/// "One form per accepted algorithm" in the module documentation). Every
+/// enrollment stores both: `admin_credential.key_algorithm`,
+/// `resource_server_checker.key_algorithm`, and a recovery challenge's
+/// `administrative_operation.credential_key_algorithm`
+/// (`docs/proposals/signature-algorithm-policy.md`, section 4, slice 1),
+/// since the algorithm cannot be read back from the hash. It refuses
+/// exactly what [`canonical_public_identity`] refuses.
+pub fn canonical_public_identity_with_algorithm(
+    spki_der: &[u8],
+) -> Result<(String, KeyAlgorithm), IdentityError> {
     if spki_der.is_empty() {
         return Err(IdentityError::Empty);
     }
     if spki_der.len() > MAX_SPKI_DER_BYTES {
         return Err(IdentityError::TooLarge);
     }
-    check_accepted_key(&check_spki(spki_der)?)?;
+    let algorithm = check_accepted_key(&check_spki(spki_der)?)?;
     let digest = Sha256::digest(spki_der);
     let mut identity = String::with_capacity(PUBLIC_IDENTITY_PREFIX.len() + 64);
     identity.push_str(PUBLIC_IDENTITY_PREFIX);
@@ -285,7 +319,7 @@ pub fn canonical_public_identity(spki_der: &[u8]) -> Result<String, IdentityErro
         identity.push(char::from(HEX[usize::from(byte >> 4)]));
         identity.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    Ok(identity)
+    Ok((identity, algorithm))
 }
 
 /// The parts of a structurally valid `SubjectPublicKeyInfo` that
@@ -552,32 +586,27 @@ fn check_spki(der: &[u8]) -> Result<Spki<'_>, IdentityError> {
 /// [`check_spki`] has checked fixes every other byte, so each is one byte
 /// layout (44 and 91 bytes). Then the key itself (see "Key validity"):
 /// [`recovery_key`] for Ed25519 and [`check_ec`] for P-256, whose refusals
-/// are all [`IdentityError::UnsupportedKey`].
-fn check_accepted_key(spki: &Spki<'_>) -> Result<(), IdentityError> {
+/// are all [`IdentityError::UnsupportedKey`]. Returns the algorithm of the
+/// form the key passed.
+fn check_accepted_key(spki: &Spki<'_>) -> Result<KeyAlgorithm, IdentityError> {
     let accepted = match spki.algorithm {
-        ID_ED25519 => {
-            spki.parameters.is_none()
-                && spki.key.len() == ED25519_KEY_OCTETS
-                && recovery_key(spki.key).is_ok()
-        }
-        ID_EC_PUBLIC_KEY => {
-            matches!(
-                spki.parameters,
-                Some(Element {
-                    tag: OBJECT_IDENTIFIER,
-                    contents: SECP256R1
-                })
-            ) && spki.key.len() == P256_POINT_OCTETS
-                && spki.key[0] == UNCOMPRESSED_POINT
-                && check_ec(EcCurve::P256, &spki.key[1..33], &spki.key[33..]).is_ok()
-        }
-        _ => false,
+        ID_ED25519 => (spki.parameters.is_none()
+            && spki.key.len() == ED25519_KEY_OCTETS
+            && recovery_key(spki.key).is_ok())
+        .then_some(KeyAlgorithm::Ed25519),
+        ID_EC_PUBLIC_KEY => (matches!(
+            spki.parameters,
+            Some(Element {
+                tag: OBJECT_IDENTIFIER,
+                contents: SECP256R1
+            })
+        ) && spki.key.len() == P256_POINT_OCTETS
+            && spki.key[0] == UNCOMPRESSED_POINT
+            && check_ec(EcCurve::P256, &spki.key[1..33], &spki.key[33..]).is_ok())
+        .then_some(KeyAlgorithm::P256),
+        _ => None,
     };
-    if accepted {
-        Ok(())
-    } else {
-        Err(IdentityError::UnsupportedKey)
-    }
+    accepted.ok_or(IdentityError::UnsupportedKey)
 }
 
 /// The structural tests build most of their inputs on the RFC 8410 key with
@@ -807,6 +836,45 @@ mod tests {
             canonical_public_identity(&ED25519),
             canonical_public_identity(&P256)
         );
+    }
+
+    /// The sibling returns the same identity with the algorithm of the form
+    /// the key passed, `ed25519` or `p256` (its stored text and its policy
+    /// key's name), and refuses exactly what `canonical_public_identity`
+    /// refuses.
+    #[test]
+    fn the_sibling_returns_the_algorithm_with_the_identity() {
+        let rfc8032 = unhex(
+            "302a300506032b6570032100\
+             d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        );
+        for (der, algorithm, name) in [
+            (&ED25519[..], KeyAlgorithm::Ed25519, "ed25519"),
+            (&rfc8032[..], KeyAlgorithm::Ed25519, "ed25519"),
+            (&P256[..], KeyAlgorithm::P256, "p256"),
+        ] {
+            let (identity, derived) = canonical_public_identity_with_algorithm(der).unwrap();
+            assert_eq!(identity, canonical_public_identity(der).unwrap());
+            assert_eq!(derived, algorithm);
+            assert_eq!(derived.as_str(), name);
+            assert_eq!(derived.policy_key().name(), name);
+            assert_eq!(name.parse::<KeyAlgorithm>(), Ok(algorithm));
+        }
+        for refused in [
+            &[][..],
+            &ED25519[..43],
+            &P256[..90],
+            &spki(ED25519_ALGORITHM, &[0; 33])[..],
+        ] {
+            assert_eq!(
+                canonical_public_identity_with_algorithm(refused).map(|(_, a)| a),
+                canonical_public_identity(refused).map(|_| KeyAlgorithm::Ed25519),
+            );
+            assert!(canonical_public_identity(refused).is_err());
+        }
+        for other in ["", "Ed25519", "P256", "p384", "ed25519 ", "rsa"] {
+            assert!(other.parse::<KeyAlgorithm>().is_err(), "{other:?}");
+        }
     }
 
     /// Every other algorithm, and every other form of the two accepted

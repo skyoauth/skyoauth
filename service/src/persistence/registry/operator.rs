@@ -47,11 +47,12 @@
 //!
 //! [`create_admin_credential`] takes the DER `SubjectPublicKeyInfo` of the
 //! operator's mTLS key ([`NewAdminCredentialKey`]), never an identity
-//! string: it derives `public_identity` itself with
-//! [`canonical_public_identity`], so a key that is not a valid Ed25519 or
-//! ECDSA P-256 key in its one accepted DER form is refused with that
-//! function's [`IdentityError`] (identity-registry section 7.3; the lead,
-//! 2026-11-24). It checks `trust_anchor_ref` with
+//! string: it derives `public_identity` and the key's `key_algorithm`
+//! (`ed25519` or `p256`) itself with
+//! [`canonical_public_identity_with_algorithm`], so a key that is not a
+//! valid Ed25519 or ECDSA P-256 key in its one accepted DER form is refused
+//! with that function's [`IdentityError`] (identity-registry section 7.3;
+//! the lead, 2026-11-24). It checks `trust_anchor_ref` with
 //! [`is_valid_trust_anchor_ref`], the one format check of every enrollment
 //! (the deployment-local transport and [`bootstrap_instance`]'s caller use
 //! it too): the name of the configured trust anchor of the mTLS chain,
@@ -62,13 +63,19 @@
 //! itself, or fixed text for the anchor), before any statement runs.
 //!
 //! [`insert_admin_credential`] is the floor underneath: it stores a
-//! [`NewAdminCredential`]'s `public_identity` as given, with only the
-//! database's checks. It is called by [`create_admin_credential`] with the
-//! identity it derived and by [`restore_operator`](super::restore_operator)
-//! with the identity of the signed restoration plan, which the
-//! deployment-local transport derived from the DER key when it issued the
-//! challenge; tests reach it through `test_support::create_admin_credential`
-//! to set up rows with any identity string.
+//! [`NewAdminCredential`]'s `public_identity` and the `key_algorithm` it is
+//! given as given, with only the database's checks. It is called by
+//! [`create_admin_credential`] with the identity and algorithm it derived
+//! and by [`restore_operator`](super::restore_operator) with the identity
+//! of the signed restoration plan, which the deployment-local transport
+//! derived from the DER key when it issued the challenge, and the
+//! algorithm the issue recorded on the operation row, outside the plan
+//! (`docs/proposals/signature-algorithm-policy.md`, section 5, "Restore:
+//! the replacement key's algorithm"); tests reach it through
+//! `test_support::create_admin_credential` to set up rows with any identity
+//! string, which records `ed25519` (an identity string has no key).
+//! `key_algorithm` is immutable (`0005`'s `admin_credential_immutable`) and
+//! not in the runtime role's `UPDATE` list: a new key is a new credential.
 //!
 //! [`bootstrap_instance`]: super::bootstrap_instance
 //!
@@ -396,12 +403,13 @@ use std::time::SystemTime;
 
 use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction, postgres::PgRow};
 
+use super::KeyAlgorithm;
 use super::{
     AdminRole, Page, RegistryError, Status, list_page, micros,
     model::{Origin, required_timestamp, since_epoch, text, timestamp},
     updated,
 };
-use crate::identity::{IdentityError, canonical_public_identity};
+use crate::identity::{IdentityError, canonical_public_identity_with_algorithm};
 
 /// The longest `trust_anchor_ref`, in bytes (`0005`).
 pub const MAX_TRUST_ANCHOR_REF: usize = 2048;
@@ -447,11 +455,14 @@ pub(super) fn check_trust_anchor_ref(value: &str) -> Result<(), RegistryError> {
 }
 
 /// The canonical public identity of the DER `SubjectPublicKeyInfo`
-/// `public_key_der` ([`canonical_public_identity`]); a key it refuses is
+/// `public_key_der` and the key's algorithm
+/// ([`canonical_public_identity_with_algorithm`]); a key it refuses is
 /// [`RegistryError::Other`] wrapping the [`IdentityError`] as an encode
 /// error, which names no input byte.
-pub(super) fn derive_public_identity(public_key_der: &[u8]) -> Result<String, RegistryError> {
-    canonical_public_identity(public_key_der)
+pub(super) fn derive_public_identity(
+    public_key_der: &[u8],
+) -> Result<(String, KeyAlgorithm), RegistryError> {
+    canonical_public_identity_with_algorithm(public_key_der)
         .map_err(|err: IdentityError| sqlx::Error::Encode(Box::new(err)).into())
 }
 
@@ -515,6 +526,11 @@ pub struct NewAdminIdentity {
 
 /// A registered mTLS public credential of an operator (design section 7.2;
 /// T13.1). Every column but `status` and `revoked_at` is immutable.
+///
+/// The row's `key_algorithm` (`0005`) is not a member: the workspace's
+/// tests build this type as a struct literal, so a member would change
+/// every one of them; the readers that need it read the column (the
+/// start's count, [`count_identities_by_policy_key`](super::count_identities_by_policy_key)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCredential {
     pub id: String,
@@ -580,7 +596,8 @@ pub struct NewAdminCredentialKey {
     pub admin_id: String,
     /// The DER `SubjectPublicKeyInfo` of the operator's mTLS key: a valid
     /// Ed25519 or ECDSA P-256 key in its one accepted form
-    /// ([`canonical_public_identity`]).
+    /// ([`canonical_public_identity_with_algorithm`]), from which the
+    /// writer derives `public_identity` and `key_algorithm`.
     pub public_key_der: Vec<u8>,
     /// Checked with [`is_valid_trust_anchor_ref`].
     pub trust_anchor_ref: String,
@@ -974,7 +991,8 @@ pub(crate) async fn disable_enabled_admin_identity<'e>(
 
 /// Registers a credential of an existing operator, unrevoked, for the key
 /// whose DER `SubjectPublicKeyInfo` is `new.public_key_der`: derives its
-/// `public_identity` with [`canonical_public_identity`] and checks
+/// `public_identity` and `key_algorithm` with
+/// [`canonical_public_identity_with_algorithm`] and checks
 /// `trust_anchor_ref` with [`is_valid_trust_anchor_ref`], both before any
 /// statement (a refusal is [`RegistryError::Other`] wrapping an encode
 /// error; see the module documentation, "The credential's identity and
@@ -983,7 +1001,7 @@ pub(crate) async fn create_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminCredentialKey,
 ) -> Result<AdminCredential, RegistryError> {
-    let public_identity = derive_public_identity(&new.public_key_der)?;
+    let (public_identity, key_algorithm) = derive_public_identity(&new.public_key_der)?;
     check_trust_anchor_ref(&new.trust_anchor_ref)?;
     insert_admin_credential(
         executor,
@@ -994,26 +1012,34 @@ pub(crate) async fn create_admin_credential<'e>(
             trust_anchor_ref: new.trust_anchor_ref.clone(),
             status: new.status,
         },
+        key_algorithm,
     )
     .await
 }
 
 /// Registers a credential of an existing operator, unrevoked, with
-/// `new.public_identity` as given: the floor of [`create_admin_credential`],
-/// and the writer of a restoration's replacement, whose identity the signed
-/// plan holds. Only the database checks the values. A `public_identity`
-/// already registered, revoked or not, is [`RegistryError::AlreadyExists`]
-/// with `admin_credential_public_identity_key`. Locks the `recovery_state`
-/// row `FOR SHARE` before it inserts (see the module documentation, "Writes
-/// and a restoration").
+/// `new.public_identity` and `key_algorithm` as given: the floor of
+/// [`create_admin_credential`], and the writer of a restoration's
+/// replacement, whose identity the signed plan holds and whose algorithm
+/// the challenge's operation row holds. Only the database checks the
+/// values. A `public_identity` already registered, revoked or not, is
+/// [`RegistryError::AlreadyExists`] with
+/// `admin_credential_public_identity_key`. Locks the `recovery_state` row
+/// `FOR SHARE` before it inserts (see the module documentation, "Writes and
+/// a restoration").
+///
+/// `key_algorithm` is a parameter, not a member of [`NewAdminCredential`],
+/// whose shape the workspace's tests build as a struct literal.
 pub(super) async fn insert_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminCredential,
+    key_algorithm: KeyAlgorithm,
 ) -> Result<AdminCredential, RegistryError> {
     Ok(sqlx::query_as(concat!(
         share_recovery_state!(),
-        "INSERT INTO admin_credential (id, admin_id, public_identity, trust_anchor_ref, status) \
-         SELECT $1, $2, $3, $4, $5 ",
+        "INSERT INTO admin_credential \
+         (id, admin_id, public_identity, trust_anchor_ref, status, key_algorithm) \
+         SELECT $1, $2, $3, $4, $5, $6 ",
         after_recovery_state!(),
         " RETURNING ",
         credential_columns!()
@@ -1023,6 +1049,7 @@ pub(super) async fn insert_admin_credential<'e>(
     .bind(&new.public_identity)
     .bind(&new.trust_anchor_ref)
     .bind(new.status.as_str())
+    .bind(key_algorithm.as_str())
     .fetch_one(executor)
     .await?)
 }
@@ -1449,7 +1476,10 @@ mod tests {
         spki.extend([0x11; 32]);
         assert_eq!(
             derive_public_identity(&spki).unwrap(),
-            canonical_public_identity(&spki).unwrap()
+            (
+                crate::identity::canonical_public_identity(&spki).unwrap(),
+                KeyAlgorithm::Ed25519
+            )
         );
         for (bad, expected) in [
             (&[][..], IdentityError::Empty),

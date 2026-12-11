@@ -1741,8 +1741,10 @@ mod tests {
             sqlx::raw_sql(
                 "INSERT INTO admin_identity (id, status, created_at) \
                    VALUES ('adm_probe', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
-                 INSERT INTO admin_credential (id, admin_id, public_identity, trust_anchor_ref, status) \
-                   VALUES ('crd_adm_probe', 'adm_probe', 'key_adm_probe', 'deployment/operator-ca', 'enabled');",
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+                   VALUES ('crd_adm_probe', 'adm_probe', 'key_adm_probe', 'ed25519', \
+                   'deployment/operator-ca', 'enabled');",
             )
             .execute(pool)
             .await

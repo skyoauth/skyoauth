@@ -48,8 +48,8 @@ const SEED: &str = r#"
          '["https://identity.example.com"]', '["RS256"]', '{}', 'on_demand_jwt', NULL, 'single_use', 'enabled');
     INSERT INTO admin_identity VALUES ('adm_1', 'enabled'), ('adm_2', 'enabled');
     INSERT INTO admin_credential VALUES
-        ('crd_1', 'adm_1', 'sha256:aa', 'ops-ca', 'enabled', NULL),
-        ('crd_2', 'adm_2', 'sha256:13d29e4a916a98f85b3637e0dbafd3c1bda532d9029737d021b920e0981ff9d9', 'ops-ca', 'enabled', NULL);
+        ('crd_1', 'adm_1', 'sha256:aa', 'ed25519', 'ops-ca', 'enabled', NULL),
+        ('crd_2', 'adm_2', 'sha256:13d29e4a916a98f85b3637e0dbafd3c1bda532d9029737d021b920e0981ff9d9', 'ed25519', 'ops-ca', 'enabled', NULL);
     INSERT INTO admin_role_binding VALUES
         ('rb_1', 'adm_1', 'security_admin', NULL, 'enabled'),
         ('rb_2', 'adm_2', 'security_admin', NULL, 'enabled'),
@@ -110,6 +110,7 @@ const CREDENTIAL: Row = &[
     ("id", "'crd_x'"),
     ("admin_id", "'adm_1'"),
     ("public_identity", "'sha256:bb'"),
+    ("key_algorithm", "'ed25519'"),
     ("trust_anchor_ref", "'ops-ca'"),
     ("status", "'enabled'"),
 ];
@@ -718,6 +719,8 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
         ("administrative_operation", "approves_operation_id"),
         ("administrative_operation", "challenge_hash"),
         ("administrative_operation", "consumed_at"),
+        // The replacement key's algorithm of a recovery challenge only.
+        ("administrative_operation", "credential_key_algorithm"),
         ("administrative_operation", "expires_at"),
         ("administrative_operation", "revocation_operation_id"),
         ("administrative_operation", "revoked_at"),
@@ -849,10 +852,13 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
     };
     let status = "CHECK ((status = ANY (ARRAY['enabled'::text, 'disabled'::text])))".to_string();
     let revision = "CHECK ((revision >= 1))".to_string();
+    let key_algorithm =
+        |column: &str| format!("CHECK (({column} = ANY (ARRAY['ed25519'::text, 'p256'::text])))");
     let mut expected: Vec<(String, String)> = [
         ("admin_credential_admin_id_octet_length_check", at_most("admin_id", 255)),
         ("admin_credential_id_check", non_empty("id")),
         ("admin_credential_id_octet_length_check", at_most("id", 255)),
+        ("admin_credential_key_algorithm_check", key_algorithm("key_algorithm")),
         ("admin_credential_public_identity_check", non_empty("public_identity")),
         (
             "admin_credential_public_identity_octet_length_check",
@@ -921,6 +927,15 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
         (
             "administrative_operation_consumed_before_expiry_check",
             "CHECK ((consumed_at < expires_at))".to_string(),
+        ),
+        (
+            "administrative_operation_credential_key_algorithm_check",
+            key_algorithm("credential_key_algorithm"),
+        ),
+        (
+            "administrative_operation_credential_key_algorithm_kind_check",
+            "CHECK (((credential_key_algorithm IS NULL) OR (kind = 'operator_restoration'::text)))"
+                .to_string(),
         ),
         (
             "administrative_operation_expected_revision_check",
@@ -1245,6 +1260,7 @@ async fn required_columns_reject_null() {
         "id",
         "admin_id",
         "public_identity",
+        "key_algorithm",
         "trust_anchor_ref",
         "status",
     ] {
@@ -1623,7 +1639,7 @@ async fn the_largest_keys_fit_their_indexes() {
                NULL, NULL, NULL, NULL, NULL, NULL, NULL, '["aud"]', '["RS256"]', '{{}}', 'on_demand_jwt', NULL,
                'single_use', 'enabled');
            INSERT INTO admin_identity VALUES ({a}, 'enabled');
-           INSERT INTO admin_credential VALUES ({c}, {a}, {}, 'ops-ca', 'enabled', NULL);
+           INSERT INTO admin_credential VALUES ({c}, {a}, {}, 'ed25519', 'ops-ca', 'enabled', NULL);
            INSERT INTO admin_role_binding VALUES ({r}, {a}, 'auditor', {t}, 'enabled');
            INSERT INTO administrative_operation VALUES
                ({o}, {t}, {a}, 'tenant.update', sha512('o'), 1, '{{}}', NULL, NULL, NULL, NULL, NULL, NULL, 1, 'pending', {e});
@@ -1696,21 +1712,36 @@ async fn operator_credentials_are_registered_once_and_revoked_for_good() {
         SK001 UPDATE admin_identity SET id = 'adm_9' WHERE id = 'adm_1'
         SK001 UPDATE admin_identity SET created_at = '2020-01-01Z' WHERE id = 'adm_1'
         23503 ALTER TABLE admin_identity DISABLE TRIGGER USER; DELETE FROM admin_identity WHERE id = 'adm_1'
-        23503 INSERT INTO admin_credential VALUES ('crd_3', 'adm_9', 'sha256:cc', 'ops-ca', 'enabled', NULL)
-        23505 INSERT INTO admin_credential VALUES ('crd_1', 'adm_1', 'sha256:cc', 'ops-ca', 'enabled', NULL)
-        23505 INSERT INTO admin_credential VALUES ('crd_3', 'adm_2', 'sha256:aa', 'ops-ca', 'enabled', NULL)
-        23514 INSERT INTO admin_credential VALUES ('', 'adm_1', 'sha256:cc', 'ops-ca', 'enabled', NULL)
-        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', '', 'ops-ca', 'enabled', NULL)
-        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', '', 'enabled', NULL)
-        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ops-ca', 'revoked', NULL)
-        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ops-ca', 'active', NULL)
-        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ops-ca', 'enabled', '2026-11-20Z')
+        23503 INSERT INTO admin_credential VALUES ('crd_3', 'adm_9', 'sha256:cc', 'ed25519', 'ops-ca', 'enabled', NULL)
+        23505 INSERT INTO admin_credential VALUES ('crd_1', 'adm_1', 'sha256:cc', 'ed25519', 'ops-ca', 'enabled', NULL)
+        23505 INSERT INTO admin_credential VALUES ('crd_3', 'adm_2', 'sha256:aa', 'ed25519', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('', 'adm_1', 'sha256:cc', 'ed25519', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', '', 'ed25519', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ed25519', '', 'enabled', NULL)
+        23502 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', NULL, 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'Ed25519', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'P256', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'p384', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ed25519 ', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', '', 'ops-ca', 'enabled', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ed25519', 'ops-ca', 'revoked', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ed25519', 'ops-ca', 'active', NULL)
+        23514 INSERT INTO admin_credential VALUES ('crd_3', 'adm_1', 'sha256:cc', 'ed25519', 'ops-ca', 'enabled', '2026-11-20Z')
         SK001 UPDATE admin_credential SET id = 'crd_9' WHERE id = 'crd_1'
         SK001 UPDATE admin_credential SET admin_id = 'adm_2' WHERE id = 'crd_1'
         SK001 UPDATE admin_credential SET public_identity = 'sha256:cc' WHERE id = 'crd_1'
+        SK001 UPDATE admin_credential SET key_algorithm = 'p256' WHERE id = 'crd_1'
         SK001 UPDATE admin_credential SET trust_anchor_ref = 'other-ca' WHERE id = 'crd_1'
         23514 UPDATE admin_credential SET revoked_at = '2026-11-20Z' WHERE id = 'crd_1'
     ").await;
+    // Both canonical names are accepted.
+    run(
+        &pool,
+        "INSERT INTO admin_credential VALUES
+             ('crd_3', 'adm_1', 'sha256:c3', 'ed25519', 'ops-ca', 'enabled', NULL),
+             ('crd_4', 'adm_1', 'sha256:c4', 'p256', 'ops-ca', 'enabled', NULL)",
+    )
+    .await;
     // Disable and re-enable, then revoke: revocation disables for good.
     run(
         &pool,
@@ -1726,7 +1757,7 @@ async fn operator_credentials_are_registered_once_and_revoked_for_good() {
         SK001 UPDATE admin_credential SET revoked_at = NULL, status = 'enabled' WHERE id = 'crd_1'
         SK001 UPDATE admin_credential SET revoked_at = '2026-11-21Z' WHERE id = 'crd_1'
         23514 UPDATE admin_credential SET status = 'enabled' WHERE id = 'crd_1'
-        23505 INSERT INTO admin_credential VALUES ('crd_3', 'adm_2', 'sha256:aa', 'ops-ca', 'enabled', NULL)
+        23505 INSERT INTO admin_credential VALUES ('crd_3', 'adm_2', 'sha256:aa', 'ed25519', 'ops-ca', 'enabled', NULL)
     ").await;
     let row: (String, bool) = sqlx::query_as(
         "SELECT status, revoked_at = '2026-11-20Z' FROM admin_credential WHERE id = 'crd_1'",
@@ -1928,10 +1959,46 @@ async fn administrative_operation_keeps_its_plan_and_references() {
                 ]),
             ),
             ("SK001", op(&[("revision", "2")])),
+            // The replacement key's algorithm: a canonical name, and only
+            // on a recovery challenge (signature-algorithm-policy, slice 1b).
+            ("23514", op(&[("credential_key_algorithm", "'ed25519'")])),
+            (
+                "23514",
+                op(&[
+                    ("kind", "'operator_restoration'"),
+                    ("credential_key_algorithm", "'Ed25519'"),
+                ]),
+            ),
+            (
+                "23514",
+                op(&[
+                    ("kind", "'operator_restoration'"),
+                    ("credential_key_algorithm", "'p384'"),
+                ]),
+            ),
+            (
+                "23514",
+                op(&[
+                    ("kind", "'operator_restoration'"),
+                    ("credential_key_algorithm", "''"),
+                ]),
+            ),
         ],
     )
     .await;
+    run_owned(
+        &pool,
+        op(&[
+            ("id", "'op_k'"),
+            ("kind", "'operator_restoration'"),
+            ("credential_key_algorithm", "'p256'"),
+        ]),
+    )
+    .await;
     rejects(&pool, r#"
+        SK001 UPDATE administrative_operation SET credential_key_algorithm = 'p256', revision = revision + 1 WHERE id = 'op_4'
+        SK001 UPDATE administrative_operation SET credential_key_algorithm = 'ed25519', revision = revision + 1 WHERE id = 'op_k'
+        SK001 UPDATE administrative_operation SET credential_key_algorithm = NULL, revision = revision + 1 WHERE id = 'op_k'
         SK001 UPDATE administrative_operation SET id = 'op_9', revision = revision + 1 WHERE id = 'op_3'
         SK001 UPDATE administrative_operation SET tenant_id = 'ten_b', revision = revision + 1 WHERE id = 'op_3'
         SK001 UPDATE administrative_operation SET tenant_id = NULL, revision = revision + 1 WHERE id = 'op_3'
@@ -1984,7 +2051,7 @@ async fn administrative_operation_keeps_its_plan_and_references() {
     .await;
     assert_eq!(
         revisions(&pool, "administrative_operation", "id").await,
-        [1, 1, 2, 1]
+        [1, 1, 2, 1, 1]
     );
     db.drop([pool]).await;
 }
@@ -2688,7 +2755,7 @@ async fn references_hold_back_deletes_and_are_never_deferred() {
         &pool,
         "INSERT INTO tenant VALUES ('ten_r', 'r', 'ns_r', 'enabled'), ('ten_o', 'o', 'ns_o', 'enabled');
          INSERT INTO admin_identity VALUES ('adm_c', 'enabled'), ('adm_r', 'enabled');
-         INSERT INTO admin_credential VALUES ('crd_c', 'adm_c', 'sha256:cc', 'ops-ca', 'enabled', NULL);
+         INSERT INTO admin_credential VALUES ('crd_c', 'adm_c', 'sha256:cc', 'ed25519', 'ops-ca', 'enabled', NULL);
          INSERT INTO admin_role_binding VALUES ('rb_r', 'adm_r', 'auditor', 'ten_r', 'enabled');
          ALTER TABLE administrative_operation DISABLE TRIGGER administrative_operation_audit_check;
          INSERT INTO administrative_operation VALUES
@@ -2877,7 +2944,7 @@ async fn operator_guards_hold_under_replica_role() {
     // (migrations/README.md "Limits").
     run(
         &mut *conn,
-        "INSERT INTO admin_credential VALUES ('crd_9', 'adm_missing', 'sha256:99', 'ops-ca', 'enabled', NULL)",
+        "INSERT INTO admin_credential VALUES ('crd_9', 'adm_missing', 'sha256:99', 'ed25519', 'ops-ca', 'enabled', NULL)",
     )
     .await;
     conn.close().await.unwrap();

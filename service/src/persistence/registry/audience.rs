@@ -29,7 +29,7 @@ macro_rules! assignment_columns {
 /// `SELECT … FROM resource_server_checker` and `RETURNING`.
 macro_rules! checker_columns {
     () => {
-        "id, resource_server_id, public_mtls_identity, status, revision, \
+        "id, resource_server_id, public_mtls_identity, key_algorithm, status, revision, \
          ARRAY(SELECT t.tenant_id FROM resource_server_checker_tenant t \
          WHERE t.checker_id = resource_server_checker.id \
          ORDER BY t.tenant_id COLLATE \"C\") AS allowed_tenant_ids"
@@ -215,13 +215,14 @@ pub(crate) async fn create_resource_server_checker<'e>(
 ) -> Result<ResourceServerChecker, RegistryError> {
     Ok(sqlx::query_as(concat!(
         "INSERT INTO resource_server_checker \
-         (id, resource_server_id, public_mtls_identity, status) VALUES ($1, $2, $3, $4) \
-         RETURNING ",
+         (id, resource_server_id, public_mtls_identity, key_algorithm, status) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING ",
         checker_columns!()
     ))
     .bind(&new.id)
     .bind(&new.resource_server_id)
     .bind(&new.public_mtls_identity)
+    .bind(new.key_algorithm.as_str())
     .bind(new.status.as_str())
     .fetch_one(executor)
     .await?)
@@ -267,12 +268,13 @@ pub(crate) async fn update_resource_server_checker<'e>(
 ) -> Result<ResourceServerChecker, RegistryError> {
     let row = sqlx::query(compare_and_set!(
         "resource_server_checker",
-        "public_mtls_identity = $3, status = $4",
+        "public_mtls_identity = $3, key_algorithm = $4, status = $5",
         checker_columns!()
     ))
     .bind(id)
     .bind(expected_revision)
     .bind(&changes.public_mtls_identity)
+    .bind(changes.key_algorithm.as_str())
     .bind(changes.status.as_str())
     .fetch_one(executor)
     .await?;

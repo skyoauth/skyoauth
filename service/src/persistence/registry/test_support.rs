@@ -110,9 +110,9 @@ use sqlx::{PgExecutor, Postgres, Transaction};
 use super::{
     AdminCredential, AdminIdentity, AdminRoleBinding, AdminRoleBindingChanges,
     AdministrativeOperation, AudienceTenantAssignment, AudienceTenantAssignmentChanges, AuditEvent,
-    EgressAllowlistEntry, NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity,
-    NewAdminRoleBinding, NewAdministrativeOperation, NewAudienceTenantAssignment, NewAuditEvent,
-    NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
+    EgressAllowlistEntry, KeyAlgorithm, NewAdminCredential, NewAdminCredentialKey,
+    NewAdminIdentity, NewAdminRoleBinding, NewAdministrativeOperation, NewAudienceTenantAssignment,
+    NewAuditEvent, NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
     NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant,
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
     PrincipalBindingChanges, PrincipalPatch, RegistryError, ResourceAction, ResourceActionChanges,
@@ -178,12 +178,14 @@ pub async fn create_admin_identity<'e>(
 /// credential with `new.public_identity` stored as given, any string the
 /// database accepts, unauthorized and unaudited. Tests only. Named after
 /// the writer it was before S5, so the tests that set rows up with an
-/// identity string keep their call.
+/// identity string keep their call. An identity string has no key, so its
+/// `key_algorithm` is recorded as `ed25519`; a test that needs `p256`
+/// enrolls a P-256 key with [`create_admin_credential_from_key`].
 pub async fn create_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewAdminCredential,
 ) -> Result<AdminCredential, RegistryError> {
-    operator::insert_admin_credential(executor, new).await
+    operator::insert_admin_credential(executor, new, KeyAlgorithm::Ed25519).await
 }
 
 /// The registry's `create_admin_credential` (`pub(crate)`): an operator

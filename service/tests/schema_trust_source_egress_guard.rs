@@ -88,7 +88,7 @@ const SEED: &str = r#"
     INSERT INTO tenant VALUES ('ten_a', 'a', 'ns_a', 'enabled');
     INSERT INTO trust_keyset VALUES ('ks_1', 'ten_a', 'partner', 'enabled');
     INSERT INTO admin_identity VALUES ('adm_trust', 'enabled');
-    INSERT INTO admin_credential VALUES ('crd_trust', 'adm_trust', 'key_adm_trust', 'ops-ca', 'enabled', NULL);
+    INSERT INTO admin_credential VALUES ('crd_trust', 'adm_trust', 'key_adm_trust', 'ed25519', 'ops-ca', 'enabled', NULL);
     INSERT INTO admin_role_binding VALUES ('rb_trust', 'adm_trust', 'trust_admin', 'ten_a', 'enabled');
     INSERT INTO egress_allowlist_entry VALUES
         ('egr_disc', 'oidc_discovery', 'https://issuer.example/.well-known/openid-configuration', 'enabled'),

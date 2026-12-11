@@ -29,7 +29,7 @@
 //!    `recovery_key_epoch = 1` (the first epoch, `0005`), at revision 1.
 //! 3. Create the operator with [`create_admin_identity`],
 //!    [`create_admin_credential`] (which derives the credential's
-//!    `public_identity` from the request's DER key) and
+//!    `public_identity` and `key_algorithm` from the request's DER key) and
 //!    [`create_admin_role_binding`], all
 //!    enabled, the credential unrevoked and the binding `security_admin` of
 //!    the instance (no tenant). Each takes the `recovery_state` row of step
@@ -247,6 +247,8 @@ use std::{fmt, time::SystemTime};
 
 use sqlx::{Connection, Postgres, Row, Transaction};
 
+#[cfg(feature = "test-support")]
+use super::KeyAlgorithm;
 use super::{
     AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, NewAdminCredentialKey,
     NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, RegistryError, Status,
@@ -352,7 +354,8 @@ pub struct BootstrapRequest<'a> {
     pub admin_id: &'a str,
     pub credential_id: &'a str,
     /// The identity string stored as the credential's `public_identity`, 1
-    /// to 2048 bytes, not derived.
+    /// to 2048 bytes, not derived. A string has no key, so the credential's
+    /// `key_algorithm` is recorded as `ed25519`.
     pub public_identity: &'a str,
     /// As [`InstanceBootstrap::trust_anchor_ref`].
     pub trust_anchor_ref: &'a str,
@@ -765,6 +768,8 @@ async fn bootstrap_steps(
             )
             .await?
         }
+        // An identity string has no key, so no algorithm: the test-only
+        // input records `ed25519` (see `BootstrapRequest`).
         #[cfg(feature = "test-support")]
         Credential::Identity(public_identity) => {
             insert_admin_credential(
@@ -776,6 +781,7 @@ async fn bootstrap_steps(
                     trust_anchor_ref: request.trust_anchor_ref.into(),
                     status: Status::Enabled,
                 },
+                KeyAlgorithm::Ed25519,
             )
             .await?
         }

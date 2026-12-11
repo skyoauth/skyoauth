@@ -2010,3 +2010,80 @@ async fn a_library_written_operator_authorizes_until_narrowed() {
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
+
+/// The DER `SubjectPublicKeyInfo` prefix of an uncompressed P-256 key; the
+/// point's 64 coordinate bytes follow.
+const P256_SPKI_PREFIX: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+];
+
+/// Two P-256 keys, as their coordinates: RFC 6979 A.2.5's and RFC 7517
+/// A.1's.
+const P256_POINTS: [[u8; 64]; 2] = [
+    [
+        0x60, 0xfe, 0xd4, 0xba, 0x25, 0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35, 0x6d,
+        0x68, 0xc0, 0x49, 0xb8, 0x92, 0x3b, 0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e, 0x60, 0xf2,
+        0x9f, 0xb6, 0x79, 0x03, 0xfe, 0x10, 0x08, 0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56,
+        0x28, 0xbc, 0x64, 0xf2, 0xf1, 0xb2, 0x0c, 0x2d, 0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94,
+        0xd4, 0x46, 0x22, 0x99,
+    ],
+    [
+        0x30, 0xa0, 0x42, 0x4c, 0xd2, 0x1c, 0x29, 0x44, 0x83, 0x8a, 0x2d, 0x75, 0xc9, 0x2b, 0x37,
+        0xe7, 0x6e, 0xa2, 0x0d, 0x9f, 0x00, 0x89, 0x3a, 0x3b, 0x4e, 0xee, 0x8a, 0x3c, 0x0a, 0xaf,
+        0xec, 0x3e, 0xe0, 0x4b, 0x65, 0xe9, 0x24, 0x56, 0xd9, 0x88, 0x8b, 0x52, 0xb3, 0x79, 0xbd,
+        0xfb, 0xd5, 0x1e, 0xe8, 0x69, 0xef, 0x1f, 0x0f, 0xc6, 0x5b, 0x66, 0x59, 0x69, 0x5b, 0x6c,
+        0xce, 0x08, 0x17, 0x23,
+    ],
+];
+
+/// The P-256 key `n` of [`P256_POINTS`], as an operator's key.
+fn p256_key(n: usize) -> OperatorKey {
+    OperatorKey {
+        public_key_der: [&P256_SPKI_PREFIX[..], &P256_POINTS[n][..]].concat(),
+        trust_anchor_ref: ANCHOR.into(),
+    }
+}
+
+/// The stored `key_algorithm` of the credential `id`.
+async fn key_algorithm(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT key_algorithm FROM admin_credential WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// An enrollment and a credential add record the algorithm of the key
+/// they derive the identity from: `ed25519` for an Ed25519 key and `p256`
+/// for a P-256 one, each way round.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_enrolled_credential_records_its_key_algorithm() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(131);
+    let sec = request(KEY_SEC, &ids);
+    for (enroll, add, expected) in [
+        (key(7), p256_key(0), ["ed25519", "p256"]),
+        (p256_key(1), key(8), ["p256", "ed25519"]),
+    ] {
+        let enrolled = committed(&pool, async |tx| {
+            admin::enroll_operator(tx, &sec, &enroll, ACK).await
+        })
+        .await
+        .unwrap();
+        let added = committed(&pool, async |tx| {
+            admin::add_operator_credential(tx, &sec, &enrolled.identity.row.id, &add, ACK).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            [
+                key_algorithm(&pool, &enrolled.credential.row.id).await,
+                key_algorithm(&pool, &added.row.id).await,
+            ],
+            expected
+        );
+    }
+    db.drop([pool]).await;
+}

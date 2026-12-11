@@ -15,7 +15,7 @@ use skyoauth_service::{
         self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, DatabaseConfig, MIGRATE_URL_VAR, MigrateConfig,
         PgPool, SIGNATURE_ALGORITHMS_VAR,
         registry::{
-            self, PolicyKeyCounts, RegistryError,
+            self, IdentityKeyCounts, PolicyKeyCounts, RegistryError,
             mirror::{
                 self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirrorError, MirroredSink,
                 SyncOutcome,
@@ -337,20 +337,30 @@ async fn serve() -> Result<(), String> {
         .keys_in(AlgorithmState::Flagged)
         .is_empty()
     {
+        // Each count is bounded on its own, so one that runs out of time
+        // leaves the other its full bound.
         let counted = tokio::select! {
-            counted = tokio::time::timeout(
-                bound.saturating_mul(2),
-                registry::count_keyset_versions_by_policy_key(&pool, bound),
-            ) => Some(counted),
+            counted = async {
+                let versions = tokio::time::timeout(
+                    bound.saturating_mul(2),
+                    registry::count_keyset_versions_by_policy_key(&pool, bound),
+                )
+                .await
+                .ok();
+                let identities = tokio::time::timeout(
+                    bound.saturating_mul(2),
+                    registry::count_identities_by_policy_key(&pool, bound),
+                )
+                .await
+                .ok();
+                (versions, identities)
+            } => Some(counted),
             () = &mut shutdown => None,
         };
         match counted {
-            Some(Ok(counted)) => log_flagged_counts(&algorithms.policy, counted),
-            Some(Err(_)) => tracing::warn!(
-                alert = "signature_algorithm.flagged",
-                "the keyset versions on flagged keys were not counted within twice {}",
-                persistence::ACQUIRE_TIMEOUT_VAR
-            ),
+            Some((versions, identities)) => {
+                log_flagged_counts(&algorithms.policy, versions, identities);
+            }
             None => {
                 tracing::info!("stop signal received while counting the flagged keys; not serving");
                 drop((local, listener));
@@ -619,34 +629,68 @@ fn log_unmatched_acknowledgement(err: &MirrorError, algorithms: &ConfiguredAlgor
     }
 }
 
-/// One WARN per flagged key with the number of enabled keyset versions on
-/// it, and one more for stored keysets that could not be read.
-fn log_flagged_counts(policy: &AlgorithmPolicy, counted: Result<PolicyKeyCounts, RegistryError>) {
-    match counted {
-        Ok(counts) => {
-            for key in policy.keys_in(AlgorithmState::Flagged) {
-                tracing::warn!(
-                    alert = "signature_algorithm.flagged",
-                    surface = "start",
-                    key = %key,
-                    keyset_versions = counts.versions_on(key),
-                    "{SIGNATURE_ALGORITHMS_VAR} flags {key}; enabled keyset versions on it \
-                     stay enabled and verify"
-                );
-            }
-            if counts.unreadable > 0 {
-                tracing::warn!(
-                    alert = "signature_algorithm.flagged",
-                    surface = "start",
-                    unreadable_keyset_versions = counts.unreadable,
-                    "some enabled keyset versions could not be read to count their keys"
-                );
-            }
-        }
-        Err(err) => tracing::warn!(
+/// One WARN per flagged key with the number of enabled keyset versions,
+/// operator credentials and checkers on it, and one more for stored
+/// keysets that could not be read. `None` is a count that ran out of time.
+/// A count that failed is a WARN of its own, before the per-key lines,
+/// which then leave its numbers out; when both failed there are none.
+fn log_flagged_counts(
+    policy: &AlgorithmPolicy,
+    versions: Option<Result<PolicyKeyCounts, RegistryError>>,
+    identities: Option<Result<IdentityKeyCounts, RegistryError>>,
+) {
+    let versions = counted_or_warn(versions, "keyset versions");
+    let identities = counted_or_warn(identities, "operator credentials and checkers");
+    if versions.is_none() && identities.is_none() {
+        return;
+    }
+    for key in policy.keys_in(AlgorithmState::Flagged) {
+        tracing::warn!(
             alert = "signature_algorithm.flagged",
-            "the keyset versions on flagged keys could not be counted: {err}"
-        ),
+            surface = "start",
+            key = %key,
+            keyset_versions = versions.as_ref().map(|counts| counts.versions_on(key)),
+            admin_credentials = identities
+                .as_ref()
+                .map(|counts| counts.admin_credentials_on(key)),
+            checkers = identities.as_ref().map(|counts| counts.checkers_on(key)),
+            "{SIGNATURE_ALGORITHMS_VAR} flags {key}; enabled keyset versions, operator \
+             credentials and checkers on it stay enabled and verify"
+        );
+    }
+    if let Some(counts) = &versions
+        && counts.unreadable > 0
+    {
+        tracing::warn!(
+            alert = "signature_algorithm.flagged",
+            surface = "start",
+            unreadable_keyset_versions = counts.unreadable,
+            "some enabled keyset versions could not be read to count their keys"
+        );
+    }
+}
+
+/// The counts of one of the start's flagged-key counts, or `None` after
+/// its WARN: `what` (the objects counted) could not be counted, or were
+/// not counted in time (`counted` is `None`).
+fn counted_or_warn<T>(counted: Option<Result<T, RegistryError>>, what: &str) -> Option<T> {
+    match counted {
+        Some(Ok(counts)) => Some(counts),
+        Some(Err(err)) => {
+            tracing::warn!(
+                alert = "signature_algorithm.flagged",
+                "the {what} on flagged keys could not be counted: {err}"
+            );
+            None
+        }
+        None => {
+            tracing::warn!(
+                alert = "signature_algorithm.flagged",
+                "the {what} on flagged keys were not counted within twice {}",
+                persistence::ACQUIRE_TIMEOUT_VAR
+            );
+            None
+        }
     }
 }
 

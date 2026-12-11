@@ -30,11 +30,12 @@ use skyoauth_service::{
         self, PgPool,
         registry::{
             self, AdminRole, AdminRoleBinding, AuditActor, AuthorizedOperator, BootstrapError,
-            BootstrapOutcome, BootstrapRequest, ChainVerdict, DEPLOYMENT_OPERATOR_ACTOR,
-            InstanceBootstrap, InstanceSecurityPolicy, NewAdminCredential, NewAdminIdentity,
-            NewAdminRoleBinding, NewAuditEvent, OperatorRequest, OperatorScope, RegistryError,
-            Status, authorize_operator, bootstrap_instance, is_valid_trust_anchor_ref,
-            test_support::append_audit_event, verify_audit_chain,
+            BootstrapInput, BootstrapOutcome, BootstrapRequest, ChainVerdict,
+            DEPLOYMENT_OPERATOR_ACTOR, InstanceBootstrap, InstanceSecurityPolicy,
+            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent,
+            OperatorRequest, OperatorScope, RegistryError, Status, authorize_operator,
+            bootstrap_instance, is_valid_trust_anchor_ref, test_support::append_audit_event,
+            verify_audit_chain,
         },
     },
 };
@@ -1368,6 +1369,43 @@ async fn bootstrap_stores_the_identity_derived_from_the_der_key() {
     assert!(authorize_security_admin(&pool, &derived).await.is_some());
     assert_eq!(pool_counts(&pool).await, [1, 1, 1, 1, 1, 1, 0]);
     db.drop([pool]).await;
+}
+
+/// The DER `SubjectPublicKeyInfo` of the P-256 key of RFC 6979 A.2.5.
+const P256_SPKI: [u8; 91] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x60, 0xfe, 0xd4, 0xba, 0x25,
+    0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35, 0x6d, 0x68, 0xc0, 0x49, 0xb8, 0x92, 0x3b,
+    0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e, 0x60, 0xf2, 0x9f, 0xb6, 0x79, 0x03, 0xfe, 0x10, 0x08,
+    0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56, 0x28, 0xbc, 0x64, 0xf2, 0xf1, 0xb2, 0x0c, 0x2d,
+    0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94, 0xd4, 0x46, 0x22, 0x99,
+];
+
+/// Bootstrap records the algorithm of the first operator's key beside the
+/// identity it derives: `ed25519` for an Ed25519 key, `p256` for a P-256
+/// one; the test-only bootstrap from an identity string records `ed25519`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn bootstrap_records_the_key_algorithm() {
+    /// The `key_algorithm` of the first credential after `input`.
+    async fn recorded(input: &impl BootstrapInput) -> String {
+        let (db, pool) = migrated().await;
+        let mut transaction = pool.begin().await.unwrap();
+        bootstrap_instance(&mut transaction, input).await.unwrap();
+        transaction.commit().await.unwrap();
+        let stored =
+            sqlx::query_scalar("SELECT key_algorithm FROM admin_credential WHERE id = 'crd_first'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        db.drop([pool]).await;
+        stored
+    }
+    let mut p256_request = key_request(INSTANCE);
+    p256_request.credential_public_key_der = &P256_SPKI;
+    assert_eq!(recorded(&key_request(INSTANCE)).await, "ed25519");
+    assert_eq!(recorded(&p256_request).await, "p256");
+    assert_eq!(recorded(&request(INSTANCE)).await, "ed25519");
 }
 
 /// A credential key that is not one accepted DER `SubjectPublicKeyInfo`

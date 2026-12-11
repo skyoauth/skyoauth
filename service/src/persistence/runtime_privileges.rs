@@ -479,7 +479,12 @@ mod tests {
             ),
             (
                 "resource_server_checker",
-                &["public_mtls_identity", "status", "revision"],
+                &[
+                    "public_mtls_identity",
+                    "key_algorithm",
+                    "status",
+                    "revision",
+                ],
             ),
             ("resource_server_checker_tenant", &[]),
             ("schema_info", &[]),

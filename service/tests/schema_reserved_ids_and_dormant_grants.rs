@@ -441,8 +441,8 @@ async fn upgrade_precondition_lists_the_reserved_operator_ids() {
              ('adm_1', 'enabled', '2026-01-01Z'), ('deployment_operator', 'enabled', '2026-01-02Z'),
              ('recovery_key:1', 'disabled', '2026-01-03Z'), ('recovery_key', 'enabled', '2026-01-04Z');
          INSERT INTO admin_credential VALUES
-             ('crd_1', 'recovery_key:1', 'sha256:c1', 'ops-ca', 'disabled', '2026-11-20Z'),
-             ('crd_2', 'deployment_operator', 'sha256:c2', 'ops-ca', 'enabled', NULL);
+             ('crd_1', 'recovery_key:1', 'sha256:c1', 'ed25519', 'ops-ca', 'disabled', '2026-11-20Z'),
+             ('crd_2', 'deployment_operator', 'sha256:c2', 'ed25519', 'ops-ca', 'enabled', NULL);
          INSERT INTO admin_role_binding VALUES
              ('rb_1', 'deployment_operator', 'security_admin', NULL, 'enabled'),
              ('rb_2', 'recovery_key:1', 'auditor', NULL, 'enabled')",
@@ -576,7 +576,7 @@ async fn upgrade_precondition_lists_the_reserved_operator_ids() {
     // Neither key is free: the revoked one nor the one the repair revoked.
     for key in ["sha256:c1", "sha256:c2"] {
         let err = sqlx::query(
-            "INSERT INTO admin_credential VALUES ('crd_again', 'adm_1', $1, 'ops-ca', 'enabled', NULL)",
+            "INSERT INTO admin_credential VALUES ('crd_again', 'adm_1', $1, 'ed25519', 'ops-ca', 'enabled', NULL)",
         )
         .bind(key)
         .execute(&pool)

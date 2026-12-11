@@ -255,7 +255,9 @@ T00.8–T00.17 and Gate M0):
   rotation adds a credential to an existing identity; there is no online
   write of an identity without a credential. The credential's key is its
   DER `SubjectPublicKeyInfo`, from which the registry derives
-  `public_identity` (§7.3); `trust_anchor_ref` is checked for its format
+  `public_identity` (§7.3) and the credential's immutable `key_algorithm`,
+  `ed25519` or `p256` (bootstrap the same way; a restoration copies the
+  algorithm its challenge recorded, below); `trust_anchor_ref` is checked for its format
   only (the lead, 2026-12-04, R1). An identity disable, a credential
   revocation (audited as `admin_credential.disable`) and a role binding
   disable that would leave no active instance `security_admin` are refused
@@ -361,6 +363,16 @@ change (ADRs ratified directionally, maintainer, 2026-11-24):
   restoration takes the replacement from the consumed plan, never from its
   caller, whose request carries only the audit event IDs and `now`, and
   checks it as the issue does (lead ruling).
+- **The replacement key's algorithm.** The issue derives the replacement
+  key's algorithm with its identity and records it on the operation row
+  (`credential_key_algorithm`), outside the plan and the signed message, so
+  neither changes; the column is `NULL` on every other kind and
+  immutable. The restoration reads it from the locked row and enrolls the
+  credential with it; a `NULL` one is refused as `not_restorable`
+  (`NotRestorableReason::KeyAlgorithm`) and writes nothing, and the preview
+  refuses it the same way (`docs/proposals/signature-algorithm-policy.md`,
+  "Restore: the replacement key's algorithm", its pick under L5, built in
+  slice 1b).
 - **Single use.** The consume statement is the only single-use
   mechanism, and only the restoration runs it (lead ruling: no consume
   function of its own). One statement marks the challenge consumed only
@@ -552,7 +564,12 @@ slice 1a)
   (`SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored as `signature_algorithm_policy`;
   `docs/proposals/signature-algorithm-policy.md`) are instance deployment
   configuration, read-only online; an online operator
-  write MUST NOT change them. `single_actor_mode` is set at install, and the
+  write MUST NOT change them. Each start logs one WARN per flagged key of
+  the signature algorithm policy with the counts of enabled keyset
+  versions, operator credentials and checkers on it, the last two read
+  from their stored `key_algorithm` (§5.2, §7.3); a count that fails is a
+  WARN, never a refusal, and in M1a the policy refuses nothing (slice 2 of
+  that proposal). `single_actor_mode` is set at install, and the
   row mirrors it. A change is deployment configuration, applied at restart
   and recorded in an audit event at startup; it is not an online write, and
   setting it is not a break-glass kind (OQ-IR-13, Decided: the interim
@@ -735,7 +752,10 @@ slice 1a)
   operation as `object_id` (`docs/proposals/second-approver-gated-writes.md`
   section 7; inferred verbs, provisional lead pick, 2026-11-23). `<verb>` is
   lowercase snake case too (inferred). Human, gateway, key and provider
-  actions are added with their writers.
+  actions are added with their writers. The stored `key_algorithm` of a
+  credential or checker, and a recovery challenge's
+  `credential_key_algorithm` (§5.2, §7.3), add no action name and no
+  envelope member: the events of those writes are unchanged (inferred).
 
 ## 6. Scopes
 
@@ -810,7 +830,15 @@ allowed_scopes, constraint_versions, status, revision)` (tasks §3).
 ### 7.3 Checkers
 
 `ResourceServerChecker(id, resource_server_id, public_mtls_identity,
-allowed_tenant_ids, status, revision)` (tasks §3).
+key_algorithm, allowed_tenant_ids, status, revision)` (tasks §3).
+
+`key_algorithm` is the checker key's algorithm, `ed25519` or `p256`, which
+the checker writers derive with the identity
+(`canonical_public_identity_with_algorithm`) at a create and rewrite with
+every key rotation; a status-only update keeps it. An operator credential
+stores its key's algorithm the same way (§5.2). The signature algorithm
+policy reads it (`docs/proposals/signature-algorithm-policy.md`, slice 1b;
+inferred column picks).
 
 `public_mtls_identity`, like an operator credential's `public_identity`
 (§5.2), is `spki-sha256:<hex>`: the prefix and the 64 lowercase hexadecimal
