@@ -2593,15 +2593,42 @@ fn rows_written(before: &[OperatorRow], after: &[OperatorRow]) -> Vec<(String, S
         .collect()
 }
 
+/// The table and ID of each row of `before` that `after` no longer holds
+/// under that ID: the rows removed in between (a changed row keeps its ID).
+fn rows_gone(before: &[OperatorRow], after: &[OperatorRow]) -> Vec<(String, String)> {
+    before
+        .iter()
+        .filter(|(table, id, _)| !after.iter().any(|(t, i, _)| t == table && i == id))
+        .map(|(table, id, _)| (table.clone(), id.clone()))
+        .collect()
+}
+
+/// Every operation row as JSON text, ordered by ID: its revision, state and
+/// outcome too, which [`operation_ids`] does not carry. Read-only SQL.
+async fn operation_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(t)::text FROM administrative_operation AS t \
+         ORDER BY t.id COLLATE \"C\"",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 /// What a refused operator approval, cancel or reject must leave unchanged:
-/// [`written`] and the operator rows.
+/// [`written`], the operator rows and the operations as whole rows.
 type Ledger = (
     (InstanceSecurityPolicy, Vec<String>, Vec<Event>),
     Vec<OperatorRow>,
+    Vec<String>,
 );
 
 async fn ledger(pool: &PgPool) -> Ledger {
-    (written(pool).await, operator_rows(pool).await)
+    (
+        written(pool).await,
+        operator_rows(pool).await,
+        operation_rows(pool).await,
+    )
 }
 
 /// The `administrative_operation.create` event of `pending`, requested by
@@ -2838,12 +2865,14 @@ async fn a48_pos_a_distinct_security_admin_approval_applies_each_operator_write_
             (write, other) => panic!("{write:?} applied {other:?}"),
         };
 
-        // Exactly the plan's rows, nothing else.
+        // Exactly the plan's rows, nothing else, and no row removed.
         planned.sort();
+        let after_rows = operator_rows(&pool).await;
+        assert_eq!(rows_written(&rows, &after_rows), planned, "{write:?}");
         assert_eq!(
-            rows_written(&rows, &operator_rows(&pool).await),
-            planned,
-            "{write:?}"
+            rows_gone(&rows, &after_rows),
+            Vec::<(String, String)>::new(),
+            "{write:?} removed a row"
         );
         // The request's event, the approver's, then the requester's write.
         let mut expected = vec![
@@ -3356,6 +3385,44 @@ async fn a48_neg_an_approval_whose_planned_row_ids_are_taken_writes_nothing() {
         assert_eq!(ledger(&pool).await, unchanged, "{write:?}");
         assert_eq!(state(&pool, &pending.id).await, open(), "{write:?}");
     }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+#[tokio::test]
+async fn a48_neg_an_enrollment_whose_credential_id_is_taken_rolls_back_its_identity() {
+    let (db, pool) = operator_fixture().await;
+    let ids = SequentialIds::with_seed(48);
+    let operations = prepared_operator_writes(&pool, &ids, REQ).await;
+    let (write, pending, prepared) = &operations[0];
+    assert!(matches!(write, OperatorWrite::Enroll(_)));
+    // Only the credential's planned ID is taken, since the request, by a
+    // credential of another operator: the enrollment's identity insert comes
+    // first and succeeds, its credential insert then fails.
+    let plan = operation(&pool, &pending.id).await.immutable_plan;
+    let member = |name: &str| plan[name].as_str().unwrap().to_owned();
+    credential(
+        &pool,
+        &member("credential_id"),
+        "adm_aud",
+        "spki-sha256:taken-credential",
+    )
+    .await;
+    let unchanged = ledger(&pool).await;
+    refused(
+        approve(&pool, SEC, prepared, pending, at(10)).await,
+        "Operator(Registry(AlreadyExists { constraint: \"admin_credential_pkey\" }))",
+    );
+    assert_eq!(ledger(&pool).await, unchanged);
+    // The identity the enrollment would have created first is absent.
+    let identity: Option<String> =
+        sqlx::query_scalar("SELECT id FROM admin_identity WHERE id = $1")
+            .bind(member("admin_id"))
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(identity, None, "the identity survived the failed approval");
+    assert_eq!(state(&pool, &pending.id).await, open());
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

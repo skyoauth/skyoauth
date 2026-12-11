@@ -1317,6 +1317,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_operator_plan_rewritten_after_the_request_is_plan_integrity",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_enable_whose_binding_changed_after_the_request_is_plan_integrity",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_approval_whose_planned_row_ids_are_taken_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_enrollment_whose_credential_id_is_taken_rolls_back_its_identity",
 ]
 
 [[scenario.stage]]
