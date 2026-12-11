@@ -1,17 +1,45 @@
-//! The widening toggle (S4-1): `PATCH /admin/v1/instance-security-policy`,
-//! which sets `widening_second_approver` through [`submit_widening_toggle`]
-//! (see the module docs of [`crate::admin_http`], "The widening toggle").
-//! Its read (`GET`) is not served yet.
+//! The instance security policy: the widening toggle (S4-1), `PATCH
+//! /admin/v1/instance-security-policy`, which sets
+//! `widening_second_approver` through [`submit_widening_toggle`], and the
+//! policy's read, `GET` on the same path (S4 write router open tasks (a)
+//! and (b)); see the module docs of [`crate::admin_http`], "The instance
+//! security policy". Both answer the one [`PolicyObject`].
 
+use axum::{Json, extract::State};
 use serde::Deserialize;
 
 use super::objects::PolicyObject;
-use super::operations::OperationBody;
-use super::write::{AdminWrite, Written, run_write};
-use super::{AdminHttpError, AdminState};
+use super::operations::{OperationBody, end_read, store};
+use super::operators::security_admin_read;
+use super::write::{AdminWrite, Written, failed, run_write};
+use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{ApprovalError, Gated, Submission, submit_widening_toggle};
-use axum::extract::State;
+use crate::persistence::registry::{RegistryError, get_instance_security_policy};
+
+/// `GET /admin/v1/instance-security-policy`: the policy, as the toggle and
+/// the approve of a toggle answer it (the bare object, as an operation read
+/// answers its operation). An instance `security_admin`'s only, as the
+/// toggle's, in one `REPEATABLE READ`, `READ ONLY` transaction: the binding
+/// (401 for a credential that authenticates no one, 403 for a usable one
+/// without it, whatever its tenant roles), then the row. It takes no query
+/// (one is ignored) and has no 404: a missing row (before bootstrap) is
+/// the toggle's `PolicyUnavailable`, through the same mapping (503 with
+/// `Retry-After`).
+pub(super) async fn read(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+) -> Result<Json<PolicyObject>, AdminHttpError> {
+    let mut transaction = security_admin_read(&state, &peer).await?;
+    let policy = get_instance_security_policy(&mut *transaction)
+        .await
+        .map_err(|err| match err {
+            RegistryError::NotFound => failed(&ApprovalError::PolicyUnavailable),
+            other => store(other),
+        })?;
+    end_read(transaction).await?;
+    PolicyObject::try_from(policy).map(Json).map_err(store)
+}
 
 /// The body of the toggle: the new `widening_second_approver` and the
 /// policy's `expected_revision`, both required, and
@@ -54,7 +82,9 @@ pub(super) async fn toggle(
             )
             .await?;
             match gated {
-                Gated::Applied(policy) => Ok(Written::Updated(PolicyObject::from(policy))),
+                Gated::Applied(policy) => PolicyObject::try_from(policy)
+                    .map(Written::Updated)
+                    .map_err(ApprovalError::Registry),
                 Gated::Pending(pending) => OperationBody::pending(transaction, None, &pending)
                     .await
                     .map(Written::Pending)

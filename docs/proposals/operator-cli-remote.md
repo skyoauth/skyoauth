@@ -145,14 +145,16 @@ single-object `GET` exists: today only the operations have one
 (`remote operations get`); operators, credentials, role bindings and keyset
 versions have none, and the trust sources have one on the admin router
 but no `remote` command yet (tasks §13, "S4 write router: open tasks",
-(l)). `remote operations reject` calls the reject route,
+(l)). The instance security policy, a single row with no ID, has its
+`GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
 
 ### The S9b routes today
 
-What exists on `main` (at 12b7c1f, 2026-12-11) for S9b's commands to
-call. **Built** on the admin router (`admin_router`,
+What exists on the current `main` (2026-12-11, through #333, with the
+instance security policy's `GET` of #335; each entry names the PRs that
+introduced it) for S9b's commands to call. **Built** on the admin router (`admin_router`,
 `service/src/admin_http/mod.rs`, its `registered()` table and module
 docs), which is **served nowhere until S7** (tasks §13 D5); S6, the
 handshake and chain check library, is not built either:
@@ -162,9 +164,15 @@ handshake and chain check library, is not built either:
   and their tenant twins under `/admin/v1/tenants/{tenant}/operations`;
   `POST .../{operation}/approve`, `.../cancel` and `.../reject`, instance
   and tenant.
-- **The instance security policy** (S4-1, #283): only the `PATCH` of
-  `/admin/v1/instance-security-policy` (the widening toggle).
-- **Keyset versions** (S4-3, #288; the read, #317):
+- **The instance security policy** (S4-1, #283; the read, S4 open tasks
+  (a) and (b), #335): the `PATCH` of `/admin/v1/instance-security-policy` (the
+  widening toggle) and its `GET`, for an instance `security_admin`, which
+  answers the policy object the `PATCH` and the approve of a toggle
+  answer (six members, the audit sink's digest and validation time
+  included), whose `revision` the `PATCH` echoes; see the public-api row
+  of `/admin/v1/instance-security-policy`.
+- **Keyset versions** (S4-3, #288; the read, #317, bounded per page by
+  #330 and #333):
   `POST` and `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
   (create; the versions read, in pages) and
   `PATCH .../versions/{version}` (enable or disable). No single version
@@ -173,8 +181,8 @@ handshake and chain check library, is not built either:
   and `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`, the
   `PATCH` also taking the disable-only body
   `{"status":"disabled","expected_revision":n}`, the exception to API-157
-  (S4 open task (j), #325). The reads: `GET` of both paths (the list in
-  pages, and one source), for the tenant's `trust_admin`; see the
+  (S4 open task (j), #325). The reads (#331): `GET` of both paths (the
+  list in pages, and one source), for the tenant's `trust_admin`; see the
   public-api trust-sources rows and tasks §13, "S4 write router: open
   tasks", (f) precondition (1).
 - **Operators and role bindings** (S5d, #313; the gated writes' pending
@@ -190,14 +198,10 @@ handshake and chain check library, is not built either:
 - `GET /admin/v1/instance-identity`: in the contract (OQ-API-16), not on
   the router; every S9b command needs it (open question 6).
 - S7, the listener that serves the router, and S6.
-- The trust sources `GET` (a list and a single source), a precondition of
-  S7 serving the router (open task (f), precondition (1)).
 - The other single-object `GET`s: one operator, one credential, one role
   binding, one keyset version (open task (l)). Until they exist, an
   object is read through its family's list
   ([Reconcile first](#reconcile-first)).
-- The `GET` of `/admin/v1/instance-security-policy` and the policy
-  object's shape (open tasks (a) and (b)).
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
   keysets, bindings and grants, the egress allowlist, the resource
@@ -610,8 +614,10 @@ it itself; one write per invocation, never repeated:
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
-  N10). Then read the object: until the family's single-object `GET`
-  exists (none does yet but the operations',
+  N10). Then read the object (the toggle reads the instance security
+  policy's `GET`): until the family's single-object `GET`
+  exists (none does yet but the operations', a trust source's and the
+  instance security policy's,
   [The S9b routes today](#the-s9b-routes-today)), read the family's list
   and find the object by its ID on the client. Still at the expected
   revision: not applied, the same write may be repeated. Past it with the

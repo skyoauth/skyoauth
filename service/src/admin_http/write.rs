@@ -444,8 +444,10 @@ async fn rollback(transaction: Transaction<'static, Postgres>) {
     let _ = transaction.rollback().await;
 }
 
-/// The response of a write's error, logged first when it is a server-side
-/// one (the error's `Debug`, which holds no value of the request).
+/// The response of a write's or a read's error (a read's through
+/// [`store`](super::operations::store)), logged first when it is a
+/// server-side one (the error's `Debug`, which holds no value of the
+/// request).
 pub(super) fn failed<E>(err: &E) -> AdminHttpError
 where
     E: fmt::Debug,
@@ -453,7 +455,7 @@ where
 {
     let mapped = AdminHttpError::from(err);
     if mapped.status().is_server_error() {
-        tracing::warn!(error = ?err, "admin write failed");
+        tracing::warn!(error = ?err, "admin request failed");
     }
     mapped
 }
@@ -528,7 +530,7 @@ mod tests {
     use super::*;
     use crate::admin_http::{
         ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES,
-        OPERATOR_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
+        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1282,16 +1284,18 @@ mod tests {
     /// What a route answers with a peer, by method: its own handler for a
     /// write method that `writes` lists for it (`Some(true)`) and for the
     /// `GET` of a read of [`ADMIN_ROUTES`], [`OPERATOR_READ_ROUTES`],
-    /// [`KEYSET_READ_ROUTES`] or [`SOURCE_READ_ROUTES`] (`Some(false)`),
-    /// the fallback (404) for any other method (`None`). Built from the
-    /// tables, so a path that is a read and a write (an operator list and
-    /// its create, the keyset versions read and their create, a trust
-    /// source read and its write) expects both handlers.
+    /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`] or
+    /// [`POLICY_READ_ROUTES`] (`Some(false)`), the fallback (404) for any
+    /// other method (`None`). Built from the tables, so a path that is a
+    /// read and a write (an operator list and its create, the keyset
+    /// versions read and their create, a trust source read and its write,
+    /// the policy's read and its toggle) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
         let read = ADMIN_ROUTES.contains(&route)
             || OPERATOR_READ_ROUTES.contains(&route)
             || KEYSET_READ_ROUTES.contains(&route)
-            || SOURCE_READ_ROUTES.contains(&route);
+            || SOURCE_READ_ROUTES.contains(&route)
+            || POLICY_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)

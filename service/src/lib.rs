@@ -8,6 +8,8 @@ pub mod admin_http;
 pub mod algorithm_enforcement;
 pub mod algorithm_policy;
 pub mod audit_sink;
+// Crate-private: the lowercase hex encoder the transports share.
+mod hex;
 pub mod identity;
 pub mod ids;
 pub mod jwk;
