@@ -519,11 +519,7 @@ describe('legs', () => {
     'scenarios-hermetic/aarch64': [H_POS, H_NEG],
     'scenarios-pg/x86_64': [PG_POS, PG_NEG],
     'operator/ubuntu': [OP_POS, OP_NEG],
-    'operator/macos': [OP_POS, OP_NEG],
-    'operator/windows': [OP_POS, OP_NEG],
     'recovery-offline/ubuntu': [RO_POS, RO_NEG],
-    'recovery-offline/macos': [RO_POS, RO_NEG],
-    'recovery-offline/windows': [RO_POS, RO_NEG],
   };
   const a64 = (skip = [], commit = SHA) => artifacts(Object.entries(LEGS).filter(([leg]) => !skip.includes(leg)).map(([leg, tests]) => ({ leg, junit: allPass(tests) })), { commit });
 
@@ -532,22 +528,22 @@ describe('legs', () => {
     assert.equal(r.code, 0, r.err);
     const st = stage(r.json, 'A64', 'M1a');
     assert.equal(st.status, 'passed');
-    assert.equal(st.pairs.length, 18);
+    assert.equal(st.pairs.length, 10);
   });
 
-  test('A64 without its operator/windows leg is not run, though every other leg passed', () => {
-    const r = report(root(withA64), ['--artifacts', a64(['operator/windows'])]);
+  test('A64 without its recovery-offline/ubuntu leg is not run', () => {
+    const r = report(root(withA64), ['--artifacts', a64(['recovery-offline/ubuntu'])]);
     assert.equal(r.code, 0);
     const st = stage(r.json, 'A64', 'M1a');
     assert.equal(st.status, 'not run');
     assert.deepEqual(st.pairs.filter((p) => p.status !== 'passed').map((p) => [p.test, p.leg, p.status]), [
-      [OP_POS.id, 'operator/windows', 'not run'],
-      [OP_NEG.id, 'operator/windows', 'not run'],
+      [RO_POS.id, 'recovery-offline/ubuntu', 'not run'],
+      [RO_NEG.id, 'recovery-offline/ubuntu', 'not run'],
     ]);
-    assert.match(r.out, /a64_pos_remote_scoped_write` on `operator\/windows`: not run<br>`nextest:skyoauth-operator\/operator\/a64_neg_unsupported_adapter` on `operator\/windows`: not run \|/);
+    assert.match(r.out, /a64_pos_offline_recovery` on `recovery-offline\/ubuntu`: not run<br>`nextest:skyoauth-operator\/recovery_offline\/a64_neg_wrong_instance` on `recovery-offline\/ubuntu`: not run \|/);
     const dir = root(withA64);
     const head = commitRoot(dir);
-    assert.equal(report(dir, ['--artifacts', a64(['operator/windows'], head), '--require-milestone', 'M1a'], { commit: head }).code, 1);
+    assert.equal(report(dir, ['--artifacts', a64(['recovery-offline/ubuntu'], head), '--require-milestone', 'M1a'], { commit: head }).code, 1);
   });
 
   test('a stage whose job has no pos or no neg test, or a test of another entry or job, is not run', () => {
@@ -577,7 +573,7 @@ describe('legs', () => {
     const tests = [H_POS, H_NEG, PG_POS, OP_POS, OP_NEG, RO_POS, RO_NEG];
     const r = report(root({ [SCENARIOS]: implement('scenario', 'A64', 'M1a', ids(tests)) }), [
       '--artifacts',
-      artifacts(['scenarios-hermetic/x86_64', 'scenarios-hermetic/aarch64', PG, 'operator/ubuntu', 'operator/macos', 'operator/windows', 'recovery-offline/ubuntu', 'recovery-offline/macos', 'recovery-offline/windows'].map((leg) => ({ leg, junit: allPass(tests) }))),
+      artifacts(['scenarios-hermetic/x86_64', 'scenarios-hermetic/aarch64', PG, 'operator/ubuntu', 'recovery-offline/ubuntu'].map((leg) => ({ leg, junit: allPass(tests) }))),
     ]);
     const st = stage(r.json, 'A64', 'M1a');
     assert.deepEqual(st.problems, ['job scenarios-pg produces no neg test of this stage']);
@@ -730,7 +726,7 @@ describe('legs', () => {
       // In the order the reports are read: by run, then by artifact name.
       assert.deepEqual(r.json.uncounted.outside_job, [...RO_LEGS].sort().map((leg) => ({ test: OP_POS.id, leg, job: 'recovery-offline', produced_by: ['operator'], run_id: 100, run_attempt: 1, status: 'passed' })));
       assert.deepEqual({ ...r.json.uncounted, outside_job: [] }, { planned: [], unregistered: [], unknown: [], outside_job: [] }, 'no other bucket');
-      assert.match(r.out, /\n### Results not counted\n\n- seen outside its job, not counted: `nextest:skyoauth-operator\/operator\/a64_pos_remote_scoped_write` on `recovery-offline\/macos` passed \(run 100 attempt 1\); job `recovery-offline` does not produce it, `operator` does\n/);
+      assert.match(r.out, /\n### Results not counted\n\n- seen outside its job, not counted: `nextest:skyoauth-operator\/operator\/a64_pos_remote_scoped_write` on `recovery-offline\/ubuntu` passed \(run 100 attempt 1\); job `recovery-offline` does not produce it, `operator` does\n/);
       assert.equal((r.out.match(/^- seen outside its job, not counted: /gm) ?? []).length, RO_LEGS.length);
       // Everything but the listing is the same as without the stray cases.
       assert.deepEqual(strip(r.json), { ...strip(base.json), reports: r.json.reports });
@@ -889,7 +885,7 @@ id = "A58.90"`,
     const edits = { [SUBCASES]: implement('subcase', 'A27.90', 'M4', ids([PWD_POS, PWD_NEG, RN_POS, RN_NEG])) };
     const spec = [
       ...['chromium', 'firefox', 'webkit'].map((b) => ({ leg: `typescript-browser/${b}`, junit: junit([[PWD_POS, 'failed'], [PWD_NEG, 'passed']]) })),
-      ...['ubuntu', 'macos', 'windows'].map((os) => ({ leg: `clients-rust-native/${os}`, junit: allPass([RN_POS, RN_NEG]) })),
+      ...['ubuntu'].map((os) => ({ leg: `clients-rust-native/${os}`, junit: allPass([RN_POS, RN_NEG]) })),
     ];
     const r = report(root(edits), ['--artifacts', artifacts(spec)]);
     assert.equal(r.code, 1);

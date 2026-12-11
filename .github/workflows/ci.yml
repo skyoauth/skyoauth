@@ -728,9 +728,11 @@ jobs:
       - name: Check
         run: cargo check --locked --workspace --all-targets --all-features
 
-  # The tests of `skyoauth-operator` on the three native OSes (conformance
-  # layout §1.1, environment `native-3os`: the legs operator/ubuntu,
-  # operator/macos and operator/windows). Only the tests run here: format
+  # The tests of `skyoauth-operator` on Linux (conformance layout §1.1,
+  # environment `native-3os`: the leg operator/ubuntu). The legs
+  # operator/macos and operator/windows are deferred with macOS and Windows
+  # support (docs/skyoauth-tasks.md §8, "Platforms of the first release").
+  # Only the tests run here: format
   # and lint are OS-independent and the `rust` job already runs them over
   # the whole workspace, this crate included. The conformance wiring (JUnit
   # leg artifacts, `conformance-report`) comes with the PR that makes these
@@ -745,10 +747,6 @@ jobs:
         include:
           - os: ubuntu
             runner: ubuntu-24.04
-          - os: macos
-            runner: macos-15
-          - os: windows
-            runner: windows-2025
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
