@@ -1563,16 +1563,22 @@ pub async fn submit_update_source_with_flagged_event(
 /// One row is the exception: a stored `proof_bounds` number beyond `f64`
 /// precision (only a row written outside the service holds one) is
 /// rounded when the row is read, so the rebuilt members differ from the
-/// stored ones, the class is widening and, without the acknowledgement,
-/// the answer is [`SourceWriteError::WideningNotAcknowledged`] (as for a
-/// full-replace disable that echoes the row).
+/// stored ones and the class is widening. A short disable never widens:
+/// `submission.acknowledge_widening` is ignored (read as false), so such a
+/// row is always [`SourceWriteError::WideningNotAcknowledged`] and nothing
+/// is written, never the rounded bounds, whatever the gate; only a full
+/// replace that names every member can write it.
 pub async fn submit_disable_source(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     target: (&str, &str, i64),
 ) -> Result<Gated<TrustSource>, SourceWriteError> {
+    let submission = Submission {
+        acknowledge_widening: false,
+        ..*submission
+    };
     in_savepoint(transaction, async |savepoint| {
-        submit_update_steps(savepoint, submission, target, UpdateMembers::Disable, None).await
+        submit_update_steps(savepoint, &submission, target, UpdateMembers::Disable, None).await
     })
     .await
 }
@@ -1967,6 +1973,41 @@ mod tests {
     /// with it on every value here.
     fn classify(stored: &TrustSource, changes: &TrustSourceChanges) -> UpdateClass {
         classify_source_update(stored, changes, stored.proof_bounds == changes.proof_bounds)
+    }
+
+    /// The short disable's members are the stored row's, every one, with
+    /// `status` `disabled`, and their class is disable-only: on a row with
+    /// every nullable member set (the kinds forbid that combination, but
+    /// the copy must not depend on the kind), enabled and disabled alike.
+    #[test]
+    fn the_short_disable_keeps_every_stored_member() {
+        for status in [Status::Enabled, Status::Disabled] {
+            let populated = TrustSource {
+                jwks_keyset_id: Some("ks_1".into()),
+                cluster_id: Some("clst_1".into()),
+                token_review_endpoint: Some("https://k8s.example/review".into()),
+                ca_bundle_ref: Some("ca_k3s".into()),
+                ca_fingerprint: Some("sha256:ca".into()),
+                reviewer_credential_ref: Some("reviewer_k3s".into()),
+                review_timeout_ms: Some(5000),
+                stale_revocation_acknowledged: Some(true),
+                ..stored(status)
+            };
+            let members = disabled_members(&populated);
+            assert_eq!(
+                members,
+                TrustSourceChanges {
+                    status: Status::Disabled,
+                    ..same(&populated)
+                },
+                "{status:?}"
+            );
+            assert_eq!(
+                classify(&populated, &members),
+                UpdateClass::DisableOnly,
+                "{status:?}"
+            );
+        }
     }
 
     /// Q2: a disable that changes nothing else is not widening; an enable,

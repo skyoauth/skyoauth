@@ -2027,3 +2027,121 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_is_widening() {
     }
     db.drop([pool]).await;
 }
+
+/// The number of audit events of `action`.
+async fn events_of(pool: &PgPool, action: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE action = $1")
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The short disable adds no algorithm name, so the signature algorithm
+/// policy neither refuses it nor flags it: a source whose stored name the
+/// policy flags, or refuses, since it was written takes the short disable
+/// (200, outcome `success`), and no `trust_source.use_flagged_algorithm`
+/// event is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_is_neither_flagged_nor_refused_for_a_stored_algorithm() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let flagged = created(&router, &pool, &oidc("flagged")).await;
+    let refused = created(&router, &pool, &oidc("refused")).await;
+    set_policy(&pool, true, false).await;
+    for (object, policy) in [(&flagged, P256_FLAGGED), (&refused, P256_REFUSED)] {
+        set_algorithms(&pool, policy).await;
+        let id = object["id"].as_str().unwrap();
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &source_uri("ten_a", id),
+            &short_disable(1),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{policy}: {:?}", answer.body);
+        assert_eq!(answer.body["object"]["status"], "disabled");
+        assert_eq!(answer.body["object"]["algorithms"], json!(["ES256"]));
+        let (_, _, action, object_id, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id, "success"),
+            "{policy}"
+        );
+    }
+    assert_eq!(
+        events_of(&pool, "trust_source.use_flagged_algorithm").await,
+        0
+    );
+    db.drop([pool]).await;
+}
+
+/// A short disable moves the revision, so a widening update pending at the
+/// earlier revision is 409 `stale_revision` at its approve, and applies
+/// nothing: the source stays disabled under its old name.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_makes_a_pending_update_stale() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    let id = object["id"].as_str().unwrap().to_owned();
+    let uri = source_uri("ten_a", &id);
+    set_policy(&pool, true, false).await;
+    let rename = with(
+        with(echo(&object), "name", json!("renamed")),
+        "acknowledge_widening",
+        json!(true),
+    );
+    let pending = patch(&router, KEY_TRUST, &uri, &rename).await;
+    let (operation, approve, _) =
+        pending_operation(&pending, ("trust_source_update", "adm_trust", 1));
+    let answer = patch(&router, KEY_TRUST, &uri, &short_disable(1)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(
+        stored(&pool, &id).await,
+        ("ten_a".into(), "issuer".into(), "disabled".into(), 2)
+    );
+    db.drop([pool]).await;
+}
+
+/// A short disable changes no destination, so the egress entry of the
+/// stored one is never checked: disabled since the source was written, it
+/// does not block the short disable (200).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_ignores_a_disabled_egress_entry() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    assert_eq!(object["discovery_url"], DISCOVERY);
+    sqlx::query(
+        "UPDATE egress_allowlist_entry SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'egr_disc'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_policy(&pool, true, false).await;
+    let uri = source_uri("ten_a", object["id"].as_str().unwrap());
+    let answer = patch(&router, KEY_TRUST, &uri, &short_disable(1)).await;
+    let expected = with(
+        with(object, "status", json!("disabled")),
+        "revision",
+        json!(2),
+    );
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(
+        answer.body,
+        json!({"result": "applied", "object": expected})
+    );
+    db.drop([pool]).await;
+}
