@@ -157,6 +157,23 @@
 //!   and list the bytes of a never-registered key (401), and a disabled
 //!   binding, whose credential stays usable, the bytes of a usable key
 //!   without the role (403), writing nothing.
+//! - **Under the gate, the instance `security_admin`'s operator write is
+//!   202** (`a22_pos_under_the_gate_the_security_admins_operator_write_is_202_where_others_are_403`):
+//!   with `widening_second_approver` turned on over the wire (the admin's
+//!   toggle, approved by a second instance `security_admin`,
+//!   `adm_sec_two`), each of the four gated writes (the enrollment, the
+//!   credential add, the binding create and enable) is the one 403 for
+//!   every other role and scope, writing nothing, and the admin's same
+//!   request (route and body) is 202 with a pending instance operation of
+//!   its kind, writing the operation and its event only.
+//! - **The requester never approves its own operator write**
+//!   (`a22_neg_the_requester_never_approves_its_own_operator_write_on_the_wire`):
+//!   the admin's approve of each of its four pending operator writes is the
+//!   403 `forbidden` of an instance `auditor`'s approve, byte for byte, also
+//!   with every header set naming `adm_sec_two`; nothing is written, each
+//!   stays `pending` and no object exists (the operator lists as before).
+//!   The control: `adm_sec_two`'s approve of each is 200 `applied`, and
+//!   the lists then hold the objects the plans name.
 //!
 //! # Not covered here
 //!
@@ -189,9 +206,9 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, AdminState, OPERATOR, OPERATOR_CREDENTIAL,
-        OPERATOR_CREDENTIALS, OPERATOR_READ_ROUTES, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS,
-        admin_router, test_support::with_admin_peer,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, AdminState, INSTANCE_APPROVE, INSTANCE_SECURITY_POLICY,
+        OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_READ_ROUTES, OPERATOR_ROLE,
+        OPERATOR_ROLES, OPERATORS, admin_router, test_support::with_admin_peer,
     },
     persistence::{
         PgPool,
@@ -1659,5 +1676,311 @@ async fn a22_neg_each_lever_flips_an_operator_write_to_the_answer_of_a_key_that_
         let answer = fixture.call(Some(&key(ADMIN)), &call, &[]).await;
         fixture.assert_applied(&answer, &call, "the admin");
     }
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The operator writes under the gate (202)
+
+/// `adm_sec_two`: a second instance `security_admin`, the approver of the
+/// gate tests (seeded there only).
+const SEC_TWO: u8 = 0x36;
+
+/// The four gated operator writes of [`operator_writes`] (each one the
+/// admin's applies with the gate off) and the kind of the operation each
+/// is under the gate: the enrollment, the credential add, the binding
+/// create and the binding enable. The other three narrow and are never
+/// gated.
+fn gated_operator_writes() -> Vec<(Call, &'static str)> {
+    let writes = operator_writes();
+    [
+        (0, "operator_enroll"),
+        (1, "operator_credential_add"),
+        (3, "operator_role_binding_create"),
+        (5, "operator_role_binding_enable"),
+    ]
+    .into_iter()
+    .map(|(index, kind)| (writes[index].clone(), kind))
+    .collect()
+}
+
+/// The approve of `operation` that echoes its digest and revision.
+fn approve_of(operation: &Value) -> Call {
+    let id = operation["id"].as_str().unwrap();
+    Call {
+        route: INSTANCE_APPROVE,
+        method: Method::POST,
+        uri: INSTANCE_APPROVE.replace("{operation}", id),
+        body: json!({
+            "request_digest": operation["request_digest"],
+            "expected_revision": operation["expected_revision"],
+        })
+        .to_string(),
+        applied: StatusCode::OK,
+    }
+}
+
+impl Fixture {
+    /// `answer` is the admin's gated write `call`'s 202: JSON with the
+    /// catalogue's `Cache-Control`, exactly
+    /// `{"result":"pending","operation":{...}}`, the operation an open
+    /// instance operation of `kind` requested by `adm_first`. The operation
+    /// is returned.
+    #[track_caller]
+    fn assert_pending(&self, answer: &Answer, call: &Call, kind: &str) -> Value {
+        let what = format!("{} {} as the admin", call.method, call.uri);
+        assert_eq!(
+            answer.status,
+            StatusCode::ACCEPTED,
+            "{what}: {:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE).as_deref(),
+            Some("application/json"),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL).as_deref(),
+            Some(self.cache_control.as_str()),
+            "{what}"
+        );
+        let json = answer.json();
+        let members: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(members, ["operation", "result"], "{what}");
+        assert_eq!(json["result"], "pending", "{what}");
+        let operation = json["operation"].clone();
+        assert_eq!(operation["kind"], kind, "{what}");
+        assert_eq!(operation["tenant_id"], Value::Null, "{what}");
+        assert_eq!(operation["actor_id"], "adm_first", "{what}");
+        assert_eq!(operation["outcome"], "pending", "{what}");
+        operation
+    }
+
+    /// The outcome of the instance operation `id`, as the admin reads it.
+    async fn outcome(&self, id: &str) -> Value {
+        let uri = format!("/admin/v1/operations/{id}");
+        let answer = self.get(Some(&key(ADMIN)), &uri, &[]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{uri}: {:?}", answer.body);
+        answer.json()["outcome"].clone()
+    }
+
+    /// `adm_sec_two` ([`SEC_TWO`]), then `widening_second_approver` turned
+    /// on over the wire: the admin's toggle at the bootstrapped policy's
+    /// revision 1 is a pending `instance_security_policy_update` (202), and
+    /// `adm_sec_two` approves it (200: the flag on, revision 2).
+    async fn gate_on(&self) {
+        operator(
+            &self.pool,
+            "sec_two",
+            SEC_TWO,
+            AdminRole::SecurityAdmin,
+            None,
+            Some(Status::Enabled),
+        )
+        .await;
+        let toggle = Call::new(
+            Method::PATCH,
+            INSTANCE_SECURITY_POLICY,
+            INSTANCE_SECURITY_POLICY,
+            json!({"widening_second_approver": true, "expected_revision": 1}),
+        );
+        let answer = self.call(Some(&key(ADMIN)), &toggle, &[]).await;
+        let operation = self.assert_pending(&answer, &toggle, "instance_security_policy_update");
+        let approve = approve_of(&operation);
+        let answer = self.call(Some(&key(SEC_TWO)), &approve, &[]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        let policy = &answer.json()["object"];
+        assert_eq!(policy["widening_second_approver"], true);
+        assert_eq!(policy["revision"], 2);
+    }
+}
+
+/// Under the gate (`widening_second_approver` on, turned on over the wire),
+/// the instance `security_admin`'s credential is what makes a gated
+/// operator write a pending operation: on each of the four gated writes
+/// ([`gated_operator_writes`]: the enrollment, the credential add, the
+/// binding create and the binding enable), every other role and scope of
+/// the fixture (an instance `auditor`, `ten_a`'s and `ten_b`'s
+/// `trust_admin`, `ten_b`'s `auditor`, `ten_a`'s `client_admin`, `ten_a`'s
+/// `auditor` that the writes target) gets the one 403 `forbidden`, the same
+/// bytes each time, writing nothing; then the admin's same request, the
+/// same route and the same body, is 202 with a pending instance operation
+/// of the write's kind requested by `adm_first`, which wrote the operation
+/// and its event only (one per write, the audit chain moved by one): the
+/// positive control of each route under the gate.
+#[tokio::test]
+async fn a22_pos_under_the_gate_the_security_admins_operator_write_is_202_where_others_are_403() {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    fixture.gate_on().await;
+    let forbidden = wire_error("forbidden");
+    let lacking = [
+        ("an instance auditor", AUD_I),
+        ("ten_a's trust_admin", TRUST_A),
+        ("ten_b's trust_admin", TRUST_B),
+        ("ten_b's auditor", AUD_B),
+        ("ten_a's client_admin", CLIENT_A),
+        ("ten_a's auditor, the writes' target", TARGET),
+    ];
+    let mut first: Option<Answer> = None;
+    for (call, kind) in gated_operator_writes() {
+        let before = ledger(&fixture.pool).await;
+        for (who, seed) in lacking {
+            let what = format!("{} {} as {who}", call.method, call.uri);
+            let answer = fixture.call(Some(&key(seed)), &call, &[]).await;
+            assert_wire_error(&answer, &forbidden, &what);
+            let first = first.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the same 403");
+        }
+        let refused = ledger(&fixture.pool).await;
+        assert_unchanged("a gated operator write without the role", &before, &refused);
+
+        let answer = fixture.call(Some(&key(ADMIN)), &call, &[]).await;
+        let operation = fixture.assert_pending(&answer, &call, kind);
+        let id = operation["id"].as_str().unwrap();
+        assert_eq!(fixture.outcome(id).await, "pending", "{kind}");
+        let after = ledger(&fixture.pool).await;
+        assert_eq!(after.head, before.head + 1, "{kind}: one event");
+        let written = [
+            "administrative_operation",
+            "audit_chain_head",
+            "audit_event",
+        ];
+        for (old, new) in before.tables.iter().zip(&after.tables) {
+            if !written.contains(&new.0.as_str()) {
+                assert!(old == new, "{kind}: a write in the table {}", new.0);
+            }
+        }
+    }
+    fixture.drop().await;
+}
+
+/// Under the gate, the requester of a pending operator write cannot
+/// approve it on the wire, and a second instance `security_admin` can.
+/// The admin's four gated writes ([`gated_operator_writes`]) are pending;
+/// its approve of each, echoing the operation's digest and revision, is
+/// the one 403 `forbidden`, byte for byte the approve of an instance
+/// `auditor` (a credential without the role), and stays that 403 with
+/// every header set naming `adm_sec_two` ([`header_sets`]), so a header
+/// never lends it another approver's authority; nothing is written, each
+/// operation stays `pending`, and the three operator lists are byte for
+/// byte as before the writes (no operator, credential or binding exists
+/// yet). The control: `adm_sec_two`'s approve of each is 200
+/// `{"result":"applied","operation_id":...}`, the operation then
+/// `applied`, and the lists then hold the enrolled operator, the added
+/// credential and the created binding the plans name, and the re-enabled
+/// binding at revision 2.
+#[tokio::test]
+async fn a22_neg_the_requester_never_approves_its_own_operator_write_on_the_wire() {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    fixture.gate_on().await;
+    let admin = key(ADMIN);
+    let lists = operator_lists();
+    let mut before = Vec::new();
+    for call in &lists {
+        before.push(fixture.call(Some(&admin), call, &[]).await);
+    }
+    let mut operations = Vec::new();
+    for (call, kind) in gated_operator_writes() {
+        let answer = fixture.call(Some(&admin), &call, &[]).await;
+        operations.push(fixture.assert_pending(&answer, &call, kind));
+    }
+
+    let forbidden = wire_error("forbidden");
+    let sets = header_sets(&key(SEC_TWO));
+    let written = ledger(&fixture.pool).await;
+    for operation in &operations {
+        let kind = operation["kind"].as_str().unwrap();
+        let approve = approve_of(operation);
+        let role_less = fixture.call(Some(&key(AUD_I)), &approve, &[]).await;
+        assert_wire_error(
+            &role_less,
+            &forbidden,
+            &format!("{kind}: an auditor's approve"),
+        );
+        for (label, headers) in &sets {
+            let what = format!("{kind}: the requester's approve, {label}");
+            let answer = fixture.call(Some(&admin), &approve, headers).await;
+            assert_wire_error(&answer, &forbidden, &what);
+            assert_eq!(
+                answer, role_less,
+                "{what}: not the 403 of a role-less approver"
+            );
+        }
+        let id = operation["id"].as_str().unwrap();
+        assert_eq!(fixture.outcome(id).await, "pending", "{kind}");
+    }
+    assert_unchanged(
+        "the requester's approves",
+        &written,
+        &ledger(&fixture.pool).await,
+    );
+    for (call, earlier) in lists.iter().zip(&before) {
+        let answer = fixture.call(Some(&admin), call, &[]).await;
+        assert_eq!(
+            &answer, earlier,
+            "{}: an object exists before its approval",
+            call.uri
+        );
+    }
+
+    // The control: a second instance security_admin approves each.
+    for operation in &operations {
+        let kind = operation["kind"].as_str().unwrap();
+        let id = operation["id"].as_str().unwrap();
+        let answer = fixture
+            .call(Some(&key(SEC_TWO)), &approve_of(operation), &[])
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{kind}: {:?}", answer.body);
+        let json = answer.json();
+        assert_eq!(json["result"], "applied", "{kind}");
+        assert_eq!(json["operation_id"], id, "{kind}");
+        assert_eq!(fixture.outcome(id).await, "applied", "{kind}");
+    }
+    let plan = |index: usize| -> Value {
+        serde_json::from_str(operations[index]["plan"].as_str().unwrap()).unwrap()
+    };
+    let listed = |answer: &Answer, member: &str| -> Vec<Value> {
+        answer.json()[member].as_array().unwrap().clone()
+    };
+    let operators = fixture.call(Some(&admin), &lists[0], &[]).await;
+    let enrolled = plan(0)["admin_id"].clone();
+    assert!(
+        listed(&operators, "operators")
+            .iter()
+            .any(|operator| operator["id"] == enrolled && operator["status"] == "enabled"),
+        "the enrolled operator {enrolled} is not listed"
+    );
+    let credentials = fixture.call(Some(&admin), &lists[1], &[]).await;
+    let added = plan(1)["credential_id"].clone();
+    assert!(
+        listed(&credentials, "credentials")
+            .iter()
+            .any(|credential| {
+                credential["id"] == added && credential["admin_id"] == "adm_target"
+            }),
+        "the added credential {added} is not listed"
+    );
+    let roles = listed(
+        &fixture.call(Some(&admin), &lists[2], &[]).await,
+        "operator_roles",
+    );
+    let created = plan(2)["binding_id"].clone();
+    assert!(
+        roles.iter().any(|binding| binding["id"] == created
+            && binding["admin_id"] == "adm_target"
+            && binding["role"] == "trust_admin"
+            && binding["tenant_id"] == "ten_b"
+            && binding["status"] == "enabled"),
+        "the created binding {created} is not listed"
+    );
+    assert!(
+        roles.iter().any(|binding| binding["id"] == "rb_target_off"
+            && binding["status"] == "enabled"
+            && binding["revision"] == 2),
+        "rb_target_off is not enabled"
+    );
     fixture.drop().await;
 }
