@@ -218,7 +218,7 @@ The default legs are used only when a stage has none committed. For each env of 
 | pg | `scenarios-pg` (x86_64) | |
 | envoy-k3s | `scenarios-envoy-k3s` (x86_64) from M2 | M5 stages: `migration-rehearsal`. A54 adds `scenarios-envoy-k3s-nightly`. |
 | browser | `typescript-browser` (chromium, firefox, webkit) from M3 | |
-| native-3os | `clients-rust-native` (ubuntu, macos, windows) from M4 | Rows whose harness has `OP`: `operator` from M1a. A64: `operator` and `recovery-offline` (§5 Q6). |
+| native-3os | `clients-rust-native` (ubuntu; macos and windows deferred) from M4 | Rows whose harness has `OP`: `operator` from M1a. A64: `operator` and `recovery-offline` (§5 Q6). |
 | live | `live-wif-push` from M2 | A02: `live-wif-negative`. |
 
 ## The reporter
@@ -309,7 +309,7 @@ Only **passed** counts; `CI passed` is never read and is not a conformance signa
 ## Not here yet
 
 - Fixtures, fixture schemas and `waivers.toml`.
-- A per-job mode of the resolution part (layout §6 "Still open", item 8). Today one list, from `scenarios-pg`, must cover every package that `TEST_JOBS` names. Lists of the same binary per OS (the `operator` and `clients-rust-native` legs on ubuntu, macos and windows, the `recovery-offline` chain) need each job to check its own list against only the stages and tests of its own jobs, without ignoring the tests of other packages silently.
+- A per-job mode of the resolution part (layout §6 "Still open", item 8). Today one list, from `scenarios-pg`, must cover every package that `TEST_JOBS` names. Lists of the same binary per OS (the `operator` and `clients-rust-native` legs, ubuntu only while macOS and Windows are deferred, the `recovery-offline` chain) need each job to check its own list against only the stages and tests of its own jobs, without ignoring the tests of other packages silently.
 - The resolution part for vitest and Playwright tests (`vitest list --json`, `playwright test --list --reporter=json`) and their orphan patterns: their test IDs are provisional (layout §6 "Still open", item 5), so an implemented stage that uses them fails the check until they are decided.
 - A workflow job that downloads the artifacts of every run for a commit, runs the reporter and posts or uploads its result (`conformance-report` covers only its own run, informationally); the gate job that runs `--gate-pr` and the reporter for the gate PR's merge-base ([Gate PRs](#gate-prs), layout §6 "Still open", item 7); the release check.
 - A release-manifest PR check: `--gate-pr` does not read the release manifest, which does not exist yet. A release-manifest PR, a PR that adds a shipped feature to it, must be one commit on its merge-base with the stages of the conditional sub-IDs it makes count implemented and passed there (layout §3 **Release**); its allowed diff is undecided until the release job exists, and nothing checks any of this yet.

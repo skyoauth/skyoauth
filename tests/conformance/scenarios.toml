@@ -320,12 +320,7 @@ tests = []
 [[scenario.stage]]
 milestone = "M4"
 scope = "native reconnect"
-legs = [
-  "scenarios-envoy-k3s/x86_64",
-  "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
-]
+legs = ["scenarios-envoy-k3s/x86_64", "clients-rust-native/ubuntu"]
 status = "planned"
 tests = []
 
@@ -516,14 +511,14 @@ matrix_sha256 = "c830613a34fe7bdaff5eb37bdf0840f248ccb20bb2205dd712ed863179f5a14
 [[scenario.stage]]
 milestone = "M3"
 scope = "outage"
-legs = ["scenarios-pg/x86_64", "operator/ubuntu", "operator/macos", "operator/windows"]
+legs = ["scenarios-pg/x86_64", "operator/ubuntu"]
 status = "planned"
 tests = []
 
 [[scenario.stage]]
 milestone = "M5"
 scope = "switch during outage"
-legs = ["scenarios-pg/x86_64", "operator/ubuntu", "operator/macos", "operator/windows"]
+legs = ["scenarios-pg/x86_64", "operator/ubuntu"]
 status = "planned"
 tests = []
 
@@ -735,8 +730,6 @@ legs = [
   "typescript-browser/firefox",
   "typescript-browser/webkit",
   "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
 ]
 status = "planned"
 tests = []
@@ -1105,7 +1098,7 @@ id = "A41"
 kind = "scenario"
 layers = ["package"]
 envs = ["native-3os"]
-harness = ["RN on 3 OSes", "examples/rust-cli", "mock issuer"]
+harness = ["RN on Linux", "examples/rust-cli", "mock issuer"]
 owners = ["T40.7", "T40.9", "T40.10", "T40.11"]
 positive = "PKCE/loopback/cancel with minimal and default features"
 negative = "plaintext fallback, off-origin forwarding, non-loopback redirect, credential or refresh token in logs/`Debug`/error output (redaction)"
@@ -1114,7 +1107,7 @@ matrix_sha256 = "db89f396881f71d7e3d6f39ed644f231c3d95add071d7689fd94a7b45538a90
 [[scenario.stage]]
 milestone = "M4"
 scope = "full row"
-legs = ["clients-rust-native/ubuntu", "clients-rust-native/macos", "clients-rust-native/windows"]
+legs = ["clients-rust-native/ubuntu"]
 status = "planned"
 tests = []
 
@@ -1142,8 +1135,6 @@ legs = [
   "typescript-browser/firefox",
   "typescript-browser/webkit",
   "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
 ]
 status = "planned"
 tests = []
@@ -1440,8 +1431,6 @@ legs = [
   "typescript-browser/firefox",
   "typescript-browser/webkit",
   "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
 ]
 status = "planned"
 tests = []
@@ -1579,12 +1568,7 @@ matrix_sha256 = "47d6ac82b6bfb7a325a9ac087bd208f6a8bd20b2c48630da1d8e1be03abc652
 [[scenario.stage]]
 milestone = "M4"
 scope = "full row"
-legs = [
-  "scenarios-pg/x86_64",
-  "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
-]
+legs = ["scenarios-pg/x86_64", "clients-rust-native/ubuntu"]
 status = "planned"
 tests = []
 
@@ -1643,8 +1627,6 @@ legs = [
   "typescript-browser/firefox",
   "typescript-browser/webkit",
   "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
 ]
 status = "planned"
 tests = []
@@ -1675,12 +1657,7 @@ tests = []
 [[scenario.stage]]
 milestone = "M4"
 scope = "native"
-legs = [
-  "scenarios-pg/x86_64",
-  "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
-]
+legs = ["scenarios-pg/x86_64", "clients-rust-native/ubuntu"]
 status = "planned"
 tests = []
 
@@ -1765,7 +1742,7 @@ id = "A64"
 kind = "scenario"
 layers = ["integration"]
 envs = ["hermetic", "pg", "native-3os"]
-harness = ["OP on 3 OSes", "Linux service", "SoftHSM2"]
+harness = ["OP on Linux", "Linux service", "SoftHSM2"]
 owners = ["T13.3", "T13.5", "T13.7", "T13.10"]
 note = "The signature algorithm policy's refusals of the remote client's key forms are A65's (slice 2: the local socket's reply shape under `p256 = flagged` is `tests/harness/local_client_round_trip.rs`; the remote client's key forms are not built)."
 positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic)"
@@ -1780,11 +1757,7 @@ legs = [
   "scenarios-hermetic/aarch64",
   "scenarios-pg/x86_64",
   "operator/ubuntu",
-  "operator/macos",
-  "operator/windows",
   "recovery-offline/ubuntu",
-  "recovery-offline/macos",
-  "recovery-offline/windows",
 ]
 status = "planned"
 tests = []

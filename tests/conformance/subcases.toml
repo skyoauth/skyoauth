@@ -54,8 +54,6 @@ legs = [
   "typescript-browser/firefox",
   "typescript-browser/webkit",
   "clients-rust-native/ubuntu",
-  "clients-rust-native/macos",
-  "clients-rust-native/windows",
 ]
 status = "planned"
 tests = []
