@@ -421,10 +421,11 @@ pub(super) async fn update_binding(
     .await
 }
 
-/// The transaction of a list (see the module docs), once the caller is an
-/// instance `security_admin` in it (401 or 403 before any row is read, as
-/// [`read_as`] says).
-async fn security_admin_read(
+/// The transaction of a list (see the module docs), and of the instance
+/// security policy's read (`policy`), once the caller is an instance
+/// `security_admin` in it (401 or 403 before any row is read, as
+/// [`read_as`] says): the toggle's role and scope.
+pub(super) async fn security_admin_read(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {

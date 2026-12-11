@@ -2,7 +2,8 @@
 //! ones, on the instance path and on a tenant's (see the module docs of
 //! [`crate::admin_http`], "Routes"), and what the other lists (the operator
 //! lists of `operators`, the keyset versions read of `keysets`, the trust
-//! source reads of `sources`) share with
+//! source reads of `sources`, the instance security policy's read of
+//! `policy`) share with
 //! them: the query, and the one read transaction, authorization and cursor
 //! of a list of registry rows.
 
@@ -161,9 +162,9 @@ pub(super) fn list_query(
 }
 
 /// The one transaction of a list of registry rows (the operator lists and
-/// the keyset versions read, the trust source reads): the caller's
-/// binding, then the page (or the one row), so both
-/// see one snapshot.
+/// the keyset versions read, the trust source reads, the instance security
+/// policy's read): the caller's binding, then the page (or the one row),
+/// so both see one snapshot.
 const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
 /// A list's store failure, mapped as [`RegistryError`]: a

@@ -197,16 +197,9 @@ pub(super) struct StatusReply {
     pub(super) enrolled_trust_anchor_sha256: Option<String>,
 }
 
-/// `bytes` in lowercase hexadecimal.
-pub(super) fn encode_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(2 * bytes.len());
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    text
-}
+/// `bytes` in lowercase hexadecimal: the crate's one encoder, which the
+/// admin router's policy object writes its digest with too.
+pub(super) use crate::hex::lowercase as encode_hex;
 
 /// The bytes of `text`, an even number of lowercase hexadecimal digits;
 /// `None` for anything else (upper case included).

@@ -198,7 +198,10 @@ kinds take theirs from elsewhere:
 12. **Admin API:** four operation reads only, served nowhere
     (`admin_http/mod.rs`:14-39, :282-297).
     `/admin/v1/instance-security-policy` exists in the contract
-    (public-api :449) and is not routed.
+    (public-api :449); it was not routed when this was written, and is
+    now on the admin router, which stays served nowhere until S7: its
+    `PATCH` (S4-1, #283) and its `GET` (#335), both answering the
+    six-member policy object.
 13. **Operator CLI:** `bootstrap --credential-spki FILE` and
     `issue-challenge --credential-spki FILE` (the restore's replacement
     key) send the DER (`operator/src/bin/skyoauth-operator/args.rs`:42,

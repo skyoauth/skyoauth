@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, AdminState, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
-        SOURCE_READ_ROUTES, admin_router, test_support::with_admin_peer,
+        POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -749,7 +749,8 @@ async fn the_toggle_is_pending_or_applied_and_its_approve_applies_it() {
         applied.body,
         json!({"result": "applied", "operation_id": id, "object": {
             "instance_id": INSTANCE_ID, "widening_second_approver": false,
-            "single_actor_mode": false, "revision": 2,
+            "single_actor_mode": false, "audit_sink_config_digest": null,
+            "audit_sink_validated_at": null, "revision": 2,
         }})
     );
     assert_eq!(outcome(&pool, &id).await, "applied");
@@ -770,7 +771,8 @@ async fn the_toggle_is_pending_or_applied_and_its_approve_applies_it() {
         applied.body,
         json!({"result": "applied", "object": {
             "instance_id": INSTANCE_ID, "widening_second_approver": true,
-            "single_actor_mode": true, "revision": 3,
+            "single_actor_mode": true, "audit_sink_config_digest": null,
+            "audit_sink_validated_at": null, "revision": 3,
         }})
     );
     assert_error(
@@ -1074,7 +1076,8 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
         applied.body,
         json!({"result": "applied", "object": {
             "instance_id": INSTANCE_ID, "widening_second_approver": false,
-            "single_actor_mode": true, "revision": 3,
+            "single_actor_mode": true, "audit_sink_config_digest": null,
+            "audit_sink_validated_at": null, "revision": 3,
         }})
     );
     assert_chain_intact(&pool).await;
@@ -1083,8 +1086,9 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 
 /// Every write route: no peer, and a credential that authenticates no one,
 /// is 401 with any body; every other method of a route is 404 with a usable
-/// credential (401 without), but the `GET` of an operator list on the same
-/// path (200) and the `GET` of the keyset versions read and of the trust
+/// credential (401 without), but the `GET` of an operator list and of the
+/// instance security policy on the same path (200) and the `GET` of the
+/// keyset versions read and of the trust
 /// source reads (403 for an instance `security_admin` without the tenant's
 /// `trust_admin`); nothing is written.
 #[tokio::test]
@@ -1176,7 +1180,11 @@ async fn every_write_route_needs_a_usable_credential() {
             let answer = send(&router, None, other.clone(), &uri, &body).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
-            let expected = if other == Method::GET && OPERATOR_READ_ROUTES.contains(&route) {
+            let expected = if other == Method::GET
+                && (OPERATOR_READ_ROUTES.contains(&route) || POLICY_READ_ROUTES.contains(&route))
+            {
+                // The operator lists and the policy's read are an instance
+                // `security_admin`'s.
                 StatusCode::OK
             } else if other == Method::GET
                 && (KEYSET_READ_ROUTES.contains(&route) || SOURCE_READ_ROUTES.contains(&route))
