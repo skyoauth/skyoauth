@@ -422,7 +422,11 @@ Consequences, all intended:
   is refused (Q2).
 - **Other Unix (macOS, the BSDs):** the same refusal at the lock file, so
   the start is refused there too. The service is a Linux server
-  (`mod.rs`:520-523); the operator's macOS leg is a client only.
+  (`mod.rs`:520-523); the operator's macOS leg is a client only. That
+  leg, and the operator's Windows leg, are deferred: the first release is
+  Linux only (the user, 2026-12-11, relayed by the lead; tasks §8,
+  "Platforms of the first release"). The refusals here are the code's and
+  stay.
 - **Windows (no transport compiled):** `serve()` refuses to start with a
   fixed text, "the service needs the deployment-local Unix socket, which
   this platform does not have" (pick, following Q2), at step 2. No CI job

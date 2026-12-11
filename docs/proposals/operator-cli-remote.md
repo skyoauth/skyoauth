@@ -31,6 +31,15 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   Windows. Still open for the user: real OS and hardware signer adapters
   for S9c, and the exit code of a pending gated write (a lead interim
   until then).
+- **Platforms deferred** (the user, 2026-12-11, relayed by the lead:
+  "skip macOS and Windows support altogether for the first release"): the
+  first release is Linux only, this client included (tasks §8, "Platforms
+  of the first release"). What this proposal says of macOS and Windows (the
+  Windows key file, the macOS ACL residual, the `macos-keychain` and
+  `windows-cng` adapter names, the macOS and Windows `operator` legs) is
+  deferred with that support, kept for when it returns, and option (b) of
+  open question 2 is not applicable until then. The assessment is
+  [the Linux-only first release proposal](linux-only-first-release.md).
 - **Earlier rulings it keeps:** ADR-013 item 6; tasks §13 D1, D5 and "TLS
   dependency"; the D2 exit codes and reconcile rulings of 2026-11-27
   ([D2, Rulings](operator-cli-online.md#rulings)); the user's D3 widening
@@ -45,7 +54,8 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   and are never copied into a pod. Supported client-key and signer adapters
   are documented and tested per platform; an unsupported combination fails
   explicitly and never exports a key as a fallback. T13.7 allows an
-  unsupported adapter, failing explicitly.
+  unsupported adapter, failing explicitly. Amended (the user, 2026-12-11):
+  Linux only in the first release, macOS and Windows deferred (above).
 - The operator listener class ([public-api §1](../contracts/public-api.md#1-listener-classes)):
   a registered mTLS credential plus an active local role on every call
   (API-002); the operator routes are those of
@@ -171,7 +181,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
   and it is the stack the service's listener uses. **Decided** (the user,
   2026-12-04, relayed by the lead): approved for S9a.
 - Whether `ring` builds in all three `native-3os` legs (Windows needs the
-  C toolchain the leg already has) is checked in S9a.
+  C toolchain the leg already has) is checked in S9a. With macOS and
+  Windows deferred (Who decided what), only the Linux leg is checked until
+  that support returns.
 
 ### TLS configuration
 
@@ -481,7 +493,7 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write; after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. The file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. The file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform; not applicable while Windows is deferred (Who decided what). |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -613,6 +625,10 @@ Windows keystores in CI need their own setup).
 
 ## Platforms
 
+The first release is Linux only; the macOS and Windows entries below are
+deferred with that support and kept for when it returns (Who decided
+what).
+
 - Linux and macOS: the file key source with the Unix owner and mode check;
   macOS with the ACL residual.
 - **Windows** (lead, 2026-12-03, item 13): no ACL check is claimed; the
@@ -712,6 +728,8 @@ Windows keystores in CI need their own setup).
   (option (b), decided 2026-12-11): the key file is read with no protection check,
   the help's residual warning is asserted (pick), and the TLS client builds and
   passes its in-memory tests; the owner and mode cases do not run there.
+  The macOS and Windows legs are deferred with that support (Who decided
+  what): until it returns, the `operator` job runs on ubuntu only.
 - **Pin test** of the `rustls` line and lock entry (above).
 
 ## Not in S9
@@ -746,6 +764,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
    unless the user accepted the residual of (b); the user did. With (a)
    and S9c's adapters unsupported, Windows would have had no working
    `remote` command in M1a (ADR-013 item 6, T13.7's Windows rehearsal).
+   **Not applicable until macOS and Windows support returns** (the user,
+   2026-12-11, relayed by the lead: "skip macOS and Windows support
+   altogether for the first release"): the ruling is kept, not withdrawn,
+   and applies again when Windows support returns.
 3. **User decision: S9c adapters.** The seam with every OS and hardware
    adapter unsupported in M1a (proposed), or real adapters, each with its
    FFI or new crate ([S9c](#s9c-the-signer-seam)).
