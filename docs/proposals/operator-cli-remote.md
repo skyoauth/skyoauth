@@ -28,7 +28,8 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   accepted until S9c with no protection checked, the residual documented
   and the help warning of it (option (b); the reading confirmed by the
   user, 2026-12-11, relayed by the lead), so every `remote` command runs on
-  Windows. Still open for the user: real OS and hardware signer adapters
+  Windows (deferred with macOS and Windows support: next bullet). Still
+  open for the user: real OS and hardware signer adapters
   for S9c, and the exit code of a pending gated write (a lead interim
   until then).
 - **Platforms deferred** (the user, 2026-12-11, relayed by the lead:
@@ -40,6 +41,13 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   deferred with that support, kept for when it returns, and option (b) of
   open question 2 is not applicable until then. The assessment is
   [the Linux-only first release proposal](linux-only-first-release.md).
+  Its lead decisions (2026-12-11, [D2, D4 and D6](linux-only-first-release.md#decisions))
+  apply here: the `operator` CI job has one leg, ubuntu (`Operator
+  (ubuntu)`, leg `operator/ubuntu`; the legs `operator/macos` and
+  `operator/windows` are deferred with that support,
+  [conformance layout §1.1](../testing/conformance-layout.md#11-execution-environments));
+  S9a writes no non-Unix `--key` branch; and S9c does not parse
+  `macos-keychain` or `windows-cng` in the first release.
 - **Earlier rulings it keeps:** ADR-013 item 6; tasks §13 D1, D5 and "TLS
   dependency"; the D2 exit codes and reconcile rulings of 2026-11-27
   ([D2, Rulings](operator-cli-online.md#rulings)); the user's D3 widening
@@ -99,7 +107,8 @@ A `remote` command family in the existing binary, built on a library
    route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4, now in the contract); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
-   and S7, the listener being served.
+   and S7, the listener being served. Which of its routes exist today
+   and which are open: [The S9b routes today](#the-s9b-routes-today).
 3. **S9c, the signer seam**, with every OS and hardware adapter
    **unsupported** in M1a unless the user decides otherwise
    ([S9c](#s9c-the-signer-seam)).
@@ -129,6 +138,53 @@ define them; the shapes above are the pattern **(pick)**. D1's rules hold: flags
 only, each `--flag VALUE` once, no configuration file, no environment, no
 default endpoint, help only where a command or a flag is expected. Every
 command, `remote status` included, requires `--instance-id`.
+
+### The S9b routes today
+
+What exists on `main` (at 12b7c1f, 2026-12-11) for S9b's commands to
+call. **Built** on the admin router (`admin_router`,
+`service/src/admin_http/mod.rs`, its `registered()` table and module
+docs), which is **served nowhere until S7** (tasks §13 D5); S6, the
+handshake and chain check library, is not built either:
+
+- **Operations** (D4 reads, S4a, #162; approve, cancel and reject, S4-1,
+  #283): `GET /admin/v1/operations` and `GET /admin/v1/operations/{operation}`
+  and their tenant twins under `/admin/v1/tenants/{tenant}/operations`;
+  `POST .../{operation}/approve`, `.../cancel` and `.../reject`, instance
+  and tenant.
+- **The instance security policy** (S4-1, #283): only the `PATCH` of
+  `/admin/v1/instance-security-policy` (the widening toggle).
+- **Keyset versions** (S4-3, #288; the read, #317):
+  `POST` and `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
+  (create; the versions read, in pages) and
+  `PATCH .../versions/{version}` (enable or disable). No single version
+  read (no contract row names one).
+- **Trust sources** (S4-2, #322): `POST /admin/v1/tenants/{tenant}/trust-sources`
+  and `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`, the
+  `PATCH` also taking the disable-only body
+  `{"status":"disabled","expected_revision":n}`, the exception to API-157
+  (S4 open task (j), #325).
+- **Operators and role bindings** (S5d, #313; the gated writes' pending
+  operations, S5c, #305): `GET` and `POST /admin/v1/operators`;
+  `PATCH /admin/v1/operators/{admin}` (disable only); `GET` and `POST
+  /admin/v1/operators/{admin}/credentials` (list, add);
+  `PATCH .../credentials/{credential}` (revoke); `GET` and `POST
+  /admin/v1/operator-roles`; `PATCH /admin/v1/operator-roles/{binding}`
+  (enable or disable). No single-object `GET`.
+
+**Open** (tasks §13, "S4 write router: open tasks"):
+
+- `GET /admin/v1/instance-identity`: in the contract (OQ-API-16), not on
+  the router; every S9b command needs it (open question 6).
+- S7, the listener that serves the router, and S6.
+- The trust sources `GET` (a list and a single source), a precondition of
+  S7 serving the router (open task (f), precondition (1)).
+- The `GET` of `/admin/v1/instance-security-policy` and the policy
+  object's shape (open tasks (a) and (b)).
+- Every other route of public-api §7.1, the tenant and workload routes
+  included (`/admin/v1/tenants`, the tenant's principals, services,
+  keysets, bindings and grants, the egress allowlist, the resource
+  servers): no change on `main` puts them on the router yet.
 
 ## Design
 
@@ -266,11 +322,22 @@ loaded as follows, every step before any connection:
 6. The owned `PrivateKeyDer` is wiped explicitly (`Zeroize`; it has no
    wipe on drop) once `ring` has parsed it.
 
+The two key forms of step 4 are the operator credential's, which signs
+the handshake; the recovery key is D1's and no `remote` command uses it.
+For the signature algorithms beyond this proposal, pointers only (they
+change nothing it decides for the alpha):
+[the recovery-key signature format note](recovery-key-signature-format.md)
+(the recovery key's move to a hybrid ML-DSA-87 + ECDSA P-384 pair, a
+release gate, T13.11, with Ed25519 kept for the alpha) and
+[the crypto-agility spike](crypto-agility.md) (disallowing an algorithm,
+an operator credential's included, without recompiling).
+
 **Residuals**, documented in the help and the module docs: `ring`'s key
 pair and rustls's `SigningKey` are not wiped (neither has `zeroize`);
 `PrivateKeyDer` is wiped only where the client holds an owned copy, not in
 copies made inside rustls; the PEM parser's internal base64 buffer
-(`SliceIter`'s `b64_buf`, the key's base64 text) is not wiped; on macOS an
+(`SliceIter`'s `b64_buf`, the key's base64 text) is not wiped; on macOS
+(deferred with macOS and Windows support, kept for when it returns) an
 access control list can let other users read the key file whatever its
 mode shows (as for the seed file: `ls -le`, `chmod -N`); copies the system
 makes (page cache, swap, a core dump or hibernation image: disable core
@@ -280,7 +347,8 @@ process killed before the wipes run. The key never comes from the command
 line, the environment or standard input.
 
 Any key source other than the file (PKCS#11, macOS Keychain, Windows CNG)
-is S9c.
+is S9c; the macOS Keychain and Windows CNG are deferred with macOS and
+Windows support ([S9c](#s9c-the-signer-seam)).
 
 ### Instance binding
 
@@ -493,7 +561,7 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write; after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. The file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform; not applicable while Windows is deferred (Who decided what). |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -614,14 +682,19 @@ each of which is **unsupported in M1a**: parsed, then exit 2 with the fixed
 text `<source> is not supported in M1a on <platform>`, before any file is
 read. Never a fallback to a file, never an export of a key (ADR-013 item 6;
 T13.7 allows an unsupported adapter that fails explicitly). The seam is
-tested with an in-test signer over the test fixtures' key.
+tested with an in-test signer over the test fixtures' key. The names
+`macos-keychain` and `windows-cng` are deferred with macOS and Windows
+support: S9c does not parse them in the first release (lead, 2026-12-11,
+D6 of [the Linux-only first release proposal](linux-only-first-release.md#decisions)),
+and they are kept here for when that support returns; `pkcs11` is
+unaffected.
 
 **The alternative**, if the user wants real adapters in M1a: one proposal
 and PR per adapter, each naming its crate or FFI surface (for example
 `cryptoki` for PKCS#11, `security-framework` on macOS, `windows-sys` CNG
 bindings on Windows), its closure growth, its `unsafe` review and its
 per-platform test leg (a software token such as SoftHSM on Linux; macOS and
-Windows keystores in CI need their own setup).
+Windows keystores in CI need their own setup, deferred with that support).
 
 ## Platforms
 
@@ -629,9 +702,13 @@ The first release is Linux only; the macOS and Windows entries below are
 deferred with that support and kept for when it returns (Who decided
 what).
 
-- Linux and macOS: the file key source with the Unix owner and mode check;
-  macOS with the ACL residual.
-- **Windows** (lead, 2026-12-03, item 13): no ACL check is claimed; the
+- Linux: the file key source with the Unix owner and mode check. macOS
+  (deferred): the same, with the ACL residual.
+- **Windows** (lead, 2026-12-03, item 13; deferred with macOS and
+  Windows support, and S9a writes no non-Unix `--key` branch in the first
+  release: D6 of
+  [the Linux-only first release proposal](linux-only-first-release.md#decisions)):
+  no ACL check is claimed; the
   permission bits have no equivalent `std` reads, as for D1's seed file.
   The user accepted the file key source on Windows with no protection
   checked until S9c (open question 2, decided 2026-12-04; option (b),
@@ -639,8 +716,12 @@ what).
   documented and the help warns of it, as D1 does for the seed file. The
   lead's earlier recommendation, to refuse the file key source on Windows
   in S9a (exit 2 with fixed text before any file is read, as D2's online
-  commands do), is not taken. The binary and its TLS stack build and are
-  tested there.
+  commands do), is not taken. When that support returns, the binary and
+  its TLS stack build and are tested there; until then no CI leg runs on
+  Windows, and the `Operator (ubuntu)` job only checks and lints the
+  operator crate for a Windows target, linking and running nothing
+  (#323; its REVISIT note in `.github/workflows/ci.yml` applies when S9a
+  lands).
 
 ## Tests
 
@@ -722,14 +803,18 @@ what).
   of its bytes (decimal and hexadecimal), and in **base64**, standard and
   URL-safe, padded and unpadded (the PEM body is the standard form); also
   the endpoint, `--server-name` and every path given.
-- **Per platform:** the `operator` job runs on ubuntu, macOS and Windows;
-  the owner and mode refusal is Unix only. The Windows leg runs the
-  `remote` commands against the test acceptor with the file key source
-  (option (b), decided 2026-12-11): the key file is read with no protection check,
-  the help's residual warning is asserted (pick), and the TLS client builds and
-  passes its in-memory tests; the owner and mode cases do not run there.
-  The macOS and Windows legs are deferred with that support (Who decided
-  what): until it returns, the `operator` job runs on ubuntu only.
+- **Per platform:** the `operator` job has one leg, ubuntu (`Operator
+  (ubuntu)`, leg `operator/ubuntu`); the legs `operator/macos` and
+  `operator/windows` are deferred with macOS and Windows support (Who
+  decided what;
+  [conformance layout §1.1](../testing/conformance-layout.md#11-execution-environments)).
+  The owner and mode refusal is Unix only. Deferred with that support,
+  kept for when it returns: the job runs on macOS and Windows too, and the
+  Windows leg runs the `remote` commands against the test acceptor with
+  the file key source (option (b), decided 2026-12-11): the key file is
+  read with no protection check, the help's residual warning is asserted
+  (pick), and the TLS client builds and passes its in-memory tests; the
+  owner and mode cases do not run there.
 - **Pin test** of the `rustls` line and lock entry (above).
 
 ## Not in S9
@@ -748,12 +833,14 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
    every target 11 plus 10 Windows crates). It widens the trust surface;
    the lead recommends approval. **Decided** (the user, 2026-12-04,
    relayed by the lead): approved for S9a.
-2. **User decision: Windows key-file protection until S9c.** **Decided,
+2. **User decision: Windows key-file protection until S9c** (deferred with
+   macOS and Windows support, below). **Decided,
    option (b)** (the user, 2026-12-04, relayed by the lead: accepted until
    S9c; option (b) confirmed by the user, 2026-12-11, relayed by the
    lead): the file key source on Windows with no protection checked until
    S9c, the residual documented and the help warning of it. Its
-   consequences: no `remote` command exits 2 on Windows for its platform
+   consequences, once Windows support returns: no `remote` command exits 2
+   on Windows for its platform
    (Exit codes), and the Windows `operator` CI leg runs the `remote`
    commands (Tests, "Per platform"). The options as put to the user:
    (a) refuse the file key source on Windows in S9a (exit 2, as D2's online
@@ -770,7 +857,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
    and applies again when Windows support returns.
 3. **User decision: S9c adapters.** The seam with every OS and hardware
    adapter unsupported in M1a (proposed), or real adapters, each with its
-   FFI or new crate ([S9c](#s9c-the-signer-seam)).
+   FFI or new crate ([S9c](#s9c-the-signer-seam)). The macOS Keychain and
+   Windows CNG adapters are deferred with macOS and Windows support (S9c
+   does not parse their names in the first release, D6 of
+   [the Linux-only first release proposal](linux-only-first-release.md#decisions)).
 4. **User decision on the lead interim: the exit code of a pending gated
    write.** Interim: 0, with `result: pending, not applied: ...` and
    `"result":"pending"`. The trade-off (lead, 2026-12-03, N8): with 0, a
@@ -793,8 +883,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
      gated write's pending response, 202 with
      `{"result":"pending","operation":{...}}` (API-159), beside the
      applied `{"result":"applied","object":{...}}` (API-158);
-   - a contract row for the operation cancel route (public-api §7.1 has
-     the approve rows only);
+   - **done** (S4-1, #283): a contract row for the operation cancel route
+     (public-api §7.1 had the approve rows only; it now has the cancel and
+     reject rows, instance and tenant, and the admin router has them:
+     [The S9b routes today](#the-s9b-routes-today));
    - **decided** (API-160): where each write route carries its expected
      revision, the body member `expected_revision`, never `If-Match`;
    - the list parameters (`limit`, `after`, inferred in S4) and the list
