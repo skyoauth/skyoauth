@@ -3450,9 +3450,14 @@ async fn a48_neg_an_enrollment_whose_credential_id_is_taken_rolls_back_its_ident
 // the toggle's bytes for an operator operation's cancel and reject, and a
 // tenant path's answers equal to those for an ID that does not exist.
 //
+// The settled and expired operator operations at the wire follow: an
+// applied one (consumed) and an expired one, each probed beside the toggle
+// and a tenant kind (a keyset version create of `ten_a`) in the same state,
+// whose answers they must be byte for byte, and the exact expiry boundary.
+//
 // Not probed here: an approve that applies but whose response body is
-// compared byte for byte (its object is the service tests'), the
-// deadlock's 503, and an expired operator operation on the wire.
+// compared byte for byte (its object is the service tests'), and the
+// deadlock's 503.
 
 /// The router's clock: an hour after [`at`]`(0)`, after
 /// [`operator_fixture`]'s writes and before any operation requested
@@ -3474,14 +3479,19 @@ const OW_TENANTS: [&str; 3] = ["ten_a", "ten_b", "ten_missing"];
 /// router's clock at [`OW_HOUR`] and its IDs from [`SequentialIds`] (a seed
 /// of its own: the fixture's IDs are literal).
 async fn ow_fixture() -> (TestDb, PgPool, axum::Router) {
-    use std::sync::Arc;
+    let (db, pool) = operator_fixture().await;
+    let router = ow_router(&pool, std::sync::Arc::new(FixedClock(at(OW_HOUR))), 0x5c);
+    (db, pool, router)
+}
 
+/// The admin router on `pool` with the clock `clock` and its IDs from
+/// [`SequentialIds`] with `seed` (a seed per router that writes, so no two
+/// routers on one database give the same ID).
+fn ow_router(pool: &PgPool, clock: std::sync::Arc<dyn Clock + Send>, seed: u64) -> axum::Router {
     use skyoauth_service::admin_http::{AdminState, admin_router};
 
-    let (db, pool) = operator_fixture().await;
-    let state = AdminState::new(pool.clone(), Arc::new(FixedClock(at(OW_HOUR))))
-        .with_ids(Arc::new(SequentialIds::with_seed(0x5c)));
-    (db, pool, admin_router(state))
+    let ids = std::sync::Arc::new(SequentialIds::with_seed(seed));
+    admin_router(AdminState::new(pool.clone(), clock).with_ids(ids))
 }
 
 /// `method uri` with `body` and `Content-Type: application/json`, with the
@@ -4047,6 +4057,448 @@ async fn a48_neg_an_operator_operation_found_on_the_instance_path_only() {
         assert_eq!(json["result"], "applied", "{kind}");
         assert_eq!(json["operation_id"], id, "{kind}");
         let read = ow_get(&router, SEC, &ow_uri(None, id, None)).await;
+        assert_eq!(read.json()["outcome"], "applied", "{kind}");
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The approver of the settled and expired probes, as in the tests above.
+/// [`SEC_2`] is another instance `security_admin`.
+const OW_APPROVER: &str = SEC;
+
+/// The tenant kind beside the operator kinds: the keyset `ks_a` of `ten_a`
+/// and, for each `(operation, version, point)` of `versions`, the pending
+/// create of an enabled version of it with one ES256 key at `point`,
+/// requested by `adm_trust` ([`TRUST`], `trust_admin` of `ten_a`) at the
+/// router's clock through the library's gated submission
+/// ([`create_version`]), as [`OW_APPROVER`] reads it on `ten_a`'s path.
+async fn ow_tenant_operations(
+    router: &axum::Router,
+    pool: &PgPool,
+    versions: &[(&str, &str, (&'static str, &'static str))],
+) -> Vec<Value> {
+    use axum::http::StatusCode;
+
+    registry::test_support::create_trust_keyset(
+        pool,
+        &NewTrustKeyset {
+            id: "ks_a".into(),
+            tenant_id: "ten_a".into(),
+            name: "partner".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let mut operations = Vec::new();
+    for &(op, version, point) in versions {
+        match create_version(pool, TRUST, op, version, ("k1", point), at(OW_HOUR)).await {
+            Ok(Gated::Pending(_)) => {}
+            other => panic!("{op}: not pending: {other:?}"),
+        }
+        let read = ow_get(router, OW_APPROVER, &ow_uri(Some("ten_a"), op, None)).await;
+        assert_eq!(read.status, StatusCode::OK, "{op}: {:?}", read.body);
+        let operation = read.json();
+        assert_eq!(operation["kind"], "trust_keyset_version_create", "{op}");
+        assert_eq!(operation["tenant_id"], "ten_a", "{op}");
+        assert_eq!(operation["actor_id"], "adm_trust", "{op}");
+        assert_eq!(operation["outcome"], "pending", "{op}");
+        operations.push(operation);
+    }
+    operations
+}
+
+/// Who probes an operation: its requester ([`REQ`] for an instance one,
+/// [`TRUST`] for `ten_a`'s), [`OW_APPROVER`], or [`SEC_2`].
+#[derive(Debug, Clone, Copy)]
+enum OwBy {
+    Requester,
+    Approver,
+    Other,
+}
+
+/// The peer of `by` for `operation`.
+fn ow_peer(operation: &Value, by: OwBy) -> &'static str {
+    match by {
+        OwBy::Requester => match operation["actor_id"].as_str().unwrap() {
+            "adm_req" => REQ,
+            "adm_trust" => TRUST,
+            other => panic!("no requester key for {other}"),
+        },
+        OwBy::Approver => OW_APPROVER,
+        OwBy::Other => SEC_2,
+    }
+}
+
+/// The `action` (`approve`, `cancel` or `reject`) of `operation` by `by`
+/// on its own path (the instance path, or its tenant's), through `router`:
+/// an approve echoes the operation, a cancel or a reject sends `{}`.
+async fn ow_act(
+    router: &axum::Router,
+    operation: &Value,
+    by: OwBy,
+    action: &str,
+) -> super::wire_fixture::Answer {
+    let body = if action == "approve" {
+        ow_echo(operation)
+    } else {
+        "{}".to_owned()
+    };
+    let uri = ow_uri(
+        operation["tenant_id"].as_str(),
+        ow_id(operation),
+        Some(action),
+    );
+    ow_send(
+        router,
+        ow_peer(operation, by),
+        axum::http::Method::POST,
+        &uri,
+        &body,
+    )
+    .await
+}
+
+/// The read of `operation` on its own path by [`OW_APPROVER`].
+async fn ow_read(router: &axum::Router, operation: &Value) -> super::wire_fixture::Answer {
+    let uri = ow_uri(operation["tenant_id"].as_str(), ow_id(operation), None);
+    ow_get(router, OW_APPROVER, &uri).await
+}
+
+/// `answer` is `reference` but for the operation's ID: the same status,
+/// the same headers (`Content-Length` aside, which follows the body), and
+/// the body of `reference` with `reference_id` in place of `id`.
+#[track_caller]
+fn ow_assert_but_id(
+    answer: &super::wire_fixture::Answer,
+    reference: &super::wire_fixture::Answer,
+    (reference_id, id): (&str, &str),
+    what: &str,
+) {
+    use axum::http::header::CONTENT_LENGTH;
+
+    assert_eq!(answer.status, reference.status, "{what}: {:?}", answer.body);
+    let headers = |answer: &super::wire_fixture::Answer| {
+        let mut headers = answer.headers.clone();
+        headers.remove(CONTENT_LENGTH);
+        headers
+    };
+    assert_eq!(headers(answer), headers(reference), "{what}: headers");
+    let expected = String::from_utf8(reference.body.to_vec())
+        .unwrap()
+        .replace(reference_id, id);
+    assert_eq!(answer.body, expected.as_bytes(), "{what}: body");
+}
+
+/// A clock whose first sample is `first` and every later one `then`, with
+/// the samples counted: through the admin router, an approve's first sample
+/// is its preparation's (`prepare_approval`, before the transaction), its
+/// second the request time of the transaction (`run_write`), its third the
+/// approve's own, after the write (D28, step 6).
+struct OwSteppingClock {
+    first: SystemTime,
+    then: SystemTime,
+    samples: std::sync::atomic::AtomicUsize,
+}
+
+impl Clock for OwSteppingClock {
+    fn now(&self) -> SystemTime {
+        use std::sync::atomic::Ordering;
+
+        if self.samples.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.first
+        } else {
+            self.then
+        }
+    }
+}
+
+/// Probes an applied (consumed) operator operation of each kind at the
+/// wire, beside an applied toggle and an applied tenant kind (a keyset
+/// version create of `ten_a`). Each is requested at [`OW_HOUR`] and
+/// approved by [`OW_APPROVER`], which applies it (200 `applied`). Then a
+/// second approve, a cancel and a reject, each by the requester, by the
+/// approver and by another instance `security_admin` ([`SEC_2`]), on the
+/// operation's own path, answer, as the code orders the checks:
+///
+/// - the approve of either `security_admin` and the reject of either: 409
+///   `not_approvable` (`prepare_approval`'s unlocked state read, consumed
+///   before revoked and expired, and `check_open` under the row lock in
+///   `revoke_steps`: `NotApprovable(Consumed)`, mapped by
+///   `admin_http::error::from_approval`);
+/// - the requester's cancel: the same 409 (`check_open`);
+/// - the requester's approve and reject: 403 `forbidden` (self-approval, or
+///   for the tenant requester no instance `security_admin`, before the
+///   state is read); the cancel of either `security_admin`: 403 `forbidden`
+///   (another operator's operation on the instance path, or no
+///   `trust_admin` of `ten_a` on its path).
+///
+/// Every answer is the catalogue's entry and byte for byte the toggle's and
+/// the tenant kind's to the same probe, so the four kinds answer alike; no
+/// probe writes anything (the whole ledger and the audit chain), so no
+/// second object, and each read answers as before the probes.
+#[tokio::test]
+async fn a48_neg_an_applied_operator_operation_answers_later_probes_as_its_siblings_do() {
+    use axum::http::StatusCode;
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let (db, pool, router) = ow_fixture().await;
+    let operations = ow_request_all(&router, REQ, "adm_req").await;
+    let revision = flag(&policy(&pool).await).0;
+    let toggle = ow_toggle(&router, REQ, "adm_req", revision).await;
+    let tenant = ow_tenant_operations(&router, &pool, &[("op_ow_tk", "tkv_ow", P256_G)])
+        .await
+        .remove(0);
+
+    // Applied, each by a distinct security_admin; the operator kinds
+    // before the toggle, which turns the gate off.
+    let mut reads = Vec::new();
+    for operation in operations.iter().chain([&tenant, &toggle]) {
+        let kind = operation["kind"].as_str().unwrap();
+        let answer = ow_act(&router, operation, OwBy::Approver, "approve").await;
+        assert_eq!(answer.status, StatusCode::OK, "{kind}: {:?}", answer.body);
+        let json = answer.json();
+        assert_eq!(json["result"], "applied", "{kind}");
+        assert_eq!(json["operation_id"], ow_id(operation), "{kind}");
+        let read = ow_read(&router, operation).await;
+        assert_eq!(read.status, StatusCode::OK, "{kind}: {:?}", read.body);
+        assert_eq!(read.json()["outcome"], "applied", "{kind}");
+        reads.push(read);
+    }
+
+    let not_approvable = wire_error("not_approvable");
+    let forbidden = wire_error("forbidden");
+    let probes = [
+        (OwBy::Approver, "approve", &not_approvable),
+        (OwBy::Other, "approve", &not_approvable),
+        (OwBy::Requester, "approve", &forbidden),
+        (OwBy::Requester, "cancel", &not_approvable),
+        (OwBy::Approver, "cancel", &forbidden),
+        (OwBy::Other, "cancel", &forbidden),
+        (OwBy::Approver, "reject", &not_approvable),
+        (OwBy::Other, "reject", &not_approvable),
+        (OwBy::Requester, "reject", &forbidden),
+    ];
+    let before = whole(&pool).await;
+    for (by, action, expected) in probes {
+        let what = format!("{action} by {by:?}");
+        // The operator kinds first, each the catalogue's entry, then the
+        // siblings' answers to the same probe.
+        let mut answers = Vec::new();
+        for operation in &operations {
+            let kind = operation["kind"].as_str().unwrap();
+            let what = format!("{kind}: {what}");
+            let answer = ow_act(&router, operation, by, action).await;
+            assert_wire_error(&answer, expected, &what);
+            ow_assert_no_trace(&answer, &ow_traces(operation), &what);
+            answers.push((kind, answer));
+        }
+        let as_toggle = ow_act(&router, &toggle, by, action).await;
+        assert_wire_error(&as_toggle, expected, &format!("toggle: {what}"));
+        let as_tenant = ow_act(&router, &tenant, by, action).await;
+        assert_eq!(as_tenant, as_toggle, "tenant kind: {what}");
+        for (kind, answer) in &answers {
+            assert_eq!(
+                *answer, as_toggle,
+                "{kind}: {what}: not the toggle's answer"
+            );
+        }
+    }
+    assert_unchanged("the settled probes", &before, &whole(&pool).await);
+    for (operation, read) in operations.iter().chain([&tenant, &toggle]).zip(&reads) {
+        let again = ow_read(&router, operation).await;
+        assert_eq!(again, *read, "{}: the read moved", ow_id(operation));
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Probes an expired operator operation of each kind at the wire, beside
+/// expired toggles and expired tenant-kind operations (keyset version
+/// creates of `ten_a`). Each is requested at [`OW_HOUR`] and expires a day
+/// later (its `expires_at`); a second router on the same database has its
+/// clock at that expiry exactly. The rule is `now < expires_at`, to the
+/// microsecond: `prepare_approval` reads the row open only when
+/// `expires_at > now` (`READ_STATE`) and the approve's own sample refuses
+/// `now >= expires_at` (step 6, D28); behind both, the `0005` check
+/// `administrative_operation_consumed_before_expiry_check`
+/// (`consumed_at < expires_at`) refuses the consume, which maps to the
+/// same 409 (`admin_http::error::from_applied_registry`). The wire answer
+/// does not tell these three apart, so this test pins the answer, not
+/// which of them gave it.
+///
+/// - Approved by [`OW_APPROVER`] at the expiry: 409 `not_approvable`
+///   (`NotApprovable(Expired)` from the preparation), byte for byte the
+///   toggle's and the tenant kind's answer, and the same when the
+///   preparation runs a microsecond before the expiry and only the
+///   samples after it are at the expiry ([`OwSteppingClock`]: the third
+///   sample is taken, so the preparation passed and the approve reached
+///   its own check). The count of three samples (preparation, `run_write`'s
+///   request time, the approve's own) pins an internal detail, which the
+///   straddling case cannot do without: it is the proof that the approve
+///   reached its own check. If a refactor changes the number of samples
+///   and this assertion fails, adjust [`OwSteppingClock`]'s script and
+///   the expected count; do not weaken the boundary assertions. Nothing
+///   is written and each stays pending (D22).
+/// - Cancelled by its requester or rejected by another `security_admin`
+///   at the expiry: 200 with `cancelled` or `rejected`, as the toggle's
+///   and the tenant kind's (`revoke_steps` reads no expiry; the service
+///   test `an_expired_operation_may_be_cancelled_or_rejected_not_approved`
+///   pins the same for the toggle and a tenant kind), each answer theirs
+///   but for the operation's ID.
+#[tokio::test]
+async fn a48_neg_an_expired_operator_operation_is_not_approvable_but_still_revocable() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    use axum::http::StatusCode;
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::{assert_wire_error, wire_error};
+
+    let (db, pool, router) = ow_fixture().await;
+    // Two of each: one to cancel, one to reject.
+    let to_cancel = ow_request_all(&router, REQ, "adm_req").await;
+    let to_reject = ow_request_all(&router, REQ, "adm_req").await;
+    let revision = flag(&policy(&pool).await).0;
+    let toggles = [
+        ow_toggle(&router, REQ, "adm_req", revision).await,
+        ow_toggle(&router, REQ, "adm_req", revision).await,
+    ];
+    let tenants = ow_tenant_operations(
+        &router,
+        &pool,
+        &[
+            ("op_ow_tk_c", "tkv_ow_c", P256_G),
+            ("op_ow_tk_r", "tkv_ow_r", P256_2G),
+        ],
+    )
+    .await;
+    let expiry = OW_HOUR + DAY;
+    let everything: Vec<&Value> = to_cancel
+        .iter()
+        .chain(&to_reject)
+        .chain(&toggles)
+        .chain(&tenants)
+        .collect();
+    for operation in &everything {
+        assert_eq!(operation["expires_at"], T0 + expiry, "{}", ow_id(operation));
+    }
+    let late = ow_router(&pool, Arc::new(FixedClock(at(expiry))), 0x5d);
+    let not_approvable = wire_error("not_approvable");
+
+    let before = whole(&pool).await;
+    let refused = ow_act(&late, &toggles[0], OwBy::Approver, "approve").await;
+    assert_wire_error(&refused, &not_approvable, "toggle: approve at the expiry");
+    for operation in &everything {
+        let id = ow_id(operation);
+        let kind = operation["kind"].as_str().unwrap();
+        let what = format!("{kind} {id}: approve at the expiry");
+        let answer = ow_act(&late, operation, OwBy::Approver, "approve").await;
+        assert_wire_error(&answer, &not_approvable, &what);
+        assert_eq!(answer, refused, "{what}: not the toggle's answer");
+        if operation["tenant_id"].is_null() {
+            ow_assert_no_trace(&answer, &ow_traces(operation), &what);
+        }
+        // Prepared a microsecond before the expiry, applied at it.
+        let clock = Arc::new(OwSteppingClock {
+            first: at(expiry - 1),
+            then: at(expiry),
+            samples: AtomicUsize::new(0),
+        });
+        let straddling = ow_router(&pool, clock.clone(), 0x5e);
+        let what = format!("{kind} {id}: prepared before the expiry, approved at it");
+        let answer = ow_act(&straddling, operation, OwBy::Approver, "approve").await;
+        assert_wire_error(&answer, &not_approvable, &what);
+        assert_eq!(answer, refused, "{what}: not the toggle's answer");
+        assert_eq!(
+            clock.samples.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "{what}: the approve's own sample was not taken"
+        );
+    }
+    assert_unchanged("the expired approvals", &before, &whole(&pool).await);
+    for operation in &everything {
+        let read = ow_read(&late, operation).await;
+        assert_eq!(read.json()["outcome"], "pending", "{}", ow_id(operation));
+    }
+
+    // Revoked at the expiry: the toggle's answer and the tenant kind's,
+    // but for the ID.
+    for (set, toggle, tenant, by, action, outcome) in [
+        (
+            &to_cancel,
+            &toggles[0],
+            &tenants[0],
+            OwBy::Requester,
+            "cancel",
+            "cancelled",
+        ),
+        (
+            &to_reject,
+            &toggles[1],
+            &tenants[1],
+            OwBy::Other,
+            "reject",
+            "rejected",
+        ),
+    ] {
+        let as_toggle = ow_act(&late, toggle, by, action).await;
+        assert_eq!(as_toggle.status, StatusCode::OK, "{:?}", as_toggle.body);
+        assert_eq!(
+            as_toggle.json(),
+            json!({"id": ow_id(toggle), "outcome": outcome})
+        );
+        let as_tenant = ow_act(&late, tenant, by, action).await;
+        ow_assert_but_id(
+            &as_tenant,
+            &as_toggle,
+            (ow_id(toggle), ow_id(tenant)),
+            &format!("tenant kind: {action}"),
+        );
+        for operation in set {
+            let id = ow_id(operation);
+            let kind = operation["kind"].as_str().unwrap();
+            let what = format!("{kind}: {action} at the expiry");
+            let answer = ow_act(&late, operation, by, action).await;
+            ow_assert_but_id(&answer, &as_toggle, (ow_id(toggle), id), &what);
+            ow_assert_but_id(&answer, &as_tenant, (ow_id(tenant), id), &what);
+        }
+        for operation in set.iter().chain([toggle, tenant]) {
+            let read = ow_read(&late, operation).await;
+            assert_eq!(read.json()["outcome"], outcome, "{}", ow_id(operation));
+        }
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The positive side of the expiry boundary: with the clock a microsecond
+/// before the expiry (`now < expires_at`, both of the approve's checks,
+/// see the test above), an operator operation of each kind requested at
+/// [`OW_HOUR`] is approved by [`OW_APPROVER`] and applied (200 `applied`,
+/// the read `applied`).
+#[tokio::test]
+async fn a48_pos_an_operator_operation_approved_a_microsecond_before_its_expiry_applies() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+
+    let (db, pool, router) = ow_fixture().await;
+    let operations = ow_request_all(&router, REQ, "adm_req").await;
+    let expiry = OW_HOUR + DAY;
+    let edge = ow_router(&pool, Arc::new(FixedClock(at(expiry - 1))), 0x5d);
+    for operation in &operations {
+        let kind = operation["kind"].as_str().unwrap();
+        assert_eq!(operation["expires_at"], T0 + expiry, "{kind}");
+        let answer = ow_act(&edge, operation, OwBy::Approver, "approve").await;
+        assert_eq!(answer.status, StatusCode::OK, "{kind}: {:?}", answer.body);
+        let json = answer.json();
+        assert_eq!(json["result"], "applied", "{kind}");
+        assert_eq!(json["operation_id"], ow_id(operation), "{kind}");
+        let read = ow_read(&edge, operation).await;
         assert_eq!(read.json()["outcome"], "applied", "{kind}");
     }
     assert_chain_intact(&pool).await;
