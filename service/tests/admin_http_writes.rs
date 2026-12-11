@@ -1149,7 +1149,6 @@ async fn every_write_route_needs_a_usable_credential() {
             if route.ends_with("/trust-sources") {
                 source["kind"] = json!("uploaded_jwks");
                 source["jwks_keyset_id"] = json!("ks_1");
-                source["cluster_id"] = Value::Null;
                 source["acknowledge_widening"] = json!(true);
             } else {
                 source["expected_revision"] = json!(1);

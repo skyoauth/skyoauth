@@ -34,8 +34,10 @@
 //! `#[doc(hidden)]` module compiled only with the `test-support` feature,
 //! which a normal build leaves off.
 //!
-//! The module is library-level only: no endpoint calls it yet, and nothing
-//! wires it at startup (provisional lead pick, 2026-11-22).
+//! Its gated writes are called by the admin router's keyset version routes
+//! (S4-3) and trust source routes (S4-2; see [`crate::admin_http`]), which
+//! the server does not serve until S7 wires the admin listener; nothing
+//! wires the module at startup (provisional lead pick, 2026-11-22).
 
 pub mod keyset;
 pub mod source;

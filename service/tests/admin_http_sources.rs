@@ -2,14 +2,16 @@
 //! driven with `tower::ServiceExt::oneshot` through the tests' fake
 //! acceptor (`admin_http::test_support::with_admin_peer`): the create,
 //! pending under the gate (202) and applied when the gate allows it (201),
-//! with the tenant from the path and never from the body; the update with
+//! with the tenant from the path and never from the body, and a
+//! TokenReview source's `cluster_id` generated (two tenants enrol one
+//! physical cluster each under its own); the update with
 //! the fifteen mutable members and `expected_revision`, classified by the
 //! server (Q2): a disable-only update applied at once without the
 //! acknowledgement whatever the gate, any other update gated as a create;
 //! the acknowledgement (422), a malformed body, a destination that is not
 //! canonical, an unknown algorithm name and a refused `CHECK` (400), a
-//! destination with no enabled egress entry, a name or cluster already
-//! used and a keyset the tenant does not hold (409), a moved revision
+//! destination with no enabled egress entry, a name already used and a
+//! keyset the tenant does not hold (409), a moved revision
 //! (409), another tenant, an unknown tenant and a caller without the role
 //! (403), an unknown source or another tenant's (404), a member of another
 //! kind (400 when the write applies, 409 `not_approvable` at the approve),
@@ -268,7 +270,6 @@ fn oidc(name: &str) -> Value {
         "exact_issuer": "https://issuer.example",
         "discovery_url": DISCOVERY,
         "jwks_keyset_id": null,
-        "cluster_id": null,
         "token_review_endpoint": null,
         "ca_bundle_ref": null,
         "ca_fingerprint": null,
@@ -285,15 +286,14 @@ fn oidc(name: &str) -> Value {
     })
 }
 
-/// A `kubernetes_token_review` create body named `name` on `cluster`,
-/// acknowledged.
-fn k8s(name: &str, cluster: &str) -> Value {
+/// A `kubernetes_token_review` create body named `name` on the cluster of
+/// [`TOKEN_REVIEW`], acknowledged; its `cluster_id` is the server's.
+fn k8s(name: &str) -> Value {
     let mut body = oidc(name);
     for (member, value) in [
         ("kind", json!("kubernetes_token_review")),
         ("exact_issuer", json!("https://kubernetes.default.svc")),
         ("discovery_url", Value::Null),
-        ("cluster_id", json!(cluster)),
         ("token_review_endpoint", json!(TOKEN_REVIEW)),
         ("ca_bundle_ref", json!("ca_k3s")),
         ("ca_fingerprint", json!("sha256:ca")),
@@ -494,6 +494,14 @@ fn assert_source(
     let object = answer.body["object"].clone();
     assert_eq!(members(&object), SOURCE_MEMBERS);
     assert!(object["id"].as_str().unwrap().starts_with("tsrc_"));
+    // The server's `cluster_id`: a generated ID on a TokenReview source,
+    // none on another kind.
+    if object["kind"] == "kubernetes_token_review" {
+        let cluster = object["cluster_id"].as_str().unwrap();
+        assert!(cluster.starts_with("clst_"), "{cluster}");
+    } else {
+        assert_eq!(object["cluster_id"], Value::Null);
+    }
     assert_eq!(object["tenant_id"], tenant);
     assert_eq!(object["revision"], revision);
     for (member, value) in body.as_object().unwrap() {
@@ -531,6 +539,9 @@ fn pending_operation(
         ]
     );
     assert_eq!(operation["tenant_id"], "ten_a");
+    // The route's generated operation ID.
+    let id = operation["id"].as_str().unwrap();
+    assert!(id.starts_with("oper_"), "{id}");
     assert_eq!(operation["kind"], kind);
     assert_eq!(operation["actor_id"], actor);
     assert_eq!(operation["expected_revision"], expected_revision);
@@ -640,16 +651,24 @@ async fn a_create_applies_at_once_when_the_gate_allows_it() {
         stored(&pool, &id).await,
         ("ten_a".into(), "issuer".into(), "enabled".into(), 1)
     );
-    let (_, _, action, object_id, outcome) = last_event(&pool).await;
+    let (event_id, _, action, object_id, outcome) = last_event(&pool).await;
     assert_eq!(
         (action.as_str(), object_id.as_str(), outcome.as_str()),
         ("trust_source.create", id.as_str(), "success_single_actor")
     );
+    // The route's generated event ID.
+    assert!(event_id.starts_with("evt_"), "{event_id}");
     let pending = post(&router, KEY_TRUST, SOURCES_A, &oidc("other")).await;
-    pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
+    let (_, _, plan) = pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
+    assert_eq!(plan["cluster_id"], Value::Null);
+    // A pending TokenReview create's plan names its generated cluster.
+    let pending = post(&router, KEY_TRUST, SOURCES_A, &k8s("pending")).await;
+    let (_, _, plan) = pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
+    let cluster = plan["cluster_id"].as_str().unwrap();
+    assert!(cluster.starts_with("clst_"), "{cluster}");
 
     set_policy(&pool, false, false).await;
-    let disabled_k8s = with(k8s("cluster", "cl_1"), "status", json!("disabled"));
+    let disabled_k8s = with(k8s("cluster"), "status", json!("disabled"));
     let answer = post(&router, KEY_TRUST, SOURCES_A, &disabled_k8s).await;
     let object = assert_source(&answer, StatusCode::CREATED, ("ten_a", &disabled_k8s, 1));
     let (_, _, action, object_id, outcome) = last_event(&pool).await;
@@ -685,8 +704,11 @@ async fn a_create_applies_at_once_when_the_gate_allows_it() {
 /// purpose (409); a tenant the caller holds no `trust_admin` binding on, an
 /// unknown tenant included, and a caller without the role (403); a
 /// credential that authenticates no one, and no peer at all, whatever the
-/// body (401). With the gate off, a name or a cluster already used and a
-/// keyset the tenant does not hold are 409 too, and a member of another
+/// body (401); a `cluster_id` in the body, `null` included, is 400 (the
+/// server generates it). With the gate off, a name already used and a
+/// keyset the tenant does not hold are 409 too, two tenants (and one
+/// tenant's two sources) each enrol the same physical cluster under their
+/// own generated `cluster_id`, and a member of another
 /// kind (a `CHECK` the database keeps) is 400; under the gate such a
 /// create is pending and its approve is 409 `not_approvable`.
 #[tokio::test]
@@ -699,6 +721,11 @@ async fn every_refused_create_writes_nothing() {
         with(oidc("issuer"), "tenant_id", json!("ten_a")),
         with(oidc("issuer"), "tenant_id", json!("ten_b")),
         with(oidc("issuer"), "id", json!("tsrc_mine")),
+        // The cluster ID is the server's (OQ-ADR011-1): refused on every
+        // kind, even as `null`.
+        with(k8s("cluster"), "cluster_id", json!("prod-east")),
+        with(k8s("cluster"), "cluster_id", Value::Null),
+        with(oidc("issuer"), "cluster_id", Value::Null),
         with(oidc("issuer"), "revision", json!(1)),
         with(oidc("issuer"), "expected_revision", json!(0)),
         // Every member is required, a nullable one included.
@@ -726,7 +753,7 @@ async fn every_refused_create_writes_nothing() {
             json!("http://issuer.example/.well-known/openid-configuration"),
         ),
         with(
-            k8s("cluster", "cl_1"),
+            k8s("cluster"),
             "token_review_endpoint",
             json!("https://k8s.example:6443"),
         ),
@@ -737,13 +764,13 @@ async fn every_refused_create_writes_nothing() {
         // The plainly typed `CHECK`s the request pre-validates (D27): a
         // non-positive timeout, empty lists and names, an empty member, an
         // acknowledgement of stale revocation that is `false`.
-        with(k8s("cluster", "cl_1"), "review_timeout_ms", json!(0)),
+        with(k8s("cluster"), "review_timeout_ms", json!(0)),
         with(oidc("issuer"), "audiences", json!([])),
         with(oidc("issuer"), "audiences", json!([""])),
         with(oidc("issuer"), "algorithms", json!([])),
         with(oidc("issuer"), "name", json!("")),
         with(oidc("issuer"), "exact_issuer", json!("")),
-        with(k8s("cluster", "cl_1"), "cluster_id", json!("")),
+        with(k8s("cluster"), "ca_bundle_ref", json!("")),
         with(
             oidc("issuer"),
             "stale_revocation_acknowledged",
@@ -799,7 +826,7 @@ async fn every_refused_create_writes_nothing() {
         // A credential that authenticates no one: 401 for a well-formed
         // body; no peer: 401 whatever the body.
         for key in [KEY_UNKNOWN, KEY_OFF] {
-            for body in [oidc("issuer"), k8s("cluster", "cl_1")] {
+            for body in [oidc("issuer"), k8s("cluster")] {
                 let answer = post(&router, key, SOURCES_A, &body).await;
                 assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
             }
@@ -823,15 +850,15 @@ async fn every_refused_create_writes_nothing() {
     }
 
     // With the gate off, the stored state's conflicts: a name used in the
-    // tenant, a cluster used anywhere, a keyset of another tenant.
+    // tenant, a keyset of another tenant or of no tenant.
     set_policy(&pool, false, false).await;
-    let answer = post(&router, KEY_TRUST, SOURCES_A, &k8s("cluster", "cl_1")).await;
+    let answer = post(&router, KEY_TRUST, SOURCES_A, &k8s("cluster")).await;
     assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+    let cluster_a = answer.body["object"]["cluster_id"].clone();
     let before = snapshot(&pool).await;
     for (key, uri, body) in [
-        (KEY_TRUST, SOURCES_A, k8s("cluster", "cl_2")),
-        (KEY_TRUST, SOURCES_A, k8s("cluster-2", "cl_1")),
-        (KEY_TRUST_B, SOURCES_B, k8s("cluster", "cl_1")),
+        (KEY_TRUST, SOURCES_A, k8s("cluster")),
+        (KEY_TRUST, SOURCES_A, uploaded("cluster", "ks_1")),
         (KEY_TRUST, SOURCES_A, uploaded("keys", "ks_b")),
         (KEY_TRUST, SOURCES_A, uploaded("keys", "ks_x")),
     ] {
@@ -844,9 +871,9 @@ async fn every_refused_create_writes_nothing() {
     // The kind's `CHECK`s stay the database's: a member of another kind is
     // 400 when the create applies.
     let other_kind = [
-        with(oidc("issuer"), "cluster_id", json!("cl_9")),
         with(oidc("issuer"), "token_review_endpoint", json!(TOKEN_REVIEW)),
-        with(k8s("cluster-9", "cl_9"), "jwks_keyset_id", json!("ks_1")),
+        with(oidc("issuer"), "ca_bundle_ref", json!("ca_k3s")),
+        with(k8s("cluster-9"), "jwks_keyset_id", json!("ks_1")),
     ];
     for body in &other_kind {
         assert_error(
@@ -875,8 +902,23 @@ async fn every_refused_create_writes_nothing() {
     // The same creates, valid, apply: the refusals above were the request's.
     let answer = post(&router, KEY_TRUST, SOURCES_A, &oidc("issuer")).await;
     assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
-    let answer = post(&router, KEY_TRUST_B, SOURCES_B, &k8s("cluster", "cl_2")).await;
-    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+    // Two tenants each enrol the same physical cluster (the same endpoint,
+    // CA and name), each through its own source with its own generated
+    // `cluster_id` (OQ-ADR011-1): no tenant learns the other's, and none can
+    // take a cluster ID first. So may one tenant, through a second source.
+    let answer = post(&router, KEY_TRUST_B, SOURCES_B, &k8s("cluster")).await;
+    let object = assert_source(&answer, StatusCode::CREATED, ("ten_b", &k8s("cluster"), 1));
+    let cluster_b = object["cluster_id"].clone();
+    let answer = post(&router, KEY_TRUST, SOURCES_A, &k8s("cluster-2")).await;
+    let object = assert_source(
+        &answer,
+        StatusCode::CREATED,
+        ("ten_a", &k8s("cluster-2"), 1),
+    );
+    let clusters = [cluster_a, cluster_b, object["cluster_id"].clone()];
+    assert_ne!(clusters[0], clusters[1]);
+    assert_ne!(clusters[0], clusters[2]);
+    assert_ne!(clusters[1], clusters[2]);
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
@@ -945,11 +987,12 @@ async fn the_update_classes_on_the_route() {
     // The members as sent: the stored `proof_bounds` is the request's.
     let disabled = assert_source(&answer, StatusCode::OK, ("ten_a", &disable, 2));
     assert_eq!(disabled["id"], id.as_str());
-    let (_, _, action, object_id, outcome) = last_event(&pool).await;
+    let (event_id, _, action, object_id, outcome) = last_event(&pool).await;
     assert_eq!(
         (action.as_str(), object_id.as_str(), outcome.as_str()),
         ("trust_source.update", id.as_str(), "success")
     );
+    assert!(event_id.starts_with("evt_"), "{event_id}");
     // Again on the disabled source, with an acknowledgement it ignores: the
     // class is the server's.
     let again = with(echo(&disabled), "acknowledge_widening", json!(true));

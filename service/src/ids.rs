@@ -96,11 +96,12 @@ pub const ID_BODY_LEN: usize = 26;
 /// by other IDs (the list rows, `recovery_state`, `audit_chain_head`) or by
 /// a presented value (`consumed_assertion`, keyed by the assertion's `jti`).
 /// Other server-generated opaque values, such as `Tenant.secret_namespace`
-/// (IR-034) and a trust source's `cluster_id` (OQ-ADR011-1), and the objects
-/// of later slices (OAuth clients, human providers) are not kinds yet: a
-/// kind is added when its writer lands, with its own ruling on the
-/// character set, since such a value may have to fit another syntax than an
-/// ID's (lead decision, 2026-11-24).
+/// (IR-034), and the objects of later slices (OAuth clients, human
+/// providers) are not kinds yet: a kind is added when its writer lands,
+/// with its own ruling on the character set, since such a value may have to
+/// fit another syntax than an ID's (lead decision, 2026-11-24). One
+/// opaque value that is no table's `id` is a kind:
+/// [`IdKind::TrustSourceCluster`], a trust source's `cluster_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdKind {
     /// `tenant.id`.
@@ -126,6 +127,15 @@ pub enum IdKind {
     TrustKeysetVersion,
     /// `trust_source.id`.
     TrustSource,
+    /// `trust_source.cluster_id` of a `kubernetes_token_review` source: an
+    /// opaque, server-generated ID owned by the source, never the client's
+    /// (OQ-ADR011-1; lead review of S4-2, 2026-12-11). It names the
+    /// source's own enrolment of a cluster, not the physical cluster:
+    /// several tenants may enrol one physical cluster, each through its own
+    /// source and so its own `cluster_id`. An ID's syntax fits the column
+    /// (non-empty, at most 255 bytes; `0004`). Its being a kind, with an
+    /// ID's syntax, is inferred.
+    TrustSourceCluster,
     /// `principal_binding.id`.
     PrincipalBinding,
     /// `service_grant.id`.
@@ -146,7 +156,7 @@ pub enum IdKind {
 
 impl IdKind {
     /// Every kind, in declaration order.
-    pub const ALL: [IdKind; 19] = [
+    pub const ALL: [IdKind; 20] = [
         IdKind::Tenant,
         IdKind::HumanPrincipal,
         IdKind::WorkloadPrincipal,
@@ -158,6 +168,7 @@ impl IdKind {
         IdKind::TrustKeyset,
         IdKind::TrustKeysetVersion,
         IdKind::TrustSource,
+        IdKind::TrustSourceCluster,
         IdKind::PrincipalBinding,
         IdKind::ServiceGrant,
         IdKind::EgressEntry,
@@ -184,6 +195,9 @@ impl IdKind {
             IdKind::TrustKeyset => "kset",
             IdKind::TrustKeysetVersion => "kver",
             IdKind::TrustSource => "tsrc",
+            // The design's export example is `cluster_40ef…`, too long for a
+            // prefix, so abbreviated (inferred).
+            IdKind::TrustSourceCluster => "clst",
             IdKind::PrincipalBinding => "bind",
             IdKind::ServiceGrant => "grnt",
             IdKind::EgressEntry => "egr",
@@ -708,9 +722,9 @@ mod tests {
                 }
             }
             assert_eq!(seen.len(), 20 * IdKind::ALL.len());
-            // 47,500 bits: half are ones, give or take far fewer than the
-            // 2,375 (22 standard deviations) the bounds allow.
-            assert_eq!(bits, 20 * 19 * 125);
+            // 50,000 bits: half are ones, give or take far fewer than the
+            // 2,500 (22 standard deviations) the bounds allow.
+            assert_eq!(bits, 20 * 20 * 125);
             assert!(
                 (bits * 45 / 100..=bits * 55 / 100).contains(&ones),
                 "{ones} of {bits} bits are ones"

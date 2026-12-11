@@ -55,11 +55,14 @@ where
         .map_err(|_| de::Error::invalid_value(Unexpected::Str(&text), &"a stored name"))
 }
 
-/// The body of a create: every member of the new source but its ID and its
-/// tenant, all required (a nullable one included, sent as `null` where the
-/// source's kind leaves it unset), and `acknowledge_widening`, which may be
-/// left out (false). The kind decides which of the kind-specific members
-/// are set; the database's kind checks refuse the others (400).
+/// The body of a create: every member of the new source but its ID, its
+/// tenant and its `cluster_id`, all required (a nullable one included, sent
+/// as `null` where the source's kind leaves it unset), and
+/// `acknowledge_widening`, which may be left out (false). The kind decides
+/// which of the kind-specific members are set; the database's kind checks
+/// refuse the others (400). `cluster_id` is server-generated
+/// (OQ-ADR011-1), so it is an unknown member here (400), `null` included,
+/// as `id` and `tenant_id` are.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateBody {
@@ -71,8 +74,6 @@ pub(super) struct CreateBody {
     discovery_url: Option<String>,
     #[serde(deserialize_with = "required")]
     jwks_keyset_id: Option<String>,
-    #[serde(deserialize_with = "required")]
-    cluster_id: Option<String>,
     #[serde(deserialize_with = "required")]
     token_review_endpoint: Option<String>,
     #[serde(deserialize_with = "required")]
@@ -100,9 +101,12 @@ pub(super) struct CreateBody {
 }
 
 impl CreateBody {
-    /// The new source `id` of `tenant_id` (the path's), and the
-    /// acknowledgement.
-    fn into_new(self, id: &str, tenant_id: &str) -> (NewTrustSource, bool) {
+    /// The new source `id` of `tenant_id` (the path's), with `cluster_id`
+    /// (generated) when its kind is `kubernetes_token_review` and none
+    /// otherwise, and the acknowledgement.
+    fn into_new(self, id: &str, tenant_id: &str, cluster_id: &str) -> (NewTrustSource, bool) {
+        let cluster_id =
+            (self.kind == TrustSourceKind::KubernetesTokenReview).then(|| cluster_id.to_owned());
         let new = NewTrustSource {
             id: id.to_owned(),
             tenant_id: tenant_id.to_owned(),
@@ -111,7 +115,7 @@ impl CreateBody {
             exact_issuer: self.exact_issuer,
             discovery_url: self.discovery_url,
             jwks_keyset_id: self.jwks_keyset_id,
-            cluster_id: self.cluster_id,
+            cluster_id,
             token_review_endpoint: self.token_review_endpoint,
             ca_bundle_ref: self.ca_bundle_ref,
             ca_fingerprint: self.ca_fingerprint,
@@ -224,18 +228,28 @@ pub(super) async fn create(
     let AdminWrite { peer, body } = write;
     let Path(tenant_id) = parameter(path)?;
     no_nul([tenant_id.as_str()])?;
-    // The last ID is the signature algorithm policy's flagged-use event's,
-    // written only when an applied create names a flagged algorithm.
+    // The second ID is the source's `cluster_id`, used only by a
+    // `kubernetes_token_review` source (drawn for every create, inferred:
+    // an unused ID costs nothing). The last ID is the signature algorithm
+    // policy's flagged-use event's, written only when an applied create
+    // names a flagged algorithm.
     let kinds = [
         IdKind::TrustSource,
+        IdKind::TrustSourceCluster,
         IdKind::AdministrativeOperation,
         IdKind::AuditEvent,
         IdKind::AuditEvent,
     ];
     run_write(&state, &peer, kinds, |transaction, call| {
         Box::pin(async move {
-            let [source_id, operation_id, event_id, flagged_event_id] = &call.ids;
-            let (new, acknowledge_widening) = body.into_new(source_id, &tenant_id);
+            let [
+                source_id,
+                cluster_id,
+                operation_id,
+                event_id,
+                flagged_event_id,
+            ] = &call.ids;
+            let (new, acknowledge_widening) = body.into_new(source_id, &tenant_id, cluster_id);
             let submission = Submission {
                 public_identity: call.public_identity,
                 acknowledge_widening,
@@ -348,7 +362,6 @@ mod tests {
             "exact_issuer": "https://kubernetes.default.svc",
             "discovery_url": null,
             "jwks_keyset_id": null,
-            "cluster_id": "cl_1",
             "token_review_endpoint": "https://k8s.example/review",
             "ca_bundle_ref": "ca_k3s",
             "ca_fingerprint": "sha256:ca",
@@ -398,9 +411,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_create_body_takes_every_member_but_the_tenant_and_the_id() {
+    async fn a_create_body_takes_every_member_but_the_tenant_and_the_ids() {
         let body: CreateBody = parse(&create_value().to_string()).await.unwrap();
-        let (new, acknowledged) = body.into_new("tsrc_1", "ten_a");
+        let (new, acknowledged) = body.into_new("tsrc_1", "ten_a", "clst_1");
         assert!(!acknowledged);
         assert_eq!(
             new,
@@ -412,7 +425,7 @@ mod tests {
                 exact_issuer: "https://kubernetes.default.svc".into(),
                 discovery_url: None,
                 jwks_keyset_id: None,
-                cluster_id: Some("cl_1".into()),
+                cluster_id: Some("clst_1".into()),
                 token_review_endpoint: Some("https://k8s.example/review".into()),
                 ca_bundle_ref: Some("ca_k3s".into()),
                 ca_fingerprint: Some("sha256:ca".into()),
@@ -436,12 +449,23 @@ mod tests {
         ))
         .await
         .unwrap();
-        let (new, acknowledged) = body.into_new("tsrc_2", "ten_b");
+        let (new, acknowledged) = body.into_new("tsrc_2", "ten_b", "clst_2");
         assert!(acknowledged);
         assert_eq!(
             (new.id.as_str(), new.tenant_id.as_str(), new.status),
             ("tsrc_2", "ten_b", Status::Disabled)
         );
+        assert_eq!(new.cluster_id.as_deref(), Some("clst_2"));
+        // Every other kind has no cluster: the generated ID is not used.
+        for (kind, mut body) in [
+            ("oidc_discovery", create_value()),
+            ("uploaded_jwks", create_value()),
+        ] {
+            body["kind"] = json!(kind);
+            let body: CreateBody = parse(&body.to_string()).await.unwrap();
+            let (new, _) = body.into_new("tsrc_3", "ten_a", "clst_3");
+            assert_eq!(new.cluster_id, None, "{kind}");
+        }
     }
 
     #[tokio::test]
@@ -499,6 +523,9 @@ mod tests {
         for (name, value) in [
             ("tenant_id", json!("ten_a")),
             ("id", json!("tsrc_mine")),
+            // Server-generated: refused even as `null`.
+            ("cluster_id", json!("cl_mine")),
+            ("cluster_id", Value::Null),
             ("revision", json!(1)),
             ("expected_revision", json!(0)),
             ("Name", json!("x")),

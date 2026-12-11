@@ -346,13 +346,20 @@
 //! authorize, classify, gate, check and audit (see the module docs of
 //! [`crate::trust::source`]); a route adds the request layer and nothing
 //! else. The tenant is the path's, never the body's (a `tenant_id` member
-//! is unknown, 400), and the source's ID is generated.
+//! is unknown, 400), and the source's ID is generated. So is a
+//! `kubernetes_token_review` source's `cluster_id` (an
+//! [`IdKind::TrustSourceCluster`](crate::ids::IdKind::TrustSourceCluster)
+//! ID; OQ-ADR011-1, lead review of S4-2): it names the source's own
+//! enrolment of a cluster, so two tenants, or one tenant's two sources,
+//! enrol one physical cluster each under its own `cluster_id`, and no
+//! tenant can take or probe another's. Every other kind has none.
 //!
 //! **The create** (`POST .../trust-sources`) takes every member of the
-//! source but its ID and tenant, all required, the nullable ones as `null`
-//! where the kind leaves them unset:
+//! source but its ID, its tenant and its `cluster_id` (each unknown here,
+//! 400, `null` included), all required, the nullable ones as `null` where
+//! the kind leaves them unset:
 //! `{"name","kind","exact_issuer","discovery_url","jwks_keyset_id",
-//! "cluster_id","token_review_endpoint","ca_bundle_ref","ca_fingerprint",
+//! "token_review_endpoint","ca_bundle_ref","ca_fingerprint",
 //! "reviewer_credential_ref","review_timeout_ms","audiences","algorithms",
 //! "proof_bounds","assertion_profile","stale_revocation_acknowledged",
 //! "replay_mode","status"}`, and the optional `acknowledge_widening`. Every
@@ -378,18 +385,23 @@
 //! its ID, after the authorization).
 //!
 //! The object a create, an update and the approve of either answer is the
-//! source (see "Objects"), built by one type. At the request, before the
-//! authorization: a destination that is not in canonical form, an
-//! algorithm name the service does not know, and a value a plainly typed
-//! `CHECK` refuses (a non-positive `review_timeout_ms`, an empty list or
-//! name; D27) are 400 `invalid_request`. After it: an algorithm name the
-//! signature algorithm policy refuses is 400, and a destination with no
-//! enabled egress allowlist entry of its purpose is 409 `conflict`. The
-//! database's own checks refuse only when the write applies: a
-//! kind-specific member of another kind is 400 (at the approve, 409
-//! `not_approvable`), and a name already used in the tenant, a cluster
-//! already used and a `jwks_keyset_id` the tenant does not hold are 409
-//! `conflict` (at the approve too); a pending create checks none of them. A tenant
+//! source (see "Objects"), built by one type. Before the authorization,
+//! whoever asks: a value a plainly typed `CHECK` refuses (a non-positive
+//! `review_timeout_ms`, an empty list or name; D27) is 400
+//! `invalid_request` for both writes, and for a create only, before D27,
+//! so is a destination that is not in canonical form and an algorithm name
+//! the service does not know. After the authorization: an update checks
+//! the syntax of each destination it changes and the name of each
+//! algorithm it adds only once it has read the stored row (unchanged ones
+//! are never refused), so those 400s come after the authorization, the 404
+//! of a missing source and the 409 of a moved revision; for both writes an
+//! algorithm name the signature algorithm policy refuses is 400, and a
+//! destination with no enabled egress allowlist entry of its purpose is
+//! 409 `conflict`. The database's own checks refuse only when the write
+//! applies: a kind-specific member of another kind is 400 (at the approve,
+//! 409 `not_approvable`), and a name already used in the tenant and a
+//! `jwks_keyset_id` the tenant does not hold are 409 `conflict` (at the
+//! approve too); a pending create checks none of them. A tenant
 //! that does not exist is 403, as a tenant on which the caller holds no
 //! `trust_admin` binding. Neither write reads the tenant's status, and
 //! neither resolves `ca_bundle_ref` or `reviewer_credential_ref` within
