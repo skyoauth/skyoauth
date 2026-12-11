@@ -19,13 +19,20 @@
 //! cross-tenant probe. The two S4-3 keyset version routes (the create, and
 //! the enable and disable) likewise: the one 401, another tenant's path as
 //! the 403 of a tenant that does not exist, and a version of another keyset
-//! as the 404 of a missing one, writing nothing. The full write semantics
+//! as the 404 of a missing one, writing nothing. The six S5d operator write
+//! routes (the enrollment, the identity disable, the credential add, the
+//! revocation, the role binding create and its enable and disable) name no
+//! tenant: they are probed for the one 401, and the operations of their
+//! four operator kinds, instance operations, on a tenant's path, where a
+//! read, an approve, a cancel or a reject of one is the answer to a missing
+//! one, writing nothing. The full write semantics
 //! (an approve that applies, the toggle's 200 and 202 and its
 //! acknowledgement, a gated keyset create or enable and its 202, stale
 //! revisions and echoes, expiry, a second revocation, the request layer's
 //! 400s) are the service tests' (`service/tests/admin_http_writes.rs`,
-//! `service/tests/admin_http_keysets.rs`, the unit tests of `admin_http`),
-//! which claim no scenario.
+//! `service/tests/admin_http_keysets.rs`,
+//! `service/tests/admin_http_operators.rs`, the unit tests of
+//! `admin_http`), which claim no scenario.
 //!
 //! **What they prove, and what they do not.** They drive the router with
 //! `tower::ServiceExt::oneshot` through
@@ -109,7 +116,12 @@
 //! of their kind, so no approve applies here. The cross-tenant write test
 //! adds the two rows of [`CROSS`], and the keyset tests the keysets and
 //! versions of [`KEYSETS`] (two keysets per tenant, one enabled version
-//! each, written with `registry::test_support`; [`seed_keysets`]). A write
+//! each, written with `registry::test_support`; [`seed_keysets`]), and the
+//! operator-kind tests a second instance `security_admin`, `adm_sec_two`,
+//! and the operations of [`OPERATOR_OPS`] it requested
+//! ([`seed_operator_ops`]: one of each operator kind on the instance, a
+//! tenant binding's create included, and two rows of an operator kind
+//! tagged with a tenant, whose plans carry a marker of their own). A write
 //! that must leave the database as it was is checked against the whole of
 //! it ([`super::ledger`]).
 //!
@@ -202,6 +214,37 @@
 //!   version on that path, and the database is unchanged. The controls: on
 //!   its own keyset's path, each version is disabled and enabled again
 //!   (200, read back).
+//! - **An operator-kind operation on a tenant's path is the answer to a
+//!   missing one**
+//!   (`a49_neg_an_operator_kind_operation_on_a_tenants_path_is_the_answer_to_a_missing_one`):
+//!   each tenant's `trust_admin`s and `auditor` on their own tenant's path
+//!   and on the other's, the instance `security_admin` and the operations'
+//!   requester on both, approving, cancelling and rejecting each operation
+//!   of [`OPERATOR_OPS`] outside the path, get the very answer to a missing
+//!   ID (404, or the 403 decided before any read), with no trace of the
+//!   operations or their plans, and the database is unchanged. The
+//!   controls, on the instance path: the requester's cancel and the other
+//!   `security_admin`'s reject (200, read back), an approve that reaches
+//!   its row (the 500 of a plan that is not its kind's), and the others
+//!   still `pending`.
+//! - **A tenant's reads never show an operator-kind operation**
+//!   (`a49_neg_a_tenants_reads_never_show_an_operator_kind_operation`):
+//!   every tenant reader and the instance `security_admin`, on a tenant's
+//!   path, get for the single reads of [`OPERATOR_OPS`], the lists and the
+//!   pages after their IDs the very bytes they got before those operations
+//!   existed; the tenant readers on the instance path the same 403. The
+//!   controls: both instance `security_admin`s read and list the instance
+//!   ones on the instance path, and only those.
+//! - **An operator write without a usable peer is one 401**
+//!   (`a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401`):
+//!   the six operator write routes ([`operator_writes`]) naming any
+//!   operator, credential and binding or missing ones, and the operation
+//!   routes naming the operator-kind operations, with no peer (a well-formed
+//!   body, and `[]`) or a key that names no credential, get the 401 of a
+//!   read without a peer, byte for byte, and write nothing; every write
+//!   route of `ADMIN_WRITE_ROUTES` is probed by it or by the keyset 401
+//!   test. The controls: `ten_a`'s `trust_admin` gets its 403 and the
+//!   instance `security_admin` the 404 of a missing target, not the 401.
 //!
 //! # Not covered here
 //!
@@ -209,10 +252,12 @@
 //!   canonicalization by the server): S6 for the handshake and the chain, S7
 //!   for the canonicalization, S5 for enrolment and credential state (the
 //!   lead's split; tasks §13 does not say).
-//! - The other writes: the router exposes no write of an object but the
-//!   keyset version writes (none of `admin`'s audited writes, no trust
-//!   source or keyset write), so no cross-tenant probe of one goes over the
-//!   wire; the typed write probe is [`super::a49`]'s
+//! - The other writes: the router exposes no write of a tenant's object but
+//!   the keyset version writes (none of `admin`'s audited workload writes,
+//!   no trust source or keyset write; the operator writes are an instance
+//!   `security_admin`'s and name no tenant, so they have no cross-tenant
+//!   probe but the operations of their kinds), so no cross-tenant probe of
+//!   another goes over the wire; the typed write probe is [`super::a49`]'s
 //!   (`a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one`).
 //! - Of the S4-1 and S4-3 routes, everything but what an answer tells of
 //!   another tenant (see above): an approve that applies (the fixture's
@@ -238,7 +283,8 @@ use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, AdminState, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS,
-        TENANT_CANCEL, admin_router, test_support::with_admin_peer,
+        OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES,
+        OPERATORS, TENANT_CANCEL, admin_router, test_support::with_admin_peer,
     },
     jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::{
@@ -372,6 +418,7 @@ const OPS: [Op; 8] = [
 
 fn op(id: &str) -> &'static Op {
     OPS.iter()
+        .chain(&OPERATOR_OPS)
         .find(|op| op.id == id)
         .unwrap_or_else(|| panic!("no operation {id}"))
 }
@@ -385,12 +432,25 @@ fn plan_marker(tenant: Option<&str>) -> String {
     }
 }
 
-/// The plan of `op`: its requester's credential and its tenant's marker.
+/// The plan of `op`: its requester's credential and its tenant's marker;
+/// for an operator kind ([`OPERATOR_OPS`]), the operator kinds' marker,
+/// a public key and the tenant of the binding it names, if any
+/// ([`operator_plan_tenant`]).
 fn plan(op: &Op) -> JsonObject {
-    let Value::Object(plan) = json!({
-        "requester_credential_id": op.actor.replace("adm_", "crd_"),
-        "note": plan_marker(op.tenant),
-    }) else {
+    let plan = if op.kind.starts_with("operator_") {
+        json!({
+            "requester_credential_id": op.actor.replace("adm_", "crd_"),
+            "note": OPERATOR_PLAN_MARKER,
+            "public_key_der": base64url(&spki(OPERATOR_PLAN_KEY)),
+            "tenant_id": operator_plan_tenant(op.id),
+        })
+    } else {
+        json!({
+            "requester_credential_id": op.actor.replace("adm_", "crd_"),
+            "note": plan_marker(op.tenant),
+        })
+    };
+    let Value::Object(plan) = plan else {
         unreachable!()
     };
     plan
@@ -575,8 +635,8 @@ fn assert_operation(json: &Value, id: &str, what: &str) {
 
 /// One operator `adm_<name>`: an enabled identity, the enabled credential
 /// `crd_<name>` of `key(seed)`, and an enabled binding `rb_<name>` of
-/// `role` in `tenant`.
-async fn operator(pool: &PgPool, name: &str, seed: u8, role: AdminRole, tenant: &str) {
+/// `role` in `tenant` (`None`: the instance).
+async fn operator(pool: &PgPool, name: &str, seed: u8, role: AdminRole, tenant: Option<&str>) {
     let admin_id = format!("adm_{name}");
     registry::test_support::create_admin_identity(
         pool,
@@ -606,7 +666,7 @@ async fn operator(pool: &PgPool, name: &str, seed: u8, role: AdminRole, tenant: 
             id: format!("rb_{name}"),
             admin_id,
             role,
-            tenant_id: Some(tenant.into()),
+            tenant_id: tenant.map(Into::into),
             status: Status::Enabled,
         },
     )
@@ -680,7 +740,7 @@ async fn fixture() -> Fixture {
         ("trust_b", TRUST_B, trust, "ten_b"),
         ("aud_b", AUD_B, auditor, "ten_b"),
     ] {
-        operator(&pool, name, seed, role, tenant).await;
+        operator(&pool, name, seed, role, Some(tenant)).await;
     }
     for op in &OPS {
         seed_op(&pool, op).await;
@@ -2180,6 +2240,686 @@ async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
             let answer = fixture.send(Some(&key(seed)), &method, &uri, &body).await;
             assert_wire_error(&answer, expected, &what);
         }
+    }
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The operator kinds and the operator routes
+
+/// `adm_sec_two`: a second instance `security_admin`, the requester of
+/// [`OPERATOR_OPS`] ([`seed_operator_ops`]; the other tests' views stay as
+/// they were).
+const SEC_TWO: u8 = 0x47;
+
+/// The key whose DER `SubjectPublicKeyInfo` every operator-kind plan names.
+const OPERATOR_PLAN_KEY: u8 = 0x50;
+
+/// A key no row and no plan names: the key of every enrollment and
+/// credential add these tests send.
+const NEW_KEY: u8 = 0x51;
+
+/// The marker in the plan of every operator-kind operation.
+const OPERATOR_PLAN_MARKER: &str = "plan-of-an-operator-kind-only";
+
+/// The operations of the operator kinds of S5c, every one pending,
+/// expiring a day after bootstrap, requested by `adm_sec_two`, named to
+/// sort between `ten_b`'s IDs and `op_c1`, so that a cursor of one falls
+/// inside `ten_a`'s list:
+///
+/// - `op_bo1` to `op_bo5`: instance operations (the scope of every
+///   operator kind), one of each kind, `operator_role_binding_create`
+///   twice: an instance binding's (`op_bo3`) and a `ten_a` binding's
+///   (`op_bo4`, a tenant binding's operation is an instance one too); the
+///   enable (`op_bo5`) names a `ten_b` binding;
+/// - `op_bo6`, `op_bo7`: rows of an operator kind tagged with a tenant
+///   (`ten_a`'s and `ten_b`'s), which the schema allows (`kind` is an open
+///   name) and no path shows, as `op_ix` is for a tenant kind.
+const OPERATOR_OPS: [Op; 7] = [
+    Op {
+        id: "op_bo1",
+        tenant: None,
+        actor: "adm_sec_two",
+        kind: "operator_enroll",
+    },
+    Op {
+        id: "op_bo2",
+        tenant: None,
+        actor: "adm_sec_two",
+        kind: "operator_credential_add",
+    },
+    Op {
+        id: "op_bo3",
+        tenant: None,
+        actor: "adm_sec_two",
+        kind: "operator_role_binding_create",
+    },
+    Op {
+        id: "op_bo4",
+        tenant: None,
+        actor: "adm_sec_two",
+        kind: "operator_role_binding_create",
+    },
+    Op {
+        id: "op_bo5",
+        tenant: None,
+        actor: "adm_sec_two",
+        kind: "operator_role_binding_enable",
+    },
+    Op {
+        id: "op_bo6",
+        tenant: Some("ten_a"),
+        actor: "adm_sec_two",
+        kind: "operator_role_binding_create",
+    },
+    Op {
+        id: "op_bo7",
+        tenant: Some("ten_b"),
+        actor: "adm_sec_two",
+        kind: "operator_enroll",
+    },
+];
+
+/// The tenant of the binding an operator-kind plan names: `ten_a` for
+/// `op_bo4` and `op_bo6`, `ten_b` for `op_bo5`, none for the others.
+fn operator_plan_tenant(id: &str) -> Option<&'static str> {
+    match id {
+        "op_bo4" | "op_bo6" => Some("ten_a"),
+        "op_bo5" => Some("ten_b"),
+        _ => None,
+    }
+}
+
+/// The rows of [`OPERATOR_OPS`] that the instance path shows: the instance
+/// ones.
+fn instance_operator_ops() -> Vec<&'static Op> {
+    OPERATOR_OPS
+        .iter()
+        .filter(|op| op.tenant.is_none())
+        .collect()
+}
+
+/// `adm_sec_two` ([`SEC_TWO`]), an instance `security_admin`, and
+/// [`OPERATOR_OPS`], each written after its
+/// `administrative_operation.create` event.
+async fn seed_operator_ops(pool: &PgPool) {
+    operator(pool, "sec_two", SEC_TWO, AdminRole::SecurityAdmin, None).await;
+    for op in &OPERATOR_OPS {
+        seed_op(pool, op).await;
+    }
+}
+
+/// What of [`OPERATOR_OPS`] may not show on a tenant's path: their IDs,
+/// their kinds' common prefix, their requester and its credential, their
+/// plans' marker and key.
+fn operator_traces() -> Vec<String> {
+    let mut traces: Vec<String> = OPERATOR_OPS.iter().map(|op| op.id.to_owned()).collect();
+    traces.extend([
+        "operator_".to_owned(),
+        "adm_sec_two".to_owned(),
+        "crd_sec_two".to_owned(),
+        OPERATOR_PLAN_MARKER.to_owned(),
+        base64url(&spki(OPERATOR_PLAN_KEY)),
+    ]);
+    traces
+}
+
+/// `answer`'s bytes hold no trace of [`OPERATOR_OPS`] ([`operator_traces`]).
+#[track_caller]
+fn assert_no_operator_trace(answer: &Answer, what: &str) {
+    let body = String::from_utf8(answer.body.to_vec()).unwrap();
+    for trace in operator_traces() {
+        assert!(
+            !body.contains(&trace),
+            "{what}: the body shows {trace:?}: {body}"
+        );
+        for value in answer.headers.values() {
+            let value = value.to_str().unwrap();
+            assert!(!value.contains(&trace), "{what}: a header shows {trace:?}");
+        }
+    }
+}
+
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed` repeated
+/// (RFC 8410), the key [`key`] names.
+fn spki(seed: u8) -> Vec<u8> {
+    const ED25519_SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(
+        &SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    der
+}
+
+/// Unpadded base64url (RFC 4648 section 5), written out here so the test
+/// does not share the service's decoder.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut block = [0u8; 3];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from(block[0]) << 16 | u32::from(block[1]) << 8 | u32::from(block[2]);
+        for index in 0..=chunk.len() {
+            let sextet = (bits >> (18 - 6 * index)) & 0x3f;
+            text.push(char::from(ALPHABET[sextet as usize]));
+        }
+    }
+    text
+}
+
+/// The six operator write routes of `ADMIN_WRITE_ROUTES` (S5d), in the
+/// order of [`operator_writes`]: the role binding's `PATCH` twice, a
+/// disable and an enable.
+fn operator_write_routes() -> [(Method, &'static str); 7] {
+    [
+        (Method::POST, OPERATORS),
+        (Method::PATCH, OPERATOR),
+        (Method::POST, OPERATOR_CREDENTIALS),
+        (Method::PATCH, OPERATOR_CREDENTIAL),
+        (Method::POST, OPERATOR_ROLES),
+        (Method::PATCH, OPERATOR_ROLE),
+        (Method::PATCH, OPERATOR_ROLE),
+    ]
+}
+
+/// A well-formed enrollment or credential add of [`NEW_KEY`], acknowledged
+/// (every one is widening).
+fn key_body() -> String {
+    json!({
+        "public_key_der": base64url(&spki(NEW_KEY)),
+        "trust_anchor_ref": "deployment/operator-ca",
+        "acknowledge_widening": true,
+    })
+    .to_string()
+}
+
+/// The operator writes naming `admin`, its `credential` and the role
+/// binding `binding`, each with a well-formed body: the enrollment of
+/// [`NEW_KEY`], the identity's disable, the credential add of [`NEW_KEY`],
+/// the revocation, the create of a `ten_a` `trust_admin` binding of
+/// `admin`, and the binding's disable and enable at revision 1 (every
+/// seeded binding's).
+fn operator_writes(admin: &str, credential: &str, binding: &str) -> Vec<(Method, String, String)> {
+    let disabled = json!({"status": "disabled"}).to_string();
+    let create = json!({
+        "admin_id": admin,
+        "role": "trust_admin",
+        "tenant_id": "ten_a",
+        "acknowledge_widening": true,
+    })
+    .to_string();
+    let bodies = [
+        key_body(),
+        disabled.clone(),
+        key_body(),
+        disabled,
+        create,
+        status_body("disabled", 1),
+        status_body("enabled", 1),
+    ];
+    operator_write_routes()
+        .into_iter()
+        .zip(bodies)
+        .map(|((method, route), body)| {
+            let uri = route
+                .replace("{admin}", admin)
+                .replace("{credential}", credential)
+                .replace("{binding}", binding);
+            (method, uri, body)
+        })
+        .collect()
+}
+
+/// On a tenant's path, an approve, a cancel or a reject of an operation of
+/// an operator kind ([`OPERATOR_OPS`]: the instance ones, and the rows of
+/// the other tenant tagged with an operator kind) is the answer to a
+/// missing operation, byte for byte, and writes nothing: for each tenant's
+/// `trust_admin`s and `auditor` on their own tenant's path (a
+/// `trust_admin`'s cancel reads the operation, 404 `not_found`; every
+/// other action of theirs is refused before any read, 403 `forbidden`), the
+/// other tenant's `trust_admin` and `auditor` there (403), and the
+/// instance `security_admin` and the operations' requester, the other
+/// instance `security_admin`, on both tenants' paths (approve and reject
+/// 404, cancel 403). The requester also holds `ten_a`'s `trust_admin` here,
+/// so on `ten_a`'s path its cancel of its own operations reads them: only
+/// the path's scope check refuses it there, with the 404 of a missing one
+/// (without that check, the requester check would let it through to the
+/// kind's, a 409 `not_approvable`). An approve echoes the digest the
+/// instance path's read returns. No answer holds a trace of the operations or their plans
+/// ([`operator_traces`]), and the whole database is as it was
+/// ([`ledger`]).
+///
+/// The controls, on the instance path: the requester cancels `op_bo1` and
+/// the instance `security_admin` rejects `op_bo4` (a `ten_a` binding's;
+/// 200, read back), its approve of `op_bo2` reaches the row (not the 404:
+/// the 500 `server_error` of a plan that is not its kind's, writing
+/// nothing), and `op_bo3` and `op_bo5` stay `pending`.
+#[tokio::test]
+async fn a49_neg_an_operator_kind_operation_on_a_tenants_path_is_the_answer_to_a_missing_one() {
+    let fixture = fixture().await;
+    seed_operator_ops(&fixture.pool).await;
+    // The requester holds `ten_a`'s `trust_admin` too: a cancel on `ten_a`'s
+    // path is its own.
+    registry::test_support::create_admin_role_binding(
+        &fixture.pool,
+        &NewAdminRoleBinding {
+            id: "rb_sec_two_a".into(),
+            admin_id: "adm_sec_two".into(),
+            role: AdminRole::TrustAdmin,
+            tenant_id: Some("ten_a".into()),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let digests = fixture.digests(&instance_operator_ops()).await;
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let codes = [("forbidden", &forbidden), ("not_found", &not_found)];
+    let expected = |code: &str| codes.iter().find(|(name, _)| *name == code).unwrap().1;
+    // (action, the code of a missing and of an operator-kind operation)
+    let trust_admin = [
+        ("cancel", "not_found"),
+        ("approve", "forbidden"),
+        ("reject", "forbidden"),
+    ];
+    let no_role = [
+        ("cancel", "forbidden"),
+        ("approve", "forbidden"),
+        ("reject", "forbidden"),
+    ];
+    let security_admin = [
+        ("approve", "not_found"),
+        ("reject", "not_found"),
+        ("cancel", "forbidden"),
+    ];
+    // (who, seed, the tenant path, the actions)
+    let probes = [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", trust_admin),
+        ("ten_a's second trust_admin", SECOND_A, "ten_a", trust_admin),
+        ("ten_a's auditor", AUD_A, "ten_a", no_role),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", trust_admin),
+        ("ten_b's auditor", AUD_B, "ten_b", no_role),
+        ("ten_b's trust_admin", TRUST_B, "ten_a", no_role),
+        ("ten_b's auditor", AUD_B, "ten_a", no_role),
+        ("ten_a's trust_admin", TRUST_A, "ten_b", no_role),
+        ("ten_a's auditor", AUD_A, "ten_b", no_role),
+        ("the security_admin", SEC, "ten_a", security_admin),
+        ("the security_admin", SEC, "ten_b", security_admin),
+        (
+            "the requester, also ten_a's trust_admin",
+            SEC_TWO,
+            "ten_a",
+            [
+                ("approve", "not_found"),
+                ("reject", "not_found"),
+                ("cancel", "not_found"),
+            ],
+        ),
+        ("the requester", SEC_TWO, "ten_b", security_admin),
+    ];
+    let before = ledger(&fixture.pool).await;
+    let mut probed = 0;
+    for (who, seed, tenant, actions) in probes {
+        for (action, code) in actions {
+            let uri_of = |id: &str| format!("{}/{action}", op_uri(tenant, id));
+            let body_of = |id: &str| {
+                let digest = digests.get(id).map_or(ZERO_DIGEST, String::as_str);
+                write_body(&uri_of(id), digest)
+            };
+            let reference_uri = uri_of("op_missing");
+            let reference = fixture
+                .send(
+                    Some(&key(seed)),
+                    &Method::POST,
+                    &reference_uri,
+                    &body_of("op_missing"),
+                )
+                .await;
+            assert_wire_error(
+                &reference,
+                expected(code),
+                &format!("{who} POST {reference_uri}"),
+            );
+            for op in OPERATOR_OPS.iter().filter(|op| op.tenant != Some(tenant)) {
+                let uri = uri_of(op.id);
+                let what = format!("{who} POST {uri}");
+                let answer = fixture
+                    .send(Some(&key(seed)), &Method::POST, &uri, &body_of(op.id))
+                    .await;
+                assert_wire_error(&answer, expected(code), &what);
+                assert_eq!(answer, reference, "{what}: not the answer to a missing ID");
+                assert_no_operator_trace(&answer, &what);
+                probed += 1;
+            }
+        }
+    }
+    // Six operator-kind rows outside each tenant path: the five instance
+    // ones and the other tenant's.
+    assert_eq!(probed, probes.len() * 3 * 6);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged(
+        "an operator-kind operation on a tenant's path",
+        &before,
+        &after,
+    );
+
+    // The controls, on the instance path.
+    let server_error = wire_error("server_error");
+    let uri = format!("{}/approve", instance_op_uri("op_bo2"));
+    let answer = fixture
+        .send(
+            Some(&key(SEC)),
+            &Method::POST,
+            &uri,
+            &write_body(&uri, &digests["op_bo2"]),
+        )
+        .await;
+    assert_wire_error(
+        &answer,
+        &server_error,
+        &format!("the security_admin POST {uri}"),
+    );
+    assert_unchanged(
+        "an approve that reaches its row",
+        &after,
+        &ledger(&fixture.pool).await,
+    );
+    for (seed, id, action, outcome) in [
+        (SEC_TWO, "op_bo1", "cancel", "cancelled"),
+        (SEC, "op_bo4", "reject", "rejected"),
+    ] {
+        let uri = format!("{}/{action}", instance_op_uri(id));
+        let answer = fixture
+            .send(Some(&key(seed)), &Method::POST, &uri, "{}")
+            .await;
+        assert_eq!(
+            fixture.assert_ok(&answer, &uri),
+            json!({"id": id, "outcome": outcome}),
+            "{uri}"
+        );
+        assert_eq!(
+            fixture.outcome(&instance_op_uri(id)).await,
+            outcome,
+            "{uri}"
+        );
+    }
+    for id in ["op_bo3", "op_bo5"] {
+        fixture
+            .assert_reads(SEC, &instance_op_uri(id), id, "the security_admin")
+            .await;
+    }
+    fixture.drop().await;
+}
+
+/// A tenant's reads never show an operation of an operator kind: on its
+/// tenant's path, each tenant reader (both `trust_admin`s and the
+/// `auditor` of `ten_a`, the `trust_admin` and the `auditor` of `ten_b`)
+/// and the instance `security_admin` get, once [`OPERATOR_OPS`] are
+/// written, byte for byte the answers they got before, when none of them
+/// existed: the single read of each (the 404 of a missing ID, also the
+/// answer to `op_missing`), the lists, whole and paged, and the pages after
+/// each of their IDs as a cursor; and each tenant reader on the instance
+/// path gets the 403 it got before. No answer holds a trace of them
+/// ([`operator_traces`]). The controls: the instance path shows the
+/// instance ones, and only those, to both instance `security_admin`s,
+/// single and listed, with their own requester, kind and plan; the
+/// tenant-tagged ones are the 404 of a missing ID there too.
+#[tokio::test]
+async fn a49_neg_a_tenants_reads_never_show_an_operator_kind_operation() {
+    let fixture = fixture().await;
+    let not_found = wire_error("not_found");
+    let forbidden = wire_error("forbidden");
+    let uris_of = |tenant: &str| {
+        let mut uris = vec![
+            list_uri(tenant, ""),
+            list_uri(tenant, "limit=1"),
+            list_uri(tenant, "limit=2"),
+            list_uri(tenant, "limit=500"),
+            list_uri(tenant, "after=op_b2"),
+            list_uri(tenant, "after=op_a2"),
+            op_uri(tenant, "op_missing"),
+        ];
+        for op in &OPERATOR_OPS {
+            uris.extend([
+                op_uri(tenant, op.id),
+                list_uri(tenant, &format!("after={}", op.id)),
+                list_uri(tenant, &format!("limit=1&after={}", op.id)),
+            ]);
+        }
+        uris
+    };
+    let mut instance_uris = vec![
+        "/admin/v1/operations".to_owned(),
+        instance_op_uri("op_missing"),
+    ];
+    instance_uris.extend(OPERATOR_OPS.iter().map(|op| instance_op_uri(op.id)));
+    // (who, seed, uri): every tenant reader and the instance
+    // `security_admin` on each tenant's path, and the tenant readers on the
+    // instance path.
+    let mut requests: Vec<(&str, u8, String)> = Vec::new();
+    for reader in &READERS {
+        for uri in uris_of(reader.tenant) {
+            requests.push((reader.who, reader.seed, uri));
+        }
+        for uri in &instance_uris {
+            requests.push((reader.who, reader.seed, uri.clone()));
+        }
+    }
+    for tenant in ["ten_a", "ten_b"] {
+        for uri in uris_of(tenant) {
+            requests.push(("the instance security_admin", SEC, uri));
+        }
+    }
+    let mut before = Vec::new();
+    for (_, seed, uri) in &requests {
+        before.push(fixture.get(*seed, uri).await);
+    }
+
+    seed_operator_ops(&fixture.pool).await;
+    let mut singles = 0;
+    for ((who, seed, uri), earlier) in requests.iter().zip(&before) {
+        let what = format!("{who} GET {uri}");
+        let answer = fixture.get(*seed, uri).await;
+        assert_eq!(&answer, earlier, "{what}: not the answer before it existed");
+        assert_no_operator_trace(&answer, &what);
+        if uri.starts_with("/admin/v1/operations") {
+            assert_wire_error(&answer, &forbidden, &what);
+        } else if uri.contains("/operations/") {
+            assert_wire_error(&answer, &not_found, &what);
+            let tenant = uri.split('/').nth(4).unwrap();
+            let reference = fixture.get(*seed, &op_uri(tenant, "op_missing")).await;
+            assert_eq!(answer, reference, "{what}: not the 404 of a missing ID");
+            singles += 1;
+        } else {
+            fixture.assert_ok(&answer, &what);
+        }
+    }
+    // Every reader asked for each of the seven, and for `op_missing`.
+    assert_eq!(singles, (READERS.len() + 2) * 8);
+    // The lists hold exactly what the reader reads, nothing more.
+    for reader in &READERS {
+        fixture
+            .assert_lists(
+                reader.seed,
+                &list_uri(reader.tenant, ""),
+                reader.reads,
+                None,
+                reader.who,
+            )
+            .await;
+    }
+    for tenant in ["ten_a", "ten_b"] {
+        fixture
+            .assert_lists(
+                SEC,
+                &list_uri(tenant, ""),
+                all_of(tenant),
+                None,
+                "the security_admin",
+            )
+            .await;
+    }
+
+    // The controls: the instance path shows the instance ones, to both
+    // instance `security_admin`s; the tenant-tagged ones nowhere.
+    let mut shown: Vec<&str> = instance_operator_ops().iter().map(|op| op.id).collect();
+    shown.push("op_i1");
+    for (who, seed) in [
+        ("the security_admin", SEC),
+        ("the operations' requester", SEC_TWO),
+    ] {
+        fixture
+            .assert_lists(seed, "/admin/v1/operations", &shown, None, who)
+            .await;
+        for op in instance_operator_ops() {
+            fixture
+                .assert_reads(seed, &instance_op_uri(op.id), op.id, who)
+                .await;
+        }
+        let reference = fixture.get(seed, &instance_op_uri("op_missing")).await;
+        assert_wire_error(&reference, &not_found, who);
+        for id in ["op_bo6", "op_bo7"] {
+            let answer = fixture.get(seed, &instance_op_uri(id)).await;
+            assert_eq!(
+                answer, reference,
+                "{who} GET {id}: not the 404 of a missing ID"
+            );
+        }
+    }
+    fixture.drop().await;
+}
+
+/// Without a usable peer, the six operator write routes (the enrollment,
+/// the identity disable, the credential add, the revocation, the role
+/// binding create and its enable and disable: [`operator_writes`]) and the
+/// operation routes ([`operation_write_routes`]) are one 401
+/// `unauthenticated`, byte for byte the 401 of a read without a peer,
+/// whatever the path names: the instance `security_admin`, either tenant's
+/// `trust_admin` or a missing operator, their credentials and bindings or
+/// missing ones, a credential of another operator; the operator-kind
+/// operations (an instance one and a tenant-tagged one), the instance's,
+/// either tenant's or a missing one on `ten_a`'s, `ten_b`'s and an unknown
+/// tenant's path. So with no peer (a well-formed body, and `[]`: the peer
+/// is checked before the path or the body is read) and with a verified key
+/// that names no credential (a well-formed body). Every write route of
+/// `ADMIN_WRITE_ROUTES` is probed here or by the keyset 401 test. None of
+/// them writes anything. The controls: a usable credential is not 401 on
+/// the operator routes: `ten_a`'s `trust_admin` gets the 403 of its role,
+/// and the instance `security_admin` the 404 of a missing target, writing
+/// nothing either.
+#[tokio::test]
+async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
+    let fixture = fixture().await;
+    seed_operator_ops(&fixture.pool).await;
+    // Every write route is probed by this test or by the keyset one.
+    let operation_routes = operation_write_routes();
+    let operator_routes = operator_write_routes();
+    for (method, route) in &ADMIN_WRITE_ROUTES {
+        let here = operation_routes
+            .iter()
+            .chain(&operator_routes)
+            .any(|(probed, path)| probed == method && path == route);
+        let keyset = [KEYSET_VERSIONS, KEYSET_VERSION].contains(route);
+        assert!(here || keyset, "{method} {route}: no 401 test probes it");
+    }
+    for (method, route) in &operator_routes {
+        assert!(
+            ADMIN_WRITE_ROUTES
+                .iter()
+                .any(|(listed, path)| listed == method && path == route),
+            "{method} {route} is no route of the router"
+        );
+    }
+
+    let unauthenticated = wire_error("unauthenticated");
+    let mut digests = fixture.digests(&readable_ops()).await;
+    digests.extend(fixture.digests(&instance_operator_ops()).await);
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    // (method, uri, a well-formed body)
+    let mut writes: Vec<(Method, String, String)> = Vec::new();
+    let targets = [
+        ("adm_first", "crd_first", "rb_first"),
+        ("adm_trust_a", "crd_trust_a", "rb_trust_a"),
+        ("adm_trust_b", "crd_trust_b", "rb_trust_b"),
+        ("adm_missing", "crd_missing", "rb_missing"),
+        ("adm_first", "crd_trust_b", "rb_trust_a"),
+    ];
+    for (admin, credential, binding) in targets {
+        writes.extend(operator_writes(admin, credential, binding));
+    }
+    let ids = ["op_bo1", "op_bo6", "op_i1", "op_a1", "op_b1", "op_missing"];
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        for id in ids {
+            let digest = digests.get(id).map_or(ZERO_DIGEST, String::as_str);
+            for (method, route) in &operation_routes {
+                writes.push((
+                    method.clone(),
+                    write_uri(route, tenant, id),
+                    write_body(route, digest),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        writes.len(),
+        targets.len() * operator_routes.len() + 3 * ids.len() * operation_routes.len()
+    );
+    let mut probed = 0;
+    for (method, uri, body) in &writes {
+        for (who, peer, body) in [
+            ("no peer", None, body.as_str()),
+            ("no peer", None, "[]"),
+            (
+                "an unenrolled key",
+                Some(unenrolled.as_str()),
+                body.as_str(),
+            ),
+        ] {
+            let what = format!("{method} {uri} {body} with {who}");
+            let answer = fixture.send(peer, method, uri, body).await;
+            assert_wire_error(&answer, &unauthenticated, &what);
+            assert_eq!(answer, reference, "{what}: not the 401 of a read");
+            probed += 1;
+        }
+    }
+    assert_eq!(probed, writes.len() * 3);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("an operator write without a usable peer", &before, &after);
+
+    // The controls: usable credentials are not 401 on the operator routes.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (method, uri, body) in operator_writes("adm_trust_b", "crd_trust_b", "rb_trust_b") {
+        let what = format!("ten_a's trust_admin {method} {uri}");
+        let answer = fixture
+            .send(Some(&key(TRUST_A)), &method, &uri, &body)
+            .await;
+        assert_wire_error(&answer, &forbidden, &what);
+    }
+    for (method, uri, body) in operator_writes("adm_missing", "crd_missing", "rb_missing") {
+        // The enrollment names no target: it would apply.
+        if uri == OPERATORS {
+            continue;
+        }
+        let what = format!("the security_admin {method} {uri}");
+        let answer = fixture.send(Some(&key(SEC)), &method, &uri, &body).await;
+        assert_wire_error(&answer, &not_found, &what);
     }
     let controls = ledger(&fixture.pool).await;
     assert_unchanged("the refused controls", &after, &controls);
