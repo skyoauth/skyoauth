@@ -1,30 +1,61 @@
 # Proposal: the recovery key's signature format after Ed25519 (T13.11)
 
-Status: design note for the lead, 2026-12-11. Docs only: no code, no
-migration, no dependency, no contract and no test registry change. It
-answers the lead's brief of 2026-12-11 for the T13.11 release gate and
-leaves every decision in [Decisions needed](#decisions-needed). Line
-numbers refer to `main` at `9cf82ea`. Labels, as in
+Status: design note for the lead, 2026-12-11; revised the same day for
+the owner's rulings on the scheme and the crypto provider (below). Docs
+only: no code, no migration, no dependency, no contract and no test
+registry change. It answers the lead's brief of 2026-12-11 for the T13.11
+release gate and leaves every open decision in
+[Decisions needed](#decisions-needed) and [Open questions](#open-questions).
+Line numbers refer to `main` at `9cf82ea` unless another commit is
+named. Labels, as in
 [the signature algorithm policy](signature-algorithm-policy.md):
 **(pick)** a choice made here that no source fixes; **(inferred)** a
 reading of the sources that no text states; **(to verify)** a claim not
-checked in this repository (every claim about a crate, a standard's
-numbers or a draft is one: no web access was used to write this note).
+checked in this repository (every claim about a standard's numbers or a
+draft is one: no web access was used to write this note). Crate facts
+about `aws-lc-rs` are cited from the aws-lc-rs migration plan
+(`docs/proposals/aws-lc-rs-migration-plan.md`, PR #318, not on `main`
+when this revision was written, so not linked; "the migration plan"
+below), which read them in the local Cargo registry cache and a probe
+build; this note re-checked none of them.
 
 ## Who decided what
 
-- **User rulings this note builds on** (the user, 2026-12-11, relayed by
-  the lead): the recovery key moves from Ed25519 to ML-DSA or a hybrid of
-  Ed25519 and ML-DSA; SLH-DSA is also allowed. It is a **release gate**:
-  the first release cannot ship without it; it is not a milestone gate,
-  and Ed25519 stays acceptable for alpha releases. ML-KEM does not apply
-  (a key encapsulation mechanism, not a signature; the lead's correction,
-  which the user agreed). The migration path, the per-use rotation (every
-  break-glass transaction enrolls a replacement recovery key), is a lead
-  proposal, accepted with the 2026-12-11 release-gate ruling; it was not
-  separately ruled. Recorded in
+- **The owner's rulings of 2026-12-11** (relayed by the lead), which this
+  revision records:
+  - **The scheme:** the recovery key moves off Ed25519 to a "hybrid
+    ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)". It is a **release
+    gate** (T13.11), not a milestone gate; Ed25519 stays acceptable for
+    the alpha. ML-KEM does not apply. This replaces the recommendation
+    of this note's first version, the hybrid Ed25519 + ML-DSA-65
+    ([Superseded](#superseded-2026-12-11)).
+  - **The provider:** "option A: one crypto provider, aws-lc-rs, the
+    most tested implementation for the latest releases", for TLS and for
+    the recovery pair. The migration is planned in the migration plan;
+    `aws-lc-rs` is not a dependency today (`Cargo.lock` has `ring` only,
+    the plan's section 1).
+- **User rulings of 2026-12-11 it keeps** (the user, 2026-12-11, relayed
+  by the lead): the recovery key moves from Ed25519 to ML-DSA or a hybrid
+  of Ed25519 and ML-DSA; SLH-DSA is also allowed. Its scheme part is
+  replaced by the owner's ruling above, whose classical half, P-384, is
+  outside "a hybrid of Ed25519 and ML-DSA" (inferred: the later ruling
+  governs; the lead confirms the reading). The release gate, its
+  not being a milestone gate, Ed25519 for alpha releases and ML-KEM not
+  applying (a key encapsulation mechanism, not a signature; the lead's
+  correction, which the user agreed) are the same in both. The migration
+  path, the per-use rotation (every break-glass transaction enrolls a
+  replacement recovery key), is a lead proposal, accepted with the
+  2026-12-11 release-gate ruling; it was not separately ruled. Recorded in
   [tasks T13.11 and §8](../skyoauth-tasks.md#t13--independent-operator-authority-provisioning-and-recovery)
   and [threat model TM-15](../threat-model.md#tm-15--operator-recovery).
+- **Not decided: randomized signing.** `aws-lc-rs` signs both halves
+  with a random nonce (the migration plan, 3(a) and 3(b)); the lead is
+  putting the consequences to the owner
+  ([Open question: randomized signing](#open-question-randomized-signing)).
+- **Platforms:** macOS and Windows support is deferred for the first
+  release (PR #316, `docs/proposals/linux-only-first-release.md`, not on
+  `main` when this was written). This revision adds no per-platform
+  text and leaves the platform cells of section 6 to that PR.
 - **Earlier user rulings it keeps:** the first alpha release accepts
   Ed25519 and the recovery key is exempt from the algorithm policy (U1,
   the user, 2026-12-04; [policy](signature-algorithm-policy.md#questions),
@@ -32,7 +63,9 @@ numbers or a draft is one: no web access was used to write this note).
   of `M` with a closed plan and the workstation's re-encode check, and
   weak-key refusal at verify and enrollment (the user, 2026-11-24;
   [recovery-verified-response](recovery-verified-response.md), "Rulings
-  and open questions"); `ed25519-dalek` 3.0.0 (same, ruling 1); one
+  and open questions"); `ed25519-dalek` 3.0.0 (same, ruling 1; after the
+  move it serves the alpha Ed25519 key and the migration's verify-only
+  path, section 8, inferred from the provider ruling); one
   recovery key, rotated after every use, no online replacement (OQ-TM-8,
   OQ-TM-15; [design §7.2](../skyoauth-design.md#72-independent-operator-roles-provisioning-and-recovery));
   the pre-beta in-place migration exception (the user, 2026-11-23;
@@ -48,6 +81,9 @@ numbers or a draft is one: no web access was used to write this note).
   the change as needing the user's confirmation (inferred).
 - **The lead's brief** (2026-12-11): a hybrid carries two signatures and
   both must verify. Everything else below is proposed here and labelled.
+  Text that this revision changed is marked **(revised 2026-12-11)**;
+  the first version's recommendations that the owner's rulings replaced
+  are kept in [Superseded](#superseded-2026-12-11).
 
 ## 1. What is fixed to Ed25519 today
 
@@ -69,135 +105,204 @@ numbers or a draft is one: no web access was used to write this note).
 | Policy | the recovery key exempt; a start WARN when `ed25519` is not `allowed` | `service/src/algorithm_policy.rs`:389-391; `service/src/main.rs`:603-607 |
 | Fixtures | `key.v1.json`, `challenge.v1.json`, `signature.v1.json`, `recovery.test-key.json` | `tests/conformance/fixtures/_recovery/` |
 
-## 2. The three candidates
+## 2. The scheme: ML-DSA-87 + ECDSA P-384 (revised 2026-12-11)
+
+The owner ruled the scheme (a "hybrid ML-DSA-87 + ECDSA P-384 (CNSA 2.0
+aligned)") and the provider (`aws-lc-rs`); the first version's three
+candidates and its recommendation are in
+[Superseded](#superseded-2026-12-11). A pair signature is valid only if
+**both** halves verify (the lead's brief), so a forger must forge
+ML-DSA-87 and ECDSA P-384 over the same `M` (section 3) (inferred: the
+pair holds while either half holds).
 
 ### Sizes
 
-From the parameter tables of FIPS 204 and FIPS 205 **(to verify against
-the published standards)**; Ed25519 from RFC 8032 and this repository's
-constants.
+ML-DSA-87 and P-384 as the migration plan's probe on `aws-lc-rs` 1.19.0
+measured them (its 3(a) and 3(b)); the ML-DSA-87 figures also match
+FIPS 204's table as this note's first version gave it **(to verify
+against the published standard)**. The SPKI length is computed here
+from the RFC 5480 layout, not measured **(to verify)**.
 
-| Scheme | Public key (bytes) | Signature (bytes) | Signature as hex | NIST category |
-| --- | --- | --- | --- | --- |
-| Ed25519 (today) | 32 | 64 | 128 | classical |
-| ML-DSA-44 | 1312 | 2420 | 4840 | 2 |
-| ML-DSA-65 | 1952 | 3309 | 6618 | 3 |
-| ML-DSA-87 | 2592 | 4627 | 9254 | 5 |
-| Hybrid Ed25519 + ML-DSA-65 (concatenated, section 3) | 1984 | 3373 | 6746 | 3 and classical |
-| Hybrid Ed25519 + ML-DSA-87 | 2624 | 4691 | 9382 | 5 and classical |
-| SLH-DSA-128s (SHA2 or SHAKE) | 32 | 7856 | 15712 | 1 |
-| SLH-DSA-128f | 32 | 17088 | 34176 | 1 |
-| SLH-DSA-192s | 48 | 16224 | 32448 | 3 |
-| SLH-DSA-192f | 48 | 35664 | 71328 | 3 |
-| SLH-DSA-256s | 64 | 29792 | 59584 | 5 |
-| SLH-DSA-256f | 64 | 49856 | 99712 | 5 |
-
-### Trade-offs
-
-| | Pure ML-DSA-65 | Hybrid Ed25519 + ML-DSA-65 | SLH-DSA (an `s` set) |
+| Part | Public key (bytes) | Signature (bytes) | As hex (key / signature) |
 | --- | --- | --- | --- |
-| Security if ML-DSA or its implementation is broken | none left | Ed25519 still holds (until a quantum forger exists) | not affected (hash-based only) |
-| Security against a quantum forger | ML-DSA | ML-DSA | SLH-DSA |
-| Key and signature | 1952 / 3309 | 1984 / 3373 | 32 to 64 / 7856 to 29792 |
-| Signing time | fast **(to verify)** | fast | slow: the `s` sets take far longer than ML-DSA **(to verify; not measured)**, and break-glass signs rarely |
-| Code | one verifier | two verifiers, a split, both must verify | one verifier |
-| Keeps today's checks | no | yes, for the Ed25519 half | no |
-| Seed file | one 32-byte seed **(to verify: FIPS 204 key generation from a 32-byte seed)** | two seeds, or one seed and a derivation (section 5) | 3n bytes: 48, 72 or 96 **(to verify)** |
-| Fits every bound today (section 4) | yes | yes | `s` sets yes; `192f` and `256f` no |
+| Ed25519 (today, alpha) | 32 | 64 | 64 / 128 |
+| ML-DSA-87 (pure, empty context) | 2592 | 4627 | 5184 / 9254 |
+| ECDSA P-384 with SHA-384, fixed `r \|\| s` | 97 as the raw uncompressed point (`04`, then the two 48-byte coordinates); 120 as DER SPKI | 96 | 194 / 192 (raw point) |
+| The pair, concatenated (section 3) | 2689 | 4723 | 5378 / 9446 |
 
-Recommendation (pick, for the lead and the user to decide): **the hybrid
-Ed25519 + ML-DSA-65**. It is the only candidate whose security does not
-rest on one young implementation alone: the ML-DSA crates in section 6
-are unaudited as far as this note can say, and a verifier bug that
-accepts a forgery is backstopped by the Ed25519 half, whose checks and
-crate the user already ruled. It costs 96 bytes over pure ML-DSA-65 and
-one more verify. ML-DSA-87 fits every bound too, if a higher category is
-wanted. SLH-DSA-128s is the conservative alternative (hash assumptions
-only, a 32-byte key), at about 7.8 KB per signature and a slower sign;
-its `f` sets above 128 do not fit the 64 KiB request line.
+### What the provider gives (the migration plan, not re-checked)
 
-## 3. How a hybrid carries and verifies two signatures
+- **ML-DSA-87** is outside `aws-lc-rs`'s `unstable` feature from 1.18.0:
+  `aws_lc_rs::signature` exports `PqdsaKeyPair`, `ML_DSA_87` and
+  `ML_DSA_87_SIGNING` with no feature gate; a key from a 32-byte seed
+  (`PqdsaKeyPair::from_seed`), the same seed giving the same public key;
+  verify with `UnparsedPublicKey::new(&ML_DSA_87, …)`. Pure ML-DSA with
+  an empty context, no HashML-DSA, no external mu, by the crate's docs
+  (plan 3(a)). Still to verify there: the crate's stability promise in
+  its own words, the version PR 3 pins and known-answer tests.
+- **ECDSA P-384** with `ECDSA_P384_SHA384_FIXED` and
+  `ECDSA_P384_SHA384_FIXED_SIGNING`: a 97-byte public key starting `04`,
+  a 96-byte `r || s` signature, verify through
+  `UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, point)` with the raw
+  point (plan 3(b)). Keys from given bytes:
+  `from_private_key_and_public_key` and `from_private_key_der` exist, not
+  exercised. Still to verify there: rejection of a point off the curve
+  and of the point at infinity at `UnparsedPublicKey`, and the `r`, `s`
+  range checks.
+- **Signing is randomized for both** in `aws-lc-rs` 1.19.0: two
+  signatures of the same message by the same key differed, and no
+  deterministic call (no RFC 6979 call for ECDSA) was found in its
+  sources (plan 3(a), 3(b)). This reverses nothing yet: it is the
+  [open question](#open-question-randomized-signing).
 
-- **Encoding** (pick): fixed-length concatenation, Ed25519 first. Public
-  key `pk = pk_ed25519 (32) || pk_mldsa (1952)`; signature `sig =
-  sig_ed25519 (64) || sig_mldsa (3309)`. The lengths are fixed by the
-  stored algorithm, so the split is unambiguous and no length prefix or
-  ASN.1 is needed. The IETF composite-signature drafts for ML-DSA with
-  Ed25519 define another encoding and a pre-hash **(to verify: the
-  drafts' status, their encoding and whether any hardware signer
+### Fit with today's bounds
+
+Every bound of section 4 holds for the pair (section 4's table). The
+SLH-DSA `f` sets, which did not fit, are out of scope with the ruling.
+
+## 3. How the pair carries and verifies two signatures (revised 2026-12-11)
+
+- **Algorithm name** (pick): `mldsa87+p384`, one name for the pair, used
+  as the algorithm member of `C` (section 4), the stored algorithm
+  (section 5) and the seed file (section 5a). It is meant to be the same
+  text as the pair's key in the policy vocabulary
+  ([crypto agility](crypto-agility.md), section 3, "Hybrids"), so the
+  exact text is defined once, there (an [open question](#open-questions)).
+  The alpha key keeps `ed25519`.
+- **Encoding** (pick; revised: the first version put the classical half
+  first): fixed-length concatenation, ML-DSA-87 first, in the order of
+  the name. Public key `pk = pk_mldsa87 (2592) || pk_p384 (97)`;
+  signature `sig = sig_mldsa87 (4627) || sig_p384 (96)`. **No length
+  prefix** (kept): each length is fixed by the stored algorithm, so the
+  split is unambiguous, and a prefix would be a second statement of a
+  length that must equal the fixed one anyway, one more thing to check
+  and to get wrong. This is why the P-384 half uses the **fixed** `r || s`
+  form and not the ASN.1 DER `ECDSA-Sig-Value`, whose length varies with
+  the integers and would need a prefix and a DER parser (pick). The IETF
+  composite-signature drafts for ML-DSA with ECDSA define another
+  encoding and a pre-hash **(to verify: the drafts' status, their
+  encoding, whether they cover this pair and whether any hardware signer
   implements them)**; this format is private to SkyOAuth (the service and
   `skyoauth-operator` only), so matching them buys nothing until a
   hardware recovery signer (T13.7, S9c) needs it.
-- **What each half signs:** the same `M` (section 4), whose `C` names the
-  hybrid algorithm, so a half cut out of a hybrid signature is a
-  signature over a message that names the hybrid: no verifier that reads
-  its algorithm from the stored state (below) accepts it as a
-  standalone signature. ML-DSA pure (not HashML-DSA), with an empty
-  context string (pick: the prefix of `M` already separates domains, and
-  the Ed25519 half has no context). `M` is at most 64 KiB
-  (`MAX_CHALLENGE_BYTES`, `operator/src/recovery/mod.rs`:127), so no
-  pre-hash is needed.
-- **Verification** (the lead's brief: both must verify): the service
-  splits by the **stored** algorithm, never by anything the response
-  says; it checks the Ed25519 half as today (`recovery_key`, then
-  `verify_strict`) and the ML-DSA half with the chosen crate's verify;
-  any failure of either is `NotRestorableReason::BadSignature`, one
-  reason, without saying which half failed (pick; no new reason, so the
-  `not_restorable` wire code and `service/tests/redaction.rs` stay as
-  they are). A stored key whose Ed25519 half fails today's checks is
-  `WeakKey`, as now.
+- **The P-384 public key: raw point or SPKI** (recommendation, pick):
+
+  | | Raw uncompressed point (recommended) | DER SPKI (RFC 5480, `id-ecPublicKey`, `secp384r1`) |
+  | --- | --- | --- |
+  | Size | 97 bytes | 120 bytes (computed, to verify) |
+  | Canonical form | one: `04`, then `x` and `y` of 48 bytes each; compressed (`02`, `03`), hybrid (`06`, `07`) and the `00` encoding of the point at infinity are refused by the first byte; a coordinate at or above the prime by the key check | one, only with the strict DER and fixed-prefix checks `identity.rs` already applies to P-256, which then reduce it to a fixed 23-byte prefix and the same 97 bytes |
+  | Parser surface | a length, a byte, two fixed slices | a DER parser (the service has one, `check_spki`; the operator has none: it hashes SPKI bytes without parsing them, `operator/src/identity.rs`:7-14) |
+  | Provider input | what `UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, point)` takes (the migration plan, 3(b)) | needs the prefix stripped first (pick: no SPKI call was read in the plan) |
+  | The ML-DSA half and the pair | a raw byte string too (2592 bytes); the pair stays one concatenation | no SPKI form for the pair in this repository; ML-DSA SPKI and composite OIDs are in IETF documents **(to verify)** |
+  | Consistency in this repository | the recovery key is raw today (32 bytes, the raw-encoding lead pick, IR-058) and the plan carries it as hex; the JWK checks take raw coordinates (`service/src/jwk/point.rs`, which already covers P-384) | the mTLS identities (Ed25519, P-256) are DER SPKI, because the identity is the SHA-256 of the SPKI (design §14, `identity.rs`); the recovery key has no such identity |
+
+  Recommended: **the raw 97-byte uncompressed point**. It is the smaller
+  form, has one encoding with no parser, is what the provider takes, and
+  keeps the recovery key a raw byte string as it is today; SPKI's one
+  advantage, a self-describing algorithm, is given by the stored
+  algorithm (section 5) and `C`'s algorithm members (section 4) instead.
+  Only recommended: the lead confirms it
+  ([Decisions needed](#decisions-needed), item 7).
+- **What each half signs:** the same `M` (section 4). ML-DSA-87 pure (not
+  HashML-DSA), with an empty context string (kept pick: the prefix of `M`
+  already separates domains; the provider's API as read offers only the
+  empty context, plan 3(a)). ECDSA P-384 hashes `M` with **SHA-384**, the
+  hash `ECDSA_P384_SHA384_FIXED` names; what CNSA 2.0 itself requires of
+  the classical half is not checked here **(to verify)**. `M` is at most
+  64 KiB (`MAX_CHALLENGE_BYTES`, `operator/src/recovery/mod.rs`:127), so
+  no pre-hash is needed for ML-DSA.
+- **Cross-component binding** (pick; revised: the member naming the
+  signing key is new): both halves sign the **same** `M`, and `M` names
+  the pair's algorithm (`recovery_key_algorithm`), **both public keys of
+  the signing pair** (`recovery_public_key`, the concatenation above) and
+  both public keys of the new pair (`new_recovery_public_key`) (section
+  4). So a half cut out of a pair signature is a signature over a
+  message that names the pair: no verifier that reads its algorithm from
+  the stored state (below) accepts it as a standalone signature; and a
+  half taken from a signature by another pair that shares one component
+  key signed an `M` naming that other pair, not the `M` the restore
+  rebuilds from the stored row (section 4, "The restore"), so it does
+  not verify there (inferred from the construction, not from a proof).
+- **Verification** (the lead's brief: both must verify; kept, for the
+  pair): the service splits by the **stored** algorithm, never by
+  anything the response says; it checks the ML-DSA-87 half and the P-384
+  half with the provider's verify; any failure of either is
+  `NotRestorableReason::BadSignature`, one reason, without saying which
+  half failed (pick; no new reason, so the `not_restorable` wire code and
+  `service/tests/redaction.rs` stay as they are). A stored Ed25519 key
+  (an alpha key during the migration, section 8) is checked as today
+  (`recovery_key`, then `verify_strict`). A stored pair whose P-384 half
+  fails the key check below is `WeakKey`, as an Ed25519 key is now
+  (pick).
 - **Key checks at enrollment** (bootstrap, a plan's new key at issue and
-  at restore): the Ed25519 half as today; the ML-DSA half by its exact
-  length **(to verify: whether FIPS 204 defines any further public key
-  validation; this note assumes any byte string of the right length
-  decodes)**.
-- **Deterministic signing** (pick): the operator crate uses "no I/O,
-  clock or random source" (`operator/src/recovery/mod.rs`:70) and its
-  manifest leaves out `rand_core` "since Ed25519 signing is
-  deterministic" (`operator/Cargo.toml`, the `ed25519-dalek` comment).
-  FIPS 204 has a deterministic variant **(to verify)**; using it keeps
-  that property. The hedged variant needs a random source in `operator/`
-  and protects better against fault attacks **(to verify)**; for an
-  offline workstation that signs once per break-glass, deterministic is
-  proposed.
+  at restore): the ML-DSA-87 half by its exact length, 2592 bytes **(to
+  verify: whether FIPS 204 defines any further public key validation;
+  this note assumes any byte string of the right length decodes)**; the
+  P-384 half by its length (97), its first byte (`04`), and each
+  coordinate below the field prime and on the curve. The service already
+  has that check for P-384 in `check_ec` (`service/src/jwk/point.rs`,
+  hand-written; the curve has cofactor 1, so a point on it is in the
+  prime-order group, and the point at infinity has no uncompressed form)
+  (pick: reuse it); `aws-lc-rs`'s own refusal at `UnparsedPublicKey` is
+  to verify (plan 3(b)). The operator has no such code and cannot depend
+  on the service; it relies on the provider's parse when it checks a new
+  key (to verify, the same item).
+- **Signing:** randomized in the provider as read (section 2); whether
+  that is accepted is the
+  [open question](#open-question-randomized-signing). The first
+  version's pick of deterministic signing is in
+  [Superseded](#superseded-2026-12-11) and holds only if option (ii)
+  there is found.
 
 ## 4. A versioned challenge and signature format
 
 **Today's v1** stays byte for byte for Ed25519 challenges: the alpha
 format and its fixtures do not change.
 
-**v2** (pick):
+**v2** (pick; revised 2026-12-11: an eleventh member, and the pair's
+name and sizes):
 
 ```text
 C  = canonical JSON of {"actor_id", "expected_revision", "expires_at",
        "id", "kind": "operator_restoration", "plan", "tenant_id": null}
-     with a plan of ten members: the eight of v1, plus
+     with a plan of eleven members: the eight of v1, plus
        "recovery_key_algorithm"      the algorithm of the key that signs
-                                     (the stored state's), and
+                                     (the stored state's): "ed25519"
+                                     or "mldsa87+p384",
+       "recovery_public_key"         that key, lowercase hex of its
+                                     encoding (new in this revision), and
        "new_recovery_key_algorithm"  the algorithm of the new key
 M  = "skyoauth.recovery_challenge.v2\n" || C
 sig = Sign(current recovery private key, M), in the encoding of
-      "recovery_key_algorithm" (section 3 for the hybrid)
+      "recovery_key_algorithm" (section 3 for the pair: both halves
+      sign this same M)
 ```
 
-- The prefix names the format version; the two plan members name the
-  algorithms, so the signer displays, and signs, which scheme it signs
-  with and which it enrolls. Both are needed for the migration: the
-  first v2 challenge of an alpha instance is signed by an Ed25519 key and
-  enrolls a hybrid one.
+- The prefix names the format version and separates the domain of `M`
+  from every other signed message, as in v1 (kept); the algorithm
+  members name the schemes, so the signer displays, and signs, which
+  scheme it signs with and which it enrolls. Both are needed for the
+  migration: the first v2 challenge of an alpha instance is signed by an
+  Ed25519 key and enrolls a pair (section 8).
+- `recovery_public_key` (new): it makes `M` name both public keys of the
+  signing pair (section 3, "Cross-component binding"), and lets the
+  workstation check, before it signs, that the seed file it holds is the
+  enrolled key's (pick). It is copied from the stored row at the issue,
+  never from the caller. 64 digits for an Ed25519 key, 5378 for the pair.
 - `request_digest` keeps its own prefix
   (`skyoauth.administrative_operation.v1\n`): the plan is free JSON to
-  the digest envelope, so ten members change nothing there (inferred).
+  the digest envelope, so eleven members change nothing there (inferred).
 - `new_recovery_public_key` stays one member, lowercase hex of the
-  algorithm's encoding: 3968 digits for the hybrid. The workstation's
-  bound on exact strings, 2048 bytes, covers `public_identity` and
-  `trust_anchor_ref` only (`operator/src/recovery/challenge.rs`:43-45),
-  so a longer key member needs its own bound per algorithm.
+  algorithm's encoding: 5378 digits for the pair (section 2). The
+  workstation's bound on exact strings, 2048 bytes, covers
+  `public_identity` and `trust_anchor_ref` only
+  (`operator/src/recovery/challenge.rs`:43-45), so each key member needs
+  its own bound per algorithm (pick: exactly the algorithm's length).
 - **The eight-member closed plan** (`PLAN_MEMBERS`, `recovery.rs`
-  :1534-1544; `operator/src/recovery/challenge.rs`) becomes ten in v2.
+  :1534-1544; `operator/src/recovery/challenge.rs`) becomes eleven in v2.
   Alternative (not picked): keep eight and make the key text
-  self-describing (`hybrid-ed25519-mldsa65:<hex>`); it needs no new
-  member but hides the signing key's algorithm from `C`.
+  self-describing (`mldsa87+p384:<hex>`); it needs no new member but
+  hides the signing key's algorithm, and the signing key, from `C`.
 - **The restore** rebuilds `C` and `M` from the stored row
   (step 3, `recovery.rs`:204-220). A row issued as v1 before an upgrade (at most
   15 minutes old, `MAX_CHALLENGE_TTL`) is refused at the restore and
@@ -205,19 +310,19 @@ sig = Sign(current recovery private key, M), in the encoding of
   [policy](signature-algorithm-policy.md) section 5, "Challenges without
   the column"), so no v1 verify path survives the move.
 
-**What the sizes do to the bounds** (hybrid ML-DSA-65; every figure
-from section 2):
+**What the sizes do to the bounds** (revised 2026-12-11 for the pair;
+every figure from section 2):
 
-| Bound | Today | Hybrid | Fits |
+| Bound | Today | The pair | Fits |
 | --- | --- | --- | --- |
-| `recovery_state.recovery_public_key`, 1 to 8192 bytes (`0005`:211-213) | 32 | 1984 (ML-DSA-87 hybrid 2624; SLH-DSA 32 to 64) | yes |
-| Request line, 64 KiB (`service/src/local_transport/connection.rs`:20; `operator/src/local/mod.rs`:212) | a 128-digit signature | 6746 digits; SLH-DSA-256s 59584 | yes; SLH-DSA `192f` and `256f` no |
-| `M`, at most 64 KiB (`MAX_CHALLENGE_BYTES`) | plan key 64 digits | 3968 digits | yes |
-| Reply, 4 MiB (`operator/src/local/mod.rs`:225) | `M` in `issue_challenge`, the key in `status` | about 4 KB more | yes |
-| Response artifact read, 64 KiB (`cmd_verify_response.rs`:16) | 128 digits | 6746 | yes |
-| `administrative_operation.immutable_plan` | `jsonb` object, no size check (`0005`:283) | 10 members | yes |
+| `recovery_state.recovery_public_key`, 1 to 8192 bytes (`0005`:211-213) | 32 | 2689 | yes |
+| Request line, 64 KiB (`service/src/local_transport/connection.rs`:20; `operator/src/local/mod.rs`:212) | a 128-digit signature | 9446 digits | yes |
+| `M`, at most 64 KiB (`MAX_CHALLENGE_BYTES`) | plan key 64 digits | two key members, up to 10756 digits | yes |
+| Reply, 4 MiB (`operator/src/local/mod.rs`:225) | `M` in `issue_challenge`, the key in `status` | about 11 KB more | yes |
+| Response artifact read, 64 KiB (`cmd_verify_response.rs`:16) | 128 digits | 9446 | yes |
+| `administrative_operation.immutable_plan` | `jsonb` object, no size check (`0005`:283) | 11 members | yes |
 | `request_digest`, `challenge_hash`, 32 to 64 bytes (`0005`:276-288) | SHA-256 | unchanged | yes |
-| Seed file, at most 128 bytes, 64 hex digits (`seed_file.rs`:71, :76) | 32-byte seed | two 32-byte seeds as 128 digits plus a newline is 129 bytes | no, unless one seed derives both (section 5) or the cap moves |
+| Seed file, at most 128 bytes, 64 hex digits (`seed_file.rs`:71, :76) | 32-byte seed | per section 5a | no for the recommended form: the cap moves (section 5a) |
 
 ## 5. Storage, the plan and the `key_algorithm` constraints
 
@@ -261,21 +366,78 @@ from section 2):
   and `RecoverySigner::sign`'s fixed array become per algorithm; the
   seed file names its algorithm, or a second file form is added
   (pick: one line `<algorithm>:<hex>`, so a seed is never read as the
-  wrong scheme); `parse_challenge` accepts v1 and v2 and shows both
-  algorithm members before signing. For a hybrid, the seed file holds
-  one 32-byte seed from which both halves derive by a fixed derivation
-  (pick, to keep within the 128-byte cap; both halves sit in the same
-  file anyway, so separate seeds add no separation) or two seeds with a
-  larger cap.
-- **The policy**: the exemption WARN says the recovery key "stays
-  Ed25519" (`main.rs`:603-607); after the move it names the stored
-  algorithm. Whether the recovery key comes under the policy is a
-  decision (below; the user's, since U1's exemption was for the first
-  alpha release).
+  wrong scheme); `parse_challenge` accepts v1 and v2, shows the
+  algorithm members before signing and checks `recovery_public_key`
+  against the seed file's public key (section 4). The pair's seed file:
+  section 5a (revised 2026-12-11).
+- **The policy** (revised 2026-12-11): the recovery key stays exempt
+  from the signature algorithm policy (U1; unchanged by the owner's
+  rulings). The exemption WARN says the recovery key "stays Ed25519"
+  (`main.rs`:603-607); after the move it names the stored algorithm. The
+  vocabulary's `p384` key keeps naming ordinary keys only (keyset
+  P-384, `ES384`; no identity accepts P-384): flagging or refusing it
+  does not govern the P-384 half of the recovery pair, which is exempt,
+  and which, if it ever came under the policy, would be governed by the
+  pair's own key under the owner's "blocking is at combo level"
+  ([crypto agility](crypto-agility.md), section 3). Whether the recovery
+  key comes under the policy at all is still open (crypto agility
+  question 4; decision 3 below; the user's, since U1's exemption was for
+  the first alpha release).
 
-## 6. Candidate crates
+## 5a. The seed file for the pair (added 2026-12-11)
 
-Nothing here is in `Cargo.lock` at `9cf82ea`: it has `ed25519-dalek`
+Today's file holds one 32-byte Ed25519 seed as 64 hex digits, at most
+128 bytes (`seed_file.rs`:1-4, :71, :76). The pair needs a secret for
+each half:
+
+| | One seed per component (recommended) | One master seed and a labelled KDF |
+| --- | --- | --- |
+| ML-DSA-87 | its 32-byte seed, loaded by `PqdsaKeyPair::from_seed` (the migration plan, 3(a)) | 32 bytes derived from the master seed under a label such as `skyoauth.recovery_seed.v2.mldsa87`, then `from_seed` |
+| ECDSA P-384 | its private key in a form the provider loads: the private scalar with its public point (`from_private_key_and_public_key`) or a DER private key (`from_private_key_der`); which one, and its exact length, **to verify** in the pinned version | a 48-byte scalar derived under a second label, reduced into the scalar range, and its public point computed: the plan names no call that takes a private scalar alone and computes the point (whether `from_private_key_der` does is **to verify**), so this may need hand-written reduction and point multiplication |
+| Crypto code of our own | none: every step is a provider call | the KDF use, the reduction, possibly the point arithmetic: hand-written signing-key code, which the provider ruling's reason ("the most tested implementation") argues against (inferred) |
+| Size in the file | larger than 128 bytes: the cap moves to fit the chosen P-384 form (pick) | one 32-byte seed, within today's cap |
+| Separation | none gained: both secrets sit in one file anyway | the same |
+
+Recommended (pick): **one seed per component, in one file**, as one line
+`mldsa87+p384:<hex of the ML-DSA-87 seed>:<hex of the P-384 private
+key>` (the `<algorithm>:<hex>` form of section 5, with one field per
+half, in the pair's order). Reason: it keeps all key derivation inside
+the provider, and a derived P-384 scalar would need code the provider
+does not offer as read. The file's other rules (a regular file, owner
+and mode 0600 on Unix, wiped on drop) stay; the cap moves to the
+recommended line's length plus a newline, refusing a longer file as
+today. If a later pinned version offers a P-384 key from a seed, the
+master-seed form becomes cheap and can be reconsidered (to verify).
+
+## 6. The crypto provider: `aws-lc-rs` (revised 2026-12-11)
+
+**Decided** (the owner, 2026-12-11, relayed by the lead): "option A: one
+crypto provider, aws-lc-rs, the most tested implementation for the
+latest releases", for TLS and for the recovery pair. Both halves of the
+pair come from `aws-lc-rs`; no second crate signs or verifies either
+half. What that needs, in order (the migration plan, section 4): PR 1
+switches TLS from `ring` to `aws-lc-rs`; this note's revision; PR 3 adds
+`aws-lc-rs` as a direct dependency of `skyoauth-service` and
+`skyoauth-operator` with the pair's code. `aws-lc-rs` is **not** a
+dependency today: `Cargo.lock` has `ring` 0.17.14 as the only TLS crypto
+provider and no `aws-lc-rs` package (the plan, section 1). The provider
+facts this note uses are in section 2, each cited to the plan; what the
+plan marks to verify stays to verify here. `ed25519-dalek` 3.0.0 stays
+for the alpha Ed25519 key (the plan's D2, decided by the lead,
+provisional: "one provider" means the TLS stack and the recovery pair).
+Whether `aws-lc-rs`'s elliptic-curve code sits with the user's
+2026-11-22 "no elliptic-curve crate" ruling (`service/src/jwk/point.rs`
+:1-4) is the plan's D8, for the lead.
+
+**Considered, not chosen:** RustCrypto's `ml-dsa` with `p384`, pure Rust
+(no C toolchain), sharing the `signature` traits the lock already has
+(to verify), but pre-1.0 with no published audit known (to verify),
+two crates instead of one, and a provider apart from the TLS stack's.
+The ruling's option A, one provider, excludes it.
+
+The first version's candidate table follows, kept as history
+(superseded 2026-12-11 by the ruling above; its rows are not updated).
+At `9cf82ea`, `Cargo.lock` had `ed25519-dalek`
 3.0.0, `curve25519-dalek` 5.0.0, `sha2` 0.11.3, `digest` 0.11.3,
 `signature` 3.0.0 and `ring` 0.17.14, and no package for ML-DSA,
 SLH-DSA, SHA-3 or Keccak (checked by name). The repository has no
@@ -299,41 +461,125 @@ registry, the repositories or any audit report.
 Both `skyoauth-service` and `skyoauth-operator` need the crate (the
 operator reimplements the formats and must not depend on the service,
 `operator/Cargo.toml` comments; ADR-013 item 6). **No dependency is
-added by this note.** A new crate needs the lead's approval, and widening
-the trust surface goes to the user, as the `ed25519-dalek` choice did
+added by this note.** The owner's ruling chose the crate; the dependency
+change itself is its own PR, approved by the lead and checked by the
+owner (the migration plan, its ruling 3 and PR 3), as the
+`ed25519-dalek` choice
 ([recovery-verified-response](recovery-verified-response.md), ruling 1)
-and the `rustls` edge of `operator/` did
-([operator-cli-remote](operator-cli-remote.md#open-questions), item 1).
+and the `rustls` edge of `operator/`
+([operator-cli-remote](operator-cli-remote.md#open-questions), item 1)
+went through review before.
 
 ## 7. Tests the implementation would need (a list, not a registration)
 
-Known answers for each half and for the hybrid (the standard's vectors
-for ML-DSA, **to verify** which); a pinned v2 `C`, `M` and signature in
-`_recovery/*.v2.json`, with v1 kept; a hybrid with either half flipped,
-cut off, swapped or zeroed refused as `BadSignature`; a half presented
-alone; a wrong length for each algorithm; a v1 row refused after the
-move; the migration journey (an Ed25519 key signs a v2 challenge that
-enrolls a hybrid key; the next challenge needs the hybrid); weak Ed25519
-halves refused at enrollment and verify; the bounds of section 4 at
-their edges; the CLI's seed file forms. Conformance rows A32 and A64 are
-the affected ones; registering cases is the test session's.
+Revised 2026-12-11 for the pair. Known answers for ML-DSA-87 (the
+standard's vectors, **to verify** which, and whether signing vectors can
+be used at all with a randomized sign: the
+[open question](#open-question-randomized-signing)) and for ECDSA P-384;
+a pinned v2 `C`, `M` and signature in `_recovery/*.v2.json`, with v1
+kept; a pair signature with either half flipped, cut off, swapped with
+the other pair's half or zeroed refused as `BadSignature`; a half
+presented alone; a wrong length for each algorithm; a P-384 half that is
+compressed, off the curve, with a coordinate at or above the prime, or
+the `00` point, refused at enrollment; a `recovery_public_key` that does
+not match the seed file refused by the workstation; a v1 row refused
+after the move; the migration journey (section 8: an Ed25519 key signs a
+v2 challenge that enrolls a pair; the next challenge needs the pair);
+weak Ed25519 keys still refused at enrollment and verify; the bounds of
+section 4 at their edges; the CLI's seed file forms (section 5a). If
+signing stays randomized, sign tests become sign-then-verify and the
+fixtures pin verify-only vectors. Conformance rows A32 and A64 are the
+affected ones; registering cases is the test session's.
+
+## 8. The migration path (revised 2026-12-11)
+
+Kept from the first version: the per-use rotation T13.5 already
+requires (a lead proposal, accepted with the 2026-12-11 release-gate
+ruling; not separately ruled). Adapted to the pair:
+
+1. **Alpha instances** bootstrap and rotate Ed25519 keys as today
+   (Ed25519 stays acceptable for the alpha).
+2. **The release binary** issues v2 challenges only (section 4). On an
+   instance whose stored key is Ed25519, the next break-glass challenge
+   has `recovery_key_algorithm` `ed25519`, `recovery_public_key` the
+   enrolled Ed25519 key, `new_recovery_key_algorithm` `mldsa87+p384` and
+   `new_recovery_public_key` the new pair's 2689 bytes as hex. The
+   workstation signs it with the Ed25519 seed file; the service verifies
+   it with today's Ed25519 checks (verify-only: the release enrolls no
+   new Ed25519 key, pick) and, in the same transaction, enrolls the pair
+   and retires the Ed25519 key (OQ-TM-8). Every later challenge is
+   signed by the pair.
+3. **A fresh release instance** enrolls a pair at bootstrap; it never
+   holds an Ed25519 recovery key (pick).
+4. **Cost** (kept): in M1a that transaction is an operator restoration,
+   so the move also revokes every operator credential and enrolls a
+   replacement `security_admin` (T13.5; decision 4).
+5. **Until it commits** the enrolled Ed25519 key is trusted, so the move
+   must happen before Ed25519 forgery is practical (TM-15).
+6. **Rollback:** before any instance enrolls a pair, a revert of the
+   code is enough; after that, a binary without the pair's code cannot
+   verify the enrolled key, so the rollback is a forward fix (the
+   migration plan, PR 3, inferred there).
+7. **When the Ed25519 verify-only path ends** is open (decision 10).
+
+## Open question: randomized signing
+
+**Not decided; the lead is putting it to the owner.** `aws-lc-rs` 1.19.0
+signed the same message twice with different ML-DSA-87 signatures and
+different ECDSA P-384 signatures, and no deterministic call was found in
+its sources (the migration plan, 3(a), 3(b); its "Decisions needed"
+states the same options). This note's first version picked
+deterministic signing (section 3, now in
+[Superseded](#superseded-2026-12-11)); that pick cannot hold with the
+API as read. The options:
+
+- **(i) Accept hedged or randomized signing with the OS random source**
+  for the recovery pair (that AWS-LC seeds from the OS is to verify, as
+  the migration plan says). What it costs:
+  - the operator crate's rule "No I/O, clock or random source is used"
+    (`operator/src/recovery/mod.rs`:70; the crate-level statement,
+    `operator/src/lib.rs`:40, at `c357af1`) gets an exception for the
+    recovery signer;
+  - the operator manifest's comment that leaves out `rand_core` "since
+    Ed25519 signing is deterministic" (`operator/Cargo.toml`:25) no
+    longer describes the pair's signer;
+  - fixtures can only check verify: the `_recovery` fixtures hold
+    verify-only vectors (a fixed key, `M` and signature that must
+    verify), and sign tests become sign-then-verify, not byte equality;
+  - the first version's choice of deterministic signing (now in
+    [Superseded](#superseded-2026-12-11)) is reversed for good.
+- **(ii) A deterministic variant**, if a crate version exposes one: none
+  in 1.19.0's API as read for ML-DSA or ECDSA; a newer release, or the
+  `unstable` feature, may add one (**to verify** in the version PR 3
+  pins). It would keep the operator's rule, byte-exact fixtures and the
+  first version's pick.
+- **(iii) Other**, for example a second crate for a deterministic half
+  (against the owner's one-provider ruling) or deriving the ECDSA nonce
+  in our own code (hand-written signing code). Not advisable.
+
+This note does not decide between them.
 
 ## Decisions needed
 
-For the user (each widens or changes a user ruling or the trust surface):
+Revised 2026-12-11. For the user or the owner (each widens or changes a
+user ruling or the trust surface):
 
-1. **The scheme.** Hybrid Ed25519 + ML-DSA-65 (recommended), pure
-   ML-DSA-65 or -87, or an SLH-DSA `s` set. Revisits ADR-013 item 7
-   ("Ed25519 via `ed25519-dalek`") and the user's 2026-11-24 rulings on
-   the recovery check.
-2. **The crate**, after the lead's review of section 6, for both
-   `service/` and `operator/`: a new dependency and trust-surface
-   widening.
-3. **The recovery key under the policy** after the move: keep it exempt
-   (U1's exemption was for the first alpha release), or give the
-   recovery algorithm a policy key. Refusing the algorithm of the
-   *current* recovery key would leave no way to restore (no online path,
-   OQ-TM-15), so such a key would need a nothing-usable rule.
+1. **The scheme. Decided** (the owner, 2026-12-11, relayed by the lead):
+   "hybrid ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)". ADR-013 item 7
+   ("Ed25519 via `ed25519-dalek`") carries a dated amendment line; the
+   user's 2026-11-24 rulings on the recovery check (verify inside
+   `restore_operator`, the format of `M`, weak-key refusal) stay, and
+   their application to the pair is items 6 and 7 below.
+2. **The crate. Decided** (the owner, 2026-12-11, relayed by the lead):
+   "option A: one crypto provider, aws-lc-rs". The dependency PRs still
+   need the lead's approval and the owner's check (the migration plan).
+3. **The recovery key under the policy** after the move (open; also
+   [crypto agility](crypto-agility.md) question 4): keep it exempt (U1's
+   exemption was for the first alpha release), or give the recovery
+   algorithm a policy key, which under the owner's "blocking is at combo
+   level" would be the pair's own key, not `p384`. Refusing the algorithm
+   of the *current* recovery key would leave no way to restore (no online
+   path, OQ-TM-15), so such a key would need a nothing-usable rule.
 4. **The migration's cost.** In M1a the only break-glass transaction is
    an operator restoration, so moving an enrolled key also revokes every
    operator credential and enrolls a replacement `security_admin`
@@ -342,32 +588,107 @@ For the user (each widens or changes a user ruling or the trust surface):
    rollback; adding one is a scope change for the user.
 5. **"The first release"**: read here as the first release that is not
    an alpha (inferred, tasks §8); does a beta count?
+6. **Randomized signing** (open; the lead is putting it to the owner):
+   [the open question](#open-question-randomized-signing).
 
 For the lead:
 
-6. The hybrid encoding (fixed concatenation, Ed25519 first), pure ML-DSA
-   with an empty context, deterministic signing, and one `BadSignature`
-   reason for either half.
-7. v2 with a ten-member plan (two algorithm members) over a
-   self-describing key text; v1 rows refused after the move. The user
-   listed the format of `M` among the 2026-11-24 rulings, so the lead's
-   choice goes to the user for confirmation (inferred, "Who decided
-   what").
-8. `recovery_state.recovery_key_algorithm` as a column with a `CHECK`,
+7. The pair's encoding (fixed concatenation, ML-DSA-87 first; the P-384
+   key as the raw 97-byte point, recommended over SPKI; the fixed
+   `r || s` signature; SHA-384), pure ML-DSA with an empty context, and
+   one `BadSignature` reason for either half.
+8. v2 with an eleven-member plan (two algorithm members and
+   `recovery_public_key`) over a self-describing key text; v1 rows
+   refused after the move. The user listed the format of `M` among the
+   2026-11-24 rulings, so the lead's choice goes to the user for
+   confirmation (inferred, "Who decided what").
+9. `recovery_state.recovery_key_algorithm` as a column with a `CHECK`,
    and whether the first alpha is a tagged release under
    `service/migrations/README.md`'s rule (if so, the column is a forward
    migration with `DEFAULT 'ed25519'`).
-9. The seed file: one seed deriving both halves within the 128-byte cap,
-   or two seeds and a larger cap; and the `<algorithm>:<hex>` line.
 10. Whether the release still accepts an Ed25519 *current* key for
     verification only (needed by the per-use migration of an alpha
-    instance) while enrolling only the new scheme, and when that
+    instance, section 8) while enrolling only the pair, and when that
     verify-only support ends.
+11. The seed file (section 5a): one seed per component in one
+    `mldsa87+p384:<hex>:<hex>` line with a larger cap (recommended), or
+    one master seed and a labelled KDF.
+12. The algorithm name `mldsa87+p384`, defined once with the policy
+    vocabulary's key for the pair ([crypto agility](crypto-agility.md)).
+
+## Superseded (2026-12-11)
+
+Kept as history. Each item below was this note's recommendation or pick
+before the owner's rulings of 2026-12-11 replaced it; none of it is
+proposed any more.
+
+- **The scheme recommendation** (superseded by the owner's scheme
+  ruling): "**the hybrid Ed25519 + ML-DSA-65**. It is the only candidate
+  whose security does not rest on one young implementation alone: the
+  ML-DSA crates in section 6 are unaudited as far as this note can say,
+  and a verifier bug that accepts a forgery is backstopped by the Ed25519
+  half, whose checks and crate the user already ruled." Alternatives it
+  weighed: pure ML-DSA-65 or -87, or an SLH-DSA `s` set
+  (SLH-DSA-128s, hash assumptions only, a 32-byte key, about 7.8 KB per
+  signature).
+- **The encoding** (superseded by section 3): Ed25519 first,
+  `pk = pk_ed25519 (32) || pk_mldsa (1952)`, `sig = sig_ed25519 (64) ||
+  sig_mldsa (3309)`; the self-describing alternative
+  `hybrid-ed25519-mldsa65:<hex>`.
+- **Deterministic signing** (pick; superseded unless option (ii) of the
+  [open question](#open-question-randomized-signing) is found): "for an
+  offline workstation that signs once per break-glass, deterministic is
+  proposed", to keep the operator's "no I/O, clock or random source".
+- **The seed file** (pick; superseded by section 5a): "one 32-byte seed
+  from which both halves derive by a fixed derivation (pick, to keep
+  within the 128-byte cap; both halves sit in the same file anyway, so
+  separate seeds add no separation) or two seeds with a larger cap".
+- **The crate choice** (superseded by section 6): a decision for the
+  user after the lead's review of the candidate table, which section 6
+  keeps.
+- **The candidates' sizes**, from the parameter tables of FIPS 204 and
+  FIPS 205 as the first version gave them **(to verify against the
+  published standards)**:
+
+| Scheme | Public key (bytes) | Signature (bytes) | Signature as hex | NIST category |
+| --- | --- | --- | --- | --- |
+| Ed25519 (today) | 32 | 64 | 128 | classical |
+| ML-DSA-44 | 1312 | 2420 | 4840 | 2 |
+| ML-DSA-65 | 1952 | 3309 | 6618 | 3 |
+| ML-DSA-87 | 2592 | 4627 | 9254 | 5 |
+| Hybrid Ed25519 + ML-DSA-65 (concatenated) | 1984 | 3373 | 6746 | 3 and classical |
+| Hybrid Ed25519 + ML-DSA-87 | 2624 | 4691 | 9382 | 5 and classical |
+| SLH-DSA-128s (SHA2 or SHAKE) | 32 | 7856 | 15712 | 1 |
+| SLH-DSA-128f | 32 | 17088 | 34176 | 1 |
+| SLH-DSA-192s | 48 | 16224 | 32448 | 3 |
+| SLH-DSA-192f | 48 | 35664 | 71328 | 3 |
+| SLH-DSA-256s | 64 | 29792 | 59584 | 5 |
+| SLH-DSA-256f | 64 | 49856 | 99712 | 5 |
 
 ## Not verified
 
-- Every crate fact in section 6; every size in section 2 (from the
-  standards' tables as remembered, not re-read); FIPS 204's deterministic
-  variant, key generation from a 32-byte seed and public key validation;
-  SLH-DSA signing speed; the status of the composite-signature drafts.
+- Every `aws-lc-rs` fact in sections 2, 3, 5a and 6: cited from the
+  migration plan, which read the local registry cache and ran a probe;
+  not re-checked here. The P-384 SPKI length (computed). The candidate
+  table of section 6 and the superseded sizes (from the standards'
+  tables as remembered, not re-read); FIPS 204's deterministic variant
+  and public key validation; whether AWS-LC seeds its signing randomness
+  from the OS; the status of the composite-signature drafts; what CNSA
+  2.0 requires of the classical half.
 - Nothing was built or run but the docs check.
+
+## Open questions
+
+- **Randomized signing** of the recovery pair:
+  [the open question](#open-question-randomized-signing) (the lead is
+  putting it to the owner).
+- **Crypto agility question 1**, promoting slice 4 (`blocked`) to
+  release scope: open ([crypto agility](crypto-agility.md#questions)).
+- **Crypto agility question 2**, the introduction state of a key added
+  after the first release (which the pair's key would be): open.
+- **Crypto agility question 4**, the recovery key under the policy:
+  open (decision 3 above).
+- **The P-384 public-key encoding**: the raw 97-byte point is only
+  recommended (section 3); the lead confirms it (decision 7).
+- **The exact policy key name for the pair**: `mldsa87+p384` is a
+  working name, to define with the vocabulary (decision 12).
