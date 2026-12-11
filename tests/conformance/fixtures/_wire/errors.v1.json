@@ -97,7 +97,7 @@
       "applies_when": [
         "the write's tenant is disabled and the write is not disable-only (a tenant enable is allowed)",
         "a keyset version create or enable in a disabled tenant, applied at once or pending alike, checked after the authorization and the acknowledgement; a keyset version disable is allowed",
-        "an approve of a pending keyset version create or enable whose tenant was disabled after the request, checked after the approval's authorization; nothing is applied and the operation stays pending; a cancel or reject of it is allowed"
+        "an approve of a pending keyset version create or enable whose tenant was disabled after the request, checked after every refusal of the caller or of the operation, in order 403 forbidden for a caller without the approver role, 404 not_found for another path, 403 forbidden for the requesting actor, 409 not_approvable for a consumed, revoked or expired operation, 409 conflict for a requester that lost its role or credential, then for another request_digest or expected_revision (500 server_error for a stored operation that fails its integrity check, also before), and before the write's own (409 stale_revision, 409 conflict); nothing is applied and the operation stays pending, approvable once the tenant is enabled again, until it expires (24 hours after the request); a cancel or reject of it is allowed"
       ]
     },
     "widening_not_acknowledged": {

@@ -2154,27 +2154,27 @@ async fn a_pending_create_or_enable_is_not_approved_in_a_disabled_tenant() {
     }
     assert_chain_intact(&pool).await;
 
-    // Enabled again: the same approvals apply.
+    // Enabled again: the same approvals apply, the create and the enable
+    // each holding the tenant row `FOR SHARE` until they commit.
     set_tenant(&pool, "ten_a", "enabled").await;
-    let row = applied_version(approve(&pool, "key_sec1", &prepared_c, &echo(&op_c), &*clock).await);
-    assert_eq!(
-        (row.id.as_str(), row.status, row.revision),
-        ("ver_c", Status::Enabled, 1)
-    );
-    let (mut holder, _) = connection(&pool).await;
-    let mut held = holder.begin().await.unwrap();
-    let row = applied_version(
-        approve_in(&mut held, "key_sec1", &prepared_e, &echo(&op_e), &*clock).await,
-    );
-    assert_eq!(
-        (row.id.as_str(), row.status, row.revision),
-        ("ver_e", Status::Enabled, 2)
-    );
-    assert!(conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
-    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR SHARE").await);
-    held.commit().await.unwrap();
-    holder.close().await.unwrap();
-    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    for (op, prepared, id, revision) in [
+        (&op_c, &prepared_c, "ver_c", 1),
+        (&op_e, &prepared_e, "ver_e", 2),
+    ] {
+        let (mut holder, _) = connection(&pool).await;
+        let mut held = holder.begin().await.unwrap();
+        let row =
+            applied_version(approve_in(&mut held, "key_sec1", prepared, &echo(op), &*clock).await);
+        assert_eq!(
+            (row.id.as_str(), row.status, row.revision),
+            (id, Status::Enabled, revision)
+        );
+        assert!(conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+        assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR SHARE").await);
+        held.commit().await.unwrap();
+        holder.close().await.unwrap();
+        assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    }
     for id in ["op_c", "op_e"] {
         assert_eq!(operation(&pool, id).await.outcome, "applied", "{id}");
     }
@@ -2308,6 +2308,93 @@ async fn a_refused_approver_does_not_learn_that_the_tenant_is_disabled() {
     );
     assert_eq!(clock.samples(), 0);
     assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// On a disabled tenant the tenant's status comes after the operation row's
+/// checks and before the write's own: a wrong echo is still
+/// `EchoMismatch` and a cancelled operation `NotApprovable(Revoked)`, while
+/// an enable whose target's revision moved since the request and a create
+/// that now overlaps an enabled version are `Keyset(TenantDisabled)`, not
+/// the write's `StaleRevision` or `Overlap`. Each with a preparation made
+/// before the change; nothing is written and the clock is not sampled.
+/// Enabled again, the same approvals get the write's own refusals.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_tenant_is_read_after_the_operation_row_and_before_the_write() {
+    let (db, pool) = seeded().await;
+    let keys = upload(key_a("k1")).await;
+    let other_keys = upload(key_b("k1")).await;
+    direct_create(&pool, &version("ver_e", "ks_1", &keys, Status::Disabled)).await;
+    set_policy(&pool, true, false).await;
+    let new = version("ver_1", "ks_1", &keys, Status::Enabled);
+    let op_1 = pending(submit_create(&pool, "key_trust", "op_1", true, &new, ALLOWED).await);
+    let new = version("ver_2", "ks_1", &keys, Status::Enabled);
+    let op_2 = pending(submit_create(&pool, "key_trust", "op_2", true, &new, ALLOWED).await);
+    let op_3 = pending(submit_enable(&pool, "key_trust", "op_3", true, "ver_e", 1).await);
+    let prepared_1 = prepare(&pool, "key_sec1", "op_1").await.unwrap();
+    let prepared_2 = prepare(&pool, "key_sec1", "op_2").await.unwrap();
+    let prepared_3 = prepare(&pool, "key_sec1", "op_3").await.unwrap();
+    revoke(&pool, true, "key_trust", TEN_A, "op_2")
+        .await
+        .unwrap();
+    // The enable's target moves; then an enabled version gives `k1` another
+    // key in `ver_1`'s window.
+    direct_disable(&pool, "ver_e", 1).await;
+    direct_create(
+        &pool,
+        &version("ver_x", "ks_1", &other_keys, Status::Enabled),
+    )
+    .await;
+    set_tenant(&pool, "ten_a", "disabled").await;
+
+    let clock = TestClock::new(at(10));
+    let before = snapshot(&pool).await;
+    let moved = ApprovalEcho {
+        expected_revision: op_1.expected_revision + 1,
+        ..echo(&op_1)
+    };
+    let other_digest = ApprovalEcho {
+        request_digest: op_3.request_digest,
+        ..echo(&op_1)
+    };
+    for wrong in [&moved, &other_digest] {
+        refused(
+            approve(&pool, "key_sec1", &prepared_1, wrong, &*clock).await,
+            "EchoMismatch",
+        );
+    }
+    refused(
+        approve(&pool, "key_sec1", &prepared_2, &echo(&op_2), &*clock).await,
+        "NotApprovable(Revoked)",
+    );
+    refused(
+        approve(&pool, "key_sec1", &prepared_3, &echo(&op_3), &*clock).await,
+        "Keyset(TenantDisabled)",
+    );
+    refused(
+        approve(&pool, "key_sec1", &prepared_1, &echo(&op_1), &*clock).await,
+        "Keyset(TenantDisabled)",
+    );
+    assert_eq!(clock.samples(), 0);
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Enabled again, the write's own refusals.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    refused(
+        approve(&pool, "key_sec1", &prepared_3, &echo(&op_3), &*clock).await,
+        "Keyset(Registry(StaleRevision))",
+    );
+    refused(
+        approve(&pool, "key_sec1", &prepared_1, &echo(&op_1), &*clock).await,
+        "Keyset(Overlap(KidConflict))",
+    );
+    assert_eq!(clock.samples(), 0);
+    assert_eq!(snapshot(&pool).await, before);
+    for id in ["op_1", "op_3"] {
+        assert_eq!(operation(&pool, id).await.outcome, "pending", "{id}");
+    }
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
 
