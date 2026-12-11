@@ -24,7 +24,7 @@ const SEED: &str = r#"
         ('rs_2', 'billing-api', 'Billing', '["human_session"]', '[]', '[]', 'enabled');
     INSERT INTO audience_tenant_assignment VALUES
         ('ata_1', 'rs_1', 'ten_a', '["wif"]', '["projects:read"]', '[1]', 'enabled');
-    INSERT INTO resource_server_checker VALUES ('chk_1', 'rs_1', 'sha256:aa', 'enabled');
+    INSERT INTO resource_server_checker VALUES ('chk_1', 'rs_1', 'sha256:aa', 'ed25519', 'enabled');
     INSERT INTO resource_server_checker_tenant VALUES ('chk_1', 'rs_1', 'ten_a');
     INSERT INTO resource_action VALUES
         ('act_1', 'rs_1', 'projects.get', '["projects:read"]', '["wif"]', '["projects"]', true, 'enabled')"#;
@@ -309,6 +309,10 @@ async fn resource_server_catalog_pins_collation_triggers_and_search_path() {
             at_most("id", 255),
         ),
         (
+            "resource_server_checker_key_algorithm_check",
+            "CHECK ((key_algorithm = ANY (ARRAY['ed25519'::text, 'p256'::text])))".to_string(),
+        ),
+        (
             "resource_server_checker_public_mtls_identity_check",
             non_empty("public_mtls_identity"),
         ),
@@ -370,8 +374,8 @@ async fn ids_in_composite_keys_are_bounded() {
         23514 INSERT INTO tenant VALUES (repeat('é', 128), 'c', 'ns_c', 'enabled')
         23514 INSERT INTO resource_server VALUES (repeat('r', 256), 'x-api', 'X', '[]', '[]', '[]', 'enabled')
         23514 INSERT INTO resource_server VALUES (repeat('é', 128), 'x-api', 'X', '[]', '[]', '[]', 'enabled')
-        23514 INSERT INTO resource_server_checker VALUES (repeat('c', 256), 'rs_1', 'sha256:bb', 'enabled')
-        23514 INSERT INTO resource_server_checker VALUES (repeat('é', 128), 'rs_1', 'sha256:bb', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES (repeat('c', 256), 'rs_1', 'sha256:bb', 'ed25519', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES (repeat('é', 128), 'rs_1', 'sha256:bb', 'ed25519', 'enabled')
     ").await;
     let err = sqlx::raw_sql("INSERT INTO tenant VALUES (repeat('t', 256), 'c', 'ns_c', 'enabled')")
         .execute(&pool)
@@ -425,7 +429,7 @@ async fn ids_in_composite_keys_are_bounded() {
              SELECT left(v, 255), repeat('r', 255), repeat('t', 255), '[]', '[]', '[]', 'enabled'
              FROM incompressible;
          INSERT INTO resource_server_checker
-             SELECT repeat('c', 255), repeat('r', 255), v, 'enabled' FROM incompressible;
+             SELECT repeat('c', 255), repeat('r', 255), v, 'p256', 'enabled' FROM incompressible;
          INSERT INTO resource_server_checker_tenant
              VALUES (repeat('c', 255), repeat('r', 255), repeat('t', 255));
          INSERT INTO resource_action
@@ -493,7 +497,7 @@ async fn references_naming_missing_rows_are_bounded() {
             "audience_tenant_assignment_tenant_id_octet_length_check",
         ),
         (
-            "INSERT INTO resource_server_checker VALUES ('chk_2', {v}, 'sha256:bb', 'enabled')",
+            "INSERT INTO resource_server_checker VALUES ('chk_2', {v}, 'sha256:bb', 'ed25519', 'enabled')",
             "resource_server_checker_resource_server_id_octet_length_check",
         ),
         (
@@ -562,8 +566,8 @@ async fn free_text_keys_are_bounded_and_names_have_no_whitespace_or_controls() {
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'projects.list' || chr(1), '[]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'projects.list' || chr(127), '[]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'projects.list' || chr(133), '[]', '[]', '[]', false, 'enabled')
-        23514 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_1', repeat('a', 2049), 'enabled')
-        23514 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_1', repeat('a', 5000), 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_1', repeat('a', 2049), 'ed25519', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_1', repeat('a', 5000), 'ed25519', 'enabled')
     ").await;
     // 2048 bytes is the largest accepted value; a DN with spaces is an
     // identity.
@@ -574,8 +578,8 @@ async fn free_text_keys_are_bounded_and_names_have_no_whitespace_or_controls() {
          INSERT INTO resource_action VALUES
              ('act_2', 'rs_1', repeat('a', 2048), '[]', '[]', '[]', false, 'enabled');
          INSERT INTO resource_server_checker VALUES
-             ('chk_2', 'rs_1', 'CN=billing checker, O=Example Corp', 'enabled'),
-             ('chk_3', 'rs_1', repeat('a', 2048), 'enabled')",
+             ('chk_2', 'rs_1', 'CN=billing checker, O=Example Corp', 'ed25519', 'enabled'),
+             ('chk_3', 'rs_1', repeat('a', 2048), 'p256', 'enabled')",
     )
     .await;
     db.drop([pool]).await;
@@ -657,7 +661,7 @@ async fn list_columns_are_arrays_of_well_formed_elements() {
         23514 INSERT INTO audience_tenant_assignment VALUES ('ata_2', 'rs_1', 'ten_b', '[]', '["a b"]', '[]', 'enabled')
         23514 INSERT INTO audience_tenant_assignment VALUES ('ata_2', 'rs_1', 'ten_b', '[]', '[]', '{}', 'enabled')
         23514 INSERT INTO audience_tenant_assignment VALUES ('ata_2', 'rs_1', 'ten_b', '[]', '[]', '[]', 'active')
-        23514 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_1', 'sha256:bb', 'active')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_1', 'sha256:bb', 'ed25519', 'active')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'x', '["a b"]', '[]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'x', '[]', '["human"]', '[]', false, 'enabled')
         23514 INSERT INTO resource_action VALUES ('act_2', 'rs_1', 'x', '[]', '[]', '[""]', false, 'enabled')
@@ -757,31 +761,43 @@ async fn checker_identity_is_registered_once_for_one_resource_server() {
     let (db, pool) = seeded().await;
     run(
         &pool,
-        "INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_2', 'sha256:bb', 'disabled')",
+        "INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_2', 'sha256:bb', 'ed25519', 'disabled')",
     )
     .await;
     rejects(&pool, r#"
-        23505 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_2', 'sha256:aa', 'enabled')
-        23505 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:aa', 'enabled')
-        23505 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:bb', 'enabled')
-        23503 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_x', 'sha256:cc', 'enabled')
-        23514 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', '', 'enabled')
-        23502 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', NULL, 'enabled')
-        SK001 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', 'enabled', 5)
+        23505 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_2', 'sha256:aa', 'ed25519', 'enabled')
+        23505 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:aa', 'ed25519', 'enabled')
+        23505 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:bb', 'ed25519', 'enabled')
+        23503 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_x', 'sha256:cc', 'ed25519', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', '', 'ed25519', 'enabled')
+        23502 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', NULL, 'ed25519', 'enabled')
+        23502 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', NULL, 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', 'Ed25519', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', 'P-256', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', 'p384', 'enabled')
+        23514 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', '', 'enabled')
+        23514 UPDATE resource_server_checker SET key_algorithm = 'P256', revision = revision + 1 WHERE id = 'chk_1'
+        SK001 INSERT INTO resource_server_checker VALUES ('chk_3', 'rs_1', 'sha256:cc', 'ed25519', 'enabled', 5)
         SK001 UPDATE resource_server_checker SET resource_server_id = 'rs_2', revision = revision + 1 WHERE id = 'chk_1'
         SK001 UPDATE resource_server_checker SET id = 'chk_9', revision = revision + 1 WHERE id = 'chk_1'
         SK001 UPDATE resource_server_checker SET status = 'disabled' WHERE id = 'chk_1'
         23505 UPDATE resource_server_checker SET public_mtls_identity = 'sha256:bb', revision = revision + 1 WHERE id = 'chk_1'
     "#).await;
-    // The identity may be rotated.
+    // The identity may be rotated, and the key's algorithm with it.
     run(
         &pool,
         "UPDATE resource_server_checker SET public_mtls_identity = 'sha256:cc',
-             status = 'disabled', revision = revision + 1
+             key_algorithm = 'p256', status = 'disabled', revision = revision + 1
          WHERE id = 'chk_1'",
     )
     .await;
     assert_eq!(revision(&pool, "resource_server_checker").await, [2, 1]);
+    let key_algorithm: String =
+        sqlx::query_scalar("SELECT key_algorithm FROM resource_server_checker WHERE id = 'chk_1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(key_algorithm, "p256");
     db.drop([pool]).await;
 }
 
@@ -836,7 +852,7 @@ async fn checker_tenants_are_assigned_to_the_checkers_resource_server() {
          INSERT INTO audience_tenant_assignment VALUES
              ('ata_2', 'rs_2', 'ten_b', '[]', '[]', '[]', 'enabled'),
              ('ata_3', 'rs_1', 'ten_b', '[]', '[]', '[]', 'disabled');
-         INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_2', 'sha256:bb', 'enabled');
+         INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_2', 'sha256:bb', 'ed25519', 'enabled');
          INSERT INTO resource_server_checker_tenant VALUES
              ('chk_1', 'rs_1', 'ten_b'), ('chk_2', 'rs_2', 'ten_b')",
     )
@@ -893,7 +909,7 @@ async fn resource_server_guards_hold_under_replica_role() {
         SK001 UPDATE audience_tenant_assignment SET tenant_id = 'ten_b', revision = revision + 1
         SK001 UPDATE audience_tenant_assignment SET status = 'disabled', revision = 5
         SK001 UPDATE resource_server_checker SET resource_server_id = 'rs_2', revision = revision + 1
-        SK001 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_2', 'sha256:bb', 'enabled', 2)
+        SK001 INSERT INTO resource_server_checker VALUES ('chk_2', 'rs_2', 'sha256:bb', 'ed25519', 'enabled', 2)
         SK001 UPDATE resource_server_checker_tenant SET tenant_id = 'ten_b'
         SK001 UPDATE resource_action SET action_name = 'projects.list', revision = revision + 1
         SK001 INSERT INTO resource_action VALUES ('act_2', 'rs_2', 'x', '[]', '[]', '[]', false, 'enabled', 0)

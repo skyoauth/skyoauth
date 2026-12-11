@@ -41,12 +41,12 @@ use skyoauth_service::{
         self, PgPool,
         registry::{
             self, AdminRole, AudienceTenantAssignment, AudienceTenantAssignmentChanges, AuditActor,
-            AuditEvent, BootstrapRequest, ChainVerdict, NewAdminCredential, NewAdminIdentity,
-            NewAdminRoleBinding, NewAudienceTenantAssignment, NewPrincipal, NewResourceAction,
-            NewResourceServer, NewResourceServerChecker, NewTenant, Principal, PrincipalKind,
-            PrincipalPatch, Profile, RegistryError, ResourceAction, ResourceActionChanges,
-            ResourceServer, ResourceServerChanges, ResourceServerChecker, Status, Tenant,
-            TenantPatch, bootstrap_instance, verify_audit_chain,
+            AuditEvent, BootstrapRequest, ChainVerdict, KeyAlgorithm, NewAdminCredential,
+            NewAdminIdentity, NewAdminRoleBinding, NewAudienceTenantAssignment, NewPrincipal,
+            NewResourceAction, NewResourceServer, NewResourceServerChecker, NewTenant, Principal,
+            PrincipalKind, PrincipalPatch, Profile, RegistryError, ResourceAction,
+            ResourceActionChanges, ResourceServer, ResourceServerChanges, ResourceServerChecker,
+            Status, Tenant, TenantPatch, bootstrap_instance, verify_audit_chain,
         },
     },
 };
@@ -235,8 +235,9 @@ fn action(id: &str, action_name: &str) -> NewResourceAction {
 ///   workload principal `wld_b`;
 /// - the resource servers `rs_1`, `rs_2` and `rs_3`; the assignments
 ///   `asgn_a` (`rs_1`, `ten_a`), `asgn_b` (`rs_1`, `ten_b`) and `asgn_a3`
-///   (`rs_3`, `ten_a`); the checkers `chk_1` (`rs_1`, tenant set `ten_a`)
-///   and `chk_2` (`rs_1`); the actions `act_1` and `act_2` of `rs_1`;
+///   (`rs_3`, `ten_a`); the checkers `chk_1` (`rs_1`, tenant set `ten_a`,
+///   recorded `ed25519`) and `chk_2` (`rs_1`, recorded `p256`); the actions
+///   `act_1` and `act_2` of `rs_1`;
 /// - the operators of [`KEY_SEC`], [`KEY_TRUST_A`], [`KEY_TRUST_B`] and
 ///   [`NEITHER`].
 async fn seeded() -> (TestDb, PgPool) {
@@ -315,13 +316,17 @@ async fn seeded() -> (TestDb, PgPool) {
         .await
         .unwrap();
     }
-    for (id, identity) in [("chk_1", "spki-sha256:chk1"), ("chk_2", "spki-sha256:chk2")] {
+    for (id, identity, key_algorithm) in [
+        ("chk_1", "spki-sha256:chk1", KeyAlgorithm::Ed25519),
+        ("chk_2", "spki-sha256:chk2", KeyAlgorithm::P256),
+    ] {
         registry::test_support::create_resource_server_checker(
             &pool,
             &NewResourceServerChecker {
                 id: id.into(),
                 resource_server_id: "rs_1".into(),
                 public_mtls_identity: identity.into(),
+                key_algorithm,
                 status: Status::Enabled,
             },
         )
@@ -1092,12 +1097,17 @@ async fn every_write_applies_for_its_role_with_its_event() {
         .unwrap();
     assert_eq!(checker.allowed_tenant_ids, ["ten_b"]);
     assert_eq!(checker.public_mtls_identity, ED25519_IDENTITY);
+    assert_eq!(checker.key_algorithm, KeyAlgorithm::Ed25519);
     let checker = registry::get_resource_server_checker(&pool, &created[4])
         .await
         .unwrap();
     assert_eq!(
-        (checker.public_mtls_identity.as_str(), checker.status),
-        (P256_IDENTITY, Status::Enabled)
+        (
+            checker.public_mtls_identity.as_str(),
+            checker.key_algorithm,
+            checker.status
+        ),
+        (P256_IDENTITY, KeyAlgorithm::P256, Status::Enabled)
     );
     let tenant = registry::get_tenant(&pool, "ten_c").await.unwrap();
     assert_eq!(tenant.status, Status::Disabled);
@@ -1459,20 +1469,42 @@ async fn an_update_names_its_action_from_what_it_changes() {
         actions.push(done.event.action);
     }
     // A checker: status only without a key, which keeps the stored
-    // identity; a rotation; status only with the key of the stored
-    // identity; a rotation with a disable.
-    for (revision, key, status, identity) in [
-        (1, None, Status::Disabled, "spki-sha256:chk2"),
-        (2, None, Status::Enabled, "spki-sha256:chk2"),
-        (3, Some(&P256_SPKI[..]), Status::Enabled, P256_IDENTITY),
-        (4, Some(&P256_SPKI[..]), Status::Disabled, P256_IDENTITY),
-        (5, Some(&P256_SPKI[..]), Status::Enabled, P256_IDENTITY),
+    // identity and algorithm (`p256`, as seeded); a rotation; status only
+    // with the key of the stored identity; a rotation with a disable, which
+    // rewrites the algorithm too.
+    let (ed25519, p256) = (KeyAlgorithm::Ed25519, KeyAlgorithm::P256);
+    for (revision, key, status, identity, key_algorithm) in [
+        (1, None, Status::Disabled, "spki-sha256:chk2", p256),
+        (2, None, Status::Enabled, "spki-sha256:chk2", p256),
+        (
+            3,
+            Some(&P256_SPKI[..]),
+            Status::Enabled,
+            P256_IDENTITY,
+            p256,
+        ),
+        (
+            4,
+            Some(&P256_SPKI[..]),
+            Status::Disabled,
+            P256_IDENTITY,
+            p256,
+        ),
+        (
+            5,
+            Some(&P256_SPKI[..]),
+            Status::Enabled,
+            P256_IDENTITY,
+            p256,
+        ),
         (
             6,
             Some(&ED25519_SPKI[..]),
             Status::Disabled,
             ED25519_IDENTITY,
+            ed25519,
         ),
+        (7, None, Status::Enabled, ED25519_IDENTITY, ed25519),
     ] {
         let changes = CheckerChanges {
             public_key_der: key.map(<[u8]>::to_vec),
@@ -1482,6 +1514,7 @@ async fn an_update_names_its_action_from_what_it_changes() {
             .await
             .unwrap();
         assert_eq!(done.row.public_mtls_identity, identity, "{revision}");
+        assert_eq!(done.row.key_algorithm, key_algorithm, "{revision}");
         assert_eq!(done.row.status, status, "{revision}");
         actions.push(done.event.action);
     }
@@ -1532,6 +1565,7 @@ async fn an_update_names_its_action_from_what_it_changes() {
             "resource_server_checker.disable",
             "resource_server_checker.enable",
             "resource_server_checker.update",
+            "resource_server_checker.enable",
             "resource_action.disable",
             "resource_action.update",
         ]
@@ -2018,6 +2052,39 @@ fn the_checker_keys_have_their_known_identities() {
     }
 }
 
+/// A checker create records the algorithm of its key beside the identity:
+/// `ed25519` for the Ed25519 fixture key and `p256` for the P-256 one, in
+/// the row returned and in the row read back.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_checker_create_records_the_key_algorithm() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::new();
+    let sec = request(KEY_SEC, &ids);
+    for (der, identity, key_algorithm) in [
+        (&ED25519_SPKI[..], ED25519_IDENTITY, KeyAlgorithm::Ed25519),
+        (&P256_SPKI[..], P256_IDENTITY, KeyAlgorithm::P256),
+    ] {
+        let new = CheckerCreate {
+            resource_server_id: "rs_2".into(),
+            public_key_der: der.to_vec(),
+            status: Status::Enabled,
+        };
+        let done = committed(&pool, async |tx| {
+            admin::create_resource_server_checker(tx, &sec, &new).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(done.row.public_mtls_identity, identity);
+        assert_eq!(done.row.key_algorithm, key_algorithm, "{identity}");
+        let stored = registry::get_resource_server_checker(&pool, &done.row.id)
+            .await
+            .unwrap();
+        assert_eq!(stored, done.row);
+    }
+    db.drop([pool]).await;
+}
+
 /// A checker create or rotation whose key is not one well-formed DER
 /// `SubjectPublicKeyInfo`, is the fixture key in a form that is not the one
 /// accepted P-256 form, or is not a valid key (a small-order Ed25519
@@ -2121,6 +2188,7 @@ async fn a_malformed_checker_key_writes_nothing() {
     .unwrap();
     assert_eq!(done.row.id, next);
     assert_eq!(done.row.public_mtls_identity, P256_IDENTITY);
+    assert_eq!(done.row.key_algorithm, KeyAlgorithm::P256);
     assert_eq!(done.event.action, "resource_server_checker.create");
     // A second checker of the same key is the identity's unique key.
     let result = committed(&pool, async |tx| {

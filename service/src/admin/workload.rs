@@ -19,7 +19,7 @@ use std::{fmt, time::SystemTime};
 use sqlx::{Postgres, Transaction, types::Json};
 
 use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
-use crate::identity::canonical_public_identity;
+use crate::identity::canonical_public_identity_with_algorithm;
 use crate::ids::IdKind;
 use crate::operation::{OUTCOME_SUCCESS, Requester};
 use crate::persistence::registry::{
@@ -167,8 +167,10 @@ pub struct AssignmentCreate {
 pub struct CheckerCreate {
     pub resource_server_id: String,
     /// The DER `SubjectPublicKeyInfo` of the checker's mTLS key. The write
-    /// derives `public_mtls_identity` from it with
-    /// [`canonical_public_identity`]; bytes that are not one well-formed
+    /// derives `public_mtls_identity` and `key_algorithm` from it with
+    /// [`canonical_public_identity_with_algorithm`] (the identity
+    /// [`canonical_public_identity`](crate::identity::canonical_public_identity)
+    /// gives); bytes that are not one well-formed
     /// DER `SubjectPublicKeyInfo` of a valid Ed25519 or P-256 key in its one
     /// accepted form are [`AdminWriteError::PublicKey`].
     pub public_key_der: Vec<u8>,
@@ -1094,8 +1096,11 @@ pub async fn disable_audience_tenant_assignment(
 // Checkers and their tenant sets: instance `security_admin`.
 
 /// Creates a checker, with no tenants, with a generated ID
-/// ([`IdKind::Checker`]) and the canonical public identity of
-/// `new.public_key_der` ([`canonical_public_identity`]), and appends
+/// ([`IdKind::Checker`]), the canonical public identity of
+/// `new.public_key_der`
+/// ([`canonical_public_identity`](crate::identity::canonical_public_identity))
+/// and that key's
+/// `key_algorithm` ([`canonical_public_identity_with_algorithm`]), and appends
 /// `resource_server_checker.create`. Key bytes that are not one well-formed
 /// DER `SubjectPublicKeyInfo` of a valid Ed25519 or P-256 key in its one
 /// accepted form ([`crate::identity`], "One form per accepted algorithm")
@@ -1110,11 +1115,13 @@ pub async fn create_resource_server_checker(
 ) -> Result<Audited<ResourceServerChecker>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let public_mtls_identity = canonical_public_identity(&new.public_key_der)?;
+        let (public_mtls_identity, key_algorithm) =
+            canonical_public_identity_with_algorithm(&new.public_key_der)?;
         let new = NewResourceServerChecker {
             id: request.ids.new_id(IdKind::Checker)?,
             resource_server_id: new.resource_server_id.clone(),
             public_mtls_identity,
+            key_algorithm,
             status: new.status,
         };
         let row = registry::create_resource_server_checker(&mut **transaction, &new).await?;
@@ -1161,9 +1168,10 @@ async fn write_checker(
 
 /// Sets the status of the checker `id` at `expected_revision` and, for a
 /// rotation, its identity to the canonical public identity of
-/// `changes.public_key_der`, and appends `resource_server_checker.update`,
+/// `changes.public_key_der` and its `key_algorithm` to that key's, and appends `resource_server_checker.update`,
 /// or `.enable` or `.disable` for a status-only change (no key, or a key of
-/// the stored identity). Without a key the stored identity is kept. Key
+/// the stored identity). Without a key the stored identity and algorithm
+/// are kept. Key
 /// bytes that [`create_resource_server_checker`] refuses are
 /// [`AdminWriteError::PublicKey`], after the authorization and before the
 /// stored row is read. Its tenant set is unchanged. No HTTP route exposes
@@ -1178,12 +1186,16 @@ pub async fn update_resource_server_checker(
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
         let rotated = (changes.public_key_der.as_deref())
-            .map(canonical_public_identity)
+            .map(canonical_public_identity_with_algorithm)
             .transpose()?;
         let before = registry::get_resource_server_checker(&mut **transaction, id).await?;
         check_revision(before.revision, expected_revision)?;
+        // A rotation rewrites the identity and its algorithm together.
+        let (public_mtls_identity, key_algorithm) =
+            rotated.unwrap_or_else(|| (before.public_mtls_identity.clone(), before.key_algorithm));
         let changes = ResourceServerCheckerChanges {
-            public_mtls_identity: rotated.unwrap_or_else(|| before.public_mtls_identity.clone()),
+            public_mtls_identity,
+            key_algorithm,
             status: changes.status,
         };
         let target = (id, expected_revision, &before);
@@ -1206,6 +1218,7 @@ pub async fn disable_resource_server_checker(
         check_revision(before.revision, expected_revision)?;
         let changes = ResourceServerCheckerChanges {
             public_mtls_identity: before.public_mtls_identity.clone(),
+            key_algorithm: before.key_algorithm,
             status: Status::Disabled,
         };
         let target = (id, expected_revision, &before);

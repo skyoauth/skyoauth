@@ -38,7 +38,7 @@ const SEED: &str = r#"
     UPDATE audit_chain_head SET sequence = 1, head_hash = '\x01';
     INSERT INTO resource_server VALUES ('rs_1', 'api-1', 'API 1', '["wif"]', '["read"]', '[]', 'enabled');
     INSERT INTO audience_tenant_assignment VALUES ('ata_1', 'rs_1', 'ten_a', '["wif"]', '["read"]', '[]', 'enabled');
-    INSERT INTO resource_server_checker VALUES ('chk_1', 'rs_1', 'sha256:aa', 'enabled');
+    INSERT INTO resource_server_checker VALUES ('chk_1', 'rs_1', 'sha256:aa', 'ed25519', 'enabled');
     INSERT INTO resource_server_checker_tenant VALUES ('chk_1', 'rs_1', 'ten_a');
     INSERT INTO resource_action VALUES ('act_1', 'rs_1', 'read', '["read"]', '["wif"]', '[]', false, 'enabled');
     INSERT INTO trust_keyset VALUES ('ks_1', 'ten_a', 'partner', 'enabled');
@@ -67,8 +67,8 @@ const SEED: &str = r#"
     INSERT INTO service_grant_resource_server VALUES ('grt_1', 'ten_a', 'rs_1'), ('grt_2', 'ten_a', 'rs_1');
     INSERT INTO admin_identity VALUES ('adm_1', 'enabled');
     INSERT INTO admin_credential VALUES
-        ('crd_1', 'adm_1', 'sha256:c1', 'ops-ca', 'enabled', NULL),
-        ('crd_r', 'adm_1', 'sha256:cr', 'ops-ca', 'disabled', '2026-11-20Z');
+        ('crd_1', 'adm_1', 'sha256:c1', 'ed25519', 'ops-ca', 'enabled', NULL),
+        ('crd_r', 'adm_1', 'sha256:cr', 'ed25519', 'ops-ca', 'disabled', '2026-11-20Z');
     INSERT INTO admin_role_binding VALUES ('rb_1', 'adm_1', 'security_admin', NULL, 'enabled');
     INSERT INTO recovery_state VALUES ('inst_1', true, '\x0a0b', 1);
     INSERT INTO administrative_operation VALUES
@@ -751,7 +751,7 @@ async fn credentials_are_never_deleted_revoked_or_not() {
     // The revoked key cannot be registered again.
     rejected(
         &mut conn,
-        "INSERT INTO admin_credential VALUES ('crd_9', 'adm_1', 'sha256:cr', 'ops-ca', 'enabled', NULL)",
+        "INSERT INTO admin_credential VALUES ('crd_9', 'adm_1', 'sha256:cr', 'ed25519', 'ops-ca', 'enabled', NULL)",
         "23505",
         None,
     )

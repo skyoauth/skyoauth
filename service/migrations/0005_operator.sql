@@ -127,6 +127,17 @@ CREATE TABLE admin_credential (
     public_identity   text COLLATE "C" NOT NULL UNIQUE CHECK (public_identity <> '')
         CONSTRAINT admin_credential_public_identity_octet_length_check
         CHECK (octet_length(public_identity) <= 2048),
+    -- The algorithm of the key public_identity names, which the hash cannot
+    -- give back: the service derives both from the key's DER at every
+    -- enrollment, and a restore copies the value its challenge's issue
+    -- recorded (administrative_operation.credential_key_algorithm below;
+    -- docs/proposals/signature-algorithm-policy.md, sections 4 and 5).
+    -- Exactly the canonical names of the two accepted identity algorithms
+    -- (identity-registry section 7.3), byte for byte. Immutable (trigger
+    -- below): a new key is a new credential.
+    key_algorithm     text COLLATE "C" NOT NULL
+        CONSTRAINT admin_credential_key_algorithm_check
+        CHECK (key_algorithm IN ('ed25519', 'p256')),
     -- The deployment trust anchor the credential is rooted in (design
     -- section 7.2). Its syntax is not specified; it is an exact reference to
     -- deployment configuration, bounded and cleaned as the secret references
@@ -299,6 +310,22 @@ CREATE TABLE administrative_operation (
         CONSTRAINT administrative_operation_audit_id_octet_length_check
         CHECK (octet_length(audit_id) <= 255)
         CONSTRAINT administrative_operation_audit_id_fkey REFERENCES audit_event (id),
+    -- The algorithm of a recovery challenge's replacement credential key,
+    -- which the issue derives from the key's DER with the plan's
+    -- public_identity and records here, outside the plan and so outside
+    -- the request digest and the signed challenge; the restore copies it
+    -- to admin_credential.key_algorithm (docs/proposals/
+    -- signature-algorithm-policy.md, section 5, "Restore: the replacement
+    -- key's algorithm"). NULL for every other kind (the kind check below).
+    -- On a challenge, only a row written by other means is NULL, and the
+    -- restore always refuses it. The canonical names
+    -- only, as admin_credential.key_algorithm. Last, so that an insert
+    -- that lists no columns and sets none of it leaves it NULL.
+    credential_key_algorithm text COLLATE "C"
+        CONSTRAINT administrative_operation_credential_key_algorithm_check
+        CHECK (credential_key_algorithm IN ('ed25519', 'p256')),
+    CONSTRAINT administrative_operation_credential_key_algorithm_kind_check
+        CHECK (credential_key_algorithm IS NULL OR kind = 'operator_restoration'),
     -- An approval (kind approve) names the operation it approves (IR-054).
     -- Other kinds may name one too, of their own tenant (guard below): a
     -- route_bundle_approval names its preparation (tasks section 3 "Route
@@ -399,7 +426,10 @@ CREATE TABLE consumed_assertion (
 -- credential but status and revoked_at (a new key is a new credential);
 -- every column of a role binding but status and revision; the recovery
 -- state's instance_id; and an operation's tenant, expected revision,
--- challenge, expiry, approved operation and audit event.
+-- challenge, expiry, approved operation and audit event. A credential's
+-- key_algorithm and a challenge's credential_key_algorithm are immutable
+-- like the identity and the plan they go with (docs/proposals/
+-- signature-algorithm-policy.md, sections 4 and 5).
 CREATE TRIGGER admin_identity_immutable
     BEFORE UPDATE ON admin_identity
     FOR EACH ROW EXECUTE FUNCTION skyoauth_reject_immutable_change('id', 'created_at');
@@ -408,7 +438,8 @@ ALTER TABLE admin_identity ENABLE ALWAYS TRIGGER admin_identity_immutable;
 CREATE TRIGGER admin_credential_immutable
     BEFORE UPDATE ON admin_credential
     FOR EACH ROW EXECUTE FUNCTION
-        skyoauth_reject_immutable_change('id', 'admin_id', 'public_identity', 'trust_anchor_ref');
+        skyoauth_reject_immutable_change('id', 'admin_id', 'public_identity', 'key_algorithm',
+            'trust_anchor_ref');
 ALTER TABLE admin_credential ENABLE ALWAYS TRIGGER admin_credential_immutable;
 
 CREATE TRIGGER admin_role_binding_immutable
@@ -427,7 +458,7 @@ CREATE TRIGGER administrative_operation_immutable
     FOR EACH ROW EXECUTE FUNCTION
         skyoauth_reject_immutable_change('id', 'tenant_id', 'actor_id', 'kind', 'request_digest',
             'expected_revision', 'immutable_plan', 'challenge_hash', 'expires_at',
-            'approves_operation_id', 'audit_id');
+            'approves_operation_id', 'audit_id', 'credential_key_algorithm');
 ALTER TABLE administrative_operation ENABLE ALWAYS TRIGGER administrative_operation_immutable;
 
 -- One-way state. A credential's revocation (T13.5, T13.6), an operation's

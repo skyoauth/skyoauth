@@ -384,6 +384,7 @@ mod tests {
             NotRestorableReason::NotLibraryEncoding,
             NotRestorableReason::WeakKey,
             NotRestorableReason::BadSignature,
+            NotRestorableReason::KeyAlgorithm,
         ] {
             assert_eq!(
                 from_restore(&RestoreError::NotRestorable(reason)),

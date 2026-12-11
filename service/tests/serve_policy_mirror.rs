@@ -675,6 +675,126 @@ async fn an_oversized_stored_keyset_is_a_warn_of_the_flagged_count_not_a_refusal
     runtime.drop().await;
 }
 
+/// Seeds the operator credentials and checkers the start counts on a
+/// flagged key by their stored `key_algorithm` (signature-algorithm-policy,
+/// slice 1b), as the owner: on `p256` one enabled and one revoked (so
+/// disabled) credential, and one enabled and one disabled checker; on
+/// `ed25519` one enabled checker and no credential.
+async fn seed_identity_keys(pool: &PgPool) {
+    sqlx::raw_sql(
+        r#"INSERT INTO admin_identity (id, status) VALUES ('adm_count', 'enabled');
+           INSERT INTO admin_credential (id, admin_id, public_identity, key_algorithm,
+               trust_anchor_ref, status, revoked_at)
+               VALUES
+               ('crd_p256', 'adm_count', 'spki-sha256:c1', 'p256', 'ops-ca', 'enabled', NULL),
+               ('crd_p256_revoked', 'adm_count', 'spki-sha256:c2', 'p256', 'ops-ca',
+                'disabled', '2026-01-01Z');
+           INSERT INTO resource_server (id, audience, name, allowed_profiles, scopes,
+               constraint_versions, status)
+               VALUES ('rs_count', 'api-count', 'Count', '["wif"]', '["read"]', '[]', 'enabled');
+           INSERT INTO resource_server_checker (id, resource_server_id, public_mtls_identity,
+               key_algorithm, status)
+               VALUES
+               ('chk_p256', 'rs_count', 'spki-sha256:k1', 'p256', 'enabled'),
+               ('chk_p256_off', 'rs_count', 'spki-sha256:k2', 'p256', 'disabled'),
+               ('chk_ed25519', 'rs_count', 'spki-sha256:k3', 'ed25519', 'enabled');"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The `signature_algorithm.flagged` lines of a start.
+fn flagged_lines(lines: &str) -> Vec<&str> {
+    lines
+        .lines()
+        .filter(|line| line.contains("alert=\"signature_algorithm.flagged\""))
+        .collect()
+}
+
+/// The start's WARN per flagged key carries the enabled operator
+/// credentials and enabled checkers on it, read from their stored
+/// `key_algorithm`, beside the keyset versions: disabled and revoked rows
+/// are left out, and each table is counted apart (no `ed25519` credential,
+/// one `ed25519` checker).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_flagged_count_names_the_enabled_credentials_and_checkers_on_each_key() {
+    let runtime = RuntimeDb::create().await;
+    seed_identity_keys(&runtime.pool).await;
+    let mut command = server_command(Some(&runtime.url));
+    command.env(
+        "SKYOAUTH_SIGNATURE_ALGORITHMS",
+        "ed25519=flagged,p256=flagged",
+    );
+    let (server, lines) = spawn_until_listening(command);
+    let flagged = flagged_lines(&lines);
+    assert_eq!(flagged.len(), 2, "{lines}");
+    assert!(
+        flagged.iter().all(|line| line.contains(" WARN ")),
+        "{lines}"
+    );
+    assert!(
+        flagged[0].contains("key=ed25519 keyset_versions=0 admin_credentials=0 checkers=1"),
+        "{lines}"
+    );
+    assert!(
+        flagged[1].contains("key=p256 keyset_versions=0 admin_credentials=1 checkers=1"),
+        "{lines}"
+    );
+    let listening = lines.find("listening").unwrap();
+    assert!(lines.find(flagged[1]).unwrap() < listening, "{lines}");
+    stop(server, &lines);
+    runtime.drop().await;
+}
+
+/// When the keyset versions cannot be counted in time (a transaction of
+/// this test holds `trust_keyset_version` `ACCESS EXCLUSIVE`, as in
+/// [`a_flagged_count_that_times_out_warns_and_does_not_hold_up_the_stop`]),
+/// the WARN per flagged key still carries the identity counts, without a
+/// keyset version count.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_timed_out_keyset_count_still_names_the_credentials_and_checkers() {
+    let runtime = RuntimeDb::create().await;
+    let (server, lines) = spawn_until_listening(server_command(Some(&runtime.url)));
+    stop(server, &lines);
+    seed_identity_keys(&runtime.pool).await;
+    let mut holder = runtime.pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE trust_keyset_version IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let mut command = server_command(Some(&runtime.url));
+    command
+        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
+        .env("SKYOAUTH_SIGNATURE_ALGORITHMS", "p256=flagged");
+    let (server, lines) = spawn_until_listening(command);
+    let text = stop(server, &lines);
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+
+    let flagged = flagged_lines(&lines);
+    assert_eq!(flagged.len(), 2, "{text}");
+    assert!(
+        flagged[0].contains("the keyset versions on flagged keys could not be counted")
+            || flagged[0].contains("the keyset versions on flagged keys were not counted within"),
+        "{text}"
+    );
+    assert!(
+        flagged[1].contains("key=p256 admin_credentials=1 checkers=1"),
+        "{text}"
+    );
+    assert!(!flagged[1].contains("keyset_versions="), "{text}");
+    let listening = lines.find("listening").unwrap();
+    assert!(lines.find(flagged[1]).unwrap() < listening, "{text}");
+    runtime.drop().await;
+}
+
 /// The count of the keyset versions on a flagged key logs only: when it
 /// cannot read `trust_keyset_version` (a transaction of this test holds it
 /// `ACCESS EXCLUSIVE`, and the acquire timeout, which bounds each of the

@@ -4503,9 +4503,10 @@ const AT_MICROS: &str = "timestamptz 'epoch' + $2::bigint * interval '1 microsec
 /// `prefix` and five digits; returns their IDs.
 async fn insert_credentials(pool: &PgPool, prefix: &str, count: usize) -> Vec<String> {
     sqlx::query_scalar(
-        "INSERT INTO admin_credential (id, admin_id, public_identity, trust_anchor_ref, status) \
+        "INSERT INTO admin_credential \
+         (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
          SELECT $1 || lpad(g::text, 5, '0'), (SELECT min(id) FROM admin_identity), \
-         'bulk-identity/' || $1 || g, 'deployment/bulk', 'enabled' \
+         'bulk-identity/' || $1 || g, 'ed25519', 'deployment/bulk', 'enabled' \
          FROM generate_series(1, $2::bigint) AS g RETURNING id",
     )
     .bind(prefix)
@@ -5356,8 +5357,9 @@ async fn status_reconciles_a_bootstrap() {
     // A credential of the operator disabled but not revoked, written by
     // other means: `disabled`, with its own anchor's digest.
     sqlx::query(
-        "INSERT INTO admin_credential (id, admin_id, public_identity, trust_anchor_ref, status) \
-         VALUES ('cred_disabled', $1, $2, 'deployment/disabled', 'disabled')",
+        "INSERT INTO admin_credential \
+         (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+         VALUES ('cred_disabled', $1, $2, 'ed25519', 'deployment/disabled', 'disabled')",
     )
     .bind(ids(1, IdKind::AdminIdentity, 1).remove(0))
     .bind(identity_of(5))

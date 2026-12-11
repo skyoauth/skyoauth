@@ -25,7 +25,7 @@ use skyoauth_service::persistence::{
     self, PgPool,
     registry::{
         self, AudienceTenantAssignmentChanges, EgressPurpose, InvariantKind, KNOWN_CONSTRAINTS,
-        MAX_PAGE_SIZE, NewAudienceTenantAssignment, NewPrincipal, NewResourceAction,
+        KeyAlgorithm, MAX_PAGE_SIZE, NewAudienceTenantAssignment, NewPrincipal, NewResourceAction,
         NewResourceServer, NewResourceServerChecker, NewTenant, Page, PrincipalKind, Profile,
         RegistryError, ResourceActionChanges, ResourceServerChanges, ResourceServerCheckerChanges,
         Status,
@@ -114,6 +114,7 @@ fn new_checker(id: &str, resource_server_id: &str, identity: &str) -> NewResourc
         id: id.into(),
         resource_server_id: resource_server_id.into(),
         public_mtls_identity: identity.into(),
+        key_algorithm: KeyAlgorithm::Ed25519,
         status: Status::Enabled,
     }
 }
@@ -693,6 +694,7 @@ async fn an_expected_revision_of_i64_max_is_stale_or_not_found() {
     };
     let checker_changes = ResourceServerCheckerChanges {
         public_mtls_identity: "sha256:bb".into(),
+        key_algorithm: KeyAlgorithm::Ed25519,
         status: Status::Disabled,
     };
     let action_changes = ResourceActionChanges {
@@ -1206,6 +1208,7 @@ async fn concurrent_updates_from_one_revision_have_exactly_one_winner() {
         async move {
             let changes = ResourceServerCheckerChanges {
                 public_mtls_identity: format!("sha256:b{n}"),
+                key_algorithm: KeyAlgorithm::Ed25519,
                 status: Status::Enabled,
             };
             registry::test_support::update_resource_server_checker(&pool, "chk_1", 1, &changes)
@@ -1379,6 +1382,7 @@ async fn checkers_update_by_revision_and_keep_their_tenant_set() {
     .await
     .unwrap();
     assert_eq!(created.revision, 1);
+    assert_eq!(created.key_algorithm, KeyAlgorithm::Ed25519);
     assert!(created.allowed_tenant_ids.is_empty());
     assert_eq!(
         registry::get_resource_server_checker(&pool, "chk_1")
@@ -1396,6 +1400,7 @@ async fn checkers_update_by_revision_and_keep_their_tenant_set() {
     );
     let changes = ResourceServerCheckerChanges {
         public_mtls_identity: "sha256:rotated".into(),
+        key_algorithm: KeyAlgorithm::P256,
         status: Status::Disabled,
     };
     let updated =
@@ -1404,6 +1409,7 @@ async fn checkers_update_by_revision_and_keep_their_tenant_set() {
             .unwrap();
     assert_eq!(updated.revision, 3);
     assert_eq!(updated.public_mtls_identity, "sha256:rotated");
+    assert_eq!(updated.key_algorithm, KeyAlgorithm::P256);
     assert_eq!(updated.status, Status::Disabled);
     assert_eq!(updated.allowed_tenant_ids, ["ten_a"]);
     assert_stale(
@@ -1457,6 +1463,7 @@ async fn checkers_update_by_revision_and_keep_their_tenant_set() {
     );
     let changes = ResourceServerCheckerChanges {
         public_mtls_identity: "sha256:bb".into(),
+        key_algorithm: KeyAlgorithm::Ed25519,
         status: Status::Enabled,
     };
     assert_exists(
@@ -1628,6 +1635,7 @@ async fn checker_tenant_sets_are_returned_in_byte_order() {
     assert_eq!(listed[0].allowed_tenant_ids, expected);
     let changes = ResourceServerCheckerChanges {
         public_mtls_identity: "sha256:bb".into(),
+        key_algorithm: KeyAlgorithm::Ed25519,
         status: Status::Enabled,
     };
     let updated =
@@ -1754,7 +1762,7 @@ async fn guard_not_null_and_unknown_errors_map_from_raw_statements() {
     let (db, pool) = seeded().await;
     run(
         &pool,
-        "INSERT INTO resource_server_checker VALUES ('chk_1', 'rs_1', 'sha256:aa', 'enabled')",
+        "INSERT INTO resource_server_checker VALUES ('chk_1', 'rs_1', 'sha256:aa', 'ed25519', 'enabled')",
     )
     .await;
     for sql in [

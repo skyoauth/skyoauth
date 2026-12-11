@@ -864,8 +864,8 @@ async fn revocation_is_one_way_in_the_database() {
             raw_error(
                 &pool,
                 "INSERT INTO admin_credential \
-                 (id, admin_id, public_identity, trust_anchor_ref, status, revoked_at) \
-                 VALUES ('crd_2', 'adm_1', 'key_2', 'ca', 'enabled', now())",
+                 (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status, \
+                 revoked_at) VALUES ('crd_2', 'adm_1', 'key_2', 'ed25519', 'ca', 'enabled', now())",
             )
             .await,
         ),
@@ -1018,14 +1018,20 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
     assert_eq!(before, (2, 1, 1));
 
     const INSERT: &str = "INSERT INTO admin_credential \
-         (id, admin_id, public_identity, trust_anchor_ref, status) \
-         VALUES ('crd_new', 'adm_2', 'key_1', 'ca', 'enabled')";
-    let cases: [(&str, &'static str, Refusal); 19] = [
-        // UPDATE: the key and the ID are immutable (admin_credential_immutable),
-        // and so is the owner; revoked_at is set once.
+         (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+         VALUES ('crd_new', 'adm_2', 'key_1', 'ed25519', 'ca', 'enabled')";
+    let cases: [(&str, &'static str, Refusal); 20] = [
+        // UPDATE: the key, its algorithm and the ID are immutable
+        // (admin_credential_immutable), and so is the owner; revoked_at is
+        // set once.
         (
             "update public_identity",
             "UPDATE admin_credential SET public_identity = 'key_9' WHERE id = 'crd_adm_1'",
+            Refusal::Guard,
+        ),
+        (
+            "update key_algorithm",
+            "UPDATE admin_credential SET key_algorithm = 'p256' WHERE id = 'crd_adm_1'",
             Refusal::Guard,
         ),
         (
@@ -1070,24 +1076,24 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
         (
             "re-insert, another trust anchor, disabled",
             "INSERT INTO admin_credential \
-             (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES ('crd_new', 'adm_1', 'key_1', 'other-ca', 'disabled')",
+             (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ('crd_new', 'adm_1', 'key_1', 'ed25519', 'other-ca', 'disabled')",
             Refusal::Exists(KEY),
         ),
         // INSERT … ON CONFLICT DO UPDATE reaches the revoked row's guards.
         (
             "upsert owner",
             "INSERT INTO admin_credential \
-             (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES ('crd_new', 'adm_2', 'key_1', 'ca', 'enabled') \
+             (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ('crd_new', 'adm_2', 'key_1', 'ed25519', 'ca', 'enabled') \
              ON CONFLICT (public_identity) DO UPDATE SET admin_id = EXCLUDED.admin_id",
             Refusal::Guard,
         ),
         (
             "upsert unrevoke",
             "INSERT INTO admin_credential \
-             (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES ('crd_new', 'adm_1', 'key_1', 'ca', 'enabled') \
+             (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ('crd_new', 'adm_1', 'key_1', 'ed25519', 'ca', 'enabled') \
              ON CONFLICT (public_identity) DO UPDATE \
              SET revoked_at = NULL, status = 'enabled'",
             Refusal::Guard,
@@ -1095,16 +1101,16 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
         (
             "upsert enable",
             "INSERT INTO admin_credential \
-             (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES ('crd_new', 'adm_1', 'key_1', 'ca', 'enabled') \
+             (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ('crd_new', 'adm_1', 'key_1', 'ed25519', 'ca', 'enabled') \
              ON CONFLICT (public_identity) DO UPDATE SET status = EXCLUDED.status",
             Refusal::Check("admin_credential_revoked_disabled_check"),
         ),
         (
             "upsert do nothing",
             "INSERT INTO admin_credential \
-             (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES ('crd_new', 'adm_2', 'key_1', 'ca', 'enabled') \
+             (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ('crd_new', 'adm_2', 'key_1', 'ed25519', 'ca', 'enabled') \
              ON CONFLICT DO NOTHING",
             Refusal::Nothing,
         ),
@@ -1115,8 +1121,8 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
              USING (VALUES ('crd_new', 'adm_2', 'key_1')) AS v (id, admin_id, public_identity) \
              ON c.public_identity = v.public_identity \
              WHEN MATCHED THEN UPDATE SET admin_id = v.admin_id \
-             WHEN NOT MATCHED THEN INSERT (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES (v.id, v.admin_id, v.public_identity, 'ca', 'enabled')",
+             WHEN NOT MATCHED THEN INSERT (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES (v.id, v.admin_id, v.public_identity, 'ed25519', 'ca', 'enabled')",
             Refusal::Guard,
         ),
         (
@@ -1140,8 +1146,8 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
             "MERGE INTO admin_credential c \
              USING (VALUES ('crd_new', 'adm_2', 'key_1')) AS v (id, admin_id, public_identity) \
              ON c.id = v.id \
-             WHEN NOT MATCHED THEN INSERT (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES (v.id, v.admin_id, v.public_identity, 'ca', 'enabled')",
+             WHEN NOT MATCHED THEN INSERT (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES (v.id, v.admin_id, v.public_identity, 'ed25519', 'ca', 'enabled')",
             Refusal::Exists(KEY),
         ),
         (
@@ -1149,8 +1155,8 @@ async fn re_registering_a_revoked_key_in_a_transaction_is_refused_and_rolled_bac
             "MERGE INTO admin_credential c \
              USING (VALUES ('crd_new', 'adm_1', 'key_1')) AS v (id, admin_id, public_identity) \
              ON false \
-             WHEN NOT MATCHED THEN INSERT (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES (v.id, v.admin_id, v.public_identity, 'ca', 'disabled')",
+             WHEN NOT MATCHED THEN INSERT (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES (v.id, v.admin_id, v.public_identity, 'ed25519', 'ca', 'disabled')",
             Refusal::Exists(KEY),
         ),
     ];
