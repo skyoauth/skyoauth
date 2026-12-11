@@ -5224,7 +5224,9 @@ async fn a49_pos_each_trust_admin_lists_pages_and_reads_its_own_trust_sources() 
 ///   cursor `after` is a plain ID compared byte-wise, as any string is
 ///   (`ListQuery::page`, the tenant-bound page of `list_trust_source_page`):
 ///   the page after it is the caller's sources after it, byte for byte the
-///   page after the ID just behind it that no tenant holds (`<id>0`).
+///   page after the ID just behind it that no tenant holds (`<id>0`). That
+///   a cursor is a position and not a lookup is inferred, not
+///   contract-stated (as for the keyset versions read's cursor).
 ///
 /// No answer holds a trace of the other tenant or of its sources, and the
 /// whole database is as it was.
