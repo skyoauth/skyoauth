@@ -444,8 +444,10 @@ async fn rollback(transaction: Transaction<'static, Postgres>) {
     let _ = transaction.rollback().await;
 }
 
-/// The response of a write's error, logged first when it is a server-side
-/// one (the error's `Debug`, which holds no value of the request).
+/// The response of a write's or a read's error (a read's through
+/// [`store`](super::operations::store)), logged first when it is a
+/// server-side one (the error's `Debug`, which holds no value of the
+/// request).
 pub(super) fn failed<E>(err: &E) -> AdminHttpError
 where
     E: fmt::Debug,
@@ -453,7 +455,7 @@ where
 {
     let mapped = AdminHttpError::from(err);
     if mapped.status().is_server_error() {
-        tracing::warn!(error = ?err, "admin write failed");
+        tracing::warn!(error = ?err, "admin request failed");
     }
     mapped
 }

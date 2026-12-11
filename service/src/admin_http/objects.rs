@@ -11,8 +11,11 @@
 //! bundle and reviewer credential by reference only (as its row does), a
 //! keyset version is given by its fingerprint and not its key set, the
 //! policy gives the audit sink's configuration by its stored digest only
-//! (the deployment's SHA-256 over the sink's endpoint and certificate
-//! digests, never a key or a file path), and an operator credential is
+//! (the deployment's SHA-256 over a domain prefix,
+//! `skyoauth.audit-sink.v1` and one 0x00 byte, then the canonical JSON of
+//! the sink's endpoint, its effective `server_name` and its CA and client
+//! certificate digests, never a key or a file path; see
+//! `crate::audit_sink`), and an operator credential is
 //! given by its public identity (`spki-sha256:`, the digest of the public
 //! key) and its trust anchor reference, never by the key's bytes.
 
@@ -187,11 +190,6 @@ pub(super) struct PolicyObject {
     revision: i64,
 }
 
-/// `bytes` in lowercase hex, two digits a byte.
-fn lowercase_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// The policy's body. A validation time an `i64` of microseconds cannot
 /// hold is [`RegistryError::UnreadableTimestamp`]: a 500, as for every
 /// object's time.
@@ -214,7 +212,7 @@ impl TryFrom<InstanceSecurityPolicy> for PolicyObject {
             audit_sink_config_digest: policy
                 .audit_sink_config_digest
                 .as_deref()
-                .map(lowercase_hex),
+                .map(crate::hex::lowercase),
             audit_sink_validated_at,
             instance_id: policy.instance_id,
             widening_second_approver: policy.widening_second_approver,
