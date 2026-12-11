@@ -292,8 +292,8 @@ registry, the repositories or any audit report.
 | `slh-dsa` (RustCrypto) | SLH-DSA | yes (to verify) | pre-1.0, no audit known (to verify) | Apache-2.0 or MIT (to verify) | FIPS 205 (to verify) | its `sha2` and `digest` versions must match 0.11 or they duplicate (to verify) |
 | `fips204`, `fips205` (one author) | ML-DSA, SLH-DSA | yes, `no_std` (to verify) | pre-1.0, audit unknown (to verify) | Apache-2.0 or MIT (to verify) | claims FIPS 204/205 conformance by test vectors; not CMVP-validated (to verify) | |
 | `libcrux-ml-dsa` | ML-DSA | yes (to verify) | parts formally verified, by the authors' account (to verify) | Apache-2.0 (to verify) | FIPS 204 (to verify) | its own SHA-3 (to verify) |
-| `aws-lc-rs` | ML-DSA (and more) | no: C and assembly (AWS-LC) | widely used; a FIPS 140-3 validated module exists for some versions, whether ML-DSA is inside it unknown (to verify) | Apache-2.0 and ISC (to verify) | FIPS 204 (to verify) | a second C crypto library beside `ring`; `operator/` builds on Windows too |
-| `pqcrypto-mldsa`, `oqs` | ML-DSA, SLH-DSA | no: C (PQClean, liboqs) | reference-code bindings (to verify) | MIT or Apache-2.0 (to verify) | FIPS 204/205 (to verify) | C toolchain on all three `native-3os` legs |
+| `aws-lc-rs` | ML-DSA (and more) | no: C and assembly (AWS-LC) | widely used; a FIPS 140-3 validated module exists for some versions, whether ML-DSA is inside it unknown (to verify) | Apache-2.0 and ISC (to verify) | FIPS 204 (to verify) | a second C crypto library beside `ring`; `operator/` builds on Windows too (deferred: the first release is Linux only, tasks §8, "Platforms of the first release") |
+| `pqcrypto-mldsa`, `oqs` | ML-DSA, SLH-DSA | no: C (PQClean, liboqs) | reference-code bindings (to verify) | MIT or Apache-2.0 (to verify) | FIPS 204/205 (to verify) | C toolchain on all three `native-3os` legs (Linux only in the first release, macOS and Windows deferred) |
 | `ring` 0.17.14 (in the lock) | — | — | — | — | no ML-DSA or SLH-DSA (to verify) | |
 
 Both `skyoauth-service` and `skyoauth-operator` need the crate (the

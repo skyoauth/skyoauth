@@ -1109,7 +1109,7 @@ harness = ["RN on 3 OSes", "examples/rust-cli", "mock issuer"]
 owners = ["T40.7", "T40.9", "T40.10", "T40.11"]
 positive = "PKCE/loopback/cancel with minimal and default features"
 negative = "plaintext fallback, off-origin forwarding, non-loopback redirect, credential or refresh token in logs/`Debug`/error output (redaction)"
-matrix_sha256 = "e5f5129a1d3f11e7cdaf0ba5ef9f0f9e02b1c2dc599db426fa79ea187f978d8f"
+matrix_sha256 = "db89f396881f71d7e3d6f39ed644f231c3d95add071d7689fd94a7b45538a90d"
 
 [[scenario.stage]]
 milestone = "M4"
@@ -1770,7 +1770,7 @@ owners = ["T13.3", "T13.5", "T13.7", "T13.10"]
 note = "The signature algorithm policy's refusals of the remote client's key forms are A65's (slice 2: not built; the CLI parser test, planned)."
 positive = "remote scoped write against the Linux service; offline recovery via the three-job chain on injected clocks, plus one same-job Linux run in real time (Q6); a challenge signed within its TTL accepted (hermetic)"
 negative = "key export into the pod, wrong-instance challenge, expired challenge at the TTL boundary (hermetic), unsupported adapter fails explicitly"
-matrix_sha256 = "078ca6a19a34b32f05d2982cb296c71cf5a182e64f2e6589767807fd36eaeec3"
+matrix_sha256 = "147b7741442d35b778535e29e4db4e3160d2560d85cfdc41500f295b02c27c35"
 
 [[scenario.stage]]
 milestone = "M1a"

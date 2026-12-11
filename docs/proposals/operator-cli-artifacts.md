@@ -348,6 +348,11 @@ Lead rulings (D1b), implemented in `operator/src/bin/skyoauth-operator/seed_file
 
 ## Residuals
 
+The Windows and macOS residuals below are the binary's as built; the
+first release supports Linux only, macOS and Windows deferred, not
+dropped (the user, 2026-12-11, relayed by the lead; tasks §8, "Platforms
+of the first release"), so they apply again when that support returns.
+
 - **Windows:** no protection of the seed file is checked: the permission
   bits of Unix have no equivalent that `std` reads, and access control lists
   and the owner are not checked, nor is the opened file compared with the

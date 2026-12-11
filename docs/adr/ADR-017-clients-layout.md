@@ -102,6 +102,11 @@ manifest/CI/packaged-consumer gates".
     feature matrix (lead decision, 2026-11-19, OQ-ADR017-2).
 15. **Operator.** `skyoauth-operator` builds and tests on Linux, macOS and
     Windows independently of server, database and native SDK in M1a (T13.10).
+    Amended for items 14 and 15 (the user, 2026-12-11, relayed by the lead:
+    "skip macOS and Windows support altogether for the first release"): the
+    first release supports and tests Linux only; macOS and Windows are
+    deferred to a later release, not dropped (tasks §8, "Platforms of the
+    first release").
 16. **CI with the code.** Each PR adding or moving a member, entry point or
     package updates manifests, exports, lockfiles, CI paths and jobs,
     packed-consumer tests and README together; checks land with T21, T33 and
@@ -175,6 +180,6 @@ New questions raised by this ADR:
 - A39 — packed TypeScript core and separately imported adapters.
 - A40 — SPA origin, redirect and options attacks.
 - A41 — packaged Rust crate on Linux, macOS and Windows with default and minimal
-  features.
+  features; Linux only in the first release (items 14 and 15, amended).
 - A42, A14 — prebuilt consumers through switch and rollback.
 - Task tests: T33.5, T33.7, T33.8, T40.8, T40.11, T13.10, T50.8.
