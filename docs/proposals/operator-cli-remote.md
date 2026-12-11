@@ -59,10 +59,9 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
 - **S6 and S7.** S6 is the rustls handshake and the chain check, a
   library; S7 serves the router on the admin listener (the lead's
   reading, 2026-12-03, now in tasks §13 D5, design §14 and the
-  `admin_http` module docs). Until S7 the router is served nowhere. The
+  `admin_http` module docs). Until S7 the router is served nowhere, as the
   scenario tests `tests/security/a22_wire.rs` and
-  `tests/security/a49_wire.rs` still say the router is served once the S6
-  acceptor lands; their amendment is the test owner's.
+  `tests/security/a49_wire.rs` also say.
 - T13.10: test remote mTLS configuration, offline challenge signing,
   instance binding and redaction; the operator key stays outside the pod.
 - `operator/` must not depend on `skyoauth-service`, and (lead) not on

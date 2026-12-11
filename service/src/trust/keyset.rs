@@ -317,9 +317,13 @@
 //! one, then the `instance_security_policy` row `FOR SHARE` and the
 //! `tenant` row `FOR SHARE` (step 4 of "The gate"), between the operator
 //! rows and the `trust_keyset` row; the event's append then takes
-//! `FOR KEY SHARE` on that tenant row, which adds no wait, and a tenant
-//! status write waits for the request, or the request for it, neither
-//! holding the head. Applied at once, it goes on
+//! `FOR KEY SHARE` on that tenant row, already held more strongly. A
+//! tenant status write (an `UPDATE` of the tenant row, whose row lock
+//! conflicts with `FOR SHARE`) waits for a gated request that holds the
+//! row, or the request waits for it. That this order is free of deadlock
+//! is not shown (no test exercises the tenant row lock); a deadlock would
+//! abort one side with the retryable `40P01`, as in "One keyset per
+//! transaction". Applied at once, it goes on
 //! as above. Pending, it runs steps 2 to 5, writes no version, appends its
 //! `administrative_operation.create` event (the audit head) and inserts
 //! the operation row after the audit head.

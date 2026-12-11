@@ -241,7 +241,10 @@
 //! `{"public_jwks":{...},"effective_at":<integer>,"expires_at":<integer>|null,
 //! "status":"enabled"|"disabled","provenance":{...}}`, all required, and the
 //! optional `acknowledge_widening`, under the upload's bound,
-//! [`KEYSET_UPLOAD_BODY_LIMIT`]. The times are whole microseconds since the
+//! [`KEYSET_UPLOAD_BODY_LIMIT`]. A `status`, here and in the enable's and
+//! disable's body, is one of those two JSON strings, parsed as the registry
+//! parses a stored status; anything else (another string, `null`, a number,
+//! an object such as `{"enabled":null}`) is 400. The times are whole microseconds since the
 //! Unix epoch (as an operation's `expires_at`), within the range the
 //! registry stores; an `expires_at` not after `effective_at` is 400 from
 //! the request's bytes, whatever the gate. The handler authenticates the

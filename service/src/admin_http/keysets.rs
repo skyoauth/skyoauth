@@ -15,10 +15,12 @@
 //! is the library's: it decides whether a create or an enable applies at
 //! once (201 or 200) or waits for a second approver (202).
 
+use std::str::FromStr;
 use std::time::SystemTime;
 
 use axum::extract::{Path, State, rejection::PathRejection};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, Unexpected};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
@@ -41,13 +43,28 @@ use crate::trust::{
     submit_enable_version, validate_upload,
 };
 
-/// A version's `status` on the wire: `"enabled"` or `"disabled"`, nothing
-/// else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// A version's `status` on the wire, as [`status`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WireStatus {
     Enabled,
     Disabled,
+}
+
+/// The `deserialize_with` of a body's `status`: a JSON string, parsed as
+/// the registry parses a stored status ([`Status`]'s `FromStr`), so the
+/// strings `"enabled"` and `"disabled"` and nothing else. No derived
+/// `Deserialize`: serde's enum forms (`{"enabled":null}` and the like) are
+/// not a string, and a malformed body (400).
+fn status<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireStatus, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    match Status::from_str(&text) {
+        Ok(Status::Enabled) => Ok(WireStatus::Enabled),
+        Ok(Status::Disabled) => Ok(WireStatus::Disabled),
+        Err(_) => Err(de::Error::invalid_value(
+            Unexpected::Str(&text),
+            &r#""enabled" or "disabled""#,
+        )),
+    }
 }
 
 impl From<WireStatus> for Status {
@@ -74,6 +91,7 @@ pub(super) struct CreateBody {
     effective_at: i64,
     #[serde(deserialize_with = "required")]
     expires_at: Option<i64>,
+    #[serde(deserialize_with = "status")]
     status: WireStatus,
     provenance: JsonObject,
     #[serde(default)]
@@ -88,6 +106,7 @@ pub(super) struct CreateBody {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StatusBody {
+    #[serde(deserialize_with = "status")]
     status: WireStatus,
     expected_revision: i64,
     #[serde(default)]
@@ -558,6 +577,13 @@ mod tests {
             ("status", r#""pending""#),
             ("status", r#""""#),
             ("status", r#"["enabled"]"#),
+            // serde's enum forms, not a string.
+            ("status", r#"{"enabled":null}"#),
+            ("status", r#"{"disabled":null}"#),
+            ("status", r#"{"enabled":[]}"#),
+            ("status", "{}"),
+            ("status", "true"),
+            ("status", "0.5"),
             ("provenance", "null"),
             ("provenance", "[]"),
             ("provenance", r#""operator""#),
@@ -706,6 +732,13 @@ mod tests {
             r#"{"status":true,"expected_revision":1}"#,
             r#"{"status":"Enabled","expected_revision":1}"#,
             r#"{"status":"pending","expected_revision":1}"#,
+            // serde's enum forms, and other non-strings.
+            r#"{"status":{"enabled":null},"expected_revision":1}"#,
+            r#"{"status":{"disabled":null},"expected_revision":1}"#,
+            r#"{"status":{"enabled":[]},"expected_revision":1}"#,
+            r#"{"status":{},"expected_revision":1}"#,
+            r#"{"status":1,"expected_revision":1}"#,
+            r#"{"status":["disabled"],"expected_revision":1}"#,
             r#"{"status":"enabled","expected_revision":null}"#,
             r#"{"status":"enabled","expected_revision":"1"}"#,
             r#"{"status":"enabled","expected_revision":1.0}"#,

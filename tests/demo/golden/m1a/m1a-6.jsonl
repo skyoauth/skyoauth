@@ -1,6 +1,6 @@
 {"step":0,"type":"chapter","text":"M1a-6: Fail closed: missing role, token for a credential, closed bootstrap"}
 {"step":1,"type":"caption","text":"Fail closed: each lever refused with its typed error, one status per class, nothing written"}
-{"step":2,"type":"note","text":"Captioned library calls, and the admin read router with an already-verified peer (no TLS acceptor serves it yet, S6)"}
+{"step":2,"type":"note","text":"Captioned library calls, and the admin read router with an already-verified peer (no TLS acceptor serves it yet, S7)"}
 {"step":3,"type":"caption","text":"Setup: the bootstrapped instance, a tenant and its operators"}
 {"step":4,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
 {"step":5,"type":"output","text":"security_admin: adm_00000000000000000000000001\nrecovery key: the public key of recovery.test-key.json (its seed is never shown)\naudit chain intact, last sequence 1"}

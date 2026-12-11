@@ -604,6 +604,18 @@ async fn every_refused_create_writes_nothing() {
         with(create("k1", "enabled"), "id", json!("kver_mine")),
         with(create("k1", "enabled"), "status", json!("pending")),
         with(create("k1", "enabled"), "status", Value::Null),
+        // serde's enum forms of a status, and other non-strings: only the
+        // strings parse.
+        with(create("k1", "enabled"), "status", json!({"enabled": null})),
+        with(
+            create("k1", "disabled"),
+            "status",
+            json!({"disabled": null}),
+        ),
+        with(create("k1", "enabled"), "status", json!({"enabled": []})),
+        with(create("k1", "enabled"), "status", json!({})),
+        with(create("k1", "enabled"), "status", json!(1)),
+        with(create("k1", "enabled"), "status", json!(true)),
     ];
     let forbidden = [
         (KEY_TRUST, "/admin/v1/tenants/ten_b/keysets/ks_b/versions"),
@@ -867,6 +879,74 @@ async fn the_enable_is_gated_and_the_disable_is_not() {
             json!({"status": "retired", "expected_revision": 1}),
             StatusCode::BAD_REQUEST,
             "invalid_request",
+        ),
+        // serde's enum forms of a status, and other non-strings, on an
+        // enable (acknowledged) and on a disable: only the strings parse.
+        (
+            KEY_TRUST,
+            &second_uri,
+            json!({"status": {"enabled": null}, "expected_revision": 1, "acknowledge_widening": true}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &second_uri,
+            json!({"status": {"enabled": []}, "expected_revision": 1, "acknowledge_widening": true}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &second_uri,
+            json!({"status": {}, "expected_revision": 1, "acknowledge_widening": true}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &second_uri,
+            json!({"status": 1, "expected_revision": 1, "acknowledge_widening": true}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            json!({"status": {"disabled": null}, "expected_revision": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            json!({"status": {"disabled": []}, "expected_revision": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            json!({"status": {}, "expected_revision": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            KEY_TRUST,
+            &first_uri,
+            json!({"status": false, "expected_revision": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        // Another keyset's path, without the acknowledgement: the gate's
+        // 422 comes before the version is read, so the path check never
+        // runs (not a 404).
+        (
+            KEY_TRUST,
+            &version_uri("ks_2", &second),
+            status("enabled", 1, None),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
         ),
         (
             KEY_UNKNOWN,

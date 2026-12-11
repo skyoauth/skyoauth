@@ -12,7 +12,7 @@
 //!
 //! Library level, with captioned library calls as `command` records, plus
 //! the admin read router of S4 (`admin_http::admin_router`, served nowhere
-//! until S6) driven through `admin_http::test_support::with_admin_peer`,
+//! until S7) driven through `admin_http::test_support::with_admin_peer`,
 //! the tests' fake acceptor, which hands it an *already-verified* peer
 //! identity (`security::wire_fixture::get_with`). Against a fresh test
 //! database:
@@ -578,7 +578,7 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
     t.caption("Fail closed: each lever refused with its typed error, one status per class, nothing written");
     t.note(
         "Captioned library calls, and the admin read router with an already-verified peer \
-         (no TLS acceptor serves it yet, S6)",
+         (no TLS acceptor serves it yet, S7)",
     );
 
     // 1. The setup.
