@@ -96,7 +96,8 @@
       "retry_after": "never",
       "applies_when": [
         "the write's tenant is disabled and the write is not disable-only (a tenant enable is allowed)",
-        "a keyset version create or enable in a disabled tenant, applied at once or pending alike, checked after the authorization and the acknowledgement; a keyset version disable is allowed"
+        "a keyset version create or enable in a disabled tenant, applied at once or pending alike, checked after the authorization and the acknowledgement; a keyset version disable is allowed",
+        "an approve of a pending keyset version create or enable whose tenant was disabled after the request, checked after the approval's authorization; nothing is applied and the operation stays pending; a cancel or reject of it is allowed"
       ]
     },
     "widening_not_acknowledged": {

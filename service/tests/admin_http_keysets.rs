@@ -6,7 +6,8 @@
 //! never gated; the acknowledgement (422), an upload the checks refuse and an
 //! empty window (400), a moved revision (409), an unknown tenant (403) and an
 //! unknown keyset or version, or a version on another keyset's path (404),
-//! each refusal writing nothing; and the audit chain intact after the writes.
+//! each refusal writing nothing; a disabled tenant at the request and at
+//! the approve (409); and the audit chain intact after the writes.
 //!
 //! The operators, tenants, keysets and policy row are seeded with plain SQL;
 //! every version comes from the routes.
@@ -1254,6 +1255,101 @@ async fn a_disabled_tenant_takes_no_create_or_enable() {
     let answer = patch(&router, KEY_TRUST, &target_uri, &enable).await;
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
     assert_version(&answer.body["object"], "ks_1", "enabled", 2);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The ID and the approve body of a pending operation (202).
+#[track_caller]
+fn pending_operation(answer: &Answer) -> (String, Value) {
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.body);
+    let operation = &answer.body["operation"];
+    let echo = json!({
+        "request_digest": operation["request_digest"],
+        "expected_revision": operation["expected_revision"],
+    });
+    (operation["id"].as_str().unwrap().to_owned(), echo)
+}
+
+/// A pending create or enable requested while its tenant was enabled and
+/// approved after it was disabled is 409 `tenant_disabled` (lead ruling,
+/// 2026-12-11), after the approval's authorization: the requester, another
+/// tenant's `trust_admin`, the tenant's auditor and a requester approving
+/// its own operation are 403 first, so the status is no oracle. Nothing is
+/// applied and the operation stays pending. A cancel and a reject still
+/// revoke such an operation (200). Once the tenant is enabled again, the
+/// same approvals apply.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_approve_in_a_disabled_tenant_is_409_and_applies_nothing() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let target = created(&router, VERSIONS_A, &create("k1", "disabled")).await;
+    set_policy(&pool, true, false).await;
+    let target_uri = version_uri("ks_1", &target);
+    let enable = status("enabled", 1, Some(true));
+    let (create_op, create_echo) =
+        pending_operation(&post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await);
+    let (enable_op, enable_echo) =
+        pending_operation(&patch(&router, KEY_TRUST, &target_uri, &enable).await);
+    let (own_op, own_echo) =
+        pending_operation(&post(&router, KEY_BOTH, VERSIONS_A, &create("k1", "enabled")).await);
+    let (cancel_op, _) =
+        pending_operation(&post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await);
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let approve = |id: &str| format!("{OP_A}/{id}/approve");
+
+    let before = snapshot(&pool).await;
+    for (id, echo) in [(&create_op, &create_echo), (&enable_op, &enable_echo)] {
+        for key in [KEY_TRUST, KEY_TRUST_B, KEY_AUD] {
+            let answer = post(&router, key, &approve(id), echo).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+        let answer = post(&router, KEY_SEC, &approve(id), echo).await;
+        assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+    }
+    let answer = post(&router, KEY_BOTH, &approve(&own_op), &own_echo).await;
+    assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+    let answer = post(&router, KEY_SEC, &approve(&own_op), &own_echo).await;
+    assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(versions(&pool).await, 1);
+    assert_eq!(stored(&pool, &target).await.2, "disabled");
+
+    // A cancel and a reject narrow: both still apply.
+    let cancelled = post(
+        &router,
+        KEY_TRUST,
+        &format!("{OP_A}/{cancel_op}/cancel"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{:?}", cancelled.body);
+    assert_eq!(
+        cancelled.body,
+        json!({"id": cancel_op, "outcome": "cancelled"})
+    );
+    let rejected = post(
+        &router,
+        KEY_SEC,
+        &format!("{OP_A}/{own_op}/reject"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::OK, "{:?}", rejected.body);
+    assert_eq!(rejected.body, json!({"id": own_op, "outcome": "rejected"}));
+    assert_eq!(versions(&pool).await, 1);
+
+    // Enabled again, the same approvals apply.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    let approved = post(&router, KEY_SEC, &approve(&create_op), &create_echo).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    assert_version(&approved.body["object"], "ks_1", "enabled", 1);
+    let approved = post(&router, KEY_SEC, &approve(&enable_op), &enable_echo).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    assert_version(&approved.body["object"], "ks_1", "enabled", 2);
+    assert_eq!(approved.body["object"]["id"], target.as_str());
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }

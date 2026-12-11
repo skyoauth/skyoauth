@@ -31,7 +31,10 @@ use crate::persistence::registry::{
 };
 use crate::trust::{
     NewKeysetVersion,
-    keyset::{apply_create_version, apply_enable_version, check_provenance, read_version_identity},
+    keyset::{
+        apply_create_version, apply_enable_version, check_provenance, read_version_identity,
+        require_enabled_tenant,
+    },
     source::{apply_create_source, apply_locked_update, lock_source, proof_bounds_equal},
     validate_upload,
     write::{in_savepoint, require_read_committed},
@@ -587,7 +590,11 @@ async fn approve_steps(
 /// (D26), on the projection [`prepare_approval`] parsed and step 4
 /// compared with the locked plan. The provenance private-member check runs
 /// again (section 4); the window is the plan's whole microseconds; the
-/// tenant is the operation's.
+/// tenant is the operation's, and its row is read `FOR SHARE` before the
+/// create's steps: a tenant disabled since the request is
+/// [`KeysetWriteError::TenantDisabled`] (lead ruling, 2026-12-11).
+///
+/// [`KeysetWriteError::TenantDisabled`]: crate::trust::KeysetWriteError::TenantDisabled
 async fn apply_create(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &AdministrativeOperation,
@@ -618,14 +625,21 @@ async fn apply_create(
         status: plan.status,
         provenance: &provenance,
     };
+    require_enabled_tenant(transaction, tenant_id).await?;
     let (row, event) = apply_create_version(transaction, requester, &new).await?;
     Ok((Applied::KeysetVersion(row), event))
 }
 
-/// Step 5 of a keyset enable's approve: the version's keyset and stored
-/// fingerprint must be the plan's (inferred: both are immutable, so another
-/// value is a data-integrity error, [`ApprovalError::PlanIntegrity`]), then
-/// the enable's steps at the operation's `expected_revision` (D26).
+/// Step 5 of a keyset enable's approve: the operation's tenant row
+/// `FOR SHARE`, a tenant disabled since the request being
+/// [`KeysetWriteError::TenantDisabled`] (lead ruling, 2026-12-11), as the
+/// request checks it before the version's identity; then the version's
+/// keyset and stored fingerprint must be the plan's (inferred: both are
+/// immutable, so another value is a data-integrity error,
+/// [`ApprovalError::PlanIntegrity`]), then the enable's steps at the
+/// operation's `expected_revision` (D26).
+///
+/// [`KeysetWriteError::TenantDisabled`]: crate::trust::KeysetWriteError::TenantDisabled
 async fn apply_enable(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &AdministrativeOperation,
@@ -636,6 +650,7 @@ async fn apply_enable(
         .tenant_id
         .as_deref()
         .ok_or(ApprovalError::PlanIntegrity)?;
+    require_enabled_tenant(transaction, tenant_id).await?;
     let identity = read_version_identity(transaction, tenant_id, &plan.version_id).await?;
     if identity.keyset_id != plan.keyset_id || identity.fingerprint != plan.fingerprint {
         return Err(ApprovalError::PlanIntegrity);

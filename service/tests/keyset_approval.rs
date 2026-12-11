@@ -4,8 +4,8 @@
 //! the gate (the flag, the policy row, the mode and its audit outcome), the
 //! pending operation and its plan, the approval that reruns the write under
 //! the locks with its one clock sample (D28), the projection compared with
-//! the locked plan (D24, D25), the tenant path's cancel, and races between
-//! two connections.
+//! the locked plan (D24, D25), the tenant's status read again at the
+//! approval, the tenant path's cancel, and races between two connections.
 //!
 //! Every helper here commits the outer transaction even when the call
 //! returned an error, so each refusal also shows that the call's savepoint
@@ -2079,6 +2079,233 @@ async fn the_requester_must_still_be_a_trust_admin_with_its_credential() {
             "RequesterNotAuthorized",
         );
     }
+    assert_eq!(clock.samples(), 0);
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// `status` set on the tenant `id` with plain SQL (its revision advanced).
+async fn set_tenant(pool: &PgPool, id: &str, status: &str) {
+    sqlx::query("UPDATE tenant SET status = $2, revision = revision + 1 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A pending create and a pending enable requested while their tenant was
+/// enabled, approved after it was disabled, are `Keyset(TenantDisabled)`
+/// (lead ruling, 2026-12-11): no version is written or changed, no event
+/// is appended, the clock is not sampled, and each operation stays pending
+/// and unchanged, as after any refused approval (D14). The preparation
+/// reads no tenant, so it still succeeds. Once the tenant is enabled again,
+/// the same preparations and echoes apply both; while the approval runs, it
+/// holds the tenant row `FOR SHARE` (a tenant status write's
+/// `FOR NO KEY UPDATE` conflicts with it, another `FOR SHARE` does not)
+/// until its transaction ends.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_create_or_enable_is_not_approved_in_a_disabled_tenant() {
+    let (db, pool) = seeded().await;
+    let keys_a = upload(key_a("k1")).await;
+    let keys_b = upload(key_b("k2")).await;
+    direct_create(&pool, &version("ver_e", "ks_1", &keys_a, Status::Disabled)).await;
+    set_policy(&pool, true, false).await;
+    let create = version("ver_c", "ks_1", &keys_b, Status::Enabled);
+    let op_c = pending(submit_create(&pool, "key_trust", "op_c", true, &create, ALLOWED).await);
+    let op_e = pending(submit_enable(&pool, "key_trust", "op_e", true, "ver_e", 1).await);
+    set_tenant(&pool, "ten_a", "disabled").await;
+
+    let prepared_c = prepare(&pool, "key_sec1", "op_c").await.unwrap();
+    let prepared_e = prepare(&pool, "key_sec1", "op_e").await.unwrap();
+    let stored_c = operation(&pool, "op_c").await;
+    let stored_e = operation(&pool, "op_e").await;
+    let clock = TestClock::new(at(10));
+    let before = snapshot(&pool).await;
+    for (op, prepared) in [(&op_c, &prepared_c), (&op_e, &prepared_e)] {
+        refused(
+            approve(&pool, "key_sec1", prepared, &echo(op), &*clock).await,
+            "Keyset(TenantDisabled)",
+        );
+        // Another approver is refused the same way.
+        refused(
+            approve(&pool, "key_sec2", prepared, &echo(op), &*clock).await,
+            "Keyset(TenantDisabled)",
+        );
+    }
+    assert_eq!(clock.samples(), 0);
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(version_row(&pool, "ver_c").await, None);
+    assert_eq!(
+        version_row(&pool, "ver_e").await,
+        Some(("disabled".into(), 1))
+    );
+    for stored_op in [&stored_c, &stored_e] {
+        assert_eq!(&operation(&pool, &stored_op.id).await, stored_op);
+        assert_eq!(
+            (
+                stored_op.outcome.as_str(),
+                stored_op.consumed_at,
+                stored_op.revision
+            ),
+            ("pending", None, 1)
+        );
+    }
+    assert_chain_intact(&pool).await;
+
+    // Enabled again: the same approvals apply.
+    set_tenant(&pool, "ten_a", "enabled").await;
+    let row = applied_version(approve(&pool, "key_sec1", &prepared_c, &echo(&op_c), &*clock).await);
+    assert_eq!(
+        (row.id.as_str(), row.status, row.revision),
+        ("ver_c", Status::Enabled, 1)
+    );
+    let (mut holder, _) = connection(&pool).await;
+    let mut held = holder.begin().await.unwrap();
+    let row = applied_version(
+        approve_in(&mut held, "key_sec1", &prepared_e, &echo(&op_e), &*clock).await,
+    );
+    assert_eq!(
+        (row.id.as_str(), row.status, row.revision),
+        ("ver_e", Status::Enabled, 2)
+    );
+    assert!(conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR SHARE").await);
+    held.commit().await.unwrap();
+    holder.close().await.unwrap();
+    assert!(!conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await);
+    for id in ["op_c", "op_e"] {
+        assert_eq!(operation(&pool, id).await.outcome, "applied", "{id}");
+    }
+    assert_eq!(clock.samples(), 2);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A cancel and a reject read no tenant: both narrow, so both still revoke
+/// a pending create or enable of a disabled tenant (lead ruling,
+/// 2026-12-11), and nothing is applied.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_cancel_and_a_reject_stay_allowed_in_a_disabled_tenant() {
+    let (db, pool) = seeded().await;
+    let keys = upload(key_a("k1")).await;
+    direct_create(&pool, &version("ver_e", "ks_1", &keys, Status::Disabled)).await;
+    set_policy(&pool, true, false).await;
+    for (op, id) in [("op_1", "ver_1"), ("op_2", "ver_2")] {
+        let new = version(id, "ks_1", &keys, Status::Enabled);
+        pending(submit_create(&pool, "key_trust", op, true, &new, ALLOWED).await);
+    }
+    for op in ["op_3", "op_4"] {
+        pending(submit_enable(&pool, "key_trust", op, true, "ver_e", 1).await);
+    }
+    set_tenant(&pool, "ten_a", "disabled").await;
+    for (cancel, key, op, outcome) in [
+        (true, "key_trust", "op_1", "cancelled"),
+        (false, "key_sec1", "op_2", "rejected"),
+        (true, "key_trust", "op_3", "cancelled"),
+        (false, "key_sec2", "op_4", "rejected"),
+    ] {
+        revoke(&pool, cancel, key, TEN_A, op).await.unwrap();
+        assert_eq!(operation(&pool, op).await.outcome, outcome, "{op}");
+        refused(
+            prepare(&pool, "key_sec1", op).await,
+            "NotApprovable(Revoked)",
+        );
+    }
+    for id in ["ver_1", "ver_2"] {
+        assert_eq!(version_row(&pool, id).await, None, "{id}");
+    }
+    assert_eq!(
+        version_row(&pool, "ver_e").await,
+        Some(("disabled".into(), 1))
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The tenant's status is read after the approval's authorization, so it is
+/// no oracle: on a disabled tenant, an approver without instance
+/// `security_admin` (the requester, another `trust_admin` of the tenant,
+/// another tenant's) is `Unauthorized`, the requester who is also a
+/// `security_admin` `SelfApproval`, the operation on another path
+/// `NotFound`, and a requester who lost its role
+/// `RequesterNotAuthorized`, never `TenantDisabled`; each with a
+/// preparation an authorized approver made, so only the approval's own
+/// checks decide. Nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_refused_approver_does_not_learn_that_the_tenant_is_disabled() {
+    let (db, pool) = seeded().await;
+    let keys = upload(key_a("k1")).await;
+    direct_create(&pool, &version("ver_e", "ks_1", &keys, Status::Disabled)).await;
+    set_policy(&pool, true, false).await;
+    let new = version("ver_1", "ks_1", &keys, Status::Enabled);
+    let op_1 = pending(submit_create(&pool, "key_trust", "op_1", true, &new, ALLOWED).await);
+    let op_2 = pending(submit_enable(&pool, "key_trust", "op_2", true, "ver_e", 1).await);
+    let new = version("ver_3", "ks_1", &keys, Status::Enabled);
+    let op_3 = pending(submit_create(&pool, "key_both", "op_3", true, &new, ALLOWED).await);
+    let new = version("ver_4", "ks_1", &keys, Status::Enabled);
+    let op_4 = pending(submit_create(&pool, "key_other", "op_4", true, &new, ALLOWED).await);
+    let prepared_1 = prepare(&pool, "key_sec1", "op_1").await.unwrap();
+    let prepared_2 = prepare(&pool, "key_sec1", "op_2").await.unwrap();
+    let prepared_3 = prepare(&pool, "key_sec1", "op_3").await.unwrap();
+    let prepared_4 = prepare(&pool, "key_sec1", "op_4").await.unwrap();
+    set_tenant(&pool, "ten_a", "disabled").await;
+    registry::test_support::update_admin_role_binding(
+        &pool,
+        "rb_other",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    let clock = TestClock::new(at(10));
+    let before = snapshot(&pool).await;
+    for (op, prepared) in [(&op_1, &prepared_1), (&op_2, &prepared_2)] {
+        for key in ["key_trust", "key_other", "key_tb", "spki-sha256:nobody"] {
+            refused(
+                approve(&pool, key, prepared, &echo(op), &*clock).await,
+                "Unauthorized",
+            );
+        }
+        for scope in [INSTANCE, TEN_B] {
+            let mut transaction = pool.begin().await.unwrap();
+            let result = approve_operation(
+                &mut transaction,
+                "key_sec1",
+                scope,
+                prepared,
+                &echo(op),
+                &ApprovalIds {
+                    approve_operation_id: "appr_elsewhere",
+                    approve_event_id: "evt_appr_elsewhere",
+                    write_event_id: "evt_write_elsewhere",
+                },
+                &*clock,
+            )
+            .await;
+            transaction.commit().await.unwrap();
+            refused(result, "NotFound");
+        }
+    }
+    refused(
+        approve(&pool, "key_both", &prepared_3, &echo(&op_3), &*clock).await,
+        "SelfApproval",
+    );
+    refused(
+        approve(&pool, "key_sec1", &prepared_4, &echo(&op_4), &*clock).await,
+        "RequesterNotAuthorized",
+    );
+    // An authorized approver of an operation whose requester still holds
+    // its role is the one told.
+    refused(
+        approve(&pool, "key_sec2", &prepared_1, &echo(&op_1), &*clock).await,
+        "Keyset(TenantDisabled)",
+    );
     assert_eq!(clock.samples(), 0);
     assert_eq!(snapshot(&pool).await, before);
     db.drop([pool]).await;
