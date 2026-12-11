@@ -582,6 +582,8 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_an_operator_write_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_pos_under_the_gate_the_security_admins_operator_write_is_202_where_others_are_403",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_requester_never_approves_its_own_operator_write_on_the_wire",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_a_trust_source_write_is_one_403_for_every_credential_but_the_tenants_trust_admin",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_a_trust_source_write_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_keyset_versions_read_is_one_403_for_every_credential_but_the_tenants_trust_admin",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_keyset_versions_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
 ]
@@ -1322,6 +1324,8 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_applied_operator_operation_answers_later_probes_as_its_siblings_do",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_an_expired_operator_operation_is_not_approvable_but_still_revocable",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_an_operator_operation_approved_a_microsecond_before_its_expiry_applies",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_the_revision",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revocable",
 ]
 
 [[scenario.stage]]
@@ -1368,6 +1372,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_tenants_reads_never_show_an_operator_kind_operation",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_trust_source_write_across_tenants_is_the_answer_to_a_missing_tenant_or_source",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_short_disable_without_a_usable_peer_is_the_401_of_the_full_body",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_short_shaped_body_that_is_no_short_disable_is_refused_in_the_request_layers_order",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_an_operator_write_pending_over_the_wire_shows_on_no_tenants_path",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_tenant_write_pending_over_the_wire_shows_on_its_tenants_path_only",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_each_trust_admin_reads_its_own_keysets_versions",
