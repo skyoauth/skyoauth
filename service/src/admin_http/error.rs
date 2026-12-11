@@ -411,7 +411,9 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// of the stored plan's values, which a direct write gives as 400 (an
 /// upload the plan's algorithms refuse, a private member in the plan's
 /// provenance, a destination that is not canonical, an algorithm name a
-/// source may not add, a check or not-null constraint), is 409
+/// source may not add, a check or not-null constraint, an operator plan's
+/// key or trust anchor reference, an operator or a binding an operator
+/// plan names that does not exist), is 409
 /// `not_approvable` here: the approver submitted none
 /// of them, and no retry of the approve can succeed.
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
@@ -442,9 +444,13 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             SourceWriteError::InvalidDestination { .. } | SourceWriteError::AlgorithmName { .. },
         ) => code(ErrorCode::NotApprovable),
         // The plan's key, refused at the approve as the direct write refuses
-        // it: a refusal by the stored state.
+        // it, and a plan naming an operator or a binding that does not
+        // exist: a refusal by the stored state, which no retry of the
+        // approve fixes. Not 404, which would read as the operation missing.
         ApprovalError::Operator(
-            AdminWriteError::PublicKey(_) | AdminWriteError::InvalidTrustAnchorRef,
+            AdminWriteError::PublicKey(_)
+            | AdminWriteError::InvalidTrustAnchorRef
+            | AdminWriteError::Registry(RegistryError::NotFound),
         ) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
@@ -1048,8 +1054,13 @@ mod tests {
             };
             (ApprovalError::Operator(err), expected)
         }));
+        // A plan naming a missing operator or binding is 409
+        // `not_approvable` too, not the 404 of a missing operation.
         for (err, expected) in registry_rows() {
-            let expected = stored(&err, expected);
+            let expected = match &err {
+                RegistryError::NotFound => NOT_APPROVABLE,
+                _ => stored(&err, expected),
+            };
             rows.push((
                 ApprovalError::Operator(AdminWriteError::Registry(err)),
                 expected,

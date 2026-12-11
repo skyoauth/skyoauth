@@ -9,7 +9,9 @@
 //! itself, an instance `auditor`, a tenant `trust_admin`, an unknown key)
 //! and the requester that lost its role; cancel and reject; a consumed and
 //! a revoked operation; a refused write that leaves the operation pending
-//! (D14) with the direct write's error; the tenant of a tenant binding
+//! (D14) with the direct write's error; a plan the direct write refuses,
+//! 409 `not_approvable` through the approve route's mapping; the scope and
+//! revision checks of a pending request; the tenant of a tenant binding
 //! read again at the approval, with no oracle for a refused approver; a
 //! plan written past its guard; the narrowing writes, never pending, and
 //! the last instance `security_admin`; and the runtime role.
@@ -37,6 +39,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin::{self, AdminRequest, AdminWriteError, OperatorKey, RoleBindingCreate},
+    admin_http::{AdminHttpError, from_approval},
     identity::canonical_public_identity,
     ids::{IdGenerator, IdKind, test_support::SequentialIds},
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -681,8 +684,9 @@ async fn rewrite_plan(pool: &PgPool, id: &str, plan: Value) {
 }
 
 /// Inserts a pending `kind` operation `id` of `adm_sec` with `plan` and
-/// its own digest, requested at `at(5)`, with its create event.
-async fn insert_raw(pool: &PgPool, id: &str, kind: &str, plan: JsonObject) {
+/// its own digest, requested at `at(5)`, with its create event; returns
+/// the echo an approver of it sends.
+async fn insert_raw(pool: &PgPool, id: &str, kind: &str, plan: JsonObject) -> ApprovalEcho {
     let digest = DigestEnvelope {
         id,
         tenant_id: None,
@@ -728,6 +732,10 @@ async fn insert_raw(pool: &PgPool, id: &str, kind: &str, plan: JsonObject) {
         .await
         .unwrap();
     transaction.commit().await.unwrap();
+    ApprovalEcho {
+        request_digest: digest,
+        expected_revision: 0,
+    }
 }
 
 /// The enrollment plan of [`key`]`(1)` with the first IDs of a fresh
@@ -1343,6 +1351,168 @@ async fn a_refused_approval_leaves_the_operation_pending() {
     db.drop([pool]).await;
 }
 
+/// The wire status and code of an error.
+fn wire(err: &AdminHttpError) -> (u16, &'static str) {
+    (err.status().as_u16(), err.code().as_str())
+}
+
+/// A plan the direct write refuses, inserted with its own digest (no
+/// request writes one: the request runs the same checks first), is refused
+/// at the approval with the direct write's error, which the approve route
+/// answers 409 `not_approvable` (no retry of the approve can succeed), not
+/// 500 and not the 404 of a missing operation: a key that is not a
+/// `SubjectPublicKeyInfo`, a trust anchor reference of another format, an
+/// operator or a binding that does not exist. Nothing is written and the
+/// operation stays pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_plan_the_direct_write_refuses_is_not_approvable() {
+    let (db, pool) = seeded().await;
+    // A DER `NULL`: framed as DER, but no `SEQUENCE`.
+    let not_spki = base64url(&[0x05, 0x00]);
+    let with = |mut plan: JsonObject, member: &str, value: &str| {
+        plan.insert(member.into(), value.into());
+        plan
+    };
+    let add_plan = |admin_id: &str| {
+        object(json!({
+            "requester_credential_id": "crd_adm_sec",
+            "admin_id": admin_id,
+            "credential_id": "crd_new",
+            "public_key_der": base64url(&spki(2)),
+            "trust_anchor_ref": ANCHOR,
+        }))
+    };
+    let binding_plan = |binding_id: &str, admin_id: &str| {
+        object(json!({
+            "requester_credential_id": "crd_adm_sec",
+            "binding_id": binding_id,
+            "admin_id": admin_id,
+            "role": "auditor",
+            "tenant_id": null,
+        }))
+    };
+    let not_spki_error = "Operator(PublicKey(NotSpki))";
+    let anchor_error = "Operator(InvalidTrustAnchorRef)";
+    let missing = "Operator(Registry(NotFound))";
+    let cases = [
+        (
+            "op_enroll_key",
+            "operator_enroll",
+            with(enroll_plan(), "public_key_der", &not_spki),
+            not_spki_error,
+        ),
+        (
+            "op_enroll_anchor",
+            "operator_enroll",
+            with(enroll_plan(), "trust_anchor_ref", "has a space"),
+            anchor_error,
+        ),
+        (
+            "op_add_key",
+            "operator_credential_add",
+            with(add_plan("adm_target"), "public_key_der", &not_spki),
+            not_spki_error,
+        ),
+        (
+            "op_add_anchor",
+            "operator_credential_add",
+            with(add_plan("adm_target"), "trust_anchor_ref", "has a space"),
+            anchor_error,
+        ),
+        (
+            "op_add_operator",
+            "operator_credential_add",
+            add_plan("adm_missing"),
+            missing,
+        ),
+        (
+            "op_create_operator",
+            "operator_role_binding_create",
+            binding_plan("rb_new", "adm_missing"),
+            missing,
+        ),
+        (
+            "op_enable_binding",
+            "operator_role_binding_enable",
+            binding_plan("rb_missing", "adm_target"),
+            missing,
+        ),
+    ];
+    let mut echoes = Vec::new();
+    for (id, kind, plan, _) in &cases {
+        echoes.push(insert_raw(&pool, id, kind, plan.clone()).await);
+    }
+    let before = snapshot(&pool).await;
+    for ((id, _, _, expected), echo) in cases.iter().zip(&echoes) {
+        let prepared = prepare(&pool, KEY_SEC2, id).await.unwrap();
+        let err = approve(&pool, KEY_SEC2, &prepared, echo, 10)
+            .await
+            .expect_err(id);
+        assert_eq!(format!("{err:?}"), *expected, "{id}");
+        assert_eq!(wire(&from_approval(&err)), (409, "not_approvable"), "{id}");
+        assert_pending(&pool, id).await;
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// With the gate on, a pending request still runs the direct write's
+/// checks the database would otherwise run only at its write: a binding
+/// whose scope does not fit its role is the `0005` scope check's error, and
+/// an enable at a revision other than the stored one `StaleRevision`, both
+/// at the request, with no operation, no event and no ID taken.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_request_checks_the_scope_and_the_revision() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::new();
+    let request = AdminRequest {
+        public_identity: KEY_SEC,
+        ids: &ids,
+        now: at(5),
+    };
+    let before = snapshot(&pool).await;
+    let misfit =
+        "Registry(Invariant { kind: Check, constraint: Some(\"admin_role_binding_scope_check\") })";
+    for (role, tenant_id) in [
+        (SEC, Some("ten_a")),
+        (AdminRole::TrustAdmin, None),
+        (AdminRole::ClientAdmin, None),
+        (AdminRole::ProviderAdmin, None),
+    ] {
+        let new = RoleBindingCreate {
+            admin_id: "adm_target".into(),
+            role,
+            tenant_id: tenant_id.map(Into::into),
+        };
+        let mut transaction = pool.begin().await.unwrap();
+        let result = admin::create_role_binding(&mut transaction, &request, &new, true).await;
+        transaction.commit().await.unwrap();
+        refused(result.map(drop_applied), misfit);
+    }
+    let current = binding_revision(&pool, "rb_target_off").await;
+    for expected in [current - 1, current + 1, 0, i64::MAX] {
+        let mut transaction = pool.begin().await.unwrap();
+        let result =
+            admin::enable_role_binding(&mut transaction, &request, "rb_target_off", expected, true)
+                .await;
+        transaction.commit().await.unwrap();
+        refused(result.map(drop_applied), "Registry(StaleRevision)");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    // No ID was taken: the generator's next IDs are its first.
+    for kind in [
+        IdKind::AdminRoleBinding,
+        IdKind::AdministrativeOperation,
+        IdKind::AuditEvent,
+    ] {
+        assert_eq!(ids.new_id(kind).unwrap(), nth_id(kind, 1), "{kind:?}");
+    }
+    db.drop([pool]).await;
+}
+
 /// A tenant binding's create or re-enable is refused at the approval while
 /// its tenant is disabled (`Operator(TenantDisabled)`, the operation still
 /// pending), after the approver's checks, so a refused approver learns
@@ -1674,6 +1844,9 @@ async fn the_approval_locks_the_binding_then_the_operation_then_the_tenant() {
     wait_until_blocked(&pool, pid, holder_pid, &task).await;
     let binding = "admin_role_binding";
     assert!(conflicts(&pool, binding, "rb_target_ten", "FOR NO KEY UPDATE").await);
+    // `FOR NO KEY UPDATE`, not `FOR SHARE`, which a share lock would not
+    // wait for.
+    assert!(conflicts(&pool, binding, "rb_target_ten", "FOR SHARE").await);
     assert!(!conflicts(&pool, "tenant", "ten_a", "FOR UPDATE").await);
     sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
     let applied = tokio::time::timeout(Duration::from_secs(30), task)

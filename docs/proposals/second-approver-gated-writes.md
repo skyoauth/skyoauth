@@ -1194,6 +1194,12 @@ write of one target serialize on the target row; an approval and an entry
 disable behave as a direct update does (`source.rs:178-188`).
 The restoration's credential locks meet the approve's `FOR SHARE` as they
 meet any operator write (`recovery.rs`, "A deadlock that fails closed").
+One cycle came with S5c: the approve of an `operator_role_binding_enable`
+takes its target binding `FOR NO KEY UPDATE` after step 1 holds both
+actors' active `security_admin` bindings `FOR SHARE`, so two approvers
+that each approve the enable of the other's binding at once deadlock, and
+one fails with `40P01`, closed, its operation still pending (documented,
+not refused: the lead, on the review of S5c).
 One operation is applied per transaction, and the caller's transaction
 writes the versions of one keyset only (`keyset.rs:215-224`). Under
 `READ COMMITTED` only; a `40001` or `40P01` is `RegistryError::Retry`.
@@ -2503,12 +2509,28 @@ request keeps the gate's order (the authorization,
 then the direct write's checks (the key; the operator; a tenant binding's
 tenant `FOR SHARE`; for a pending create the scope against the role, for
 a pending enable the stored revision), then the plan's IDs, the
-operation's and its event's. The approve reruns the same checks and
-registry writers in its savepoint, with the lock order of "Lock order"
-above; a refusal is the direct write's `AdminWriteError` in
+operation's and its event's. As D7 has it for the trust kinds, those
+checks are the service's, not the database's: the request reads no unique
+key, so a key already registered (`admin_credential_public_identity_key`)
+or a binding that already exists
+(`admin_role_binding_admin_id_role_tenant_id_key`) goes pending, and its
+approval is refused with `AlreadyExists`; the operation stays pending
+until it is cancelled, rejected or expires (the lead, on the review of
+S5c: documented, no uniqueness read added). The approve reruns the same
+checks and registry writers in its savepoint, with the lock order of
+"Lock order" above; a refusal is the direct write's `AdminWriteError` in
 `ApprovalError::Operator` and leaves the operation pending (D14); a
 tenant binding's disabled tenant is `TenantDisabled` (the lead's ruling,
-2026-12-11). None of the four writes narrows, so the approve repeats no
+2026-12-11); a plan naming an operator or a binding that does not exist,
+or a key or trust anchor reference its check refuses, is 409
+`not_approvable` on the approve route's mapping, not 404 or 500. One
+cycle stays open: the approve of a binding enable holds both operators'
+active `security_admin` bindings `FOR SHARE` and then takes its target
+binding `FOR NO KEY UPDATE`, so two approvers each approving the enable of
+the other's `security_admin` binding at once deadlock, and one fails with
+`40P01` (`RegistryError::Retry` inside `ApprovalError::Operator`, 503 with
+`Retry-After`, the operation still pending; the lead: documented, not
+refused). None of the four writes narrows, so the approve repeats no
 last-`security_admin` check. The domain events are the direct write's,
 the requester's, outcome `success`; an enrollment's second event takes the
 plan's `credential_event_id`, since `ApprovalIds` stays three IDs. No

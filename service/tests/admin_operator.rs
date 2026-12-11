@@ -1037,6 +1037,9 @@ async fn the_gate_covers_the_widening_writes_only() {
         let done = run(&pool, &ids, write, KEY_SEC)
             .await
             .unwrap_or_else(|err| panic!("{write:?}: {err:?}"));
+        // Applied at once: no operation, and every one of its events.
+        assert!(done.pending.is_none(), "{write:?}: {:?}", done.pending);
+        assert_eq!(done.events.len(), write.actions().len(), "{write:?}");
         for event in &done.events {
             assert_eq!(event.outcome, "success_single_actor", "{write:?}");
         }

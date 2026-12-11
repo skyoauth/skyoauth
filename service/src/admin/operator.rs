@@ -49,10 +49,17 @@
 //! pending instance operation (the lead's S5 ruling R9; see "Pending
 //! operations"): [`Gated::Pending`], with no operator row written and no
 //! domain event. The request's own checks (the key, the operator, the
-//! tenant, the scope, the revision) run after the gate either way, so a
-//! request the direct write would refuse is refused before an operation
-//! exists. An operator identity without a credential, which the same ruling
-//! gates, has no write here: an enrollment creates the identity and its
+//! tenant, the scope, the revision) run after the gate either way, before
+//! an operation exists. They are not every refusal of the direct write: a
+//! key already registered and a binding that already exists are the
+//! database's unique constraints, which only the registry write meets, so
+//! such a request goes pending and its approval is refused with
+//! [`RegistryError::AlreadyExists`] (naming
+//! `admin_credential_public_identity_key` or
+//! `admin_role_binding_admin_id_role_tenant_id_key`); the operation stays
+//! pending until it is cancelled, rejected or expires. The request reads
+//! neither for uniqueness. An operator identity without a credential, which
+//! the same ruling gates, has no write here: an enrollment creates the identity and its
 //! first credential together (R3).
 //!
 //! # Pending operations
@@ -81,8 +88,11 @@
 //! approval's: D28 allows no clock sample before the approval's write. A
 //! pending create checks the scope against the role at the request (the
 //! `0005` check the direct write leaves to the database), and a pending
-//! enable the stored revision; a key or a binding taken between the request
-//! and the approval is the approval's refusal.
+//! enable the stored revision. A key already registered or a binding that
+//! already exists, whether at the request or only since, is not checked at
+//! the request: it is the approval's refusal
+//! ([`RegistryError::AlreadyExists`]), and the operation stays pending until
+//! it is cancelled, rejected or expires (see "What is gated").
 //!
 //! The approval ([`crate::operation::approve_operation`], by another
 //! instance `security_admin`) runs the direct write's checks again and the
@@ -217,6 +227,18 @@
 //! the registry write, as the direct write's (the `recovery_state` row
 //! `FOR SHARE`, the foreign keys' `KEY SHARE`); the one clock sample; the
 //! audit head, last.
+//!
+//! That order does not rule out every cycle. Step 3 holds both operators'
+//! active `security_admin` bindings `FOR SHARE`, and an enable then asks for
+//! its target binding `FOR NO KEY UPDATE`, which may be such a binding (an
+//! enable of an enabled binding is gated too). Two approvers that each
+//! approve, at once, the enable of the other's `security_admin` binding
+//! each hold the share lock the other's update waits for, and PostgreSQL
+//! aborts one with `40P01`: [`RegistryError::Retry`] inside
+//! [`ApprovalError::Operator`], which fails closed (the savepoint rolls back,
+//! the operation stays pending) and which an approve route maps to 503 with
+//! `Retry-After`, as every `Retry`; the retry then sees the other's commit.
+//! It is not refused up front (the lead's decision on the review of S5c).
 //!
 //! [`RegistryError::AlreadyExists`]: crate::persistence::registry::RegistryError::AlreadyExists
 //! [`RegistryError::Invariant`]: crate::persistence::registry::RegistryError::Invariant

@@ -170,9 +170,12 @@
 //!    a keyset create), for an enable the binding locked in step 3, which
 //!    must be the plan's operator, role and tenant
 //!    ([`ApprovalError::PlanIntegrity`] otherwise, inferred: all three are
-//!    immutable), at `expected_revision`. Its refusal, a key or a binding
-//!    taken since the request and a stale revision included, is the direct
-//!    write's error in [`ApprovalError::Operator`]. None of the four
+//!    immutable), at `expected_revision`. Its refusal is the direct
+//!    write's error in [`ApprovalError::Operator`], a stale revision
+//!    included, and so is a key already registered or a binding that
+//!    already exists, whether at the request already or only since: the
+//!    request reads no unique key, so such an operation goes pending and
+//!    stays pending until it is cancelled, rejected or expires. None of the four
 //!    narrows, so no last-`security_admin` check runs. Each
 //!    returns the row and its domain event, unstamped (an enrollment two
 //!    rows and two events);
@@ -278,7 +281,15 @@
 //! update's request and approve) and then the egress entries `FOR SHARE`;
 //! the registry write; the clock sample (approve); the audit head last.
 //! One operation is applied per transaction (D17). A `40001` or `40P01` is
-//! [`RegistryError::Retry`] in [`ApprovalError::Registry`].
+//! [`RegistryError::Retry`] in [`ApprovalError::Registry`], or, when an
+//! operator kind's write meets it, in [`ApprovalError::Operator`]
+//! (`Operator(Registry(Retry))`); a caller retries both alike. The order
+//! leaves one cycle open: the approve of a role binding enable holds both
+//! operators' active `security_admin` bindings `FOR SHARE` (step 3) and
+//! then takes its target binding `FOR NO KEY UPDATE`, so two approvers that
+//! each approve the enable of the other's `security_admin` binding at once
+//! deadlock, and one fails with that `40P01`, closed, its operation still
+//! pending ([`crate::admin::operator`], "Order and locks").
 //!
 //! # Errors and rollback
 //!

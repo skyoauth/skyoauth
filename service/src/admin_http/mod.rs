@@ -392,8 +392,9 @@
 //! | | `PlanIntegrity`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)`, `Source(AlgorithmName)` (the stored plan's values) | 409 | `not_approvable` |
-//! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)` and `Source(_)` (D7: the constraints run at approve only) | 409 | `not_approvable` |
-//! | | any other `Keyset(_)`, `Source(_)`, `Registry(_)` | as their family | |
+//! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
+//! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
+//! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` | 409 | `conflict` |
