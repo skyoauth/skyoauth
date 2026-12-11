@@ -4718,3 +4718,146 @@ async fn a_source_write_waits_for_a_tenant_disable_and_then_refuses() {
     assert_eq!(source_row(&pool, "src_0").await.unwrap(), source);
     db.drop([pool]).await;
 }
+
+/// A disable-only update, the short disable and the full replace alike,
+/// reads the tenant row `FOR SHARE` as a widening one does (deliberate,
+/// lead ruling 2026-12-11: one lock order whatever the class), and is never
+/// refused for it: held, each makes a tenant status write wait (a
+/// `FOR NO KEY UPDATE` conflicts) and another `FOR SHARE` does not; and
+/// each waits for an uncommitted tenant disable, then applies in the
+/// disabled tenant (the revision one more, outcome `success`).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_disable_only_update_waits_for_the_tenant_row_and_then_applies() {
+    let (db, pool) = seeded().await;
+    let short = direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    let full = direct_create(&pool, &oidc("src_1", DISCOVERY_2)).await;
+    set_policy(&pool, true, false).await;
+
+    // Held: each disable-only update keeps the tenant row `FOR SHARE`.
+    let (mut holder, _) = connection(&pool).await;
+    for case in ["short", "full"] {
+        let mut held = holder.begin().await.unwrap();
+        let event_id = format!("evt_held_{case}");
+        let submission = submission("key_trust", "op_held", &event_id, false);
+        let result = if case == "short" {
+            submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await
+        } else {
+            let changes = with_status(&full, Status::Disabled);
+            submit_update_source(&mut held, &submission, "ten_a", "src_1", 1, &changes).await
+        };
+        assert_eq!(applied(result).status, Status::Disabled, "{case}");
+        assert!(
+            conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await,
+            "{case}"
+        );
+        assert!(
+            !conflicts(&pool, "tenant", "id", "ten_a", "FOR SHARE").await,
+            "{case}"
+        );
+        held.rollback().await.unwrap();
+    }
+    holder.close().await.unwrap();
+
+    // Waiting: an uncommitted tenant disable holds each back, and each then
+    // applies in the disabled tenant.
+    for (case, id) in [("short", "src_0"), ("full", "src_1")] {
+        let (mut disabler, disabler_pid) = connection(&pool).await;
+        let mut disabling = disabler.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE tenant SET status = 'disabled', revision = revision + 1 WHERE id = 'ten_a'",
+        )
+        .execute(&mut *disabling)
+        .await
+        .unwrap();
+        let (mut connection, pid) = connection(&pool).await;
+        let changes = with_status(&full, Status::Disabled);
+        let task = tokio::spawn(async move {
+            let event_id = format!("evt_op_{case}");
+            let op = format!("op_{case}");
+            let submission = submission("key_trust", &op, &event_id, false);
+            let mut transaction = connection.begin().await.unwrap();
+            let result = if case == "short" {
+                submit_disable_source(&mut transaction, &submission, ("ten_a", "src_0", 1)).await
+            } else {
+                submit_update_source(&mut transaction, &submission, "ten_a", "src_1", 1, &changes)
+                    .await
+            };
+            transaction.commit().await.unwrap();
+            connection.close().await.unwrap();
+            result
+        });
+        wait_until_blocked(&pool, pid, disabler_pid, &task).await;
+        disabling.commit().await.unwrap();
+        disabler.close().await.unwrap();
+        let row = applied(finished(task).await);
+        assert_eq!(
+            (row.id.as_str(), row.status, row.revision),
+            (id, Status::Disabled, 2),
+            "{case}"
+        );
+        let event = last_event(&pool).await;
+        assert_eq!(
+            (event.3.as_str(), event.4.as_str(), event.7.as_str()),
+            ("trust_source.update", id, "success"),
+            "{case}"
+        );
+        set_tenant(&pool, "ten_a", "enabled").await;
+    }
+    let stored = source_row(&pool, "src_0").await.unwrap();
+    assert_eq!(
+        stored,
+        TrustSource {
+            status: Status::Disabled,
+            revision: 2,
+            ..short
+        }
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// A cancel and a reject of a pending source operation read no tenant row
+/// (both narrow): held, neither conflicts with a tenant status write
+/// (`FOR NO KEY UPDATE` on the tenant row is free; the append's
+/// `FOR KEY SHARE` does not conflict with it), while each holds its
+/// operation row. Both apply in a disabled tenant.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_cancel_and_a_reject_read_no_tenant_row() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, true, false).await;
+    pending(submit_create(&pool, "key_trust", "op_c", true, &oidc("src_c", DISCOVERY)).await);
+    pending(submit_create(&pool, "key_trust", "op_r", true, &oidc("src_r", DISCOVERY)).await);
+    set_tenant(&pool, "ten_a", "disabled").await;
+
+    let (mut holder, _) = connection(&pool).await;
+    for (cancel, key, op, expected) in [
+        (true, "key_trust", "op_c", "cancelled"),
+        (false, "key_sec1", "op_r", "rejected"),
+    ] {
+        let mut held = holder.begin().await.unwrap();
+        revoke_in(&mut held, cancel, key, TEN_A, op).await.unwrap();
+        // The probe sees the held transaction's locks: its operation row.
+        assert!(
+            conflicts(
+                &pool,
+                "administrative_operation",
+                "id",
+                op,
+                "FOR NO KEY UPDATE"
+            )
+            .await,
+            "{op}"
+        );
+        assert!(
+            !conflicts(&pool, "tenant", "id", "ten_a", "FOR NO KEY UPDATE").await,
+            "{op}"
+        );
+        held.commit().await.unwrap();
+        assert_eq!(operation(&pool, op).await.outcome, expected);
+    }
+    holder.close().await.unwrap();
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}

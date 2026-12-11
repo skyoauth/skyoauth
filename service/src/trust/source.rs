@@ -374,6 +374,17 @@
 //! a source write that checked the entry has committed by then, since the
 //! `UPDATE` waited for its `FOR SHARE`, and a later one sees the new status.
 //!
+//! A disable-only update, the short disable ([`submit_disable_source`])
+//! and the full replace alike, reads the tenant row `FOR SHARE` too,
+//! deliberately (lead ruling, 2026-12-11): the class is known only from
+//! the source row, which comes after the tenant row, so every update takes
+//! it, and one lock order holds whatever the class. It is never refused
+//! for the tenant's status, so the incident path's disable applies in a
+//! disabled tenant; but it waits for an uncommitted tenant status write,
+//! and a tenant status write waits for it (no `lock_timeout` bounds either
+//! wait: tasks, "S4 write router: open tasks", (f)). A cancel and a reject
+//! read no tenant row.
+//!
 //! `FOR SHARE` on the entry conflicts with the `UPDATE` that disables it,
 //! which takes a `FOR NO KEY UPDATE` row lock, and not with another
 //! `FOR SHARE`, so concurrent source writes that use one entry do not wait
