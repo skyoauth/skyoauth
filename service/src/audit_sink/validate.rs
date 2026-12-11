@@ -596,17 +596,23 @@ mod tests {
 
     #[tokio::test]
     async fn the_addresses_are_tried_in_order_until_one_accepts() {
-        let refused = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        // The refused address is refused by the connector itself, not by a
+        // closed port: a port bound and dropped can be bound again by a
+        // test running in parallel, and then it accepts.
+        let refused: SocketAddr = "192.0.2.1:6514".parse().unwrap();
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (first, second) = (first.local_addr().unwrap(), second.local_addr().unwrap());
         let peer = |stream: Option<TcpStream>| stream.expect("a connection").peer_addr().unwrap();
-        let tcp = |addresses: Vec<SocketAddr>| {
-            connect_first(addresses, Instant::now() + LONG, TcpStream::connect)
+        let connect = |address: SocketAddr| async move {
+            if address == refused {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            } else {
+                TcpStream::connect(address).await
+            }
         };
+        let tcp =
+            |addresses: Vec<SocketAddr>| connect_first(addresses, Instant::now() + LONG, connect);
         assert_eq!(peer(tcp(vec![refused, second]).await), second);
         assert_eq!(peer(tcp(vec![refused, refused, first]).await), first);
         assert_eq!(peer(tcp(vec![first, second]).await), first);
