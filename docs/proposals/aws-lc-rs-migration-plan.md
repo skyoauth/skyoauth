@@ -505,6 +505,9 @@ the dependency's, as `ring`'s are today.
   `release-features` as they are. If PR #316's CI change has not
   landed, the `operator` job still has macOS and Windows legs; PR 1
   touches them only if S9a has landed (D3).
+- **The Windows compile-only step:** PR 1 must also revisit the #323
+  Windows compile-only step (the operator job's Windows-target check/lint
+  step and its REVISIT note in ci.yml, tied to ring/aws-lc-rs).
 - **Docs in PR 1:** tasks §13 "TLS dependency"; `README.md` (the two
   bullets); `operator-cli-remote.md` (section 5); `audit-sink-forwarder.md`
   :54, :471-475; the service manifest comment. Section 7 lists each.
