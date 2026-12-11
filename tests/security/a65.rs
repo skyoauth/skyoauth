@@ -8,14 +8,13 @@
 //! apart from larger RSA keys by the modulus; refused algorithms are
 //! refused for new use at every enrollment and upload surface (tasks §8).
 //!
-//! **A65 partial: slice 1a only; A65 M1a stays `planned`, with no stamp.**
-//! These tests are registered on A65's planned M1a stage, so they are no
-//! evidence for it: the reporter lists their results as not counted, and
-//! they are no claim. They cover what slice 1a builds and nothing it does
-//! not: no surface refuses or flags anything yet (slice 2), so the
-//! refusal halves of the row, and their notes on A05, A22, A32, A48 and
-//! A64, wait for it; the `key_algorithm` columns and the restore's
-//! `not_restorable` are slice 1b.
+//! **A65 partial: slices 1a and 1b only; A65 M1a stays `planned`, with no
+//! stamp.** These tests are registered on A65's planned M1a stage, so they
+//! are no evidence for it: the reporter lists their results as not
+//! counted, and they are no claim. They cover what slices 1a and 1b build
+//! and nothing they do not: no surface refuses or flags anything yet
+//! (slice 2), so the refusal halves of the row, and their notes on A05,
+//! A22, A32, A48 and A64, wait for it.
 //!
 //! The configuration is read as the server's start reads it
 //! ([`start`]): `SKYOAUTH_SIGNATURE_ALGORITHMS` with
@@ -78,25 +77,55 @@
 //!   as the statement the database must refuse; the second drops the
 //!   `CHECK` as the database owner first (the only way to such a row).
 //! - **Defaults** (section 2, "States"; U1): `a65_pos_the_default_policy_changes_nothing`.
+//! - **The key algorithm** (slice 1b; sections 4 and 5; `0003`'s
+//!   `resource_server_checker.key_algorithm`, `0005`'s
+//!   `admin_credential.key_algorithm` and
+//!   `administrative_operation.credential_key_algorithm`, and
+//!   `runtime_privileges.sql`). The columns:
+//!   `a65_neg_a_key_algorithm_column_admits_only_ed25519_or_p256_and_has_no_default`,
+//!   `a65_neg_a_challenge_algorithm_is_canonical_and_only_on_a_restoration`.
+//!   The writers that record it: operator credentials
+//!   (`registry::test_support`'s writers from an identity string and from a
+//!   DER key, and a rotation),
+//!   `a65_pos_an_operator_credential_records_the_algorithm_of_its_key`;
+//!   checkers (the audited `admin` writers, as the runtime role),
+//!   `a65_pos_a_checker_records_its_key_algorithm_and_a_rotation_rewrites_it`;
+//!   a recovery challenge's issue and its restore (as the runtime role),
+//!   `a65_pos_a_restore_enrolls_the_algorithm_its_challenge_recorded`. A
+//!   challenge with no algorithm (a row written by other means, the only
+//!   way to one) is refused by the preview, the restore and the
+//!   deployment-local transport (`not_restorable`), writing nothing:
+//!   `a65_neg_a_challenge_without_a_key_algorithm_is_not_restorable_and_writes_nothing`.
+//!   The grants and triggers: `a65_neg_a_recorded_operator_key_algorithm_is_never_updated`,
+//!   `a65_pos_the_runtime_role_may_update_a_checkers_key_algorithm_with_its_identity`.
+//!   These write rows with SQL of their own, as the database owner (the
+//!   statements the columns must refuse or admit, and the challenge with no
+//!   algorithm: no test-support setter writes one), and read the columns
+//!   with read-only SQL (`AdminCredential` does not carry its algorithm).
 //!
 //! The same behaviour is tested at service level, which claims no
 //! scenario (layout §6 "Still open", item 3): the unit tests of
 //! `algorithm_policy` and `persistence::config`, `service/tests/jwk.rs`,
 //! `policy_mirror.rs`, `serve_policy_mirror.rs` (the server binary's exit
 //! and log lines, which these tests do not repeat), `registry_trust.rs`,
-//! `schema_foundation.rs` and `runtime_privileges.rs`.
+//! `schema_foundation.rs` and `runtime_privileges.rs`; slice 1b's in
+//! `registry_recovery.rs`, `registry_operator.rs`, `registry_bootstrap.rs`,
+//! `schema_operator.rs`, `schema_resource_servers.rs`, `admin_operator.rs`
+//! and `admin_workload.rs`.
 
 use std::{
     ffi::OsString,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use skyoauth_scenarios::{
     pg::{TestDb, is_insufficient_privilege},
     rep::{backend_pid, wait_until_blocked},
 };
 use skyoauth_service::{
+    admin::{self, AdminRequest, CheckerChanges, CheckerCreate, ResourceServerCreate},
     algorithm_policy::{AlgorithmPolicy, PolicyTextError},
     algorithm_policy::{
         AlgorithmState, DEFAULT_CANONICAL, INITIAL_EVENT, NothingUsable, POLICY_KEYS, PolicyKey,
@@ -107,10 +136,12 @@ use skyoauth_service::{
     persistence::{
         self, ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR, ConfigError, PgPool, SIGNATURE_ALGORITHMS_VAR,
         registry::{
-            self, AdminRole, AssertionProfile, BootstrapRequest, JsonObject, MAX_PAGE_SIZE,
-            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewTenant, NewTrustKeyset,
-            NewTrustSource, Page, PolicyKeyCounts, RegistryError, ReplayMode, Status,
-            TrustSourceKind, bootstrap_instance,
+            self, AdminRole, AssertionProfile, BootstrapRequest, ChallengeIssue,
+            DEFAULT_CHALLENGE_TTL, JsonObject, KeyAlgorithm, MAX_PAGE_SIZE, NewAdminCredential,
+            NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding, NewTenant,
+            NewTrustKeyset, NewTrustSource, NotRestorableReason, OPERATOR_RESTORATION, Page,
+            PolicyKeyCounts, Profile, RegistryError, ReplayMode, RestoreError, RestoreRequest,
+            SignedRecoveryResponse, Status, TrustSourceKind, bootstrap_instance,
             mirror::{
                 self, Acknowledgement, ConfiguredAlgorithms, Deployment, MirrorError, MirroredSink,
                 SyncOutcome,
@@ -1724,4 +1755,898 @@ async fn a65_pos_the_default_policy_changes_nothing() {
     transaction.commit().await.unwrap();
     assert_eq!(stored(&pool).await, ALL_ALLOWED);
     db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
+// Slice 1b: the key algorithm columns
+
+/// The recovery key of the instances of slice 1b's tests (epoch 1), and the
+/// new recovery key a restore rotates to.
+const RECOVERY_SEED: [u8; 32] = [0x65; 32];
+const NEW_RECOVERY_SEED: [u8; 32] = [0x66; 32];
+
+/// The DER `SubjectPublicKeyInfo` prefix of an Ed25519 key (RFC 8410); the
+/// key's 32 bytes follow.
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of `seed`, a valid
+/// point.
+fn ed25519_spki(seed: u8) -> Vec<u8> {
+    let key = SigningKey::from_bytes(&[seed; 32]).verifying_key();
+    [&ED25519_SPKI_PREFIX[..], &key.to_bytes()[..]].concat()
+}
+
+/// The DER `SubjectPublicKeyInfo` of the P-256 key of RFC 6979 A.2.5, in
+/// its one accepted (uncompressed) form.
+fn p256_spki() -> Vec<u8> {
+    const PREFIX: [u8; 27] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+    ];
+    const POINT: [u8; 64] = [
+        0x60, 0xfe, 0xd4, 0xba, 0x25, 0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35, 0x6d,
+        0x68, 0xc0, 0x49, 0xb8, 0x92, 0x3b, 0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e, 0x60, 0xf2,
+        0x9f, 0xb6, 0x79, 0x03, 0xfe, 0x10, 0x08, 0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56,
+        0x28, 0xbc, 0x64, 0xf2, 0xf1, 0xb2, 0x0c, 0x2d, 0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94,
+        0xd4, 0x46, 0x22, 0x99,
+    ];
+    [&PREFIX[..], &POINT[..]].concat()
+}
+
+/// [`started`] with the default policy, then the instance bootstrapped by
+/// `adm_first` ([`FIRST_KEY`], an identity string: its credential records
+/// `ed25519`) with the recovery key of [`RECOVERY_SEED`], returned with the
+/// instance ID.
+async fn recoverable() -> (TestDb, PgPool, String) {
+    let (db, pool, instance_id) = started(None).await;
+    let recovery_public_key = SigningKey::from_bytes(&RECOVERY_SEED)
+        .verifying_key()
+        .to_bytes();
+    let mut transaction = pool.begin().await.unwrap();
+    bootstrap_instance(
+        &mut transaction,
+        &BootstrapRequest {
+            instance_id: &instance_id,
+            admin_id: "adm_first",
+            credential_id: "crd_first",
+            public_identity: FIRST_KEY,
+            trust_anchor_ref: "deployment/operator-ca",
+            binding_id: "rb_first",
+            recovery_public_key: &recovery_public_key,
+            audit_event_id: "aud_bootstrap",
+            now: at(0),
+        },
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    (db, pool, instance_id)
+}
+
+/// An audited request of the instance `security_admin` ([`FIRST_KEY`]).
+fn security_admin(ids: &SequentialIds, now: SystemTime) -> AdminRequest<'_> {
+    AdminRequest {
+        public_identity: FIRST_KEY,
+        ids,
+        now,
+    }
+}
+
+/// A resource server created by the instance `security_admin` on `pool`,
+/// committed: its generated ID.
+async fn resource_server(pool: &PgPool, ids: &SequentialIds) -> String {
+    let mut transaction = pool.begin().await.unwrap();
+    let created = admin::create_resource_server(
+        &mut transaction,
+        &security_admin(ids, at(1)),
+        &ResourceServerCreate {
+            audience: "https://api.a65.example".into(),
+            name: "A65 API".into(),
+            allowed_profiles: vec![Profile::Wif],
+            scopes: vec!["projects:read".into()],
+            constraint_versions: vec![],
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    created.row.id
+}
+
+/// The SQLSTATE and the constraint of a refused statement; `None` if it
+/// applied.
+fn refusal(
+    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+) -> Option<(String, Option<String>)> {
+    let err = result.err()?;
+    let db = err
+        .as_database_error()
+        .unwrap_or_else(|| panic!("not a database error: {err}"));
+    Some((
+        db.code().unwrap_or_default().into_owned(),
+        db.constraint().map(str::to_owned),
+    ))
+}
+
+/// The refusal of the `CHECK` `constraint`: `23514` naming it.
+fn check(constraint: &str) -> Option<(String, Option<String>)> {
+    Some(("23514".into(), Some(constraint.into())))
+}
+
+/// The refusal of a `NOT NULL` column: `23502`.
+fn not_null() -> Option<(String, Option<String>)> {
+    Some(("23502".into(), None))
+}
+
+/// The refusal of an immutability trigger: `SK001`.
+fn immutable() -> Option<(String, Option<String>)> {
+    Some(("SK001".into(), None))
+}
+
+/// The texts no key algorithm column admits: another case, an algorithm
+/// the identities do not accept, a trailing space, the empty text.
+const NOT_AN_IDENTITY_ALGORITHM: [&str; 5] = ["Ed25519", "P256", "p384", "ed25519 ", ""];
+
+/// The stored `key_algorithm` of the credential `id`. Read-only SQL: the
+/// registry's `AdminCredential` does not carry the column.
+async fn credential_algorithm(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT key_algorithm FROM admin_credential WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The stored `credential_key_algorithm` of the operation `id`. Read-only
+/// SQL: the registry returns no operation row with it.
+async fn challenge_algorithm(pool: &PgPool, id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT credential_key_algorithm FROM administrative_operation WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// `admin_credential.key_algorithm` and
+/// `resource_server_checker.key_algorithm` admit exactly `ed25519` and
+/// `p256`, byte for byte, and have no default: an insert by the database
+/// owner of another case, `p384`, a trailing space or the empty text is
+/// refused by the column's named `CHECK` (`23514`), and one of `NULL` or
+/// one that leaves the column out by its `NOT NULL` (`23502`); nothing is
+/// written. The same inserts of `ed25519` and of `p256` apply.
+#[tokio::test]
+async fn a65_neg_a_key_algorithm_column_admits_only_ed25519_or_p256_and_has_no_default() {
+    let (db, pool, _) = recoverable().await;
+    let server = resource_server(&pool, &SequentialIds::with_seed(651)).await;
+    let credential = |algorithm: &str| {
+        format!(
+            "INSERT INTO admin_credential \
+             (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ('crd_raw_{n}', 'adm_first', 'spki-sha256:raw-{n}', {algorithm}, \
+             'deployment/operator-ca', 'enabled')",
+            n = algorithm.len()
+        )
+    };
+    let checker = |algorithm: &str| {
+        format!(
+            "INSERT INTO resource_server_checker \
+             (id, resource_server_id, public_mtls_identity, key_algorithm, status) \
+             VALUES ('chk_raw_{n}', '{server}', 'spki-sha256:raw-{n}', {algorithm}, 'enabled')",
+            n = algorithm.len()
+        )
+    };
+    let tables = [
+        (
+            &credential as &dyn Fn(&str) -> String,
+            "admin_credential_key_algorithm_check",
+        ),
+        (&checker, "resource_server_checker_key_algorithm_check"),
+    ];
+    let before = ledger(&pool).await;
+    for (insert, constraint) in tables {
+        for text in NOT_AN_IDENTITY_ALGORITHM {
+            let sql = insert(&format!("'{text}'"));
+            let refused = refusal(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await);
+            assert_eq!(refused, check(constraint), "{constraint}: {text:?}");
+        }
+        let sql = insert("NULL");
+        let refused = refusal(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await);
+        assert_eq!(refused, not_null(), "{constraint}: NULL");
+    }
+    // No default: an insert that leaves the column out.
+    for sql in [
+        "INSERT INTO admin_credential (id, admin_id, public_identity, trust_anchor_ref, status) \
+         VALUES ('crd_raw', 'adm_first', 'spki-sha256:raw', 'deployment/operator-ca', 'enabled')"
+            .to_owned(),
+        format!(
+            "INSERT INTO resource_server_checker \
+             (id, resource_server_id, public_mtls_identity, status) \
+             VALUES ('chk_raw', '{server}', 'spki-sha256:raw', 'enabled')"
+        ),
+    ] {
+        let refused = refusal(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&pool)
+                .await,
+        );
+        assert_eq!(refused, not_null(), "{sql}");
+    }
+    assert_unchanged("a refused key algorithm", &before, &ledger(&pool).await);
+    // The controls: both canonical names apply.
+    for (insert, constraint) in tables {
+        for text in ["'ed25519'", "'p256'"] {
+            let sql = insert(text);
+            let applied = refusal(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await);
+            assert_eq!(applied, None, "{constraint}: {text}");
+        }
+    }
+    db.drop([pool]).await;
+}
+
+/// `administrative_operation.credential_key_algorithm` admits `NULL`,
+/// `ed25519` or `p256`, and a value only on an `operator_restoration`: on a
+/// restoration row another case, `p384`, a trailing space or the empty
+/// text is refused by `administrative_operation_credential_key_algorithm_check`,
+/// and on a row of another kind any value, a canonical one included, by
+/// `administrative_operation_credential_key_algorithm_kind_check` (each
+/// `23514`); nothing is written. The controls apply: a restoration row
+/// with each canonical name or `NULL`, another kind with `NULL`.
+#[tokio::test]
+async fn a65_neg_a_challenge_algorithm_is_canonical_and_only_on_a_restoration() {
+    let (db, pool, _) = recoverable().await;
+    let operation = |id: &str, kind: &str, algorithm: &str| {
+        format!(
+            "INSERT INTO administrative_operation (id, actor_id, kind, request_digest, \
+             expected_revision, immutable_plan, outcome, audit_id, credential_key_algorithm) \
+             VALUES ('{id}', 'deployment_operator', '{kind}', sha256('{id}'), 1, '{{}}', \
+             'issued', 'aud_bootstrap', {algorithm})"
+        )
+    };
+    let execute =
+        async |sql: String| refusal(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await);
+    let before = ledger(&pool).await;
+    for text in NOT_AN_IDENTITY_ALGORITHM {
+        let sql = operation("op_raw", OPERATOR_RESTORATION, &format!("'{text}'"));
+        assert_eq!(
+            execute(sql).await,
+            check("administrative_operation_credential_key_algorithm_check"),
+            "{text:?}"
+        );
+    }
+    for kind in ["tenant.create", "route_bundle_approval"] {
+        for text in ["'ed25519'", "'p256'"] {
+            assert_eq!(
+                execute(operation("op_raw", kind, text)).await,
+                check("administrative_operation_credential_key_algorithm_kind_check"),
+                "{kind}: {text}"
+            );
+        }
+    }
+    assert_unchanged(
+        "a refused challenge algorithm",
+        &before,
+        &ledger(&pool).await,
+    );
+    for (id, kind, algorithm) in [
+        ("op_ed25519", OPERATOR_RESTORATION, "'ed25519'"),
+        ("op_p256", OPERATOR_RESTORATION, "'p256'"),
+        ("op_null", OPERATOR_RESTORATION, "NULL"),
+        ("op_other", "tenant.create", "NULL"),
+    ] {
+        assert_eq!(execute(operation(id, kind, algorithm)).await, None, "{id}");
+    }
+    db.drop([pool]).await;
+}
+
+/// An operator credential records the algorithm of its key: one enrolled
+/// from an identity string (bootstrap's and the test-support writer's,
+/// which have no key) records `ed25519`; one enrolled from a DER key
+/// records the algorithm derived from that key, `ed25519` or `p256`. A
+/// rotation to a P-256 key, the new credential enrolled and the old one
+/// revoked, records `p256` on the new credential and leaves the revoked
+/// one's `ed25519` as it was.
+#[tokio::test]
+async fn a65_pos_an_operator_credential_records_the_algorithm_of_its_key() {
+    let (db, pool, _) = recoverable().await;
+    registry::test_support::create_admin_identity(
+        &pool,
+        &NewAdminIdentity {
+            id: "adm_ops".into(),
+            status: Status::Enabled,
+            created_at: at(1),
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_admin_credential(
+        &pool,
+        &NewAdminCredential {
+            id: "crd_string".into(),
+            admin_id: "adm_ops".into(),
+            public_identity: TRUST_KEY.into(),
+            trust_anchor_ref: "deployment/operator-ca".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let from_key = async |id: &str, der: Vec<u8>| {
+        registry::test_support::create_admin_credential_from_key(
+            &pool,
+            &NewAdminCredentialKey {
+                id: id.into(),
+                admin_id: "adm_ops".into(),
+                public_key_der: der,
+                trust_anchor_ref: "deployment/operator-ca".into(),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    };
+    from_key("crd_ed25519", ed25519_spki(0x61)).await;
+    // The rotation: the P-256 key enrolled, then the Ed25519 one revoked.
+    from_key("crd_p256", p256_spki()).await;
+    registry::test_support::revoke_admin_credential(&pool, "crd_ed25519", at(2))
+        .await
+        .unwrap();
+    for (id, expected) in [
+        ("crd_first", "ed25519"),
+        ("crd_string", "ed25519"),
+        ("crd_ed25519", "ed25519"),
+        ("crd_p256", "p256"),
+    ] {
+        assert_eq!(credential_algorithm(&pool, id).await, expected, "{id}");
+    }
+    db.drop([pool]).await;
+}
+
+/// A checker created through the audited writer, as the runtime role (the
+/// server's), records the algorithm of its key beside the identity
+/// derived from it; a key rotation to a P-256 key rewrites both, in the
+/// row returned and in the row read back; a status-only update keeps the
+/// rotated algorithm.
+#[tokio::test]
+async fn a65_pos_a_checker_records_its_key_algorithm_and_a_rotation_rewrites_it() {
+    let (mut db, pool, _) = recoverable().await;
+    let ids = SequentialIds::with_seed(654);
+    let server = resource_server(&pool, &ids).await;
+    let (_, runtime) = db.runtime_pool(1).await;
+    let mut transaction = runtime.begin().await.unwrap();
+    let created = admin::create_resource_server_checker(
+        &mut transaction,
+        &security_admin(&ids, at(2)),
+        &CheckerCreate {
+            resource_server_id: server,
+            public_key_der: ed25519_spki(0x62),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(created.row.key_algorithm, KeyAlgorithm::Ed25519);
+    let id = created.row.id.clone();
+    let mut revision = created.row.revision;
+    let mut identity = created.row.public_mtls_identity.clone();
+    for (key, status, expected) in [
+        (Some(p256_spki()), Status::Enabled, KeyAlgorithm::P256),
+        (None, Status::Disabled, KeyAlgorithm::P256),
+    ] {
+        let rotates = key.is_some();
+        let mut transaction = runtime.begin().await.unwrap();
+        let updated = admin::update_resource_server_checker(
+            &mut transaction,
+            &security_admin(&ids, at(3)),
+            &id,
+            revision,
+            &CheckerChanges {
+                public_key_der: key,
+                status,
+            },
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(updated.row.key_algorithm, expected, "{status:?}");
+        assert_eq!(
+            updated.row.public_mtls_identity != identity,
+            rotates,
+            "{status:?}"
+        );
+        let stored = registry::get_resource_server_checker(&pool, &id)
+            .await
+            .unwrap();
+        assert_eq!(stored, updated.row);
+        revision = updated.row.revision;
+        identity = updated.row.public_mtls_identity;
+    }
+    let stored: String =
+        sqlx::query_scalar("SELECT key_algorithm FROM resource_server_checker WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, "p256");
+    db.drop([pool, runtime]).await;
+}
+
+/// The plan of a restoration of `instance_id` at epoch 1, without its
+/// `public_identity` (the issue derives it from the DER key): the
+/// replacement `adm_new`, `crd_new`, `rb_new` and the new recovery key.
+fn restoration_plan(instance_id: &str) -> JsonObject {
+    let new_key = SigningKey::from_bytes(&NEW_RECOVERY_SEED)
+        .verifying_key()
+        .to_bytes();
+    let hex: String = new_key.iter().map(|b| format!("{b:02x}")).collect();
+    object(json!({
+        "instance_id": instance_id,
+        "recovery_key_epoch": 1,
+        "admin_id": "adm_new",
+        "credential_id": "crd_new",
+        "binding_id": "rb_new",
+        "trust_anchor_ref": "deployment/operator-ca",
+        "new_recovery_public_key": hex,
+    }))
+}
+
+/// Issues the challenge `id` for the replacement key `der` in
+/// `transaction`, as the transport's `issue_challenge` does: `M`, signed by
+/// the recovery key of [`RECOVERY_SEED`], as the workstation would.
+async fn issue_signed(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    instance_id: &str,
+    id: &str,
+    der: &[u8],
+) -> Vec<u8> {
+    let plan = restoration_plan(instance_id);
+    let audit = format!("aud_{id}");
+    let challenge = registry::issue_recovery_challenge(
+        transaction,
+        &ChallengeIssue {
+            operation_id: id,
+            kind: OPERATOR_RESTORATION,
+            plan: &plan,
+            credential_public_key_der: der,
+            ttl: DEFAULT_CHALLENGE_TTL,
+            now: at(10),
+            audit_event_id: &audit,
+        },
+    )
+    .await
+    .unwrap();
+    SigningKey::from_bytes(&RECOVERY_SEED)
+        .sign(&challenge.challenge)
+        .to_bytes()
+        .to_vec()
+}
+
+/// The restore's event IDs and its time, inside every challenge's TTL.
+fn restore_request() -> RestoreRequest<'static> {
+    RestoreRequest {
+        audit_event_id: "aud_restore",
+        rotation_audit_event_id: "aud_rotate",
+        now: at(20),
+    }
+}
+
+/// A challenge issued from the replacement's DER key, as the runtime role,
+/// records the key's algorithm on its row, `ed25519` or `p256`; the
+/// preview passes and the restore enrolls the replacement credential with
+/// that algorithm, the bootstrapped credential (revoked by the restore)
+/// keeping its own.
+#[tokio::test]
+async fn a65_pos_a_restore_enrolls_the_algorithm_its_challenge_recorded() {
+    for (der, expected) in [(ed25519_spki(0x63), "ed25519"), (p256_spki(), "p256")] {
+        let (mut db, pool, instance_id) = recoverable().await;
+        let (_, runtime) = db.runtime_pool(1).await;
+        let mut transaction = runtime.begin().await.unwrap();
+        let signature = issue_signed(&mut transaction, &instance_id, "op_1", &der).await;
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            challenge_algorithm(&pool, "op_1").await.as_deref(),
+            Some(expected)
+        );
+        let response = SignedRecoveryResponse {
+            operation_id: "op_1",
+            signature: &signature,
+        };
+        let mut transaction = runtime.begin().await.unwrap();
+        registry::preview_recovery_response(&mut transaction, &response, at(20))
+            .await
+            .unwrap();
+        let restored = registry::restore_operator(&mut transaction, &response, &restore_request())
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(restored.credential_id, "crd_new");
+        assert_eq!(restored.revoked_credential_ids, ["crd_first"]);
+        assert_eq!(credential_algorithm(&pool, "crd_new").await, expected);
+        assert_eq!(credential_algorithm(&pool, "crd_first").await, "ed25519");
+        db.drop([pool, runtime]).await;
+    }
+}
+
+/// Writes the restoration challenge `id` for the replacement key `der`
+/// by other means, with no `credential_key_algorithm`: the row a real
+/// issue writes (issued in a transaction that is then rolled back, so its
+/// digest, hash and `M` are the library's), inserted by the database owner
+/// with the columns an insert written before slice 1b lists, so the column
+/// is `NULL`, and its audit reference the bootstrap's event. Returns the
+/// recovery key's signature over its `M`. No test-support setter writes
+/// such a row.
+async fn insert_null_challenge(pool: &PgPool, instance_id: &str, id: &str, der: &[u8]) -> Vec<u8> {
+    let mut transaction = pool.begin().await.unwrap();
+    let signature = issue_signed(&mut transaction, instance_id, id, der).await;
+    let row: (Vec<u8>, i64, String, Vec<u8>, i64) = sqlx::query_as(
+        "SELECT request_digest, expected_revision, immutable_plan::text, challenge_hash, \
+         (extract(epoch FROM expires_at) * 1000000)::bigint \
+         FROM administrative_operation WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.rollback().await.unwrap();
+    let (digest, revision, plan, hash, expires_us) = row;
+    sqlx::query(
+        "INSERT INTO administrative_operation (id, actor_id, kind, request_digest, \
+         expected_revision, immutable_plan, challenge_hash, expires_at, outcome, audit_id) \
+         VALUES ($1, 'deployment_operator', $2, $3, $4, $5::jsonb, $6, \
+         timestamptz 'epoch' + $7 * interval '1 microsecond', 'issued', 'aud_bootstrap')",
+    )
+    .bind(id)
+    .bind(OPERATOR_RESTORATION)
+    .bind(digest)
+    .bind(revision)
+    .bind(plan)
+    .bind(hash)
+    .bind(expires_us)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(challenge_algorithm(pool, id).await, None);
+    signature
+}
+
+/// `result` is the restore's or the preview's
+/// `NotRestorable(KeyAlgorithm)`.
+#[track_caller]
+fn not_restorable_key_algorithm<T: std::fmt::Debug>(result: Result<T, RestoreError>, what: &str) {
+    match result {
+        Err(RestoreError::NotRestorable(NotRestorableReason::KeyAlgorithm)) => {}
+        other => panic!("{what}: expected NotRestorable(KeyAlgorithm), got {other:?}"),
+    }
+}
+
+/// A challenge whose row records no replacement key algorithm (`NULL`,
+/// written by other means; its signature, binding and encoding are good)
+/// is refused by the preview and by the restore as
+/// `NotRestorable(KeyAlgorithm)`, and over the deployment-local transport
+/// as `{"error":"not_restorable"}`: the restore's savepoint, its consume
+/// included, rolls back, the caller's transaction stays usable and
+/// commits nothing of it, the challenge stays unconsumed and nothing is
+/// written anywhere. A challenge then issued from the same P-256 key
+/// restores, as the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a65_neg_a_challenge_without_a_key_algorithm_is_not_restorable_and_writes_nothing() {
+    let (mut db, pool, instance_id) = recoverable().await;
+    let signature = insert_null_challenge(&pool, &instance_id, "op_null", &p256_spki()).await;
+    let response = SignedRecoveryResponse {
+        operation_id: "op_null",
+        signature: &signature,
+    };
+    let (_, runtime) = db.runtime_pool(2).await;
+    let before = ledger(&pool).await;
+    let mut transaction = runtime.begin().await.unwrap();
+    not_restorable_key_algorithm(
+        registry::preview_recovery_response(&mut transaction, &response, at(20)).await,
+        "preview",
+    );
+    not_restorable_key_algorithm(
+        registry::restore_operator(&mut transaction, &response, &restore_request()).await,
+        "restore",
+    );
+    // The savepoint rolled back: the caller's transaction is usable and
+    // holds no consume.
+    let consumed: bool = sqlx::query_scalar(
+        "SELECT consumed_at IS NOT NULL FROM administrative_operation WHERE id = 'op_null'",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap();
+    assert!(!consumed);
+    transaction.commit().await.unwrap();
+    assert_unchanged(
+        "a restore without an algorithm",
+        &before,
+        &ledger(&pool).await,
+    );
+    #[cfg(unix)]
+    {
+        let hex: String = signature.iter().map(|b| format!("{b:02x}")).collect();
+        let server = wire::Server::start(&runtime, at(20)).await;
+        for op in ["preview", "restore"] {
+            let line = format!(
+                "{{\"op\":\"{op}\",\"operation_id\":\"op_null\",\"signature\":\"{hex}\"}}\n"
+            );
+            assert_eq!(
+                server.exchange(line.into_bytes()).await,
+                b"{\"error\":\"not_restorable\"}\n",
+                "{op}"
+            );
+        }
+        server.stop().await;
+        assert_unchanged(
+            "a wire restore without an algorithm",
+            &before,
+            &ledger(&pool).await,
+        );
+    }
+    // The control: the same replacement, issued for real, restores.
+    let mut transaction = runtime.begin().await.unwrap();
+    let good = issue_signed(&mut transaction, &instance_id, "op_real", &p256_spki()).await;
+    transaction.commit().await.unwrap();
+    let mut transaction = runtime.begin().await.unwrap();
+    registry::restore_operator(
+        &mut transaction,
+        &SignedRecoveryResponse {
+            operation_id: "op_real",
+            signature: &good,
+        },
+        &restore_request(),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(credential_algorithm(&pool, "crd_new").await, "p256");
+    db.drop([pool, runtime]).await;
+}
+
+/// A recorded operator key algorithm is written by an insert and never
+/// changed: the runtime role holds `INSERT` but not `UPDATE` on
+/// `admin_credential.key_algorithm` and
+/// `administrative_operation.credential_key_algorithm`, and its updates of
+/// either, to another value, the same one or `NULL`, are refused with
+/// `42501`; the database owner's are refused by the tables' immutability
+/// triggers (`SK001`), a `NULL` challenge set to a value included (such a
+/// row cannot be repaired, only replaced by a new issue). Nothing is
+/// written.
+#[tokio::test]
+async fn a65_neg_a_recorded_operator_key_algorithm_is_never_updated() {
+    let (mut db, pool, instance_id) = recoverable().await;
+    let mut transaction = pool.begin().await.unwrap();
+    issue_signed(&mut transaction, &instance_id, "op_1", &p256_spki()).await;
+    transaction.commit().await.unwrap();
+    insert_null_challenge(&pool, &instance_id, "op_null", &p256_spki()).await;
+    let (_, runtime) = db.runtime_pool(1).await;
+    let privileges: Vec<(String, String, bool, bool)> = sqlx::query_as(
+        "SELECT t, c, has_column_privilege(t, c, 'INSERT'), has_column_privilege(t, c, 'UPDATE') \
+         FROM (VALUES ('admin_credential', 'key_algorithm'), \
+         ('administrative_operation', 'credential_key_algorithm')) AS v(t, c)",
+    )
+    .fetch_all(&runtime)
+    .await
+    .unwrap();
+    assert_eq!(
+        privileges,
+        [
+            (
+                "admin_credential".into(),
+                "key_algorithm".into(),
+                true,
+                false
+            ),
+            (
+                "administrative_operation".into(),
+                "credential_key_algorithm".into(),
+                true,
+                false
+            ),
+        ]
+    );
+    let updates = [
+        "UPDATE admin_credential SET key_algorithm = 'p256' WHERE id = 'crd_first'",
+        "UPDATE admin_credential SET key_algorithm = key_algorithm WHERE id = 'crd_first'",
+        "UPDATE admin_credential SET key_algorithm = NULL WHERE id = 'crd_first'",
+        "UPDATE administrative_operation SET credential_key_algorithm = 'ed25519', \
+         revision = revision + 1 WHERE id = 'op_1'",
+        "UPDATE administrative_operation SET credential_key_algorithm = credential_key_algorithm, \
+         revision = revision + 1 WHERE id = 'op_1'",
+        "UPDATE administrative_operation SET credential_key_algorithm = NULL, \
+         revision = revision + 1 WHERE id = 'op_1'",
+        "UPDATE administrative_operation SET credential_key_algorithm = 'p256', \
+         revision = revision + 1 WHERE id = 'op_null'",
+    ];
+    let before = ledger(&pool).await;
+    for sql in updates {
+        let err = sqlx::query(sql).execute(&runtime).await.unwrap_err();
+        assert!(is_insufficient_privilege(&err), "runtime {sql}: {err}");
+    }
+    // The owner: every change of value is the trigger's, which runs before
+    // the column's `NOT NULL` (an update to the same value is no change).
+    for sql in [updates[0], updates[2], updates[3], updates[5], updates[6]] {
+        let refused = refusal(sqlx::query(sql).execute(&pool).await);
+        assert_eq!(refused, immutable(), "owner {sql}");
+    }
+    assert_unchanged(
+        "an update of a recorded algorithm",
+        &before,
+        &ledger(&pool).await,
+    );
+    assert_eq!(credential_algorithm(&pool, "crd_first").await, "ed25519");
+    assert_eq!(
+        challenge_algorithm(&pool, "op_1").await.as_deref(),
+        Some("p256")
+    );
+    db.drop([pool, runtime]).await;
+}
+
+/// A checker's key algorithm is rotatable with its identity: the runtime
+/// role holds `UPDATE` on `resource_server_checker.key_algorithm` next to
+/// `public_mtls_identity` (not on `id` or `resource_server_id`), and its
+/// update of both commits; no immutability trigger names the column, so
+/// the database owner's update of it applies too.
+#[tokio::test]
+async fn a65_pos_the_runtime_role_may_update_a_checkers_key_algorithm_with_its_identity() {
+    let (mut db, pool, _) = recoverable().await;
+    let ids = SequentialIds::with_seed(658);
+    let server = resource_server(&pool, &ids).await;
+    let mut transaction = pool.begin().await.unwrap();
+    let created = admin::create_resource_server_checker(
+        &mut transaction,
+        &security_admin(&ids, at(2)),
+        &CheckerCreate {
+            resource_server_id: server,
+            public_key_der: ed25519_spki(0x64),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let (_, runtime) = db.runtime_pool(1).await;
+    let privileges: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c, has_column_privilege('resource_server_checker', c, 'UPDATE') \
+         FROM unnest(ARRAY['id', 'resource_server_id', 'public_mtls_identity', \
+         'key_algorithm']) AS c",
+    )
+    .fetch_all(&runtime)
+    .await
+    .unwrap();
+    assert_eq!(
+        privileges,
+        [
+            ("id".into(), false),
+            ("resource_server_id".into(), false),
+            ("public_mtls_identity".into(), true),
+            ("key_algorithm".into(), true),
+        ]
+    );
+    for (role, identity, algorithm) in [
+        (&runtime, "spki-sha256:a65-rotated", "p256"),
+        (&pool, "spki-sha256:a65-rotated-again", "ed25519"),
+    ] {
+        sqlx::query(
+            "UPDATE resource_server_checker SET public_mtls_identity = $2, key_algorithm = $3, \
+             revision = revision + 1 WHERE id = $1",
+        )
+        .bind(&created.row.id)
+        .bind(identity)
+        .bind(algorithm)
+        .execute(role)
+        .await
+        .unwrap();
+        let stored = registry::get_resource_server_checker(&pool, &created.row.id)
+            .await
+            .unwrap();
+        assert_eq!(stored.public_mtls_identity, identity);
+        assert_eq!(stored.key_algorithm.as_str(), algorithm);
+    }
+    db.drop([pool, runtime]).await;
+}
+
+/// The deployment-local transport served on a socket of its own, for the
+/// wire half of
+/// `a65_neg_a_challenge_without_a_key_algorithm_is_not_restorable_and_writes_nothing`
+/// (a copy of `harness::local_transport_wire`'s server, which is private
+/// to that module).
+#[cfg(unix)]
+mod wire {
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::{fs::PermissionsExt as _, net::UnixStream},
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+        time::{Duration, SystemTime},
+    };
+
+    use skyoauth_service::{
+        ids::test_support::SequentialIds, local_transport::LocalTransport, operation::Clock,
+        persistence::PgPool,
+    };
+    use tokio::{sync::oneshot, task::JoinHandle};
+
+    /// A clock that stays at one time.
+    struct FixedClock(SystemTime);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> SystemTime {
+            self.0
+        }
+    }
+
+    pub(super) struct Server {
+        dir: PathBuf,
+        path: PathBuf,
+        shutdown: oneshot::Sender<()>,
+        task: JoinHandle<()>,
+    }
+
+    impl Server {
+        /// Serves a transport on `pool` with a clock fixed at `now`.
+        pub(super) async fn start(pool: &PgPool, now: SystemTime) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "skyoauth-a65-wire-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let transport = LocalTransport::new(
+                pool.clone(),
+                Arc::new(FixedClock(now)),
+                Arc::new(SequentialIds::with_seed(65)),
+                None,
+            );
+            let listener = transport.bind(&dir.join("local.sock")).await.unwrap();
+            let path = listener.path().to_path_buf();
+            let (shutdown, stopped) = oneshot::channel::<()>();
+            let task = tokio::spawn(listener.serve(async move {
+                let _ = stopped.await;
+            }));
+            Self {
+                dir,
+                path,
+                shutdown,
+                task,
+            }
+        }
+
+        /// Writes `bytes`, ends the stream, and returns the reply.
+        pub(super) async fn exchange(&self, bytes: Vec<u8>) -> Vec<u8> {
+            let path = self.path.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut stream = UnixStream::connect(path).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                stream.write_all(&bytes).unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).unwrap();
+                received
+            })
+            .await
+            .unwrap()
+        }
+
+        pub(super) async fn stop(self) {
+            let _ = self.shutdown.send(());
+            tokio::time::timeout(Duration::from_secs(30), self.task)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 }

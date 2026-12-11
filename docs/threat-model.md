@@ -927,8 +927,29 @@ holder.
   member would make the second case fail (it does not stop a row inserted by
   raw SQL); it is recorded as an option, not built (user ruling, 2026-11-24;
   `docs/proposals/recovery-verified-response.md` section 6 and ruling 2).
+- Classical recovery signature: the recovery key is Ed25519 (ADR-013 item
+  7), so an attacker who can forge Ed25519 signatures, for example with a
+  cryptographically relevant quantum computer, and who has local channel
+  access can restore operator authority without the recovery key. Accepted
+  for alpha releases only. **Release gate** (the user, 2026-12-11, relayed
+  by the lead; T13.11): the recovery key moves to ML-DSA, to a hybrid of
+  Ed25519 and ML-DSA, or to SLH-DSA before the first release; ML-KEM does
+  not apply (a key encapsulation mechanism, not a signature; the lead's
+  correction, which the user agreed). **Migration
+  path** (lead proposal, accepted with the 2026-12-11 release-gate ruling;
+  not separately ruled): the per-use rotation
+  above (OQ-TM-8). A break-glass transaction signed by the enrolled key
+  enrolls a replacement recovery public key of the new scheme and retires
+  the used key; no online path does (OQ-TM-15). In M1a that transaction is
+  an operator restoration, so the move also revokes every operator
+  credential and enrolls a replacement `security_admin` (T13.5). The
+  enrolled key is trusted until that transaction commits, so the move must
+  happen before Ed25519 forgery is practical. The scheme, its encoding and
+  the versioned format are open:
+  [recovery-key signature format](proposals/recovery-key-signature-format.md).
 
-**Gaps.** None open. OQ-TM-8, OQ-TM-9 and OQ-TM-15 are decided.
+**Gaps.** OQ-TM-8, OQ-TM-9 and OQ-TM-15 are decided. Open: the recovery
+key's signature scheme and format for the T13.11 release gate (above).
 
 ### TM-16 — Runtime and database compromise
 
