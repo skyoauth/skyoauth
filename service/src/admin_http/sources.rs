@@ -28,7 +28,6 @@
 //! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes but for a
 //! single larger source; its `next` is set exactly when a source follows.
 
-use std::io;
 use std::str::FromStr;
 
 use axum::{
@@ -45,13 +44,14 @@ use sqlx::{Postgres, Transaction};
 use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
 use super::operations::{ListQuery, OperationBody, end_read, list_query, store};
+use super::page_body::{trim, unwritable};
 use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
 use crate::persistence::registry::{
-    AssertionProfile, JsonObject, NewTrustSource, RegistryError, ReplayMode, TrustSource,
-    TrustSourceChanges, TrustSourceKind, TrustSourcePage, get_trust_source, list_trust_source_page,
+    AssertionProfile, JsonObject, NewTrustSource, ReplayMode, TrustSource, TrustSourceChanges,
+    TrustSourceKind, TrustSourcePage, get_trust_source, list_trust_source_page,
 };
 use crate::trust::{
     SourceWriteError, submit_create_source_with_flagged_event, submit_disable_source,
@@ -406,65 +406,18 @@ pub(super) const SOURCES_PAGE_BUDGET: usize = 1_048_576;
 /// and its `next`: `{"sources":[` (12), `],"next":` (9) and `}` (1).
 const PAGE_ENVELOPE: usize = 22;
 
-/// A writer that only counts the bytes written to it.
-struct Counted(usize);
-
-impl io::Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The length in bytes of `value` as compact JSON, as [`Json`] writes it
-/// within the page.
-fn json_len(value: &impl Serialize) -> Result<usize, serde_json::Error> {
-    let mut counted = Counted(0);
-    serde_json::to_writer(&mut counted, value)?;
-    Ok(counted.0)
-}
-
 /// The page of `sources`, the fetched sources by ID, where `more` says
 /// whether a source follows the last of them: the leading sources whose
 /// page body, `{"sources":[<e1>,...],"next":<n>}` with each element and
-/// `<n>` measured as written ([`json_len`]), is at most `budget` bytes, but
-/// always the first. `next` is the last listed ID exactly when a source
-/// follows it, one fetched and left out here or one not fetched, else
-/// `null`; the trailing sources are left out one by one, since each one
-/// left out changes `next` as well as the sum.
+/// `<n>` measured as written, is at most `budget` bytes, but always the
+/// first, and `next` the last listed ID exactly when a source follows it
+/// ([`trim`]).
 fn trimmed(
-    mut sources: Vec<SourceObject>,
+    sources: Vec<SourceObject>,
     more: bool,
     budget: usize,
 ) -> Result<SourcesPage, serde_json::Error> {
-    let sizes = sources
-        .iter()
-        .map(json_len)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut taken = sources.len();
-    let mut elements: usize = sizes.iter().sum();
-    while taken > 1 {
-        let next = if more || taken < sources.len() {
-            json_len(&sources[taken - 1].id())?
-        } else {
-            "null".len()
-        };
-        let body = PAGE_ENVELOPE + elements + (taken - 1) + next;
-        if body <= budget {
-            break;
-        }
-        taken -= 1;
-        elements -= sizes[taken];
-    }
-    let more = more || taken < sources.len();
-    sources.truncate(taken);
-    let next = more
-        .then(|| sources.last().map(|last| last.id().to_owned()))
-        .flatten();
+    let (sources, next) = trim(sources, more, (budget, PAGE_ENVELOPE), SourceObject::id)?;
     Ok(SourcesPage { sources, next })
 }
 
@@ -493,10 +446,7 @@ pub(super) async fn list(
             .map_err(store)?;
     end_read(transaction).await?;
     let sources = sources.into_iter().map(SourceObject::from).collect();
-    // A source object always serializes (string keys, JSON values); were
-    // one not to, the answer is the 500 of any encode failure.
-    let page = trimmed(sources, more, SOURCES_PAGE_BUDGET)
-        .map_err(|err| store(RegistryError::Other(sqlx::Error::Encode(Box::new(err)))))?;
+    let page = trimmed(sources, more, SOURCES_PAGE_BUDGET).map_err(unwritable)?;
     Ok(Json(page))
 }
 
