@@ -148,6 +148,15 @@ CREATE TABLE resource_server_checker (
     public_mtls_identity  text COLLATE "C" NOT NULL UNIQUE CHECK (public_mtls_identity <> '')
         CONSTRAINT resource_server_checker_public_mtls_identity_octet_length_check
         CHECK (octet_length(public_mtls_identity) <= 2048),
+    -- The algorithm of the key public_mtls_identity names, which the hash
+    -- cannot give back: the service derives both from the key's DER and
+    -- rewrites both at a key rotation (docs/proposals/
+    -- signature-algorithm-policy.md, section 4, slice 1). Exactly the
+    -- canonical names of the two accepted identity algorithms (identity-
+    -- registry section 7.3), byte for byte.
+    key_algorithm         text COLLATE "C" NOT NULL
+        CONSTRAINT resource_server_checker_key_algorithm_check
+        CHECK (key_algorithm IN ('ed25519', 'p256')),
     status                text COLLATE "C" NOT NULL CHECK (status IN ('enabled', 'disabled')),
     revision              bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1),
     -- Target of the composite reference from resource_server_checker_tenant.

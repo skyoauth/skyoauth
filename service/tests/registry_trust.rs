@@ -32,13 +32,13 @@ use skyoauth_service::{
     persistence::{
         self, PgPool,
         registry::{
-            self, ActivationState, AssertionProfile, BindingProfile, GrantMode, InvariantKind,
-            JsonObject, NewAudienceTenantAssignment, NewPrincipal, NewPrincipalBinding,
-            NewResourceServer, NewServiceGrant, NewServiceIdentity, NewTenant, NewTrustKeyset,
-            NewTrustKeysetVersion, NewTrustSource, Page, PolicyKeyCounts, PredicateProblem,
-            PrincipalBindingChanges, PrincipalKind, Profile, RegistryError, ReplayMode,
-            ServiceGrant, ServiceGrantChanges, ServiceIdentityChanges, Status, TrustKeysetChanges,
-            TrustSource, TrustSourceChanges, TrustSourceKind,
+            self, ActivationState, AssertionProfile, BindingProfile, GrantMode, IdentityKeyCounts,
+            InvariantKind, JsonObject, NewAudienceTenantAssignment, NewPrincipal,
+            NewPrincipalBinding, NewResourceServer, NewServiceGrant, NewServiceIdentity, NewTenant,
+            NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Page, PolicyKeyCounts,
+            PredicateProblem, PrincipalBindingChanges, PrincipalKind, Profile, RegistryError,
+            ReplayMode, ServiceGrant, ServiceGrantChanges, ServiceIdentityChanges, Status,
+            TrustKeysetChanges, TrustSource, TrustSourceChanges, TrustSourceKind,
         },
     },
 };
@@ -3644,6 +3644,65 @@ async fn enabled_keyset_versions_are_counted_per_policy_key() {
             counts.versions_on(PolicyKey::P384)
         ),
         (0, 0)
+    );
+    db.drop([pool, runtime]).await;
+}
+
+/// The start's count of enabled operator credentials and enabled checkers
+/// per policy key, as the runtime role, by the `key_algorithm` each row
+/// stores (signature-algorithm-policy, slice 1b): disabled and revoked
+/// rows left out, the two tables counted apart.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn enabled_identities_are_counted_per_policy_key() {
+    let (mut db, pool) = seeded().await;
+    let runtime = db.runtime_pool().await;
+    let empty = registry::count_identities_by_policy_key(&runtime, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(empty, IdentityKeyCounts::default());
+    sqlx::raw_sql(
+        r#"INSERT INTO admin_identity (id, status) VALUES ('adm_count', 'enabled');
+        INSERT INTO admin_credential
+            (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status, revoked_at)
+        VALUES
+            ('crd_ed_1', 'adm_count', 'spki-sha256:c1', 'ed25519', 'ops-ca', 'enabled', NULL),
+            ('crd_p256_1', 'adm_count', 'spki-sha256:c2', 'p256', 'ops-ca', 'enabled', NULL),
+            ('crd_p256_2', 'adm_count', 'spki-sha256:c3', 'p256', 'ops-ca', 'enabled', NULL),
+            ('crd_p256_off', 'adm_count', 'spki-sha256:c4', 'p256', 'ops-ca', 'disabled', NULL),
+            ('crd_ed_revoked', 'adm_count', 'spki-sha256:c5', 'ed25519', 'ops-ca', 'disabled',
+             '2026-01-01T00:00:00Z');
+        INSERT INTO resource_server
+            (id, audience, name, allowed_profiles, scopes, constraint_versions, status)
+        VALUES ('rs_count', 'api-count', 'Count', '["wif"]', '["read"]', '[]', 'enabled');
+        INSERT INTO resource_server_checker
+            (id, resource_server_id, public_mtls_identity, key_algorithm, status)
+        VALUES
+            ('chk_ed_1', 'rs_count', 'spki-sha256:k1', 'ed25519', 'enabled'),
+            ('chk_ed_2', 'rs_count', 'spki-sha256:k2', 'ed25519', 'enabled'),
+            ('chk_ed_off', 'rs_count', 'spki-sha256:k3', 'ed25519', 'disabled'),
+            ('chk_p256_off', 'rs_count', 'spki-sha256:k4', 'p256', 'disabled');"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let counts = registry::count_identities_by_policy_key(&runtime, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        counts,
+        IdentityKeyCounts {
+            admin_credentials: BTreeMap::from([(PolicyKey::Ed25519, 1), (PolicyKey::P256, 2)]),
+            checkers: BTreeMap::from([(PolicyKey::Ed25519, 2)]),
+        }
+    );
+    assert_eq!(
+        (
+            counts.admin_credentials_on(PolicyKey::P256),
+            counts.checkers_on(PolicyKey::P256),
+            counts.checkers_on(PolicyKey::Rsa2048),
+        ),
+        (2, 0, 0)
     );
     db.drop([pool, runtime]).await;
 }

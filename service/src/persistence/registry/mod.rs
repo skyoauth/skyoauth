@@ -543,7 +543,7 @@ pub(crate) use instance::{create_egress_allowlist_entry, update_egress_allowlist
 pub use model::{
     ActivationState, AdminRole, AssertionProfile, AudienceTenantAssignment,
     AudienceTenantAssignmentChanges, BindingProfile, EgressAllowlistEntry, EgressPurpose,
-    GrantMode, InstanceSecurityPolicy, JsonObject, NewAudienceTenantAssignment,
+    GrantMode, InstanceSecurityPolicy, JsonObject, KeyAlgorithm, NewAudienceTenantAssignment,
     NewEgressAllowlistEntry, NewPrincipal, NewPrincipalBinding, NewResourceAction,
     NewResourceServer, NewResourceServerChecker, NewServiceGrant, NewServiceIdentity, NewTenant,
     NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, Principal, PrincipalBinding,
@@ -604,15 +604,15 @@ pub use tenant::{get_principal, get_tenant, list_principals, list_tenants};
 // Crate-private: `crate::admin` calls them from its audited, authorized
 // writes; tests reach them through `test_support`.
 pub(crate) use tenant::{create_principal, create_tenant, update_principal, update_tenant};
+pub use trust::{
+    IdentityKeyCounts, PolicyKeyCounts, count_identities_by_policy_key,
+    count_keyset_versions_by_policy_key, get_trust_keyset, get_trust_keyset_version,
+    get_trust_source, list_trust_keyset_versions, list_trust_keysets, list_trust_sources,
+};
 pub(crate) use trust::{
     KeysetVersionText, create_trust_keyset_version, create_trust_source,
     read_enabled_keyset_versions, read_keyset_version, update_trust_keyset_version,
     update_trust_source,
-};
-pub use trust::{
-    PolicyKeyCounts, count_keyset_versions_by_policy_key, get_trust_keyset,
-    get_trust_keyset_version, get_trust_source, list_trust_keyset_versions, list_trust_keysets,
-    list_trust_sources,
 };
 
 use sqlx::{FromRow, Row, postgres::PgRow};

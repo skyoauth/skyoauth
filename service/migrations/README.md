@@ -449,6 +449,17 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
   `test-support` feature's `registry::test_support`, store an identity
   string as given. The `0005` bullet "Keys and bounds" below says how the
   operator credentials' identity is derived.
+- **`key_algorithm`** (amended in place on 2026-12-11, slice 1b of
+  `docs/proposals/signature-algorithm-policy.md`): the checker key's
+  algorithm, `ed25519` or `p256`, `text COLLATE "C" NOT NULL` with no
+  default; `resource_server_checker_key_algorithm_check` accepts exactly
+  those two texts, so a non-canonical spelling (`Ed25519`, a trailing
+  space) fails with `23514`. The writers above derive it with the identity
+  (`crate::identity::canonical_public_identity_with_algorithm`), write it
+  at a create and with every rotation, and keep it on a status-only update;
+  the runtime role's column `UPDATE` grant names it for that rotation.
+  Pre-beta, no row enrolled before the column survives (the database is
+  recreated).
 - **ID column bounds.** Every ID column of `0003`, own IDs and reference
   columns alike, is at most 255 bytes. `resource_server.id` and `tenant.id`
   are bounded by lead decision (2026-11-20), `tenant.id` with
@@ -549,6 +560,8 @@ speak of disabling and re-enabling, and of an "active" assignment, read as
     `audience_tenant_assignment_revision_check`;
   - `resource_server_checker`: `resource_server_checker_id_check`,
     `resource_server_checker_public_mtls_identity_check`,
+    `resource_server_checker_key_algorithm_check` (named in the
+    migration, with the name PostgreSQL would generate),
     `resource_server_checker_status_check`,
     `resource_server_checker_revision_check`;
   - `resource_action`: `resource_action_id_check`,
@@ -973,7 +986,18 @@ and raises `SK001` for a row it rejects. Since its amendments in place on
 adds the approval, audit and revocation guards, three functions that read
 `administrative_operation` or `audit_event` and raise `23514`, and an index
 for the approver's read path; see "Approval, audit and revocation guards"
-below. A database created from an earlier `0005` is recreated.
+below. Since its amendment in place on 2026-12-11 (pre-beta exception,
+"Conventions"; `docs/proposals/signature-algorithm-policy.md`, slice 1b),
+`admin_credential` has `key_algorithm` (`NOT NULL`) and
+`administrative_operation` has `credential_key_algorithm` (nullable, its
+last column), with the named checks
+`admin_credential_key_algorithm_check`,
+`administrative_operation_credential_key_algorithm_check` and
+`administrative_operation_credential_key_algorithm_kind_check`, and both
+columns are named in their table's immutability trigger
+(`admin_credential_immutable`, `administrative_operation_immutable`); see
+"Keys and bounds" and "Named checks" below. A database created from an
+earlier `0005` is recreated.
 
 - **Authority.** Operators, their credentials and the recovery state are
   instance authority: instance security_admin enrolls operators and scoped
@@ -1005,7 +1029,16 @@ below. A database created from an earlier `0005` is recreated.
   DER key and call the function themselves (S5); a restoration enrolls the
   identity of its signed plan, which `issue_recovery_challenge` derives
   with the function from the DER key it takes; authentication (S7) calls
-  it at the handshake. The digests
+  it at the handshake. `admin_credential.key_algorithm` (amended in place
+  on 2026-12-11, slice 1b of `docs/proposals/signature-algorithm-policy.md`)
+  is the key's algorithm, `ed25519` or `p256`, `text COLLATE "C" NOT NULL`
+  with no default, derived with the identity
+  (`crate::identity::canonical_public_identity_with_algorithm`) and
+  immutable like the identity. `administrative_operation.credential_key_algorithm`
+  is the replacement key's algorithm that `issue_recovery_challenge`
+  records, outside the plan and the signed message, and the restore copies
+  to the credential it enrolls; it is `NULL` on every other kind, and a
+  restore refuses a challenge without it (`not_restorable`). The digests
   `request_digest`, `challenge_hash` and `replay_key_digest` are `bytea` of
   32 to 64 bytes, and the recovery public key is 1 to 8192 bytes. Every ID,
   key, reference and enumeration is `COLLATE "C"`; only `outcome` keeps the
@@ -1097,13 +1130,14 @@ below. A database created from an earlier `0005` is recreated.
 - **Not NULL.** Every column is `NOT NULL` except the fields the model marks
   optional: `admin_credential.revoked_at`, `admin_role_binding.tenant_id`,
   and `administrative_operation`'s `tenant_id`, `challenge_hash`,
-  `expires_at`, `consumed_at`, `revoked_at`, `revocation_operation_id` and
-  `approves_operation_id`. The `CHECK`s above tie
+  `expires_at`, `consumed_at`, `revoked_at`, `revocation_operation_id`,
+  `approves_operation_id` and `credential_key_algorithm`. The `CHECK`s above tie
   `admin_credential.revoked_at` to `status`, `admin_role_binding.tenant_id`
   to the role, `revoked_at` and `revocation_operation_id` to each other,
   `challenge_hash` to `expires_at`, and `consumed_at` to `expires_at` when
   both are set; `approves_operation_id` is required only for kind
-  `approve`. `administrative_operation.tenant_id` is tied to the `tenant_id`
+  `approve`; `credential_key_algorithm` is allowed only on an
+  `operator_restoration`. `administrative_operation.tenant_id` is tied to the `tenant_id`
   of its audit event by the audit guard (see "Approval, audit and
   revocation guards" below). Only `admin_identity.created_at` (`now()`)
   and `revision` (1) have defaults.
@@ -1118,7 +1152,10 @@ below. A database created from an earlier `0005` is recreated.
   identity's `created_at`, every credential column but `status` and
   `revoked_at`, every role-binding column but `status` and `revision`,
   `recovery_state.instance_id`, and the operation's other fields listed
-  above. `admin_role_binding`, `recovery_state` and
+  above and its `credential_key_algorithm`, which
+  `administrative_operation_immutable` names beside `immutable_plan` and
+  `challenge_hash` (so `admin_credential.key_algorithm`, a credential
+  column, is immutable too). `admin_role_binding`, `recovery_state` and
   `administrative_operation` carry a `revision` checked by
   `skyoauth_check_revision()`. `admin_identity` and `admin_credential` have
   none, because the model gives them none. The consume-after-revoke guard
@@ -1182,6 +1219,12 @@ below. A database created from an earlier `0005` is recreated.
   | `administrative_operation_consumed_before_expiry_check` | `consumed_at` before `expires_at`                                                                |
   | `consumed_assertion_retention_check`                    | `retain_until` after `consumed_at`                                                               |
 
+  Three checks of slice 1b (amended in place on 2026-12-11) are named in
+  the migration: `admin_credential_key_algorithm_check` and
+  `administrative_operation_credential_key_algorithm_check` accept exactly
+  `ed25519` and `p256` (the second, a `NULL` too), and
+  `administrative_operation_credential_key_algorithm_kind_check` allows a
+  value only on an `operator_restoration`; each fails with `23514`.
   The other single-column checks keep the names PostgreSQL generates; the
   catalog test in `service/tests/schema_operator.rs` pins the full set, the
   nullable columns, the keys and the triggers.
@@ -3658,8 +3701,12 @@ of `M`. It appends the event `administrative_operation.create` (actor
 `deployment_operator`, `object_id` the operation's ID, new revision 1),
 first, since `audit_id` references it, and inserts the operation (a taken ID
 is `AlreadyExists` on `administrative_operation_pkey`), `expected_revision`
-the `recovery_state` revision, `expires_at` `now` plus the TTL and outcome
-`issued`, and returns `M` for the recovery key to sign. Later T13.3
+the `recovery_state` revision, `expires_at` `now` plus the TTL, outcome
+`issued` and `credential_key_algorithm` the replacement key's algorithm
+(derived with the identity by `canonical_public_identity_with_algorithm`;
+`ed25519` for the test-support `IssueChallenge`, which has no key), outside
+the plan and so outside `C` and `M`, and returns `M` for the recovery key
+to sign. Later T13.3
 operation inserts will write the same action name; a consumer joins the
 event's `object_id` to the operation and reads its `kind`.
 `restore_operator` takes the signed response (the operation ID and a
@@ -3685,17 +3732,20 @@ consume is no function of its own and writes no event; the `0005` set-once,
 consume-after-revoke and `consumed_before_expiry_check` guards back it. It
 takes the replacement from the consumed plan and checks it as the issue
 does. Any refusal so far rolls the savepoint back, the consume included. It
-refuses a new key equal to the current one (`RecoveryKeyUnchanged`),
-revokes every unrevoked credential in one statement, creates the
-replacement operator, credential and instance `security_admin` binding
-with `create_admin_identity`, `create_admin_credential` and
+refuses a new key equal to the current one (`RecoveryKeyUnchanged`), and
+a challenge whose `credential_key_algorithm` is `NULL` or not `ed25519` or
+`p256` (`NotRestorable(KeyAlgorithm)`), revokes every unrevoked credential
+in one statement, creates the replacement operator, credential (its
+`key_algorithm` the challenge's) and instance `security_admin` binding
+with `create_admin_identity`, `insert_admin_credential` and
 `create_admin_role_binding`, rotates the key to the next epoch, sets the
 outcome `restored`, and appends `admin_identity.restore` (`object_id` the
 new operator, no revisions) and then `recovery_state.rotate_key`
 (`object_id` the `instance_id`, the `recovery_state` revisions before and
 after), both last and both with the actor `recovery_key:<old epoch>`.
 `preview_recovery_response` runs the same checks without locks in a
-savepoint it always rolls back and grants nothing. Its locks follow the
+savepoint it always rolls back (the `KeyAlgorithm` refusal included; it
+does not report the algorithm) and grants nothing. Its locks follow the
 `0005` order (credentials, recovery state, operation) with the audit head
 last. An issue waits for a restoration's `recovery_state` lock and sees the
 new epoch; a restoration waits for an issue's share lock. The operator

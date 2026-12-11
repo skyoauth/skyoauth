@@ -119,9 +119,11 @@
 //! 3. inserts the operation: no tenant, `actor_id` `deployment_operator`,
 //!    the kind, the computed digest, the plan and the computed challenge
 //!    hash, `expected_revision`, `expires_at = now + ttl`, `audit_id` the
-//!    event, outcome `issued`, revision 1, unconsumed and unrevoked. A taken
-//!    operation ID is the insert's `23505`, [`RegistryError::AlreadyExists`]
-//!    naming `administrative_operation_pkey`.
+//!    event, outcome `issued`, revision 1, unconsumed and unrevoked, and
+//!    `credential_key_algorithm` the replacement key's algorithm (see "The
+//!    replacement key's algorithm"). A taken operation ID is the insert's
+//!    `23505`, [`RegistryError::AlreadyExists`] naming
+//!    `administrative_operation_pkey`.
 //!
 //! The action name `administrative_operation.create` (inferred) is the
 //! `create` verb of any operation insert: the T13.3 operations (an IR-054
@@ -162,6 +164,30 @@
 //! restore, which has no key, enrolls the signed identity as given
 //! (`insert_admin_credential`). The test-only `IssueChallenge` takes a string.
 //!
+//! # The replacement key's algorithm
+//!
+//! The issue records the replacement key's algorithm, `ed25519` or `p256`,
+//! in `administrative_operation.credential_key_algorithm`
+//! (`docs/proposals/signature-algorithm-policy.md`, slice 1b): the one
+//! [`canonical_public_identity_with_algorithm`](crate::identity::canonical_public_identity_with_algorithm)
+//! derives from the DER key; the test-only `IssueChallenge`, which has no
+//! key, records `ed25519`. The column is outside the plan and outside `C`
+//! and `M`: the workstation signs what it signed before, and the plan keeps
+//! its eight members. It is `NULL` on every other kind of operation (a
+//! check of `0005`), canonical text (another check) and named in the row's
+//! immutability trigger, and the runtime role may insert it but not update
+//! it.
+//!
+//! The restore never derives the algorithm (it has no key): step 5 reads
+//! the column from the challenge row it locked, and the credential it
+//! enrolls records that value. A `NULL`, or text that is not a value of
+//! [`KeyAlgorithm`] (only a row written with the check dropped), is
+//! [`RestoreError::NotRestorable`] with
+//! [`NotRestorableReason::KeyAlgorithm`] (`not_restorable` on the wire), and
+//! the savepoint rollback writes nothing; a challenge this module issued
+//! always records a value. No algorithm is refused here: a policy refusal
+//! is a later slice.
+//!
 //! # Restore
 //!
 //! [`restore_operator`] checks its input before any statement, then, inside
@@ -201,7 +227,10 @@
 //!    challenge this module issued (its issue refuses both, and the key can
 //!    become equal only through a rotation, which advances the epoch and so
 //!    retires the challenge), so both stay as defence against a row written
-//!    by other means (inferred);
+//!    by other means (inferred); then reads `credential_key_algorithm` from
+//!    the locked row and refuses a `NULL` or an unknown value,
+//!    [`NotRestorableReason::KeyAlgorithm`] (see "The replacement key's
+//!    algorithm");
 //! 6. revokes every credential still unrevoked, in one statement: sets
 //!    `revoked_at = now` and `status = 'disabled'` on every `admin_credential`
 //!    row whose `revoked_at` is `NULL`, enabled or not, the credential of the
@@ -211,7 +240,7 @@
 //! 7. enrolls the replacement with
 //!    [`create_admin_identity`](super::create_admin_identity),
 //!    `insert_admin_credential` (the plan's `public_identity` as signed; see
-//!    "The plan") and
+//!    "The plan"; the `key_algorithm` step 5 read) and
 //!    [`create_admin_role_binding`](super::create_admin_role_binding), as
 //!    bootstrap does: an enabled identity created at `now`, an enabled
 //!    unrevoked credential and an enabled instance `security_admin`
@@ -256,7 +285,9 @@
 //! [`preview_recovery_response`] runs steps 2, 3 and 5 without locks, in a
 //! savepoint it always rolls back, and returns a [`RecoveryPreview`] for the
 //! binary to show the deployment operator. It grants nothing: the restore
-//! checks everything again (provisional lead pick, 2026-11-24).
+//! checks everything again (provisional lead pick, 2026-11-24). Its step 5
+//! refuses a missing algorithm as the restore does; the preview does not
+//! report the algorithm (inferred: the proposal adds no member to it).
 //!
 //! It touches no identity or role binding but the new ones, and no
 //! workload, trust, grant, audience or token state. It does only what T13.5
@@ -530,9 +561,10 @@ use sqlx::{
 };
 
 use super::{
-    AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, JsonObject, NewAdminCredential,
-    NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, RECOVERY_PUBLIC_KEY_LENGTH,
-    RegistryError, Status, append_audit_event, create_admin_identity, create_admin_role_binding,
+    AdminRole, AuditActor, AuditEvent, DEPLOYMENT_OPERATOR_ACTOR, JsonObject, KeyAlgorithm,
+    NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent,
+    RECOVERY_PUBLIC_KEY_LENGTH, RegistryError, Status, append_audit_event, create_admin_identity,
+    create_admin_role_binding,
     events::{YEAR_OUT_OF_RANGE, in_envelope_years},
     insert_admin_credential, is_reserved_actor_id, micros,
     model::{Origin, json, required_timestamp, since_epoch, timestamp},
@@ -650,7 +682,7 @@ macro_rules! challenge_columns {
         concat!(
             "SELECT id, tenant_id, actor_id, kind, request_digest, expected_revision, \
              immutable_plan, challenge_hash, consumed_at IS NOT NULL AS consumed, \
-             revoked_at IS NOT NULL AS revoked, outcome, ",
+             revoked_at IS NOT NULL AS revoked, outcome, credential_key_algorithm, ",
             micros!("expires_at"),
             " FROM administrative_operation WHERE id = $1"
         )
@@ -665,8 +697,10 @@ const LOCK_CHALLENGE: &str = concat!(challenge_columns!(), " FOR NO KEY UPDATE")
 
 const INSERT_CHALLENGE: &str = concat!(
     "INSERT INTO administrative_operation (id, tenant_id, actor_id, kind, request_digest, \
-     expected_revision, immutable_plan, challenge_hash, expires_at, outcome, audit_id) \
-     VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, timestamptz 'epoch' + $8::interval, $9, $10) \
+     expected_revision, immutable_plan, challenge_hash, expires_at, outcome, audit_id, \
+     credential_key_algorithm) \
+     VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, timestamptz 'epoch' + $8::interval, $9, $10, \
+     $11) \
      RETURNING id, expected_revision, ",
     micros!("expires_at")
 );
@@ -817,8 +851,9 @@ pub struct ChallengeIssue<'a> {
     pub plan: &'a JsonObject,
     /// The DER `SubjectPublicKeyInfo` of the replacement credential's mTLS
     /// key, a valid Ed25519 or ECDSA P-256 key in its one accepted form;
-    /// the plan's `public_identity` is derived from it
-    /// ([`canonical_public_identity`](crate::identity::canonical_public_identity)).
+    /// the plan's `public_identity` and the operation row's
+    /// `credential_key_algorithm` are derived from it
+    /// ([`canonical_public_identity_with_algorithm`](crate::identity::canonical_public_identity_with_algorithm)).
     pub credential_public_key_der: &'a [u8],
     /// [`MIN_CHALLENGE_TTL`] to [`MAX_CHALLENGE_TTL`];
     /// [`DEFAULT_CHALLENGE_TTL`] unless the caller has a reason.
@@ -832,8 +867,10 @@ pub struct ChallengeIssue<'a> {
 /// `public_identity` as an identity string, stored as given after a
 /// 1-to-2048-byte bound check, so that the workspace's tests can issue a
 /// challenge for any identity string. Every other value is checked as for
-/// [`ChallengeIssue`]. A normal build has no such type, so its only issue
-/// input is the DER key.
+/// [`ChallengeIssue`]. A string has no key, so the operation row's
+/// `credential_key_algorithm` is recorded as `ed25519` (a test that needs
+/// another value, or `NULL`, writes the row by other means). A normal
+/// build has no such type, so its only issue input is the DER key.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IssueChallenge<'a> {
@@ -887,11 +924,12 @@ mod sealed {
 #[derive(Clone, Copy)]
 enum Credential<'a> {
     /// The DER key of a [`ChallengeIssue`], from which the plan's identity
-    /// is derived. Kept to the issue, so the key is in hand there (the
-    /// signature algorithm policy's key algorithm, say).
+    /// and the operation row's `credential_key_algorithm` are derived. Kept
+    /// to the issue, so the key is in hand there.
     Key(&'a [u8]),
     /// The identity string in the plan of the test-only `IssueChallenge`
-    /// (or of the unit tests' input).
+    /// (or of the unit tests' input). A string has no key, so the
+    /// operation row records `ed25519`.
     #[cfg(any(test, feature = "test-support"))]
     InPlan,
 }
@@ -1098,6 +1136,13 @@ pub enum NotRestorableReason {
     /// The signature is not 64 bytes, or does not verify over the
     /// challenge with the current recovery key.
     BadSignature,
+    /// The challenge row records no algorithm of the replacement key
+    /// (`credential_key_algorithm` is `NULL`, or not `ed25519` or `p256`),
+    /// at step 5: refused whatever the policy
+    /// (`docs/proposals/signature-algorithm-policy.md`, section 5,
+    /// "Restore: the replacement key's algorithm"). The operator issues a
+    /// new challenge.
+    KeyAlgorithm,
 }
 
 /// Why [`restore_operator`] or [`preview_recovery_response`] did not
@@ -1157,6 +1202,9 @@ impl fmt::Display for RestoreError {
                 NotRestorableReason::WeakKey => "the current recovery public key is not usable",
                 NotRestorableReason::BadSignature => {
                     "the signature does not verify with the current recovery key"
+                }
+                NotRestorableReason::KeyAlgorithm => {
+                    "the recovery challenge records no replacement key algorithm"
                 }
             }),
             Self::RecoveryKeyUnchanged => {
@@ -1602,14 +1650,18 @@ fn parse_plan(plan: &JsonObject) -> Result<Plan<'_>, RegistryError> {
     })
 }
 
-/// The plan an issue stores, before any statement: for a
-/// [`ChallengeIssue`], the caller's plan with the `public_identity` derived
-/// from its DER key added (a plan that has one already is refused, and a
-/// key [`derive_public_identity`] refuses is its encode error, as in
-/// bootstrap); for the test-only `IssueChallenge`, the plan as given.
+/// The plan an issue stores and the replacement key's algorithm, before
+/// any statement: for a [`ChallengeIssue`], the caller's plan with the
+/// `public_identity` derived from its DER key added (a plan that has one
+/// already is refused, and a key [`derive_public_identity`] refuses is its
+/// encode error, as in bootstrap) and the algorithm derived with it; for
+/// the test-only `IssueChallenge`, the plan as given and `ed25519`. The
+/// algorithm goes to `credential_key_algorithm`, never into the plan: the
+/// plan is signed (see the module docs, "The replacement key's
+/// algorithm").
 fn issued_plan<'a>(
     request: &sealed::IssueFields<'a>,
-) -> Result<std::borrow::Cow<'a, JsonObject>, RegistryError> {
+) -> Result<(std::borrow::Cow<'a, JsonObject>, KeyAlgorithm), RegistryError> {
     match request.credential {
         Credential::Key(der) => {
             if request.plan.contains_key(PLAN_PUBLIC_IDENTITY) {
@@ -1617,13 +1669,16 @@ fn issued_plan<'a>(
                     "plan has a public_identity; the registry derives it from the credential key",
                 ));
             }
-            let public_identity = derive_public_identity(der)?;
+            let (public_identity, key_algorithm) = derive_public_identity(der)?;
             let mut plan = request.plan.clone();
             plan.insert(PLAN_PUBLIC_IDENTITY.into(), Value::String(public_identity));
-            Ok(std::borrow::Cow::Owned(plan))
+            Ok((std::borrow::Cow::Owned(plan), key_algorithm))
         }
         #[cfg(any(test, feature = "test-support"))]
-        Credential::InPlan => Ok(std::borrow::Cow::Borrowed(request.plan)),
+        Credential::InPlan => Ok((
+            std::borrow::Cow::Borrowed(request.plan),
+            KeyAlgorithm::Ed25519,
+        )),
     }
 }
 
@@ -1670,10 +1725,11 @@ pub async fn issue_recovery_challenge<R: IssueInput>(
     request: &R,
 ) -> Result<RecoveryChallenge, ChallengeError> {
     let request = request.issue_fields();
-    let plan = issued_plan(&request)?;
+    let (plan, key_algorithm) = issued_plan(&request)?;
     let (expires_at, parsed) = validate_issue(&request, &plan)?;
     let mut savepoint = transaction.begin().await?;
-    match issue_steps(&mut savepoint, &request, expires_at, &plan, &parsed).await {
+    let issued = (&*plan, &parsed, key_algorithm);
+    match issue_steps(&mut savepoint, &request, expires_at, issued).await {
         Ok(challenge) => {
             savepoint.commit().await?;
             Ok(challenge)
@@ -1687,14 +1743,13 @@ pub async fn issue_recovery_challenge<R: IssueInput>(
 }
 
 /// Steps 1 to 3 of an issue, in the savepoint of
-/// [`issue_recovery_challenge`]: `plan` is the plan [`issued_plan`] gave,
-/// `parsed` its values.
+/// [`issue_recovery_challenge`]: `plan` and `key_algorithm` are what
+/// [`issued_plan`] gave, `parsed` the plan's values.
 async fn issue_steps(
     transaction: &mut Transaction<'_, Postgres>,
     request: &sealed::IssueFields<'_>,
     expires_at: PgInterval,
-    plan: &JsonObject,
-    parsed: &Plan<'_>,
+    (plan, parsed, key_algorithm): (&JsonObject, &Plan<'_>, KeyAlgorithm),
 ) -> Result<RecoveryChallenge, ChallengeError> {
     // Step 1: the closed recovery state, shared.
     let state: Option<RecoveryState> = sqlx::query_as(SHARE_RECOVERY_STATE)
@@ -1747,6 +1802,7 @@ async fn issue_steps(
         .bind(expires_at)
         .bind(ISSUED)
         .bind(&audit_event.id)
+        .bind(key_algorithm.as_str())
         .fetch_one(&mut **transaction)
         .await?;
     Ok(RecoveryChallenge {
@@ -1775,6 +1831,11 @@ struct ChallengeRow {
     consumed: bool,
     revoked: bool,
     outcome: String,
+    /// The replacement key's algorithm as the issue recorded it, outside
+    /// the plan, as stored: read as text, so that a value that is no
+    /// [`KeyAlgorithm`] (its `CHECK` dropped) is refused at step 5 like a
+    /// `NULL`, not a decode error.
+    credential_key_algorithm: Option<String>,
     /// The stored expiry in whole microseconds, as `C` carries it; `None`
     /// for a row without one, which `0005` allows when `challenge_hash` is
     /// NULL (every approve, cancel and reject row of the second-approver
@@ -1796,9 +1857,22 @@ impl FromRow<'_, PgRow> for ChallengeRow {
             consumed: row.try_get("consumed")?,
             revoked: row.try_get("revoked")?,
             outcome: row.try_get("outcome")?,
+            credential_key_algorithm: row.try_get("credential_key_algorithm")?,
             expires_at_us: row.try_get("expires_at_us")?,
         })
     }
+}
+
+/// Part of step 5, shared by the restore and the preview: the
+/// replacement key's algorithm the challenge row recorded at its issue
+/// (see the module docs, "The replacement key's algorithm"). `NULL`, or a
+/// value that is no [`KeyAlgorithm`], is always
+/// [`NotRestorableReason::KeyAlgorithm`], whatever the policy (slice 1).
+fn recorded_key_algorithm(row: &ChallengeRow) -> Result<KeyAlgorithm, NotRestorableReason> {
+    row.credential_key_algorithm
+        .as_deref()
+        .and_then(|stored| stored.parse().ok())
+        .ok_or(NotRestorableReason::KeyAlgorithm)
 }
 
 /// The filter of step 3: whether an operation row is a recovery
@@ -2162,6 +2236,7 @@ async fn preview_steps(
     if state.recovery_public_key[..] == plan.new_recovery_public_key[..] {
         return Err(RestoreError::RecoveryKeyUnchanged);
     }
+    recorded_key_algorithm(&row)?;
     let new_recovery_key_epoch = state
         .recovery_key_epoch
         .checked_add(1)
@@ -2264,11 +2339,13 @@ async fn restore_steps(
     let Some(consumed_plan) = consume(transaction, &state, &row, now).await? else {
         return Err(NotRestorableReason::Consumed.into());
     };
-    // Step 5: the replacement the signer approved; the used key is retired.
+    // Step 5: the replacement the signer approved; the used key is retired;
+    // the replacement key's algorithm, from the locked row, outside the plan.
     let plan = parse_plan(&consumed_plan)?;
     if state.recovery_public_key[..] == plan.new_recovery_public_key[..] {
         return Err(RestoreError::RecoveryKeyUnchanged);
     }
+    let key_algorithm = recorded_key_algorithm(&row)?;
 
     // Step 6: revoke every unrevoked credential, before the new one exists.
     let mut revoked_credential_ids: Vec<String> = sqlx::query_scalar(REVOKE_ALL_CREDENTIALS)
@@ -2288,7 +2365,8 @@ async fn restore_steps(
     )
     .await?;
     // The plan's identity as signed: the issue derived it from the
-    // replacement's DER key and wrote it into the plan; no key is here.
+    // replacement's DER key and wrote it into the plan; no key is here. Its
+    // algorithm is the one the issue recorded on the row.
     let credential = insert_admin_credential(
         &mut **transaction,
         &NewAdminCredential {
@@ -2298,6 +2376,7 @@ async fn restore_steps(
             trust_anchor_ref: plan.trust_anchor_ref.into(),
             status: Status::Enabled,
         },
+        key_algorithm,
     )
     .await?;
     let binding = create_admin_role_binding(
@@ -2484,8 +2563,8 @@ mod tests {
         request: &sealed::IssueFields<'a>,
     ) -> Result<(PgInterval, Plan<'a>), RegistryError> {
         match issued_plan(request)? {
-            std::borrow::Cow::Borrowed(plan) => super::validate_issue(request, plan),
-            std::borrow::Cow::Owned(_) => panic!("a plan of a DER key: use issued_plan"),
+            (std::borrow::Cow::Borrowed(plan), _) => super::validate_issue(request, plan),
+            (std::borrow::Cow::Owned(_), _) => panic!("a plan of a DER key: use issued_plan"),
         }
     }
 
@@ -2804,12 +2883,41 @@ mod tests {
         }
 
         let request = with_key(&seven, &spki[..]);
-        let plan = issued_plan(&request).unwrap();
+        let (plan, key_algorithm) = issued_plan(&request).unwrap();
         let mut expected = good_plan();
         expected.insert(PLAN_PUBLIC_IDENTITY.into(), json!(derived));
         assert_eq!(*plan, expected);
+        // The algorithm goes to the row, never into the signed plan.
+        assert_eq!(key_algorithm, KeyAlgorithm::Ed25519);
+        assert_eq!(plan.len(), PLAN_MEMBERS.len());
         let (_, parsed) = super::validate_issue(&request, &plan).unwrap();
         assert_eq!(parsed.public_identity, derived);
+        // A P-256 key (RFC 6979 A.2.5) records `p256`.
+        let p256 = [
+            &[
+                0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+                0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+            ][..],
+            &bytes::<64>(
+                "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+                 7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+            ),
+        ]
+        .concat();
+        let (plan, key_algorithm) = issued_plan(&with_key(&seven, &p256)).unwrap();
+        assert_eq!(key_algorithm, KeyAlgorithm::P256);
+        assert_eq!(
+            plan.get(PLAN_PUBLIC_IDENTITY),
+            Some(&json!(
+                crate::identity::canonical_public_identity(&p256).unwrap()
+            ))
+        );
+        // An identity string has no key: the test-only input records
+        // `ed25519`.
+        assert_eq!(
+            issued_plan(&issue(&expected)).unwrap().1,
+            KeyAlgorithm::Ed25519
+        );
 
         let refused = "plan has a public_identity; the registry derives it from the credential key";
         for identity in [json!(derived), json!("spki-sha256:new"), json!(null)] {

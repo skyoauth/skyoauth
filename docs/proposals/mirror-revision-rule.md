@@ -156,6 +156,13 @@ state only, which is what a pending toggle's `expected_revision` pins.
 | `revision`                   | moves only with an operator-owned write | this rule                                                                     |
 | any column added later       | operator-owned unless named as mirrored | O1                                                                            |
 
+The `key_algorithm` columns of slice 1b of the
+[signature algorithm policy](signature-algorithm-policy.md)
+(`admin_credential`, `resource_server_checker`, and
+`administrative_operation.credential_key_algorithm`) are not on this row
+and not mirrored: each is written by the enrollment that stores its key,
+and the mirror reads none of them.
+
 `widening_second_approver` is not mirrored from deployment configuration.
 The word "mirror" is used for it only in the tenant read model, where both
 booleans are read-only copies of the policy row (tasks :140-141;
@@ -585,6 +592,8 @@ ordinary review; none touches a user ruling.
   appended after `change_sink` and `mirror` when one start changes
   several, with the same actor, tenant, object and revisions
   ([signature algorithm policy](signature-algorithm-policy.md), slice 1a).
+  Slice 1b adds no concern and no event: its `key_algorithm` columns are
+  not mirrored, and the start's flagged-key count is a WARN line only.
 - **O4.** Taken after D6: validate the
   sink at every startup, but do not refresh `audit_sink_validated_at` when
   the digest is unchanged and validation passes; write it only when the

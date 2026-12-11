@@ -53,7 +53,7 @@ DECLARE
   "audit_sink_cursor":                {"select": true,  "insert": false, "delete": false, "update": ["acked_sequence", "acked_hash", "config_digest", "lease_owner", "lease_expires_at", "updated_at"]},
   "resource_server":                  {"select": true,  "insert": true,  "delete": false, "update": ["name", "allowed_profiles", "scopes", "constraint_versions", "status", "revision"]},
   "audience_tenant_assignment":       {"select": true,  "insert": true,  "delete": false, "update": ["allowed_profiles", "allowed_scopes", "constraint_versions", "status", "revision"]},
-  "resource_server_checker":          {"select": true,  "insert": true,  "delete": false, "update": ["public_mtls_identity", "status", "revision"]},
+  "resource_server_checker":          {"select": true,  "insert": true,  "delete": false, "update": ["public_mtls_identity", "key_algorithm", "status", "revision"]},
   "resource_server_checker_tenant":   {"select": true,  "insert": true,  "delete": true,  "update": []},
   "resource_action":                  {"select": true,  "insert": true,  "delete": false, "update": ["required_scopes", "accepted_profiles", "required_resource_dimensions", "live_check_required", "status", "revision"]},
   "trust_keyset":                     {"select": true,  "insert": true,  "delete": false, "update": ["name", "status", "revision"]},

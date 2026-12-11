@@ -17,6 +17,7 @@ use sqlx::{
 };
 
 use super::{UNREADABLE_MICROSECONDS, error::UnreadableTimestamp};
+use crate::algorithm_policy::PolicyKey;
 
 /// A `jsonb` column the schema requires to be an object.
 pub type JsonObject = Map<String, Value>;
@@ -83,6 +84,34 @@ text_enum! {
         Enabled = "enabled",
         /// `disabled`.
         Disabled = "disabled",
+    }
+}
+
+text_enum! {
+    /// The algorithm of an enrolled mTLS key, as
+    /// [`canonical_public_identity_with_algorithm`](crate::identity::canonical_public_identity_with_algorithm)
+    /// classifies it: `admin_credential.key_algorithm`,
+    /// `resource_server_checker.key_algorithm` and a recovery challenge's
+    /// `administrative_operation.credential_key_algorithm` (`0003`, `0005`;
+    /// `docs/proposals/signature-algorithm-policy.md`, section 4, slice 1).
+    /// The two accepted algorithms (identity-registry section 7.3); each
+    /// name is its policy key's ([`Self::policy_key`]).
+    KeyAlgorithm {
+        /// `ed25519`: Ed25519 (RFC 8410).
+        Ed25519 = "ed25519",
+        /// `p256`: ECDSA P-256 (RFC 5480).
+        P256 = "p256",
+    }
+}
+
+impl KeyAlgorithm {
+    /// The policy key of the signature algorithm policy that names this
+    /// algorithm, whose name is the stored value.
+    pub const fn policy_key(self) -> PolicyKey {
+        match self {
+            Self::Ed25519 => PolicyKey::Ed25519,
+            Self::P256 => PolicyKey::P256,
+        }
     }
 }
 
@@ -607,6 +636,9 @@ pub struct ResourceServerChecker {
     pub id: String,
     pub resource_server_id: String,
     pub public_mtls_identity: String,
+    /// The algorithm of the key `public_mtls_identity` names, rewritten
+    /// with it by a key rotation.
+    pub key_algorithm: KeyAlgorithm,
     /// The tenants of its rows in `resource_server_checker_tenant`, sorted
     /// byte-wise. Every listed tenant has an assignment of the checker's
     /// resource server, whatever its status: leaving out a tenant whose
@@ -622,6 +654,7 @@ impl FromRow<'_, PgRow> for ResourceServerChecker {
             id: row.try_get("id")?,
             resource_server_id: row.try_get("resource_server_id")?,
             public_mtls_identity: row.try_get("public_mtls_identity")?,
+            key_algorithm: text(row, "key_algorithm")?,
             allowed_tenant_ids: row.try_get("allowed_tenant_ids")?,
             status: text(row, "status")?,
             revision: row.try_get("revision")?,
@@ -638,16 +671,22 @@ pub struct NewResourceServerChecker {
     pub id: String,
     pub resource_server_id: String,
     pub public_mtls_identity: String,
+    /// The algorithm of that key; `crate::admin` stores the one
+    /// [`canonical_public_identity_with_algorithm`](crate::identity::canonical_public_identity_with_algorithm)
+    /// derives with the identity.
+    pub key_algorithm: KeyAlgorithm,
     pub status: Status,
 }
 
 /// The mutable columns of a checker, all replaced by the crate-private
 /// `update_resource_server_checker` (called by `crate::admin`; tests reach
 /// it through the `test-support` feature's `registry::test_support`). The
-/// identity may be rotated (inferred in `0003`).
+/// identity may be rotated (inferred in `0003`), and its `key_algorithm`
+/// with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceServerCheckerChanges {
     pub public_mtls_identity: String,
+    pub key_algorithm: KeyAlgorithm,
     pub status: Status,
 }
 

@@ -149,8 +149,8 @@ async fn seeded() -> (TestDb, PgPool) {
         .unwrap();
         sqlx::query(
             "INSERT INTO admin_credential \
-               (id, admin_id, public_identity, trust_anchor_ref, status) \
-             VALUES ($1, $2, $3, 'deployment/operator-ca', $4)",
+               (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+             VALUES ($1, $2, $3, 'ed25519', 'deployment/operator-ca', $4)",
         )
         .bind(format!("crd_{admin}"))
         .bind(admin)
