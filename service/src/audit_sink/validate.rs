@@ -753,12 +753,16 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connection_is_a_connect_failure() {
         let fixture = Fixture::load();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap().to_string();
-        drop(listener);
+        // A socket bound but never listening refuses connections, and
+        // holding it keeps the port from being reused (as a port bound
+        // and dropped can be by a test running in parallel).
+        let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+        refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = refusing.local_addr().unwrap().to_string();
         let config = config(&fixture, &endpoint, "server_ca", None, None);
         let result = run(&fixture, &config, LONG, LONG).await;
         assert_eq!(step(result), StepKind::Connect);
+        drop(refusing);
     }
 
     #[tokio::test]
