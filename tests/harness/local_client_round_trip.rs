@@ -1877,6 +1877,203 @@ fn challenge_and_signature(challenge: &Path, response: &Path) -> (Vec<u8>, [u8; 
     )
 }
 
+/// The member names of the JSON object `line`, in the order it sends
+/// them: the reply's shape, which the operator's parser takes exactly
+/// (`operator/src/local/wire.rs`: the success's members in their order, or
+/// the single `error`).
+fn member_names(line: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<serde_json::Value>(line)
+        .unwrap()
+        .as_object()
+        .expect("a reply is a JSON object");
+    // `serde_json` here keeps no member order: scan the text. A member
+    // name is a string at depth 1 that a colon follows.
+    let (mut names, mut depth, mut at) = (Vec::new(), 0_usize, 0_usize);
+    while at < line.len() {
+        match line[at] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b'"' => {
+                let start = at;
+                at += 1;
+                while line[at] != b'"' {
+                    at += if line[at] == b'\\' { 2 } else { 1 };
+                }
+                let after = line[at + 1..]
+                    .iter()
+                    .find(|byte| !byte.is_ascii_whitespace());
+                if depth == 1 && after == Some(&b':') {
+                    let quoted = std::str::from_utf8(&line[start..=at]).unwrap();
+                    names.push(serde_json::from_str::<String>(quoted).unwrap());
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    names
+}
+
+/// One run of `command` through a relay: the run and the line the service
+/// sent for it.
+fn tapped(
+    ws: &mut Workstation,
+    server: &Server,
+    command: &str,
+    flags: Vec<OsString>,
+) -> (Run, Vec<u8>) {
+    let tap = Tap::start(server);
+    let run = ws.online(command, &tap.path.clone(), flags);
+    let served = tap.finish();
+    assert!(served.ends_with(b"\n"), "{run:?}");
+    (run, served)
+}
+
+/// The journey of a P-256 key through the binary (bootstrap, issue, sign,
+/// restore) under `policy` (the policy row's text, or none: the defaults):
+/// the member names of each of the three replies the service sent, in
+/// order.
+async fn p256_reply_shapes(policy: Option<&str>) -> (Vec<(&'static str, Vec<String>)>, Vec<Run>) {
+    let bin = operator_bin();
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    if let Some(policy) = policy {
+        sqlx::query(
+            "INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) \
+             VALUES ($1, $2)",
+        )
+        .bind(INSTANCE)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let clock = TestClock::new();
+    let now = micros_of(clock.now()).to_string();
+    let server = Server::start(&pool, &clock).await;
+    let mut ws = Workstation::new(bin, &server);
+    let spki_0 = ws.file("operator-p256-0.der", &p256_spki(0));
+    let spki_1 = ws.file("operator-p256-1.der", &p256_spki(1));
+    let (mut shapes, mut runs) = (Vec::new(), Vec::new());
+
+    let (run, served) = tapped(
+        &mut ws,
+        &server,
+        "bootstrap",
+        vec![
+            "--instance-id".into(),
+            INSTANCE.into(),
+            "--credential-spki".into(),
+            spki_0.into(),
+            "--trust-anchor".into(),
+            ANCHOR.into(),
+            "--recovery-key".into(),
+            recovery_key(SEED).to_hex().into(),
+        ],
+    );
+    shapes.push(("bootstrap", member_names(&served)));
+    runs.push(run);
+
+    let out = ws.path("challenge");
+    let new_key = recovery_key(NEW_SEED).to_hex();
+    let identity = public_identity_of_spki(&p256_spki(1)).unwrap();
+    let (run, served) = tapped(
+        &mut ws,
+        &server,
+        "issue-challenge",
+        vec![
+            "--credential-spki".into(),
+            spki_1.into(),
+            "--trust-anchor".into(),
+            ANCHOR.into(),
+            "--new-recovery-key".into(),
+            new_key.clone().into(),
+            "--out".into(),
+            out.clone().into(),
+        ],
+    );
+    shapes.push(("issue-challenge", member_names(&served)));
+    let issued = run.code == 0;
+    runs.push(run);
+    if !issued {
+        // The shapes are compared first, then the runs: a reply of
+        // another shape is named before the exit code of the parser.
+        return (shapes, runs);
+    }
+
+    let seed_file = ws.seed_file(SEED);
+    let response_file = ws.path("response");
+    let signed_run = ws.run(vec![
+        "sign".into(),
+        "--challenge".into(),
+        out.into(),
+        "--seed-file".into(),
+        seed_file.into(),
+        "--out".into(),
+        response_file.clone().into(),
+        "--instance-id".into(),
+        INSTANCE.into(),
+        "--epoch".into(),
+        "1".into(),
+        "--replacement-identity".into(),
+        identity.into(),
+        "--trust-anchor".into(),
+        ANCHOR.into(),
+        "--new-recovery-key".into(),
+        new_key.into(),
+        "--now".into(),
+        now.into(),
+    ]);
+    assert_eq!(
+        (signed_run.code, signed_run.stderr.as_str()),
+        (0, ""),
+        "{signed_run:?}"
+    );
+
+    let (run, served) = tapped(
+        &mut ws,
+        &server,
+        "restore",
+        vec!["--response".into(), response_file.into()],
+    );
+    shapes.push(("restore", member_names(&served)));
+    runs.push(run);
+
+    server.stop().await;
+    db.drop([pool]).await;
+    (shapes, runs)
+}
+
+/// The local socket's v1 replies keep their shape under `p256 = flagged`
+/// (`docs/proposals/signature-algorithm-policy.md`, section 4: no
+/// `warnings` member). The member names of the bootstrap's, the issue's
+/// and the restore's replies, in order, for a P-256 key, are the same
+/// under the defaults and under the flagged policy, so a member added
+/// under a flagged key fails here by its name, not as an exit code of the
+/// binary's exact parser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_replies_for_a_flagged_p256_key_have_the_members_of_the_defaults() {
+    let (defaults, default_runs) = p256_reply_shapes(None).await;
+    let (flagged, flagged_runs) = p256_reply_shapes(Some(
+        "ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    ))
+    .await;
+    for (command, members) in &defaults {
+        assert!(members.len() > 1, "{command}: {members:?}");
+        assert!(
+            !members.iter().any(|name| name == "warnings"),
+            "{command}: {members:?}"
+        );
+    }
+    assert_eq!(flagged, defaults);
+    assert_eq!(defaults.len(), 3);
+    // And the binary's exact parser took every reply.
+    assert_eq!(default_runs.len(), 3);
+    for run in default_runs.iter().chain(&flagged_runs) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    }
+}
+
 /// The first line of a `status` of the binary: `server_time`, the
 /// transport's clock in microseconds, exactly.
 fn assert_server_time(run: &Run, clock: &TestClock) {
