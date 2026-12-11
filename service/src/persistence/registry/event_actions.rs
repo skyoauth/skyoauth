@@ -42,7 +42,15 @@
 //!   (`admin_identity`), their credentials (`admin_credential`) and role
 //!   bindings (`admin_role_binding`), an IR-054 approval
 //!   (`administrative_operation.approve`), and the workload registry tables
-//!   of `0002` to `0004`.
+//!   of `0002` to `0004`. The operator writes (`crate::admin::operator`,
+//!   S5b) use the verbs below: an enrollment appends
+//!   `admin_identity.create` and then `admin_credential.create`, a rotation
+//!   `admin_credential.create`, an identity disable `admin_identity.disable`,
+//!   a credential revocation `admin_credential.disable` (the table's one
+//!   verb for it: a revocation is the credential's only status change; the
+//!   lead, 2026-12-04, R8), and a role binding create, enable and disable
+//!   `admin_role_binding.create`, `.enable` and `.disable`. No write
+//!   appends `admin_identity.enable`: the registry re-enables no identity.
 //! - The revocations of a pending gated write
 //!   (`docs/proposals/second-approver-gated-writes.md` section 7) are
 //!   `administrative_operation.cancel`, by its requester, and

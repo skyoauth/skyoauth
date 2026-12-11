@@ -3365,16 +3365,36 @@ and 2; T13.1, T13.2): `create_admin_identity`, `get_admin_identity` and
 revision-checked `update_admin_role_binding`, which changes only `status`;
 and the lookups `authorize_operator` and `authorize_operator_locked`. Since
 the second-approver proposal's PR 10 the three creates and the binding
-update are private to the registry (`pub(super)`): bootstrap and the
-break-glass restoration (below) call the creates, nothing in the crate
-calls the update, and tests reach all four through the `#[doc(hidden)]`
+update were private to the registry (`pub(super)`), and since S5b they
+are crate-private (`pub(crate)`): bootstrap and the break-glass
+restoration (below) call the creates, and the audited, authorized
+operator writes of `crate::admin::operator` call the creates and the
+update; tests reach all four through the `#[doc(hidden)]`
 `persistence::registry::test_support`, compiled only with the
 `test-support` feature. `bootstrap_instance`, `issue_recovery_challenge`
 and `restore_operator` stay public, so that alone does not keep a caller
 outside the crate from enrolling a `security_admin`; the identity disable
-and the credential revocation, which only narrow, stay public too. Rows
+and the credential revocation, which only narrow, stay public too, for
+now (the `tests/security` callers; they are also in `test_support`, and
+narrowing them is a follow-up). Rows
 are read by their own ID. Identities and credentials have no revision
-(identity-registry OQ-IR-16). Time is always the caller's: `created_at`
+(identity-registry OQ-IR-16). S5b adds two crate-private status
+compare-and-sets for the audited writes, `disable_enabled_admin_identity`
+(only an `enabled` identity) and `revoke_unrevoked_admin_credential` (only
+an unrevoked credential), each one `UPDATE … RETURNING` in a CTE with the
+row's existence beside it: a repeat is `StaleRevision` and writes nothing,
+a missing row `NotFound`; the public writers stay unconditional and
+idempotent (OQ-IR-16, resolved by the lead, 2026-12-04, R7; no column is
+added). After a narrowing write, `crate::admin::operator` calls the
+crate-private `lock_active_security_admin`, which finds an operator the
+lookup would accept as an instance `security_admin` (the requester's own
+credential first), locks its identity, credential and binding `FOR SHARE`
+in the order of "What 0005 adds", repeats the check, and returns whether
+one is left; none is `LastSecurityAdmin` (the user, 2026-12-04). Those
+locks come after the write's own row and before the audit head. A write
+that narrows its own requester can then wait for, and deadlock with, a
+concurrent write that narrows the operator it found, which is a `40P01`
+(`Retry`) for one of them; its retry sees the other's commit. Time is always the caller's: `created_at`
 and the `now` of a revocation are arguments, never the database's `now()`
 (lead pick, 2026-11-21). A revocation sets `revoked_at` and
 `status = 'disabled'` in one statement; revoking a revoked credential keeps the first
@@ -3596,9 +3616,10 @@ and a closed plan object of seven members (`ChallengeIssue`: a string
 replacement's strings `admin_id`, `credential_id`, `binding_id` and
 `trust_anchor_ref`, and its `new_recovery_public_key` as 64 lowercase
 hexadecimal digits). It derives the eighth member, `public_identity`, from
-the DER key with `canonical_public_identity`, as bootstrap does, refusing a
-key the function refuses (its `IdentityError` as an encode error, first)
-and a plan that has a `public_identity` already; then a reserved
+the DER key with `canonical_public_identity`, as bootstrap does. It first
+refuses a plan that has a `public_identity` already, then a key the
+function refuses (its `IdentityError` as an encode error), before every
+other check; then a wrong kind, a malformed plan, a reserved
 `admin_id`, a `trust_anchor_ref` that `is_valid_trust_anchor_ref` refuses
 (the same check as bootstrap's), a new key that fails bootstrap's key
 checks, and a TTL outside the range from `MIN_CHALLENGE_TTL` (1 second)

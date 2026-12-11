@@ -714,7 +714,7 @@ function subcaseBlock(e, sourceLine) {
   return [out.join('\n'), ...e.stages.map((s) => stageBlock('subcase', s))].join('\n\n');
 }
 
-const SCENARIOS_HEADER = `# Conformance scenario registry: A01–A64 (tasks §8) and C01–C10 (design §2).
+const SCENARIOS_HEADER = `# Conformance scenario registry: A01–A65 (tasks §8) and C01–C10 (design §2).
 # The source of the layout §2 scenario table, which
 # scripts/ci/gen-conformance-registry.mjs renders from it; see tests/conformance/README.md.
 # Hand-edit gates_passed, the scenario columns and the stages. The generator

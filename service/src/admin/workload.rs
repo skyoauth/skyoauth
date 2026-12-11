@@ -381,8 +381,10 @@ fn check_revision(stored: i64, expected: i64) -> Result<(), AdminWriteError> {
 /// is locked `FOR SHARE` in the write's savepoint: when the write succeeds
 /// the lock is held until the caller's transaction ends, so a tenant enable
 /// or disable waits for this write, and this write for it; when the write
-/// returns `Err` the savepoint's rollback releases it.
-async fn check_tenant(
+/// returns `Err` the savepoint's rollback releases it. Shared with
+/// [`super::operator`], whose tenant-scoped role binding creates and enables
+/// check it the same way.
+pub(super) async fn check_tenant(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
     narrowing: bool,

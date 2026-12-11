@@ -207,7 +207,11 @@ T00.8–T00.17 and Gate M0):
   unrevoked credential. Tenant status is not part of the lookup: ADR-014
   item 11 lists issuance, live checks, admission and refresh as what a
   disabled tenant denies and does not name operator writes, so T14 must
-  check the tenant's status where an operator write needs it.
+  check the tenant's status where an operator write needs it. The lookup
+  stays so: a tenant role binding of a disabled tenant still satisfies a
+  request. The write refuses instead: creating or re-enabling a tenant
+  role binding in a disabled tenant is refused, and disabling one is not
+  (the lead, 2026-12-04, R5; `service/src/admin/operator.rs`).
 - **Point in time or locked.** The plain lookup takes no row locks: a
   revocation, a disable or a binding change can commit between it and the
   write it authorizes, even in one transaction. A decision that must hold
@@ -236,10 +240,35 @@ T00.8–T00.17 and Gate M0):
   revoked. The database does not forbid re-enabling either, and no guard is
   added for it. The lead ruling that re-enabling is a plain status change
   applies to the tables the registry updates, such as role assignments,
-  which are re-enabled rather than assigned twice. Disabling an identity and
-  revoking a credential are unconditional and idempotent, with no expected
-  revision (OQ-IR-16). Both are lead decisions (2026-11-21), provisional
+  which are re-enabled rather than assigned twice. The registry's original
+  writers disable an identity and revoke a credential unconditionally and
+  idempotently, with no expected revision; the audited online writes use
+  status compare-and-sets instead, so a repeat is refused (OQ-IR-16,
+  resolved). Both are lead decisions (2026-11-21), provisional
   until the maintainer ratifies the ADRs (T00.8–T00.17, Gate M0).
+- **Online operator writes.** The audited, authorized operator writes
+  (`service/src/admin/operator.rs`, S5b; library-level, no route yet) are
+  writes of instance `security_admin` only, for every role a binding
+  grants, a tenant role's included. An enrollment creates an enabled
+  identity and its first credential in one transaction, with two audit
+  events (`admin_identity.create`, `admin_credential.create`); a
+  rotation adds a credential to an existing identity; there is no online
+  write of an identity without a credential. The credential's key is its
+  DER `SubjectPublicKeyInfo`, from which the registry derives
+  `public_identity` (§7.3); `trust_anchor_ref` is checked for its format
+  only (the lead, 2026-12-04, R1). An identity disable, a credential
+  revocation (audited as `admin_credential.disable`) and a role binding
+  disable that would leave no active instance `security_admin` are refused
+  and write nothing (the user, 2026-12-04). Active is what the lookup
+  above accepts for an instance `security_admin` request: an enabled
+  identity with an enabled, unrevoked credential and an enabled
+  `security_admin` binding with no tenant. The check locks the operator it
+  finds `FOR SHARE` until the write's transaction ends, so two concurrent
+  writes cannot each remove the other's requester (one of them then waits
+  and is refused, or is aborted as a deadlock and retried). Break-glass
+  restoration (API-152) stays the way back from a lockout that this
+  refusal does not prevent. Which of these writes the second-approver gate
+  covers is in IR-052.
 - **Bootstrap event.** Bootstrap (T13.4) is one atomic transaction with one
   audit event, `recovery_state.create`, whose `object_id` is the
   `instance_id` (IR-057), actor the reserved `deployment_operator` and
@@ -499,6 +528,17 @@ slice 1a)
   12 and OQ-ADR008-3, Q4 of `docs/proposals/second-approver-gated-writes.md` (the user, 2026-11-23) and the toggle-off
   ruling (the user, 2026-11-24, relayed by the lead; ADR-008 item 12); Decided (lead decision, 2026-11-20), OQ-IR-12;
   public-api API-156)
+  - *Operator writes* (the user, 2026-12-04, relayed by the lead): while
+    the setting is on, an operator enrollment, a credential rotation, a
+    role binding create and the re-enable of a disabled role binding are
+    gated as widening writes; an identity disable, a credential revocation
+    and a role binding disable never are. Each gated one is an instance
+    operation (R9). Until that operation kind exists (S5c), the library
+    refuses a gated operator write that is not single-actor, before any ID
+    is taken and with nothing written (`SecondApproverRequired`), as it
+    does an egress entry or grant write; with the setting off it applies
+    with outcome `success_widening`, and single-actor with
+    `success_single_actor` (`service/src/admin/operator.rs`).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,
@@ -1195,3 +1235,11 @@ follow-up. All other items are not resolved by this contract.
   (T00.8–T00.17, Gate M0). Not stated: whether the two tables
   get a `revision` column, whether `/admin/v1/operators` checks another
   counter instead, or whether API-003 names them as an exception.
+  *Resolved for the audited writes (the lead, 2026-12-04, R7):* no
+  `revision` column is added; the status is the counter. The online
+  identity disable changes the row only while it is `enabled`, and the
+  online revocation only while `revoked_at` is unset, each in one
+  compare-and-set. A repeated disable or revocation is the stale-revision
+  refusal (`StaleRevision`) and writes nothing, appends no event and keeps
+  the first `revoked_at`; a missing row is `NotFound`. The registry's
+  original unconditional writers remain, for tests.
