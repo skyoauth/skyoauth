@@ -125,7 +125,7 @@ skyoauth-operator remote <family> get CONN [--tenant ID] ID
 skyoauth-operator remote <family> create|update|disable CONN [--tenant ID]
     [ID] --body FILE [--expected-revision N] [--acknowledge-widening]
 skyoauth-operator remote operations list|get CONN [--tenant ID] [ID]
-skyoauth-operator remote operations approve|cancel CONN [--tenant ID] ID
+skyoauth-operator remote operations approve|cancel|reject CONN [--tenant ID] ID
     --request-digest B64URL --expected-revision N [--acknowledge-widening]
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
@@ -138,6 +138,14 @@ define them; the shapes above are the pattern **(pick)**. D1's rules hold: flags
 only, each `--flag VALUE` once, no configuration file, no environment, no
 default endpoint, help only where a command or a flag is expected. Every
 command, `remote status` included, requires `--instance-id`.
+
+`remote <family> get` is available for a family only once that family's
+single-object `GET` exists: today only the operations have one
+(`remote operations get`); operators, credentials, role bindings, keyset
+versions and trust sources have none (tasks §13, "S4 write router: open
+tasks", (l), and (f) for the trust sources). `remote operations reject` calls the reject route,
+instance and tenant, which is in the contract (public-api §7.1) and on
+the admin router ([The S9b routes today](#the-s9b-routes-today)).
 
 ### The S9b routes today
 
@@ -179,6 +187,10 @@ handshake and chain check library, is not built either:
 - S7, the listener that serves the router, and S6.
 - The trust sources `GET` (a list and a single source), a precondition of
   S7 serving the router (open task (f), precondition (1)).
+- The other single-object `GET`s: one operator, one credential, one role
+  binding, one keyset version (open task (l)). Until they exist, an
+  object is read through its family's list
+  ([Reconcile first](#reconcile-first)).
 - The `GET` of `/admin/v1/instance-security-policy` and the policy
   object's shape (open tasks (a) and (b)).
 - Every other route of public-api §7.1, the tenant and workload routes
@@ -384,9 +396,9 @@ sequential, never pipelined: no byte of the next request is handed to the
 TLS writer before the previous response has been read in full and parsed,
 and no byte of the write before the `instance_id` was compared, byte for
 byte, with `--instance-id`. A mismatch is a refusal, and the write is
-never sent: exit 1. A command that needs a second connection (`approve`
-and `cancel`, below, whose first connection carries the instance read and
-the operation read)
+never sent: exit 1. A command that needs a second connection (`approve`,
+`cancel` and `reject`, below, whose first connection carries the instance
+read and the operation read)
 repeats the instance read on it and requires the server's end-entity
 certificate to be byte-equal to the one recorded on the first; a
 different certificate is exit 6 before any byte of the write is sent.
@@ -473,7 +485,7 @@ malformed: exit 5 after a write was sent, exit 6 after a read.
   `Content-Type` or `Content-Length`, and `Connection: close` on the
   response to any request that is not the connection's last: the instance
   read of a write command, and the instance read and the operation read
-  on the first connection of `approve` and `cancel` (a request meant to
+  on the first connection of `approve`, `cancel` and `reject` (a request meant to
   follow on the same connection could not: exit 6, and the write is never
   sent). Other fields are ignored.
 - **Body:** exactly `Content-Length` bytes. After a response that is not
@@ -526,7 +538,8 @@ listener's own deadlines are not defined yet; S7 fixes them.
 
 - `--total-wait` is a **total deadline for the whole command**, from
   before the name is resolved to the last byte read, across both
-  connections of an `approve` or `cancel`; unlike D2's per-request limits.
+  connections of an `approve`, `cancel` or `reject`; unlike D2's
+  per-request limits.
 - `--idle-wait` bounds each blocking read and write: the socket's read and
   write timeouts are set to the lesser of the idle wait and the time left.
 - **Name resolution** (`ToSocketAddrs`, which has no timeout) runs on a
@@ -559,8 +572,8 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 
 | Code | Meaning |
 | ---- | ------- |
-| 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below). |
-| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write; after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
+| 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
+| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
@@ -571,7 +584,8 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 sentence every time, since a command cannot know whether it is a retry):
 `stale_revision` adds `if an earlier attempt of this write may have
 committed, read the object and compare its revision and values before
-writing again`; `conflict` after a create adds `if an earlier create may
+writing again` (the object read through the family's list until its
+single-object `GET` exists, [Reconcile first](#reconcile-first)); `conflict` after a create adds `if an earlier create may
 have committed, find it by its natural key` (the family's list command);
 `not_approvable` after an approve adds `if an earlier approve of this
 operation may have committed, read the operation's outcome` (`remote
@@ -591,24 +605,43 @@ it itself; one write per invocation, never repeated:
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
-  N10). Then read the object. Still at the expected revision: not
-  applied, the same write may be repeated. Past it with the values the
-  write sent: treat as committed,
+  N10). Then read the object: until the family's single-object `GET`
+  exists (none does yet but the operations',
+  [The S9b routes today](#the-s9b-routes-today)), read the family's list
+  and find the object by its ID on the client. Still at the expected
+  revision: not applied, the same write may be repeated. Past it with the
+  values the write sent: treat as committed,
   do not repeat. Past it with other values: another write intervened; do
   not repeat blindly, review.
+  **Except the operator disable and the credential revocation**
+  (`PATCH /admin/v1/operators/{admin}` and
+  `PATCH /admin/v1/operators/{admin}/credentials/{credential}`), which
+  take exactly `{"status":"disabled"}` with no revision: these two are
+  state-idempotent, not revision-guarded. A 409 `stale_revision` on a
+  repeat means the row is already in that state or changed; the command
+  re-reads it through the list route (the operators list, the operator's
+  credentials list) and reports its current status: a row already
+  disabled (or revoked) is reported as such, exit 0.
 - **Creates** (a POST whose ID the server generates): find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
   exact destination). A family without a unique natural key (a tenant,
   whose name is a non-unique label) cannot be reconciled exactly: list,
-  compare and decide; a repeat may create a duplicate.
+  compare and decide; a repeat may create a duplicate. A keyset version
+  has no natural key: a lost create is reconciled by the version's
+  `fingerprint` (with its `effective_at` and `expires_at`) in the keyset's
+  versions read, and there is no `Idempotency-Key` in M1a (lead,
+  2026-12-11; tasks §13, "S4 write router: open tasks", (e); public-api
+  API-162).
 - **Gated writes**: list the open operations (`remote operations list`,
   instance or tenant) for one of the write's kind and plan, and read the
-  target (under `single_actor_mode` the write may have applied at once).
+  target through its family's list, as for updates (under
+  `single_actor_mode` the write may have applied at once).
   An open operation found: do not send the write again; let it be
   approved or cancel it.
-- **Approve and cancel**: read the operation (`remote operations get`):
-  `applied` (or, after a cancel, `cancelled`) means it committed; still
+- **Approve, cancel and reject**: read the operation (`remote operations
+  get`): `applied` (or, after a cancel, `cancelled`, after a reject,
+  `rejected`) means it committed; still
   `pending` and unexpired means it did not, and the same command may be
   repeated.
 
@@ -633,7 +666,7 @@ and role-grant gating, tasks §13)
   when the operator gives `--acknowledge-widening`, never implied. A
   widening write without it is 422 `widening_not_acknowledged`: exit 1,
   with the hint above.
-- **Approve and cancel** echo the pending operation's `request_digest` and
+- **Approve, cancel and reject** echo the pending operation's `request_digest` and
   expected revision, which the operator gives
   (`--request-digest`, `--expected-revision`) from a `remote operations
   get` they reviewed. The approver command, on its first connection, reads
@@ -644,11 +677,12 @@ and role-grant gating, tasks §13)
   base64url of SHA-256, pinned by a shared fixture) and requires it to
   equal both the read's `request_digest` and `--request-digest`, and the
   read's expected revision to equal `--expected-revision`. Any mismatch is
-  exit 1, and the approve (or cancel) is never sent. Only then does it
-  open the second connection
+  exit 1, and the approve (or cancel, or reject) is never sent. Only then
+  does it open the second connection
   (instance read, same end-entity certificate, then the approve with
-  `Connection: close`). `cancel` does the same without showing the plan
-  in full.
+  `Connection: close`). `cancel` and `reject` do the same without showing
+  the plan in full. (The router's cancel and reject take exactly `{}`:
+  open question 6.)
 
 ### Output and redaction
 
@@ -894,6 +928,12 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
      (N3);
    - whether a write route has free-form members that `--body FILE`
      passes through verbatim (N7);
+   - the router's cancel and reject take exactly `{}` (the module docs of
+     `service/src/admin_http/mod.rs`, "Approve, cancel and reject"), so
+     the `--request-digest` and `--expected-revision` that `cancel` and
+     `reject` require are checked by the client against the operation
+     read and are not sent; whether they stay required for those two is
+     open ([D3 gated writes](#d3-gated-writes));
    - S7's guarantees: `Content-Length` on every response, HTTP/1.1 only,
      ALPN `http/1.1`, keep-alive after a request without `Connection:
      close`, the listener's deadlines (which replace the placeholder wait
