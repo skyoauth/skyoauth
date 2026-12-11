@@ -125,8 +125,9 @@ skyoauth-operator remote <family> get CONN [--tenant ID] ID
 skyoauth-operator remote <family> create|update|disable CONN [--tenant ID]
     [ID] --body FILE [--expected-revision N] [--acknowledge-widening]
 skyoauth-operator remote operations list|get CONN [--tenant ID] [ID]
-skyoauth-operator remote operations approve|cancel|reject CONN [--tenant ID] ID
+skyoauth-operator remote operations approve CONN [--tenant ID] ID
     --request-digest B64URL --expected-revision N [--acknowledge-widening]
+skyoauth-operator remote operations cancel|reject CONN [--tenant ID] ID
 
 CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
     --instance-id UUID [--server-name NAME]
@@ -573,7 +574,7 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | Code | Meaning |
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
-| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
+| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose list re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
@@ -621,7 +622,10 @@ it itself; one write per invocation, never repeated:
   repeat means the row is already in that state or changed; the command
   re-reads it through the list route (the operators list, the operator's
   credentials list) and reports its current status: a row already
-  disabled (or revoked) is reported as such, exit 0.
+  disabled (or revoked) is reported as such, exit 0. A row the re-read
+  still shows enabled (which should not happen) is exit 1 with the
+  message `unexpected state: still enabled after stale_revision`, the row
+  printed, and no retry (lead, 2026-12-11).
 - **Creates** (a POST whose ID the server generates): find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
@@ -666,7 +670,7 @@ and role-grant gating, tasks §13)
   when the operator gives `--acknowledge-widening`, never implied. A
   widening write without it is 422 `widening_not_acknowledged`: exit 1,
   with the hint above.
-- **Approve, cancel and reject** echo the pending operation's `request_digest` and
+- **Approve** echoes the pending operation's `request_digest` and
   expected revision, which the operator gives
   (`--request-digest`, `--expected-revision`) from a `remote operations
   get` they reviewed. The approver command, on its first connection, reads
@@ -677,12 +681,18 @@ and role-grant gating, tasks §13)
   base64url of SHA-256, pinned by a shared fixture) and requires it to
   equal both the read's `request_digest` and `--request-digest`, and the
   read's expected revision to equal `--expected-revision`. Any mismatch is
-  exit 1, and the approve (or cancel, or reject) is never sent. Only then
+  exit 1, and the approve is never sent. Only then
   does it open the second connection
   (instance read, same end-entity certificate, then the approve with
-  `Connection: close`). `cancel` and `reject` do the same without showing
-  the plan in full. (The router's cancel and reject take exactly `{}`:
-  open question 6.)
+  `Connection: close`).
+- **Cancel and reject** (decided, lead, 2026-12-11): the router's cancel
+  and reject take exactly `{}`, so `remote operations cancel` and
+  `remote operations reject` take no `--request-digest` and no
+  `--expected-revision`. On the first connection they read the operation
+  (after the instance read) and may print its `request_digest` and
+  expected revision; then, on the second connection (instance read, same
+  end-entity certificate), they send the cancel or the reject with the
+  body `{}` and `Connection: close`, nothing extra.
 
 ### Output and redaction
 
@@ -928,12 +938,13 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
      (N3);
    - whether a write route has free-form members that `--body FILE`
      passes through verbatim (N7);
-   - the router's cancel and reject take exactly `{}` (the module docs of
-     `service/src/admin_http/mod.rs`, "Approve, cancel and reject"), so
-     the `--request-digest` and `--expected-revision` that `cancel` and
-     `reject` require are checked by the client against the operation
-     read and are not sent; whether they stay required for those two is
-     open ([D3 gated writes](#d3-gated-writes));
+   - **decided** (lead, 2026-12-11): the router's cancel and reject take
+     exactly `{}` (the module docs of `service/src/admin_http/mod.rs`,
+     "Approve, cancel and reject"), so `remote operations cancel` and
+     `remote operations reject` require no `--request-digest` and no
+     `--expected-revision`; they read the operation first, may print its
+     digest and revision, and send the body `{}`, nothing extra;
+     `approve` is unchanged ([D3 gated writes](#d3-gated-writes));
    - S7's guarantees: `Content-Length` on every response, HTTP/1.1 only,
      ALPN `http/1.1`, keep-alive after a request without `Connection:
      close`, the listener's deadlines (which replace the placeholder wait
