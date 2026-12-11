@@ -1027,8 +1027,9 @@ async fn operator_catalog_pins_keys_bounds_triggers_and_search_path() {
 }
 
 /// Every key column of the whole schema, not only of 0005, is bounded: each
-/// text or bytea column of a primary key, unique constraint or unique index,
-/// and each column on either side of a foreign key, has a named
+/// text or bytea column of a primary key, unique constraint or index, unique
+/// or not (such as the action and object ID of the 0002 instance event
+/// index), and each column on either side of a foreign key, has a named
 /// <table>_<column>_octet_length_check (255 or 2048 bytes, or 32 to 64 bytes
 /// for a digest; the name may abbreviate the column), or a value-set or
 /// constant check named <table>_<column>_check. The one exception is pinned:
@@ -1044,7 +1045,7 @@ async fn every_key_column_of_the_schema_has_a_named_bound() {
     let keys = r"
         SELECT i.indrelid AS rel, k.attnum
         FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid, unnest(i.indkey::int2[]) AS k(attnum)
-        WHERE i.indisunique AND t.relnamespace = to_regnamespace(quote_ident(current_schema()))
+        WHERE t.relnamespace = to_regnamespace(quote_ident(current_schema()))
         UNION
         SELECT c.conrelid, k.attnum FROM pg_constraint c, unnest(c.conkey) AS k(attnum)
         WHERE c.contype = 'f' AND c.connamespace = to_regnamespace(quote_ident(current_schema()))
@@ -1078,6 +1079,15 @@ async fn every_key_column_of_the_schema_has_a_named_bound() {
     ] {
         assert!(tables.iter().any(|t| t == table), "{table}: {tables:?}");
     }
+    // A non-unique index counts: the 0002 instance event index adds action
+    // and object_id to the key columns of audit_event.
+    let audit_keys: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT col FROM ({columns}) c WHERE tbl = 'audit_event' ORDER BY col USING ~<~"
+    )))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_keys, ["action", "id", "object_id", "tenant_id"]);
     let unbounded: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
         r"SELECT tbl, col FROM ({columns}) k
           WHERE NOT EXISTS (

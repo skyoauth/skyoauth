@@ -1,0 +1,761 @@
+//! The keyset version writes (S4-3): the create of a version of a tenant's
+//! keyset, and its enable or disable (see the module docs of
+//! [`crate::admin_http`], "Keyset versions").
+//!
+//! The tenant and the keyset are the path's, never the body's: the body
+//! names neither. A create is exactly: the peer and the request's bytes
+//! ([`AdminWrite`] with the upload's bound, [`parameter`], the window), the
+//! credential ([`authenticate`], on the pool, so a credential that
+//! authenticates no one takes no validation worker), [`validate_upload`] of
+//! the raw set against the state's allowed algorithms on the Stage A pool,
+//! outside any transaction, then [`run_write`] with
+//! [`submit_create_version`] and the same allowed set. An enable is
+//! [`submit_enable_version`] and a disable [`disable_version`], which is
+//! never gated. The gate (`widening_second_approver`, `single_actor_mode`)
+//! is the library's: it decides whether a create or an enable applies at
+//! once (201 or 200) or waits for a second approver (202).
+
+use std::str::FromStr;
+use std::time::SystemTime;
+
+use axum::extract::{Path, State, rejection::PathRejection};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, Unexpected};
+use serde_json::Value;
+use sqlx::{Postgres, Transaction};
+
+use super::objects::KeysetVersionObject;
+use super::operations::OperationBody;
+use super::write::{
+    AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
+    required, run_write,
+};
+use super::{AdminHttpError, AdminState};
+use crate::ids::IdKind;
+use crate::operation::{Gated, Submission, from_microseconds};
+use crate::persistence::registry::{
+    EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, RegistryError, Status,
+    TrustKeysetVersion,
+};
+use crate::trust::keyset::read_version_identity;
+use crate::trust::{
+    KeysetAudit, KeysetWriteError, NewKeysetVersion, disable_version, submit_create_version,
+    submit_enable_version, validate_upload,
+};
+
+/// A version's `status` on the wire, as [`status`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WireStatus {
+    Enabled,
+    Disabled,
+}
+
+/// The `deserialize_with` of a body's `status`: a JSON string, parsed as
+/// the registry parses a stored status ([`Status`]'s `FromStr`), so the
+/// strings `"enabled"` and `"disabled"` and nothing else. No derived
+/// `Deserialize`: serde's enum forms (`{"enabled":null}` and the like) are
+/// not a string, and a malformed body (400).
+fn status<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireStatus, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    match Status::from_str(&text) {
+        Ok(Status::Enabled) => Ok(WireStatus::Enabled),
+        Ok(Status::Disabled) => Ok(WireStatus::Disabled),
+        Err(_) => Err(de::Error::invalid_value(
+            Unexpected::Str(&text),
+            &r#""enabled" or "disabled""#,
+        )),
+    }
+}
+
+impl From<WireStatus> for Status {
+    fn from(status: WireStatus) -> Self {
+        match status {
+            WireStatus::Enabled => Self::Enabled,
+            WireStatus::Disabled => Self::Disabled,
+        }
+    }
+}
+
+/// The body of a create: the raw JWK set (`public_jwks`, an object, which
+/// [`validate_upload`] checks), the window (`effective_at` and
+/// `expires_at`, whole microseconds since the Unix epoch, as
+/// `OperationBody.expires_at`; `expires_at` is `null` for no expiry, and
+/// required), the `status` and the `provenance` (an object), all required,
+/// and `acknowledge_widening`, which may be left out (false). No tenant,
+/// keyset or version ID: the path names the first two, the server
+/// generates the third.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateBody {
+    public_jwks: JsonObject,
+    effective_at: i64,
+    #[serde(deserialize_with = "required")]
+    expires_at: Option<i64>,
+    #[serde(deserialize_with = "status")]
+    status: WireStatus,
+    provenance: JsonObject,
+    #[serde(default)]
+    acknowledge_widening: bool,
+}
+
+/// The body of an enable or a disable: the new `status` and the version's
+/// `expected_revision`, both required, and `acknowledge_widening`, which
+/// may be left out (false) and which only an enable needs. A version's
+/// window, keys and provenance are immutable, so `status` is its one
+/// mutable member.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StatusBody {
+    #[serde(deserialize_with = "status")]
+    status: WireStatus,
+    expected_revision: i64,
+    #[serde(default)]
+    acknowledge_widening: bool,
+}
+
+/// A submitted time: whole microseconds since the Unix epoch, within the
+/// range the registry stores ([`EARLIEST_MICROSECONDS`] to
+/// [`LATEST_MICROSECONDS`]); outside it, 400 `invalid_request`, from the
+/// request's bytes (the registry would refuse it at the write, or at the
+/// approve of a pending create).
+fn time(microseconds: i64) -> Result<SystemTime, AdminHttpError> {
+    if !(EARLIEST_MICROSECONDS..=LATEST_MICROSECONDS).contains(&microseconds) {
+        return Err(AdminHttpError::INVALID_REQUEST);
+    }
+    from_microseconds(microseconds).ok_or(AdminHttpError::INVALID_REQUEST)
+}
+
+/// A create's window: both times in range ([`time`]), and an `expires_at`,
+/// when set, after `effective_at`. An empty window is 400 from the
+/// request's bytes, whatever the gate: the `0004` validity check would
+/// refuse it at the insert, and only at the approve of a pending create
+/// (D7).
+fn window(
+    effective_at: i64,
+    expires_at: Option<i64>,
+) -> Result<(SystemTime, Option<SystemTime>), AdminHttpError> {
+    let start = time(effective_at)?;
+    let end = expires_at.map(time).transpose()?;
+    if expires_at.is_some_and(|expires_at| expires_at <= effective_at) {
+        return Err(AdminHttpError::INVALID_REQUEST);
+    }
+    Ok((start, end))
+}
+
+/// The answer of a gated write: the applied version, as `applied` wraps it
+/// (201 for a create, 200 for an enable), or the pending operation (202),
+/// read back in the write's transaction.
+async fn written(
+    transaction: &mut Transaction<'static, Postgres>,
+    tenant_id: &str,
+    gated: Gated<TrustKeysetVersion>,
+    applied: fn(KeysetVersionObject) -> Written<KeysetVersionObject, OperationBody>,
+) -> Result<Written<KeysetVersionObject, OperationBody>, KeysetWriteError> {
+    match gated {
+        Gated::Applied(version) => KeysetVersionObject::try_from(version)
+            .map(applied)
+            .map_err(KeysetWriteError::Registry),
+        Gated::Pending(pending) => OperationBody::pending(transaction, Some(tenant_id), &pending)
+            .await
+            .map(Written::Pending)
+            .map_err(KeysetWriteError::Registry),
+    }
+}
+
+/// The version `version_id` of `tenant_id` belongs to the path's
+/// `keyset_id`: a version of another keyset of the tenant is
+/// [`RegistryError::NotFound`] (404), and the write, already done in the
+/// transaction, is rolled back with it. Run after the library call, which
+/// authorized the caller for the tenant first (so the 404 tells no
+/// unauthorized caller that the version exists); the keyset of a version is
+/// immutable.
+async fn in_keyset(
+    transaction: &mut Transaction<'static, Postgres>,
+    tenant_id: &str,
+    version_id: &str,
+    keyset_id: &str,
+) -> Result<(), KeysetWriteError> {
+    let identity = read_version_identity(transaction, tenant_id, version_id).await?;
+    if identity.keyset_id == keyset_id {
+        Ok(())
+    } else {
+        Err(KeysetWriteError::Registry(RegistryError::NotFound))
+    }
+}
+
+/// Whether a status change's `err` can only come after the library read
+/// the version (its identity, its revision or its keys), and so after it
+/// authorized the caller for the tenant: a moved revision, the overlap
+/// check, the cap and the stored keys' checks. Every other error can come
+/// before (a refused or retryable authorization, the flag, the policy row,
+/// the tenant's status) or says the version is missing; it is answered as
+/// it is, without the keyset check, which would otherwise turn it into a
+/// 404 that tells an unauthorized caller what the tenant holds.
+fn after_the_version_read(err: &KeysetWriteError) -> bool {
+    match err {
+        KeysetWriteError::Overlap(_)
+        | KeysetWriteError::TooManyEnabledVersions
+        | KeysetWriteError::StoredVersion { .. }
+        | KeysetWriteError::StoredFingerprintMismatch => true,
+        KeysetWriteError::Registry(err) => match err {
+            RegistryError::StaleRevision => true,
+            RegistryError::NotFound
+            | RegistryError::AlreadyExists { .. }
+            | RegistryError::Invariant { .. }
+            | RegistryError::Guard
+            | RegistryError::UnreadableTimestamp { .. }
+            | RegistryError::Retry(_)
+            | RegistryError::Other(_)
+            | RegistryError::ReservedActorId
+            | RegistryError::RequiredPredicate { .. } => false,
+        },
+        KeysetWriteError::Unauthorized
+        | KeysetWriteError::Upload(_)
+        | KeysetWriteError::PrivateMemberInProvenance
+        | KeysetWriteError::UnsupportedIsolation
+        | KeysetWriteError::WorkerUnavailable
+        | KeysetWriteError::ValidationBusy
+        | KeysetWriteError::WideningNotAcknowledged
+        | KeysetWriteError::PolicyUnavailable
+        | KeysetWriteError::TenantDisabled => false,
+    }
+}
+
+/// A status change's `result`, held to the path's keyset ([`in_keyset`]):
+/// on `Ok`, and on an error [`after_the_version_read`], a version of
+/// another keyset of the tenant is 404, the bytes of a missing one, so
+/// neither a success nor such an error says that it exists. Any other
+/// error is returned as it is.
+async fn on_the_path<T>(
+    transaction: &mut Transaction<'static, Postgres>,
+    (tenant_id, keyset_id, version_id): (&str, &str, &str),
+    result: Result<T, KeysetWriteError>,
+) -> Result<T, KeysetWriteError> {
+    match result {
+        Ok(value) => {
+            in_keyset(transaction, tenant_id, version_id, keyset_id).await?;
+            Ok(value)
+        }
+        Err(err) if after_the_version_read(&err) => {
+            in_keyset(transaction, tenant_id, version_id, keyset_id).await?;
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// `POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: 201 with
+/// the version when the create applied, 202 with the pending operation when
+/// it needs a second approver.
+pub(super) async fn create(
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    write: AdminWrite<CreateBody, KEYSET_UPLOAD_BODY_LIMIT>,
+) -> Result<Written<KeysetVersionObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body } = write;
+    let Path((tenant_id, keyset_id)) = parameter(path)?;
+    no_nul([tenant_id.as_str(), keyset_id.as_str()])?;
+    let CreateBody {
+        public_jwks,
+        effective_at,
+        expires_at,
+        status,
+        provenance,
+        acknowledge_widening,
+    } = body;
+    let (effective_at, expires_at) = window(effective_at, expires_at)?;
+    authenticate(&state, &peer).await?;
+    let keys = validate_upload(Value::Object(public_jwks), state.allowed)
+        .await
+        .map_err(|err| failed(&err))?;
+    let kinds = [
+        IdKind::TrustKeysetVersion,
+        IdKind::AdministrativeOperation,
+        IdKind::AuditEvent,
+    ];
+    run_write(&state, &peer, kinds, |transaction, call| {
+        Box::pin(async move {
+            let [version_id, operation_id, event_id] = &call.ids;
+            let submission = Submission {
+                public_identity: call.public_identity,
+                acknowledge_widening,
+                operation_id,
+                event_id,
+                now: call.now,
+            };
+            let new = NewKeysetVersion {
+                id: version_id,
+                tenant_id: &tenant_id,
+                keyset_id: &keyset_id,
+                keys: &keys,
+                effective_at,
+                expires_at,
+                status: status.into(),
+                provenance: &provenance,
+            };
+            let gated = submit_create_version(transaction, &submission, &new, call.allowed).await?;
+            written(transaction, &tenant_id, gated, Written::Created).await
+        })
+    })
+    .await
+}
+
+/// `PATCH /admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}`:
+/// `"enabled"` is the gated enable (200 applied, 202 pending), `"disabled"`
+/// the disable, never gated (200).
+pub(super) async fn update(
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    write: AdminWrite<StatusBody>,
+) -> Result<Written<KeysetVersionObject, OperationBody>, AdminHttpError> {
+    let AdminWrite { peer, body } = write;
+    let Path((tenant_id, keyset_id, version_id)) = parameter(path)?;
+    no_nul([tenant_id.as_str(), keyset_id.as_str(), version_id.as_str()])?;
+    let StatusBody {
+        status,
+        expected_revision,
+        acknowledge_widening,
+    } = body;
+    match status {
+        WireStatus::Enabled => {
+            let kinds = [IdKind::AdministrativeOperation, IdKind::AuditEvent];
+            run_write(&state, &peer, kinds, |transaction, call| {
+                Box::pin(async move {
+                    let [operation_id, event_id] = &call.ids;
+                    let submission = Submission {
+                        public_identity: call.public_identity,
+                        acknowledge_widening,
+                        operation_id,
+                        event_id,
+                        now: call.now,
+                    };
+                    let result = submit_enable_version(
+                        transaction,
+                        &submission,
+                        &tenant_id,
+                        &version_id,
+                        expected_revision,
+                    )
+                    .await;
+                    let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());
+                    let gated = on_the_path(transaction, ids, result).await?;
+                    written(transaction, &tenant_id, gated, Written::Updated).await
+                })
+            })
+            .await
+        }
+        WireStatus::Disabled => {
+            run_write(&state, &peer, [IdKind::AuditEvent], |transaction, call| {
+                Box::pin(async move {
+                    let [event_id] = &call.ids;
+                    let audit = KeysetAudit {
+                        event_id,
+                        now: call.now,
+                    };
+                    let result = disable_version(
+                        transaction,
+                        call.public_identity,
+                        &tenant_id,
+                        &version_id,
+                        expected_revision,
+                        &audit,
+                    )
+                    .await;
+                    let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());
+                    let version = on_the_path(transaction, ids, result).await?;
+                    written(
+                        transaction,
+                        &tenant_id,
+                        Gated::Applied(version),
+                        Written::Updated,
+                    )
+                    .await
+                })
+            })
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        extract::{FromRequest, Request},
+        http::header,
+    };
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+    use crate::admin_http::AdminPeer;
+    use crate::admin_http::write::WRITE_BODY_LIMIT;
+
+    /// `body` as the request layer reads a write body with the bound
+    /// `LIMIT` (with a peer).
+    async fn parse<T: DeserializeOwned + Send, const LIMIT: usize>(
+        body: &str,
+    ) -> Result<T, AdminHttpError> {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        request.extensions_mut().insert(
+            AdminPeer::from_peer_spki(&[
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51, 0xf4,
+                0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb, 0x53, 0x90,
+                0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51, 0x8d, 0x91, 0x63,
+                0xf0, 0xe4,
+            ])
+            .unwrap(),
+        );
+        Ok(AdminWrite::<T, LIMIT>::from_request(request, &())
+            .await?
+            .body)
+    }
+
+    /// A create body, as the create route reads it.
+    async fn create_body(body: &str) -> Result<CreateBody, AdminHttpError> {
+        parse::<CreateBody, KEYSET_UPLOAD_BODY_LIMIT>(body).await
+    }
+
+    /// A status body, as the update route reads it.
+    async fn status_body(body: &str) -> Result<StatusBody, AdminHttpError> {
+        parse::<StatusBody, WRITE_BODY_LIMIT>(body).await
+    }
+
+    const JWKS: &str = r#"{"keys":[{"kty":"EC","kid":"k1","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]}"#;
+
+    /// A create body with `members` (JSON text, each `"name":value`)
+    /// joined into one object.
+    fn object(members: &[&str]) -> String {
+        format!("{{{}}}", members.join(","))
+    }
+
+    /// The members of a valid create body, `acknowledge_widening` left out.
+    fn create_members() -> Vec<String> {
+        vec![
+            format!(r#""public_jwks":{JWKS}"#),
+            r#""effective_at":1790000000123456"#.to_owned(),
+            r#""expires_at":null"#.to_owned(),
+            r#""status":"enabled""#.to_owned(),
+            r#""provenance":{"supplied_by":"operator"}"#.to_owned(),
+        ]
+    }
+
+    /// A valid create body with `name`'s member replaced by `value` (`None`:
+    /// left out), and `extra` members added.
+    fn create_with(name: &str, value: Option<&str>, extra: &[&str]) -> String {
+        let mut members: Vec<String> = create_members()
+            .into_iter()
+            .filter_map(|member| {
+                if member.starts_with(&format!("\"{name}\":")) {
+                    value.map(|value| format!(r#""{name}":{value}"#))
+                } else {
+                    Some(member)
+                }
+            })
+            .collect();
+        members.extend(extra.iter().map(|member| (*member).to_owned()));
+        let members: Vec<&str> = members.iter().map(String::as_str).collect();
+        object(&members)
+    }
+
+    /// A valid create body of exactly `size` bytes: its provenance padded.
+    fn create_of_size(size: usize) -> String {
+        let empty = create_with("provenance", Some(r#"{"pad":""}"#), &[]);
+        let pad = "a".repeat(size - empty.len());
+        let body = create_with("provenance", Some(&format!(r#"{{"pad":"{pad}"}}"#)), &[]);
+        assert_eq!(body.len(), size);
+        body
+    }
+
+    #[tokio::test]
+    async fn a_create_body_and_its_optional_acknowledgement() {
+        let body = create_body(&create_with("status", Some(r#""enabled""#), &[]))
+            .await
+            .unwrap();
+        assert_eq!(body.public_jwks["keys"][0]["kid"], "k1");
+        assert_eq!(body.effective_at, 1_790_000_000_123_456);
+        assert_eq!(body.expires_at, None);
+        assert_eq!(body.status, WireStatus::Enabled);
+        assert_eq!(body.provenance["supplied_by"], "operator");
+        assert!(!body.acknowledge_widening);
+        let body = create_body(&create_with(
+            "expires_at",
+            Some("1790000000123457"),
+            &[r#""acknowledge_widening":true"#, r#""status":"disabled""#],
+        ))
+        .await;
+        // `status` twice: refused below; here it replaces nothing.
+        assert_eq!(body.unwrap_err(), AdminHttpError::INVALID_REQUEST);
+        let body = create_body(&create_with(
+            "status",
+            Some(r#""disabled""#),
+            &[r#""acknowledge_widening":true"#],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(body.status, WireStatus::Disabled);
+        assert!(body.acknowledge_widening);
+        let body = create_body(&create_with(
+            "expires_at",
+            Some("-5"),
+            &[r#""acknowledge_widening":false"#],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(body.expires_at, Some(-5));
+        assert!(!body.acknowledge_widening);
+        // Member order is free; the extremes of an `i64` parse (the window
+        // refuses them later).
+        let body = create_body(&format!(
+            r#"{{"provenance":{{}},"status":"enabled","expires_at":9223372036854775807,"effective_at":-9223372036854775808,"public_jwks":{JWKS}}}"#
+        ))
+        .await
+        .unwrap();
+        assert_eq!(body.effective_at, i64::MIN);
+        assert_eq!(body.expires_at, Some(i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_create_body_is_400() {
+        let mut bodies = Vec::new();
+        // Each required member missing, `expires_at` (nullable) included.
+        for name in [
+            "public_jwks",
+            "effective_at",
+            "expires_at",
+            "status",
+            "provenance",
+        ] {
+            bodies.push(create_with(name, None, &[]));
+        }
+        // Unknown and read-only members: the path's tenant and keyset, the
+        // server's ID, fingerprint and revision, an update's revision.
+        for extra in [
+            r#""tenant_id":"ten_a""#,
+            r#""keyset_id":"ks_1""#,
+            r#""id":"tkv_1""#,
+            r#""fingerprint":"fp""#,
+            r#""revision":1"#,
+            r#""expected_revision":0"#,
+            r#""keys":[]"#,
+            r#""Status":"enabled""#,
+        ] {
+            bodies.push(create_with("status", Some(r#""enabled""#), &[extra]));
+        }
+        // Repeated members.
+        for repeated in [
+            r#""status":"enabled""#,
+            r#""effective_at":1"#,
+            r#""acknowledge_widening":true,"acknowledge_widening":true"#,
+        ] {
+            bodies.push(create_with("status", Some(r#""enabled""#), &[repeated]));
+        }
+        bodies.push(create_with(
+            "public_jwks",
+            Some(r#"{"keys":[{"kid":"a","kid":"b"}]}"#),
+            &[],
+        ));
+        // Wrong types, and `null` for a member that is not nullable.
+        for (name, value) in [
+            ("effective_at", r#""1790000000123456""#),
+            ("effective_at", "1.5"),
+            ("effective_at", "1e3"),
+            ("effective_at", "9223372036854775808"),
+            ("effective_at", "-9223372036854775809"),
+            ("effective_at", "null"),
+            ("expires_at", r#""never""#),
+            ("expires_at", "2.0"),
+            ("expires_at", "9223372036854775808"),
+            ("status", "null"),
+            ("status", "1"),
+            ("status", r#""Enabled""#),
+            ("status", r#""ENABLED""#),
+            ("status", r#""pending""#),
+            ("status", r#""""#),
+            ("status", r#"["enabled"]"#),
+            // serde's enum forms, not a string.
+            ("status", r#"{"enabled":null}"#),
+            ("status", r#"{"disabled":null}"#),
+            ("status", r#"{"enabled":[]}"#),
+            ("status", "{}"),
+            ("status", "true"),
+            ("status", "0.5"),
+            ("provenance", "null"),
+            ("provenance", "[]"),
+            ("provenance", r#""operator""#),
+            ("public_jwks", "null"),
+            ("public_jwks", "[]"),
+            ("public_jwks", r#""{\"keys\":[]}""#),
+        ] {
+            bodies.push(create_with(name, Some(value), &[]));
+        }
+        for flag in ["null", r#""true""#, "1"] {
+            let member = format!(r#""acknowledge_widening":{flag}"#);
+            bodies.push(create_with("status", Some(r#""enabled""#), &[&member]));
+        }
+        // A NUL in any string, at any depth.
+        bodies.push(create_with(
+            "provenance",
+            Some(r#"{"supplied_by":"a\u0000b"}"#),
+            &[],
+        ));
+        bodies.push(create_with("provenance", Some(r#"{"a\u0000":1}"#), &[]));
+        bodies.push(create_with(
+            "public_jwks",
+            Some(r#"{"keys":[{"kty":"EC","kid":"\u0000"}]}"#),
+            &[],
+        ));
+        // Not one JSON object.
+        bodies.push(format!("[{}]", create_with("status", None, &[])));
+        bodies.push(format!(r#"[{JWKS},1790000000123456,null,"enabled",{{}}]"#));
+        bodies.push("null".to_owned());
+        bodies.push("{}".to_owned());
+        bodies.push(String::new());
+        for body in bodies {
+            assert_eq!(
+                create_body(&body).await.unwrap_err(),
+                AdminHttpError::INVALID_REQUEST,
+                "{body}"
+            );
+        }
+    }
+
+    /// The create's bound is the upload's, 128 KiB on the raw bytes: exactly
+    /// the bound is read, one byte more is 400; the default bound would
+    /// refuse a body the upload's takes.
+    #[tokio::test]
+    async fn the_create_body_is_bounded_at_128_kib() {
+        assert_eq!(KEYSET_UPLOAD_BODY_LIMIT, 128 * 1024);
+        let at = create_body(&create_of_size(KEYSET_UPLOAD_BODY_LIMIT))
+            .await
+            .unwrap();
+        assert_eq!(at.status, WireStatus::Enabled);
+        assert!(
+            create_body(&create_of_size(WRITE_BODY_LIMIT + 1))
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            create_body(&create_of_size(KEYSET_UPLOAD_BODY_LIMIT + 1))
+                .await
+                .unwrap_err(),
+            AdminHttpError::INVALID_REQUEST
+        );
+        let default =
+            parse::<CreateBody, WRITE_BODY_LIMIT>(&create_of_size(WRITE_BODY_LIMIT + 1)).await;
+        assert_eq!(default.unwrap_err(), AdminHttpError::INVALID_REQUEST);
+    }
+
+    /// The window: each time within the registry's range, both ends
+    /// included, and a set `expires_at` after `effective_at`.
+    #[test]
+    fn the_window_is_in_range_and_not_empty() {
+        let at = |micros: i64| from_microseconds(micros).unwrap();
+        assert_eq!(window(0, None), Ok((SystemTime::UNIX_EPOCH, None)));
+        assert_eq!(window(-5, Some(7)), Ok((at(-5), Some(at(7)))));
+        assert_eq!(window(1, Some(2)), Ok((at(1), Some(at(2)))));
+        assert_eq!(
+            window(EARLIEST_MICROSECONDS, Some(LATEST_MICROSECONDS)),
+            Ok((at(EARLIEST_MICROSECONDS), Some(at(LATEST_MICROSECONDS))))
+        );
+        assert_eq!(
+            window(LATEST_MICROSECONDS, None),
+            Ok((at(LATEST_MICROSECONDS), None))
+        );
+        for (effective_at, expires_at) in [
+            (EARLIEST_MICROSECONDS - 1, None),
+            (i64::MIN, None),
+            (i64::MAX, None),
+            (0, Some(i64::MAX)),
+            (0, Some(EARLIEST_MICROSECONDS - 1)),
+            (0, Some(0)),
+            (1, Some(0)),
+            (LATEST_MICROSECONDS, Some(LATEST_MICROSECONDS)),
+        ] {
+            assert_eq!(
+                window(effective_at, expires_at),
+                Err(AdminHttpError::INVALID_REQUEST),
+                "{effective_at} {expires_at:?}"
+            );
+        }
+        assert_eq!(EARLIEST_MICROSECONDS, -210_866_803_200_000_000);
+        assert_eq!(LATEST_MICROSECONDS, i64::MAX - 1);
+    }
+
+    #[test]
+    fn the_wire_status_maps_to_the_stored_one() {
+        assert_eq!(Status::from(WireStatus::Enabled), Status::Enabled);
+        assert_eq!(Status::from(WireStatus::Disabled), Status::Disabled);
+    }
+
+    #[tokio::test]
+    async fn a_status_body_and_its_optional_acknowledgement() {
+        let body = status_body(r#"{"status":"enabled","expected_revision":3}"#)
+            .await
+            .unwrap();
+        assert_eq!(body.status, WireStatus::Enabled);
+        assert_eq!(body.expected_revision, 3);
+        assert!(!body.acknowledge_widening);
+        let body = status_body(
+            r#"{"acknowledge_widening":true,"expected_revision":-1,"status":"disabled"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body.status, WireStatus::Disabled);
+        assert_eq!(body.expected_revision, -1);
+        assert!(body.acknowledge_widening);
+    }
+
+    /// Any member but the three is refused, not ignored: a version's other
+    /// members are immutable.
+    #[tokio::test]
+    async fn a_malformed_status_body_is_400() {
+        for body in [
+            "{}",
+            r#"{"status":"enabled"}"#,
+            r#"{"expected_revision":1}"#,
+            r#"{"acknowledge_widening":true,"expected_revision":1}"#,
+            r#"{"status":"enabled","expected_revision":1,"effective_at":1}"#,
+            r#"{"status":"enabled","expected_revision":1,"expires_at":null}"#,
+            r#"{"status":"enabled","expected_revision":1,"provenance":{}}"#,
+            r#"{"status":"enabled","expected_revision":1,"public_jwks":{}}"#,
+            r#"{"status":"enabled","expected_revision":1,"tenant_id":"ten_a"}"#,
+            r#"{"status":"enabled","expected_revision":1,"keyset_id":"ks_1"}"#,
+            r#"{"status":"enabled","expected_revision":1,"revision":2}"#,
+            r#"{"status":"enabled","status":"disabled","expected_revision":1}"#,
+            r#"{"status":"enabled","expected_revision":1,"expected_revision":1}"#,
+            r#"{"status":null,"expected_revision":1}"#,
+            r#"{"status":true,"expected_revision":1}"#,
+            r#"{"status":"Enabled","expected_revision":1}"#,
+            r#"{"status":"pending","expected_revision":1}"#,
+            // serde's enum forms, and other non-strings.
+            r#"{"status":{"enabled":null},"expected_revision":1}"#,
+            r#"{"status":{"disabled":null},"expected_revision":1}"#,
+            r#"{"status":{"enabled":[]},"expected_revision":1}"#,
+            r#"{"status":{},"expected_revision":1}"#,
+            r#"{"status":1,"expected_revision":1}"#,
+            r#"{"status":["disabled"],"expected_revision":1}"#,
+            r#"{"status":"enabled","expected_revision":null}"#,
+            r#"{"status":"enabled","expected_revision":"1"}"#,
+            r#"{"status":"enabled","expected_revision":1.0}"#,
+            r#"{"status":"enabled","expected_revision":9223372036854775808}"#,
+            r#"{"status":"enabled","expected_revision":1,"acknowledge_widening":null}"#,
+            r#"{"status":"enabled","expected_revision":1,"acknowledge_widening":"yes"}"#,
+            r#"{"status":"enabled","expected_revision":1,"\u0000":1}"#,
+            r#"{"status":"enab\u0000led","expected_revision":1}"#,
+            r#"["enabled",1]"#,
+            r#"["enabled",1,true]"#,
+            "null",
+        ] {
+            assert_eq!(
+                status_body(body).await.unwrap_err(),
+                AdminHttpError::INVALID_REQUEST,
+                "{body}"
+            );
+        }
+    }
+}

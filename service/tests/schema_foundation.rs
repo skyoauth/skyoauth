@@ -1386,6 +1386,86 @@ async fn audit_event_references_its_tenant_and_needs_a_unique_sequence_and_times
     db.drop([pool]).await;
 }
 
+/// SQL for incompressible text: the md5 hex digests of `blocks` consecutive
+/// integers from `first`, 32 bytes each.
+fn md5_hex(first: u32, blocks: u32) -> String {
+    format!(
+        "(SELECT string_agg(md5(i::text), '' ORDER BY i) FROM generate_series({first}, {}) i)",
+        first + blocks - 1
+    )
+}
+
+/// `audit_event.action` and `object_id` are keys of the instance event
+/// index, so each has a named 255-byte bound (amended in place, 2026-12-10):
+/// 256 or 3008 incompressible bytes, the second over the btree limit, or
+/// 256 bytes in 128 characters fail with `23514` from the named check,
+/// never with the btree error `54000`, in an instance-scope event (a row of
+/// the partial index) and in a tenant-scope one. An instance-scope event
+/// with an incompressible 255-byte action and object ID fits the index.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn audit_event_action_and_object_id_are_bounded_below_the_index_limit() {
+    let (db, pool) = migrated().await;
+    run(&pool, TENANTS).await;
+    let event = |tenant: &str, action: &str, object_id: &str| {
+        format!(
+            "INSERT INTO audit_event
+                 (id, tenant_id, sequence, timestamp, actor, action, object_id, outcome)
+             VALUES ('evt_1', {tenant}, 1, now(), 'adm_1', {action}, {object_id}, 'success');
+             UPDATE audit_chain_head SET sequence = 1, head_hash = '\\x01'"
+        )
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    for value in [
+        md5_hex(1, 8),
+        md5_hex(1, 94),
+        "repeat('é', 128)".to_string(),
+    ] {
+        for tenant in ["NULL", "'ten_a'"] {
+            for (sql, constraint) in [
+                (
+                    event(tenant, &value, "'ten_a'"),
+                    "audit_event_action_octet_length_check",
+                ),
+                (
+                    event(tenant, "'tenant.update'", &value),
+                    "audit_event_object_id_octet_length_check",
+                ),
+            ] {
+                let err = sqlx::raw_sql(AssertSqlSafe(sql.clone()))
+                    .execute(&mut *conn)
+                    .await
+                    .expect_err(&sql);
+                assert_eq!(sqlstate(&err), "23514", "{sql}: {err}");
+                assert_eq!(
+                    err.as_database_error().and_then(|e| e.constraint()),
+                    Some(constraint),
+                    "{sql}: {err}"
+                );
+            }
+        }
+    }
+    drop(conn);
+    assert_eq!(count(&pool, "SELECT count(*) FROM audit_event").await, 0);
+    let (action, object_id) = (
+        format!("left({}, 255)", md5_hex(1000, 8)),
+        format!("left({}, 255)", md5_hex(2000, 8)),
+    );
+    sqlx::raw_sql(AssertSqlSafe(event("NULL", &action, &object_id)))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lengths: (i32, i32) = sqlx::query_as(
+        "SELECT octet_length(action), octet_length(object_id) FROM audit_event
+         WHERE tenant_id IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lengths, (255, 255));
+    db.drop([pool]).await;
+}
+
 /// Waits until the backend `blocked` waits for a lock held by `holder`.
 async fn wait_until_blocked(pool: &PgPool, blocked: i32, holder: i32) {
     tokio::time::timeout(Duration::from_secs(10), async {

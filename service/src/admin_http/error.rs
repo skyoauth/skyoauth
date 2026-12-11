@@ -348,6 +348,7 @@ pub fn from_keyset_write(err: &KeysetWriteError) -> AdminHttpError {
             AdminHttpError::retry(ErrorCode::AuthUnavailable)
         }
         KeysetWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
+        KeysetWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
         KeysetWriteError::Registry(err) => from_registry(err),
     }
 }
@@ -454,7 +455,8 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | KeysetWriteError::WorkerUnavailable
             | KeysetWriteError::ValidationBusy
             | KeysetWriteError::WideningNotAcknowledged
-            | KeysetWriteError::PolicyUnavailable),
+            | KeysetWriteError::PolicyUnavailable
+            | KeysetWriteError::TenantDisabled),
         ) => from_keyset_write(err),
         ApprovalError::Source(
             err @ (SourceWriteError::Unauthorized
@@ -889,6 +891,7 @@ mod tests {
             (KeysetWriteError::ValidationBusy, RETRY),
             (KeysetWriteError::WideningNotAcknowledged, WIDENING),
             (KeysetWriteError::PolicyUnavailable, RETRY),
+            (KeysetWriteError::TenantDisabled, TENANT_DISABLED),
             (
                 KeysetWriteError::Registry(RegistryError::StaleRevision),
                 STALE,
@@ -930,7 +933,7 @@ mod tests {
 
     #[test]
     fn the_keyset_and_source_tables() {
-        check(from_keyset_write, keyset_rows(), 13);
+        check(from_keyset_write, keyset_rows(), 14);
         check(from_source_write, source_rows(), 8);
     }
 

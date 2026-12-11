@@ -210,6 +210,34 @@ requires revision 1 on insert and exactly +1 on every update. The
   | `audit_event_tenant_id_sequence_idx`                 | a tenant's events in chain order        |
   | `audit_event_instance_action_object_id_sequence_idx` | an instance's latest event of an action |
 
+- **Instance event index bounds** (amended in place on 2026-12-10 under
+  the pre-beta exception, "Conventions"; lead decision, 2026-12-10). The
+  index above is the first btree over `audit_event.action` and
+  `object_id`, so an instance-scope event with either over about 2.7 kB
+  would fail to insert with the btree error `54000`. Each column gets a
+  named 255-byte bound, as the `0005` bounds of `audit_event.id` and
+  `tenant_id` ("What 0005 adds", "`0002` key bounds"), on the column in
+  `0002`, beside the index it protects, as `principal.name` got its bound
+  ("Principal names" below): an over-long value fails with `23514` naming
+  the check, in every event, instance-scope or not, which the registry
+  maps to `Invariant` of kind `Check` naming the constraint. No legitimate
+  value comes near it. `object_id` is always the ID of a row the event
+  audits: an ID the service generates (at most 31 bytes, `ids.rs`), the
+  `instance_id` or another key column, each at most 255 bytes. `action`
+  is checked only for being non-empty in the database, but
+  `append_audit_event` writes only a name of the closed action table, the
+  longest 42 bytes (`instance_security_policy.change_algorithms`), and
+  refuses any other before a statement, so the bound on it holds back raw
+  SQL only. The test `every_key_column_of_the_schema_has_a_named_bound`
+  now checks the key columns of every index, unique or not. The amendment
+  changes the checksum of `0002` again: a database created from the
+  earlier text is recreated, not migrated.
+
+  | Constraint                                 | Rule                                      |
+  | ------------------------------------------ | ----------------------------------------- |
+  | `audit_event_action_octet_length_check`    | `audit_event.action` at most 255 bytes    |
+  | `audit_event_object_id_octet_length_check` | `audit_event.object_id` at most 255 bytes |
+
 - **Principal names** (amended in place on 2026-11-24 under the pre-beta
   exception, "Conventions"). `principal_tenant_id_kind_name_key`,
   `UNIQUE (tenant_id, kind, name)`, makes a principal's `name` unique
@@ -991,7 +1019,9 @@ below. A database created from an earlier `0005` is recreated.
   `egress_allowlist_entry_id_octet_length_check` to the `0002` tables, as
   `0004` did for `principal`, rather than amending `0002` (the
   forward-only rule was in force when `0005` was written). An over-long
-  value fails with `23514`. The test
+  value fails with `23514`. `audit_event.action` and `object_id` are
+  bounded in `0002` itself since its 2026-12-10 amendment ("Instance event
+  index bounds" under "What 0002 adds"). The test
   `every_key_column_of_the_schema_has_a_named_bound` checks every unique
   and foreign-key column of every table. Up to `0004` the database accepts
   longer values, and `0005` validates the new checks against existing
@@ -3223,7 +3253,10 @@ Other bad input fails at a statement: a missing tenant at the tenant lock,
 before the head lock, with the error the insert's foreign key gave
 (`Invariant` naming `audit_event_tenant_id_fkey`; the transaction is not
 aborted); a NUL character at the first statement that binds it (`Other`); a
-revision below 1 at the insert (`Invariant`); and a `sequence` above
+revision below 1 or an `object_id` over 255 bytes at the insert
+(`Invariant`; for the `object_id`, of kind `Check` naming
+`audit_event_object_id_octet_length_check`, since the 2026-12-10
+amendment of `0002`); and a `sequence` above
 `2^53 - 1` after the head lock (`Other`). The envelope is RFC 8785
 canonical JSON with every member present (`null` when absent), the
 timestamp RFC 3339 with six fractional digits and `Z`, and the actor the

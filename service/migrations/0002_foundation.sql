@@ -380,8 +380,17 @@ CREATE TABLE audit_event (
     -- inferred).
     timestamp          timestamptz NOT NULL,
     actor              text COLLATE "C" NOT NULL CHECK (actor <> ''),
-    action             text COLLATE "C" NOT NULL CHECK (action <> ''),
-    object_id          text COLLATE "C" NOT NULL CHECK (object_id <> ''),
+    -- action and object_id are keys of the instance event index below, so
+    -- each has a named 255-byte bound, as the IDs have (0005): an over-long
+    -- value fails with 23514, never with the btree error 54000 (amended in
+    -- place, pre-beta, 2026-12-10). object_id is an ID, and the service's
+    -- action names are far shorter.
+    action             text COLLATE "C" NOT NULL CHECK (action <> '')
+        CONSTRAINT audit_event_action_octet_length_check
+        CHECK (octet_length(action) <= 255),
+    object_id          text COLLATE "C" NOT NULL CHECK (object_id <> '')
+        CONSTRAINT audit_event_object_id_octet_length_check
+        CHECK (octet_length(object_id) <= 255),
     -- NULL means absent, with no sentinel (inferred): a create has no
     -- previous revision, and tenants and principals carry no revision in the
     -- logical model. The event hash must encode NULL apart from any value.
