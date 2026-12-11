@@ -22,9 +22,11 @@
 //! (401 for a credential that authenticates no one, 403 for a usable one
 //! without it, both before any row is read), then the keyset in that
 //! tenant (404), then the page, so all three see one snapshot. The page is
-//! read without the key sets and holds at most `limit` versions and
-//! [`VERSIONS_PROVENANCE_BUDGET`] bytes of `provenance` (its first version
-//! whatever its size); its `next` is set exactly when a version follows.
+//! read without the key sets and holds at most `limit` versions within
+//! [`VERSIONS_PAGE_BUDGET`]: 1 MiB, counting each version's `provenance` as
+//! PostgreSQL prints the `jsonb` text plus 512 bytes per version; a page
+//! body is at most 1 MiB except a single version larger than that, which is
+//! listed alone. Its `next` is set exactly when a version follows.
 
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -422,21 +424,24 @@ pub(super) async fn update(
 /// last one listed, else `null`. Unlike the operation lists, a full page
 /// with nothing behind it has `next` `null`, and a short page is not the
 /// last unless `next` is `null` (the page is also cut by
-/// [`VERSIONS_PROVENANCE_BUDGET`]).
+/// [`VERSIONS_PAGE_BUDGET`]).
 #[derive(Debug, Serialize)]
 pub(super) struct VersionsPage {
     versions: Vec<KeysetVersionObject>,
     next: Option<String>,
 }
 
-/// The bytes of `provenance` one page of the versions read holds at most,
-/// each version's counted as the length of its text as PostgreSQL prints
-/// it: 1 MiB. A page stops before the version that would take it over,
-/// but always lists its first version (one version's `provenance` is at
-/// most the create's 128 KiB body bound, unless written outside the
-/// service). With the limit of 500 versions, a page could otherwise load
-/// and answer tens of MiB (S4 write router, open item (c)).
-pub(super) const VERSIONS_PROVENANCE_BUDGET: i64 = 1_048_576;
+/// The page budget of the versions read: 1 MiB, counting each version's
+/// `provenance` as PostgreSQL prints the `jsonb` text plus 512 bytes per
+/// version (for the element's other members and the page's own; see
+/// [`list_trust_keyset_version_summaries`]). A page stops before the
+/// version that would take it over, but always lists its first version, so
+/// a page body is at most 1 MiB except a single version larger than that,
+/// which is listed alone (one version's `provenance` is at most the
+/// create's 128 KiB body bound, unless written outside the service). With
+/// the limit of 500 versions, a page could otherwise load and answer tens
+/// of MiB (S4 write router, open item (c)).
+pub(super) const VERSIONS_PAGE_BUDGET: i64 = 1_048_576;
 
 /// The transaction of the versions read (see the module docs), once the
 /// caller holds an enabled `trust_admin` binding on `tenant_id` in it: 401
@@ -462,7 +467,7 @@ async fn trust_admin_read(
 /// the keyset's versions by ID byte-wise, enabled and disabled alike, each
 /// as a write answers it; a keyset the path's tenant does not hold is 404.
 /// The page is read without the key sets and bounded by
-/// [`VERSIONS_PROVENANCE_BUDGET`] as well as `limit`
+/// [`VERSIONS_PAGE_BUDGET`] as well as `limit`
 /// ([`list_trust_keyset_version_summaries`]); `next` is set exactly when a
 /// version follows the page's last.
 pub(super) async fn list(
@@ -484,7 +489,7 @@ pub(super) async fn list(
         &tenant_id,
         &keyset_id,
         page,
-        VERSIONS_PROVENANCE_BUDGET,
+        VERSIONS_PAGE_BUDGET,
     )
     .await
     .map_err(store)?;

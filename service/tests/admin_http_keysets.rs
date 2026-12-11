@@ -11,7 +11,8 @@
 //! keyset's versions read (`GET .../versions`): each element the object
 //! the create, the enable or disable and the approve answer, enabled and
 //! disabled alike, only the path's keyset, paged by ID; each page bounded by
-//! 1 MiB of `provenance` (its first version whatever its size), `next` set
+//! its 1 MiB budget (`provenance` plus 512 bytes per version; its first
+//! version whatever its size), each page body at most 1 MiB, `next` set
 //! exactly when a version follows, and no key set read (the runtime role
 //! denied the column); the reconciliation
 //! of a lost create by `fingerprint`, `effective_at` and `expires_at`
@@ -197,12 +198,14 @@ async fn seeded() -> (TestDb, PgPool) {
     (db, pool)
 }
 
-/// A response: its status, `Retry-After` and JSON body.
+/// A response: its status, `Retry-After`, JSON body and the length in
+/// bytes of that body as sent.
 #[derive(Debug)]
 struct Answer {
     status: StatusCode,
     retry_after: Option<String>,
     body: Value,
+    body_len: usize,
 }
 
 /// `body` sent by `key` (no peer when `None`) to `method uri`.
@@ -227,13 +230,14 @@ async fn send(router: &Router, key: Option<&str>, method: Method, uri: &str, bod
         .map(|value| value.to_str().unwrap().to_owned());
     // Only a 503 may ask for a retry.
     assert!(status == StatusCode::SERVICE_UNAVAILABLE || retry_after.is_none());
-    // A page of the versions read holds up to 1 MiB of `provenance`, or
-    // one larger version: room for the 2 MiB one of the budget's tests.
+    // A page body of the versions read is at most 1 MiB, or one larger
+    // version: room for the 2 MiB one of the budget's tests.
     let bytes = to_bytes(response.into_body(), 8 << 20).await.unwrap();
     Answer {
         status,
         retry_after,
         body: serde_json::from_slice(&bytes).unwrap(),
+        body_len: bytes.len(),
     }
 }
 
@@ -1944,9 +1948,13 @@ async fn the_versions_read_is_the_tenants_trust_admins() {
 // ---------------------------------------------------------------------------
 // The versions read's provenance budget
 
-/// The bytes of `provenance` text a page holds at most (public-api, the
-/// keyset versions row): 1 MiB.
+/// The page budget (public-api, the keyset versions row): 1 MiB, counting
+/// each version's `provenance` text plus [`ROW`] bytes; also the most a
+/// page body holds, but for a single version larger than that.
 const BUDGET: i64 = 1_048_576;
+
+/// The bytes the budget counts for each version besides its `provenance`.
+const ROW: i64 = 512;
 
 const KIB: usize = 1024;
 
@@ -1979,6 +1987,13 @@ async fn provenance_sizes(pool: &PgPool, ids: &[String]) -> Vec<i64> {
 /// it is `null`; every page but the last has `next`, the ID of its own last
 /// version, and is not empty.
 async fn walk(router: &Router, uri: &str, query: &str) -> Vec<Vec<String>> {
+    (walk_sized(router, uri, query).await.into_iter())
+        .map(|(ids, _)| ids)
+        .collect()
+}
+
+/// As [`walk`], each page with the length in bytes of its body as sent.
+async fn walk_sized(router: &Router, uri: &str, query: &str) -> Vec<(Vec<String>, usize)> {
     let mut pages = Vec::new();
     let mut after = String::new();
     loop {
@@ -1989,7 +2004,7 @@ async fn walk(router: &Router, uri: &str, query: &str) -> Vec<Vec<String>> {
             .map(|version| version["id"].as_str().unwrap().to_owned())
             .collect();
         let next = next.as_str().map(str::to_owned);
-        pages.push(ids.clone());
+        pages.push((ids.clone(), answer.body_len));
         let Some(next) = next else { break };
         assert_eq!(Some(&next), ids.last(), "{uri}?{query}{after}");
         after = format!("after={next}");
@@ -2010,7 +2025,8 @@ fn cut(ids: &[String], ends: &[usize]) -> Vec<Vec<String>> {
 
 /// The versions read is bounded by its provenance budget: with twelve
 /// versions of 100 KiB of `provenance` each, the first page holds ten (1000
-/// KiB; an eleventh would pass 1 MiB) and names the tenth as `next`, and
+/// KiB and ten times 512 bytes; an eleventh would pass 1 MiB), its body at
+/// most 1 MiB, and names the tenth as `next`, and
 /// following `next` lists every version once, by ID, until a page whose
 /// `next` is `null`. `limit` still applies under the budget, a full last
 /// page has no `next`, a short page under the budget is the last, and the
@@ -2032,14 +2048,23 @@ async fn the_versions_read_pages_within_its_provenance_budget() {
     let before = snapshot(&pool).await;
 
     // The budget cuts the default page (limit 100) after ten versions.
-    let (versions, next) = page(&get(&router, Some(KEY_TRUST), VERSIONS_A).await);
+    let answer = get(&router, Some(KEY_TRUST), VERSIONS_A).await;
+    let (versions, next) = page(&answer);
     let first: Vec<String> = (versions.iter())
         .map(|version| version["id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(first, &ids[..10]);
     assert_eq!(next, json!(ids[9]));
-    let held: i64 = provenance_sizes(&pool, &first).await.iter().sum();
-    assert!(held <= BUDGET && held + sizes[10] > BUDGET, "{held}");
+    let held: i64 = (provenance_sizes(&pool, &first).await.iter())
+        .map(|size| size + ROW)
+        .sum();
+    assert_eq!(held, 10 * (100 * 1024 + ROW));
+    assert!(held <= BUDGET && held + sizes[10] + ROW > BUDGET, "{held}");
+    assert!(
+        answer.body_len > 10 * 100 * KIB && answer.body_len <= 1_048_576,
+        "{}",
+        answer.body_len
+    );
     for version in &versions {
         assert_eq!(
             version["provenance"]["pad"].as_str().unwrap().len(),
@@ -2089,27 +2114,39 @@ async fn the_versions_read_pages_within_its_provenance_budget() {
     db.drop([pool]).await;
 }
 
-/// The budget is inclusive: sixteen versions of exactly 64 KiB of
-/// `provenance` fill 1 MiB and share a page, with `next` set only while a
-/// version follows; sixteen of them with none behind are the last page,
-/// `next` `null`, although they fill the budget.
+/// The budget is inclusive: sixteen versions of exactly 64 KiB less 512
+/// bytes of `provenance` fill 1 MiB with their 512 bytes each and share a
+/// page, with `next` set only while a version follows; sixteen of them with
+/// none behind are the last page, `next` `null`, although they fill the
+/// budget. Each page body is at most 1 MiB.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_page_holds_exactly_its_provenance_budget() {
     let (db, pool) = seeded().await;
     let router = router(&pool);
     set_policy(&pool, false, false).await;
+    let size = 64 * KIB - 512;
     let mut ids = Vec::new();
     for n in 0..17 {
-        ids.push(created(&router, VERSIONS_A, &padded(&format!("k{n}"), 64 * KIB)).await);
+        ids.push(created(&router, VERSIONS_A, &padded(&format!("k{n}"), size)).await);
     }
     let sizes = provenance_sizes(&pool, &ids).await;
-    assert_eq!(sizes.iter().take(16).sum::<i64>(), BUDGET);
+    assert_eq!(sizes, [i64::try_from(size).unwrap(); 17]);
+    let counted: Vec<i64> = sizes.iter().map(|size| size + ROW).collect();
+    assert_eq!(counted.iter().take(16).sum::<i64>(), BUDGET);
 
-    assert_eq!(walk(&router, VERSIONS_A, "").await, cut(&ids, &[16, 17]));
+    for query in ["", "limit=16&", "limit=17&"] {
+        let pages = walk_sized(&router, VERSIONS_A, query).await;
+        let (pages, lens): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
+        assert_eq!(pages, cut(&ids, &[16, 17]), "{query}");
+        assert!(
+            lens.iter().all(|len| *len <= 1_048_576),
+            "{query}: {lens:?}"
+        );
+    }
     assert_eq!(
-        walk(&router, VERSIONS_A, "limit=16&").await,
-        cut(&ids, &[16, 17])
+        walk(&router, VERSIONS_A, "limit=15&").await,
+        cut(&ids, &[15, 17])
     );
     let uri = format!("{VERSIONS_A}?after={}", ids[0]);
     let (versions, next) = page(&get(&router, Some(KEY_TRUST), &uri).await);
@@ -2119,11 +2156,61 @@ async fn a_page_holds_exactly_its_provenance_budget() {
     db.drop([pool]).await;
 }
 
+/// Each page body of the versions read, as sent, is at most 1 MiB: sixteen
+/// versions of exactly 64 KiB of `provenance` (1 MiB of `provenance` text
+/// alone, which on one page would make a body over 1 MiB) are listed
+/// fifteen, then one, following `next` until it is `null`, every version
+/// once, by ID, each with its whole `provenance`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn each_page_body_of_the_versions_read_is_at_most_1_mib() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let mut ids = Vec::new();
+    for n in 0..16 {
+        ids.push(created(&router, VERSIONS_A, &padded(&format!("k{n}"), 64 * KIB)).await);
+    }
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    let sizes = provenance_sizes(&pool, &ids).await;
+    assert_eq!(sizes, [i64::try_from(64 * KIB).unwrap(); 16]);
+    assert_eq!(sizes.iter().sum::<i64>(), BUDGET);
+
+    for query in ["", "limit=16&", "limit=500&"] {
+        let mut pages = Vec::new();
+        let mut after = String::new();
+        loop {
+            assert!(pages.len() < 20, "the pages never end");
+            let uri = format!("{VERSIONS_A}?{query}{after}");
+            let answer = get(&router, Some(KEY_TRUST), &uri).await;
+            assert!(answer.body_len <= 1_048_576, "{uri}: {}", answer.body_len);
+            let (versions, next) = page(&answer);
+            let mut listed = Vec::new();
+            for version in &versions {
+                let pad = version["provenance"]["pad"].as_str().unwrap();
+                assert_eq!(pad.len(), 64 * KIB - 11, "{uri}");
+                listed.push(version["id"].as_str().unwrap().to_owned());
+            }
+            pages.push(listed.clone());
+            let Some(next) = next.as_str() else {
+                assert_eq!(next, Value::Null, "{uri}");
+                break;
+            };
+            assert_eq!(Some(next), listed.last().map(String::as_str), "{uri}");
+            after = format!("after={next}");
+        }
+        assert_eq!(pages, cut(&ids, &[15, 16]), "{query}");
+        assert_eq!(pages.concat(), ids, "{query}");
+    }
+    db.drop([pool]).await;
+}
+
 /// A version whose `provenance` alone passes the budget (2 MiB, written
 /// with plain SQL: the create's body is bounded at 128 KiB) is listed
 /// alone, with `next` while a version follows it and `null` when it is the
 /// last; a small version before a large one ends its page there, a short
-/// page that is not the last (`next` set).
+/// page that is not the last (`next` set). Only the pages of a single large
+/// version have a body over 1 MiB.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_version_over_the_provenance_budget_is_listed_alone() {
@@ -2181,6 +2268,10 @@ async fn a_version_over_the_provenance_budget_is_listed_alone() {
     let (versions, _) = page(&get(&router, Some(KEY_TRUST), VERSIONS_A).await);
     let pad = versions[0]["provenance"]["pad"].as_str().unwrap();
     assert_eq!(i64::try_from(pad.len()).unwrap(), large - 11);
+    // Only a page of a single version larger than 1 MiB has a larger body.
+    let pages = walk_sized(&router, VERSIONS_A, "").await;
+    let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > 1_048_576).collect();
+    assert_eq!(lens, [true, false, true]);
     db.drop([pool]).await;
 }
 

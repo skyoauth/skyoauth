@@ -290,7 +290,7 @@ impl From<TrustKeysetVersion> for TrustKeysetVersionSummary {
 pub(crate) struct TrustKeysetVersionSummaries {
     pub(crate) versions: Vec<TrustKeysetVersionSummary>,
     /// A further version exists after the last one listed: the page was
-    /// cut by its provenance budget, or it is full and one follows. Never
+    /// cut by its budget, or it is full and one follows. Never
     /// set on an empty page.
     pub(crate) more: bool,
 }
@@ -314,15 +314,26 @@ const SUMMARY_ROWS: &str = concat!(
      ORDER BY id COLLATE \"C\""
 );
 
+/// The bytes the page budget of [`list_trust_keyset_version_summaries`]
+/// counts for each version besides its `provenance`: 512. It stands for the
+/// rest of the version's element in a page's JSON body (its other members,
+/// their names and punctuation, about 260 bytes for a version the service
+/// wrote) and the page's own `{"versions":[...],"next":...}`, so a page
+/// body stays within the budget, unless its first version alone is larger.
+const VERSION_ROW_OVERHEAD: i64 = 512;
+
 /// How many of the leading `sizes` a page takes: at most `limit`, and
-/// while the running sum of their sizes stays at most `budget`, but always
-/// the first (a page never stops short of one row).
+/// while the running sum of their sizes, each plus
+/// [`VERSION_ROW_OVERHEAD`], stays at most `budget`, but always the first
+/// (a page never stops short of one row).
 fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut total: i64 = 0;
     let mut taken = 0;
     for size in sizes.into_iter().take(limit) {
-        total = total.saturating_add(size);
+        total = total
+            .saturating_add(size)
+            .saturating_add(VERSION_ROW_OVERHEAD);
         if taken > 0 && total > budget {
             break;
         }
@@ -335,9 +346,10 @@ fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) 
 /// byte-wise (the order and cursor of [`list_trust_keyset_versions`]), as
 /// [`TrustKeysetVersionSummary`] rows: no statement selects `public_jwks`.
 /// The page holds at most `page.limit()` versions, and stops before the
-/// version that would take the sum of the page's `provenance` sizes (each
-/// the length in bytes of its text, as PostgreSQL prints it) over
-/// `provenance_budget`; the first version is listed whatever its size.
+/// version that would take the page's size over `budget`: the sum, over
+/// its versions, of the length in bytes of each `provenance`'s text as
+/// PostgreSQL prints it plus [`VERSION_ROW_OVERHEAD`]; the first version is
+/// listed whatever its size.
 /// [`TrustKeysetVersionSummaries::more`] says whether a version follows the
 /// last one listed.
 ///
@@ -353,7 +365,7 @@ pub(crate) async fn list_trust_keyset_version_summaries(
     tenant_id: &str,
     keyset_id: &str,
     page: Page<'_>,
-    provenance_budget: i64,
+    budget: i64,
 ) -> Result<TrustKeysetVersionSummaries, RegistryError> {
     let probe: Vec<(String, i64)> = sqlx::query_as(SUMMARY_PROBE)
         .bind(tenant_id)
@@ -362,11 +374,7 @@ pub(crate) async fn list_trust_keyset_version_summaries(
         .bind(i64::from(page.limit()) + 1)
         .fetch_all(&mut *connection)
         .await?;
-    let taken = within_budget(
-        probe.iter().map(|(_, size)| *size),
-        page.limit(),
-        provenance_budget,
-    );
+    let taken = within_budget(probe.iter().map(|(_, size)| *size), page.limit(), budget);
     if taken == 0 {
         return Ok(TrustKeysetVersionSummaries {
             versions: Vec::new(),
@@ -885,29 +893,60 @@ mod tests {
         assert!(!COUNT_PAGE_ROWS.contains("$3"), "{COUNT_PAGE_ROWS}");
     }
 
-    /// A page takes rows while the running sum of their sizes is at most
-    /// the budget (a sum equal to it fits), never more than `limit`, and
-    /// always the first row, however large.
+    /// A page takes rows while the running sum of their sizes, each plus
+    /// [`VERSION_ROW_OVERHEAD`], is at most the budget (a sum equal to it
+    /// fits), never more than `limit`, and always the first row, however
+    /// large.
     #[test]
     fn a_page_takes_rows_while_their_provenance_fits_the_budget() {
-        for (sizes, limit, taken) in [
-            (&[][..], 10, 0),
-            (&[40, 60, 1][..], 10, 2),
-            (&[40, 61][..], 10, 1),
-            (&[100][..], 10, 1),
-            (&[101, 1][..], 10, 1),
-            (&[0, 0, 0, 0][..], 3, 3),
-            (&[10, 10, 10, 10][..], 4, 4),
-            (&[10, 10][..], 1, 1),
-            (&[i64::MAX, i64::MAX][..], 10, 1),
-            (&[1, i64::MAX, 1][..], 10, 1),
+        assert_eq!(VERSION_ROW_OVERHEAD, 512);
+        let row = VERSION_ROW_OVERHEAD;
+        let two = 100 + 2 * row;
+        for (sizes, limit, budget, taken) in [
+            (&[][..], 10, two, 0),
+            (&[40, 60, 1][..], 10, two, 2),
+            (&[40, 61][..], 10, two, 1),
+            (&[100 + row][..], 10, two, 1),
+            (&[100 + row + 1, 1][..], 10, two, 1),
+            (&[0, 0][..], 10, 2 * row, 2),
+            (&[0, 0][..], 10, 2 * row - 1, 1),
+            (&[0, 0, 0, 0][..], 3, 4 * row, 3),
+            (&[10, 10, 10, 10][..], 4, 40 + 4 * row, 4),
+            (&[10, 10, 10, 10][..], 4, 40 + 4 * row - 1, 3),
+            (&[10, 10][..], 1, two, 1),
+            (&[0][..], 10, 0, 1),
+            (&[i64::MAX, i64::MAX][..], 10, two, 1),
+            (&[1, i64::MAX, 1][..], 10, two, 1),
         ] {
             assert_eq!(
-                within_budget(sizes.iter().copied(), limit, 100),
+                within_budget(sizes.iter().copied(), limit, budget),
                 taken,
-                "{sizes:?} {limit}"
+                "{sizes:?} {limit} {budget}"
             );
         }
+    }
+
+    /// The overhead is counted for every row: rows whose sizes alone fit
+    /// the budget with room to spare do not all fit once each row's
+    /// [`VERSION_ROW_OVERHEAD`] is added (with 16 rows of 64 KiB, the 1 MiB
+    /// budget of the admin API's versions read holds 15).
+    #[test]
+    fn a_page_counts_the_overhead_of_each_row() {
+        let sizes = [100; 3];
+        let budget = 300 + 2 * VERSION_ROW_OVERHEAD;
+        assert!(sizes.iter().sum::<i64>() < budget);
+        assert_eq!(within_budget(sizes, 10, budget), 2);
+        assert_eq!(within_budget(sizes, 10, budget + VERSION_ROW_OVERHEAD), 3);
+        assert_eq!(
+            within_budget(sizes, 10, budget + VERSION_ROW_OVERHEAD - 1),
+            2
+        );
+
+        let sizes = [64 * 1024; 16];
+        assert_eq!(sizes.iter().sum::<i64>(), 1_048_576);
+        assert_eq!(within_budget(sizes, 500, 1_048_576), 15);
+        let sizes = [64 * 1024 - VERSION_ROW_OVERHEAD; 17];
+        assert_eq!(within_budget(sizes, 500, 1_048_576), 16);
     }
 
     /// Neither statement of the summaries names the key set; the probe
@@ -1052,8 +1091,9 @@ mod tests {
             }
         }
 
-        /// The budget of the page tests: 100 bytes of `provenance` text.
-        const BUDGET: i64 = 100;
+        /// The budget of the page tests: 100 bytes of `provenance` text
+        /// and the overhead of two versions (1124 bytes).
+        const BUDGET: i64 = 100 + 2 * VERSION_ROW_OVERHEAD;
 
         /// The versions of `ks_1` (and two of `ks_2`, and one of `ten_b`'s
         /// `ks_b`) in plain SQL, each `provenance` `{"pad": "x…x"}` of
@@ -1074,9 +1114,9 @@ mod tests {
                    'fp_' || v.id, timestamptz '2026-01-01 00:00:00+00', 'disabled', \
                    jsonb_build_object('pad', repeat('x', v.size - 11)) \
                  FROM (VALUES ('kv_1', 'ten_a', 'ks_1', 40), ('kv_2', 'ten_a', 'ks_1', 60), \
-                   ('kv_3', 'ten_a', 'ks_1', 30), ('kv_4', 'ten_a', 'ks_1', 200), \
+                   ('kv_3', 'ten_a', 'ks_1', 30), ('kv_4', 'ten_a', 'ks_1', 1200), \
                    ('kv_5', 'ten_a', 'ks_1', 11), ('kv_6', 'ten_a', 'ks_1', 12), \
-                   ('kv_7', 'ten_a', 'ks_2', 100), ('kv_9', 'ten_a', 'ks_2', 200), \
+                   ('kv_7', 'ten_a', 'ks_2', 612), ('kv_9', 'ten_a', 'ks_2', 1200), \
                    ('kv_8', 'ten_b', 'ks_b', 11)) \
                    AS v (id, tenant_id, keyset_id, size);",
             )
@@ -1090,7 +1130,7 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap();
-            let expected = [40, 60, 30, 200, 11, 12];
+            let expected = [40, 60, 30, 1200, 11, 12];
             let expected: Vec<(String, i32)> = (1..=6)
                 .zip(expected)
                 .map(|(n, size)| (format!("kv_{n}"), size))
@@ -1119,8 +1159,9 @@ mod tests {
             (ids, summaries.more)
         }
 
-        /// A page stops before the version that would take its provenance
-        /// over the budget (a sum equal to it fits), lists its first
+        /// A page stops before the version that would take its provenance,
+        /// with [`VERSION_ROW_OVERHEAD`] for each version, over the budget
+        /// (a sum equal to it fits), lists its first
         /// version whatever its size, and holds at most `limit`; `more` is
         /// set exactly when a version follows the page's last, a full page
         /// with none behind it included. Each summary is the version's row
@@ -1135,7 +1176,9 @@ mod tests {
             let read = |page: Page<'static>| ids(pool, "ten_a", "ks_1", page);
             let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
 
-            // 40 + 60 is the budget exactly; 30 more is over it.
+            // 40 + 60 and two overheads are the budget exactly; 30 and an
+            // overhead more are over it (without the overheads, kv_1 to
+            // kv_3 would fit).
             assert_eq!(
                 read(Page::first(10)).await,
                 (owned(&["kv_1", "kv_2"]), true)
@@ -1169,7 +1212,8 @@ mod tests {
             assert_eq!(read(Page::after("kv_6", 10)).await, (Vec::new(), false));
             assert_eq!(read(Page::after("zzz", 10)).await, (Vec::new(), false));
             // Only the path's keyset of the path's tenant. In `ks_2`, a
-            // version of exactly the budget, then one over it: the last
+            // version of exactly the budget with its overhead (612 + 512),
+            // then one over it: the last
             // page, although over the budget, has nothing behind it.
             assert_eq!(
                 ids(pool, "ten_a", "ks_2", Page::first(10)).await,
