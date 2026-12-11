@@ -428,6 +428,11 @@ which this platform does not have`, before any file is read (proposed:
 Q7). The help lists them on every platform, marked "Unix only". macOS runs
 them (the client is Unix), with the access-control-list residual of
 `check_socket` ("Access control lists"); the service binds on Linux only.
+The first release supports Linux only ("skip macOS and Windows support
+altogether for the first release", the user, 2026-12-11, relayed by the
+lead): what this section and the testing plan say of macOS and Windows is
+deferred with that support, kept for when it returns (tasks §8,
+"Platforms of the first release").
 
 ## Testing plan
 
@@ -449,7 +454,7 @@ them (the client is Unix), with the access-control-list residual of
   stdout and stderr printable ASCII, no signature hex, no socket path, and
   every exit code within 0 to 6 (D1's harness asserts 0 to 4 today).
 - **Windows leg:** each online command exits 2 with its fixed text and
-  reads no file.
+  reads no file. Deferred with Windows support (see "Platforms").
 - **The real service** (`skyoauth-scenarios`, the `pg` target): Cargo sets
   `CARGO_BIN_EXE_<name>` only for the integration tests of the binary's
   own package (not verified by running), so the scenarios cannot run the

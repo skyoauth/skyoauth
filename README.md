@@ -500,7 +500,11 @@ these variables after its start checks:
 same name, whose offline commands check a recovery challenge, sign it with
 the recovery key of a seed file into a new response file (`--out`), and check
 the signed response, without a network or a socket. Run it as the seed
-file's owner and never install it setuid or setgid. The commands, the
+file's owner and never install it setuid or setgid. The first release
+supports Linux only: macOS and Windows support is deferred to a later
+release, not dropped (tasks §8, "Platforms of the first release", in
+[docs/skyoauth-tasks.md](docs/skyoauth-tasks.md)), so the Windows notes
+below describe the binary as built, not a supported platform. The commands, the
 artifact formats, the seed file's rules (on Windows its protection is not
 checked) and the exit codes are in
 [the operator CLI proposal](docs/proposals/operator-cli-artifacts.md).

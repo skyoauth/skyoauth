@@ -14,28 +14,42 @@
 //! never gated. The gate (`widening_second_approver`, `single_actor_mode`)
 //! is the library's: it decides whether a create or an enable applies at
 //! once (201 or 200) or waits for a second approver (202).
+//!
+//! The versions read (`GET .../keysets/{keyset}/versions`, [`list`]) is
+//! one page of the keyset's versions by ID, each the object a write
+//! answers ([`KeysetVersionObject`]), in one `REPEATABLE READ`, `READ ONLY`
+//! transaction: the caller's `trust_admin` binding on the path's tenant
+//! (401 for a credential that authenticates no one, 403 for a usable one
+//! without it, both before any row is read), then the keyset in that
+//! tenant (404), then the page, so all three see one snapshot.
 
 use std::str::FromStr;
 use std::time::SystemTime;
 
-use axum::extract::{Path, State, rejection::PathRejection};
-use serde::Deserialize;
+use axum::{
+    Json,
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+};
 use serde::de::{self, Deserializer, Unexpected};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
 use super::objects::KeysetVersionObject;
-use super::operations::OperationBody;
+use super::operations::{ListQuery, OperationBody, end_read, list_query, next, read_as, store};
 use super::write::{
     AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
     required, run_write,
 };
-use super::{AdminHttpError, AdminState};
+use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission, from_microseconds};
 use crate::persistence::registry::{
-    EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, RegistryError, Status,
-    TrustKeysetVersion,
+    AdminRole, EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, OperatorScope,
+    RegistryError, Status, TrustKeysetVersion, get_trust_keyset, list_trust_keyset_versions,
 };
 use crate::trust::keyset::read_version_identity;
 use crate::trust::{
@@ -397,6 +411,66 @@ pub(super) async fn update(
             .await
         }
     }
+}
+
+/// One page of a keyset's versions: each the object a write answers, and
+/// the cursor of the next page (the last ID) when this one is full, else
+/// `null`, as the operation lists.
+#[derive(Debug, Serialize)]
+pub(super) struct VersionsPage {
+    versions: Vec<KeysetVersionObject>,
+    next: Option<String>,
+}
+
+/// The transaction of the versions read (see the module docs), once the
+/// caller holds an enabled `trust_admin` binding on `tenant_id` in it: 401
+/// or 403 before any row of the tenant is read, as [`read_as`] says (403 on
+/// a tenant that does not exist too: no binding names one). The tenant's
+/// status is not read: a disabled tenant's versions stay readable, as its
+/// versions' disable stays allowed (inferred: a read narrows nothing).
+async fn trust_admin_read(
+    state: &AdminState,
+    peer: &AdminPeer,
+    tenant_id: &str,
+) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
+    read_as(
+        state,
+        peer,
+        OperatorScope::Tenant(tenant_id),
+        AdminRole::TrustAdmin,
+    )
+    .await
+}
+
+/// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: one page of
+/// the keyset's versions by ID byte-wise, enabled and disabled alike, each
+/// as a write answers it; a keyset the path's tenant does not hold is 404.
+pub(super) async fn list(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<VersionsPage>, AdminHttpError> {
+    let Path((tenant_id, keyset_id)) = parameter(path)?;
+    no_nul([tenant_id.as_str(), keyset_id.as_str()])?;
+    let query = list_query(query)?;
+    let page = query.page();
+    let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    get_trust_keyset(&mut *transaction, &tenant_id, &keyset_id)
+        .await
+        .map_err(store)?;
+    let rows = list_trust_keyset_versions(&mut *transaction, &tenant_id, &keyset_id, page)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    let next = next(page, &ids);
+    let versions = rows
+        .into_iter()
+        .map(KeysetVersionObject::try_from)
+        .collect::<Result<_, _>>()
+        .map_err(store)?;
+    Ok(Json(VersionsPage { versions, next }))
 }
 
 #[cfg(test)]

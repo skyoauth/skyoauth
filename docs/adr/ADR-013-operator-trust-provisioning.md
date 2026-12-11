@@ -69,6 +69,11 @@ tenant preparation and instance approval (design §4.2).
    signer adapters are documented and tested per platform; unsupported
    combinations fail explicitly and never export a key as a fallback (design
    §7.2, §10.1; tasks §1; T13.3, T13.7, T13.10).
+   Amended (the user, 2026-12-11, relayed by the lead: "skip macOS and
+   Windows support altogether for the first release"): the first release
+   supports Linux only; macOS and Windows support is deferred to a later
+   release, not dropped, and the platform requirements above return with it
+   (tasks §8, "Platforms of the first release").
 7. **Library-side recovery check, deployment-local transport.** The recovery signature is verified by the
    library inside `restore_operator` (operator restoration, M1a; M1b provider transitions: OQ-ADR012-4) (a combined verify-and-restore step;
    Ed25519 via `ed25519-dalek`; small-order keys are refused at verify, and
@@ -291,7 +296,8 @@ New questions raised by this ADR:
 - A48 — empty installation to a working workload chain (M1a) and human chain
   (M1b) through the operator tools, with no SQL or M4 dependency.
 - A64 — macOS, Windows and Linux workstation operator and offline recovery
-  against a Linux service; keys never leave the workstation.
+  against a Linux service; keys never leave the workstation. Linux only in
+  the first release; macOS and Windows deferred (item 6, amended).
 - A22 — upstream admin-role claim gives no operator elevation.
 - A20 — operator recovery works with the human IdP unavailable.
 - A47 — generic writes cannot change the active provider.

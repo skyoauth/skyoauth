@@ -28,7 +28,7 @@
         "a principal kind the path does not reach (PrincipalKindNotAllowed; IR-043)",
         "an approval by the requester itself (SelfApproval) or by a credential without the role",
         "a reject by the requester itself, and a cancel by another operator than the requester on the instance path (an instance security_admin may read the operation there anyway)",
-        "a keyset version create, enable or disable on the path of a tenant that does not exist: no one holds a trust_admin binding on it, so the same bytes as another tenant's path (an instance security_admin's approve or reject on such a path is 404 not_found instead, as for any operation the path does not hold)"
+        "a keyset version create, enable or disable, or a keyset's versions read, on the path of a tenant that does not exist: no one holds a trust_admin binding on it, so the same bytes as another tenant's path (an instance security_admin's approve or reject on such a path is 404 not_found instead, as for any operation the path does not hold)"
       ],
       "notes": "Decided before any target is read: a refused caller learns nothing of the target, not even whether it exists. The exceptions are SelfApproval, a reject by the requester and another operator's cancel on the instance path: those are decided after the operation's actor_id is read, and nothing leaks, since only an instance security_admin, who may read the operation anyway, reaches them."
     },
@@ -40,7 +40,7 @@
         "the target object does not exist, or exists outside the caller's scope: the same bytes for both",
         "an approve, cancel or reject of an operation on a path that does not hold it (an instance operation on a tenant path, another tenant's operation), and a cancel by another operator than the requester on a tenant path, so that one trust_admin learns nothing of another's operations",
         "an unknown path or method under the router (HEAD included), when the request has a peer",
-        "a keyset version create on a keyset the path's tenant does not hold, and a keyset version enable or disable of a version the path's keyset does not hold (checked after authorization, on success and on every error that follows the read of the version: a moved revision, an overlap, the cap, a stored version or fingerprint that does not decode or match; the write is rolled back)"
+        "a keyset version create or a keyset's versions read on a keyset the path's tenant does not hold (checked after authorization), and a keyset version enable or disable of a version the path's keyset does not hold (checked after authorization, on success and on every error that follows the read of the version: a moved revision, an overlap, the cap, a stored version or fingerprint that does not decode or match; the write is rolled back)"
       ],
       "notes": "Never says whether another tenant's object exists."
     },
@@ -49,7 +49,7 @@
       "origin": "reused",
       "retry_after": "never",
       "applies_when": [
-        "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character, a write's path segment with a NUL character",
+        "a malformed path, query or cursor: another query parameter, a repeated one, a limit that is not an unsigned 32-bit integer, a cursor with a NUL character, a path segment with a NUL character on a write, the keyset versions read or the operator credentials list (an operation read instead answers a NUL segment after its authorization as a segment no row holds: 404 not_found for the operation ID, an empty page for an instance security_admin's list on such a tenant path)",
         "a write with a query (a write takes none), or whose Content-Type is not exactly application/json (application/merge-patch+json and every other application/*+json included; public-api API-157)",
         "a malformed write body: over its bound on the raw bytes (64 KiB; 128 KiB for a keyset version upload; 400, not 413), not one JSON object, a NUL character in any string or member name, an unknown, read-only or repeated member, a missing member (a nullable one the contract does not name optional included) or a value of the wrong type (public-api API-157, API-161)",
         "an approve whose request_digest is not canonical unpadded base64url of exactly 32 bytes (43 characters), a cancel or reject whose body is not exactly {}",
@@ -136,7 +136,7 @@
         "a retryable failure: a serialization failure or deadlock (40001, 40P01), before or at COMMIT, a lock or statement timeout (55P03, 57014), a busy validation worker, no instance security policy row (effectively unreachable after authorization): with Retry-After: 1",
         "a write whose COMMIT failed, after its call succeeded, with no SQLSTATE (an I/O failure, a closed connection) or with one of class 08 or 57P0x: the outcome is unknown (no Retry-After). A COMMIT that fails with any other SQLSTATE was answered and rolled back, and maps as the same error before COMMIT through the same mapping (public-api API-162)"
       ],
-      "notes": "Retry-After: 1 is present when a retry of the whole request may succeed (the second-approver proposal's mapping). A client cannot tell a 503 without Retry-After at COMMIT from one before it, so after every 503 without Retry-After to a write it reads before writing again: an update reads the object by its ID; a create, whose ID the server generates and the client does not know, finds the object by its natural key (public-api API-162)."
+      "notes": "Retry-After: 1 is present when a retry of the whole request may succeed (the second-approver proposal's mapping). A client cannot tell a 503 without Retry-After at COMMIT from one before it, so after every 503 without Retry-After to a write it reads before writing again: an update reads the object by its ID; a create, whose ID the server generates and the client does not know, finds the object by its natural key (public-api API-162). A keyset version create, which has no natural key, is the exception: the client reconciles by the version's fingerprint (recomputed from its upload), effective_at and expires_at in the keyset's versions read, and a pending create, which writes no version, among its open operations on the tenant path (public-api API-162)."
     }
   }
 }

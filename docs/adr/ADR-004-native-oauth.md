@@ -267,6 +267,8 @@ New questions raised by this ADR:
 - A34, A57 — concurrent code and refresh reuse, plain versus extension replay,
   lost reply, family limits and switch.
 - A41 — packaged crate in an independent CLI on Linux, macOS and Windows with
-  default and minimal features.
+  default and minimal features; Linux only in the first release, macOS and
+  Windows deferred (the user, 2026-12-11, relayed by the lead; tasks §8,
+  "Platforms of the first release").
 - A14, A42 — prebuilt Rust CLI unchanged across a provider switch.
 - Task tests: T40.8, T40.14, T40.15, T52.3, T26.6 (native).

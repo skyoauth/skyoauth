@@ -108,8 +108,9 @@ key, and the same response bytes sent again are refused with
 `not_restorable`, the ledger unchanged. The signature is never shown
 (only its length), nor `M` in hexadecimal (its length and members are).
 Not shown: the operator binary, a
-hardware signer, the macOS and Windows legs of A64 and the bootstrap half
-of A32.
+hardware signer, the macOS and Windows legs of A64 (deferred: the first
+release is Linux only, tasks §8, "Platforms of the first release") and the
+bootstrap half of A32.
 
 ### M1b: human authority and state
 
@@ -528,7 +529,10 @@ tests/demo/golden/<m>/<journey>.jsonl  one golden transcript per journey (writte
   OS in the video, Linux: the user said there is no need to show every
   permutation. The other OSes stay covered by the conformance legs, not by
   the video. (The alternative, three manifest entries `M4-4-linux`,
-  `M4-4-macos`, `M4-4-windows` with a chapter each, is not taken.)
+  `M4-4-macos`, `M4-4-windows` with a chapter each, is not taken.) For the
+  first release macOS and Windows are deferred (the user, 2026-12-11,
+  relayed by the lead; tasks §8, "Platforms of the first release"), so
+  their conformance legs return with that support.
 
 **6.3 `check-milestone`, the join and the extra windows.**
 `transcript.mjs check-milestone <dir>...` checks, for each directory:
