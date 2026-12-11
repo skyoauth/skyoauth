@@ -4827,7 +4827,9 @@ async fn a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_
 /// `admin_http::error::from_approval` maps `Source(Registry(StaleRevision))`
 /// through `from_applied_registry` to `stale_revision`, not to the
 /// `not_approvable` of the operator kinds (tasks, S4 write router open task
-/// (g), open). It is the catalogue's bytes, byte for byte the stale short
+/// (g), open): this assertion is the tripwire for that item, to be changed
+/// with it if the two answers are ever made one. It is the catalogue's
+/// bytes, byte for byte the stale short
 /// disable's answer, writes nothing (the whole ledger), and leaves the
 /// operation pending. The requester's cancel and another
 /// `security_admin`'s reject still answer 200, each the keyset version
