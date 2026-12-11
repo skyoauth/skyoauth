@@ -321,19 +321,23 @@
 //! `{"versions": [...], "next": "<last ID>" | null}`, with the query of the
 //! operation lists (`limit`, default [`DEFAULT_PAGE_SIZE`], clamped to
 //! `1..=500`, and the cursor `after`; the same 400s). The page budget is
-//! 1 MiB, counting each version's `provenance` as PostgreSQL prints the
-//! `jsonb` text plus 512 bytes per version: a page stops before the version
-//! that would pass the budget, but always lists its first version, whatever
-//! its size, so a page body is at most 1 MiB except a single version
-//! larger than that, which is listed alone.
+//! 1 MiB of the page body as written: the read fetches the leading
+//! versions whose `provenance`, as PostgreSQL prints the `jsonb` text (an
+//! estimate that only bounds the fetch: a number beyond the 64-bit integers
+//! reads back longer than PostgreSQL writes it), sums to at most 1 MiB,
+//! then measures each version's object as it writes it and leaves out the
+//! trailing versions while the body, its envelope, commas and `next`
+//! included, passes the budget. A page always lists its first version,
+//! whatever its size, so a page body is at most 1 MiB except a single
+//! version larger than that, which is listed alone.
 //! Its `next` is the page's last ID exactly when a version follows it, and
 //! `null` otherwise: unlike the other lists, a full page with nothing
 //! behind it has `next` `null`, and a short page is the last only when its
 //! `next` is `null`; a client follows `next` until it is `null`. The page
 //! is read without the key sets (the registry's version summaries: no
-//! statement selects `public_jwks`), and no version's `provenance` beyond
-//! the page is fetched (its size is measured in SQL). Each element is the
-//! object a create, an enable, a disable and the approve of a version
+//! statement selects `public_jwks`), and no version's `provenance` past
+//! the fetch bound is fetched (its size is measured in SQL). Each element
+//! is the object a create, an enable, a disable and the approve of a version
 //! answer, built by the same type (see "Objects"), so the shapes cannot
 //! drift: `fingerprint`, `effective_at`, `expires_at`, `status`,
 //! `revision` and the rest, never the key set. Only the tenant's
@@ -760,6 +764,7 @@ mod keysets;
 mod objects;
 mod operations;
 mod operators;
+mod page_body;
 mod peer;
 mod policy;
 mod sources;

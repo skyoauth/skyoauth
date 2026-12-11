@@ -60,6 +60,13 @@ pub(super) struct KeysetVersionObject {
     revision: i64,
 }
 
+impl KeysetVersionObject {
+    /// The version's ID, a page's cursor.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// A write's answer: the version as the versions read lists it (its key
 /// set dropped).
 impl TryFrom<TrustKeysetVersion> for KeysetVersionObject {

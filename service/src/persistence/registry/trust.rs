@@ -289,8 +289,8 @@ impl From<TrustKeysetVersion> for TrustKeysetVersionSummary {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TrustKeysetVersionSummaries {
     pub(crate) versions: Vec<TrustKeysetVersionSummary>,
-    /// A further version exists after the last one listed: the page was
-    /// cut by its budget, or it is full and one follows. Never
+    /// A further version exists after the last one fetched: the fetch was
+    /// cut by its bound, or it is full and one follows. Never
     /// set on an empty page.
     pub(crate) more: bool,
 }
@@ -299,7 +299,10 @@ pub(crate) struct TrustKeysetVersionSummaries {
 /// the keyset `$2` of the tenant `$1` after the ID `$3` (`NULL`: from the
 /// first), at most `$4`, by ID byte-wise, each row only its ID and the
 /// length in bytes of its `provenance` as text, so no `jsonb` reaches the
-/// caller.
+/// caller. The length is an estimate of the `provenance` the admin API
+/// writes, not a bound: PostgreSQL writes a space after each `:` and `,`,
+/// but a number beyond the 64-bit integers is written back by the service
+/// as an `f64` with an exponent, up to three bytes longer.
 const SUMMARY_PROBE: &str = "SELECT id, octet_length(provenance::text)::bigint \
      FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
      AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4";
@@ -314,31 +317,18 @@ const SUMMARY_ROWS: &str = concat!(
      ORDER BY id COLLATE \"C\""
 );
 
-/// The bytes the page budget of [`list_trust_keyset_version_summaries`]
-/// counts for each version besides its `provenance`: 512. It stands for the
-/// rest of the version's element in a page's JSON body (its other members,
-/// their names and punctuation, about 260 bytes for a version the service
-/// wrote) and the page's own `{"versions":[...],"next":...}`, so a page
-/// body stays within the budget, unless its first version alone is larger.
-const VERSION_ROW_OVERHEAD: i64 = 512;
-
-/// How many of the leading `sizes` a page takes: at most `limit`, and
-/// while the running sum of their sizes, each plus
-/// [`VERSION_ROW_OVERHEAD`], stays at most `budget`, but always the first
-/// (a page never stops short of one row).
-fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
-    within(sizes, limit, budget, VERSION_ROW_OVERHEAD)
-}
-
-/// [`within_budget`] with `overhead` bytes counted for each row instead of
-/// [`VERSION_ROW_OVERHEAD`] (the trust source fetch counts none: its
-/// sizes are only the bound of what [`list_trust_source_page`] fetches).
-fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64, overhead: i64) -> usize {
+/// How many of the leading `sizes` a fetch takes: at most `limit`, and
+/// while the running sum of their sizes stays at most `budget`, but always
+/// the first (a page never stops short of one row). The sizes are
+/// PostgreSQL's estimates, so this only bounds what
+/// [`list_trust_keyset_version_summaries`] and [`list_trust_source_page`]
+/// fetch; the admin API measures and trims each page as it writes it.
+fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut total: i64 = 0;
     let mut taken = 0;
     for size in sizes.into_iter().take(limit) {
-        total = total.saturating_add(size).saturating_add(overhead);
+        total = total.saturating_add(size);
         if taken > 0 && total > budget {
             break;
         }
@@ -351,26 +341,29 @@ fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64, overhea
 /// byte-wise (the order and cursor of [`list_trust_keyset_versions`]), as
 /// [`TrustKeysetVersionSummary`] rows: no statement selects `public_jwks`.
 /// The page holds at most `page.limit()` versions, and stops before the
-/// version that would take the page's size over `budget`: the sum, over
-/// its versions, of the length in bytes of each `provenance`'s text as
-/// PostgreSQL prints it plus [`VERSION_ROW_OVERHEAD`]; the first version is
-/// listed whatever its size.
+/// version that would take the sum, over its versions, of the length in
+/// bytes of each `provenance`'s text as PostgreSQL prints it over
+/// `fetch_budget`; the first version is fetched whatever its size.
 /// [`TrustKeysetVersionSummaries::more`] says whether a version follows the
-/// last one listed.
+/// last one fetched. The sum only bounds what is fetched (a page of 500
+/// versions of 128 KiB creates would otherwise load tens of MiB); it does
+/// not bound the page: the admin API measures each version's object as it
+/// writes it and leaves out the trailing versions that would take the page
+/// body over its budget.
 ///
 /// Two statements on `connection`: [`SUMMARY_PROBE`] reads the IDs and
 /// sizes of up to `page.limit() + 1` versions (the extra one only says
-/// whether more follow), and [`SUMMARY_ROWS`] then the listed versions by
-/// ID, so neither the key sets nor the `provenance` of a version left out
-/// is fetched. The caller runs both in one `REPEATABLE READ` transaction to
-/// read one snapshot (the admin API's versions read does). Takes no lock
-/// and writes nothing.
+/// whether more follow), and [`SUMMARY_ROWS`] then the fetched versions by
+/// ID, so neither the key sets nor the `provenance` of a version past the
+/// bound is fetched. The caller runs both in one `REPEATABLE READ`
+/// transaction to read one snapshot (the admin API's versions read does).
+/// Takes no lock and writes nothing.
 pub(crate) async fn list_trust_keyset_version_summaries(
     connection: &mut PgConnection,
     tenant_id: &str,
     keyset_id: &str,
     page: Page<'_>,
-    budget: i64,
+    fetch_budget: i64,
 ) -> Result<TrustKeysetVersionSummaries, RegistryError> {
     let probe: Vec<(String, i64)> = sqlx::query_as(SUMMARY_PROBE)
         .bind(tenant_id)
@@ -379,7 +372,11 @@ pub(crate) async fn list_trust_keyset_version_summaries(
         .bind(i64::from(page.limit()) + 1)
         .fetch_all(&mut *connection)
         .await?;
-    let taken = within_budget(probe.iter().map(|(_, size)| *size), page.limit(), budget);
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
     if taken == 0 {
         return Ok(TrustKeysetVersionSummaries {
             versions: Vec::new(),
@@ -892,7 +889,6 @@ pub(crate) async fn list_trust_source_page(
         probe.iter().map(|(_, size)| *size),
         page.limit(),
         fetch_budget,
-        0,
     );
     if taken == 0 {
         return Ok(TrustSourcePage {
@@ -992,66 +988,45 @@ mod tests {
         assert!(!COUNT_PAGE_ROWS.contains("$3"), "{COUNT_PAGE_ROWS}");
     }
 
-    /// A page takes rows while the running sum of their sizes, each plus
-    /// [`VERSION_ROW_OVERHEAD`], is at most the budget (a sum equal to it
-    /// fits), never more than `limit`, and always the first row, however
-    /// large.
+    /// A fetch takes rows while the running sum of their sizes alone is at
+    /// most the budget (a sum equal to it fits), never more than `limit`,
+    /// and always the first row, however large.
     #[test]
-    fn a_page_takes_rows_while_their_provenance_fits_the_budget() {
-        assert_eq!(VERSION_ROW_OVERHEAD, 512);
-        let row = VERSION_ROW_OVERHEAD;
-        let two = 100 + 2 * row;
+    fn a_fetch_takes_rows_while_their_sizes_fit_the_budget() {
         for (sizes, limit, budget, taken) in [
-            (&[][..], 10, two, 0),
-            (&[40, 60, 1][..], 10, two, 2),
-            (&[40, 61][..], 10, two, 1),
-            (&[100 + row][..], 10, two, 1),
-            (&[100 + row + 1, 1][..], 10, two, 1),
-            (&[0, 0][..], 10, 2 * row, 2),
-            (&[0, 0][..], 10, 2 * row - 1, 1),
-            (&[0, 0, 0, 0][..], 3, 4 * row, 3),
-            (&[10, 10, 10, 10][..], 4, 40 + 4 * row, 4),
-            (&[10, 10, 10, 10][..], 4, 40 + 4 * row - 1, 3),
-            (&[10, 10][..], 1, two, 1),
+            (&[][..], 10, 100, 0),
+            (&[40, 60, 1][..], 10, 100, 2),
+            (&[40, 60, 0][..], 10, 100, 3),
+            (&[40, 61][..], 10, 100, 1),
+            (&[100][..], 10, 100, 1),
+            (&[101, 1][..], 10, 100, 1),
+            (&[0, 0][..], 10, 0, 2),
+            (&[1, 1][..], 10, 1, 1),
+            (&[0, 0, 0, 0][..], 3, 0, 3),
+            (&[10, 10, 10, 10][..], 4, 40, 4),
+            (&[10, 10, 10, 10][..], 4, 39, 3),
+            (&[10, 10][..], 1, 100, 1),
             (&[0][..], 10, 0, 1),
-            (&[i64::MAX, i64::MAX][..], 10, two, 1),
-            (&[1, i64::MAX, 1][..], 10, two, 1),
+            (&[i64::MAX, i64::MAX][..], 10, 100, 1),
+            (&[1, i64::MAX, 1][..], 10, 100, 1),
         ] {
             assert_eq!(
-                within_budget(sizes.iter().copied(), limit, budget),
+                within(sizes.iter().copied(), limit, budget),
                 taken,
                 "{sizes:?} {limit} {budget}"
             );
         }
+        // Sixteen versions of 64 KiB of `provenance` are the 1 MiB fetch
+        // bound exactly; a seventeenth is past it.
+        let sizes = [64 * 1024; 17];
+        assert_eq!(sizes[..16].iter().sum::<i64>(), 1_048_576);
+        assert_eq!(within(sizes, 500, 1_048_576), 16);
     }
 
-    /// The overhead is counted for every row: rows whose sizes alone fit
-    /// the budget with room to spare do not all fit once each row's
-    /// [`VERSION_ROW_OVERHEAD`] is added (with 16 rows of 64 KiB, the 1 MiB
-    /// budget of the admin API's versions read holds 15).
-    #[test]
-    fn a_page_counts_the_overhead_of_each_row() {
-        let sizes = [100; 3];
-        let budget = 300 + 2 * VERSION_ROW_OVERHEAD;
-        assert!(sizes.iter().sum::<i64>() < budget);
-        assert_eq!(within_budget(sizes, 10, budget), 2);
-        assert_eq!(within_budget(sizes, 10, budget + VERSION_ROW_OVERHEAD), 3);
-        assert_eq!(
-            within_budget(sizes, 10, budget + VERSION_ROW_OVERHEAD - 1),
-            2
-        );
-
-        let sizes = [64 * 1024; 16];
-        assert_eq!(sizes.iter().sum::<i64>(), 1_048_576);
-        assert_eq!(within_budget(sizes, 500, 1_048_576), 15);
-        let sizes = [64 * 1024 - VERSION_ROW_OVERHEAD; 17];
-        assert_eq!(within_budget(sizes, 500, 1_048_576), 16);
-    }
-
-    /// The trust source fetch counts no overhead: two sources of half the
-    /// fetch budget each are fetched, one byte more is not (with a zero
-    /// size after them, a third fits only in the first case), and a source
-    /// over the budget is still fetched alone.
+    /// The trust source fetch: two sources of half the fetch budget each are fetched,
+    /// one byte more is not (with a zero size after them, a third fits only
+    /// in the first case), and a source over the budget is still fetched
+    /// alone.
     #[test]
     fn a_source_fetch_counts_the_estimates_alone() {
         let half = 524_288;
@@ -1064,7 +1039,7 @@ mod tests {
             (&[1; 501][..], 500, 500),
         ] {
             assert_eq!(
-                within(sizes.iter().copied(), limit, 1_048_576, 0),
+                within(sizes.iter().copied(), limit, 1_048_576),
                 taken,
                 "{sizes:?} {limit}"
             );
@@ -1250,9 +1225,9 @@ mod tests {
             }
         }
 
-        /// The budget of the page tests: 100 bytes of `provenance` text
-        /// and the overhead of two versions (1124 bytes).
-        const BUDGET: i64 = 100 + 2 * VERSION_ROW_OVERHEAD;
+        /// The fetch bound of the page tests: 100 bytes of `provenance`
+        /// text.
+        const BUDGET: i64 = 100;
 
         /// The versions of `ks_1` (and two of `ks_2`, and one of `ten_b`'s
         /// `ks_b`) in plain SQL, each `provenance` `{"pad": "x…x"}` of
@@ -1275,7 +1250,7 @@ mod tests {
                  FROM (VALUES ('kv_1', 'ten_a', 'ks_1', 40), ('kv_2', 'ten_a', 'ks_1', 60), \
                    ('kv_3', 'ten_a', 'ks_1', 30), ('kv_4', 'ten_a', 'ks_1', 1200), \
                    ('kv_5', 'ten_a', 'ks_1', 11), ('kv_6', 'ten_a', 'ks_1', 12), \
-                   ('kv_7', 'ten_a', 'ks_2', 612), ('kv_9', 'ten_a', 'ks_2', 1200), \
+                   ('kv_7', 'ten_a', 'ks_2', 100), ('kv_9', 'ten_a', 'ks_2', 1200), \
                    ('kv_8', 'ten_b', 'ks_b', 11)) \
                    AS v (id, tenant_id, keyset_id, size);",
             )
@@ -1318,10 +1293,10 @@ mod tests {
             (ids, summaries.more)
         }
 
-        /// A page stops before the version that would take its provenance,
-        /// with [`VERSION_ROW_OVERHEAD`] for each version, over the budget
-        /// (a sum equal to it fits), lists its first
-        /// version whatever its size, and holds at most `limit`; `more` is
+        /// A fetch stops before the version that would take its
+        /// provenance text over the bound (a sum equal to it fits), takes
+        /// its first version whatever its size, and holds at most `limit`;
+        /// `more` is
         /// set exactly when a version follows the page's last, a full page
         /// with none behind it included. Each summary is the version's row
         /// without its key set; another keyset's or tenant's versions are
@@ -1335,9 +1310,7 @@ mod tests {
             let read = |page: Page<'static>| ids(pool, "ten_a", "ks_1", page);
             let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
 
-            // 40 + 60 and two overheads are the budget exactly; 30 and an
-            // overhead more are over it (without the overheads, kv_1 to
-            // kv_3 would fit).
+            // 40 + 60 are the bound exactly; 30 more are over it.
             assert_eq!(
                 read(Page::first(10)).await,
                 (owned(&["kv_1", "kv_2"]), true)
@@ -1371,8 +1344,7 @@ mod tests {
             assert_eq!(read(Page::after("kv_6", 10)).await, (Vec::new(), false));
             assert_eq!(read(Page::after("zzz", 10)).await, (Vec::new(), false));
             // Only the path's keyset of the path's tenant. In `ks_2`, a
-            // version of exactly the budget with its overhead (612 + 512),
-            // then one over it: the last
+            // version of exactly the bound (100), then one over it: the last
             // page, although over the budget, has nothing behind it.
             assert_eq!(
                 ids(pool, "ten_a", "ks_2", Page::first(10)).await,
