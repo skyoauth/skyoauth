@@ -101,6 +101,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::security::ledger::{assert_unchanged, audit_head, ledger};
 use ed25519_dalek::SigningKey;
 use skyoauth_operator::{
     identity::public_identity_of_spki,
@@ -1629,6 +1630,251 @@ async fn the_operator_binary_bootstraps_restores_and_reconciles_through_the_tran
 
     server.stop().await;
     db.drop([pool]).await;
+}
+
+/// The DER `SubjectPublicKeyInfo` prefix of an uncompressed P-256 key; the
+/// point's 64 coordinate bytes follow.
+const P256_SPKI_PREFIX: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+];
+
+/// Two P-256 keys, as their coordinates: RFC 6979 A.2.5's and RFC 7517 A.1's.
+const P256_POINTS: [[u8; 64]; 2] = [
+    [
+        0x60, 0xfe, 0xd4, 0xba, 0x25, 0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35, 0x6d,
+        0x68, 0xc0, 0x49, 0xb8, 0x92, 0x3b, 0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e, 0x60, 0xf2,
+        0x9f, 0xb6, 0x79, 0x03, 0xfe, 0x10, 0x08, 0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56,
+        0x28, 0xbc, 0x64, 0xf2, 0xf1, 0xb2, 0x0c, 0x2d, 0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94,
+        0xd4, 0x46, 0x22, 0x99,
+    ],
+    [
+        0x30, 0xa0, 0x42, 0x4c, 0xd2, 0x1c, 0x29, 0x44, 0x83, 0x8a, 0x2d, 0x75, 0xc9, 0x2b, 0x37,
+        0xe7, 0x6e, 0xa2, 0x0d, 0x9f, 0x00, 0x89, 0x3a, 0x3b, 0x4e, 0xee, 0x8a, 0x3c, 0x0a, 0xaf,
+        0xec, 0x3e, 0xe0, 0x4b, 0x65, 0xe9, 0x24, 0x56, 0xd9, 0x88, 0x8b, 0x52, 0xb3, 0x79, 0xbd,
+        0xfb, 0xd5, 0x1e, 0xe8, 0x69, 0xef, 0x1f, 0x0f, 0xc6, 0x5b, 0x66, 0x59, 0x69, 0x5b, 0x6c,
+        0xce, 0x08, 0x17, 0x23,
+    ],
+];
+
+/// The DER `SubjectPublicKeyInfo` of the P-256 key `n` of [`P256_POINTS`].
+fn p256_spki(n: usize) -> Vec<u8> {
+    [&P256_SPKI_PREFIX[..], &P256_POINTS[n][..]].concat()
+}
+
+/// The `admin_credential.use_flagged_algorithm` events, oldest first.
+async fn flagged_events(pool: &PgPool) -> Vec<(i64, Option<String>, String, String)> {
+    sqlx::query_as(
+        "SELECT sequence, tenant_id, actor, object_id FROM audit_event \
+         WHERE action = 'admin_credential.use_flagged_algorithm' ORDER BY sequence",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// A policy that flags P-256, through the binary end to end: bootstrap of a
+/// P-256 key and issue of a challenge for a P-256 replacement each succeed and
+/// write no flagged-use event (WARN only); `verify-challenge` and `sign` are
+/// offline and unchanged; the preview succeeds and writes nothing; the restore
+/// succeeds and appends `admin_credential.use_flagged_algorithm` last,
+/// instance-scoped, its object the replacement credential, its actor the
+/// restore's. It is the only flagged-use event of the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flagged_p256_key_bootstraps_issues_and_restores_through_the_binary() {
+    let bin = operator_bin();
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    sqlx::query(
+        "INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) \
+         VALUES ($1, 'ed25519=allowed,p256=flagged,p384=allowed,p521=allowed,rsa=allowed,\
+         rsa2048=allowed')",
+    )
+    .bind(INSTANCE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clock = TestClock::new();
+    let now = micros_of(clock.now()).to_string();
+    let server = Server::start(&pool, &clock).await;
+    let socket = server.path.clone();
+    let mut ws = Workstation::new(bin, &server);
+    let spki_0 = ws.file("operator-p256-0.der", &p256_spki(0));
+    let spki_1 = ws.file("operator-p256-1.der", &p256_spki(1));
+
+    // The bootstrap of a P-256 key: committed, no flagged-use event.
+    let run = ws.online(
+        "bootstrap",
+        &socket,
+        vec![
+            "--instance-id".into(),
+            INSTANCE.into(),
+            "--credential-spki".into(),
+            spki_0.into(),
+            "--trust-anchor".into(),
+            ANCHOR.into(),
+            "--recovery-key".into(),
+            recovery_key(SEED).to_hex().into(),
+        ],
+    );
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let bootstrapped = value(&run.stdout, "credential_id").to_owned();
+    assert!(flagged_events(&pool).await.is_empty());
+
+    // The issue for a P-256 replacement: issued, no flagged-use event.
+    let out = ws.path("challenge");
+    let new_key = recovery_key(NEW_SEED).to_hex();
+    let identity = public_identity_of_spki(&p256_spki(1)).unwrap();
+    let run = ws.online(
+        "issue-challenge",
+        &socket,
+        vec![
+            "--credential-spki".into(),
+            spki_1.into(),
+            "--trust-anchor".into(),
+            ANCHOR.into(),
+            "--new-recovery-key".into(),
+            new_key.clone().into(),
+            "--out".into(),
+            out.clone().into(),
+        ],
+    );
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    assert_eq!(value(&run.stdout, "replacement_identity"), identity);
+    let operation_id = value(&run.stdout, "operation_id").to_owned();
+    let expires_at: i64 = value(&run.stdout, "expires_at").parse().unwrap();
+    assert_eq!(expires_at, micros_of(clock.now() + TTL));
+    assert!(flagged_events(&pool).await.is_empty());
+
+    // Offline: the challenge is confirmed and signed, as for any key.
+    let expectations: Vec<OsString> = vec![
+        "--instance-id".into(),
+        INSTANCE.into(),
+        "--epoch".into(),
+        "1".into(),
+        "--replacement-identity".into(),
+        identity.into(),
+        "--trust-anchor".into(),
+        ANCHOR.into(),
+        "--new-recovery-key".into(),
+        new_key.into(),
+        "--now".into(),
+        now.into(),
+    ];
+    let mut arguments: Vec<OsString> = vec![
+        "verify-challenge".into(),
+        "--challenge".into(),
+        out.clone().into(),
+    ];
+    arguments.extend(expectations.iter().cloned());
+    let run = ws.run(arguments);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    assert!(
+        run.stdout.contains("\nreplacement_confirmed: yes\n"),
+        "{run:?}"
+    );
+    let replacement = value(&run.stdout, "credential_id").to_owned();
+    assert_ne!(replacement, bootstrapped);
+
+    let seed_file = ws.seed_file(SEED);
+    let response_file = ws.path("response");
+    let mut arguments: Vec<OsString> = vec![
+        "sign".into(),
+        "--challenge".into(),
+        out.clone().into(),
+        "--seed-file".into(),
+        seed_file.into(),
+        "--out".into(),
+        response_file.clone().into(),
+    ];
+    arguments.extend(expectations);
+    let run = ws.run(arguments);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let response_flag: Vec<OsString> = vec!["--response".into(), response_file.clone().into()];
+
+    // The preview: the replacement, and nothing written.
+    let before = ledger(&pool).await;
+    let run = ws.online("preview", &socket, response_flag.clone());
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    assert_eq!(value(&run.stdout, "credential_id"), replacement);
+    assert_unchanged("the preview", &before, &ledger(&pool).await);
+    assert!(flagged_events(&pool).await.is_empty());
+
+    // The restore: committed, its flagged-use event last.
+    let run = ws.online("restore", &socket, response_flag);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    assert_eq!(value(&run.stdout, "credential_id"), replacement);
+    let last = audit_head(&pool).await;
+    let restore_actor: String =
+        sqlx::query_scalar("SELECT actor FROM audit_event WHERE action = 'admin_identity.restore'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        flagged_events(&pool).await,
+        [(last, None, restore_actor, replacement.clone())]
+    );
+    let key_algorithm: String =
+        sqlx::query_scalar("SELECT key_algorithm FROM admin_credential WHERE id = $1")
+            .bind(&replacement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(key_algorithm, "p256");
+
+    // Nothing printed shows a secret: the P-256 keys' DER and points too.
+    let hashes = challenge_hashes(&pool, &operation_id).await;
+    let (message, signature) = challenge_and_signature(&out, &response_file);
+    let mut secret = secrets(
+        &signature,
+        &message,
+        &hashes,
+        &[&socket, &server._dir.0, &ws.dir.0],
+    );
+    for n in 0..2 {
+        let der = p256_spki(n);
+        // The DER, the SEC1 point (its leading 0x04 byte too) and its
+        // 64 coordinate bytes.
+        for bytes in [
+            &der[..],
+            &der[P256_SPKI_PREFIX.len() - 1..],
+            &der[P256_SPKI_PREFIX.len()..],
+        ] {
+            secret.push(bytes.to_vec());
+            secret.extend(hex_forms(bytes));
+            secret.extend(debug_forms(bytes));
+        }
+    }
+    ws.assert_redacted(&secret, &recovery_keys());
+
+    server.stop().await;
+    db.drop([pool]).await;
+}
+
+/// The message `M` of the challenge file `challenge` (the `--out` of
+/// `issue-challenge`: the reply line) and the signature of the response
+/// file `response` (`sign`'s `--out`: its hexadecimal).
+fn challenge_and_signature(challenge: &Path, response: &Path) -> (Vec<u8>, [u8; 64]) {
+    let line = std::fs::read(challenge).unwrap();
+    let issued = match parse_reply(Op::IssueChallenge, &line) {
+        Ok(Reply::Issued(issued)) => issued,
+        other => panic!("--out is not an issue_challenge reply: {other:?}"),
+    };
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(response).unwrap()).unwrap();
+    let shown = artifact["signature"].as_str().unwrap();
+    let mut signature = [0u8; 64];
+    assert_eq!(shown.len(), 128);
+    for (byte, pair) in signature.iter_mut().zip(shown.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    (
+        parse_challenge(&issued.challenge)
+            .unwrap()
+            .message()
+            .to_vec(),
+        signature,
+    )
 }
 
 /// The first line of a `status` of the binary: `server_time`, the
