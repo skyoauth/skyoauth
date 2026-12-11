@@ -374,6 +374,7 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
         SourceWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
         // See [`from_admin_write`].
         SourceWriteError::PolicyUnavailable => AdminHttpError::retry(ErrorCode::AuthUnavailable),
+        SourceWriteError::TenantDisabled => code(ErrorCode::TenantDisabled),
         SourceWriteError::Registry(err) => from_registry(err),
     }
 }
@@ -513,7 +514,8 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | SourceWriteError::EgressNotAllowed { .. }
             | SourceWriteError::UnsupportedIsolation
             | SourceWriteError::WideningNotAcknowledged
-            | SourceWriteError::PolicyUnavailable),
+            | SourceWriteError::PolicyUnavailable
+            | SourceWriteError::TenantDisabled),
         ) => from_source_write(err),
     }
 }
@@ -980,6 +982,7 @@ mod tests {
             (SourceWriteError::UnsupportedIsolation, SERVER),
             (SourceWriteError::WideningNotAcknowledged, WIDENING),
             (SourceWriteError::PolicyUnavailable, RETRY),
+            (SourceWriteError::TenantDisabled, TENANT_DISABLED),
             (
                 SourceWriteError::Registry(RegistryError::NotFound),
                 NOT_FOUND,
@@ -990,7 +993,7 @@ mod tests {
     #[test]
     fn the_keyset_and_source_tables() {
         check(from_keyset_write, keyset_rows(), 14);
-        check(from_source_write, source_rows(), 8);
+        check(from_source_write, source_rows(), 9);
     }
 
     #[test]

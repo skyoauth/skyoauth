@@ -228,11 +228,14 @@
 //! `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
 //! `{"result":"applied","operation_id":"<the approved operation>",
 //! "object":{...}}`, the object the approval applied (see "Objects"). The
-//! approve of a pending keyset version create or enable whose tenant was
-//! disabled since the request is 409 `tenant_disabled`, checked by the
-//! library after the approval's authorization (an approver without the
-//! role, or the requester, is 403 first); nothing is applied and the
-//! operation stays pending (lead ruling, 2026-12-11).
+//! approve of a pending keyset version create or enable, of a pending trust
+//! source create, or of a pending trust source update whose plan is not
+//! disable-only, whose tenant was disabled since the request is 409
+//! `tenant_disabled`, checked by the library after the approval's
+//! authorization (an approver without the role, or the requester, is 403
+//! first) and the operation's own checks; nothing is applied and the
+//! operation stays pending, so the approve succeeds once the tenant is
+//! enabled again (lead rulings, 2026-12-11).
 //!
 //! **The cancel and the reject** take exactly `{}`, two IDs (the revoking
 //! operation and its event), and answer 200 `{"id":"<the operation>",
@@ -439,9 +442,21 @@
 //! `jwks_keyset_id` the tenant does not hold are 409 `conflict` (at the
 //! approve too); a pending create checks none of them. A tenant
 //! that does not exist is 403, as a tenant on which the caller holds no
-//! `trust_admin` binding. Neither write reads the tenant's status, and
-//! neither resolves `ca_bundle_ref` or `reviewer_credential_ref` within
-//! the tenant's secret namespace: both are open items (tasks, "S4 write
+//! `trust_admin` binding.
+//!
+//! A create, and an update that is not disable-only, in a disabled tenant
+//! is 409 `tenant_disabled`, applied or pending alike, and writes nothing
+//! (lead ruling, 2026-12-11): a create's after the authorization, the
+//! acknowledgement (422) and the gate's policy step, before the algorithm
+//! names, the egress entries and the database's checks; an update's after
+//! those and after the 404 of a missing source and the 409 of a moved
+//! revision (only the stored row decides its class), before the 400s of
+//! the members it changes and the entries. A disable-only update, the short
+//! disable and the full replace alike, is never refused for it, an
+//! already-disabled source's included. The approve of a pending create or
+//! widening update is checked again (see "Approve, cancel and reject").
+//! Neither write resolves `ca_bundle_ref` or `reviewer_credential_ref`
+//! within the tenant's secret namespace: an open item (tasks, "S4 write
 //! router: open tasks").
 //!
 //! **The reads** (`GET .../trust-sources` and `GET
@@ -686,6 +701,7 @@
 //! | [`SourceWriteError`](crate::trust::SourceWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `InvalidDestination`, `AlgorithmName` (reason `Unknown`, and `Refused` by the signature algorithm policy) | 400 | `invalid_request` |
 //! | | `EgressNotAllowed` | 409 | `conflict` |
+//! | | `TenantDisabled` (a create or an update that is not disable-only in a disabled tenant, at the request or at the approve) | 409 | `tenant_disabled` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
@@ -737,7 +753,11 @@
 //! the default (`docs/proposals/signature-algorithm-policy.md`, section 2,
 //! "Fail closed on a bad value"); a disable-only trust source update needs
 //! none and still applies. It keeps its retryable 503 (a store state that
-//! never widens, cleared once the row is readable) rather than a 500.
+//! never widens, cleared once the row is readable) rather than a 500. A
+//! trust source create reads its tenant before that policy, so in a
+//! disabled tenant it is 409 `tenant_disabled` instead; a widening update
+//! and every approve read the policy before the tenant, so the 503 comes
+//! first there (see "Trust sources").
 //!
 //! This is the proposed mapping of the S4 PR (lead decision, 2026-11-24,
 //! "the admin error-to-HTTP mapping is proposed in the S4 PR"); every row

@@ -214,13 +214,23 @@
 //! 2. a create: `acknowledge_widening`
 //!    ([`SourceWriteError::WideningNotAcknowledged`]), then the policy row
 //!    `FOR SHARE`, which must exist ([`SourceWriteError::PolicyUnavailable`]
-//!    before bootstrap, D18). An update: the policy row `FOR SHARE`, if
-//!    any, then the stored row `FOR NO KEY UPDATE` (`NotFound`,
-//!    `StaleRevision`) and its class; a widening update then needs the
-//!    acknowledgement and the policy row, in that order, and a disable-only
-//!    one needs neither (inferred: the policy row is locked before the
-//!    source row for every update, a disable-only one included, so one lock
-//!    order holds whatever the class the stored row later gives);
+//!    before bootstrap, D18), then the tenant row `FOR SHARE`: a disabled
+//!    tenant is [`SourceWriteError::TenantDisabled`] (lead ruling,
+//!    2026-12-11; after the authorization, so it is no oracle of the
+//!    tenant's status), before the algorithm names, the entries and the
+//!    insert, whatever the mode. An update: the policy row `FOR SHARE`, if
+//!    any, then the tenant row `FOR SHARE`, then the stored row
+//!    `FOR NO KEY UPDATE` (`NotFound`, `StaleRevision`) and its class; a
+//!    widening update then needs the acknowledgement, the policy row and an
+//!    enabled tenant ([`SourceWriteError::TenantDisabled`]), in that order,
+//!    and a disable-only one, the short disable included, needs none of
+//!    them (inferred: the policy row and the tenant row are locked before
+//!    the source row for every update, a disable-only one included, so one
+//!    lock order holds whatever the class the stored row later gives; a
+//!    disable-only update narrows, so a disabled tenant never refuses it,
+//!    lead ruling, 2026-12-11). An update's tenant refusal comes after its
+//!    `NotFound` and `StaleRevision`, since only the stored row gives the
+//!    class;
 //! 3. the mode. Disable-only: applied at once, outcome `success`.
 //!    `widening_second_approver` off: applied at once, outcome
 //!    `success_widening` (D23). `single_actor_mode` on and the requester
@@ -244,10 +254,27 @@
 //!
 //! The approval ([`crate::operation::approve_operation`]) reruns the write
 //! from the locked plan under the approval's locks: for a create, the
-//! syntax, the algorithm names, the entries and the insert; for an update,
-//! the stored row `FOR NO KEY UPDATE` at the operation's expected revision,
-//! then the changed destinations' syntax, the names the plan adds to that
-//! row's list, the entries and the compare-and-set. It refuses
+//! tenant row `FOR SHARE`, then the syntax, the algorithm names, the
+//! entries and the insert; for an update, the tenant row `FOR SHARE` unless
+//! the plan is disable-only, then the stored row `FOR NO KEY UPDATE` at the
+//! operation's expected revision, then the changed destinations' syntax,
+//! the names the plan adds to that row's list, the entries and the
+//! compare-and-set. The tenant row is read after both operators' rows, the
+//! operation row and the policy row, so a caller the approval refuses
+//! learns nothing of the tenant's status, and before the write's own
+//! checks; a disabled tenant is [`SourceWriteError::TenantDisabled`],
+//! nothing is applied and the operation stays pending (D14), approvable
+//! once the tenant is enabled again (lead ruling, 2026-12-11). A cancel or
+//! a reject reads no tenant: both narrow. An update plan's class, for that
+//! read, is the plan's own (`update_class` of its `status` and `changed`):
+//! the tenant row precedes the source row in the lock order, so the row
+//! cannot be read first. The request applies a disable-only update at once,
+//! so only a plan written outside the service can be disable-only; such a
+//! plan is held to it, since the row is locked at the operation's revision
+//! (`StaleRevision` otherwise) and the plan's `changed` must be what its
+//! changes change on it (`PlanIntegrity` otherwise): a plan the approval
+//! applies without reading the tenant is disable-only against the locked
+//! row. It refuses
 //! with `PlanIntegrity` a create plan whose tenant is not the operation's,
 //! and an update plan whose `changed` is not what its changes change on the
 //! stored row (both inferred). It does not classify again: the expected
@@ -307,7 +334,9 @@
 //!    audit append;
 //!
 //! So the lock order is: operator rows, then the policy row (`FOR SHARE`,
-//! a gated request only), then the source row (`FOR NO KEY UPDATE`, update
+//! a gated request only), then the tenant row (`FOR SHARE`, a gated
+//! request only: a create and every update; see "The gate"), then the
+//! source row (`FOR NO KEY UPDATE`, update
 //! only; `FOR UPDATE` from step 4 on), then the egress entry rows
 //! (`FOR SHARE`, discovery before TokenReview), then the write's own locks,
 //! then the audit head. A pending request writes no source: after its
@@ -317,7 +346,17 @@
 //! source row, the entries and the write as above, then samples the clock,
 //! then takes the audit head. It also reads the policy row `FOR SHARE`,
 //! after the operation row and before the source row, for the signature
-//! algorithm policy (see "Algorithm names"). This differs from
+//! algorithm policy (see "Algorithm names"), and then, for a create and an
+//! update whose plan is not disable-only, the tenant row `FOR SHARE`,
+//! before the source row and the entries (see "The gate"). The tenant row
+//! comes before `trust_source` as in the `0005` order of the tables (by
+//! name), and the append's `FOR KEY SHARE` on it later is weaker than the
+//! `FOR SHARE` already held. A tenant status write (an `UPDATE` of the
+//! tenant row, whose lock conflicts with `FOR SHARE`) waits for a request
+//! or an approval that holds the row, or the write waits for it, before
+//! either takes a source row or an entry; as for the keyset writes
+//! ([`crate::trust::keyset`], "Order and locks"), no test shows this order
+//! free of deadlock, and a deadlock would be the retryable `40P01`. This differs from
 //! step 1 of "What 0005 adds" in the migrations README, which orders the
 //! `0002` to `0004` tables by name (`egress_allowlist_entry` before
 //! `instance_security_policy` and `trust_source`) for a write that creates
@@ -334,6 +373,17 @@
 //! without a lock only after its entry `UPDATE`, under `READ COMMITTED`:
 //! a source write that checked the entry has committed by then, since the
 //! `UPDATE` waited for its `FOR SHARE`, and a later one sees the new status.
+//!
+//! A disable-only update, the short disable ([`submit_disable_source`])
+//! and the full replace alike, reads the tenant row `FOR SHARE` too,
+//! deliberately (lead ruling, 2026-12-11): the class is known only from
+//! the source row, which comes after the tenant row, so every update takes
+//! it, and one lock order holds whatever the class. It is never refused
+//! for the tenant's status, so the incident path's disable applies in a
+//! disabled tenant; but it waits for an uncommitted tenant status write,
+//! and a tenant status write waits for it (no `lock_timeout` bounds either
+//! wait: tasks, "S4 write router: open tasks", (f)). A cancel and a reject
+//! read no tenant row.
 //!
 //! `FOR SHARE` on the entry conflicts with the `UPDATE` that disables it,
 //! which takes a `FOR NO KEY UPDATE` row lock, and not with another
@@ -430,8 +480,10 @@
 //!   `jwks` entry, the degraded health signal and the fetches themselves
 //!   (IR-152; T11.2, T11.8).
 //! - `ca_bundle_ref` and `reviewer_credential_ref` resolution within the
-//!   tenant's secret namespace (IR-034), tenant status (the operator lookup
-//!   does not read it), and the other source rules of T11.1 and T11.8.
+//!   tenant's secret namespace (IR-034), and the other source rules of
+//!   T11.1 and T11.8. The tenant's status is read by the gated writes and
+//!   their approval only (see "The gate"); the ungated `create_source` and
+//!   `update_source`, test-only, read none.
 //! - A database backstop of the syntax rules. The egress check has one.
 //!   The trigger pattern of `docs/proposals/ir-080-assignment-write-guard.md`
 //!   is accepted (ruled by the user, 2026-11-22, relayed by the lead): for
@@ -463,6 +515,7 @@ use std::{fmt, time::SystemTime};
 use sqlx::{Postgres, Row, Transaction, types::Json};
 use url::Url;
 
+use super::keyset::TENANT_ENABLED;
 use super::write::{
     GatedWriteError, Mode, WriteError, append_flagged_use, authorize_gated_requester,
     authorize_trust_admin, authorize_widening_write, in_savepoint, lock_policy_shared,
@@ -588,6 +641,19 @@ pub enum SourceWriteError {
     /// A gated widening write found no `instance_security_policy` row
     /// (before bootstrap; D18).
     PolicyUnavailable,
+    /// A gated create, or a gated update that is not disable-only, in a
+    /// disabled tenant: such a write widens, and a disabled tenant takes no
+    /// widening write (lead ruling, 2026-12-11, as for
+    /// [`KeysetWriteError::TenantDisabled`](crate::trust::KeysetWriteError::TenantDisabled)).
+    /// Checked after the authorization and the gate's flag and policy
+    /// steps, so a caller refused before it learns nothing of the tenant's
+    /// status. A disable-only update, the short disable
+    /// ([`submit_disable_source`]) included, is never refused with it. The
+    /// approval of a pending create or widening update in a tenant disabled
+    /// since its request is refused with it too, after the approval's
+    /// authorization and the operation row's checks, and the operation stays
+    /// pending (see the module docs, "The gate").
+    TenantDisabled,
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or the write's own outcome, such as
     /// [`RegistryError::NotFound`], [`RegistryError::StaleRevision`] or a
@@ -631,6 +697,9 @@ impl fmt::Display for SourceWriteError {
                 f.write_str("the trust source write is widening and was not acknowledged")
             }
             Self::PolicyUnavailable => f.write_str("the instance security policy is unavailable"),
+            Self::TenantDisabled => {
+                f.write_str("the trust source's tenant is disabled and takes no widening write")
+            }
             Self::Registry(err) => write!(f, "trust source write failed: {err}"),
         }
     }
@@ -1186,7 +1255,8 @@ async fn create_steps(
 /// `FOR SHARE` (with its instance `security_admin` binding, if any; Q4),
 /// `acknowledge_widening` ([`SourceWriteError::WideningNotAcknowledged`]),
 /// the policy row `FOR SHARE` ([`SourceWriteError::PolicyUnavailable`]),
-/// and the mode:
+/// the tenant row `FOR SHARE` ([`SourceWriteError::TenantDisabled`] for a
+/// disabled tenant, whatever the mode), and the mode:
 ///
 /// - `widening_second_approver` off: applied at once, as
 ///   `create_source`, with the event's outcome `success_widening` (D23);
@@ -1245,6 +1315,9 @@ async fn submit_create_steps(
     let (requester, mode) =
         authorize_widening_write::<SourceWriteError>(transaction, submission, &new.tenant_id)
             .await?;
+    // A create widens: the tenant row `FOR SHARE` after the policy row and
+    // before the names, the entries and the insert, whatever the mode.
+    require_enabled_tenant(transaction, &new.tenant_id).await?;
     let policy = read_algorithm_policy::<SourceWriteError>(transaction).await?;
     match mode {
         Mode::Apply(outcome) => {
@@ -1286,6 +1359,44 @@ async fn submit_create_steps(
             warn_flagged_keys(CREATE_SURFACE, &new.id, &flagged);
             Ok(Gated::Pending(pending))
         }
+    }
+}
+
+/// The tenant row of `tenant_id` `FOR SHARE` (the statement of
+/// [`crate::trust::keyset`]'s tenant check), held until the transaction
+/// ends once the write succeeds: whether the tenant is enabled. A tenant
+/// that does not exist is [`RegistryError::NotFound`], which the
+/// authorization before it makes unreachable at a request (a `trust_admin`
+/// binding names an existing tenant) and the `0005` foreign key at an
+/// approval (the operation's tenant exists).
+async fn lock_tenant_enabled(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+) -> Result<bool, SourceWriteError> {
+    let enabled: Option<bool> = sqlx::query_scalar(TENANT_ENABLED)
+        .bind(tenant_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    Ok(enabled.ok_or(RegistryError::NotFound)?)
+}
+
+/// The tenant check of a widening write (lead ruling, 2026-12-11; see the
+/// module docs, "The gate"): the tenant row `FOR SHARE`
+/// ([`lock_tenant_enabled`]); a disabled tenant is
+/// [`SourceWriteError::TenantDisabled`]. A gated create runs it after the
+/// authorization, the flag and the policy row, before the algorithm names
+/// and the entries; the approval of a pending create, or of a pending
+/// update whose plan is not disable-only, runs it after both operators'
+/// rows, the operation row and the policy row, before the source row and
+/// the entries.
+pub(crate) async fn require_enabled_tenant(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+) -> Result<(), SourceWriteError> {
+    if lock_tenant_enabled(transaction, tenant_id).await? {
+        Ok(())
+    } else {
+        Err(SourceWriteError::TenantDisabled)
     }
 }
 
@@ -1422,10 +1533,25 @@ pub(crate) fn classify_source_update(
     changes: &TrustSourceChanges,
     proof_bounds_equal: bool,
 ) -> UpdateClass {
-    let others_unchanged = changed_members(stored, changes, proof_bounds_equal)
-        .into_iter()
-        .all(|member| member == STATUS_MEMBER);
-    if changes.status == Status::Disabled && others_unchanged {
+    update_class(
+        changes.status,
+        &changed_members(stored, changes, proof_bounds_equal),
+    )
+}
+
+/// The class (Q2) of an update to `status` that changes the members
+/// `changed`: disable-only when `status` is `disabled` and `changed` names
+/// no member but `status`. [`classify_source_update`] passes the members
+/// that differ from the locked row; the approval of a pending update passes
+/// its plan's `changed` and new `status`, before it locks the row, to decide
+/// whether it reads the tenant's status, and then refuses the plan unless
+/// its `changed` is what its changes change on the row it locks at the
+/// operation's revision, so the class it decided on is the locked row's.
+pub(crate) fn update_class<M: AsRef<str>>(status: Status, changed: &[M]) -> UpdateClass {
+    let others_unchanged = changed
+        .iter()
+        .all(|member| member.as_ref() == STATUS_MEMBER);
+    if status == Status::Disabled && others_unchanged {
         UpdateClass::DisableOnly
     } else {
         UpdateClass::Widening
@@ -1493,14 +1619,16 @@ async fn update_steps(
 /// Before any statement: D27 on `changes`. Then, in a savepoint, only
 /// under `READ COMMITTED`: the requester's rows `FOR SHARE` (with its
 /// instance `security_admin` binding, if any; Q4), the policy row
-/// `FOR SHARE`, the stored row ([`RegistryError::NotFound`],
-/// [`RegistryError::StaleRevision`]), and the class (Q2):
+/// `FOR SHARE`, the tenant row `FOR SHARE`, the stored row
+/// ([`RegistryError::NotFound`], [`RegistryError::StaleRevision`]), and
+/// the class (Q2):
 ///
 /// - disable-only: applied at once, as `update_source`, outcome
-///   `success`, whatever the policy and the flag;
+///   `success`, whatever the policy, the flag and the tenant's status;
 /// - widening: without `acknowledge_widening`,
 ///   [`SourceWriteError::WideningNotAcknowledged`]; with no policy row,
-///   [`SourceWriteError::PolicyUnavailable`]; then the mode, as
+///   [`SourceWriteError::PolicyUnavailable`]; in a disabled tenant,
+///   [`SourceWriteError::TenantDisabled`]; then the mode, as
 ///   [`submit_create_source`]'s: applied at once with `success_widening` or
 ///   `success_single_actor`, or the update's checks (each changed
 ///   destination's syntax, each added algorithm name, each changed
@@ -1558,8 +1686,10 @@ pub async fn submit_update_source_with_flagged_event(
 /// unchanged: the class (Q2) of an enabled or a disabled source written
 /// with its stored members is disable-only, so the update is applied at
 /// once with outcome `success`, without the acknowledgement, whatever the
-/// gate and the policy. D27 has nothing to check: every member is the
-/// stored row's.
+/// gate, the policy and the tenant's status: a disabled tenant's source,
+/// an already disabled one included, is still disabled (lead ruling,
+/// 2026-12-11). D27 has nothing to check: every member is the stored
+/// row's.
 ///
 /// One row is the exception: a stored `proof_bounds` number beyond `f64`
 /// precision (only a row written outside the service holds one) is
@@ -1639,6 +1769,12 @@ async fn submit_update_steps(
         None => None,
     };
     let policy = policy.filter(|_| algorithms.is_some());
+    // The tenant row `FOR SHARE` after the policy row and before the source
+    // row, for every update, as the policy row: only the stored row decides
+    // the class, and one lock order holds whatever it is. Only a widening
+    // update is refused for a disabled tenant, below; a disable-only one,
+    // the short disable included, never is.
+    let tenant_enabled = lock_tenant_enabled(transaction, tenant_id).await?;
     let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
     let disable;
     let changes = match members {
@@ -1653,7 +1789,11 @@ async fn submit_update_steps(
         UpdateClass::DisableOnly => Mode::Apply(OUTCOME_SUCCESS),
         UpdateClass::Widening => {
             require_acknowledged::<SourceWriteError>(submission)?;
-            widening_mode::<SourceWriteError>(&gated, policy.as_ref())?
+            let mode = widening_mode::<SourceWriteError>(&gated, policy.as_ref())?;
+            if !tenant_enabled {
+                return Err(SourceWriteError::TenantDisabled);
+            }
+            mode
         }
     };
     let requester = gated.requester;
@@ -1906,6 +2046,11 @@ mod tests {
              WHERE purpose = $1 AND exact_destination = $2 FOR SHARE"
         );
         assert!(LOCK_SOURCE.ends_with("WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE"));
+        // The tenant row of a widening write, `FOR SHARE`, by its ID.
+        assert_eq!(
+            TENANT_ENABLED,
+            "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE"
+        );
         // The full stored row: every column `TrustSource` reads.
         assert!(LOCK_SOURCE.starts_with(
             "SELECT id, tenant_id, name, kind, exact_issuer, discovery_url, jwks_keyset_id, \
@@ -2062,6 +2207,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The class of an approval's plan, from its `status` and `changed`
+    /// alone (the tenant check's decision): disable-only exactly when the
+    /// status is `disabled` and `changed` names no other member; a re-enable
+    /// whose `changed` is only `status` is widening, and so is any other
+    /// member named beside it.
+    #[test]
+    fn a_plans_class_is_its_status_and_its_changed_members() {
+        let none: [&str; 0] = [];
+        for (status, changed, class) in [
+            (Status::Disabled, &["status"][..], UpdateClass::DisableOnly),
+            (Status::Disabled, &none[..], UpdateClass::DisableOnly),
+            (Status::Enabled, &["status"][..], UpdateClass::Widening),
+            (Status::Enabled, &none[..], UpdateClass::Widening),
+            (
+                Status::Disabled,
+                &["name", "status"][..],
+                UpdateClass::Widening,
+            ),
+            (
+                Status::Disabled,
+                &["proof_bounds"][..],
+                UpdateClass::Widening,
+            ),
+            (Status::Disabled, &["Status"][..], UpdateClass::Widening),
+        ] {
+            assert_eq!(
+                update_class(status, changed),
+                class,
+                "{status:?} {changed:?}"
+            );
+            let owned: Vec<String> = changed.iter().map(|&name| name.to_owned()).collect();
+            assert_eq!(update_class(status, &owned), class, "{status:?} {owned:?}");
+        }
+        // The request's classifier is the same function on the members that
+        // differ from the row.
+        let enabled = stored(Status::Enabled);
+        let mut disable = same(&enabled);
+        disable.status = Status::Disabled;
+        let changed = changed_members(&enabled, &disable, true);
+        assert_eq!(changed, ["status"]);
+        assert_eq!(
+            update_class(disable.status, &changed),
+            classify(&enabled, &disable)
+        );
     }
 
     fn constraint(result: Result<(), SourceWriteError>) -> Option<&'static str> {
@@ -2359,6 +2550,10 @@ mod tests {
             (
                 SourceWriteError::PolicyUnavailable,
                 "the instance security policy is unavailable",
+            ),
+            (
+                SourceWriteError::TenantDisabled,
+                "the trust source's tenant is disabled and takes no widening write",
             ),
             (
                 SourceWriteError::Registry(RegistryError::StaleRevision),
