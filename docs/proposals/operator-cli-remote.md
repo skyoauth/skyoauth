@@ -162,8 +162,13 @@ handshake and chain check library, is not built either:
   and their tenant twins under `/admin/v1/tenants/{tenant}/operations`;
   `POST .../{operation}/approve`, `.../cancel` and `.../reject`, instance
   and tenant.
-- **The instance security policy** (S4-1, #283): only the `PATCH` of
-  `/admin/v1/instance-security-policy` (the widening toggle).
+- **The instance security policy** (S4-1, #283; the read, S4 open tasks
+  (a) and (b)): the `PATCH` of `/admin/v1/instance-security-policy` (the
+  widening toggle) and its `GET`, for an instance `security_admin`, which
+  answers the policy object the `PATCH` and the approve of a toggle
+  answer (six members, the audit sink's digest and validation time
+  included), whose `revision` the `PATCH` echoes; see the public-api row
+  of `/admin/v1/instance-security-policy`.
 - **Keyset versions** (S4-3, #288; the read, #317):
   `POST` and `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
   (create; the versions read, in pages) and
@@ -196,8 +201,6 @@ handshake and chain check library, is not built either:
   binding, one keyset version (open task (l)). Until they exist, an
   object is read through its family's list
   ([Reconcile first](#reconcile-first)).
-- The `GET` of `/admin/v1/instance-security-policy` and the policy
-  object's shape (open tasks (a) and (b)).
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
   keysets, bindings and grants, the egress allowlist, the resource
@@ -610,8 +613,10 @@ it itself; one write per invocation, never repeated:
   not disable-only, a re-enable, the toggle; tasks §13, "D3 widening
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
-  N10). Then read the object: until the family's single-object `GET`
-  exists (none does yet but the operations',
+  N10). Then read the object (the toggle reads the instance security
+  policy's `GET`): until the family's single-object `GET`
+  exists (none does yet but the operations', a trust source's and the
+  instance security policy's,
   [The S9b routes today](#the-s9b-routes-today)), read the family's list
   and find the object by its ID on the client. Still at the expected
   revision: not applied, the same write may be repeated. Past it with the

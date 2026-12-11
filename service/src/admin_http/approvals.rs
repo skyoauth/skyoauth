@@ -431,22 +431,24 @@ mod tests {
     fn the_response_bodies() {
         let approved = ApprovedBody::Applied {
             operation_id: "oper_1".into(),
-            object: AppliedObject::InstanceSecurityPolicy(PolicyObject::from(
-                InstanceSecurityPolicy {
+            object: AppliedObject::InstanceSecurityPolicy(
+                PolicyObject::try_from(InstanceSecurityPolicy {
                     instance_id: "default".into(),
                     widening_second_approver: false,
                     single_actor_mode: false,
                     audit_sink_config_digest: None,
                     audit_sink_validated_at: None,
                     revision: 3,
-                },
-            )),
+                })
+                .unwrap(),
+            ),
         };
         assert_eq!(
             serde_json::to_value(&approved).unwrap(),
             json!({"result": "applied", "operation_id": "oper_1", "object": {
                 "instance_id": "default", "widening_second_approver": false,
-                "single_actor_mode": false, "revision": 3,
+                "single_actor_mode": false, "audit_sink_config_digest": null,
+                "audit_sink_validated_at": null, "revision": 3,
             }})
         );
         for outcome in [OUTCOME_CANCELLED, OUTCOME_REJECTED] {

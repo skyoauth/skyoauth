@@ -10,11 +10,11 @@
 //! No body holds a secret or a private key member: a source names its CA
 //! bundle and reviewer credential by reference only (as its row does), a
 //! keyset version is given by its fingerprint and not its key set, the
-//! policy leaves out the audit sink's configuration digest and validation
-//! time, which are deployment configuration, not the write's, and an
-//! operator credential is given by its public identity (`spki-sha256:`, the
-//! digest of the public key) and its trust anchor reference, never by the
-//! key's bytes.
+//! policy gives the audit sink's configuration by its stored digest only
+//! (the deployment's SHA-256 over the sink's endpoint and certificate
+//! digests, never a key or a file path), and an operator credential is
+//! given by its public identity (`spki-sha256:`, the digest of the public
+//! key) and its trust anchor reference, never by the key's bytes.
 
 use std::time::SystemTime;
 
@@ -169,24 +169,58 @@ impl SourceObject {
 }
 
 /// The instance security policy: its ID, the one member writable online
-/// (`widening_second_approver`), the deployment's `single_actor_mode` and
-/// the revision.
+/// (`widening_second_approver`), the deployment's read-only mirrors
+/// (`single_actor_mode`, the audit sink's configuration digest and
+/// validation time) and the revision. One type for the policy's `GET`, the
+/// toggle's 200 and the approve of a toggle, so the three cannot drift.
 #[derive(Debug, Serialize)]
 pub(super) struct PolicyObject {
     instance_id: String,
     widening_second_approver: bool,
     single_actor_mode: bool,
+    /// The stored digest's bytes in lowercase hex, `null` while unset:
+    /// always present.
+    audit_sink_config_digest: Option<String>,
+    /// Whole microseconds since the Unix epoch (as every other object's
+    /// time), `null` while unset: always present.
+    audit_sink_validated_at: Option<i64>,
     revision: i64,
 }
 
-impl From<InstanceSecurityPolicy> for PolicyObject {
-    fn from(policy: InstanceSecurityPolicy) -> Self {
-        Self {
+/// `bytes` in lowercase hex, two digits a byte.
+fn lowercase_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The policy's body. A validation time an `i64` of microseconds cannot
+/// hold is [`RegistryError::UnreadableTimestamp`]: a 500, as for every
+/// object's time.
+impl TryFrom<InstanceSecurityPolicy> for PolicyObject {
+    type Error = RegistryError;
+
+    fn try_from(policy: InstanceSecurityPolicy) -> Result<Self, RegistryError> {
+        let audit_sink_validated_at = policy
+            .audit_sink_validated_at
+            .map(|at| {
+                microseconds(
+                    at,
+                    "instance_security_policy",
+                    "audit_sink_validated_at",
+                    &policy.instance_id,
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            audit_sink_config_digest: policy
+                .audit_sink_config_digest
+                .as_deref()
+                .map(lowercase_hex),
+            audit_sink_validated_at,
             instance_id: policy.instance_id,
             widening_second_approver: policy.widening_second_approver,
             single_actor_mode: policy.single_actor_mode,
             revision: policy.revision,
-        }
+        })
     }
 }
 
@@ -349,7 +383,9 @@ impl TryFrom<Applied> for AppliedObject {
         Ok(match applied {
             Applied::KeysetVersion(version) => Self::KeysetVersion(version.try_into()?),
             Applied::Source(source) => Self::Source(Box::new(source.into())),
-            Applied::InstanceSecurityPolicy(policy) => Self::InstanceSecurityPolicy(policy.into()),
+            Applied::InstanceSecurityPolicy(policy) => {
+                Self::InstanceSecurityPolicy(policy.try_into()?)
+            }
             Applied::OperatorEnrolled {
                 identity,
                 credential,
@@ -510,25 +546,107 @@ mod tests {
         );
     }
 
-    /// The policy: no sink member.
-    #[test]
-    fn a_policy_body() {
-        let policy = InstanceSecurityPolicy {
+    fn policy() -> InstanceSecurityPolicy {
+        InstanceSecurityPolicy {
             instance_id: "019a9f3c-5b2e-7c41-9d8e-0123456789ab".into(),
             widening_second_approver: true,
             single_actor_mode: false,
-            audit_sink_config_digest: Some(vec![0xab; 32]),
-            audit_sink_validated_at: Some(UNIX_EPOCH),
+            audit_sink_config_digest: Some(
+                (0_u8..32)
+                    .map(|byte| byte.wrapping_mul(7).wrapping_add(0xa0))
+                    .collect(),
+            ),
+            audit_sink_validated_at: Some(
+                UNIX_EPOCH + Duration::from_nanos(1_795_253_400_123_456_789),
+            ),
             revision: 4,
-        };
-        let applied = AppliedObject::try_from(Applied::InstanceSecurityPolicy(policy)).unwrap();
+        }
+    }
+
+    /// The policy: its six members, the sink's digest in lowercase hex and
+    /// its validation time in whole microseconds (truncated toward the
+    /// past), both `null` while unset, never left out; the same body as the
+    /// approve's.
+    #[test]
+    fn a_policy_body() {
+        let digest = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b7279";
+        let object = body(&PolicyObject::try_from(policy()).unwrap());
         assert_eq!(
-            body(&applied),
+            object,
             json!({
                 "instance_id": "019a9f3c-5b2e-7c41-9d8e-0123456789ab",
-                "widening_second_approver": true, "single_actor_mode": false, "revision": 4,
+                "widening_second_approver": true, "single_actor_mode": false,
+                "audit_sink_config_digest": digest,
+                "audit_sink_validated_at": 1_795_253_400_123_456_i64,
+                "revision": 4,
             })
         );
+        assert!(object["audit_sink_validated_at"].is_i64());
+        // Before the epoch: negative, still truncated toward the past.
+        let early = InstanceSecurityPolicy {
+            audit_sink_validated_at: Some(UNIX_EPOCH - Duration::from_nanos(1)),
+            ..policy()
+        };
+        assert_eq!(
+            body(&PolicyObject::try_from(early).unwrap())["audit_sink_validated_at"],
+            json!(-1)
+        );
+        let applied = AppliedObject::try_from(Applied::InstanceSecurityPolicy(policy())).unwrap();
+        assert_eq!(body(&applied), object);
+        let unset = InstanceSecurityPolicy {
+            audit_sink_config_digest: None,
+            audit_sink_validated_at: None,
+            single_actor_mode: true,
+            ..policy()
+        };
+        let text = serde_json::to_string(&PolicyObject::try_from(unset).unwrap()).unwrap();
+        assert_eq!(
+            text,
+            "{\"instance_id\":\"019a9f3c-5b2e-7c41-9d8e-0123456789ab\",\
+             \"widening_second_approver\":true,\"single_actor_mode\":true,\
+             \"audit_sink_config_digest\":null,\"audit_sink_validated_at\":null,\
+             \"revision\":4}"
+        );
+        // A digest but no validation yet.
+        let unvalidated = InstanceSecurityPolicy {
+            audit_sink_config_digest: Some(vec![0, 0x0f, 0xf0]),
+            audit_sink_validated_at: None,
+            ..policy()
+        };
+        let unvalidated = body(&PolicyObject::try_from(unvalidated).unwrap());
+        assert_eq!(unvalidated["audit_sink_config_digest"], "000ff0");
+        assert_eq!(unvalidated["audit_sink_validated_at"], Value::Null);
+    }
+
+    /// A validation time an `i64` of microseconds cannot hold is an
+    /// unreadable timestamp (500), naming the column, for the read, the
+    /// toggle and the approve. No stored `timestamptz` reaches it (the
+    /// column's own bound is the year 294247); a `SystemTime` can.
+    #[test]
+    fn an_unwritable_validation_time_is_an_unreadable_timestamp() {
+        // 10^13 seconds (about 317,000 years) after the epoch: past the
+        // about 292,000 years an `i64` of microseconds holds.
+        let far = UNIX_EPOCH + Duration::from_secs(10_000_000_000_000);
+        let row = InstanceSecurityPolicy {
+            audit_sink_validated_at: Some(far),
+            ..policy()
+        };
+        let err = PolicyObject::try_from(row.clone()).unwrap_err();
+        let RegistryError::UnreadableTimestamp { table, column, id } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            (*table, *column, id.as_str()),
+            (
+                "instance_security_policy",
+                "audit_sink_validated_at",
+                "019a9f3c-5b2e-7c41-9d8e-0123456789ab"
+            )
+        );
+        assert!(matches!(
+            AppliedObject::try_from(Applied::InstanceSecurityPolicy(row)),
+            Err(RegistryError::UnreadableTimestamp { .. })
+        ));
     }
 
     fn credential() -> AdminCredential {

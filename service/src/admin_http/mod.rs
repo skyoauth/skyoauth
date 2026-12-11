@@ -1,9 +1,10 @@
 //! The admin HTTP layer (slice S4 of M1a, dependency-free part): the admin
 //! router with the operation reads of D4, the typed peer identity of D5,
 //! the request layer of the writes (S4-0), the approve, cancel and reject
-//! of a pending operation and the widening toggle (S4-1), the keyset
-//! version create, enable and disable (S4-3), the keyset's versions read
-//! (S4 write router open task (c)), the trust source create and update
+//! of a pending operation and the widening toggle (S4-1), the instance
+//! security policy's read (S4 write router open tasks (a) and (b)), the
+//! keyset version create, enable and disable (S4-3), the keyset's versions
+//! read (S4 write router open task (c)), the trust source create and update
 //! (S4-2) and their reads (S4 write router open task (f), precondition
 //! (1)), the operator and role binding writes and lists (S5d), and the
 //! mapping
@@ -30,7 +31,8 @@
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
 //! keyset versions read ([`KEYSET_READ_ROUTES`]), the trust source reads
-//! ([`SOURCE_READ_ROUTES`]), the operator lists
+//! ([`SOURCE_READ_ROUTES`]), the instance security policy's read
+//! ([`POLICY_READ_ROUTES`]), the operator lists
 //! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3 and S5d
 //! ([`ADMIN_WRITE_ROUTES`]):
 //!
@@ -46,6 +48,7 @@
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/approve` | instance `security_admin`, not the requester | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/cancel` | the requester (the tenant's `trust_admin`) | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/reject` | instance `security_admin`, not the requester | 200 |
+//! | `GET` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
@@ -70,9 +73,9 @@
 //! done here"), not the tenant create, which needs the IR-034 generator,
 //! not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
-//! operator identity re-enable (no such write exists); the
-//! policy's `GET` and every single-object `GET` but a trust source's are
-//! not served either (the
+//! operator identity re-enable (no such write exists); no single-object
+//! `GET` is served but a trust source's and the instance security
+//! policy's, the one row of its table (the
 //! keyset versions read is one page of a keyset's versions; no single
 //! version is read, the page holds each version's revision). Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
@@ -115,8 +118,8 @@
 //! path or method under the router is 401 without a peer and 404
 //! `not_found` with one (inferred). `GET` is the only method of a read
 //! route (a path that is also a write's, such as `/admin/v1/operators`,
-//! the keyset versions path or a trust source's, has that write's one
-//! method too): `HEAD`,
+//! the keyset versions path, a trust source's or the instance security
+//! policy's, has that write's one method too): `HEAD`,
 //! which `axum` would otherwise answer with the `GET` handler, goes to that
 //! same fallback (inferred: a `HEAD` would run the whole read for no body).
 //!
@@ -129,7 +132,8 @@
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
-//! list, the keyset versions read, a trust sources read).
+//! list, the keyset versions read, a trust sources read, the instance
+//! security policy's read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -243,9 +247,14 @@
 //! `security_admin` other than the requester rejects. Both stay allowed in a
 //! disabled tenant: they narrow.
 //!
-//! # The widening toggle
+//! # The instance security policy
 //!
-//! `PATCH /admin/v1/instance-security-policy` (in `policy`) takes
+//! In `policy`, for an instance `security_admin` only (the toggle's role
+//! and scope, an enabled binding with no tenant: a tenant role's binding,
+//! an instance `auditor`'s and a disabled one do not count).
+//!
+//! **The widening toggle**, `PATCH /admin/v1/instance-security-policy`,
+//! takes
 //! `{"widening_second_approver":<bool>,"expected_revision":<integer>}` and
 //! the optional `acknowledge_widening`, which setting it to false needs
 //! (422 without it); any other member, the policy's other columns
@@ -256,8 +265,21 @@
 //! `instance_security_policy_update` operation, 202
 //! `{"result":"pending","operation":{...}}`, the operation as the reads
 //! return it (read back in the write's transaction), which another
-//! instance `security_admin` approves. The policy's `GET` is a later
-//! slice's.
+//! instance `security_admin` approves (200, the policy as the `object`).
+//!
+//! **The read**, `GET /admin/v1/instance-security-policy`
+//! ([`POLICY_READ_ROUTES`]), answers 200 with the bare policy object (as
+//! an operation read answers its operation), the object the toggle and the
+//! approve of a toggle answer (see "Objects"), in one `REPEATABLE READ`,
+//! `READ ONLY` transaction: the binding (401 for a credential that
+//! authenticates no one, a disabled one included, 403 for a usable one
+//! without the binding), then the row. Its `revision` is what a toggle
+//! echoes as `expected_revision`. It takes no query: one is ignored, as an
+//! operation's single read ignores it. It has no 404 (one row per
+//! instance): a missing row, before bootstrap has inserted it, is the
+//! toggle's `PolicyUnavailable`, mapped as the toggle maps it (503
+//! `auth_unavailable` with `Retry-After: 1`; see "Errors"), and
+//! effectively unreachable for the same reason.
 //!
 //! # Keyset versions
 //!
@@ -569,9 +591,15 @@
 //! library's row: every column of the row but the ones named here, each
 //! time as whole microseconds since the Unix epoch (a time an `i64` cannot
 //! hold is 500), each enum as its stored name. A keyset version leaves out
-//! its key set (`public_jwks`: the `fingerprint` names it); the policy
-//! leaves out the audit sink's digest and validation time (deployment
-//! configuration, not the toggle's). A source names its CA bundle and
+//! its key set (`public_jwks`: the `fingerprint` names it). The policy is
+//! `{"instance_id","widening_second_approver","single_actor_mode",
+//! "audit_sink_config_digest","audit_sink_validated_at","revision"}`, the
+//! same six members from its read, its toggle and the approve of a toggle
+//! (one type): it leaves out the signature algorithm policy, and the audit
+//! sink's two read-only mirrors are the digest's stored bytes in lowercase
+//! hex and the validation time in whole microseconds since the Unix epoch
+//! (as every other object's time), each `null` while unset and never left
+//! out. A source names its CA bundle and
 //! reviewer credential by reference, as its row does. Every object carries
 //! its `revision`, but an operator and a credential, whose rows have none
 //! (OQ-IR-16): an operator is `{"id","status","created_at"}`, a credential
@@ -667,7 +695,7 @@
 //! | | `StaleRevision` | 409 | `stale_revision` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `PlanIntegrity`, `UnsupportedIsolation` | 500 | `server_error` |
-//! | | `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `PolicyUnavailable` (the policy read's missing row too) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)`, `Source(AlgorithmName)` (the stored plan's values) | 409 | `not_approvable` |
 //! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
 //! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(AlgorithmRefused)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
@@ -728,7 +756,9 @@
 //! signature algorithm policy refuses (`AlgorithmRefused`, 400) depends on
 //! the policy row as stored, not on the request's bytes alone.
 //!
-//! `PolicyUnavailable` (no instance security policy row, D18) is effectively
+//! `PolicyUnavailable` (no instance security policy row, D18; the policy's
+//! read answers a missing row as the toggle's `ApprovalError` variant) is
+//! effectively
 //! unreachable for a missing row after the authorization: bootstrap writes
 //! the policy row in the transaction that enrolls the first operator, so
 //! before it no credential authorizes anything. It is also the answer when
@@ -826,7 +856,8 @@ pub const TENANT_APPROVE: &str = "/admin/v1/tenants/{tenant}/operations/{operati
 pub const TENANT_CANCEL: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/cancel";
 /// `POST`: reject one pending operation of `{tenant}` (another approver).
 pub const TENANT_REJECT: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/reject";
-/// `PATCH`: the widening toggle of the instance security policy.
+/// `PATCH`: the widening toggle of the instance security policy; `GET`:
+/// read the policy.
 pub const INSTANCE_SECURITY_POLICY: &str = "/admin/v1/instance-security-policy";
 /// `POST`: create a version of the keyset `{keyset}` of `{tenant}`; `GET`:
 /// one page of its versions.
@@ -851,6 +882,12 @@ pub const KEYSET_READ_ROUTES: [&str; 1] = [KEYSET_VERSIONS];
 /// sources"). A table of its own, beside [`KEYSET_READ_ROUTES`]; not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
 pub const SOURCE_READ_ROUTES: [&str; 2] = [TRUST_SOURCES, TRUST_SOURCE];
+
+/// The instance security policy's read of [`admin_router`], `GET` (see the
+/// module docs, "The instance security policy"). A table of its own,
+/// beside [`SOURCE_READ_ROUTES`]; not in [`ADMIN_ROUTES`], which stays the
+/// operation reads'.
+pub const POLICY_READ_ROUTES: [&str; 1] = [INSTANCE_SECURITY_POLICY];
 
 /// `GET`: one page of operators; `POST`: enroll one.
 pub const OPERATORS: &str = "/admin/v1/operators";
@@ -938,19 +975,20 @@ pub fn admin_router(state: AdminState) -> Router {
 
 /// One route of [`registered`]: the method it is listed with (`GET` for a
 /// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
-/// [`SOURCE_READ_ROUTES`] or [`OPERATOR_READ_ROUTES`], its one method for
-/// a write of [`ADMIN_WRITE_ROUTES`]), its path and its method router. A
-/// path that is a read and a write is two routes, whose method routers
-/// [`routes`] merges.
+/// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`] or
+/// [`OPERATOR_READ_ROUTES`], its one method for a write of
+/// [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path that is
+/// a read and a write is two routes, whose method routers [`routes`]
+/// merges.
 type Route = (Method, &'static str, MethodRouter<AdminState>);
 
 /// Every route of [`admin_router`], the one source of [`routes`]. A unit
 /// test pins its methods and paths to [`ADMIN_ROUTES`],
-/// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
+/// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`OPERATOR_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it.
-fn registered() -> [Route; 27] {
+fn registered() -> [Route; 28] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -959,6 +997,7 @@ fn registered() -> [Route; 27] {
         read(KEYSET_VERSIONS, keysets::list),
         read(TRUST_SOURCES, sources::list),
         read(TRUST_SOURCE, sources::read),
+        read(INSTANCE_SECURITY_POLICY, policy::read),
         write_post(INSTANCE_APPROVE, approvals::approve_instance),
         write_post(INSTANCE_CANCEL, approvals::cancel_instance),
         write_post(INSTANCE_REJECT, approvals::reject_instance),
@@ -1068,19 +1107,21 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the five tables, each
+    /// The router registers exactly the routes of the six tables, each
     /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
-    /// [`SOURCE_READ_ROUTES`] and [`OPERATOR_READ_ROUTES`] on `GET` and
-    /// every write of [`ADMIN_WRITE_ROUTES`] on its one method, and nothing
-    /// else. The table-driven tests (`write::tests`) prove every listed
-    /// route 401 without a peer; this one leaves no route outside them.
+    /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`] and
+    /// [`OPERATOR_READ_ROUTES`] on `GET` and every write of
+    /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
+    /// table-driven tests (`write::tests`) prove every listed route 401
+    /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_five_tables() {
+    fn the_router_registers_exactly_the_six_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
                 .chain(KEYSET_READ_ROUTES)
                 .chain(SOURCE_READ_ROUTES)
+                .chain(POLICY_READ_ROUTES)
                 .chain(OPERATOR_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
@@ -1108,6 +1149,7 @@ mod tests {
             .into_iter()
             .chain(KEYSET_READ_ROUTES)
             .chain(SOURCE_READ_ROUTES)
+            .chain(POLICY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(filled)
@@ -1231,8 +1273,13 @@ mod tests {
                 Method::PUT,
                 "/admin/v1/tenants/ten_a/operations/op_1/cancel",
             ),
-            (Method::GET, "/admin/v1/instance-security-policy"),
+            // The policy is read and toggled, never created, replaced or
+            // deleted, and nothing is under it.
             (Method::POST, "/admin/v1/instance-security-policy"),
+            (Method::PUT, "/admin/v1/instance-security-policy"),
+            (Method::DELETE, "/admin/v1/instance-security-policy"),
+            (Method::GET, "/admin/v1/instance-security-policy/x"),
+            (Method::GET, "/admin/v1/instance-security-policy/"),
             (Method::POST, "/admin/v1/operations/op_1/revoke"),
             (Method::POST, "/admin/v1/operations"),
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
@@ -1302,6 +1349,7 @@ mod tests {
             .into_iter()
             .chain(KEYSET_READ_ROUTES)
             .chain(SOURCE_READ_ROUTES)
+            .chain(POLICY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
