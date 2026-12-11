@@ -114,7 +114,8 @@
       "origin": "proposed",
       "retry_after": "never",
       "applies_when": [
-        "a well-formed write that widens, without the acknowledge_widening the server's rule asks for (a gated trust, keyset, source or egress write, a widening toggle set to false, or an approval)"
+        "a well-formed write that widens, without the acknowledge_widening the server's rule asks for (a gated trust, keyset, source or egress write, a widening toggle set to false, or an approval)",
+        "a trust source short disable ({\"status\":\"disabled\",\"expected_revision\":n}, public-api API-157's exception) of a row whose stored proof_bounds holds a number beyond f64 precision (only a row written outside the service holds one): the members rebuilt from the row as read round it, so the update would widen; a short disable never takes the acknowledgement (a body with acknowledge_widening is a full replace, 400 for the members it lacks), so resending it cannot fix this: the client sends the full replace, every member and the acknowledgement"
       ],
       "notes": "422 only for this case (the second-approver proposal, section 10)."
     },

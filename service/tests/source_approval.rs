@@ -63,7 +63,7 @@ use skyoauth_service::{
     },
     trust::{
         SourceAudit, SourceWriteError, submit_create_source,
-        submit_create_source_with_flagged_event, submit_update_source,
+        submit_create_source_with_flagged_event, submit_disable_source, submit_update_source,
         submit_update_source_with_flagged_event,
         test_support::{create_source, update_source},
     },
@@ -3172,6 +3172,81 @@ async fn proof_bound_floats_survive_the_plan_and_the_request_text() {
         );
         assert_eq!(last_event(&pool).await.7, "success", "{value}");
     }
+    db.drop([pool]).await;
+}
+
+/// [`submit_disable_source`] of the `ten_a` source `id` at `revision`, as
+/// [`submit_update`], with `ack` as the submission's acknowledgement.
+async fn submit_disable(
+    pool: &PgPool,
+    op: &str,
+    ack: bool,
+    (id, revision): (&str, i64),
+) -> Submitted {
+    let event_id = format!("evt_{op}");
+    let mut transaction = pool.begin().await.unwrap();
+    let submission = submission("key_trust", op, &event_id, ack);
+    let result =
+        submit_disable_source(&mut transaction, &submission, ("ten_a", id, revision)).await;
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// The short disable never widens, whatever the caller's acknowledgement:
+/// on a row whose `proof_bounds` holds a number beyond `f64` precision
+/// (written by raw SQL), the members rebuilt from the row as read round it,
+/// so the update would widen; with the acknowledgement it is still
+/// `WideningNotAcknowledged`, under the gate and with it off, and the
+/// stored bounds are never rewritten. On a row the service wrote, the same
+/// call with the acknowledgement is a disable-only update.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_ignores_the_acknowledgement() {
+    let (db, pool) = seeded().await;
+    direct_create(&pool, &uploaded("src_1")).await;
+    sqlx::query(
+        "UPDATE trust_source SET proof_bounds = \
+         '{\"max_ttl_s\": 600, \"skew\": 1.50000000000000000001}', \
+         revision = revision + 1 WHERE id = 'src_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let bounds = async || -> String {
+        sqlx::query_scalar("SELECT proof_bounds::text FROM trust_source WHERE id = 'src_1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let stored_bounds = bounds().await;
+    assert!(
+        stored_bounds.contains("1.50000000000000000001"),
+        "{stored_bounds}"
+    );
+    for (widening, single) in [(true, false), (false, false), (true, true)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
+        for ack in [true, false] {
+            refused(
+                submit_disable(&pool, "op_x", ack, ("src_1", 2)).await,
+                "WideningNotAcknowledged",
+            );
+        }
+        assert_eq!(snapshot(&pool).await, before);
+        assert_eq!(bounds().await, stored_bounds);
+    }
+    let source = direct_create(&pool, &uploaded("src_2")).await;
+    set_policy(&pool, true, false).await;
+    let disabled = applied(submit_disable(&pool, "op_2", true, ("src_2", 1)).await);
+    assert_eq!(
+        disabled,
+        TrustSource {
+            status: Status::Disabled,
+            revision: 2,
+            ..source
+        }
+    );
+    assert_eq!(last_event(&pool).await.7, "success");
     db.drop([pool]).await;
 }
 

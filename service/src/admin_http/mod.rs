@@ -384,6 +384,21 @@
 //! tenant's included, is 404 (the source is read by the path's tenant and
 //! its ID, after the authorization).
 //!
+//! **The short disable** (public-api API-157's one exception, lead ruling
+//! 2026-12-11) is a `PATCH` body of exactly
+//! `{"status":"disabled","expected_revision":n}`: the disable-only update
+//! of the stored members
+//! ([`submit_disable_source`](crate::trust::submit_disable_source), which
+//! builds them from the row it locks and then runs the update's steps
+//! unchanged), so the same authorization, 404, 409, audit event and
+//! answer as an echoed disable. A body with any member more, the
+//! acknowledgement included, is the full replace (400 for the members it
+//! lacks), and `"enabled"` with the revision alone is 400. A short disable
+//! never takes the acknowledgement, so on a row whose stored
+//! `proof_bounds` holds a number beyond `f64` precision (raw SQL only),
+//! whose rebuilt members widen, it is 422 `widening_not_acknowledged`
+//! however it is resent: only the full replace disables that row.
+//!
 //! The object a create, an update and the approve of either answer is the
 //! source (see "Objects"), built by one type. Before the authorization,
 //! whoever asks: a value a plainly typed `CHECK` refuses (a non-positive
