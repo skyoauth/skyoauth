@@ -142,9 +142,10 @@ command, `remote status` included, requires `--instance-id`.
 
 `remote <family> get` is available for a family only once that family's
 single-object `GET` exists: today only the operations have one
-(`remote operations get`); operators, credentials, role bindings, keyset
-versions and trust sources have none (tasks §13, "S4 write router: open
-tasks", (l), and (f) for the trust sources). `remote operations reject` calls the reject route,
+(`remote operations get`); operators, credentials, role bindings and keyset
+versions have none, and the trust sources have one on the admin router
+but no `remote` command yet (tasks §13, "S4 write router: open tasks",
+(l)). `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
 
@@ -172,7 +173,10 @@ handshake and chain check library, is not built either:
   and `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`, the
   `PATCH` also taking the disable-only body
   `{"status":"disabled","expected_revision":n}`, the exception to API-157
-  (S4 open task (j), #325).
+  (S4 open task (j), #325). The reads: `GET` of both paths (the list in
+  pages, and one source), for the tenant's `trust_admin`; see the
+  public-api trust-sources rows and tasks §13, "S4 write router: open
+  tasks", (f) precondition (1).
 - **Operators and role bindings** (S5d, #313; the gated writes' pending
   operations, S5c, #305): `GET` and `POST /admin/v1/operators`;
   `PATCH /admin/v1/operators/{admin}` (disable only); `GET` and `POST

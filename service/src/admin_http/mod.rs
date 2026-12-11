@@ -4,7 +4,8 @@
 //! of a pending operation and the widening toggle (S4-1), the keyset
 //! version create, enable and disable (S4-3), the keyset's versions read
 //! (S4 write router open task (c)), the trust source create and update
-//! (S4-2), the operator and role binding writes and lists (S5d), and the
+//! (S4-2) and their reads (S4 write router open task (f), precondition
+//! (1)), the operator and role binding writes and lists (S5d), and the
 //! mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
@@ -28,7 +29,8 @@
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
-//! keyset versions read ([`KEYSET_READ_ROUTES`]), the operator lists
+//! keyset versions read ([`KEYSET_READ_ROUTES`]), the trust source reads
+//! ([`SOURCE_READ_ROUTES`]), the operator lists
 //! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3 and S5d
 //! ([`ADMIN_WRITE_ROUTES`]):
 //!
@@ -48,7 +50,9 @@
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | enable: 200 applied, 202 pending; disable: 200 |
+//! | `GET` | `/admin/v1/tenants/{tenant}/trust-sources` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/trust-sources` | the tenant's `trust_admin` | 201 applied, 202 pending |
+//! | `GET` | `/admin/v1/tenants/{tenant}/trust-sources/{source}` | the tenant's `trust_admin` | 200 |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/trust-sources/{source}` | the tenant's `trust_admin` | widening: 200 applied, 202 pending; disable-only: 200 |
 //! | `GET` | `/admin/v1/operators` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/operators` | instance `security_admin` | 201 applied, 202 pending |
@@ -67,8 +71,8 @@
 //! not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists); the
-//! policy's `GET`, the trust sources' `GET` (S4 write router open task
-//! (f)) and every single-object `GET` are not served either (the
+//! policy's `GET` and every single-object `GET` but a trust source's are
+//! not served either (the
 //! keyset versions read is one page of a keyset's versions; no single
 //! version is read, the page holds each version's revision). Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
@@ -110,8 +114,9 @@
 //! to ERR-053 ask of the other credential-bearing responses). An unknown
 //! path or method under the router is 401 without a peer and 404
 //! `not_found` with one (inferred). `GET` is the only method of a read
-//! route (a path that is also a write's, such as `/admin/v1/operators` or
-//! the keyset versions path, has that write's one method too): `HEAD`,
+//! route (a path that is also a write's, such as `/admin/v1/operators`,
+//! the keyset versions path or a trust source's, has that write's one
+//! method too): `HEAD`,
 //! which `axum` would otherwise answer with the `GET` handler, goes to that
 //! same fallback (inferred: a `HEAD` would run the whole read for no body).
 //!
@@ -124,7 +129,7 @@
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
-//! list, the keyset versions read).
+//! list, the keyset versions read, a trust sources read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -435,6 +440,37 @@
 //! the tenant's secret namespace: both are open items (tasks, "S4 write
 //! router: open tasks").
 //!
+//! **The reads** (`GET .../trust-sources` and `GET
+//! .../trust-sources/{source}`, [`SOURCE_READ_ROUTES`]) are the tenant's
+//! `trust_admin`'s only (the role of the writes; another role's read is an
+//! open item of the tasks), in one `REPEATABLE READ`, `READ ONLY`
+//! transaction: the binding (401 for a credential that authenticates no
+//! one, 403 for a usable one without it, on another tenant's path and on a
+//! tenant that does not exist), then the source or the page. The single
+//! read answers 200 with the bare source object (as an operation read
+//! answers its operation), the object the writes answer; a source the
+//! path's tenant does not hold, another tenant's included, is 404, the
+//! bytes of a missing one. The list is one page of the tenant's sources by
+//! ID byte-wise, enabled and disabled alike, `{"sources": [...], "next":
+//! "<last ID>" | null}`, with the query of the operation lists (`limit`,
+//! default [`DEFAULT_PAGE_SIZE`], clamped to `1..=500`, and the cursor
+//! `after`; the same 400s; no filter). The page budget is 1 MiB of the
+//! page body as written: the read fetches the leading sources whose
+//! PostgreSQL estimate (`row_to_json` of the row and its ID, which only
+//! bounds the fetch: a number beyond the 64-bit integers reads back longer
+//! than PostgreSQL writes it) sums to at most 1 MiB, then measures each
+//! source's object as it writes it and leaves out the trailing sources
+//! while the body, its envelope, commas and `next` included, passes the
+//! budget. A page always lists its first source, so a page body is at most
+//! 1 MiB except a single source larger than that, which is listed alone (a
+//! source's `audiences`, `algorithms` and `proof_bounds` have no bound in
+//! the database). Its `next` is as the keyset versions read's: the page's
+//! last ID exactly when a source follows it, else `null`, a full page with
+//! nothing behind it included. Neither read reads the tenant's status nor
+//! skips a disabled source: a disabled tenant's sources stay readable. The
+//! revision a `PATCH`, the short disable included, echoes as
+//! `expected_revision` is the source's `revision` here.
+//!
 //! # Operators and role bindings
 //!
 //! In `operators` (S5d), for an instance `security_admin` only, on the
@@ -584,7 +620,7 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, the keyset versions read or the operator credentials list (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, the keyset versions read, a trust sources read or the operator credentials list (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
@@ -793,15 +829,23 @@ pub const KEYSET_VERSIONS: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/v
 /// `PATCH`: enable or disable the version `{version}` of the keyset
 /// `{keyset}` of `{tenant}`.
 pub const KEYSET_VERSION: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}";
-/// `POST`: create a trust source of `{tenant}`.
+/// `POST`: create a trust source of `{tenant}`; `GET`: one page of its
+/// trust sources.
 pub const TRUST_SOURCES: &str = "/admin/v1/tenants/{tenant}/trust-sources";
-/// `PATCH`: update the trust source `{source}` of `{tenant}`.
+/// `PATCH`: update the trust source `{source}` of `{tenant}`; `GET`: read
+/// it.
 pub const TRUST_SOURCE: &str = "/admin/v1/tenants/{tenant}/trust-sources/{source}";
 
 /// The keyset reads of [`admin_router`], all `GET`: the versions read (see
 /// the module docs, "Keyset versions"). Not in [`ADMIN_ROUTES`], which
 /// stays the operation reads' (its wire tests read an operation on each).
 pub const KEYSET_READ_ROUTES: [&str; 1] = [KEYSET_VERSIONS];
+
+/// The trust source reads of [`admin_router`], all `GET`: the page of a
+/// tenant's sources and one source (see the module docs, "Trust
+/// sources"). A table of its own, beside [`KEYSET_READ_ROUTES`]; not in
+/// [`ADMIN_ROUTES`], which stays the operation reads'.
+pub const SOURCE_READ_ROUTES: [&str; 2] = [TRUST_SOURCES, TRUST_SOURCE];
 
 /// `GET`: one page of operators; `POST`: enroll one.
 pub const OPERATORS: &str = "/admin/v1/operators";
@@ -888,25 +932,28 @@ pub fn admin_router(state: AdminState) -> Router {
 }
 
 /// One route of [`registered`]: the method it is listed with (`GET` for a
-/// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`] or
-/// [`OPERATOR_READ_ROUTES`], its one method for a write of
-/// [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path that is
-/// a read and a write is two routes, whose method routers
+/// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
+/// [`SOURCE_READ_ROUTES`] or [`OPERATOR_READ_ROUTES`], its one method for
+/// a write of [`ADMIN_WRITE_ROUTES`]), its path and its method router. A
+/// path that is a read and a write is two routes, whose method routers
 /// [`routes`] merges.
 type Route = (Method, &'static str, MethodRouter<AdminState>);
 
 /// Every route of [`admin_router`], the one source of [`routes`]. A unit
 /// test pins its methods and paths to [`ADMIN_ROUTES`],
-/// [`KEYSET_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
-/// [`ADMIN_WRITE_ROUTES`], so a route missing from the tables (which drive
-/// the tests that every route is 401 without a peer) fails it.
-fn registered() -> [Route; 25] {
+/// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
+/// [`OPERATOR_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
+/// from the tables (which drive the tests that every route is 401 without
+/// a peer) fails it.
+fn registered() -> [Route; 27] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
         read(TENANT_OPERATIONS, operations::list_tenant),
         read(TENANT_OPERATION, operations::read_tenant),
         read(KEYSET_VERSIONS, keysets::list),
+        read(TRUST_SOURCES, sources::list),
+        read(TRUST_SOURCE, sources::read),
         write_post(INSTANCE_APPROVE, approvals::approve_instance),
         write_post(INSTANCE_CANCEL, approvals::cancel_instance),
         write_post(INSTANCE_REJECT, approvals::reject_instance),
@@ -1016,18 +1063,19 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the four tables, each
-    /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`] and
-    /// [`OPERATOR_READ_ROUTES`] on `GET` and every write of
-    /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
-    /// table-driven tests (`write::tests`) prove every listed route 401
-    /// without a peer; this one leaves no route outside them.
+    /// The router registers exactly the routes of the five tables, each
+    /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
+    /// [`SOURCE_READ_ROUTES`] and [`OPERATOR_READ_ROUTES`] on `GET` and
+    /// every write of [`ADMIN_WRITE_ROUTES`] on its one method, and nothing
+    /// else. The table-driven tests (`write::tests`) prove every listed
+    /// route 401 without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_four_tables() {
+    fn the_router_registers_exactly_the_five_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
                 .chain(KEYSET_READ_ROUTES)
+                .chain(SOURCE_READ_ROUTES)
                 .chain(OPERATOR_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
@@ -1054,6 +1102,7 @@ mod tests {
         let mut paths: Vec<String> = ADMIN_ROUTES
             .into_iter()
             .chain(KEYSET_READ_ROUTES)
+            .chain(SOURCE_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(filled)
@@ -1223,13 +1272,17 @@ mod tests {
             (Method::DELETE, "/admin/v1/operator-roles/rb_1"),
             (Method::PATCH, "/admin/v1/operator-roles"),
             (Method::GET, "/admin/v1/operator-roles/rb_1/x"),
-            // The trust sources are written, not read (no list and no
-            // single read yet), and none is replaced or deleted.
-            (Method::GET, "/admin/v1/tenants/ten_a/trust-sources"),
+            // A trust source is not replaced or deleted, and nothing
+            // under it is read.
             (Method::PATCH, "/admin/v1/tenants/ten_a/trust-sources"),
             (Method::PUT, "/admin/v1/tenants/ten_a/trust-sources"),
-            (Method::GET, "/admin/v1/tenants/ten_a/trust-sources/tsrc_1"),
+            (Method::DELETE, "/admin/v1/tenants/ten_a/trust-sources"),
             (Method::POST, "/admin/v1/tenants/ten_a/trust-sources/tsrc_1"),
+            (
+                Method::GET,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1/x",
+            ),
+            (Method::GET, "/admin/v1/tenants/ten_a/trust-sources/"),
             (Method::PUT, "/admin/v1/tenants/ten_a/trust-sources/tsrc_1"),
             (
                 Method::DELETE,
@@ -1243,6 +1296,7 @@ mod tests {
         let heads = ADMIN_ROUTES
             .into_iter()
             .chain(KEYSET_READ_ROUTES)
+            .chain(SOURCE_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
@@ -1280,6 +1334,7 @@ mod tests {
                 "/admin/v1/operations",
                 "/admin/v1/tenants/ten_a/operations",
                 "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
+                "/admin/v1/tenants/ten_a/trust-sources",
                 OPERATORS,
                 "/admin/v1/operators/adm_1/credentials",
                 OPERATOR_ROLES,
@@ -1301,6 +1356,13 @@ mod tests {
             "/admin/v1/tenants/ten_a/keysets/ks%001/versions",
             "/admin/v1/tenants/ten%00a/keysets/ks_1/versions",
             "/admin/v1/tenants/ten_a/keysets/ks_1/versions?after=a%00b",
+            "/admin/v1/tenants/%FF/trust-sources",
+            "/admin/v1/tenants/ten%00a/trust-sources",
+            "/admin/v1/tenants/ten_a/trust-sources?after=a%00b",
+            "/admin/v1/tenants/%FF/trust-sources/tsrc_1",
+            "/admin/v1/tenants/ten_a/trust-sources/%FF",
+            "/admin/v1/tenants/ten%00a/trust-sources/tsrc_1",
+            "/admin/v1/tenants/ten_a/trust-sources/tsrc%001",
         ] {
             let response = admin_router(state())
                 .oneshot(request(&Method::GET, path, true))

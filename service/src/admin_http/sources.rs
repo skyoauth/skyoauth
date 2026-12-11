@@ -17,24 +17,41 @@
 //! A route adds no check of its own: a source is locked by the path's
 //! tenant and its ID, so a source of another tenant is the 404 of a
 //! missing one, after the authorization.
+//!
+//! The reads (`GET .../trust-sources`, [`list`], and
+//! `GET .../trust-sources/{source}`, [`read`]) answer each source as the
+//! writes do ([`SourceObject`]), in one `REPEATABLE READ`, `READ ONLY`
+//! transaction: the caller's `trust_admin` binding on the path's tenant
+//! (401 for a credential that authenticates no one, 403 for a usable one
+//! without it, both before any row is read), then the source or the page,
+//! so both see one snapshot. A page holds at most `limit` sources and its
+//! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes but for a
+//! single larger source; its `next` is set exactly when a source follows.
 
+use std::io;
 use std::str::FromStr;
 
-use axum::extract::{Path, State, rejection::PathRejection};
-use serde::Deserialize;
+use axum::{
+    Json,
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+};
 use serde::de::{self, Deserializer, Unexpected};
+use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
-use super::keysets::{WireStatus, status};
+use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
-use super::operations::OperationBody;
+use super::operations::{ListQuery, OperationBody, end_read, list_query, store};
 use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
-use super::{AdminHttpError, AdminState};
+use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
 use crate::persistence::registry::{
-    AssertionProfile, JsonObject, NewTrustSource, ReplayMode, TrustSource, TrustSourceChanges,
-    TrustSourceKind,
+    AssertionProfile, JsonObject, NewTrustSource, RegistryError, ReplayMode, TrustSource,
+    TrustSourceChanges, TrustSourceKind, TrustSourcePage, get_trust_source, list_trust_source_page,
 };
 use crate::trust::{
     SourceWriteError, submit_create_source_with_flagged_event, submit_disable_source,
@@ -362,6 +379,144 @@ pub(super) async fn update(
         })
     })
     .await
+}
+
+/// One page of a tenant's trust sources: each the object a write answers,
+/// and the cursor of the next page (the last ID) when a source follows the
+/// last one listed, else `null`. As the keyset versions read, and unlike
+/// the operation lists, a full page with nothing behind it has `next`
+/// `null`, and a short page is not the last unless `next` is `null` (the
+/// page is also cut by [`SOURCES_PAGE_BUDGET`]).
+#[derive(Debug, Serialize)]
+pub(super) struct SourcesPage {
+    sources: Vec<SourceObject>,
+    next: Option<String>,
+}
+
+/// The page budget of the trust sources read: 1 MiB, the most bytes a page
+/// body holds, measured as [`trimmed`] writes it, but for a single source
+/// larger than that, which is listed alone. The same number bounds what
+/// [`list_trust_source_page`] fetches, by PostgreSQL's estimate of each
+/// source. A source's `audiences`, `algorithms` and `proof_bounds` have no
+/// bound of their own in the database (only the write's 64 KiB body bounds
+/// them), so 500 sources could otherwise make a page of tens of MiB.
+pub(super) const SOURCES_PAGE_BUDGET: usize = 1_048_576;
+
+/// The bytes of a page body besides its sources, the commas between them
+/// and its `next`: `{"sources":[` (12), `],"next":` (9) and `}` (1).
+const PAGE_ENVELOPE: usize = 22;
+
+/// A writer that only counts the bytes written to it.
+struct Counted(usize);
+
+impl io::Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The length in bytes of `value` as compact JSON, as [`Json`] writes it
+/// within the page.
+fn json_len(value: &impl Serialize) -> Result<usize, serde_json::Error> {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value)?;
+    Ok(counted.0)
+}
+
+/// The page of `sources`, the fetched sources by ID, where `more` says
+/// whether a source follows the last of them: the leading sources whose
+/// page body, `{"sources":[<e1>,...],"next":<n>}` with each element and
+/// `<n>` measured as written ([`json_len`]), is at most `budget` bytes, but
+/// always the first. `next` is the last listed ID exactly when a source
+/// follows it, one fetched and left out here or one not fetched, else
+/// `null`; the trailing sources are left out one by one, since each one
+/// left out changes `next` as well as the sum.
+fn trimmed(
+    mut sources: Vec<SourceObject>,
+    more: bool,
+    budget: usize,
+) -> Result<SourcesPage, serde_json::Error> {
+    let sizes = sources
+        .iter()
+        .map(json_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut taken = sources.len();
+    let mut elements: usize = sizes.iter().sum();
+    while taken > 1 {
+        let next = if more || taken < sources.len() {
+            json_len(&sources[taken - 1].id())?
+        } else {
+            "null".len()
+        };
+        let body = PAGE_ENVELOPE + elements + (taken - 1) + next;
+        if body <= budget {
+            break;
+        }
+        taken -= 1;
+        elements -= sizes[taken];
+    }
+    let more = more || taken < sources.len();
+    sources.truncate(taken);
+    let next = more
+        .then(|| sources.last().map(|last| last.id().to_owned()))
+        .flatten();
+    Ok(SourcesPage { sources, next })
+}
+
+/// `GET /admin/v1/tenants/{tenant}/trust-sources`: one page of the
+/// tenant's trust sources by ID byte-wise, enabled and disabled alike, each
+/// as a write answers it. The page is bounded by `limit` and by
+/// [`SOURCES_PAGE_BUDGET`]: [`list_trust_source_page`] fetches the sources
+/// that PostgreSQL's estimate fits in it, then [`trimmed`] leaves out the
+/// trailing ones the page body as written does not fit; `next` is set
+/// exactly when a source follows the page's last.
+pub(super) async fn list(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<SourcesPage>, AdminHttpError> {
+    let Path(tenant_id) = parameter(path)?;
+    no_nul([tenant_id.as_str()])?;
+    let query = list_query(query)?;
+    let page = query.page();
+    let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    let fetch_budget = i64::try_from(SOURCES_PAGE_BUDGET).unwrap_or(i64::MAX);
+    let TrustSourcePage { sources, more } =
+        list_trust_source_page(&mut transaction, &tenant_id, page, fetch_budget)
+            .await
+            .map_err(store)?;
+    end_read(transaction).await?;
+    let sources = sources.into_iter().map(SourceObject::from).collect();
+    // A source object always serializes (string keys, JSON values); were
+    // one not to, the answer is the 500 of any encode failure.
+    let page = trimmed(sources, more, SOURCES_PAGE_BUDGET)
+        .map_err(|err| store(RegistryError::Other(sqlx::Error::Encode(Box::new(err)))))?;
+    Ok(Json(page))
+}
+
+/// `GET /admin/v1/tenants/{tenant}/trust-sources/{source}`: the source, as
+/// a write answers it (the bare object, as an operation read answers its
+/// operation); a source the path's tenant does not hold, another tenant's
+/// included, is 404, the bytes of a missing one.
+pub(super) async fn read(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<SourceObject>, AdminHttpError> {
+    let Path((tenant_id, source_id)) = parameter(path)?;
+    no_nul([tenant_id.as_str(), source_id.as_str()])?;
+    let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    let source = get_trust_source(&mut *transaction, &tenant_id, &source_id)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    Ok(Json(SourceObject::from(source)))
 }
 
 #[cfg(test)]
@@ -712,5 +867,88 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// The source object of an `uploaded_jwks` source `n` whose ID has a
+    /// character JSON escapes and grows with `n`, and whose `proof_bounds`
+    /// holds a pad of `pad` bytes and a number beyond `u64`, which is
+    /// written with an exponent.
+    fn page_source(n: usize, pad: usize) -> SourceObject {
+        let proof_bounds = json!({"pad": "x".repeat(pad), "big": 1.8446744073709552e19});
+        SourceObject::from(TrustSource {
+            id: format!("tsrc_\\{}{n}", "a".repeat(n)),
+            tenant_id: "ten_a".into(),
+            name: format!("source-{n}"),
+            kind: TrustSourceKind::UploadedJwks,
+            exact_issuer: "https://issuer.example".into(),
+            discovery_url: None,
+            jwks_keyset_id: Some("ks_1".into()),
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://identity.example.com".into()],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds: proof_bounds.as_object().unwrap().clone(),
+            assertion_profile: AssertionProfile::ReusableJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::Reusable,
+            status: Status::Enabled,
+            revision: 1,
+        })
+    }
+
+    /// A page holds the most leading sources whose body, as the page is
+    /// written (the envelope, each element, the commas and `next`), is at
+    /// most the budget, and at least the first: for every budget at, one
+    /// byte below and one byte above each prefix's written body, the page
+    /// is that prefix, written exactly as measured, and its `next` is its
+    /// last ID exactly when a source follows it (one left out, or `more`).
+    #[test]
+    fn a_page_holds_the_sources_its_written_body_fits() {
+        let pads = [100, 0, 300, 50, 7];
+        let count = pads.len();
+        let sources = || -> Vec<SourceObject> {
+            (pads.iter().enumerate())
+                .map(|(n, pad)| page_source(n, *pad))
+                .collect()
+        };
+        let ids: Vec<String> = sources().iter().map(|s| s.id().to_owned()).collect();
+        for more in [false, true] {
+            let written = |taken: usize| {
+                let next = (more || taken < count).then(|| ids[taken - 1].clone());
+                let sources = sources().into_iter().take(taken).collect();
+                serde_json::to_vec(&SourcesPage { sources, next })
+                    .unwrap()
+                    .len()
+            };
+            let lens: Vec<usize> = (1..=count).map(written).collect();
+            let budgets = lens.iter().flat_map(|len| [len - 1, *len, len + 1]);
+            for budget in budgets.chain([0, PAGE_ENVELOPE, usize::MAX]) {
+                let expected = (1..=count)
+                    .filter(|taken| lens[taken - 1] <= budget)
+                    .max()
+                    .unwrap_or(1);
+                let page = trimmed(sources(), more, budget).unwrap();
+                let body = serde_json::to_vec(&page).unwrap().len();
+                assert_eq!(page.sources.len(), expected, "{more} {budget}");
+                assert_eq!(body, lens[expected - 1], "{more} {budget}");
+                assert!(expected == 1 || body <= budget, "{more} {budget}");
+                let next = (more || expected < count).then(|| ids[expected - 1].clone());
+                assert_eq!(page.next, next, "{more} {budget}");
+            }
+        }
+        // No source: the envelope and `null`.
+        let page = trimmed(Vec::new(), false, 0).unwrap();
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"sources":[],"next":null}"#
+        );
+        assert_eq!(PAGE_ENVELOPE, r#"{"sources":[],"next":}"#.len());
+        // The number beyond `u64` is written with an exponent.
+        let one = serde_json::to_string(&page_source(0, 0)).unwrap();
+        assert!(one.contains(r#""big":1.8446744073709552e+19"#), "{one}");
     }
 }

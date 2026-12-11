@@ -405,7 +405,8 @@
 //!   route's own flagged-use event ID), never the ungated writes, with the
 //!   request layer's generated IDs, NUL rejection
 //!   and the tenant from the path (see [`crate::admin_http`], "Trust
-//!   sources"). No route reads a trust source yet.
+//!   sources"). The router's trust source reads (`GET` of both paths) go to
+//!   the registry directly, not through this module.
 //! - Widening: a trust source write counts as widening and needs an IR-054
 //!   approval by a second approver while `widening_second_approver` is on
 //!   (ruled by the user, 2026-11-22, relayed by the lead; this decides the

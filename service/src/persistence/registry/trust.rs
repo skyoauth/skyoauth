@@ -327,13 +327,18 @@ const VERSION_ROW_OVERHEAD: i64 = 512;
 /// [`VERSION_ROW_OVERHEAD`], stays at most `budget`, but always the first
 /// (a page never stops short of one row).
 fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
+    within(sizes, limit, budget, VERSION_ROW_OVERHEAD)
+}
+
+/// [`within_budget`] with `overhead` bytes counted for each row instead of
+/// [`VERSION_ROW_OVERHEAD`] (the trust source fetch counts none: its
+/// sizes are only the bound of what [`list_trust_source_page`] fetches).
+fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64, overhead: i64) -> usize {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut total: i64 = 0;
     let mut taken = 0;
     for size in sizes.into_iter().take(limit) {
-        total = total
-            .saturating_add(size)
-            .saturating_add(VERSION_ROW_OVERHEAD);
+        total = total.saturating_add(size).saturating_add(overhead);
         if taken > 0 && total > budget {
             break;
         }
@@ -813,6 +818,100 @@ pub async fn list_trust_sources<'e>(
     )
 }
 
+/// The sources [`list_trust_source_page`] fetched, by ID, and whether the
+/// tenant holds a source after the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrustSourcePage {
+    pub(crate) sources: Vec<TrustSource>,
+    /// A further source exists after the last one fetched: the fetch was
+    /// cut by its budget, or it is full and one follows. Never set on an
+    /// empty fetch.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_trust_source_page`]: the sources of the tenant `$1`
+/// after the ID `$2` (`NULL`: from the first), at most `$3`, by ID
+/// byte-wise, each row only its ID and its size: the length in bytes of
+/// the row as PostgreSQL writes it as a JSON object (`row_to_json` of every
+/// column of [`TrustSource`], so the members of the admin API's source
+/// object, by the same names), plus the length of its ID as a JSON string.
+/// That size is an estimate of the source's bytes in the admin API's page,
+/// not a bound: it only bounds what is fetched, and the admin API measures
+/// the page it answers itself (PostgreSQL writes its `jsonb` with a space
+/// after each `:` and `,`, so the estimate is mostly larger, but a number
+/// beyond the 64-bit integers is written back by the service as an `f64`
+/// with an exponent, up to three bytes longer than PostgreSQL writes it).
+/// No row's `jsonb` reaches the caller.
+const SOURCE_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    source_columns!(),
+    " FROM trust_source WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_trust_source_page`]: every column of the sources of
+/// the tenant `$1` whose IDs are in `$2`, by ID byte-wise.
+const SOURCE_ROWS: &str = concat!(
+    "SELECT ",
+    source_columns!(),
+    " FROM trust_source WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
+);
+
+/// The leading trust sources of `tenant_id` by ID byte-wise (the order
+/// and cursor of [`list_trust_sources`]) that a page of the admin API may
+/// hold, each row whole: at most `page.limit()`, and while the running sum
+/// of their sizes as [`SOURCE_PROBE`] estimates them stays at most
+/// `fetch_budget`, but always the first, whatever its size.
+/// [`TrustSourcePage::more`] says whether a source follows the last one
+/// fetched. The estimate only bounds what is fetched (a page of 500
+/// sources of 64 KiB bodies would otherwise load tens of MiB); it does not
+/// bound the page: the admin API measures each source's object as it
+/// writes it and leaves out the trailing sources that would take the page
+/// body over its budget.
+///
+/// Two statements on `connection`: [`SOURCE_PROBE`] reads the IDs and
+/// sizes of up to `page.limit() + 1` sources (the extra one only says
+/// whether more follow), and [`SOURCE_ROWS`] then the fetched sources by
+/// ID, so no source past the bound is fetched. The caller runs both in one
+/// `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// trust sources read does). Takes no lock and writes nothing.
+pub(crate) async fn list_trust_source_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    fetch_budget: i64,
+) -> Result<TrustSourcePage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(SOURCE_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+        0,
+    );
+    if taken == 0 {
+        return Ok(TrustSourcePage {
+            sources: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let sources = sqlx::query_as(SOURCE_ROWS)
+        .bind(tenant_id)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(TrustSourcePage {
+        sources,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of a trust source of `tenant_id` at
 /// `expected_revision` and advances its revision by one. `kind`,
 /// `cluster_id` and `jwks_keyset_id` keep their values.
@@ -947,6 +1046,66 @@ mod tests {
         assert_eq!(within_budget(sizes, 500, 1_048_576), 15);
         let sizes = [64 * 1024 - VERSION_ROW_OVERHEAD; 17];
         assert_eq!(within_budget(sizes, 500, 1_048_576), 16);
+    }
+
+    /// The trust source fetch counts no overhead: two sources of half the
+    /// fetch budget each are fetched, one byte more is not (with a zero
+    /// size after them, a third fits only in the first case), and a source
+    /// over the budget is still fetched alone.
+    #[test]
+    fn a_source_fetch_counts_the_estimates_alone() {
+        let half = 524_288;
+        for (sizes, limit, taken) in [
+            (&[half, half, 0][..], 500, 3),
+            (&[half, half + 1, 0][..], 500, 1),
+            (&[half + 1, half][..], 500, 1),
+            (&[half, half][..], 1, 1),
+            (&[2 * 1_048_576, 1][..], 500, 1),
+            (&[1; 501][..], 500, 500),
+        ] {
+            assert_eq!(
+                within(sizes.iter().copied(), limit, 1_048_576, 0),
+                taken,
+                "{sizes:?} {limit}"
+            );
+        }
+    }
+
+    /// The source probe measures each source by its `row_to_json` text and
+    /// its ID's JSON string, over every column of [`TrustSource`], of the
+    /// tenant `$1` only, after the cursor `$2` byte-wise, at most `$3`, and
+    /// returns only the ID and that size; the rows statement reads the
+    /// probed IDs of the same tenant only, in the same order.
+    #[test]
+    fn the_source_page_statements_measure_and_read_one_tenants_sources() {
+        assert!(
+            SOURCE_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{SOURCE_PROBE}"
+        );
+        assert!(
+            SOURCE_PROBE.contains(concat!(
+                "(SELECT ",
+                source_columns!(),
+                " FROM trust_source "
+            )),
+            "{SOURCE_PROBE}"
+        );
+        for clause in [
+            "WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2 COLLATE \"C\")",
+            "ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\"",
+        ] {
+            assert!(SOURCE_PROBE.contains(clause), "{SOURCE_PROBE}");
+        }
+        assert!(
+            SOURCE_ROWS.ends_with(
+                " FROM trust_source WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
+            ),
+            "{SOURCE_ROWS}"
+        );
+        assert!(SOURCE_ROWS.contains(source_columns!()), "{SOURCE_ROWS}");
     }
 
     /// Neither statement of the summaries names the key set; the probe

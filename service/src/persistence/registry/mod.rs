@@ -618,6 +618,8 @@ pub(crate) use trust::{
 };
 // Crate-private: the admin API's keyset versions read lists with it.
 pub(crate) use trust::{TrustKeysetVersionSummary, list_trust_keyset_version_summaries};
+// Crate-private: the admin API's trust sources read lists with it.
+pub(crate) use trust::{TrustSourcePage, list_trust_source_page};
 
 use sqlx::{FromRow, Row, postgres::PgRow};
 
