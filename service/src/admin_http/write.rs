@@ -291,13 +291,8 @@ pub(super) struct WriteCall<'a, const N: usize> {
     pub(super) public_identity: &'a str,
     /// One new ID per [`IdKind`] the handler asked for, in its order.
     pub(super) ids: [String; N],
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the first `crate::admin` write route (S4-4) reads it"
-        )
-    )]
+    /// The state's generator, for the [`crate::admin`] writes, which take
+    /// their IDs from it themselves (the operator routes, S5d).
     pub(super) generator: &'a dyn IdGenerator,
     /// The state's allowed algorithm set, the one a keyset version upload
     /// was validated against before the transaction.
@@ -532,7 +527,8 @@ mod tests {
 
     use super::*;
     use crate::admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, admin_router, finish, routes,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, OPERATOR_READ_ROUTES, admin_router,
+        finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1285,16 +1281,18 @@ mod tests {
 
     /// What a route answers with a peer, by method: its own handler for a
     /// write method that `writes` lists for it (`Some(true)`) and for the
-    /// `GET` of a read of [`ADMIN_ROUTES`] (`Some(false)`), the fallback
-    /// (404) for any other method (`None`). Built from both tables, so a
-    /// path that is a read and a write expects both handlers.
+    /// `GET` of a read of [`ADMIN_ROUTES`] or [`OPERATOR_READ_ROUTES`]
+    /// (`Some(false)`), the fallback (404) for any other method (`None`).
+    /// Built from the tables, so a path that is a read and a write (an
+    /// operator list and its create) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
+        let read = ADMIN_ROUTES.contains(&route) || OPERATOR_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
         {
             Some(true)
-        } else if ADMIN_ROUTES.contains(&route) && method == Method::GET {
+        } else if read && method == Method::GET {
             Some(false)
         } else {
             None
@@ -1388,8 +1386,20 @@ mod tests {
             r#"{"widening_second_approver":true,"expected_revision":1}"#
         } else if route == crate::admin_http::KEYSET_VERSIONS {
             r#"{"public_jwks":{"keys":[{"kty":"EC","kid":"k1","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]},"effective_at":0,"expires_at":null,"status":"enabled","provenance":{}}"#
-        } else if route == crate::admin_http::KEYSET_VERSION {
+        } else if route == crate::admin_http::KEYSET_VERSION
+            || route == crate::admin_http::OPERATOR_ROLE
+        {
             r#"{"status":"disabled","expected_revision":1}"#
+        } else if route == crate::admin_http::OPERATORS
+            || route == crate::admin_http::OPERATOR_CREDENTIALS
+        {
+            r#"{"public_key_der":"MCowBQYDK2VwAyEA","trust_anchor_ref":"ca:ops"}"#
+        } else if route == crate::admin_http::OPERATOR
+            || route == crate::admin_http::OPERATOR_CREDENTIAL
+        {
+            r#"{"status":"disabled"}"#
+        } else if route == crate::admin_http::OPERATOR_ROLES {
+            r#"{"admin_id":"adm_1","role":"auditor","tenant_id":null}"#
         } else {
             panic!("no valid body for {route}")
         }
@@ -1411,6 +1421,9 @@ mod tests {
                 ("ten_a", "ten%00a"),
                 ("xkeyset", "xkey%00set"),
                 ("xversion", "xver%00sion"),
+                ("xadmin", "xad%00min"),
+                ("xcredential", "xcreden%00tial"),
+                ("xbinding", "xbin%00ding"),
             ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));

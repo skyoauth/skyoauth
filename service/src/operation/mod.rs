@@ -33,12 +33,11 @@
 //! version routes (`POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
 //! and `PATCH .../versions/{version}`) call the gated keyset requests of
 //! [`crate::trust`] ([`crate::trust::submit_create_version`],
-//! [`crate::trust::submit_enable_version`]); no route calls the gated
-//! trust source requests or the operator writes yet (the operator routes
-//! are S5d), and the approve route answers no operator kind until they
-//! exist: its applied object has no wire form yet, so the route's
-//! transaction rolls back and nothing is applied (cancel and reject work).
-//! The admin
+//! [`crate::trust::submit_enable_version`]), and the operator routes
+//! (`/admin/v1/operators`, `/admin/v1/operator-roles`; S5d) call the
+//! operator writes of [`crate::admin`], whose gated forms are the four
+//! operator kinds, which the approve, cancel and reject routes serve; no
+//! route calls the gated trust source requests yet. The admin
 //! router itself is served nowhere until S7 wires its listener (D5): `main`
 //! does not name it.
 //!
