@@ -107,10 +107,10 @@ describe('committed registry', () => {
     assert.match(r.stdout, /up to date/);
   });
 
-  test('64 scenarios, 10 contracts, 4 subcases', () => {
+  test('65 scenarios, 10 contracts, 4 subcases', () => {
     const doc = parseToml(read(REPO, SCENARIOS));
     const kinds = doc.scenario.map((e) => e.kind);
-    assert.equal(kinds.filter((k) => k === 'scenario').length, 64);
+    assert.equal(kinds.filter((k) => k === 'scenario').length, 65);
     assert.equal(kinds.filter((k) => k === 'contract').length, 10);
     assert.ok(doc.gates_passed.every((g) => MILESTONES.includes(g)));
     const subs = parseToml(read(REPO, SUBCASES)).subcase.map((s) => s.id);
@@ -235,7 +235,7 @@ describe('drift is detected', () => {
   });
 
   test('a stale counts sentence fails --check and is rendered back', () => {
-    const root = fixture((rel, t) => (rel === LAYOUT ? replaceOnce(t, 'Counts by first stage: M1a 19 ', 'Counts by first stage: M1a 21 ') : t));
+    const root = fixture((rel, t) => (rel === LAYOUT ? replaceOnce(t, 'Counts by first stage: M1a 20 ', 'Counts by first stage: M1a 21 ') : t));
     assert.match(cli('--root', root, '--check').stderr, /conformance-layout\.md:\d+: the §2 counts sentences differ/);
     assert.equal(cli('--root', root).status, 0);
     assert.equal(read(root, LAYOUT), registry(LAYOUT));
@@ -945,7 +945,7 @@ describe('hand-authored fields are kept', () => {
     const a24 = parseToml(read(root, SCENARIOS)).scenario.find((e) => e.id === 'A24');
     assert.deepEqual([a24.stage[0].milestone, a24.stage[0].tests.length], ['M1b', 2]);
     assert.match(specLine(read(root, LAYOUT), 'A24'), new RegExp(`\\| M1b: ${reLiteral(A24_SCOPE)} · M2: exchange \\|`));
-    assert.match(read(root, LAYOUT), /Counts by first stage: M1a 18 · M1b 7 /);
+    assert.match(read(root, LAYOUT), /Counts by first stage: M1a 19 · M1b 7 /);
   });
 });
 
