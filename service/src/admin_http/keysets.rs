@@ -443,13 +443,14 @@ pub(super) struct VersionsPage {
 /// of MiB (S4 write router, open item (c)).
 pub(super) const VERSIONS_PAGE_BUDGET: i64 = 1_048_576;
 
-/// The transaction of the versions read (see the module docs), once the
-/// caller holds an enabled `trust_admin` binding on `tenant_id` in it: 401
-/// or 403 before any row of the tenant is read, as [`read_as`] says (403 on
-/// a tenant that does not exist too: no binding names one). The tenant's
-/// status is not read: a disabled tenant's versions stay readable, as its
-/// versions' disable stays allowed (inferred: a read narrows nothing).
-async fn trust_admin_read(
+/// The transaction of the versions read (see the module docs), and of the
+/// trust sources reads (`sources`), once the caller holds an enabled
+/// `trust_admin` binding on `tenant_id` in it: 401 or 403 before any row of
+/// the tenant is read, as [`read_as`] says (403 on a tenant that does not
+/// exist too: no binding names one). The tenant's status is not read: a
+/// disabled tenant's versions and sources stay readable, as its versions'
+/// and sources' disable stays allowed (inferred: a read narrows nothing).
+pub(super) async fn trust_admin_read(
     state: &AdminState,
     peer: &AdminPeer,
     tenant_id: &str,

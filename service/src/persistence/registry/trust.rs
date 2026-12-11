@@ -327,13 +327,18 @@ const VERSION_ROW_OVERHEAD: i64 = 512;
 /// [`VERSION_ROW_OVERHEAD`], stays at most `budget`, but always the first
 /// (a page never stops short of one row).
 fn within_budget(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
+    within(sizes, limit, budget, VERSION_ROW_OVERHEAD)
+}
+
+/// [`within_budget`] with `overhead` bytes counted for each row instead of
+/// [`VERSION_ROW_OVERHEAD`] (the trust source page counts
+/// [`SOURCE_ROW_OVERHEAD`]).
+fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64, overhead: i64) -> usize {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut total: i64 = 0;
     let mut taken = 0;
     for size in sizes.into_iter().take(limit) {
-        total = total
-            .saturating_add(size)
-            .saturating_add(VERSION_ROW_OVERHEAD);
+        total = total.saturating_add(size).saturating_add(overhead);
         if taken > 0 && total > budget {
             break;
         }
@@ -813,6 +818,122 @@ pub async fn list_trust_sources<'e>(
     )
 }
 
+/// One page of [`list_trust_source_page`]: the sources by ID, and whether
+/// the tenant holds a source after the last of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrustSourcePage {
+    pub(crate) sources: Vec<TrustSource>,
+    /// A further source exists after the last one listed: the page was cut
+    /// by its budget, or it is full and one follows. Never set on an empty
+    /// page.
+    pub(crate) more: bool,
+}
+
+/// The probe of [`list_trust_source_page`]: the sources of the tenant `$1`
+/// after the ID `$2` (`NULL`: from the first), at most `$3`, by ID
+/// byte-wise, each row only its ID and its size: the length in bytes of
+/// the row as PostgreSQL writes it as a JSON object (`row_to_json` of every
+/// column of [`TrustSource`], so the members of the admin API's source
+/// object, by the same names), plus the length of its ID as a JSON string
+/// (the page's `next` repeats the last ID). No row's `jsonb` reaches the
+/// caller.
+const SOURCE_PROBE: &str = concat!(
+    "SELECT s.id, (octet_length(row_to_json(s)::text) + octet_length(to_json(s.id)::text))::bigint \
+     FROM (SELECT ",
+    source_columns!(),
+    " FROM trust_source WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2 COLLATE \"C\") \
+     ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\""
+);
+
+/// The rows of [`list_trust_source_page`]: every column of the sources of
+/// the tenant `$1` whose IDs are in `$2`, by ID byte-wise.
+const SOURCE_ROWS: &str = concat!(
+    "SELECT ",
+    source_columns!(),
+    " FROM trust_source WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
+);
+
+/// The bytes the page budget of [`list_trust_source_page`] counts for each
+/// source besides its size in [`SOURCE_PROBE`]: 64. Sized from the page's
+/// body as the admin API writes it, `{"sources":[<e1>,<e2>,...],"next":<n>}`:
+/// each element `<e>` is the source's object, which is never longer than
+/// the source's `row_to_json` text that the probe counts (the same member
+/// names and values: a string or a `null`, an integer and a boolean are
+/// written the same bytes by both, and PostgreSQL writes each `jsonb`
+/// member, `audiences`, `algorithms` and `proof_bounds`, with a space after
+/// each `:` and `,`, which the service's compact JSON leaves out; a number
+/// the service wrote reads back as written, and the one number it can
+/// write longer than PostgreSQL does, by one byte, is an integer of twenty
+/// digits beyond `u64`, which it reads as an `f64` and writes with an
+/// exponent, and the space after the `:` or `,` before it, or before the
+/// array it opens, pays for that byte; a number stored by other means
+/// than the service's writes, of 17 to 20 significant digits with a
+/// fraction, is written up to two bytes longer, one more than its space
+/// pays, an excess this overhead does not bound), and
+/// `<n>` is the last element's ID as a JSON string, which the probe counts
+/// again for each source, or `null`, 4 bytes, at most one more than the
+/// shortest ID string (`"x"`). What is left is the comma before each element
+/// but the first (1 byte) and the page's own 22 bytes
+/// (`{"sources":[`, `],"next":` and `}`) with that one byte of `null`:
+/// 24 bytes for a page of one source, less per source for a longer page.
+/// 64 leaves headroom. A test measures the real bodies of the largest
+/// sources the service accepts against it
+/// (`service/tests/admin_http_sources_read.rs`); every bounded column is
+/// counted by its stored value, so no column needs its worst case here.
+const SOURCE_ROW_OVERHEAD: i64 = 64;
+
+/// One page of the trust sources of `tenant_id` by ID byte-wise (the order
+/// and cursor of [`list_trust_sources`]), each row whole. The page holds at
+/// most `page.limit()` sources, and stops before the source that would take
+/// the page's size over `budget`: the sum, over its sources, of each one's
+/// size as [`SOURCE_PROBE`] measures it (an upper bound of its object in
+/// the admin API's page, and of the page's `next`) plus
+/// [`SOURCE_ROW_OVERHEAD`]; the first source is listed whatever its size.
+/// [`TrustSourcePage::more`] says whether a source follows the last one
+/// listed.
+///
+/// Two statements on `connection`: [`SOURCE_PROBE`] reads the IDs and
+/// sizes of up to `page.limit() + 1` sources (the extra one only says
+/// whether more follow), and [`SOURCE_ROWS`] then the listed sources by ID,
+/// so no source left out of the page is fetched. The caller runs both in
+/// one `REPEATABLE READ` transaction to read one snapshot (the admin API's
+/// trust sources read does). Takes no lock and writes nothing.
+pub(crate) async fn list_trust_source_page(
+    connection: &mut PgConnection,
+    tenant_id: &str,
+    page: Page<'_>,
+    budget: i64,
+) -> Result<TrustSourcePage, RegistryError> {
+    let probe: Vec<(String, i64)> = sqlx::query_as(SOURCE_PROBE)
+        .bind(tenant_id)
+        .bind(page.after_id())
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        budget,
+        SOURCE_ROW_OVERHEAD,
+    );
+    if taken == 0 {
+        return Ok(TrustSourcePage {
+            sources: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let sources = sqlx::query_as(SOURCE_ROWS)
+        .bind(tenant_id)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(TrustSourcePage {
+        sources,
+        more: taken < probe.len(),
+    })
+}
+
 /// Replaces the mutable columns of a trust source of `tenant_id` at
 /// `expected_revision` and advances its revision by one. `kind`,
 /// `cluster_id` and `jwks_keyset_id` keep their values.
@@ -947,6 +1068,68 @@ mod tests {
         assert_eq!(within_budget(sizes, 500, 1_048_576), 15);
         let sizes = [64 * 1024 - VERSION_ROW_OVERHEAD; 17];
         assert_eq!(within_budget(sizes, 500, 1_048_576), 16);
+    }
+
+    /// The trust source page counts [`SOURCE_ROW_OVERHEAD`], 64 bytes, for
+    /// each source instead: two sources of half the budget less 64 bytes
+    /// each fit it exactly, one byte more does not, and a source over the
+    /// budget is still listed alone.
+    #[test]
+    fn a_source_page_counts_64_bytes_for_each_source() {
+        assert_eq!(SOURCE_ROW_OVERHEAD, 64);
+        let row = SOURCE_ROW_OVERHEAD;
+        let half = 524_288 - row;
+        for (sizes, limit, taken) in [
+            (&[half, half, 0][..], 500, 2),
+            (&[half, half + 1][..], 500, 1),
+            (&[half + 1, half][..], 500, 1),
+            (&[half, half][..], 1, 1),
+            (&[2 * 1_048_576, 1][..], 500, 1),
+            (&[1; 501][..], 500, 500),
+        ] {
+            assert_eq!(
+                within(sizes.iter().copied(), limit, 1_048_576, row),
+                taken,
+                "{sizes:?} {limit}"
+            );
+        }
+    }
+
+    /// The source probe measures each source by its `row_to_json` text and
+    /// its ID's JSON string, over every column of [`TrustSource`], of the
+    /// tenant `$1` only, after the cursor `$2` byte-wise, at most `$3`, and
+    /// returns only the ID and that size; the rows statement reads the
+    /// probed IDs of the same tenant only, in the same order.
+    #[test]
+    fn the_source_page_statements_measure_and_read_one_tenants_sources() {
+        assert!(
+            SOURCE_PROBE.starts_with(
+                "SELECT s.id, (octet_length(row_to_json(s)::text) \
+                 + octet_length(to_json(s.id)::text))::bigint FROM (SELECT "
+            ),
+            "{SOURCE_PROBE}"
+        );
+        assert!(
+            SOURCE_PROBE.contains(concat!(
+                "(SELECT ",
+                source_columns!(),
+                " FROM trust_source "
+            )),
+            "{SOURCE_PROBE}"
+        );
+        for clause in [
+            "WHERE tenant_id = $1 AND ($2::text IS NULL OR id > $2 COLLATE \"C\")",
+            "ORDER BY id COLLATE \"C\" LIMIT $3) AS s ORDER BY s.id COLLATE \"C\"",
+        ] {
+            assert!(SOURCE_PROBE.contains(clause), "{SOURCE_PROBE}");
+        }
+        assert!(
+            SOURCE_ROWS.ends_with(
+                " FROM trust_source WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
+            ),
+            "{SOURCE_ROWS}"
+        );
+        assert!(SOURCE_ROWS.contains(source_columns!()), "{SOURCE_ROWS}");
     }
 
     /// Neither statement of the summaries names the key set; the probe

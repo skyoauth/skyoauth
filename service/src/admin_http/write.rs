@@ -528,7 +528,7 @@ mod tests {
     use super::*;
     use crate::admin_http::{
         ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES,
-        OPERATOR_READ_ROUTES, admin_router, finish, routes,
+        OPERATOR_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1281,15 +1281,17 @@ mod tests {
 
     /// What a route answers with a peer, by method: its own handler for a
     /// write method that `writes` lists for it (`Some(true)`) and for the
-    /// `GET` of a read of [`ADMIN_ROUTES`], [`OPERATOR_READ_ROUTES`] or
-    /// [`KEYSET_READ_ROUTES`] (`Some(false)`), the fallback (404) for any
-    /// other method (`None`). Built from the tables, so a path that is a
-    /// read and a write (an operator list and its create, the keyset
-    /// versions read and their create) expects both handlers.
+    /// `GET` of a read of [`ADMIN_ROUTES`], [`OPERATOR_READ_ROUTES`],
+    /// [`KEYSET_READ_ROUTES`] or [`SOURCE_READ_ROUTES`] (`Some(false)`),
+    /// the fallback (404) for any other method (`None`). Built from the
+    /// tables, so a path that is a read and a write (an operator list and
+    /// its create, the keyset versions read and their create, a trust
+    /// source read and its write) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
         let read = ADMIN_ROUTES.contains(&route)
             || OPERATOR_READ_ROUTES.contains(&route)
-            || KEYSET_READ_ROUTES.contains(&route);
+            || KEYSET_READ_ROUTES.contains(&route)
+            || SOURCE_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)

@@ -17,24 +17,40 @@
 //! A route adds no check of its own: a source is locked by the path's
 //! tenant and its ID, so a source of another tenant is the 404 of a
 //! missing one, after the authorization.
+//!
+//! The reads (`GET .../trust-sources`, [`list`], and
+//! `GET .../trust-sources/{source}`, [`read`]) answer each source as the
+//! writes do ([`SourceObject`]), in one `REPEATABLE READ`, `READ ONLY`
+//! transaction: the caller's `trust_admin` binding on the path's tenant
+//! (401 for a credential that authenticates no one, 403 for a usable one
+//! without it, both before any row is read), then the source or the page,
+//! so both see one snapshot. A page holds at most `limit` sources within
+//! [`SOURCES_PAGE_BUDGET`]; its `next` is set exactly when a source
+//! follows.
 
 use std::str::FromStr;
 
-use axum::extract::{Path, State, rejection::PathRejection};
-use serde::Deserialize;
+use axum::{
+    Json,
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+};
 use serde::de::{self, Deserializer, Unexpected};
+use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
-use super::keysets::{WireStatus, status};
+use super::keysets::{WireStatus, status, trust_admin_read};
 use super::objects::SourceObject;
-use super::operations::OperationBody;
+use super::operations::{ListQuery, OperationBody, end_read, list_query, store};
 use super::write::{AdminWrite, Written, no_nul, parameter, required, run_write};
-use super::{AdminHttpError, AdminState};
+use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
 use crate::persistence::registry::{
     AssertionProfile, JsonObject, NewTrustSource, ReplayMode, TrustSource, TrustSourceChanges,
-    TrustSourceKind,
+    TrustSourceKind, TrustSourcePage, get_trust_source, list_trust_source_page,
 };
 use crate::trust::{
     SourceWriteError, submit_create_source_with_flagged_event, submit_disable_source,
@@ -362,6 +378,78 @@ pub(super) async fn update(
         })
     })
     .await
+}
+
+/// One page of a tenant's trust sources: each the object a write answers,
+/// and the cursor of the next page (the last ID) when a source follows the
+/// last one listed, else `null`. As the keyset versions read, and unlike
+/// the operation lists, a full page with nothing behind it has `next`
+/// `null`, and a short page is not the last unless `next` is `null` (the
+/// page is also cut by [`SOURCES_PAGE_BUDGET`]).
+#[derive(Debug, Serialize)]
+pub(super) struct SourcesPage {
+    sources: Vec<SourceObject>,
+    next: Option<String>,
+}
+
+/// The page budget of the trust sources read: 1 MiB, counting each source
+/// as PostgreSQL writes its row as JSON (`row_to_json`, never shorter than
+/// its object in the page), its ID once more and 64 bytes (see
+/// [`list_trust_source_page`]). A page stops before the source that would
+/// take it over, but always lists its first source, so a page body is at
+/// most 1 MiB except a single source larger than that, which is listed
+/// alone. A source's `audiences`, `algorithms` and `proof_bounds` have no
+/// bound of their own in the database (only the write's 64 KiB body bounds
+/// them), so 500 sources could otherwise make a page of tens of MiB.
+pub(super) const SOURCES_PAGE_BUDGET: i64 = 1_048_576;
+
+/// `GET /admin/v1/tenants/{tenant}/trust-sources`: one page of the
+/// tenant's trust sources by ID byte-wise, enabled and disabled alike, each
+/// as a write answers it. The page is bounded by [`SOURCES_PAGE_BUDGET`]
+/// as well as `limit` ([`list_trust_source_page`]); `next` is set exactly
+/// when a source follows the page's last.
+pub(super) async fn list(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<SourcesPage>, AdminHttpError> {
+    let Path(tenant_id) = parameter(path)?;
+    no_nul([tenant_id.as_str()])?;
+    let query = list_query(query)?;
+    let page = query.page();
+    let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    let TrustSourcePage { sources, more } =
+        list_trust_source_page(&mut transaction, &tenant_id, page, SOURCES_PAGE_BUDGET)
+            .await
+            .map_err(store)?;
+    end_read(transaction).await?;
+    // Not the operation lists' `next`: a full page with nothing behind it
+    // ends here.
+    let next = more
+        .then(|| sources.last().map(|last| last.id.clone()))
+        .flatten();
+    let sources = sources.into_iter().map(SourceObject::from).collect();
+    Ok(Json(SourcesPage { sources, next }))
+}
+
+/// `GET /admin/v1/tenants/{tenant}/trust-sources/{source}`: the source, as
+/// a write answers it (the bare object, as an operation read answers its
+/// operation); a source the path's tenant does not hold, another tenant's
+/// included, is 404, the bytes of a missing one.
+pub(super) async fn read(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<SourceObject>, AdminHttpError> {
+    let Path((tenant_id, source_id)) = parameter(path)?;
+    no_nul([tenant_id.as_str(), source_id.as_str()])?;
+    let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    let source = get_trust_source(&mut *transaction, &tenant_id, &source_id)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    Ok(Json(SourceObject::from(source)))
 }
 
 #[cfg(test)]
