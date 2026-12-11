@@ -2525,7 +2525,7 @@ async fn a49_pos_each_trust_admin_reads_its_own_keysets_versions() {
 
             // Paged one at a time.
             let mut after: Option<&str> = None;
-            for version in &expected {
+            for (position, version) in expected.iter().enumerate() {
                 let query = match after {
                     Some(after) => format!("limit=1&after={after}"),
                     None => "limit=1".to_owned(),
@@ -2535,7 +2535,14 @@ async fn a49_pos_each_trust_admin_reads_its_own_keysets_versions() {
                 let answer = fixture.get(*seed, &uri).await;
                 let (versions, next) = fixture.assert_versions(&answer, &what);
                 assert_eq!(versions, std::slice::from_ref(version), "{what}");
-                assert_eq!(next, json!(id_of(version)), "{what}: next");
+                // `next` is the last ID returned iff a further row follows it
+                // (S4 open item (c)), and null on the keyset's last version.
+                let want_next = if position + 1 < expected.len() {
+                    json!(id_of(version))
+                } else {
+                    Value::Null
+                };
+                assert_eq!(next, want_next, "{what}: next");
                 assert_no_keyset_trace_of(&answer, other, &what);
                 after = Some(id_of(version));
             }

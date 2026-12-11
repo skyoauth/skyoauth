@@ -21,7 +21,12 @@
 //! transaction: the caller's `trust_admin` binding on the path's tenant
 //! (401 for a credential that authenticates no one, 403 for a usable one
 //! without it, both before any row is read), then the keyset in that
-//! tenant (404), then the page, so all three see one snapshot.
+//! tenant (404), then the page, so all three see one snapshot. The page is
+//! read without the key sets and holds at most `limit` versions within
+//! [`VERSIONS_PAGE_BUDGET`]: 1 MiB, counting each version's `provenance` as
+//! PostgreSQL prints the `jsonb` text plus 512 bytes per version; a page
+//! body is at most 1 MiB except a single version larger than that, which is
+//! listed alone. Its `next` is set exactly when a version follows.
 
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -39,7 +44,7 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
 use super::objects::KeysetVersionObject;
-use super::operations::{ListQuery, OperationBody, end_read, list_query, next, read_as, store};
+use super::operations::{ListQuery, OperationBody, end_read, list_query, read_as, store};
 use super::write::{
     AdminWrite, KEYSET_UPLOAD_BODY_LIMIT, Written, authenticate, failed, no_nul, parameter,
     required, run_write,
@@ -49,7 +54,8 @@ use crate::ids::IdKind;
 use crate::operation::{Gated, Submission, from_microseconds};
 use crate::persistence::registry::{
     AdminRole, EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, OperatorScope,
-    RegistryError, Status, TrustKeysetVersion, get_trust_keyset, list_trust_keyset_versions,
+    RegistryError, Status, TrustKeysetVersion, get_trust_keyset,
+    list_trust_keyset_version_summaries,
 };
 use crate::trust::keyset::read_version_identity;
 use crate::trust::{
@@ -414,13 +420,28 @@ pub(super) async fn update(
 }
 
 /// One page of a keyset's versions: each the object a write answers, and
-/// the cursor of the next page (the last ID) when this one is full, else
-/// `null`, as the operation lists.
+/// the cursor of the next page (the last ID) when a version follows the
+/// last one listed, else `null`. Unlike the operation lists, a full page
+/// with nothing behind it has `next` `null`, and a short page is not the
+/// last unless `next` is `null` (the page is also cut by
+/// [`VERSIONS_PAGE_BUDGET`]).
 #[derive(Debug, Serialize)]
 pub(super) struct VersionsPage {
     versions: Vec<KeysetVersionObject>,
     next: Option<String>,
 }
+
+/// The page budget of the versions read: 1 MiB, counting each version's
+/// `provenance` as PostgreSQL prints the `jsonb` text plus 512 bytes per
+/// version (for the element's other members and the page's own; see
+/// [`list_trust_keyset_version_summaries`]). A page stops before the
+/// version that would take it over, but always lists its first version, so
+/// a page body is at most 1 MiB except a single version larger than that,
+/// which is listed alone (one version's `provenance` is at most the
+/// create's 128 KiB body bound, unless written outside the service). With
+/// the limit of 500 versions, a page could otherwise load and answer tens
+/// of MiB (S4 write router, open item (c)).
+pub(super) const VERSIONS_PAGE_BUDGET: i64 = 1_048_576;
 
 /// The transaction of the versions read (see the module docs), once the
 /// caller holds an enabled `trust_admin` binding on `tenant_id` in it: 401
@@ -445,6 +466,10 @@ async fn trust_admin_read(
 /// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`: one page of
 /// the keyset's versions by ID byte-wise, enabled and disabled alike, each
 /// as a write answers it; a keyset the path's tenant does not hold is 404.
+/// The page is read without the key sets and bounded by
+/// [`VERSIONS_PAGE_BUDGET`] as well as `limit`
+/// ([`list_trust_keyset_version_summaries`]); `next` is set exactly when a
+/// version follows the page's last.
 pub(super) async fn list(
     peer: AdminPeer,
     State(state): State<AdminState>,
@@ -459,13 +484,21 @@ pub(super) async fn list(
     get_trust_keyset(&mut *transaction, &tenant_id, &keyset_id)
         .await
         .map_err(store)?;
-    let rows = list_trust_keyset_versions(&mut *transaction, &tenant_id, &keyset_id, page)
-        .await
-        .map_err(store)?;
+    let summaries = list_trust_keyset_version_summaries(
+        &mut transaction,
+        &tenant_id,
+        &keyset_id,
+        page,
+        VERSIONS_PAGE_BUDGET,
+    )
+    .await
+    .map_err(store)?;
     end_read(transaction).await?;
-    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-    let next = next(page, &ids);
-    let versions = rows
+    // Not the lists' `next`: a full page with nothing behind it ends here.
+    let next = (summaries.more)
+        .then(|| summaries.versions.last().map(|last| last.id.clone()))
+        .flatten();
+    let versions = (summaries.versions)
         .into_iter()
         .map(KeysetVersionObject::try_from)
         .collect::<Result<_, _>>()
