@@ -32,9 +32,14 @@
 //! visible only within the registry (`pub(super)`); and the audit append
 //! and the operation-row writers are `pub(crate)`, called by the audited
 //! writes of the registry, [`crate::trust`] and [`crate::operation`].
-//! [`disable_admin_identity`] and [`revoke_admin_credential`] are public
-//! at the registry's root too; their wrappers here let the tests that call
-//! them move before they become crate-private (R8). Making the operator creates
+//! [`disable_admin_identity`] and [`revoke_admin_credential`], which only
+//! narrow but authorize no one and write no audit event either, are visible
+//! only within the registry (`pub(super)`) and nothing in the crate calls
+//! them, so they carry the `expect(dead_code)` of the writers below that
+//! nothing calls: the audited, authorized writes
+//! [`crate::admin::operator::disable_operator`] and
+//! [`crate::admin::operator::revoke_operator_credential`] replace them
+//! (R8), and tests reach them only here. Making the operator creates
 //! crate-private does not by itself keep another crate from enrolling a
 //! `security_admin`: `bootstrap_instance` stays public (the proposal,
 //! "Still open"), before the instance is bootstrapped. `restore_operator`
@@ -242,10 +247,9 @@ pub async fn revoke_unrevoked_admin_credential<'e>(
     operator::revoke_unrevoked_admin_credential(executor, id, now).await
 }
 
-/// The registry's public `disable_admin_identity`, also here so that the
-/// tests that call it can move before it becomes crate-private (the lead's
-/// S5 ruling R8): an identity disabled, unconditionally and unaudited.
-/// Tests only.
+/// The registry's `disable_admin_identity` (`pub(super)`, no caller in the
+/// crate since the lead's S5 ruling R8): an identity disabled,
+/// unconditionally, unauthorized and unaudited. Tests only.
 pub async fn disable_admin_identity<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,
@@ -253,8 +257,9 @@ pub async fn disable_admin_identity<'e>(
     operator::disable_admin_identity(executor, id).await
 }
 
-/// The registry's public `revoke_admin_credential`, also here for the same
-/// move (R8): a credential revoked, idempotently and unaudited. Tests only.
+/// The registry's `revoke_admin_credential` (`pub(super)`, no caller in the
+/// crate, R8): a credential revoked, idempotently, unauthorized and
+/// unaudited. Tests only.
 pub async fn revoke_admin_credential<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,

@@ -671,7 +671,7 @@ async fn approval_errors_omit_the_requests_values() {
         &markers,
     );
     // The requester's credential revoked.
-    registry::revoke_admin_credential(&pool, REQ_CREDENTIAL, at(5))
+    registry::test_support::revoke_admin_credential(&pool, REQ_CREDENTIAL, at(5))
         .await
         .unwrap();
     refused(
