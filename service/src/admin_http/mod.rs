@@ -387,7 +387,8 @@
 //! the direct write would (the enrollment's two rows, the credential, the
 //! binding). An approve whose plan the stored state now refuses (an
 //! operator or binding gone, a binding moved since the request, a key or
-//! binding taken since, a key or algorithm refused) is 409
+//! binding already taken, at the request or since (under the gate the
+//! request checks no unique key), a key or algorithm refused) is 409
 //! `not_approvable`: the approver cannot fix it, so cancel or reject it
 //! (see "Errors"). A deadlock or serialization failure, two approvals that
 //! each enable the other's `security_admin` binding say, is the retryable
@@ -501,7 +502,7 @@
 //! | | `Keyset(Upload(_))`, `Keyset(PrivateMemberInProvenance)`, `Source(InvalidDestination)`, `Source(AlgorithmName)` (the stored plan's values) | 409 | `not_approvable` |
 //! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
 //! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(AlgorithmRefused)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
-//! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved, or a key or binding taken, since the request: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
+//! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved since the request, or a key or binding already taken, at the request or since: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
 //! | | `Operator(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
@@ -542,6 +543,21 @@
 //! server or data-integrity error, where nothing was written; 503 for an
 //! unavailable store or worker, with `Retry-After` when a retry of the
 //! whole request may succeed (the proposal's mapping).
+//!
+//! "Whatever the stored state" is the class of the code, not an order: a
+//! submitted value's 400 can still come after a check of the stored state
+//! that refuses first. The operator writes run the library's order: the
+//! caller's authorization (403), the acknowledgement (422) and the policy
+//! row, then the target's checks, then the submitted values. So a
+//! credential add to an operator that does not exist is 404 even with a
+//! key the server does not accept or a trust anchor reference of another
+//! format (a `public_key_der` that is not base64url, a malformed body, is
+//! 400 before anything); a role binding create checks
+//! the operator (404) and then a tenant binding's tenant (404, or 409
+//! `tenant_disabled`) before its scope (400 for a role its scope does not
+//! allow); and an enrollment's or credential add's key whose algorithm the
+//! signature algorithm policy refuses (`AlgorithmRefused`, 400) depends on
+//! the policy row as stored, not on the request's bytes alone.
 //!
 //! `PolicyUnavailable` (no instance security policy row, D18) is effectively
 //! unreachable for a missing row after the authorization: bootstrap writes

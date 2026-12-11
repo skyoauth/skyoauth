@@ -538,20 +538,47 @@ async fn binding_revision(pool: &PgPool, id: &str) -> i64 {
         .unwrap()
 }
 
-/// Waits until `count` sessions of this database wait for a lock.
-async fn until_lock_waits(probe: &PgPool, count: i64) {
-    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                   AND datname = current_database()";
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while sqlx::query_scalar::<_, i64>(waiting)
-        .fetch_one(probe)
+/// The backend process ID of `connection`'s session.
+async fn backend(connection: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(connection)
         .await
         .unwrap()
-        < count
-    {
-        assert!(Instant::now() < deadline, "fewer than {count} lock waits");
+}
+
+/// Waits, at most 30 seconds, until `count` sessions wait for a lock that
+/// the session `holder` holds, observed in `pg_blocking_pids`, and returns
+/// their backend IDs in order.
+async fn until_blocked_by(probe: &PgPool, holder: i32, count: usize) -> Vec<i32> {
+    let blocked = "SELECT pid FROM pg_stat_activity \
+                   WHERE $1 = ANY(pg_blocking_pids(pid)) ORDER BY pid";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pids: Vec<i32> = sqlx::query_scalar(blocked)
+            .bind(holder)
+            .fetch_all(probe)
+            .await
+            .unwrap();
+        if pids.len() >= count {
+            return pids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fewer than {count} sessions blocked by {holder}"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// The server's `deadlock_timeout`: how long a session waits for a lock
+/// before it runs its one deadlock check.
+async fn deadlock_timeout(probe: &PgPool) -> Duration {
+    let millis: String =
+        sqlx::query_scalar("SELECT setting FROM pg_settings WHERE name = 'deadlock_timeout'")
+            .fetch_one(probe)
+            .await
+            .unwrap();
+    Duration::from_millis(millis.parse().unwrap())
 }
 
 /// An enrollment: 202 under the gate with an `operator_enroll` plan that
@@ -657,12 +684,14 @@ async fn every_refusal_writes_nothing() {
     let add = "/admin/v1/operators/adm_aud/credentials";
     let instance_auditor = binding_body("adm_aud", "auditor", None);
     let not_spki = json!(base64url(&[5, 0]));
+    let padded = format!("{}=", base64url(&spki(1)));
     let key = |member: &str, value: Value| with(key_body(1), member, value);
     let auditor = |member: &str, value: Value| with(instance_auditor.clone(), member, value);
     let bad = [
         // Malformed bodies.
         (OPERATORS, key("public_key_der", json!("MCr7/w"))),
-        (OPERATORS, key("public_key_der", json!("MCr7_w="))),
+        // A valid key, padded.
+        (OPERATORS, key("public_key_der", json!(padded))),
         (OPERATORS, key("public_key_der", json!(null))),
         (OPERATORS, without(key_body(1), "trust_anchor_ref")),
         (OPERATORS, key("admin_id", json!("adm_x"))),
@@ -738,6 +767,13 @@ async fn every_refusal_writes_nothing() {
         (Method::POST, add, key_body(1)),
         (Method::PATCH, "/admin/v1/operators/adm_aud", disabled()),
         (Method::PATCH, credential, disabled()),
+        // A credential under another operator's path: the caller's
+        // authorization first (401, 403), never the path's 404.
+        (
+            Method::PATCH,
+            "/admin/v1/operators/adm_trust/credentials/crd_adm_aud",
+            disabled(),
+        ),
         (
             Method::POST,
             ROLES,
@@ -1263,8 +1299,12 @@ async fn a_deadlocked_approval_is_503_with_retry_after() {
     let (of_y, of_x) = (requested[0].clone(), requested[1].clone());
 
     // The requester's binding, which both approvals lock `FOR SHARE` after
-    // their own, held so both wait there with their own binding locked.
+    // their own, held until both are observed waiting for it with their own
+    // binding locked. Released together, each then asks for the other's
+    // binding, and whichever runs its deadlock check once both wait is
+    // aborted: the test accepts either, so it relies on no timing.
     let mut hold = pool.begin().await.unwrap();
+    let holder = backend(&mut hold).await;
     sqlx::query("SELECT FROM admin_role_binding WHERE id = 'rb_adm_sec1' FOR UPDATE")
         .execute(&mut *hold)
         .await
@@ -1275,7 +1315,7 @@ async fn a_deadlocked_approval_is_503_with_retry_after() {
     };
     let by_x = spawn(key_x, of_y.clone());
     let by_y = spawn(key_y, of_x.clone());
-    until_lock_waits(&probe, 2).await;
+    until_blocked_by(&probe, holder, 2).await;
     hold.rollback().await.unwrap();
     let by_x = by_x.await.unwrap();
     let by_y = by_y.await.unwrap();
@@ -1297,57 +1337,86 @@ async fn a_deadlocked_approval_is_503_with_retry_after() {
     db.drop([pool, probe]).await;
 }
 
-/// Every operator write route, deadlocked (`40P01`): a session holds the
-/// audit chain head, which the write appends to last, and then asks for the
-/// requester's credential, which the write holds `FOR SHARE` from its
-/// first step. PostgreSQL aborts the write, which waited first: 503
-/// `auth_unavailable` with `Retry-After: 1`, nothing written; the same
-/// request then applies (or is pending, under the gate).
+/// Every operator write route, deadlocked (`40P01`), with the write as the
+/// one victim whatever the timing. A session (`hold`) holds the audit chain
+/// head, which the write appends to last, and asks for the requester's
+/// credential, which the write holds `FOR SHARE` from its first step. A
+/// second session (`gate`) first holds a row the write locks in between
+/// (the policy row of a widening write, the target row of a narrowing
+/// one), so the write and then `hold` are observed waiting with no cycle
+/// yet; once `hold` has run its one deadlock check (finding none), `gate`
+/// lets the write go on to the audit head, which closes the cycle, and the
+/// write's own check aborts it. 503 `auth_unavailable` with
+/// `Retry-After: 1`, nothing written; the same request then applies (or is
+/// pending, under the gate).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_deadlocked_operator_write_is_503_with_retry_after() {
     let (db, pool) = seeded().await;
     let probe = db.pool().await;
     let router = router(&pool);
+    let pause = deadlock_timeout(&probe).await * 2 + Duration::from_millis(250);
+    let policy = "SELECT FROM instance_security_policy FOR NO KEY UPDATE";
     let trust = "/admin/v1/operators/adm_trust";
     let writes = [
-        (Method::POST, OPERATORS, key_body(1), StatusCode::ACCEPTED),
+        (
+            Method::POST,
+            OPERATORS,
+            key_body(1),
+            policy,
+            StatusCode::ACCEPTED,
+        ),
         (
             Method::POST,
             "/admin/v1/operators/adm_aud/credentials",
             key_body(2),
+            policy,
             StatusCode::ACCEPTED,
         ),
         (
             Method::POST,
             ROLES,
             binding_body("adm_aud", "trust_admin", Some("ten_a")),
+            policy,
             StatusCode::ACCEPTED,
         ),
         (
             Method::PATCH,
             "/admin/v1/operator-roles/rb_aud_off",
             binding_status("enabled", 1, true),
+            policy,
             StatusCode::ACCEPTED,
         ),
         (
             Method::PATCH,
             "/admin/v1/operator-roles/rb_adm_trust",
             binding_status("disabled", 1, false),
+            "SELECT FROM admin_role_binding WHERE id = 'rb_adm_trust' FOR NO KEY UPDATE",
             StatusCode::OK,
         ),
         (
             Method::PATCH,
             "/admin/v1/operators/adm_trust/credentials/crd_adm_trust",
             disabled(),
+            "SELECT FROM admin_credential WHERE id = 'crd_adm_trust' FOR NO KEY UPDATE",
             StatusCode::OK,
         ),
-        (Method::PATCH, trust, disabled(), StatusCode::OK),
+        (
+            Method::PATCH,
+            trust,
+            disabled(),
+            "SELECT FROM admin_identity WHERE id = 'adm_trust' FOR NO KEY UPDATE",
+            StatusCode::OK,
+        ),
     ];
-    for (method, uri, body, status) in writes {
+    for (method, uri, body, between, status) in writes {
         let body = body.to_string();
         let before = snapshot(&pool).await;
+        let mut gate = pool.begin().await.unwrap();
+        let gate_pid = backend(&mut gate).await;
+        sqlx::query(between).execute(&mut *gate).await.unwrap();
         let mut hold = pool.begin().await.unwrap();
+        let hold_pid = backend(&mut hold).await;
         sqlx::query("SELECT FROM audit_chain_head FOR UPDATE")
             .execute(&mut *hold)
             .await
@@ -1357,13 +1426,23 @@ async fn a_deadlocked_operator_write_is_503_with_retry_after() {
             let (method, body) = (method.clone(), body.clone());
             tokio::spawn(async move { send(&router, Some(KEY_SEC1), method, uri, &body).await })
         };
-        until_lock_waits(&probe, 1).await;
-        sqlx::query("SELECT FROM admin_credential WHERE id = 'crd_adm_sec1' FOR UPDATE")
-            .execute(&mut *hold)
-            .await
-            .unwrap();
-        hold.rollback().await.unwrap();
+        // The write holds the credential and waits for `gate`, not `hold`.
+        let [write_pid] = until_blocked_by(&probe, gate_pid, 1).await[..] else {
+            panic!("{method} {uri}: more than one session waits for the gate");
+        };
+        let held = tokio::spawn(async move {
+            sqlx::query("SELECT FROM admin_credential WHERE id = 'crd_adm_sec1' FOR UPDATE")
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            hold.rollback().await.unwrap();
+        });
+        let waiting = until_blocked_by(&probe, write_pid, 1).await;
+        assert_eq!(waiting, [hold_pid], "{method} {uri}");
+        tokio::time::sleep(pause).await;
+        gate.rollback().await.unwrap();
         let answer = write.await.unwrap();
+        held.await.unwrap();
         assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
         assert_eq!(answer.retry_after.as_deref(), Some("1"), "{method} {uri}");
         assert_eq!(snapshot(&pool).await, before, "{method} {uri}");

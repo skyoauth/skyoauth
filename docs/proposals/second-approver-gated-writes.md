@@ -2560,7 +2560,8 @@ and reject routes serve the four kinds: the approve answers the object the
 direct write would, and the plan is served verbatim as every kind's (its
 key the public DER in base64url, no secret). At the approve, a binding
 that moved since the request (`StaleRevision`) and a key or a binding
-taken since (`AlreadyExists`) are 409 `not_approvable`, like a plan naming
+already taken, at the request or since (`AlreadyExists`; under the gate
+the request checks no unique key), are 409 `not_approvable`, like a plan naming
 a missing operator or binding: the approver cannot fix any of them, and a
 `stale_revision` or `conflict` would read as the approver's own conflict
 to retry; the operation can only be cancelled or rejected (or expire).

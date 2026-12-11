@@ -247,7 +247,9 @@ T00.8–T00.17 and Gate M0):
   resolved). Both are lead decisions (2026-11-21), provisional
   until the maintainer ratifies the ADRs (T00.8–T00.17, Gate M0).
 - **Online operator writes.** The audited, authorized operator writes
-  (`service/src/admin/operator.rs`, S5b; library-level, no route yet) are
+  (`service/src/admin/operator.rs`, S5b; served since S5d by the
+  `/admin/v1/operators` and `/admin/v1/operator-roles` routes, public-api
+  section 7.1; see IR-052) are
   writes of instance `security_admin` only, for every role a binding
   grants, a tenant role's included. An enrollment creates an enabled
   identity and its first credential in one transaction, with two audit

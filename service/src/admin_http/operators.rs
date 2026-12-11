@@ -434,8 +434,11 @@ pub(super) async fn update_binding(
 /// The one transaction of a list (see the module docs).
 const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
-/// A read's store failure, mapped as [`RegistryError`] (a `40001` a
-/// retryable 503, any other a 500 or 503 as its family says).
+/// A read's store failure, mapped as [`RegistryError`]: a
+/// [`RegistryError::Retry`] the retryable 503 with `Retry-After`, any other
+/// a 404, 500 or 503 as its family says. A `Retry` is unreachable in
+/// practice here (a `READ ONLY`, `REPEATABLE READ` transaction that takes
+/// no row lock); it is mapped as on every other route all the same.
 fn store(err: RegistryError) -> AdminHttpError {
     failed(&err)
 }
@@ -555,4 +558,46 @@ pub(super) async fn list_roles(
         operator_roles,
         next,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        http::{StatusCode, header},
+        response::IntoResponse,
+    };
+
+    use super::*;
+
+    /// A list's store failure maps as on every other route: a
+    /// [`RegistryError::Retry`] (`40001`, `40P01`) is 503 with
+    /// `Retry-After: 1`, an unavailable store 503 without it, and a missing
+    /// operator 404.
+    #[test]
+    fn a_list_maps_its_store_failures_as_every_route() {
+        let cases = [
+            (
+                RegistryError::Retry(sqlx::Error::RowNotFound),
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1"),
+            ),
+            (
+                RegistryError::Other(sqlx::Error::PoolTimedOut),
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            ),
+            (RegistryError::NotFound, StatusCode::NOT_FOUND, None),
+        ];
+        for (err, status, retry_after) in cases {
+            let response = store(err).into_response();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(|value| value.to_str().unwrap()),
+                retry_after
+            );
+        }
+    }
 }
