@@ -6424,7 +6424,9 @@ async fn a49_neg_the_policy_read_without_a_usable_peer_is_one_401() {
 /// unenrolled key get the 404 `not_found` of an unknown path, byte for
 /// byte; without a peer, the 401 of an operation list without a peer
 /// (module docs of `admin_http`, "Routes" and "Writes": the fallback). A
-/// `HEAD` gets that answer's status and headers with an empty body. The
+/// `HEAD` gets that answer's status (404 with a peer, 401 without), and no
+/// body; its headers (`content-length` included) are not compared, as the
+/// docs state only the status. The
 /// `Allow` header (`GET,HEAD,PATCH`) that `axum` adds to the answer of an
 /// unserved method, with a peer or without, is no documented part of it
 /// and is not compared. Nothing is written, and the policy reads as before.
@@ -6470,14 +6472,14 @@ async fn a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer() {
     }
     // The `Allow` header `axum` adds to the answer of a method the path
     // does not serve is no documented part of it: it is left out of the
-    // comparison (and named in the A49 module docs). A `HEAD`'s answer has
-    // the headers of the `GET` of an unknown path and no body.
+    // comparison (and named in the A49 module docs). A `HEAD` is pinned to
+    // the status of the `GET` of an unknown path and no body, not to its
+    // headers (the docs state only the status).
     let assert_answer = |answer: Answer, reference: &Answer, method: &Method, what: &str| {
         let mut answer = answer;
         answer.headers.remove(header::ALLOW);
         if *method == Method::HEAD {
             assert_eq!(answer.status, reference.status, "{what}: the status");
-            assert_eq!(answer.headers, reference.headers, "{what}: the headers");
             assert!(answer.body.is_empty(), "{what}: a body {:?}", answer.body);
         } else {
             assert_eq!(&answer, reference, "{what}: not the router's answer");
