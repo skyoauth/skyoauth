@@ -19,7 +19,7 @@
 //!
 //! # Wired to the admin router, served nowhere
 //!
-//! The admin write routes of S4-1 and S4-3
+//! The admin write routes of S4-1, S4-2 and S4-3
 //! ([`crate::admin_http::ADMIN_WRITE_ROUTES`], on the request layer of
 //! [`crate::admin_http`]) call these functions:
 //! `POST /admin/v1/operations/{operation}/approve` and
@@ -36,8 +36,11 @@
 //! [`crate::trust::submit_enable_version`]), and the operator routes
 //! (`/admin/v1/operators`, `/admin/v1/operator-roles`; S5d) call the
 //! operator writes of [`crate::admin`], whose gated forms are the four
-//! operator kinds, which the approve, cancel and reject routes serve; no
-//! route calls the gated trust source requests yet. The admin
+//! operator kinds, which the approve, cancel and reject routes serve. The
+//! trust source routes (`POST /admin/v1/tenants/{tenant}/trust-sources` and
+//! `PATCH .../trust-sources/{source}`; S4-2) call the gated trust source
+//! requests ([`crate::trust::submit_create_source`],
+//! [`crate::trust::submit_update_source`]). The admin
 //! router itself is served nowhere until S7 wires its listener (D5): `main`
 //! does not name it.
 //!

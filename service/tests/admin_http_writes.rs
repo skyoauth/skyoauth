@@ -1099,6 +1099,7 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{operation}", "op_1")
             .replace("{keyset}", "ks_1")
             .replace("{version}", "tkv_1")
+            .replace("{source}", "tsrc_1")
             .replace("{admin}", "adm_sec2")
             .replace("{credential}", "crd_adm_sec2")
             .replace("{binding}", "rb_adm_sec2");
@@ -1135,6 +1136,25 @@ async fn every_write_route_needs_a_usable_credential() {
             .to_string()
         } else if route.ends_with("/versions/{version}") {
             r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+        } else if route.ends_with("/trust-sources") || route.ends_with("/trust-sources/{source}") {
+            let mut source = json!({
+                "name": "keys", "exact_issuer": "https://issuer.example",
+                "discovery_url": null, "token_review_endpoint": null, "ca_bundle_ref": null,
+                "ca_fingerprint": null, "reviewer_credential_ref": null,
+                "review_timeout_ms": null, "audiences": ["https://identity.example.com"],
+                "algorithms": ["ES256"], "proof_bounds": {}, "assertion_profile": "reusable_jwt",
+                "stale_revocation_acknowledged": null, "replay_mode": "reusable",
+                "status": "disabled",
+            });
+            if route.ends_with("/trust-sources") {
+                source["kind"] = json!("uploaded_jwks");
+                source["jwks_keyset_id"] = json!("ks_1");
+                source["cluster_id"] = Value::Null;
+                source["acknowledge_widening"] = json!(true);
+            } else {
+                source["expected_revision"] = json!(1);
+            }
+            source.to_string()
         } else {
             r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
         };
