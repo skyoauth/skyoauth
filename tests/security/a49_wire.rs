@@ -25,9 +25,15 @@
 //! tenant: they are probed for the one 401, and the operations of their
 //! four operator kinds, instance operations, on a tenant's path, where a
 //! read, an approve, a cancel or a reject of one is the answer to a missing
-//! one, writing nothing. The full write semantics
-//! (an approve that applies, the toggle's 200 and 202 and its
-//! acknowledgement, a gated keyset create or enable and its 202, stale
+//! one, writing nothing. With `widening_second_approver` turned on over
+//! the wire, a gated write's success path is probed for what the wire then
+//! shows of it: the instance `security_admin`'s four gated operator writes
+//! and `ten_a`'s `trust_admin`'s keyset version create and enable and trust
+//! source create and update are each 202 with a pending operation that
+//! reads only on its own path, as a missing one elsewhere, and that applies
+//! nothing. The rest of the write semantics
+//! (an approve that applies, the toggle's 200 and its
+//! acknowledgement, stale
 //! revisions and echoes, expiry, a second revocation, the request layer's
 //! 400s) are the service tests' (`service/tests/admin_http_writes.rs`,
 //! `service/tests/admin_http_keysets.rs`,
@@ -123,7 +129,13 @@
 //! tenant binding's create included, and two rows of an operator kind
 //! tagged with a tenant, whose plans carry a marker of their own). A write
 //! that must leave the database as it was is checked against the whole of
-//! it ([`super::ledger`]).
+//! it ([`super::ledger`]). The two gate tests add `adm_sec_two`, turn
+//! `widening_second_approver` on over the wire (the instance
+//! `security_admin`'s toggle, approved by `adm_sec_two`:
+//! [`Fixture::gate_on`]), and add the operator writes' target `adm_target`
+//! ([`seed_operator_target`]) or the keysets of [`KEYSETS`] and an egress
+//! allowlist entry for the trust source's discovery URL; a gated write
+//! must change the operation and audit tables only.
 //!
 //! - **Positive** (`a49_pos_each_reader_reads_its_own_tenants_operations`):
 //!   every reader reads, single and listed, exactly the operations the
@@ -255,6 +267,33 @@
 //!   usable credentials (the other tenant's `trust_admin`, the tenant's
 //!   `auditor`, its `trust_admin` on a missing source) get their 403 or
 //!   404, not the 401.
+//! - **A pending operator write shows on no tenant's path**
+//!   (`a49_neg_an_operator_write_pending_over_the_wire_shows_on_no_tenants_path`):
+//!   under the gate, the instance `security_admin`'s enrollment,
+//!   credential add, binding create (of a `ten_a` binding) and binding
+//!   enable (of a `ten_b` one) are each 202 with a pending instance
+//!   operation, which both instance `security_admin`s read and list on the
+//!   instance path as the 202 gave it (the control); every tenant reader's
+//!   single read of one is the answer to `op_missing` on that path (404 on
+//!   its own tenant's, 403 on the other's, on `ten_zzz`'s and on the
+//!   instance's), and so is the instance `security_admin`'s on each tenant
+//!   path; every list the tenant readers get, and the instance
+//!   `security_admin`'s tenant lists and operator lists, are the bytes of
+//!   before the writes, with no trace of the operations; only the operation
+//!   and audit tables changed.
+//! - **A pending tenant write shows on its tenant's path only**
+//!   (`a49_neg_a_tenant_write_pending_over_the_wire_shows_on_its_tenants_path_only`):
+//!   under the gate, `ten_a`'s `trust_admin`'s keyset version create and
+//!   enable and trust source create and update are each 202 with a pending
+//!   operation of `ten_a`, which the requester, `ten_a`'s `auditor` and the
+//!   instance `security_admin` read and list on `ten_a`'s path as the 202
+//!   gave it (the control); `ten_a`'s other `trust_admin`, `ten_b`'s
+//!   readers on `ten_b`'s, `ten_a`'s and `ten_zzz`'s paths, and the
+//!   instance `security_admin` on `ten_b`'s, `ten_zzz`'s and the instance
+//!   path get the answer to `op_missing` and their lists as before, with
+//!   no trace of the operations or of `ten_a`; nothing is applied (the
+//!   versions lists as before, only the operation and audit tables
+//!   changed).
 //!
 //! # Not covered here
 //!
@@ -271,9 +310,10 @@
 //!   (`a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one`).
 //! - Of the S4-1, S4-2 and S4-3 routes, everything but what an answer
 //!   tells of another tenant (see above): an approve that applies (the
-//!   fixture's plans are no real plans), the toggle's own behaviour, a
-//!   gated keyset create or enable or trust source create or update (202)
-//!   and its approval, the trust source writes' cross-tenant 403 and 404
+//!   fixture's plans are no real plans), the toggle's own behaviour, the
+//!   approval of a gated keyset or trust source write (its 202 and what the
+//!   paths show of it are probed above), the trust source writes'
+//!   cross-tenant 403 and 404
 //!   (`service/tests/admin_http_sources.rs`), and the routes' other
 //!   refusals are the service tests'.
 //! - Export and reapply (T10.5, T14.8): not built.
@@ -303,16 +343,16 @@ use skyoauth_service::{
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, JsonObject, NewAdminCredential, NewAdminIdentity,
-            NewAdminRoleBinding, NewTenant, NewTrustKeyset, NewTrustKeysetVersion, Status,
-            bootstrap_instance,
+            self, AdminRole, BootstrapRequest, EgressPurpose, JsonObject, NewAdminCredential,
+            NewAdminIdentity, NewAdminRoleBinding, NewEgressAllowlistEntry, NewTenant,
+            NewTrustKeyset, NewTrustKeysetVersion, Status, bootstrap_instance,
         },
     },
 };
 
 use tower::ServiceExt;
 
-use super::ledger::{assert_unchanged, ledger};
+use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::wire_fixture::{
     Answer, FixedClock, SeededOperation, assert_wire_error, at, get_with, key, seed_operation,
     wire_error,
@@ -3057,5 +3097,656 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
     }
     let controls = ledger(&fixture.pool).await;
     assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Writes under the gate (202)
+
+/// `adm_target`, the target of the gated operator writes
+/// ([`seed_operator_target`]): an instance `auditor` (`rb_target`, not a
+/// reader of any operation path) with `crd_target`, and the disabled
+/// `auditor` binding `rb_target_off` of `ten_b`, at revision 1.
+const TARGET: u8 = 0x52;
+
+/// [`TARGET`]'s rows (the other tests' views stay as they were).
+async fn seed_operator_target(pool: &PgPool) {
+    operator(pool, "target", TARGET, AdminRole::Auditor, None).await;
+    let binding = registry::test_support::create_admin_role_binding(
+        pool,
+        &NewAdminRoleBinding {
+            id: "rb_target_off".into(),
+            admin_id: "adm_target".into(),
+            role: AdminRole::Auditor,
+            tenant_id: Some("ten_b".into()),
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(binding.revision, 1);
+}
+
+/// The approve body that echoes `operation`, as its reads return it.
+fn echo(operation: &Value) -> String {
+    json!({
+        "request_digest": operation["request_digest"],
+        "expected_revision": operation["expected_revision"],
+    })
+    .to_string()
+}
+
+/// The ID of `operation`.
+fn id_of(operation: &Value) -> &str {
+    operation["id"].as_str().unwrap()
+}
+
+/// What an answer outside `operation`'s path must not carry: its ID, its
+/// digest, and every string of its plan but a tenant ID and a role name
+/// (which the path's own answers carry anyway): the IDs the plan holds
+/// (generated ones included), the requester's credential, the key, the
+/// fingerprint, the names.
+fn pending_traces(operation: &Value) -> Vec<String> {
+    let mut traces = vec![
+        id_of(operation).to_owned(),
+        operation["request_digest"].as_str().unwrap().to_owned(),
+    ];
+    let plan: Value = serde_json::from_str(operation["plan"].as_str().unwrap()).unwrap();
+    for value in plan.as_object().unwrap().values() {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        let common = ["ten_a", "ten_b", "enabled", "disabled"].contains(&text)
+            || text.parse::<AdminRole>().is_ok();
+        if !common {
+            traces.push(text.to_owned());
+        }
+    }
+    traces
+}
+
+/// Neither the body nor a header of `answer` carries any of `traces`.
+#[track_caller]
+fn assert_no_pending_trace(answer: &Answer, traces: &[String], what: &str) {
+    let body = String::from_utf8(answer.body.to_vec()).unwrap();
+    for trace in traces {
+        assert!(
+            !body.contains(trace.as_str()),
+            "{what}: the body shows {trace:?}: {body}"
+        );
+        for value in answer.headers.values() {
+            let value = value.to_str().unwrap();
+            assert!(
+                !value.contains(trace.as_str()),
+                "{what}: a header shows {trace:?}"
+            );
+        }
+    }
+}
+
+/// `before` and `after` differ in the operation and audit tables only
+/// (`administrative_operation`, `audit_event`, `audit_chain_head`), and the
+/// audit chain moved by `events`: a pending write wrote its operation and
+/// its `administrative_operation.create` event, and no target object.
+#[track_caller]
+fn assert_only_operations_written(before: &Ledger, after: &Ledger, events: i64, what: &str) {
+    assert_eq!(after.head, before.head + events, "{what}: the audit chain");
+    assert_eq!(
+        after.tables.len(),
+        before.tables.len(),
+        "{what}: the tables"
+    );
+    let written = [
+        "administrative_operation",
+        "audit_chain_head",
+        "audit_event",
+    ];
+    for (old, new) in before.tables.iter().zip(&after.tables) {
+        assert_eq!(old.0, new.0, "{what}: the tables");
+        if written.contains(&new.0.as_str()) {
+            continue;
+        }
+        assert!(old == new, "{what}: a write in the table {}", new.0);
+    }
+}
+
+impl Fixture {
+    /// `answer` is a gated write's 202: JSON with the catalogue's
+    /// `Cache-Control`, exactly `{"result":"pending","operation":{...}}`,
+    /// the operation pending at revision 1, of `kind`, of `tenant` (`None`:
+    /// the instance) and requested by `actor`. The operation is returned.
+    #[track_caller]
+    fn assert_pending(
+        &self,
+        answer: &Answer,
+        (kind, tenant, actor): (&str, Option<&str>, &str),
+        what: &str,
+    ) -> Value {
+        assert_eq!(
+            answer.status,
+            StatusCode::ACCEPTED,
+            "{what}: {:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.header(header::CONTENT_TYPE).as_deref(),
+            Some("application/json"),
+            "{what}"
+        );
+        assert_eq!(
+            answer.header(header::CACHE_CONTROL).as_deref(),
+            Some(self.cache_control.as_str()),
+            "{what}"
+        );
+        let json = answer.json();
+        let members: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(members, ["operation", "result"], "{what}");
+        assert_eq!(json["result"], "pending", "{what}");
+        let operation = json["operation"].clone();
+        assert_eq!(operation["kind"], kind, "{what}");
+        assert_eq!(operation["tenant_id"], json!(tenant), "{what}");
+        assert_eq!(operation["actor_id"], actor, "{what}");
+        assert_eq!(operation["outcome"], "pending", "{what}");
+        assert_eq!(operation["revision"], 1, "{what}");
+        operation
+    }
+
+    /// Turns `widening_second_approver` on over the wire, as operators do:
+    /// the instance `security_admin`'s toggle at the bootstrapped policy's
+    /// revision 1 is a pending `instance_security_policy_update` (202), and
+    /// `adm_sec_two` ([`SEC_TWO`], which the caller seeds) approves it (200:
+    /// the policy, the flag on, revision 2).
+    async fn gate_on(&self) {
+        let body = json!({"widening_second_approver": true, "expected_revision": 1}).to_string();
+        let what = "the toggle on";
+        let answer = self
+            .send(
+                Some(&key(SEC)),
+                &Method::PATCH,
+                INSTANCE_SECURITY_POLICY,
+                &body,
+            )
+            .await;
+        let toggle = self.assert_pending(
+            &answer,
+            ("instance_security_policy_update", None, "adm_first"),
+            what,
+        );
+        let uri = format!("{}/approve", instance_op_uri(id_of(&toggle)));
+        let answer = self
+            .send(Some(&key(SEC_TWO)), &Method::POST, &uri, &echo(&toggle))
+            .await;
+        let json = self.assert_ok(&answer, what);
+        assert_eq!(json["result"], "applied", "{what}");
+        let policy = &json["object"];
+        assert_eq!(policy["widening_second_approver"], true, "{what}");
+        assert_eq!(policy["single_actor_mode"], false, "{what}");
+        assert_eq!(policy["revision"], 2, "{what}");
+    }
+
+    /// The reader `seed` lists `uri`: 200, exactly the operations `ids`,
+    /// in that order, each of `pending` (by ID) as its 202 gave it.
+    async fn assert_lists_pending(
+        &self,
+        seed: u8,
+        uri: &str,
+        ids: &[String],
+        pending: &BTreeMap<String, Value>,
+        what: &str,
+    ) {
+        let what = format!("{what}: GET {uri}");
+        let json = self.assert_ok(&self.get(seed, uri).await, &what);
+        let operations = json["operations"].as_array().expect("operations");
+        let listed: Vec<&str> = operations.iter().map(id_of).collect();
+        assert_eq!(listed, ids, "{what}");
+        for operation in operations {
+            if let Some(expected) = pending.get(id_of(operation)) {
+                assert_eq!(operation, expected, "{what}");
+            }
+        }
+        assert_eq!(json["next"], Value::Null, "{what}: next");
+    }
+}
+
+/// The four gated operator writes, each well-formed and acknowledged, on
+/// [`TARGET`]'s rows: the kind of the operation each is under the gate,
+/// the method, the URI and the body. The enrollment and the credential add
+/// of [`NEW_KEY`] (under the gate a request checks no unique key), a
+/// `trust_admin` binding of `adm_target` in `ten_a` and the enable of
+/// `rb_target_off` (`ten_b`'s) at revision 1: a tenant binding's operation
+/// is an instance one too.
+fn gated_operator_writes() -> [(&'static str, Method, &'static str, String); 4] {
+    [
+        ("operator_enroll", Method::POST, OPERATORS, key_body()),
+        (
+            "operator_credential_add",
+            Method::POST,
+            "/admin/v1/operators/adm_target/credentials",
+            key_body(),
+        ),
+        (
+            "operator_role_binding_create",
+            Method::POST,
+            OPERATOR_ROLES,
+            json!({
+                "admin_id": "adm_target",
+                "role": "trust_admin",
+                "tenant_id": "ten_a",
+                "acknowledge_widening": true,
+            })
+            .to_string(),
+        ),
+        (
+            "operator_role_binding_enable",
+            Method::PATCH,
+            "/admin/v1/operator-roles/rb_target_off",
+            status_body("enabled", 1),
+        ),
+    ]
+}
+
+/// The gated success path of the operator writes, for what the wire then
+/// shows of it. With `widening_second_approver` on (turned on over the
+/// wire, [`Fixture::gate_on`]), the instance `security_admin`'s four gated
+/// operator writes ([`gated_operator_writes`]) are each 202 with a pending
+/// instance operation (`tenant_id` null), and that operation shows on the
+/// instance path only:
+///
+/// - the instance path reads each, single and listed, to both instance
+///   `security_admin`s, as the 202 gave it (the control);
+/// - on a tenant path, the operation is the operation that does not exist,
+///   byte for byte: every tenant reader (both `trust_admin`s and the
+///   `auditor` of `ten_a`, which reads every operation of its path, the
+///   `trust_admin` and the `auditor` of `ten_b`) reading one on its own
+///   tenant's path gets the 404 of `op_missing` there, and on the other
+///   tenant's path, on `ten_zzz` and on the instance path the 403 of
+///   `op_missing` there; the instance `security_admin` on `ten_a`'s,
+///   `ten_b`'s and `ten_zzz`'s path the 404 of `op_missing`;
+/// - every list the tenant readers get (their own tenant's, the other's,
+///   `ten_zzz`'s, the instance's) and the instance `security_admin`'s
+///   lists of the three tenant paths are, byte for byte, the answers from
+///   before the writes;
+/// - no tenant reader's answer and no tenant path's holds a trace of the
+///   operations ([`pending_traces`]: the IDs, the digests, the plans' IDs,
+///   keys and names);
+/// - nothing is created: the three operator lists are byte for byte as
+///   before, and the writes changed the operation and audit tables only.
+///
+/// `a48`'s wire tests (`a48_neg_an_operator_operation_found_on_the_instance_path_only`)
+/// show the instance `security_admin`s' reads and writes of such an
+/// operation on a tenant path; this one adds the tenant readers, the
+/// lists, and that the object waits for its approval.
+#[tokio::test]
+async fn a49_neg_an_operator_write_pending_over_the_wire_shows_on_no_tenants_path() {
+    let fixture = fixture().await;
+    operator(
+        &fixture.pool,
+        "sec_two",
+        SEC_TWO,
+        AdminRole::SecurityAdmin,
+        None,
+    )
+    .await;
+    seed_operator_target(&fixture.pool).await;
+    fixture.gate_on().await;
+
+    // (who, seed, uri): every list a tenant reader gets, and the instance
+    // `security_admin`'s lists of the tenant paths and of the operators.
+    let mut lists: Vec<(&str, u8, String)> = Vec::new();
+    for reader in &READERS {
+        for tenant in [reader.tenant, reader.other, "ten_zzz"] {
+            lists.push((reader.who, reader.seed, list_uri(tenant, "")));
+        }
+        lists.push((reader.who, reader.seed, "/admin/v1/operations".to_owned()));
+    }
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        lists.push(("the security_admin", SEC, list_uri(tenant, "")));
+    }
+    for uri in [
+        OPERATORS,
+        OPERATOR_ROLES,
+        "/admin/v1/operators/adm_target/credentials",
+    ] {
+        lists.push(("the security_admin", SEC, uri.to_owned()));
+    }
+    let mut before = Vec::new();
+    for (_, seed, uri) in &lists {
+        before.push(fixture.get(*seed, uri).await);
+    }
+    let ledger_before = ledger(&fixture.pool).await;
+
+    let mut operations = Vec::new();
+    for (kind, method, uri, body) in gated_operator_writes() {
+        let what = format!("the security_admin {method} {uri}");
+        let answer = fixture.send(Some(&key(SEC)), &method, uri, &body).await;
+        operations.push(fixture.assert_pending(&answer, (kind, None, "adm_first"), &what));
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_only_operations_written(&ledger_before, &after, 4, "the gated operator writes");
+
+    // The control: the instance path shows them, as the 202s gave them.
+    let pending: BTreeMap<String, Value> = operations
+        .iter()
+        .map(|operation| (id_of(operation).to_owned(), operation.clone()))
+        .collect();
+    let mut instance: Vec<String> = pending.keys().cloned().collect();
+    instance.push("op_i1".to_owned());
+    instance.sort();
+    for (who, seed) in [("the security_admin", SEC), ("adm_sec_two", SEC_TWO)] {
+        for operation in &operations {
+            let uri = instance_op_uri(id_of(operation));
+            let read = fixture.get(seed, &uri).await;
+            let json = fixture.assert_ok(&read, &format!("{who} GET {uri}"));
+            assert_eq!(&json, operation, "{who} GET {uri}");
+        }
+        fixture
+            .assert_lists_pending(seed, "/admin/v1/operations", &instance, &pending, who)
+            .await;
+    }
+
+    // Every list is as it was, with no trace of them.
+    let traces: Vec<String> = operations.iter().flat_map(pending_traces).collect();
+    for ((who, seed, uri), earlier) in lists.iter().zip(&before) {
+        let what = format!("{who} GET {uri}");
+        let answer = fixture.get(*seed, uri).await;
+        assert_eq!(&answer, earlier, "{what}: not the answer before the writes");
+        if !uri.starts_with("/admin/v1/operator") {
+            assert_no_pending_trace(&answer, &traces, &what);
+        }
+    }
+
+    // A single read on a tenant path is the read of a missing operation.
+    let mut probes: Vec<(&str, u8, String)> = Vec::new();
+    for reader in &READERS {
+        for tenant in [
+            Some(reader.tenant),
+            Some(reader.other),
+            Some("ten_zzz"),
+            None,
+        ] {
+            probes.push((
+                reader.who,
+                reader.seed,
+                tenant.map_or_else(
+                    || "/admin/v1/operations".to_owned(),
+                    |tenant| format!("/admin/v1/tenants/{tenant}/operations"),
+                ),
+            ));
+        }
+    }
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        probes.push((
+            "the security_admin",
+            SEC,
+            format!("/admin/v1/tenants/{tenant}/operations"),
+        ));
+    }
+    let mut singles = 0;
+    for (who, seed, path) in &probes {
+        let reference = fixture.get(*seed, &format!("{path}/op_missing")).await;
+        let code = if *seed == SEC || path.contains(&format!("/{}/", tenant_of(*seed))) {
+            "not_found"
+        } else {
+            "forbidden"
+        };
+        assert_wire_error(
+            &reference,
+            &wire_error(code),
+            &format!("{who} {path}/op_missing"),
+        );
+        for operation in &operations {
+            let uri = format!("{path}/{}", id_of(operation));
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(*seed, &uri).await;
+            assert_eq!(answer, reference, "{what}: not the read of a missing one");
+            assert_no_pending_trace(&answer, &traces, &what);
+            singles += 1;
+        }
+    }
+    assert_eq!(singles, (READERS.len() * 4 + 3) * 4);
+    assert_unchanged("the reads", &after, &ledger(&fixture.pool).await);
+    fixture.drop().await;
+}
+
+/// The tenant of the tenant reader `seed` ([`READERS`]).
+fn tenant_of(seed: u8) -> &'static str {
+    READERS
+        .iter()
+        .find(|reader| reader.seed == seed)
+        .map(|reader| reader.tenant)
+        .unwrap_or_else(|| panic!("no tenant reader of {seed:#x}"))
+}
+
+/// The four gated tenant writes of `ten_a`'s `trust_admin`, each
+/// well-formed and acknowledged: the kind of the operation each is under
+/// the gate, the method, the URI and the body. A version create in
+/// `ks_a1`, the enable of `kv_a2` (which the test disabled, so at revision
+/// 2), a create of the source `a49-gated-source`, and a widening update of
+/// the source `source` (its name changed, enabled) at revision 1.
+fn gated_tenant_writes(source: &str) -> [(&'static str, Method, String, String); 4] {
+    let [(_, create_uri, create), (_, update_uri, update)] = source_writes("ten_a", source);
+    let mut create: Value = serde_json::from_str(&create).unwrap();
+    create["name"] = json!("a49-gated-source");
+    let mut update: Value = serde_json::from_str(&update).unwrap();
+    update["name"] = json!("a49-source-renamed");
+    update["status"] = json!("enabled");
+    update["acknowledge_widening"] = json!(true);
+    [
+        (
+            "trust_keyset_version_create",
+            Method::POST,
+            versions_uri("ten_a", "ks_a1"),
+            create_body("kv_gated"),
+        ),
+        (
+            "trust_keyset_version_enable",
+            Method::PATCH,
+            version_uri("ten_a", "ks_a2", "kv_a2"),
+            status_body("enabled", 2),
+        ),
+        (
+            "trust_source_create",
+            Method::POST,
+            create_uri,
+            create.to_string(),
+        ),
+        (
+            "trust_source_update",
+            Method::PATCH,
+            update_uri,
+            update.to_string(),
+        ),
+    ]
+}
+
+/// The tenant-policy gate's success path, for what the wire then shows of
+/// it. Before the gate, `ten_a`'s `trust_admin` creates a trust source
+/// (201) and disables `kv_a2` (200), the rows its gated writes then name;
+/// with `widening_second_approver` turned on over the wire
+/// ([`Fixture::gate_on`]), its four widening writes
+/// ([`gated_tenant_writes`]: a keyset version create and enable, a trust
+/// source create and update) are each 202 with a pending operation of
+/// `ten_a`, and:
+///
+/// - nothing is applied: the versions lists of `ks_a1` and `ks_a2` are byte
+///   for byte as before, and the writes changed the operation and audit
+///   tables only (no version, no source);
+/// - on `ten_a`'s path, the requester, `ten_a`'s `auditor` and the instance
+///   `security_admin` read each, single and listed, as the 202 gave it (the
+///   control); `ten_a`'s other `trust_admin` gets the 404 of `op_missing`
+///   and its list as before;
+/// - `ten_b`'s `trust_admin` and `auditor` get, byte for byte, the answer
+///   to `op_missing` (404 on `ten_b`'s path, 403 on `ten_a`'s and on
+///   `ten_zzz`'s) and their lists of `ten_b`, `ten_a` and `ten_zzz` as
+///   before; the instance `security_admin` gets the 404 of `op_missing` on
+///   `ten_b`'s, `ten_zzz`'s and the instance path, and its lists there as
+///   before;
+/// - none of those answers holds a trace of the operations
+///   ([`pending_traces`]) or of `ten_a` ([`assert_no_keyset_trace_of`]).
+#[tokio::test]
+async fn a49_neg_a_tenant_write_pending_over_the_wire_shows_on_its_tenants_path_only() {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    operator(
+        &fixture.pool,
+        "sec_two",
+        SEC_TWO,
+        AdminRole::SecurityAdmin,
+        None,
+    )
+    .await;
+    registry::test_support::create_egress_allowlist_entry(
+        &fixture.pool,
+        &NewEgressAllowlistEntry {
+            id: "egr_a49".into(),
+            purpose: EgressPurpose::OidcDiscovery,
+            exact_destination: "https://issuer.example/.well-known/openid-configuration".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    // Before the gate: the source and the disabled version the gated
+    // writes name, applied at once.
+    let [(method, uri, body), _] = source_writes("ten_a", "tsrc_missing");
+    let answer = fixture
+        .send(Some(&key(TRUST_A)), &method, &uri, &body)
+        .await;
+    let source = fixture.assert_applied(&answer, StatusCode::CREATED, &uri);
+    let source = source["id"].as_str().unwrap().to_owned();
+    let uri = version_uri("ten_a", "ks_a2", "kv_a2");
+    let answer = fixture
+        .send(
+            Some(&key(TRUST_A)),
+            &Method::PATCH,
+            &uri,
+            &status_body("disabled", 1),
+        )
+        .await;
+    fixture.assert_applied(&answer, StatusCode::OK, &uri);
+    fixture.gate_on().await;
+
+    // (who, seed, uri): the lists that must not move.
+    let mut lists: Vec<(&str, u8, String)> = vec![
+        (
+            "ten_a's second trust_admin",
+            SECOND_A,
+            list_uri("ten_a", ""),
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            versions_uri("ten_a", "ks_a1"),
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            versions_uri("ten_a", "ks_a2"),
+        ),
+    ];
+    for (who, seed) in [("ten_b's trust_admin", TRUST_B), ("ten_b's auditor", AUD_B)] {
+        for tenant in ["ten_b", "ten_a", "ten_zzz"] {
+            lists.push((who, seed, list_uri(tenant, "")));
+        }
+    }
+    for tenant in ["ten_b", "ten_zzz"] {
+        lists.push(("the security_admin", SEC, list_uri(tenant, "")));
+    }
+    lists.push(("the security_admin", SEC, "/admin/v1/operations".to_owned()));
+    let mut before = Vec::new();
+    for (_, seed, uri) in &lists {
+        before.push(fixture.get(*seed, uri).await);
+    }
+    let ledger_before = ledger(&fixture.pool).await;
+
+    let mut operations = Vec::new();
+    for (kind, method, uri, body) in gated_tenant_writes(&source) {
+        let what = format!("ten_a's trust_admin {method} {uri}");
+        let answer = fixture
+            .send(Some(&key(TRUST_A)), &method, &uri, &body)
+            .await;
+        let expected = (kind, Some("ten_a"), "adm_trust_a");
+        operations.push(fixture.assert_pending(&answer, expected, &what));
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_only_operations_written(&ledger_before, &after, 4, "the gated tenant writes");
+
+    // The control: `ten_a`'s readers of every operation and the requester
+    // read them on `ten_a`'s path, as the 202s gave them.
+    let pending: BTreeMap<String, Value> = operations
+        .iter()
+        .map(|operation| (id_of(operation).to_owned(), operation.clone()))
+        .collect();
+    for (who, seed, seeded) in [
+        ("ten_a's trust_admin", TRUST_A, &["op_a1", "op_c1"][..]),
+        ("ten_a's auditor", AUD_A, all_of("ten_a")),
+        ("the security_admin", SEC, all_of("ten_a")),
+    ] {
+        for operation in &operations {
+            let uri = op_uri("ten_a", id_of(operation));
+            let json = fixture.assert_ok(&fixture.get(seed, &uri).await, &uri);
+            assert_eq!(&json, operation, "{who} GET {uri}");
+        }
+        let mut ids: Vec<String> = pending.keys().cloned().collect();
+        ids.extend(seeded.iter().map(|id| (*id).to_owned()));
+        ids.sort();
+        fixture
+            .assert_lists_pending(seed, &list_uri("ten_a", ""), &ids, &pending, who)
+            .await;
+    }
+
+    // Every other list is as it was; outside `ten_a`, with no trace.
+    let traces: Vec<String> = operations.iter().flat_map(pending_traces).collect();
+    for ((who, seed, uri), earlier) in lists.iter().zip(&before) {
+        let what = format!("{who} GET {uri}");
+        let answer = fixture.get(*seed, uri).await;
+        assert_eq!(&answer, earlier, "{what}: not the answer before the writes");
+        // The requester's versions lists name its keysets and versions,
+        // which the plans name too.
+        if *seed != TRUST_A {
+            assert_no_pending_trace(&answer, &traces, &what);
+        }
+        if *seed != SECOND_A && *seed != TRUST_A {
+            assert_no_keyset_trace_of(&answer, "ten_a", &what);
+        }
+    }
+
+    // A single read where the reader does not read them is the read of a
+    // missing operation.
+    let probes = [
+        ("ten_a's second trust_admin", SECOND_A, "ten_a", "not_found"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "not_found"),
+        ("ten_b's trust_admin", TRUST_B, "ten_a", "forbidden"),
+        ("ten_b's trust_admin", TRUST_B, "ten_zzz", "forbidden"),
+        ("ten_b's auditor", AUD_B, "ten_b", "not_found"),
+        ("ten_b's auditor", AUD_B, "ten_a", "forbidden"),
+        ("ten_b's auditor", AUD_B, "ten_zzz", "forbidden"),
+        ("the security_admin", SEC, "ten_b", "not_found"),
+        ("the security_admin", SEC, "ten_zzz", "not_found"),
+        ("the security_admin", SEC, "instance", "not_found"),
+    ];
+    let mut singles = 0;
+    for (who, seed, tenant, code) in probes {
+        let uri_of = |id: &str| match tenant {
+            "instance" => instance_op_uri(id),
+            tenant => op_uri(tenant, id),
+        };
+        let reference = fixture.get(seed, &uri_of("op_missing")).await;
+        let what = format!("{who} GET {}", uri_of("op_missing"));
+        assert_wire_error(&reference, &wire_error(code), &what);
+        for operation in &operations {
+            let uri = uri_of(id_of(operation));
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(seed, &uri).await;
+            assert_eq!(answer, reference, "{what}: not the read of a missing one");
+            assert_no_pending_trace(&answer, &traces, &what);
+            if seed != SECOND_A {
+                assert_no_keyset_trace_of(&answer, "ten_a", &what);
+            }
+            singles += 1;
+        }
+    }
+    assert_eq!(singles, probes.len() * 4);
+    assert_unchanged("the reads", &after, &ledger(&fixture.pool).await);
     fixture.drop().await;
 }
