@@ -4881,8 +4881,8 @@ async fn an_issue_records_the_key_algorithm_and_the_restore_copies_it() {
     db.drop([pool]).await;
 }
 
-/// A challenge whose row records no replacement key algorithm (`NULL`, as
-/// a row written before the column existed would be), or one that is not
+/// A challenge whose row records no replacement key algorithm (`NULL`: only
+/// a row written by other means is), or one that is not
 /// `ed25519` or `p256` (possible only with the column's `CHECK` dropped,
 /// here inside a transaction that rolls back), is refused by the restore
 /// and by the preview as `NotRestorable(KeyAlgorithm)`: never enrolled

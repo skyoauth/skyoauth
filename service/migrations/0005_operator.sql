@@ -317,8 +317,8 @@ CREATE TABLE administrative_operation (
     -- to admin_credential.key_algorithm (docs/proposals/
     -- signature-algorithm-policy.md, section 5, "Restore: the replacement
     -- key's algorithm"). NULL for every other kind (the kind check below).
-    -- NULL on a challenge too (one issued before the column, after the
-    -- first tag), which the restore always refuses. The canonical names
+    -- On a challenge, only a row written by other means is NULL, and the
+    -- restore always refuses it. The canonical names
     -- only, as admin_credential.key_algorithm. Last, so that an insert
     -- that lists no columns and sets none of it leaves it NULL.
     credential_key_algorithm text COLLATE "C"

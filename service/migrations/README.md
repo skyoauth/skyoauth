@@ -986,7 +986,18 @@ and raises `SK001` for a row it rejects. Since its amendments in place on
 adds the approval, audit and revocation guards, three functions that read
 `administrative_operation` or `audit_event` and raise `23514`, and an index
 for the approver's read path; see "Approval, audit and revocation guards"
-below. A database created from an earlier `0005` is recreated.
+below. Since its amendment in place on 2026-12-11 (pre-beta exception,
+"Conventions"; `docs/proposals/signature-algorithm-policy.md`, slice 1b),
+`admin_credential` has `key_algorithm` (`NOT NULL`) and
+`administrative_operation` has `credential_key_algorithm` (nullable, its
+last column), with the named checks
+`admin_credential_key_algorithm_check`,
+`administrative_operation_credential_key_algorithm_check` and
+`administrative_operation_credential_key_algorithm_kind_check`, and both
+columns are named in their table's immutability trigger
+(`admin_credential_immutable`, `administrative_operation_immutable`); see
+"Keys and bounds" and "Named checks" below. A database created from an
+earlier `0005` is recreated.
 
 - **Authority.** Operators, their credentials and the recovery state are
   instance authority: instance security_admin enrolls operators and scoped
@@ -3676,8 +3687,12 @@ of `M`. It appends the event `administrative_operation.create` (actor
 `deployment_operator`, `object_id` the operation's ID, new revision 1),
 first, since `audit_id` references it, and inserts the operation (a taken ID
 is `AlreadyExists` on `administrative_operation_pkey`), `expected_revision`
-the `recovery_state` revision, `expires_at` `now` plus the TTL and outcome
-`issued`, and returns `M` for the recovery key to sign. Later T13.3
+the `recovery_state` revision, `expires_at` `now` plus the TTL, outcome
+`issued` and `credential_key_algorithm` the replacement key's algorithm
+(derived with the identity by `canonical_public_identity_with_algorithm`;
+`ed25519` for the test-support `IssueChallenge`, which has no key), outside
+the plan and so outside `C` and `M`, and returns `M` for the recovery key
+to sign. Later T13.3
 operation inserts will write the same action name; a consumer joins the
 event's `object_id` to the operation and reads its `kind`.
 `restore_operator` takes the signed response (the operation ID and a
@@ -3703,17 +3718,20 @@ consume is no function of its own and writes no event; the `0005` set-once,
 consume-after-revoke and `consumed_before_expiry_check` guards back it. It
 takes the replacement from the consumed plan and checks it as the issue
 does. Any refusal so far rolls the savepoint back, the consume included. It
-refuses a new key equal to the current one (`RecoveryKeyUnchanged`),
-revokes every unrevoked credential in one statement, creates the
-replacement operator, credential and instance `security_admin` binding
-with `create_admin_identity`, `create_admin_credential` and
+refuses a new key equal to the current one (`RecoveryKeyUnchanged`), and
+a challenge whose `credential_key_algorithm` is `NULL` or not `ed25519` or
+`p256` (`NotRestorable(KeyAlgorithm)`), revokes every unrevoked credential
+in one statement, creates the replacement operator, credential (its
+`key_algorithm` the challenge's) and instance `security_admin` binding
+with `create_admin_identity`, `insert_admin_credential` and
 `create_admin_role_binding`, rotates the key to the next epoch, sets the
 outcome `restored`, and appends `admin_identity.restore` (`object_id` the
 new operator, no revisions) and then `recovery_state.rotate_key`
 (`object_id` the `instance_id`, the `recovery_state` revisions before and
 after), both last and both with the actor `recovery_key:<old epoch>`.
 `preview_recovery_response` runs the same checks without locks in a
-savepoint it always rolls back and grants nothing. Its locks follow the
+savepoint it always rolls back (the `KeyAlgorithm` refusal included; it
+does not report the algorithm) and grants nothing. Its locks follow the
 `0005` order (credentials, recovery state, operation) with the audit head
 last. An issue waits for a restoration's `recovery_state` lock and sees the
 new epoch; a restoration waits for an issue's share lock. The operator

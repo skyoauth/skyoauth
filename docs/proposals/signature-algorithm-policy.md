@@ -1,7 +1,7 @@
 # Proposal: a per-algorithm signature policy (allowed, flagged, refused)
 
 Status: draft for the lead, 2026-12-04, revised twice after review; slice
-0 (#274), slice 1a (#285) and slice 1b are implemented. The user ruled U1 to U6 on 2026-12-04
+0 (#274), slice 1a (#285) and slice 1b (#303) are implemented. The user ruled U1 to U6 on 2026-12-04
 (relayed by the lead): see [Questions](#questions), where each is marked
 Decided, and the text below applies them; slices 1 to 3 and 2a are
 unblocked, slices 4 and 5 stay deferred (section 7). U7, on the recovery
@@ -1018,7 +1018,7 @@ refusal; the WARN alerts are `signature_algorithm.flagged`,
 `signature_algorithm.recovery_key_exempt`, and the WARN
 `policy_mirror.changed` names the policy texts before and after.
 
-**Slice 1b implemented.** The `key_algorithm` columns and their writers:
+**Slice 1b implemented** (#303). The `key_algorithm` columns and their writers:
 `admin_credential.key_algorithm` (`0005`) and
 `resource_server_checker.key_algorithm` (`0003`), `text NOT NULL`, and
 `administrative_operation.credential_key_algorithm` (`0005`), nullable and
