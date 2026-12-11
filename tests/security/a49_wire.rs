@@ -25,7 +25,14 @@
 //! tenant's path is the 403 of a tenant that does not exist, another
 //! tenant's keyset on its own path the 404 of a missing one, another
 //! tenant's version ID as the cursor the cursor of a missing ID, and a
-//! request without a usable peer the one 401. The six S5d operator write
+//! request without a usable peer the one 401. The two S4-2 trust source
+//! routes (the create, and the update in its two bodies, the full replace
+//! and the short disable of public-api API-157's exception) likewise: the
+//! one 401, another tenant's path as the 403 of a tenant that does not
+//! exist, another tenant's source on the caller's path as the 404 of a
+//! missing one, the short disable answered as the full body, and a
+//! short-shaped body that is no short disable refused in the request
+//! layer's order, writing nothing. The six S5d operator write
 //! routes (the enrollment, the identity disable, the credential add, the
 //! revocation, the role binding create and its enable and disable) name no
 //! tenant: they are probed for the one 401, and the operations of their
@@ -60,7 +67,12 @@
 //! `trust::submit_enable_version`, `trust::disable_version`) and the
 //! router's check that a version is on the path's keyset, and of the
 //! versions read by its `trust_admin` binding check and its keyset lookup
-//! and page in the path's tenant (`admin_http::keysets::list`), not the
+//! and page in the path's tenant (`admin_http::keysets::list`), and of the
+//! trust source routes by the trust library's authorization and its read of
+//! a source by the path's tenant and its ID
+//! (`trust::submit_create_source_with_flagged_event`,
+//! `trust::submit_update_source_with_flagged_event`,
+//! `trust::submit_disable_source`), not the
 //! mTLS leg: no TLS handshake runs and no certificate chain is verified
 //! (slices S5 to S7; the router is served nowhere until S7 serves it; S6 is the handshake
 //! and chain library). The keys are
@@ -152,7 +164,10 @@
 //! [`Fixture::gate_on`]), and add the operator writes' target `adm_target`
 //! ([`seed_operator_target`]) or the keysets of [`KEYSETS`] and an egress
 //! allowlist entry for the trust source's discovery URL; a gated write
-//! must change the operation and audit tables only.
+//! must change the operation and audit tables only. The three trust source
+//! tests after the trust source 401 test add one source of each tenant
+//! ([`SOURCES`], enabled, at revision 1, and that URL's egress entry;
+//! [`seed_sources`]).
 //!
 //! - **Positive** (`a49_pos_each_reader_reads_its_own_tenants_operations`):
 //!   every reader reads, single and listed, exactly the operations the
@@ -284,6 +299,34 @@
 //!   usable credentials (the other tenant's `trust_admin`, the tenant's
 //!   `auditor`, its `trust_admin` on a missing source) get their 403 or
 //!   404, not the 401.
+//! - **A trust source write across tenants is the answer to a missing
+//!   tenant or source**
+//!   (`a49_neg_a_trust_source_write_across_tenants_is_the_answer_to_a_missing_tenant_or_source`):
+//!   each tenant's `trust_admin`'s create, full-replace update and short
+//!   disable on the other tenant's path and on unknown-tenant forms, naming
+//!   either tenant's source or a missing one, get the 403 of the same write
+//!   on `ten_zzz`; on its own path, its full update and short disable of
+//!   the other tenant's source and of near-miss IDs get the 404 of
+//!   `tsrc_missing`; the short disable gets exactly the full body's
+//!   answer; no trace of the other tenant, and the database is unchanged.
+//! - **A short disable without a usable peer is the 401 of the full body**
+//!   (`a49_neg_a_short_disable_without_a_usable_peer_is_the_401_of_the_full_body`):
+//!   on `ten_a`'s, `ten_b`'s and an unknown tenant's path, naming either
+//!   tenant's source or a missing one, with no peer or a key that names no
+//!   credential, the short disable gets the 401 of a read without a peer
+//!   and of the full body, byte for byte, writing nothing. The controls:
+//!   usable credentials get their 403 or 404.
+//! - **A short-shaped body that is no short disable is refused in the
+//!   request layer's order**
+//!   (`a49_neg_a_short_shaped_body_that_is_no_short_disable_is_refused_in_the_request_layers_order`):
+//!   a revision missing or not an `i64`, a member more, another `status`,
+//!   a member twice: the one 400 for a usable peer on its own path, on the
+//!   other tenant's and on `ten_zzz`'s (the body before the
+//!   authorization), and for a key that names no credential (the body
+//!   before the credential); a short disable at an `i64` that is not the
+//!   stored revision (`2^53 + 1`, `i64::MAX`, `-1`) is 409 on the own path
+//!   and 403 on the others; without a peer every body is the 401. Nothing
+//!   is written; the control, the exact short disable, then applies (200).
 //! - **A pending operator write shows on no tenant's path**
 //!   (`a49_neg_an_operator_write_pending_over_the_wire_shows_on_no_tenants_path`):
 //!   under the gate, the instance `security_admin`'s enrollment,
@@ -353,10 +396,11 @@
 //!   tells of another tenant (see above): an approve that applies (the
 //!   fixture's plans are no real plans), the toggle's own behaviour, the
 //!   approval of a gated keyset or trust source write (its 202 and what the
-//!   paths show of it are probed above), the trust source writes'
-//!   cross-tenant 403 and 404
-//!   (`service/tests/admin_http_sources.rs`), and the routes' other
-//!   refusals are the service tests'.
+//!   paths show of it are probed above), and the routes' other refusals
+//!   are the service tests' (for the trust sources,
+//!   `service/tests/admin_http_sources.rs`: the classes, the gate, the
+//!   stale revisions, the destinations, the algorithm policy, the short
+//!   disable's own semantics and its 422 of a stored row).
 //! - Export and reapply (T10.5, T14.8): not built.
 //! - The exchange rejecting names instead of generated IDs: A49's M2
 //!   stage (T21.1).
@@ -384,9 +428,10 @@ use skyoauth_service::{
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, BootstrapRequest, EgressPurpose, JsonObject, NewAdminCredential,
-            NewAdminIdentity, NewAdminRoleBinding, NewEgressAllowlistEntry, NewTenant,
-            NewTrustKeyset, NewTrustKeysetVersion, Status, bootstrap_instance,
+            self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose, JsonObject,
+            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewEgressAllowlistEntry,
+            NewTenant, NewTrustKeyset, NewTrustKeysetVersion, NewTrustSource, ReplayMode, Status,
+            TrustSourceKind, bootstrap_instance,
         },
     },
 };
@@ -2918,6 +2963,492 @@ async fn a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401() {
     }
     let controls = ledger(&fixture.pool).await;
     assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+/// The trust sources the source tests below seed besides the fixture
+/// ([`seed_sources`]; the other tests' views stay as they were): one of
+/// each tenant.
+const SOURCES: [(&str, &str); 2] = [("ten_a", "tsrc_a1"), ("ten_b", "tsrc_b1")];
+
+/// The seeded source of `tenant` ([`SOURCES`]).
+fn source_of(tenant: &str) -> &'static str {
+    SOURCES
+        .iter()
+        .find(|(owner, _)| *owner == tenant)
+        .map(|(_, id)| *id)
+        .unwrap_or_else(|| panic!("no source of {tenant}"))
+}
+
+/// The name of `tenant`'s seeded source, which names the tenant.
+fn source_name(tenant: &str) -> String {
+    format!("a49-source-of-{tenant}")
+}
+
+/// Writes [`SOURCES`] with `registry::test_support`'s unaudited writers:
+/// the enabled egress allowlist entry of their discovery URL (the
+/// database's backstop refuses a source without one), then each an enabled
+/// `oidc_discovery` source at revision 1 with the members of
+/// [`source_writes`]' update but its name ([`source_name`]) and status.
+async fn seed_sources(pool: &PgPool) {
+    registry::test_support::create_egress_allowlist_entry(
+        pool,
+        &NewEgressAllowlistEntry {
+            id: "egr_a49_sources".into(),
+            purpose: EgressPurpose::OidcDiscovery,
+            exact_destination: "https://issuer.example/.well-known/openid-configuration".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    for (tenant, id) in SOURCES {
+        let source = registry::test_support::create_trust_source(
+            pool,
+            &NewTrustSource {
+                id: id.into(),
+                tenant_id: tenant.into(),
+                name: source_name(tenant),
+                kind: TrustSourceKind::OidcDiscovery,
+                exact_issuer: "https://issuer.example".into(),
+                discovery_url: Some(
+                    "https://issuer.example/.well-known/openid-configuration".into(),
+                ),
+                jwks_keyset_id: None,
+                cluster_id: None,
+                token_review_endpoint: None,
+                ca_bundle_ref: None,
+                ca_fingerprint: None,
+                reviewer_credential_ref: None,
+                review_timeout_ms: None,
+                audiences: vec!["https://identity.example.com".into()],
+                algorithms: Some(vec!["ES256".into()]),
+                proof_bounds: JsonObject::new(),
+                assertion_profile: AssertionProfile::OnDemandJwt,
+                stale_revocation_acknowledged: None,
+                replay_mode: ReplayMode::SingleUse,
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.revision, 1, "{id}");
+    }
+}
+
+/// The short disable (public-api API-157's exception) at `revision`:
+/// exactly `{"status":"disabled","expected_revision":n}`.
+fn short_disable(revision: i64) -> String {
+    json!({"status": "disabled", "expected_revision": revision}).to_string()
+}
+
+/// The three trust source writes on `tenant`'s path naming `source`: the
+/// two of [`source_writes`] (the create and the full-replace disable at
+/// revision 1) and the short disable at revision 1 on the update's URI.
+fn source_probes(tenant: &str, source: &str) -> [(Method, String, String); 3] {
+    let [create, (method, uri, full)] = source_writes(tenant, source);
+    [
+        create,
+        (method.clone(), uri.clone(), full),
+        (method, uri, short_disable(1)),
+    ]
+}
+
+/// [`assert_no_trace_of`] `tenant`, and neither the ID nor the name of its
+/// seeded source.
+#[track_caller]
+fn assert_no_source_trace_of(answer: &Answer, tenant: &str, what: &str) {
+    assert_no_trace_of(answer, tenant, what);
+    let body = String::from_utf8(answer.body.to_vec()).unwrap();
+    for trace in [source_of(tenant).to_owned(), source_name(tenant)] {
+        assert!(
+            !body.contains(&trace),
+            "{what}: the body shows {trace}: {body}"
+        );
+    }
+}
+
+/// The source IDs that name no source of `own`'s path, though sources or
+/// near-misses of them exist: `other`'s source, case, padded, look-alike
+/// (a Cyrillic `с`), truncated and extended variants of it and of `own`'s
+/// own source, and IDs of rows of other tables of `other` (its tenant and
+/// an operation). No NUL-suffixed form: a write refuses it from the
+/// request's bytes alone (400, `no_nul` in `admin_http`).
+fn foreign_source_ids(own: &str, other: &str) -> Vec<String> {
+    let mut ids = vec![
+        source_of(other).to_owned(),
+        other.to_owned(),
+        format!("op_{}1", &other[4..]),
+    ];
+    for id in [source_of(other), source_of(own)] {
+        ids.extend([
+            id.to_uppercase(),
+            format!("{}{}", id[..1].to_uppercase(), &id[1..]),
+            format!("{id}%20"),
+            format!("%20{id}"),
+            id.replacen('c', "%D1%81", 1),
+            id[..id.len() - 1].to_owned(),
+            format!("{id}0"),
+        ]);
+    }
+    ids
+}
+
+/// The trust source create, full-replace update and short disable (S4-2;
+/// the short disable is public-api API-157's exception) never tell one
+/// tenant's `trust_admin` anything of the other tenant.
+///
+/// - On the other tenant's path, and on unknown-tenant forms (`TEN_B`,
+///   `Ten_a`, `ten_b%20`, `ten_` with a Cyrillic `а`), each of the three
+///   writes, naming the other tenant's source, the caller's own or a
+///   missing one, is byte for byte the 403 `forbidden` of the same write
+///   on `ten_zzz`, a tenant that does not exist: the authorization is
+///   decided before any source is read.
+/// - On the caller's own path, the full update and the short disable of
+///   the other tenant's source, of case, padded, look-alike, truncated and
+///   extended variants of its ID and of the caller's own source's, and of
+///   the IDs of the other tenant's tenant and operation rows
+///   ([`foreign_source_ids`]) are byte for byte the 404 `not_found` of
+///   `tsrc_missing` there (a create names no source, so it has no such
+///   probe): the source is read by the path's tenant and its ID.
+/// - The short disable gets, on every path and for every source, exactly
+///   the answer of the full body, so an outsider cannot tell the two shapes
+///   apart.
+///
+/// No answer holds a trace of the other tenant or of its source
+/// ([`assert_no_source_trace_of`]), and the whole database is as it was
+/// ([`ledger`]). No probe here writes, so no control does either: the
+/// 404 of `tsrc_missing` on the caller's own path, the reference, shows its
+/// credential passes the authorization; the applied writes are A22's
+/// (`a22_neg_a_trust_source_write_is_one_403_for_every_credential_but_the_tenants_trust_admin`).
+#[tokio::test]
+async fn a49_neg_a_trust_source_write_across_tenants_is_the_answer_to_a_missing_tenant_or_source() {
+    let fixture = fixture().await;
+    seed_sources(&fixture.pool).await;
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    let before = ledger(&fixture.pool).await;
+    let callers = [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", "ten_b"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "ten_a"),
+    ];
+    let tenants = |other| [other, "TEN_B", "Ten_a", "ten_b%20", "ten_%D0%B0"];
+    let mut forbidden_probes = 0;
+    let mut missing_probes = 0;
+    for (who, seed, own, other) in callers {
+        let peer = key(seed);
+        let peer = Some(peer.as_str());
+
+        // Another tenant's path, and tenants that do not exist: the 403.
+        for source in [source_of(other), source_of(own), "tsrc_missing"] {
+            let mut references = Vec::new();
+            for (method, uri, body) in source_probes("ten_zzz", source) {
+                let answer = fixture.send(peer, &method, &uri, &body).await;
+                let what = format!("{who} {method} {uri} {body}");
+                assert_wire_error(&answer, &forbidden, &what);
+                references.push(answer);
+            }
+            for tenant in tenants(other) {
+                let mut answers = Vec::new();
+                let probes = source_probes(tenant, source);
+                for ((method, uri, body), reference) in probes.iter().zip(&references) {
+                    let what = format!("{who} {method} {uri} {body}");
+                    let answer = fixture.send(peer, method, uri, body).await;
+                    assert_wire_error(&answer, &forbidden, &what);
+                    assert_eq!(
+                        &answer, reference,
+                        "{what}: not the 403 of an unknown tenant"
+                    );
+                    assert_no_source_trace_of(&answer, other, &what);
+                    answers.push(answer);
+                    forbidden_probes += 1;
+                }
+                assert_eq!(
+                    answers[2], answers[1],
+                    "{who} PATCH on {tenant} naming {source}: not the full body's answer"
+                );
+            }
+        }
+
+        // The caller's own path, a source it does not hold: the 404.
+        let [_, full, short] = source_probes(own, "tsrc_missing");
+        let mut references = Vec::new();
+        for (method, uri, body) in [full, short] {
+            let answer = fixture.send(peer, &method, &uri, &body).await;
+            let what = format!("{who} {method} {uri} {body}");
+            assert_wire_error(&answer, &not_found, &what);
+            references.push(answer);
+        }
+        assert_eq!(
+            references[1], references[0],
+            "{who}: the short disable's 404"
+        );
+        for id in foreign_source_ids(own, other) {
+            let [_, full, short] = source_probes(own, &id);
+            for ((method, uri, body), reference) in [full, short].iter().zip(&references) {
+                let what = format!("{who} {method} {uri} {body}");
+                let answer = fixture.send(peer, method, uri, body).await;
+                assert_wire_error(&answer, &not_found, &what);
+                assert_eq!(&answer, reference, "{what}: not the 404 of a missing one");
+                assert_no_source_trace_of(&answer, other, &what);
+                missing_probes += 1;
+            }
+        }
+    }
+    assert_eq!(forbidden_probes, callers.len() * 3 * 5 * 3);
+    assert_eq!(
+        missing_probes,
+        callers.len() * foreign_source_ids("ten_a", "ten_b").len() * 2
+    );
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a trust source write across tenants", &before, &after);
+    fixture.drop().await;
+}
+
+/// The short disable without a usable peer is the 401 of the full body,
+/// byte for byte the 401 `unauthenticated` of a read without a peer: on
+/// `ten_a`'s, `ten_b`'s and an unknown tenant's path, naming either
+/// tenant's source or a missing one, with no peer and with a verified key
+/// that names no credential (the full body's half is
+/// `a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401`'s; it
+/// is sent here again, as the reference of the short one). None of them
+/// writes anything. The controls: usable credentials get the 403 or 404 of
+/// their authority on the short disable, not the 401, writing nothing
+/// either.
+#[tokio::test]
+async fn a49_neg_a_short_disable_without_a_usable_peer_is_the_401_of_the_full_body() {
+    let fixture = fixture().await;
+    seed_sources(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        for source in ["tsrc_a1", "tsrc_b1", "tsrc_missing"] {
+            let [_, (method, uri, full), (_, _, short)] = source_probes(tenant, source);
+            for (who, peer) in [
+                ("no peer", None),
+                ("an unenrolled key", Some(unenrolled.as_str())),
+            ] {
+                let what = format!("{method} {uri} {short} with {who}");
+                let answer = fixture.send(peer, &method, &uri, &short).await;
+                assert_wire_error(&answer, &unauthenticated, &what);
+                assert_eq!(answer, reference, "{what}: not the 401 of a read");
+                let full_answer = fixture.send(peer, &method, &uri, &full).await;
+                assert_eq!(answer, full_answer, "{what}: not the full body's answer");
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, 3 * 3 * 2);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a short disable without a usable peer", &before, &after);
+
+    // The controls: usable credentials are not 401 on the short disable.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (who, seed, tenant, source, expected) in [
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_b",
+            "tsrc_b1",
+            &forbidden,
+        ),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_zzz",
+            "tsrc_a1",
+            &forbidden,
+        ),
+        ("ten_a's auditor", AUD_A, "ten_a", "tsrc_a1", &forbidden),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_a",
+            "tsrc_missing",
+            &not_found,
+        ),
+    ] {
+        let [_, _, (method, uri, body)] = source_probes(tenant, source);
+        let what = format!("{who} {method} {uri} {body}");
+        let answer = fixture.send(Some(&key(seed)), &method, &uri, &body).await;
+        assert_wire_error(&answer, expected, &what);
+    }
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+/// The bodies of the trust source `PATCH` that look like the short disable
+/// but are not one, and the code each gets from a usable peer on its own
+/// tenant's path naming its source (`tsrc_a1`, at revision 1). Every one
+/// not exactly `{"status":"disabled","expected_revision":<i64>}` is a full
+/// replace with members missing or a malformed one (400
+/// `invalid_request`): the revision missing, a member more (the
+/// acknowledgement, true or false, a `name`), a `status` other than
+/// `"disabled"` (`"enabled"`, `"Disabled"`: the full-replace 400, not a
+/// bespoke answer), a member named twice, and a revision that is no `i64`
+/// (a string, `null`, an array, `1.0`, `1e0`, `1.0000000000000002`, which
+/// an `f64` would read as 1, and `2^63`, one past `i64`). A revision that
+/// is an `i64` makes it a short disable, read exactly: `2^53 + 1`, which an
+/// `f64` would round, `i64::MAX` and `-1` are not the stored revision, so
+/// 409 `stale_revision`. None is a 422: the short disable's one 422 is a
+/// stored row's (`service/tests/admin_http_sources.rs`).
+fn short_shaped_bodies() -> Vec<(&'static str, &'static str)> {
+    let invalid = "invalid_request";
+    let stale = "stale_revision";
+    vec![
+        (r#"{"status":"disabled"}"#, invalid),
+        (r#"{"expected_revision":1}"#, invalid),
+        (
+            r#"{"status":"disabled","expected_revision":1,"acknowledge_widening":true}"#,
+            invalid,
+        ),
+        (
+            r#"{"status":"disabled","expected_revision":1,"acknowledge_widening":false}"#,
+            invalid,
+        ),
+        (
+            r#"{"status":"disabled","expected_revision":1,"name":"a49-source-of-ten_a"}"#,
+            invalid,
+        ),
+        (r#"{"status":"enabled","expected_revision":1}"#, invalid),
+        (r#"{"status":"Disabled","expected_revision":1}"#, invalid),
+        (
+            r#"{"status":"disabled","expected_revision":1,"expected_revision":1}"#,
+            invalid,
+        ),
+        (r#"{"status":"disabled","expected_revision":"1"}"#, invalid),
+        (r#"{"status":"disabled","expected_revision":null}"#, invalid),
+        (r#"{"status":"disabled","expected_revision":[1]}"#, invalid),
+        (r#"{"status":"disabled","expected_revision":1.0}"#, invalid),
+        (r#"{"status":"disabled","expected_revision":1e0}"#, invalid),
+        (
+            r#"{"status":"disabled","expected_revision":1.0000000000000002}"#,
+            invalid,
+        ),
+        (
+            r#"{"status":"disabled","expected_revision":9223372036854775808}"#,
+            invalid,
+        ),
+        (
+            r#"{"status":"disabled","expected_revision":9007199254740993}"#,
+            stale,
+        ),
+        (
+            r#"{"status":"disabled","expected_revision":9223372036854775807}"#,
+            stale,
+        ),
+        (r#"{"status":"disabled","expected_revision":-1}"#, stale),
+    ]
+}
+
+/// A `PATCH` body shaped like the short disable that is not one
+/// ([`short_shaped_bodies`]) is refused, writing nothing, in the order of
+/// the request layer: the peer, then the body, then the credential, then
+/// the authorization.
+///
+/// - With `ten_a`'s `trust_admin` on its own path naming its source
+///   `tsrc_a1` (revision 1), each gets its code ([`short_shaped_bodies`]):
+///   400 `invalid_request`, the same bytes for every one, or, for a body
+///   that is a short disable at another revision, 409 `stale_revision`.
+/// - On `ten_b`'s path naming `tsrc_b1`, and on `ten_zzz`'s, the same
+///   caller gets the same 400 for each malformed body, and the 403
+///   `forbidden` of an unknown tenant for each short disable. The body is
+///   read before the authorization: this is the code's order
+///   (`AdminWrite`), and the 400 is the same bytes on every path.
+/// - Without a peer, every body is the 401 `unauthenticated` of a read
+///   without a peer: the peer is checked before the body is read.
+/// - With a verified key that names no credential, a malformed body is the
+///   400 and a short disable the 401: the code's order, the body read
+///   before the credential is looked up (`run_write`).
+///
+/// The control, once the database is shown unchanged: the exact short
+/// disable at revision 1 applies (200, `tsrc_a1` disabled at revision 2).
+#[tokio::test]
+async fn a49_neg_a_short_shaped_body_that_is_no_short_disable_is_refused_in_the_request_layers_order()
+ {
+    let fixture = fixture().await;
+    seed_sources(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let before = ledger(&fixture.pool).await;
+    let read_401 = get_with(&fixture.router, None, &list_uri("ten_a", ""), &[]).await;
+    assert_wire_error(&read_401, &unauthenticated, "a read without a peer");
+    let trust_a = key(TRUST_A);
+    let unenrolled = key(UNENROLLED);
+    let uri_of = |tenant: &str, source: &str| {
+        TRUST_SOURCE
+            .replace("{tenant}", tenant)
+            .replace("{source}", source)
+    };
+    let own_uri = uri_of("ten_a", "tsrc_a1");
+    let mut first_400: Option<Answer> = None;
+    for (body, code) in short_shaped_bodies() {
+        let malformed = code == "invalid_request";
+        let what = format!("ten_a's trust_admin PATCH {own_uri} {body}");
+        let answer = fixture
+            .send(Some(&trust_a), &Method::PATCH, &own_uri, body)
+            .await;
+        assert_wire_error(&answer, &wire_error(code), &what);
+        if malformed {
+            let first = first_400.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first, "{what}: not the same 400");
+        }
+        for uri in [uri_of("ten_b", "tsrc_b1"), uri_of("ten_zzz", "tsrc_a1")] {
+            let what = format!("ten_a's trust_admin PATCH {uri} {body}");
+            let answer = fixture
+                .send(Some(&trust_a), &Method::PATCH, &uri, body)
+                .await;
+            if malformed {
+                assert_eq!(Some(&answer), first_400.as_ref(), "{what}: not the 400");
+            } else {
+                assert_wire_error(&answer, &forbidden, &what);
+            }
+            assert_no_source_trace_of(&answer, "ten_b", &what);
+        }
+        for uri in [own_uri.clone(), uri_of("ten_b", "tsrc_b1")] {
+            let what = format!("PATCH {uri} {body} without a peer");
+            let answer = fixture.send(None, &Method::PATCH, &uri, body).await;
+            assert_eq!(answer, read_401, "{what}: not the 401 of a read");
+            let what = format!("PATCH {uri} {body} with an unenrolled key");
+            let answer = fixture
+                .send(Some(&unenrolled), &Method::PATCH, &uri, body)
+                .await;
+            if malformed {
+                assert_eq!(Some(&answer), first_400.as_ref(), "{what}: not the 400");
+            } else {
+                assert_eq!(answer, read_401, "{what}: not the 401 of a read");
+            }
+        }
+    }
+    assert!(first_400.is_some(), "no malformed body was probed");
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a short-shaped body", &before, &after);
+
+    // The control: the exact short disable applies.
+    let answer = fixture
+        .send(Some(&trust_a), &Method::PATCH, &own_uri, &short_disable(1))
+        .await;
+    let object = fixture.assert_applied(&answer, StatusCode::OK, &own_uri);
+    assert_eq!(
+        [&object["id"], &object["tenant_id"], &object["status"]],
+        ["tsrc_a1", "ten_a", "disabled"]
+    );
+    assert_eq!(object["revision"], 2);
+    let stored = registry::get_trust_source(&fixture.pool, "ten_a", "tsrc_a1")
+        .await
+        .unwrap();
+    assert_eq!((stored.status, stored.revision), (Status::Disabled, 2));
     fixture.drop().await;
 }
 

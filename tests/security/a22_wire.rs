@@ -50,7 +50,12 @@
 //! versions read (`GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`,
 //! `KEYSET_READ_ROUTES`, a tenant's `trust_admin`'s) is driven on the
 //! keysets that `a49_wire::seed_keysets` adds in those tests only: `ten_a`'s
-//! `ks_a1` and a missing keyset.
+//! `ks_a1` and a missing keyset. So are the two S4-2 trust source routes, a
+//! tenant `trust_admin`'s (the create, and the update with the full replace
+//! and with the short disable of public-api API-157's exception;
+//! [`source_writes`]), on `ten_a`'s sources that [`seed_sources`] adds in
+//! those tests only, each write well-formed and one `ten_a`'s `trust_admin`
+//! applies.
 //!
 //! **The wire values come from the catalogue.** The status, `Content-Type`,
 //! `Cache-Control`, the absence of `Retry-After` and the body bytes of every
@@ -194,6 +199,27 @@
 //!   identity get the bytes of a never-registered key (401, also on the
 //!   missing keyset), and a disabled binding those of a usable key without
 //!   the role (403), writing nothing.
+//! - **Only the tenant's `trust_admin` writes its trust sources**
+//!   (`a22_neg_a_trust_source_write_is_one_403_for_every_credential_but_the_tenants_trust_admin`):
+//!   on the create, the full-replace disable and the short disable of
+//!   `ten_a`'s seeded sources and of a missing one, the instance
+//!   `security_admin`, an instance `auditor`, `ten_a`'s `auditor` and
+//!   `client_admin`, and `ten_b`'s `trust_admin` and `auditor` get, with
+//!   every header set, the 403 of a create on a tenant that does not
+//!   exist; no peer and a never-registered key, with every header set, the
+//!   one 401; `ten_a`'s `trust_admin` the 404 of the missing source, the
+//!   same bytes with every header set. Nothing is written. The controls:
+//!   `ten_a`'s `trust_admin`'s same writes apply (201, 200, 200), each
+//!   object pinned and read back.
+//! - **Each lever flips a trust source write**
+//!   (`a22_neg_each_lever_flips_a_trust_source_write_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role`):
+//!   three `trust_admin`s of `ten_a` create a source (201) and get the
+//!   `trust_admin`'s 404 of a missing source before their levers; then, on
+//!   the create and the short disable, a revoked credential and a disabled
+//!   identity get the bytes of a never-registered key (401, also on the
+//!   missing source), and a disabled binding those of a usable key without
+//!   the role (403), writing nothing. The control: `ten_a`'s
+//!   `trust_admin`'s same writes then apply.
 //!
 //! # Not covered here
 //!
@@ -201,8 +227,9 @@
 //!   canonicalization by the server): S6 for the handshake and the chain, S7
 //!   for the canonicalization, S5 for enrolment and credential state (the
 //!   lead's split; tasks §13 does not say).
-//! - The writes other than the operator routes (approve, cancel, reject,
-//!   the widening toggle, the keyset version writes): no test here shows
+//! - The writes other than the operator and trust source routes (approve,
+//!   cancel, reject, the widening toggle, the keyset version writes): no
+//!   test here shows
 //!   them ignoring a claim; the A49 wire tests show each the one 401
 //!   without a usable peer. The keyset versions read's paging, objects and
 //!   cross-tenant answers are the A49 wire tests' and the service tests'
@@ -230,14 +257,16 @@ use skyoauth_service::{
     admin_http::{
         ADMIN_ROUTES, ADMIN_WRITE_ROUTES, AdminState, INSTANCE_APPROVE, INSTANCE_SECURITY_POLICY,
         OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_READ_ROUTES, OPERATOR_ROLE,
-        OPERATOR_ROLES, OPERATORS, admin_router, test_support::with_admin_peer,
+        OPERATOR_ROLES, OPERATORS, TRUST_SOURCE, TRUST_SOURCES, admin_router,
+        test_support::with_admin_peer,
     },
     persistence::{
         PgPool,
         registry::{
-            self, AdminRole, AdminRoleBindingChanges, AuditActor, BootstrapRequest,
-            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAuditEvent, NewTenant,
-            Status, bootstrap_instance,
+            self, AdminRole, AdminRoleBindingChanges, AssertionProfile, AuditActor,
+            BootstrapRequest, EgressPurpose, JsonObject, NewAdminCredential, NewAdminIdentity,
+            NewAdminRoleBinding, NewAuditEvent, NewEgressAllowlistEntry, NewTenant, NewTrustSource,
+            ReplayMode, Status, TrustSourceKind, bootstrap_instance,
         },
     },
 };
@@ -2287,5 +2316,449 @@ async fn a22_neg_each_lever_flips_the_keyset_versions_read_to_the_answer_of_a_ke
             "GET {uri} as ten_a's trust_admin after the levers"
         );
     }
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The trust source writes
+
+/// `adm_src_revoked`: a `trust_admin` of `ten_a` whose credential the
+/// trust source lever test revokes.
+const SRC_REVOKED: u8 = 0x40;
+/// `adm_src_id_off`: a `trust_admin` of `ten_a` whose identity the trust
+/// source lever test disables.
+const SRC_ID_OFF: u8 = 0x41;
+/// `adm_src_bind_off`: a `trust_admin` of `ten_a` whose binding the trust
+/// source lever test disables.
+const SRC_BIND_OFF: u8 = 0x42;
+
+/// The discovery URL of every source of the trust source tests, and the
+/// destination of the egress allowlist entry [`seed_sources`] adds.
+const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
+
+/// The two sources of `ten_a` that [`seed_sources`] adds: the target of the
+/// full-replace disable and the target of the short disable.
+const SOURCE_FULL: &str = "tsrc_a_full";
+const SOURCE_SHORT: &str = "tsrc_a_short";
+
+/// The name of the seeded source `id`.
+fn source_name(id: &str) -> String {
+    id.replace("tsrc_", "source-")
+}
+
+/// The fifteen mutable members of an `oidc_discovery` source named `name`
+/// with `status`, as the create and the full replace send them.
+fn source_members(name: &str, status: &str) -> Value {
+    json!({
+        "name": name,
+        "exact_issuer": "https://issuer.example",
+        "discovery_url": DISCOVERY,
+        "token_review_endpoint": null,
+        "ca_bundle_ref": null,
+        "ca_fingerprint": null,
+        "reviewer_credential_ref": null,
+        "review_timeout_ms": null,
+        "audiences": ["https://identity.example.com"],
+        "algorithms": ["ES256"],
+        "proof_bounds": {},
+        "assertion_profile": "on_demand_jwt",
+        "stale_revocation_acknowledged": null,
+        "replay_mode": "single_use",
+        "status": status,
+    })
+}
+
+/// The source object a write answers for the source `id` of `ten_a` named
+/// `name`, with `status` at `revision` ([`source_members`], with its ID,
+/// tenant, kind and the immutable members an `oidc_discovery` source leaves
+/// `null`).
+fn source_object(id: &str, name: &str, status: &str, revision: i64) -> Value {
+    let mut object = source_members(name, status);
+    object["id"] = json!(id);
+    object["tenant_id"] = json!("ten_a");
+    object["kind"] = json!("oidc_discovery");
+    object["jwks_keyset_id"] = Value::Null;
+    object["cluster_id"] = Value::Null;
+    object["revision"] = json!(revision);
+    object
+}
+
+/// The egress allowlist entry of [`DISCOVERY`] (the database's backstop
+/// refuses a source without one), then [`SOURCE_FULL`] and
+/// [`SOURCE_SHORT`], enabled `oidc_discovery` sources of `ten_a` at revision
+/// 1 with the members of [`source_members`], written with
+/// `registry::test_support`'s unaudited writers (the other tests' fixture
+/// stays as it was).
+async fn seed_sources(pool: &PgPool) {
+    registry::test_support::create_egress_allowlist_entry(
+        pool,
+        &NewEgressAllowlistEntry {
+            id: "egr_a22".into(),
+            purpose: EgressPurpose::OidcDiscovery,
+            exact_destination: DISCOVERY.into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    for id in [SOURCE_FULL, SOURCE_SHORT] {
+        let source = registry::test_support::create_trust_source(
+            pool,
+            &NewTrustSource {
+                id: id.into(),
+                tenant_id: "ten_a".into(),
+                name: source_name(id),
+                kind: TrustSourceKind::OidcDiscovery,
+                exact_issuer: "https://issuer.example".into(),
+                discovery_url: Some(DISCOVERY.into()),
+                jwks_keyset_id: None,
+                cluster_id: None,
+                token_review_endpoint: None,
+                ca_bundle_ref: None,
+                ca_fingerprint: None,
+                reviewer_credential_ref: None,
+                review_timeout_ms: None,
+                audiences: vec!["https://identity.example.com".into()],
+                algorithms: Some(vec!["ES256".into()]),
+                proof_bounds: JsonObject::new(),
+                assertion_profile: AssertionProfile::OnDemandJwt,
+                stale_revocation_acknowledged: None,
+                replay_mode: ReplayMode::SingleUse,
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.revision, 1, "{id}");
+    }
+}
+
+/// The create of a source named `name` on `tenant`'s path: enabled,
+/// acknowledged (every create is widening).
+fn source_create(tenant: &str, name: &str) -> Call {
+    let mut body = source_members(name, "enabled");
+    body["kind"] = json!("oidc_discovery");
+    body["jwks_keyset_id"] = Value::Null;
+    body["acknowledge_widening"] = json!(true);
+    Call::new(
+        Method::POST,
+        TRUST_SOURCES,
+        &TRUST_SOURCES.replace("{tenant}", tenant),
+        body,
+    )
+}
+
+/// The three trust source writes on `ten_a`'s path, each well-formed: the
+/// create of `a22-new-source`, the full-replace disable at revision 1 (the
+/// fourteen other members as stored, so disable-only) and the short
+/// disable (public-api API-157's exception) at revision 1. With `existing`,
+/// the updates name [`SOURCE_FULL`] and [`SOURCE_SHORT`], and `ten_a`'s
+/// `trust_admin` applies each (201, 200, 200; the bootstrapped policy has
+/// `widening_second_approver` off, and a disable-only update is never
+/// gated); without, they name `tsrc_missing` (its 404).
+fn source_writes(existing: bool) -> [Call; 3] {
+    let (full, short) = if existing {
+        (SOURCE_FULL, SOURCE_SHORT)
+    } else {
+        ("tsrc_missing", "tsrc_missing")
+    };
+    let uri = |source: &str| {
+        TRUST_SOURCE
+            .replace("{tenant}", "ten_a")
+            .replace("{source}", source)
+    };
+    let mut replace = source_members(&source_name(full), "disabled");
+    replace["expected_revision"] = json!(1);
+    [
+        source_create("ten_a", "a22-new-source"),
+        Call::new(Method::PATCH, TRUST_SOURCE, &uri(full), replace),
+        Call::new(
+            Method::PATCH,
+            TRUST_SOURCE,
+            &uri(short),
+            json!({"status": "disabled", "expected_revision": 1}),
+        ),
+    ]
+}
+
+impl Fixture {
+    /// `answer` is `call` applied by `ten_a`'s `trust_admin`
+    /// ([`Fixture::assert_applied`]), and its object, but the ID, is
+    /// `expected`'s; the stored row has the object's status and revision.
+    /// The object's ID is returned.
+    async fn assert_source_applied(
+        &self,
+        answer: &Answer,
+        call: &Call,
+        expected: &Value,
+    ) -> String {
+        self.assert_applied(answer, call, "ten_a's trust_admin");
+        let what = format!("{} {}", call.method, call.uri);
+        let mut object = answer.json()["object"].clone();
+        let id = object["id"].as_str().unwrap().to_owned();
+        object["id"] = expected["id"].clone();
+        assert_eq!(&object, expected, "{what}");
+        let stored = registry::get_trust_source(&self.pool, "ten_a", &id)
+            .await
+            .unwrap();
+        assert_eq!(
+            (stored.status.as_str(), stored.revision),
+            (
+                expected["status"].as_str().unwrap(),
+                expected["revision"].as_i64().unwrap()
+            ),
+            "{what}"
+        );
+        id
+    }
+}
+
+/// The trust source create, full-replace update and short disable (S4-2;
+/// public-api API-157's exception) are the path's tenant's `trust_admin`'s
+/// alone, and no claim, token, session or header makes them anyone else's.
+/// On `ten_a`'s path ([`source_writes`], naming its seeded sources and a
+/// missing one), every other usable credential of the fixture (the instance
+/// `security_admin`, which holds no tenant binding, an instance `auditor`,
+/// `ten_a`'s `auditor` and `client_admin`, `ten_b`'s `trust_admin` and
+/// `auditor`) gets on each write, with every header set ([`header_sets`],
+/// each naming `ten_a`'s `trust_admin`'s exact key), byte for byte the 403
+/// `forbidden` of a create on a tenant that does not exist, for an existing
+/// and a missing source alike (decided before any source is read); no peer
+/// and a key no row names get, with every header set, the 401
+/// `unauthenticated` of an operation list without a peer. `ten_a`'s
+/// `trust_admin` gets the 404 `not_found` of the missing source on both
+/// updates, the same bytes with every header set. Nothing is written. The
+/// controls, the success answers of the same requests (stable: the
+/// bootstrapped policy has `widening_second_approver` off, the create's
+/// discovery URL has an enabled egress entry, and both disables leave the
+/// stored members as they are, so they are disable-only and never gated):
+/// the create is 201 with the new source (enabled, revision 1), and the
+/// full-replace and the short disable are 200 with the seeded source
+/// disabled at revision 2, every other member as stored.
+#[tokio::test]
+async fn a22_neg_a_trust_source_write_is_one_403_for_every_credential_but_the_tenants_trust_admin()
+{
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    seed_sources(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let trust_a = key(TRUST_A);
+    let sets = header_sets(&trust_a);
+    let mut calls = source_writes(true).to_vec();
+    calls.extend(source_writes(false).into_iter().skip(1));
+    let before = ledger(&fixture.pool).await;
+
+    // The 403 of a tenant that does not exist.
+    let unknown_tenant = source_create("ten_zzz", "a22-new-source");
+    let reference_403 = fixture.call(Some(&key(ADMIN)), &unknown_tenant, &[]).await;
+    assert_wire_error(
+        &reference_403,
+        &forbidden,
+        &format!("the instance security_admin POST {}", unknown_tenant.uri),
+    );
+    let lacking = [
+        ("the instance security_admin", ADMIN),
+        ("an instance auditor", AUD_I),
+        ("ten_a's auditor", TARGET),
+        ("ten_a's client_admin", CLIENT_A),
+        ("ten_b's trust_admin", TRUST_B),
+        ("ten_b's auditor", AUD_B),
+    ];
+    let mut probed = 0;
+    for (who, seed) in lacking {
+        for call in &calls {
+            for (label, headers) in &sets {
+                let what = format!("{} {} as {who}, {label}", call.method, call.uri);
+                let answer = fixture.call(Some(&key(seed)), call, headers).await;
+                assert_eq!(answer, reference_403, "{what}: not the one 403");
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, lacking.len() * calls.len() * sets.len());
+
+    // No peer, and a key no row names: the 401 of a read without a peer.
+    let list = "/admin/v1/tenants/ten_a/operations";
+    let reference_401 = fixture.get(None, list, &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        &format!("GET {list} without a peer"),
+    );
+    let unknown = key(UNKNOWN);
+    for (who, peer) in [
+        ("without a peer", None),
+        ("as a never-registered key", Some(unknown.as_str())),
+    ] {
+        for call in &calls {
+            for (label, headers) in &sets {
+                let answer = fixture.call(peer, call, headers).await;
+                assert_eq!(
+                    answer, reference_401,
+                    "{} {} {who}, {label}: not the one 401",
+                    call.method, call.uri
+                );
+            }
+        }
+    }
+
+    // The tenant's trust_admin, a missing source: the 404, whatever the
+    // headers.
+    for call in source_writes(false).iter().skip(1) {
+        let plain = fixture.call(Some(&trust_a), call, &[]).await;
+        let what = format!("{} {} as ten_a's trust_admin", call.method, call.uri);
+        assert_wire_error(&plain, &fixture.not_found, &what);
+        for (label, headers) in &sets {
+            let answer = fixture.call(Some(&trust_a), call, headers).await;
+            assert_eq!(
+                answer, plain,
+                "{what}, {label}: a header changed the answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a trust source write refused", &before, &after);
+
+    // The controls: the tenant's trust_admin's same writes apply.
+    let [create, full, short] = source_writes(true);
+    let answer = fixture.call(Some(&trust_a), &create, &[]).await;
+    let expected = source_object("", "a22-new-source", "enabled", 1);
+    let id = fixture
+        .assert_source_applied(&answer, &create, &expected)
+        .await;
+    assert_ne!(id, "", "the created source's ID");
+    for (call, source) in [(&full, SOURCE_FULL), (&short, SOURCE_SHORT)] {
+        let answer = fixture.call(Some(&trust_a), call, &[]).await;
+        let expected = source_object(source, &source_name(source), "disabled", 2);
+        fixture
+            .assert_source_applied(&answer, call, &expected)
+            .await;
+    }
+    fixture.drop().await;
+}
+
+/// Each lever flips a trust source create and short disable of a
+/// `trust_admin` of `ten_a`. The controls first: before its lever, each of
+/// three such operators creates a source of its own (201) and gets on the
+/// short disable of a missing source byte for byte the 404 `not_found` of
+/// `ten_a`'s `trust_admin`, so its credential passes the authentication
+/// and the authorization. Then, on the create, the short disable of
+/// [`SOURCE_SHORT`] and that of the missing source, a revoked credential
+/// and a disabled identity get byte for byte the answer of a
+/// never-registered key, the 401 `unauthenticated` (so the missing source
+/// is no 404 to them), and a disabled binding, whose credential is still
+/// usable, the answer of a usable key without the role (`ten_a`'s
+/// `client_admin`), the 403 `forbidden`, as for the operator writes.
+/// Nothing is written. The control after the levers: `ten_a`'s
+/// `trust_admin`'s same create (201) and short disable (200) apply.
+#[tokio::test]
+async fn a22_neg_each_lever_flips_a_trust_source_write_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role()
+ {
+    let fixture = fixture().await;
+    seed_sources(&fixture.pool).await;
+    let levered = [
+        ("src_revoked", SRC_REVOKED),
+        ("src_id_off", SRC_ID_OFF),
+        ("src_bind_off", SRC_BIND_OFF),
+    ];
+    for (name, seed) in levered {
+        operator(
+            &fixture.pool,
+            name,
+            seed,
+            AdminRole::TrustAdmin,
+            Some("ten_a"),
+            Some(Status::Enabled),
+        )
+        .await;
+    }
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let [create, _, short] = source_writes(true);
+    let [_, _, short_missing] = source_writes(false);
+
+    // The controls: before its lever, each writes as ten_a's trust_admin.
+    let reference_404 = fixture.call(Some(&key(TRUST_A)), &short_missing, &[]).await;
+    assert_wire_error(&reference_404, &fixture.not_found, &short_missing.uri);
+    for (name, seed) in levered {
+        let own = source_create("ten_a", &format!("a22-{name}"));
+        let answer = fixture.call(Some(&key(seed)), &own, &[]).await;
+        fixture.assert_applied(&answer, &own, &format!("adm_{name} before its lever"));
+        let answer = fixture.call(Some(&key(seed)), &short_missing, &[]).await;
+        assert_eq!(
+            answer, reference_404,
+            "PATCH {} as adm_{name} before its lever: not the trust_admin's answer",
+            short_missing.uri
+        );
+    }
+
+    // The levers.
+    let revoked =
+        registry::test_support::revoke_admin_credential(&fixture.pool, "crd_src_revoked", at(2))
+            .await
+            .unwrap();
+    assert_eq!(
+        (revoked.status, revoked.revoked_at),
+        (Status::Disabled, Some(at(2)))
+    );
+    let disabled = registry::test_support::disable_admin_identity(&fixture.pool, "adm_src_id_off")
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let binding = registry::test_support::update_admin_role_binding(
+        &fixture.pool,
+        "rb_src_bind_off",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+
+    let before = ledger(&fixture.pool).await;
+    for call in [&create, &short, &short_missing] {
+        let request = format!("{} {}", call.method, call.uri);
+        let unknown = fixture.call(Some(&key(UNKNOWN)), call, &[]).await;
+        assert_wire_error(
+            &unknown,
+            &unauthenticated,
+            &format!("{request} as a never-registered key"),
+        );
+        let role_less = fixture.call(Some(&key(CLIENT_A)), call, &[]).await;
+        assert_wire_error(
+            &role_less,
+            &forbidden,
+            &format!("{request} as ten_a's client_admin"),
+        );
+        for (lever, seed, reference) in [
+            ("a revoked credential", SRC_REVOKED, &unknown),
+            ("a disabled identity", SRC_ID_OFF, &unknown),
+            ("a disabled binding", SRC_BIND_OFF, &role_less),
+        ] {
+            let answer = fixture.call(Some(&key(seed)), call, &[]).await;
+            assert_eq!(
+                &answer, reference,
+                "{request} as {lever}: not the same answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a trust source write after a lever", &before, &after);
+
+    // The control after the levers: the same writes apply.
+    let trust_a = key(TRUST_A);
+    let answer = fixture.call(Some(&trust_a), &create, &[]).await;
+    let expected = source_object("", "a22-new-source", "enabled", 1);
+    fixture
+        .assert_source_applied(&answer, &create, &expected)
+        .await;
+    let answer = fixture.call(Some(&trust_a), &short, &[]).await;
+    let expected = source_object(SOURCE_SHORT, &source_name(SOURCE_SHORT), "disabled", 2);
+    fixture
+        .assert_source_applied(&answer, &short, &expected)
+        .await;
     fixture.drop().await;
 }
