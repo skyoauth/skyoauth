@@ -56,7 +56,9 @@ pub(super) enum WireStatus {
 /// strings `"enabled"` and `"disabled"` and nothing else. No derived
 /// `Deserialize`: serde's enum forms (`{"enabled":null}` and the like) are
 /// not a string, and a malformed body (400).
-fn status<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireStatus, D::Error> {
+/// The operator role binding's enable and disable (`operators`) read their
+/// `status` with it too.
+pub(super) fn status<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireStatus, D::Error> {
     let text = String::deserialize(deserializer)?;
     match Status::from_str(&text) {
         Ok(Status::Enabled) => Ok(WireStatus::Enabled),

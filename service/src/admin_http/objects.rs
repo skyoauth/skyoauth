@@ -1,15 +1,19 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
-//! slices reuse them): a keyset version, a trust source and the instance
-//! security policy, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write will. The registry models derive no `Serialize`, so each
+//! slices reuse them): a keyset version, a trust source, the instance
+//! security policy and, since S5d, an operator identity, its credential and
+//! a role binding, as an approval returns them ([`AppliedObject`]) and as a
+//! direct write does. The registry models derive no `Serialize`, so each
 //! body is built here, member by member, from the row the library returned
 //! (see the module docs of [`crate::admin_http`], "Objects").
 //!
 //! No body holds a secret or a private key member: a source names its CA
 //! bundle and reviewer credential by reference only (as its row does), a
-//! keyset version is given by its fingerprint and not its key set, and the
+//! keyset version is given by its fingerprint and not its key set, the
 //! policy leaves out the audit sink's configuration digest and validation
-//! time, which are deployment configuration, not the write's.
+//! time, which are deployment configuration, not the write's, and an
+//! operator credential is given by its public identity (`spki-sha256:`, the
+//! digest of the public key) and its trust anchor reference, never by the
+//! key's bytes.
 
 use std::time::SystemTime;
 
@@ -17,6 +21,7 @@ use serde::Serialize;
 
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
+    AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion, TrustSource,
 };
 
@@ -157,6 +162,143 @@ impl From<InstanceSecurityPolicy> for PolicyObject {
     }
 }
 
+/// An operator identity: its ID, its status and its creation time. It has
+/// no revision (OQ-IR-16): its one change, a disable, compares its status.
+#[derive(Debug, Serialize)]
+pub(super) struct OperatorObject {
+    id: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch.
+    created_at: i64,
+}
+
+impl TryFrom<AdminIdentity> for OperatorObject {
+    type Error = RegistryError;
+
+    fn try_from(identity: AdminIdentity) -> Result<Self, RegistryError> {
+        let created_at = microseconds(
+            identity.created_at,
+            "admin_identity",
+            "created_at",
+            &identity.id,
+        )?;
+        Ok(Self {
+            id: identity.id,
+            status: identity.status.as_str(),
+            created_at,
+        })
+    }
+}
+
+/// An operator credential: its IDs, the public identity the server derived
+/// from the key (`spki-sha256:<hex>`, never the key's bytes), the trust
+/// anchor reference, its status (`disabled` once revoked) and its
+/// revocation time. It has no revision (OQ-IR-16).
+#[derive(Debug, Serialize)]
+pub(super) struct CredentialObject {
+    id: String,
+    admin_id: String,
+    public_identity: String,
+    /// A reference, resolved nowhere (its format only).
+    trust_anchor_ref: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch, `null` while unrevoked.
+    revoked_at: Option<i64>,
+}
+
+impl TryFrom<AdminCredential> for CredentialObject {
+    type Error = RegistryError;
+
+    fn try_from(credential: AdminCredential) -> Result<Self, RegistryError> {
+        let revoked_at = credential
+            .revoked_at
+            .map(|at| microseconds(at, "admin_credential", "revoked_at", &credential.id))
+            .transpose()?;
+        Ok(Self {
+            id: credential.id,
+            admin_id: credential.admin_id,
+            public_identity: credential.public_identity,
+            trust_anchor_ref: credential.trust_anchor_ref,
+            status: credential.status.as_str(),
+            revoked_at,
+        })
+    }
+}
+
+/// A credential as a list returns it: its IDs, status and revocation time,
+/// without the public identity and the trust anchor reference (the lead,
+/// 2026-12-04: list reads expose IDs, status, roles and scope only).
+#[derive(Debug, Serialize)]
+pub(super) struct CredentialSummaryObject {
+    id: String,
+    admin_id: String,
+    status: &'static str,
+    /// Whole microseconds since the Unix epoch, `null` while unrevoked.
+    revoked_at: Option<i64>,
+}
+
+impl TryFrom<AdminCredentialSummary> for CredentialSummaryObject {
+    type Error = RegistryError;
+
+    fn try_from(credential: AdminCredentialSummary) -> Result<Self, RegistryError> {
+        let revoked_at = credential
+            .revoked_at
+            .map(|at| microseconds(at, "admin_credential", "revoked_at", &credential.id))
+            .transpose()?;
+        Ok(Self {
+            id: credential.id,
+            admin_id: credential.admin_id,
+            status: credential.status.as_str(),
+            revoked_at,
+        })
+    }
+}
+
+/// An enrollment: the new operator and its first credential, the two rows
+/// one write creates.
+#[derive(Debug, Serialize)]
+pub(super) struct EnrolledObject {
+    operator: OperatorObject,
+    credential: CredentialObject,
+}
+
+impl EnrolledObject {
+    pub(super) fn new(
+        identity: AdminIdentity,
+        credential: AdminCredential,
+    ) -> Result<Self, RegistryError> {
+        Ok(Self {
+            operator: identity.try_into()?,
+            credential: credential.try_into()?,
+        })
+    }
+}
+
+/// An operator role binding: its operator, role, scope (`tenant_id`, `null`
+/// for the instance), status and revision.
+#[derive(Debug, Serialize)]
+pub(super) struct RoleBindingObject {
+    id: String,
+    admin_id: String,
+    role: &'static str,
+    tenant_id: Option<String>,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<AdminRoleBinding> for RoleBindingObject {
+    fn from(binding: AdminRoleBinding) -> Self {
+        Self {
+            id: binding.id,
+            admin_id: binding.admin_id,
+            role: binding.role.as_str(),
+            tenant_id: binding.tenant_id,
+            status: binding.status.as_str(),
+            revision: binding.revision,
+        }
+    }
+}
+
 /// The object an approval applied, serialized as the object itself.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -164,6 +306,12 @@ pub(super) enum AppliedObject {
     KeysetVersion(KeysetVersionObject),
     Source(Box<SourceObject>),
     InstanceSecurityPolicy(PolicyObject),
+    /// An `operator_enroll`'s identity and credential.
+    OperatorEnrolled(EnrolledObject),
+    /// An `operator_credential_add`'s credential.
+    OperatorCredential(CredentialObject),
+    /// An `operator_role_binding_create`'s or `_enable`'s binding.
+    OperatorRoleBinding(RoleBindingObject),
 }
 
 impl TryFrom<Applied> for AppliedObject {
@@ -174,16 +322,14 @@ impl TryFrom<Applied> for AppliedObject {
             Applied::KeysetVersion(version) => Self::KeysetVersion(version.try_into()?),
             Applied::Source(source) => Self::Source(Box::new(source.into())),
             Applied::InstanceSecurityPolicy(policy) => Self::InstanceSecurityPolicy(policy.into()),
-            // The operator objects have no wire form before their routes
-            // (S5d): an approve route that applied one fails closed, and
-            // its transaction rolls back, so the operation stays pending.
-            Applied::OperatorEnrolled { .. }
-            | Applied::OperatorCredential(_)
-            | Applied::OperatorRoleBinding(_) => {
-                return Err(RegistryError::Other(sqlx::Error::Encode(
-                    "an operator object has no wire form yet".into(),
-                )));
+            Applied::OperatorEnrolled {
+                identity,
+                credential,
+            } => Self::OperatorEnrolled(EnrolledObject::new(identity, credential)?),
+            Applied::OperatorCredential(credential) => {
+                Self::OperatorCredential(credential.try_into()?)
             }
+            Applied::OperatorRoleBinding(binding) => Self::OperatorRoleBinding(binding.into()),
         })
     }
 }
@@ -357,45 +503,114 @@ mod tests {
         );
     }
 
-    /// An operator object has no wire form before its routes (S5d): the
-    /// conversion fails, which rolls the approve route's write back.
-    #[test]
-    fn an_operator_object_has_no_wire_form_yet() {
-        use crate::persistence::registry::{
-            AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding,
-        };
-        let credential = AdminCredential {
+    fn credential() -> AdminCredential {
+        AdminCredential {
             id: "crd_1".into(),
             admin_id: "adm_1".into(),
             public_identity: "spki-sha256:00".into(),
             trust_anchor_ref: "deployment/operator-ca".into(),
             status: Status::Enabled,
             revoked_at: None,
+        }
+    }
+
+    /// The operator objects (S5d): exactly their members, times in
+    /// microseconds, the credential by its public identity.
+    #[test]
+    fn the_operator_bodies() {
+        use crate::persistence::registry::{AdminIdentity, AdminRole, AdminRoleBinding};
+        let enrolled = Applied::OperatorEnrolled {
+            identity: AdminIdentity {
+                id: "adm_1".into(),
+                status: Status::Enabled,
+                created_at: UNIX_EPOCH + Duration::from_micros(1_790_000_000_123_456),
+            },
+            credential: credential(),
         };
+        assert_eq!(
+            body(&AppliedObject::try_from(enrolled).unwrap()),
+            json!({
+                "operator": {
+                    "id": "adm_1", "status": "enabled",
+                    "created_at": 1_790_000_000_123_456_i64,
+                },
+                "credential": {
+                    "id": "crd_1", "admin_id": "adm_1", "public_identity": "spki-sha256:00",
+                    "trust_anchor_ref": "deployment/operator-ca", "status": "enabled",
+                    "revoked_at": null,
+                },
+            })
+        );
+        let revoked = AdminCredential {
+            status: Status::Disabled,
+            revoked_at: Some(UNIX_EPOCH + Duration::from_micros(7)),
+            ..credential()
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::OperatorCredential(revoked)).unwrap()),
+            json!({
+                "id": "crd_1", "admin_id": "adm_1", "public_identity": "spki-sha256:00",
+                "trust_anchor_ref": "deployment/operator-ca", "status": "disabled",
+                "revoked_at": 7,
+            })
+        );
         let binding = AdminRoleBinding {
             id: "arb_1".into(),
             admin_id: "adm_1".into(),
-            role: AdminRole::SecurityAdmin,
-            tenant_id: None,
-            status: Status::Enabled,
-            revision: 1,
+            role: AdminRole::TrustAdmin,
+            tenant_id: Some("ten_a".into()),
+            status: Status::Disabled,
+            revision: 4,
         };
-        for applied in [
-            Applied::OperatorEnrolled {
-                identity: AdminIdentity {
-                    id: "adm_1".into(),
-                    status: Status::Enabled,
-                    created_at: UNIX_EPOCH,
-                },
-                credential: credential.clone(),
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::OperatorRoleBinding(binding)).unwrap()),
+            json!({
+                "id": "arb_1", "admin_id": "adm_1", "role": "trust_admin",
+                "tenant_id": "ten_a", "status": "disabled", "revision": 4,
+            })
+        );
+        let summary = AdminCredentialSummary {
+            id: "crd_1".into(),
+            admin_id: "adm_1".into(),
+            status: Status::Enabled,
+            revoked_at: None,
+        };
+        assert_eq!(
+            body(&CredentialSummaryObject::try_from(summary).unwrap()),
+            json!({"id": "crd_1", "admin_id": "adm_1", "status": "enabled", "revoked_at": null})
+        );
+    }
+
+    /// An operator object's time an `i64` cannot hold is an unreadable
+    /// timestamp (500), as a keyset version's.
+    #[test]
+    fn an_unrepresentable_operator_time_is_an_unreadable_timestamp() {
+        use crate::persistence::registry::AdminIdentity;
+        let far = UNIX_EPOCH + Duration::from_secs(u64::MAX / 1_000_000);
+        let enrolled = Applied::OperatorEnrolled {
+            identity: AdminIdentity {
+                id: "adm_1".into(),
+                status: Status::Enabled,
+                created_at: far,
             },
-            Applied::OperatorCredential(credential),
-            Applied::OperatorRoleBinding(binding),
+            credential: credential(),
+        };
+        let revoked = AdminCredential {
+            revoked_at: Some(far),
+            ..credential()
+        };
+        for (applied, expected) in [
+            (enrolled, ("admin_identity", "created_at")),
+            (
+                Applied::OperatorCredential(revoked),
+                ("admin_credential", "revoked_at"),
+            ),
         ] {
-            assert!(matches!(
-                AppliedObject::try_from(applied),
-                Err(RegistryError::Other(_))
-            ));
+            let err = AppliedObject::try_from(applied).unwrap_err();
+            let RegistryError::UnreadableTimestamp { table, column, .. } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!((*table, *column), expected);
         }
     }
 }
