@@ -5,7 +5,8 @@
 //! answers computed independently (with Python's `hashlib` and `json`), and
 //! that every absent value hashes apart from a present one. The database
 //! tests append events in chains, concurrently and in rolled-back
-//! transactions, reject bad input before any statement, check the lock
+//! transactions, reject bad input before any statement, map an over-long
+//! object ID to its named bound, check the lock
 //! order (a tenant-scope event's tenant row before the head, no tenant lock
 //! for an instance-scope event) and that the deferred head check stays
 //! deferred, and edit stored rows in rolled-back transactions with the
@@ -572,6 +573,84 @@ async fn a_rolled_back_or_refused_append_leaves_the_chain_unchanged() {
     assert_eq!(
         verify(&pool).await,
         ChainVerdict::Intact { last_sequence: 2 }
+    );
+    db.drop([pool]).await;
+}
+
+/// `len` lowercase hex digits from a xorshift generator seeded with `seed`:
+/// text that does not compress, so a long value cannot shrink below the
+/// btree limit.
+fn incompressible(seed: u64, len: usize) -> String {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b"0123456789abcdef"[(state >> 60) as usize])
+        })
+        .collect()
+}
+
+/// An `object_id` over the 255-byte bound fails the insert with
+/// `Invariant` of kind `Check` naming
+/// `audit_event_object_id_octet_length_check` (`0002`, amended in place on
+/// 2026-12-10), not a raw database error, in an instance-scope event (a row
+/// of the instance event index) and in a tenant-scope one, also at 3008
+/// bytes, over the btree limit, where the index alone would fail with
+/// `54000`. Nothing is written. An action that long never reaches the
+/// database: it is not in the action table. An instance-scope event with a
+/// 255-byte object ID is written and verifies.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_over_long_object_id_maps_to_its_named_bound() {
+    let (db, pool) = migrated().await;
+    for tenant_id in [None, Some("ten_a")] {
+        for len in [256, 3008] {
+            let mut event = new_event("aud_1", tenant_id, T0);
+            event.object_id = incompressible(len as u64, len);
+            let mut transaction = pool.begin().await.unwrap();
+            let err = append_audit_event(&mut transaction, &event)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RegistryError::Invariant {
+                        kind: InvariantKind::Check,
+                        constraint: Some("audit_event_object_id_octet_length_check")
+                    }
+                ),
+                "{tenant_id:?} {len}: {err:?}"
+            );
+            transaction.rollback().await.unwrap();
+        }
+    }
+    let mut event = new_event("aud_1", None, T0);
+    event.action = format!("tenant.{}", "x".repeat(249));
+    assert_eq!(event.action.len(), 256);
+    let mut transaction = pool.begin().await.unwrap();
+    let err = append_audit_event(&mut transaction, &event)
+        .await
+        .unwrap_err();
+    let RegistryError::Other(sqlx::Error::Encode(message)) = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(
+        message.to_string(),
+        "audit action is not in the action table"
+    );
+    transaction.rollback().await.unwrap();
+    assert_eq!(head(&pool).await, (0, None));
+
+    let mut event = new_event("aud_1", None, T0);
+    event.object_id = incompressible(255, 255);
+    let stored = append(&pool, &event).await;
+    assert_eq!((stored.sequence, stored.tenant_id), (1, None));
+    assert_eq!(stored.object_id, event.object_id);
+    assert_eq!(
+        verify(&pool).await,
+        ChainVerdict::Intact { last_sequence: 1 }
     );
     db.drop([pool]).await;
 }

@@ -89,9 +89,12 @@
 //! key gave: [`RegistryError::Invariant`] naming
 //! `audit_event_tenant_id_fkey` (inferred: the same value; the transaction
 //! is not aborted). A NUL character fails the first statement that binds it
-//! (`22021`, [`RegistryError::Other`]), a revision below 1 fails the insert
-//! (`23514`, [`RegistryError::Invariant`]), and a `sequence` above
-//! `2^53 - 1` is an encode error after the head lock.
+//! (`22021`, [`RegistryError::Other`]), a revision below 1 or an
+//! `object_id` over 255 bytes fails the insert (`23514`,
+//! [`RegistryError::Invariant`]; for the `object_id`, of kind `Check`
+//! naming `audit_event_object_id_octet_length_check`; an action that long
+//! is never in the action table, so it fails before any statement), and a
+//! `sequence` above `2^53 - 1` is an encode error after the head lock.
 //!
 //! The ID, the timestamp and every other field come from the caller
 //! (registry module docs: T10.2 generates IDs); no clock is read here.
