@@ -45,8 +45,8 @@ use std::{
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
+    body::{Body, Bytes, to_bytes},
+    http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use common::TestDb;
 use serde_json::{Value, json};
@@ -213,12 +213,23 @@ async fn seeded() -> (TestDb, PgPool) {
     (db, pool)
 }
 
-/// A response: its status, `Retry-After` and JSON body.
+/// A response: its status, `Retry-After` and JSON body, with its headers
+/// and body bytes as received.
 #[derive(Debug)]
 struct Answer {
     status: StatusCode,
     retry_after: Option<String>,
     body: Value,
+    headers: HeaderMap,
+    bytes: Bytes,
+}
+
+impl Answer {
+    /// The response as received: its status, every header and the body's
+    /// bytes, so two answers compare equal only when no byte differs.
+    fn raw(&self) -> (StatusCode, HeaderMap, Bytes) {
+        (self.status, self.headers.clone(), self.bytes.clone())
+    }
 }
 
 /// `body` sent by `key` (no peer when `None`) to `method uri`.
@@ -243,11 +254,14 @@ async fn send(router: &Router, key: Option<&str>, method: Method, uri: &str, bod
         .map(|value| value.to_str().unwrap().to_owned());
     // Only a 503 may ask for a retry.
     assert!(status == StatusCode::SERVICE_UNAVAILABLE || retry_after.is_none());
+    let headers = response.headers().clone();
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     Answer {
         status,
         retry_after,
         body: serde_json::from_slice(&bytes).unwrap(),
+        headers,
+        bytes,
     }
 }
 
@@ -622,9 +636,9 @@ async fn a_create_under_the_gate_is_pending_until_approved() {
     );
     let object = approved.body["object"].clone();
     let answer = Answer {
-        status: approved.status,
         retry_after: None,
         body: json!({"result": "applied", "object": object}),
+        ..approved
     };
     assert_source(&answer, StatusCode::OK, ("ten_a", &oidc("issuer"), 1));
     assert_eq!(object["id"], source_id.as_str());
@@ -1029,9 +1043,9 @@ async fn the_update_classes_on_the_route() {
     );
     let approved = post(&router, KEY_SEC, &approve_uri(&operation), &approve).await;
     let answer = Answer {
-        status: approved.status,
         retry_after: None,
         body: json!({"result": approved.body["result"], "object": approved.body["object"]}),
+        ..approved
     };
     let enabled = assert_source(&answer, StatusCode::OK, ("ten_a", &enable, 4));
     assert_eq!(enabled["id"], id.as_str());
@@ -1997,7 +2011,8 @@ async fn every_refused_short_disable_writes_nothing() {
 /// members differ from the stored ones, the update is widening and,
 /// without the acknowledgement the short body cannot carry, 422, writing
 /// nothing, under the gate and with it off, as the full-replace disable
-/// that echoes the row.
+/// that echoes the row. In a disabled tenant neither disables it (the
+/// known gap of the tasks' S4 write router note (m)).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_beyond_f64_precision_is_widening() {
@@ -2026,6 +2041,61 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_is_widening() {
         );
         assert_eq!(snapshot(&pool).await, before);
         assert_eq!(stored_row(&pool, &id).await, row);
+    }
+
+    // The known gap of the tasks' S4 write router note (m), pinned until
+    // its follow-up (a status-only short disable that never reads
+    // `proof_bounds` through `f64`) changes it: in a disabled tenant this
+    // source cannot be disabled. The short disable is still 422, and the
+    // acknowledged full replace that echoes the row (its bounds rounded on
+    // the way in, as any JSON echo is) is widening, so 409
+    // `tenant_disabled`. The stored `jsonb` is kept byte for byte (read
+    // as text: a JSON value would round it).
+    let bounds = async || -> String {
+        sqlx::query_scalar("SELECT proof_bounds::text FROM trust_source WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let stored_bounds = bounds().await;
+    assert_eq!(
+        stored_bounds,
+        "{\"skew\": 0.10000000000000000001, \"max_ttl_s\": 18446744073709551617}"
+    );
+    set_tenant(&pool, "ten_a", "disabled").await;
+    let full_replace = with(
+        with(
+            with(echo(&object), "expected_revision", json!(2)),
+            "proof_bounds",
+            serde_json::from_str(
+                "{\"max_ttl_s\": 18446744073709551617, \"skew\": 0.10000000000000000001}",
+            )
+            .unwrap(),
+        ),
+        "status",
+        json!("disabled"),
+    );
+    let full_replace = with(full_replace, "acknowledge_widening", json!(true));
+    for (widening, single) in [(true, false), (false, false)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &short_disable(2)).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &full_replace).await,
+            StatusCode::CONFLICT,
+            "tenant_disabled",
+        );
+        assert_eq!(snapshot(&pool).await, before);
+        assert_eq!(bounds().await, stored_bounds);
+        assert_eq!(
+            stored(&pool, &id).await,
+            ("ten_a".into(), "issuer".into(), "enabled".into(), 2)
+        );
     }
     db.drop([pool]).await;
 }
@@ -2172,8 +2242,9 @@ async fn outcome(pool: &PgPool, id: &str) -> String {
 /// (applied at once with it off, single-actor, or pending), a disabled
 /// create, a rename, a re-enable and an echo of an enabled source alike,
 /// checked after the authorization (another tenant's `trust_admin`, an
-/// auditor and a `security_admin` are still 403, an unknown tenant too, so
-/// the status is no oracle), after the flag (422 first) and, for an update,
+/// auditor, a `security_admin` and a `client_admin` are still 403, an
+/// unknown tenant too, each answer the same bytes, headers and status as in
+/// the enabled tenant, so the status is no oracle), after the flag (422 first) and, for an update,
 /// after the source's own 404 and 409 `stale_revision` (only the stored row
 /// gives the class). Nothing is written and no operation is created. A
 /// disable-only update still applies (200, outcome `success`): a full
@@ -2202,6 +2273,23 @@ async fn a_disabled_tenant_takes_no_source_create_or_widening_update() {
     let disable_and_rename = with(rename.clone(), "status", json!("disabled"));
     let enable = acknowledged(with(echo(&off), "status", json!("enabled")));
     let unchanged = acknowledged(echo(&live));
+    // The caller's refusals, as received (status, headers, body bytes):
+    // another tenant's `trust_admin`, the auditor, a `security_admin`, a
+    // `client_admin`, and a tenant that does not exist.
+    let refusals = async |router: &Router| {
+        let mut answers = Vec::new();
+        for key in [KEY_TRUST_B, KEY_AUD, KEY_SEC, KEY_CLIENT] {
+            answers.push(post(router, key, SOURCES_A, &oidc("new")).await);
+            answers.push(patch(router, key, &live_uri, &rename).await);
+        }
+        let unknown = "/admin/v1/tenants/ten_x/trust-sources";
+        answers.push(post(router, KEY_TRUST, unknown, &oidc("new")).await);
+        for answer in &answers {
+            assert_error(answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+        answers.iter().map(Answer::raw).collect::<Vec<_>>()
+    };
+    let enabled_refusals = refusals(&router).await;
     set_tenant(&pool, "ten_a", "disabled").await;
 
     let before = snapshot(&pool).await;
@@ -2228,21 +2316,9 @@ async fn a_disabled_tenant_takes_no_source_create_or_widening_update() {
                 assert_error(&answer, StatusCode::CONFLICT, "tenant_disabled");
             }
         }
-        // The caller's refusals first: no oracle of the tenant's status.
-        for key in [KEY_TRUST_B, KEY_AUD, KEY_SEC, KEY_CLIENT] {
-            let answer = post(&router, key, SOURCES_A, &oidc("new")).await;
-            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
-            let answer = patch(&router, key, &live_uri, &rename).await;
-            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
-        }
-        let answer = post(
-            &router,
-            KEY_TRUST,
-            "/admin/v1/tenants/ten_x/trust-sources",
-            &oidc("new"),
-        )
-        .await;
-        assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        // The caller's refusals first, byte for byte those of the enabled
+        // tenant: no oracle of the tenant's status.
+        assert_eq!(refusals(&router).await, enabled_refusals);
         // The flag before the tenant.
         let answer = post(
             &router,
@@ -2345,8 +2421,8 @@ async fn a_disabled_tenant_takes_no_source_create_or_widening_update() {
 /// disabled are 409 `tenant_disabled` (lead ruling, 2026-12-11), after the
 /// approval's authorization: the requester, another tenant's
 /// `trust_admin`, the tenant's auditor, and a requester approving its own
-/// operation are 403 first, the same 403 as once the tenant is enabled
-/// again, so the status is no oracle. Nothing is applied and each
+/// operation are 403 first, the same status, headers and body bytes as
+/// while the tenant was enabled, so the status is no oracle. Nothing is applied and each
 /// operation stays pending. A cancel and a reject of such an operation
 /// still revoke it (200). Once the tenant is enabled again, the same
 /// approvals apply.
@@ -2412,24 +2488,22 @@ async fn an_approve_of_a_source_write_in_a_disabled_tenant_is_409_and_applies_no
         (&enable_op, &enable_echo),
         (&narrowing_op, &narrowing_echo),
     ];
-    // What the refused callers are told while the tenant is enabled.
+    // What the refused callers are told, as received (status, headers,
+    // body bytes): each a 403.
     let refusals = async |router: &Router| {
         let mut answers = Vec::new();
         for (id, echo) in ops {
             for key in [KEY_TRUST, KEY_TRUST_B, KEY_AUD, KEY_CLIENT] {
-                let answer = post(router, key, &approve_uri(id), echo).await;
-                answers.push((answer.status, answer.body));
+                answers.push(post(router, key, &approve_uri(id), echo).await);
             }
         }
-        let answer = post(router, KEY_BOTH, &approve_uri(&own_op), &own_echo).await;
-        answers.push((answer.status, answer.body));
-        answers
+        answers.push(post(router, KEY_BOTH, &approve_uri(&own_op), &own_echo).await);
+        for answer in &answers {
+            assert_error(answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+        answers.iter().map(Answer::raw).collect::<Vec<_>>()
     };
     let enabled_refusals = refusals(&router).await;
-    for (status, body) in &enabled_refusals {
-        assert_eq!(*status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body, &json!({"error": "forbidden"}));
-    }
     set_tenant(&pool, "ten_a", "disabled").await;
 
     let before = snapshot(&pool).await;
