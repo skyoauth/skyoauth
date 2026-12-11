@@ -4520,9 +4520,11 @@ async fn a48_pos_an_operator_operation_approved_a_microsecond_before_its_expiry_
 // outsider's view: every error answer compared with the wire error
 // catalogue, the whole ledger unchanged by every refusal, the operation
 // lists, and the short disable's 409 compared byte for byte with the
-// full replace's and with a stale approve's. No route reads a source, so a
-// source's state is observed only through the answers of the writes and
-// the operation reads.
+// full replace's and with a stale approve's. The trust source reads (the
+// `GET` of both paths) are served, but these tests do not use them: a
+// source's state is observed through the answers of the writes and the
+// operation reads (the reads are probed by the A49 and A22 wire tests and
+// `service/tests/admin_http_sources_read.rs`).
 
 /// `ten_a`'s trust sources, or its source `source`.
 fn sw_uri(source: Option<&str>) -> String {
