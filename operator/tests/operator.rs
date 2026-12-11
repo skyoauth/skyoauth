@@ -49,7 +49,7 @@
 //! Portable but for `local_exchange`, `local_path` and `cli::online::unix`:
 //! no network or database, no socket but theirs, and no clock (a time is always injected) but in
 //! `cli::without_now_the_system_clock_is_used_and_printed`, which checks
-//! the binary's default clock; it runs on Linux, macOS and Windows. These are not scenario
+//! the binary's default clock; it runs on Linux (macOS and Windows deferred). These are not scenario
 //! tests: no name here may match the scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, and the
 //! registry (`tests/conformance/scenarios.toml`) does not list them.
 

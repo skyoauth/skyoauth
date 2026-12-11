@@ -12,8 +12,9 @@ publish = false
 autotests = false
 
 # No dependency on skyoauth-service, not even as a dev-dependency: the
-# crate builds and tests on Linux, macOS and Windows with no server or
-# database (ADR-013 item 6, ADR-017 item 15). The formats it shares with the
+# crate builds and tests on Linux with no server or database (ADR-013
+# item 6, ADR-017 item 15; macOS and Windows deferred, docs/skyoauth-tasks.md
+# §8, "Platforms of the first release"). The formats it shares with the
 # service are reimplemented here and pinned by the fixtures under
 # `tests/conformance/fixtures/`, which both sides check.
 [dependencies]
@@ -46,8 +47,8 @@ name = "skyoauth-operator"
 path = "src/bin/skyoauth-operator/main.rs"
 test = false
 
-# Target `operator`: the tests of the `operator` job, whose legs are
-# ubuntu, macos and windows (conformance layout §1.1, environment
+# Target `operator`: the tests of the `operator` job, whose leg is ubuntu
+# (macos and windows deferred; conformance layout §1.1, environment
 # `native-3os`).
 [[test]]
 name = "operator"

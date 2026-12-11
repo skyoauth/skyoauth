@@ -31,8 +31,9 @@
 //! (see `docs/proposals/operator-cli-online.md`).
 //!
 //! The crate does not depend on `skyoauth-service`: it builds and tests on
-//! Linux, macOS and Windows without a server or a database (ADR-017 item
-//! 15). Each format is reimplemented here and pinned, on both sides, by the
+//! Linux without a server or a database (ADR-017 item 15; macOS and Windows
+//! are deferred for the first release). Each format is reimplemented here
+//! and pinned, on both sides, by the
 //! fixture files under `tests/conformance/fixtures/_recovery/`: this crate's
 //! `operator` test target checks every case, and the `pg` target of
 //! `skyoauth-scenarios` feeds the same cases to the service.
