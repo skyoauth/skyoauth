@@ -6,9 +6,10 @@ Nothing in it is approved: no code or dependency change starts until the
 lead approves this plan, and the dependency change itself is its own PR
 with a review and a check by the owner (ruling 3). Line numbers refer to
 `main` at `5b13da9`. Labels, as in
-[the crypto-agility spike](crypto-agility.md): **(pick)** a choice made here that no source fixes; **(inferred)** a
-reading of the sources that no text states; **(to verify)** a claim not
-checked in this repository; **(to measure)** a number nobody has measured.
+[the crypto-agility spike](crypto-agility.md): **(pick)** a choice made
+here that no source fixes; **(inferred)** a reading of the sources
+that no text states; **(to verify)** a claim not checked in this
+repository; **(to measure)** a number nobody has measured.
 Where a call is needed it is marked **Decision for the lead** (or for the
 owner) and collected in [Decisions needed](#decisions-needed).
 
@@ -39,10 +40,10 @@ access was used. A newer release may exist **(to verify)**.
   release ("skip macOS and Windows support altogether for the first
   release"). That deferral is written up in
   `docs/proposals/linux-only-first-release.md` (PR #316, not merged at the
-  time of writing; not linked here, since `main` does not have it). So the first
-  release needs the `aws-lc-rs` build prerequisites on Linux only; what
-  macOS and Windows will need when their support returns is recorded in
-  section 3(c).
+  time of writing; not linked here, since `main` does not have it). So
+  the first release needs the `aws-lc-rs` build prerequisites on Linux
+  only; what macOS and Windows will need when their support returns is
+  recorded in section 3(c).
 - **Ruling 3** (the owner, 2026-12-11, relayed by the lead): no code or
   Cargo change until the lead approves the plan; the dependency change is
   its own PR, with a review and a check by the owner.
@@ -229,7 +230,9 @@ there, then `cargo tree --offline`; the repository was not modified.
   its sources. The recovery note picked deterministic signing to keep the
   operator crate's "no I/O, clock or random source"
   (`operator/src/recovery/mod.rs`:70). That pick cannot hold with this
-  API as read; the recovery note's revision must say so.
+  API as read; the recovery note's revision must say so. Not decided:
+  see the open question in
+  [Decisions needed](#open-question-randomized-signing-of-the-recovery-pair).
 - Still to verify: the stability promise in the crate's own words
   (semver policy, CHANGELOG), the version PR 3 pins once resolved
   online, known-answer tests against the FIPS 204 vectors, and whether a
@@ -356,10 +359,11 @@ there, then `cargo tree --offline`; the repository was not modified.
   (direct), and `sha2`, `hmac`, `hkdf` and `md-5` through
   `sqlx-postgres` (checked with `cargo tree -i`; that they serve the
   PostgreSQL client's SCRAM and MD5 password methods is inferred).
-  **Decision for the lead (D2):** "one crypto provider" read as "one TLS and signature provider in the rulings' scope" (pick,
-  recommended), or as "move every primitive we call to `aws-lc-rs`",
-  which reopens the user's 2026-11-22 and 2026-11-24 rulings and cannot
-  remove `sqlx-postgres`'s hashes anyway.
+  **D2, decided by the lead (provisional):** "one crypto provider" means
+  one TLS and signature provider in the rulings' scope, the TLS stack
+  and the recovery pair, not "move every primitive we call to
+  `aws-lc-rs`", which would reopen the user's 2026-11-22 and 2026-11-24
+  rulings and could not remove `sqlx-postgres`'s hashes anyway.
 
 **(f) FIPS.**
 - Found: `aws-lc-rs` 1.19.0's `fips` feature is `dep:aws-lc-fips-sys`
@@ -448,10 +452,12 @@ the dependency's, as `ring`'s are today.
 ### PR 1: the TLS provider switch only
 
 - **Before it:** the lead approves this plan, the exact manifest lines
-  below, and D1, D3, D5 and D6; then the owner checks the dependency PR
-  (ruling 3). The tasks §13 "TLS dependency" bullet is a user ruling of
-  2026-11-27 (2.2); ruling 1 is read here as covering its change
-  **(inferred; the lead confirms, D1)**.
+  below, and D5 and D6; then the owner checks the dependency PR
+  (ruling 3), and it is shown to the user before merge (D1). The tasks
+  §13 "TLS dependency" bullet is a user ruling of 2026-11-27 (2.2); the
+  lead has decided provisionally (D1) that the owner's option A ruling
+  explicitly covers moving TLS from `ring` to `aws-lc-rs`, so PR 1
+  amends that bullet and the S9a edge text, citing the ruling.
 - **Scope:** the provider of every TLS surface, nothing else.
   - `service/Cargo.toml`:34: `tokio-rustls = { version = "0.26.6",
     default-features = false, features = ["aws-lc-rs", "tls12"] }` (pick:
@@ -466,8 +472,9 @@ the dependency's, as `ring`'s are today.
   - `Cargo.lock`: the six packages and edges of 3(e), nothing else.
   - If the S9a code has landed before PR 1, its `operator/Cargo.toml`
     line and pin test change here too (section 5); otherwise S9a lands
-    with the `aws-lc-rs` line. **Decision for the lead (D3):** order PR 1
-    before S9a (recommended: S9a then never ships `ring`).
+    with the `aws-lc-rs` line. **D3, decided by the lead
+    (provisional):** PR 1 before the S9a code, so S9a never ships
+    `ring`.
 - **Behaviour that changes** (read in `rustls` 0.23.46's
   `crypto/aws_lc_rs/`; each needs a test or a doc line in PR 1):
   - The audit sink's client key: `any_supported_type` and
@@ -516,12 +523,13 @@ the dependency's, as `ring`'s are today.
 No code calls `ring` directly (2.4): Ed25519 is `ed25519-dalek`, the
 P-256, P-384, P-521 and Ed25519 point checks are hand-written, SHA-256
 is `sha2`, and no RSA verification exists. `ring` leaves the graph with
-PR 1. **Proposed: no PR 2** (pick). Moving those primitives is a
-separate scope decision (D2) that would reopen the user's rulings of
-2026-11-22 and 2026-11-24. If the lead wants it anyway, it is its own
-PR after PR 3, one primitive at a time, each with today's tests kept
-green as the oracle (the small-order and non-canonical Ed25519 cases of
-`recovery.rs` and `identity.rs`, the point cases of `jwk/point.rs`).
+PR 1. **No PR 2** (D2, decided by the lead, provisional). Moving those
+primitives would be a separate scope decision that would reopen the
+user's rulings of 2026-11-22 and 2026-11-24. If the lead wants it
+anyway, it is its own PR after PR 3, one primitive at a time, each
+with today's tests kept green as the oracle (the small-order and
+non-canonical Ed25519 cases of `recovery.rs` and `identity.rs`, the
+point cases of `jwk/point.rs`).
 
 ### PR 3: the recovery pair, ML-DSA-87 + ECDSA P-384
 
@@ -536,10 +544,11 @@ green as the oracle (the small-order and non-canonical Ed25519 cases of
   ["aws-lc-sys"] }` in both manifests (pick: the default features add
   `ring-io` and `ring-sig-verify`, which bring `untrusted` 0.7.1;
   `alloc` may be needed, to verify). Files:
-  `service/src/persistence/registry/recovery.rs` and `bootstrap.rs`, `service/src/identity.rs` (the split of
-  `recovery_key`), `service/src/local_transport/`, the `0005`
-  amendment or a forward migration, `service/src/algorithm_policy.rs`
-  and `main.rs` (the exemption WARN), `operator/src/recovery/`,
+  `service/src/persistence/registry/recovery.rs` and `bootstrap.rs`,
+  `service/src/identity.rs` (the split of `recovery_key`),
+  `service/src/local_transport/`, the `0005` amendment or a forward
+  migration, `service/src/algorithm_policy.rs` and `main.rs` (the
+  exemption WARN), `operator/src/recovery/`,
   `operator/src/bin/skyoauth-operator/` (`seed_file.rs`, `artifact.rs`,
   `cmd_preview.rs`, `cmd_restore.rs`), the `_recovery` fixtures
   (`*.v2.json`).
@@ -625,9 +634,11 @@ green as the oracle (the small-order and non-canonical Ed25519 cases of
   "rustls"` package; the operator's lock entry lists `"rustls"`), with
   the new line.
 - **The user's approval** of 2026-12-04 was for the `ring` line and an
-  11-package closure. **Decision for the lead (D1):** ruling 1 covers the
-  provider change of an approved edge (inferred), or the new line and its
-  16-package closure (a C library, AWS-LC) go back to the user.
+  11-package closure. **D1, decided by the lead (provisional):** the
+  owner's option A ruling covers the provider change of the approved
+  edge; PR 1 amends the S9a edge text citing the ruling, and the
+  dependency PR, with the new line's 16-package closure (a C library,
+  AWS-LC), is shown to the user before merge.
 
 ## 6. Risks and open questions
 
@@ -657,7 +668,9 @@ green as the oracle (the small-order and non-canonical Ed25519 cases of
   deprecation notes (3(a)); still young. Pin exactly; review every bump.
 - **Randomized signing** of ML-DSA and ECDSA (3(a), 3(b)): the recovery
   note's deterministic pick and the operator's "no random source" no
-  longer hold; for the recovery note's revision.
+  longer hold with the API as read. **Open question, not decided**: the
+  lead is putting it to the owner; options and a recommendation in
+  [Decisions needed](#open-question-randomized-signing-of-the-recovery-pair).
 - **The policy vocabulary and the recovery key.** The policy keys
   include `p384` (`service/src/algorithm_policy.rs`:78-99); the recovery
   key is exempt (U1, :385-391), and its WARN says it "stays Ed25519".
@@ -791,37 +804,118 @@ D4 picks a CI step, is written out with PR 4.
 
 ## Decisions needed
 
-For the lead:
+### Decided by the lead (provisional)
 
-1. **D1.** Ruling 1 read as covering (a) the change of tasks §13 "TLS
-   dependency", a user ruling of 2026-11-27, and (b) the provider of the
-   user-approved S9a `rustls` edge (16 packages instead of 11); or either
-   goes back to the user.
-2. **D2.** The meaning of "one crypto provider": the TLS stack and the
-   recovery pair (pick, recommended; no PR 2), or every primitive (reopens
-   the user's 2026-11-22 and 2026-11-24 rulings; `sqlx-postgres`'s hashes
-   stay regardless).
-3. **D3.** PR 1 before the S9a code (recommended), or S9a first with its
-   line changed in PR 1.
-4. **D4.** PR 4's guard: a Rust test over `cargo metadata`, or a CI
-   step over `cargo tree`; and whether PR 4 folds into PR 1.
-5. **D5.** The audit sink and P-521 (keys and certificates) under
-   `aws-lc-rs`: accept and document, or refuse explicitly.
-6. **D6.** `AWS_LC_SYS_USE_SYSTEM=0` in CI and the release build, or
-   leave system detection on.
-7. **D7.** FIPS: out of scope (the owner has not asked), or a question
-   to the owner. Not decided here.
-8. **D8.** The 2026-11-22 "no elliptic-curve crate" ruling read as
-   limited to JWK point validation, or taken to the user.
+The lead's provisional answers, relayed 2026-12-11; each kept with the
+recommendation this plan made.
+
+1. **D1, decided by the lead (provisional).** The owner's option A
+   ruling explicitly covers moving TLS from `ring` to `aws-lc-rs`, so
+   PR 1 is in scope. The dependency PR is still shown to the user before
+   merge, and tasks §13 "TLS dependency" (the user, 2026-11-27) and the
+   S9a edge text of [operator-cli-remote](operator-cli-remote.md) are
+   amended in PR 1, citing the ruling. Recommendation (as made): read
+   ruling 1 as covering both, because it names the TLS move from `ring`
+   explicitly; the user still sees the new closure (16 packages instead
+   of 11, a C library) before merge.
+2. **D2, decided by the lead (provisional).** One provider means the TLS
+   stack and the recovery pair; so no PR 2. Recommendation (as made): the
+   same, because it is what ruling 1 names, it leaves the user's
+   2026-11-22 and 2026-11-24 rulings untouched, and `sqlx-postgres`'s
+   hashes stay in the tree whatever is decided.
+3. **D3, decided by the lead (provisional).** PR 1 lands before the S9a
+   code. Recommendation (as made): the same, because S9a then never ships
+   `ring` and its pin test is written once, with the `aws-lc-rs` line.
+
+### Open question: randomized signing of the recovery pair
+
+**Not decided; the lead is putting it to the owner.** `aws-lc-rs` 1.19.0
+signed the same message twice with different ML-DSA-87 signatures and
+different ECDSA P-384 signatures (3(a), 3(b)); no deterministic call was
+found in its sources. The options:
+
+- **(i) Accept randomized or hedged signing with the OS RNG** for both
+  halves (AWS-LC draws its randomness itself; that it seeds from the OS
+  is to verify). What it changes: the operator crate's rule "no I/O,
+  clock or random source" (`operator/src/recovery/mod.rs`:70) gains an
+  exception for the recovery signer, and its manifest comment that
+  leaves out `rand_core` "since Ed25519 signing is deterministic" no
+  longer describes the hybrid; tests can no longer pin signature bytes:
+  the `_recovery` fixtures hold verify-only vectors (a fixed key,
+  message and signature that must verify) and sign tests check
+  sign-then-verify, not equality, and the FIPS 204 signing known answers
+  need the deterministic mode the crate does not expose (to verify);
+  the recovery note's pick of deterministic signing (its section 3) is
+  reversed in its revision. Signing on the same input never repeats a
+  signature, which the service does not rely on (inferred: it verifies,
+  never compares signatures).
+- **(ii) A deterministic variant**, if the crate exposes one: none found
+  in 1.19.0's safe API for ML-DSA or ECDSA (no RFC 6979 call); a newer
+  release, or the `unstable` feature, may add one (**to verify** in the
+  version PR 3 pins). It would keep the operator's rule, byte-exact
+  fixtures and the recovery note's pick.
+- **(iii) Other:** for example, a second crate for a deterministic half
+  (contradicts ruling 1's one provider), or deriving the ECDSA nonce in
+  our own code (needs primitives the crate does not offer, and
+  hand-written signing code; not advisable).
+
+Recommendation (not decided): **(i)**, hedged signing with the OS RNG,
+unless (ii) is found in the pinned version before PR 3. Reason: ruling 1
+puts both halves on `aws-lc-rs`, whose API as read is randomized; FIPS
+204 treats the hedged variant as the default and the deterministic one
+as optional (to verify), and hedged signing is less exposed to fault
+attacks (to verify); the cost is the operator rule's exception and
+verify-only fixtures, both bounded to the recovery signer.
+
+### Decisions for the lead (open)
+
+4. **D4. Decision for the lead:** PR 4's guard, a Rust test over `cargo
+   metadata`, or a CI step over `cargo tree -i ring --workspace
+   --all-features --target all -e normal,build,dev`; and whether PR 4
+   folds into PR 1. Recommendation: a CI step in the `rust` job, folded
+   into PR 1. Reason: it reads the real resolution with the command the
+   inventory used, needs no `cargo` inside a test binary, fails any PR
+   that brings `ring` back whatever tests it runs, and landing it with
+   PR 1 leaves no window between the removal and the guard; its text goes
+   to CI as a protected-file edit.
+5. **D5. Decision for the lead:** P-521 in the audit sink (client keys
+   and sink certificates) under `aws-lc-rs`: accept and document, or
+   refuse explicitly in `config.rs`. Recommendation: accept and document,
+   with a test for each case. Reason: TLS is outside the algorithm
+   policy (U4), the sink's CA and keys are the operator's choice, P-521
+   is a NIST curve the provider implements, and a refusal would be a
+   hand-written key-kind check duplicating what `rustls` already decides;
+   the README and the forwarder proposal state the widening.
+6. **D6. Decision for the lead:** `AWS_LC_SYS_USE_SYSTEM=0` in CI and
+   the release build, or leave system detection on. Recommendation: set
+   it to `0` in both. Reason: the linked AWS-LC is then always the
+   vendored source pinned in `Cargo.lock` and reviewed in PR 1, a build
+   host's installed library can never be linked silently, and it costs
+   nothing on hosts without one (3(c)).
+7. **D7. Decision for the lead:** FIPS: out of scope, or a question to
+   the owner. Recommendation: out of scope for PRs 1 to 4, recorded as a
+   question for the owner only if a deployment needs a FIPS 140-3 claim.
+   Reason: the owner has not asked and gave test maturity as the reason
+   for ruling 1; a claim needs `aws-lc-fips-sys`, a CMake build with
+   more tools, a certificate whose boundary covers ML-DSA and P-384 (all
+   to verify) and changes the TLS key-exchange groups (3(f)).
+8. **D8. Decision for the lead:** the 2026-11-22 "no elliptic-curve
+   crate" ruling (`service/src/jwk/point.rs`:1-4) read as limited to JWK
+   point validation, or taken to the user. Recommendation: read it as
+   limited to point validation (no change to `jwk/point.rs`), and name it
+   in what the user is shown for the dependency PR (D1), so the user can
+   say otherwise. Reason: the ruling sits in the point-validation module
+   and decided its arithmetic; `aws-lc-rs` enters for TLS and the
+   recovery pair, which the owner's ruling 1 names.
 
 For the owner or the user (through the lead):
 
-9. The dependency PRs (PR 1, PR 3): the check ruling 3 requires.
+9. The dependency PRs (PR 1, PR 3): the owner's check that ruling 3
+   requires, and the user shown PR 1 before merge (D1).
 10. ADR-013 item 7 and the recovery format (the recovery note's
-    revision), including randomized signing in the operator (3(a),
-    3(b)).
-11. If D1 or D8 send them back: the tasks §13 change, the S9a edge's new
-    closure, the elliptic-curve ruling.
+    revision), and the open question on randomized signing above.
+11. If D8 sends it back: the scope of the 2026-11-22 elliptic-curve
+    ruling.
 12. Licensing of the shipped binaries with AWS-LC's notices (3(g)), if
     the lead routes it there.
 
