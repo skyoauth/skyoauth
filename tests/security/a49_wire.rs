@@ -19,7 +19,13 @@
 //! cross-tenant probe. The two S4-3 keyset version routes (the create, and
 //! the enable and disable) likewise: the one 401, another tenant's path as
 //! the 403 of a tenant that does not exist, and a version of another keyset
-//! as the 404 of a missing one, writing nothing. The six S5d operator write
+//! as the 404 of a missing one, writing nothing. The keyset versions read
+//! (the `GET` of the create's path, #317) is probed in full for isolation:
+//! a tenant's `trust_admin` reads its own keysets' versions, another
+//! tenant's path is the 403 of a tenant that does not exist, another
+//! tenant's keyset on its own path the 404 of a missing one, another
+//! tenant's version ID as the cursor the cursor of a missing ID, and a
+//! request without a usable peer the one 401. The six S5d operator write
 //! routes (the enrollment, the identity disable, the credential add, the
 //! revocation, the role binding create and its enable and disable) name no
 //! tenant: they are probed for the one 401, and the operations of their
@@ -52,7 +58,9 @@
 //! `operation::reject_operation`), and of the keyset version routes by the
 //! trust library's authorization (`trust::submit_create_version`,
 //! `trust::submit_enable_version`, `trust::disable_version`) and the
-//! router's check that a version is on the path's keyset, not the
+//! router's check that a version is on the path's keyset, and of the
+//! versions read by its `trust_admin` binding check and its keyset lookup
+//! and page in the path's tenant (`admin_http::keysets::list`), not the
 //! mTLS leg: no TLS handshake runs and no certificate chain is verified
 //! (slices S5 to S7; the router is served nowhere until S7 serves it; S6 is the handshake
 //! and chain library). The keys are
@@ -100,6 +108,15 @@
 //! are widening; the bootstrapped policy has `widening_second_approver`
 //! off, so here they apply at once (201, 200), and a disable is never
 //! gated (200).
+//!
+//! **The versions read** (module docs of `admin_http`, "Keyset versions"):
+//! only the path's tenant's `trust_admin` reads, in one `REPEATABLE READ`,
+//! `READ ONLY` transaction: its binding first (401 for a credential that
+//! authenticates no one, 403 for a usable one without it, also on a tenant
+//! that does not exist), then the keyset in the path's tenant (404), then
+//! one page of its versions by ID byte-wise, enabled and disabled alike,
+//! each the object a write answers. The query is the operation lists'
+//! (`limit`, and the cursor `after`, a plain ID compared byte-wise).
 //!
 //! **The wire values come from the catalogue.** The status,
 //! `Content-Type`, `Cache-Control`, the absence of `Retry-After` and the
@@ -294,6 +311,30 @@
 //!   no trace of the operations or of `ten_a`; nothing is applied (the
 //!   versions lists as before, only the operation and audit tables
 //!   changed).
+//! - **Each `trust_admin` reads its own keysets' versions**
+//!   (`a49_pos_each_trust_admin_reads_its_own_keysets_versions`): after a
+//!   create and a disable in its first keyset, each tenant's `trust_admin`s
+//!   (`ten_a` has two, with the same bytes) read exactly those two versions,
+//!   enabled and disabled, by ID, each the object its write answered, whole
+//!   and one page at a time, and the other keyset's seeded version, with no
+//!   trace of the other tenant, writing nothing.
+//! - **A versions read of another tenant's keyset is the answer to a
+//!   missing one**
+//!   (`a49_neg_the_keyset_versions_read_of_another_tenants_keyset_is_the_answer_to_a_missing_one`):
+//!   each tenant's `trust_admin` on the other tenant's path and on
+//!   unknown-tenant forms, for every keyset and a missing one, with and
+//!   without a query, gets the 403 of the same read on `ten_zzz`; on its own
+//!   path, the other tenant's keysets and near-miss forms of its own get the
+//!   404 of a missing keyset; the other tenant's version IDs as the cursor
+//!   give the page after a missing ID at the same place. No answer holds an
+//!   ID, fingerprint or other trace of the other tenant; nothing is written.
+//! - **A versions read without a usable peer is one 401**
+//!   (`a49_neg_the_keyset_versions_read_without_a_usable_peer_is_one_401`):
+//!   no peer and a key that names no credential, on `ten_a`'s, `ten_b`'s
+//!   and an unknown tenant's path, naming either tenant's keyset or a
+//!   missing one, with and without a query, get the 401 of an operation
+//!   list without a peer, byte for byte, and write nothing. The controls:
+//!   usable credentials get their 403, 404 or 200.
 //!
 //! # Not covered here
 //!
@@ -1858,8 +1899,9 @@ fn jwks(kid: &str, x: &str, y: &str) -> Value {
 /// each keyset enabled, and its version enabled, of the key A as the
 /// version's ID, stored as the create stores it (the projection and
 /// fingerprint of `jwk::validate_keyset`), from the bootstrap time with no
-/// expiry.
-async fn seed_keysets(pool: &PgPool) {
+/// expiry. The A22 wire tests seed them too, in their own fixture's
+/// `ten_a` and `ten_b`.
+pub(super) async fn seed_keysets(pool: &PgPool) {
     for keyset in &KEYSETS {
         registry::test_support::create_trust_keyset(
             pool,
@@ -1895,8 +1937,9 @@ async fn seed_keysets(pool: &PgPool) {
     }
 }
 
-/// The create route on `tenant`'s `keyset`.
-fn versions_uri(tenant: &str, keyset: &str) -> String {
+/// The create route and the versions read on `tenant`'s `keyset` (also
+/// the A22 wire tests').
+pub(super) fn versions_uri(tenant: &str, keyset: &str) -> String {
     KEYSET_VERSIONS
         .replace("{tenant}", tenant)
         .replace("{keyset}", keyset)
@@ -2296,6 +2339,461 @@ async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
     }
     let controls = ledger(&fixture.pool).await;
     assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The keyset versions read
+
+/// The versions read (the `GET` of `KEYSET_VERSIONS`) of `tenant`'s
+/// `keyset`, with `query` (empty for none).
+fn versions_read_uri(tenant: &str, keyset: &str, query: &str) -> String {
+    let uri = versions_uri(tenant, keyset);
+    if query.is_empty() {
+        uri
+    } else {
+        format!("{uri}?{query}")
+    }
+}
+
+/// The members of a JSON object, sorted.
+fn members_of(object: &Value) -> Vec<String> {
+    let mut members: Vec<String> = object
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect();
+    members.sort();
+    members
+}
+
+/// `answer`'s bytes hold no ID and no fingerprint of `versions` (another
+/// tenant's, as its own `trust_admin` reads them).
+#[track_caller]
+fn assert_no_version_of(answer: &Answer, versions: &[Value], what: &str) {
+    let body = String::from_utf8(answer.body.to_vec()).unwrap();
+    for version in versions {
+        for member in ["id", "fingerprint"] {
+            let trace = version[member].as_str().expect("a string member");
+            assert!(
+                !body.contains(trace),
+                "{what}: the body shows the {member} {trace}: {body}"
+            );
+        }
+    }
+}
+
+impl Fixture {
+    /// `answer` is a versions read's 200: JSON with the catalogue's
+    /// `Cache-Control`, of the members `next` and `versions` only, which are
+    /// returned.
+    #[track_caller]
+    fn assert_versions(&self, answer: &Answer, what: &str) -> (Vec<Value>, Value) {
+        let json = self.assert_ok(answer, what);
+        assert_eq!(members_of(&json), ["next", "versions"], "{what}");
+        let versions = json["versions"].as_array().expect("versions").clone();
+        (versions, json["next"].clone())
+    }
+
+    /// `seed`'s keyset write `method uri` with `body`, applied with
+    /// `status`: the version's object as the write answers it.
+    async fn write_version(
+        &self,
+        seed: u8,
+        method: Method,
+        uri: &str,
+        body: &str,
+        status: StatusCode,
+    ) -> Value {
+        let answer = self.send(Some(&key(seed)), &method, uri, body).await;
+        self.assert_applied(&answer, status, &format!("{method} {uri}"))
+    }
+}
+
+/// Each tenant's `trust_admin`s read their own keyset's versions. After its
+/// `trust_admin` creates a version in the tenant's first keyset (201) and
+/// disables the seeded one (200), the versions read of that keyset is 200
+/// with exactly those two versions, the enabled and the disabled one, by ID
+/// byte-wise, each equal to the object the write that last changed it
+/// answered, and `next` `null`; paged one at a time, each page is the next
+/// version and its cursor that version's ID, and the page after the last is
+/// empty. The tenant's other keyset reads its one seeded version, enabled at
+/// revision 1, with the members a write answers. Every `trust_admin` of the
+/// tenant (`ten_a` has two) gets the same bytes, which hold no trace of the
+/// other tenant, and no read writes anything.
+#[tokio::test]
+async fn a49_pos_each_trust_admin_reads_its_own_keysets_versions() {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    let tenants = [
+        (
+            "ten_a",
+            "ten_b",
+            vec![
+                ("ten_a's trust_admin", TRUST_A),
+                ("ten_a's second trust_admin", SECOND_A),
+            ],
+        ),
+        ("ten_b", "ten_a", vec![("ten_b's trust_admin", TRUST_B)]),
+    ];
+    for (tenant, other, readers) in tenants {
+        let [first, second] = keysets_of(tenant)[..] else {
+            unreachable!()
+        };
+        let (_, writer) = readers[0];
+        let created = fixture
+            .write_version(
+                writer,
+                Method::POST,
+                &versions_uri(tenant, first.id),
+                &create_body("kv_new"),
+                StatusCode::CREATED,
+            )
+            .await;
+        assert_eq!(created["status"], "enabled", "{tenant}: the create");
+        let disabled = fixture
+            .write_version(
+                writer,
+                Method::PATCH,
+                &version_uri(tenant, first.id, first.version),
+                &status_body("disabled", 1),
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(disabled["status"], "disabled", "{tenant}: the disable");
+        let mut expected = vec![created, disabled];
+        expected.sort_by(|a, b| id_of(a).as_bytes().cmp(id_of(b).as_bytes()));
+
+        let before = ledger(&fixture.pool).await;
+        let mut first_read: Option<Answer> = None;
+        for (who, seed) in &readers {
+            let uri = versions_read_uri(tenant, first.id, "");
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(*seed, &uri).await;
+            let (versions, next) = fixture.assert_versions(&answer, &what);
+            assert_eq!(versions, expected, "{what}");
+            assert_eq!(next, Value::Null, "{what}: next");
+            assert_no_keyset_trace_of(&answer, other, &what);
+            let first_read = first_read.get_or_insert_with(|| answer.clone());
+            assert_eq!(&answer, first_read, "{what}: not the tenant's one page");
+
+            // Paged one at a time.
+            let mut after: Option<&str> = None;
+            for version in &expected {
+                let query = match after {
+                    Some(after) => format!("limit=1&after={after}"),
+                    None => "limit=1".to_owned(),
+                };
+                let uri = versions_read_uri(tenant, first.id, &query);
+                let what = format!("{who} GET {uri}");
+                let answer = fixture.get(*seed, &uri).await;
+                let (versions, next) = fixture.assert_versions(&answer, &what);
+                assert_eq!(versions, std::slice::from_ref(version), "{what}");
+                assert_eq!(next, json!(id_of(version)), "{what}: next");
+                assert_no_keyset_trace_of(&answer, other, &what);
+                after = Some(id_of(version));
+            }
+            let uri = versions_read_uri(
+                tenant,
+                first.id,
+                &format!("limit=1&after={}", after.unwrap()),
+            );
+            let what = format!("{who} GET {uri}");
+            let (versions, next) = fixture.assert_versions(&fixture.get(*seed, &uri).await, &what);
+            assert!(versions.is_empty(), "{what}: {versions:?}");
+            assert_eq!(next, Value::Null, "{what}: next");
+
+            // The other keyset: its one seeded version.
+            let uri = versions_read_uri(tenant, second.id, "");
+            let what = format!("{who} GET {uri}");
+            let answer = fixture.get(*seed, &uri).await;
+            let (versions, next) = fixture.assert_versions(&answer, &what);
+            assert_eq!(next, Value::Null, "{what}: next");
+            let [version] = &versions[..] else {
+                panic!("{what}: {versions:?}")
+            };
+            assert_eq!(
+                [
+                    &version["id"],
+                    &version["tenant_id"],
+                    &version["keyset_id"],
+                    &version["status"]
+                ],
+                [second.version, tenant, second.id, "enabled"],
+                "{what}"
+            );
+            assert_eq!(version["revision"], 1, "{what}");
+            assert_eq!(members_of(version), members_of(&expected[0]), "{what}");
+            assert_no_keyset_trace_of(&answer, other, &what);
+        }
+        let after = ledger(&fixture.pool).await;
+        assert_unchanged(&format!("{tenant}'s versions reads"), &before, &after);
+    }
+    fixture.drop().await;
+}
+
+/// The keyset versions read tells a tenant's `trust_admin` nothing of
+/// another tenant's keysets. On the other tenant's path and on
+/// unknown-tenant forms, for every keyset of both tenants and a missing one,
+/// with no query, a page of one, and the other tenant's version ID as the
+/// cursor, `ten_a`'s and `ten_b`'s `trust_admin` get byte for byte the 403
+/// `forbidden` of the same read on `ten_zzz`, a tenant that does not exist
+/// (the binding is checked before any row is read). On its own path, the
+/// other tenant's keysets, and case and padded forms of its own, are byte
+/// for byte the 404 `not_found` of a missing keyset, whatever the query. On
+/// its own keyset, the other tenant's version IDs as the cursor `after` are
+/// plain IDs compared byte-wise, as any string is (`ListQuery::page`, the
+/// read's `tenant_id`- and `keyset_id`-bound page): the page after one is
+/// the page after a missing ID at the same place. No answer holds an ID,
+/// fingerprint or other trace of the other tenant, and no read writes
+/// anything. The controls: each reads its own keysets (200).
+#[tokio::test]
+async fn a49_neg_the_keyset_versions_read_of_another_tenants_keyset_is_the_answer_to_a_missing_one()
+{
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    // `ten_a`'s first keyset gets a second version, whose generated ID
+    // (`kver_...`) sorts after every seeded `kv_` ID: `ten_b`'s version IDs
+    // as a cursor fall between `ten_a`'s two.
+    let created = fixture
+        .write_version(
+            TRUST_A,
+            Method::POST,
+            &versions_uri("ten_a", "ks_a1"),
+            &create_body("kv_new"),
+            StatusCode::CREATED,
+        )
+        .await;
+    let created = id_of(&created).to_owned();
+    assert!(created.as_bytes() > b"kv_b2".as_slice(), "{created}");
+    assert!(created.as_bytes() < b"kz".as_slice(), "{created}");
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+
+    // The controls: each tenant's versions, as its own trust_admin reads
+    // them; what the other tenant may never see.
+    let mut versions_of: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for (tenant, seed, count) in [("ten_a", TRUST_A, 3), ("ten_b", TRUST_B, 2)] {
+        let mut versions = Vec::new();
+        for keyset in keysets_of(tenant) {
+            let uri = versions_read_uri(tenant, keyset.id, "");
+            let (page, next) = fixture.assert_versions(&fixture.get(seed, &uri).await, &uri);
+            assert_eq!(next, Value::Null, "{uri}");
+            versions.extend(page);
+        }
+        assert_eq!(versions.len(), count, "{tenant}: {versions:?}");
+        versions_of.insert(tenant, versions);
+    }
+
+    let before = ledger(&fixture.pool).await;
+    let callers = [
+        ("ten_a's trust_admin", TRUST_A, "ten_a", "ten_b"),
+        ("ten_b's trust_admin", TRUST_B, "ten_b", "ten_a"),
+    ];
+    let queries = |other: &str| {
+        [
+            String::new(),
+            "limit=1".to_owned(),
+            format!("after={}", keysets_of(other)[0].version),
+        ]
+    };
+
+    // Another tenant's path: the 403 of a tenant that does not exist.
+    let mut keysets: Vec<&str> = KEYSETS.iter().map(|keyset| keyset.id).collect();
+    keysets.push("ks_missing");
+    let tenants = |other| [other, "TEN_B", "Ten_a", "ten_b%20", "ten_%D0%B0"];
+    let mut first_403: Option<Answer> = None;
+    let mut probed = 0;
+    for (who, seed, _, other) in callers {
+        for keyset in &keysets {
+            for query in queries(other) {
+                let reference_uri = versions_read_uri("ten_zzz", keyset, &query);
+                let reference = fixture.get(seed, &reference_uri).await;
+                assert_wire_error(
+                    &reference,
+                    &forbidden,
+                    &format!("{who} GET {reference_uri}"),
+                );
+                let first = first_403.get_or_insert_with(|| reference.clone());
+                assert_eq!(&reference, first, "{who} GET {reference_uri}: not one 403");
+                for tenant in tenants(other) {
+                    let uri = versions_read_uri(tenant, keyset, &query);
+                    let what = format!("{who} GET {uri}");
+                    let answer = fixture.get(seed, &uri).await;
+                    assert_eq!(
+                        answer, reference,
+                        "{what}: not the 403 of an unknown tenant"
+                    );
+                    assert_no_keyset_trace_of(&answer, other, &what);
+                    assert_no_version_of(&answer, &versions_of[other], &what);
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(probed, callers.len() * keysets.len() * 3 * 5);
+
+    // The caller's own path: another tenant's keyset is the 404 of a
+    // missing one.
+    let mut probed = 0;
+    for (who, seed, tenant, other) in callers {
+        let reference_uri = versions_read_uri(tenant, "ks_missing", "");
+        let reference = fixture.get(seed, &reference_uri).await;
+        assert_wire_error(
+            &reference,
+            &not_found,
+            &format!("{who} GET {reference_uri}"),
+        );
+        let own = keysets_of(tenant)[0].id;
+        let mut foreign: Vec<String> = keysets_of(other)
+            .iter()
+            .map(|keyset| keyset.id.to_owned())
+            .collect();
+        foreign.extend([
+            own.to_uppercase(),
+            format!("{own}%20"),
+            format!("%20{own}"),
+            "ks_missing".to_owned(),
+        ]);
+        for keyset in &foreign {
+            for query in queries(other) {
+                let uri = versions_read_uri(tenant, keyset, &query);
+                let what = format!("{who} GET {uri}");
+                let answer = fixture.get(seed, &uri).await;
+                assert_eq!(answer, reference, "{what}: not the 404 of a missing keyset");
+                assert_no_keyset_trace_of(&answer, other, &what);
+                assert_no_version_of(&answer, &versions_of[other], &what);
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, callers.len() * 6 * 3);
+
+    // The other tenant's version IDs as the cursor on the caller's own
+    // keyset. `ten_a`'s `ks_a1` holds `kv_a1` and the created version:
+    // `ten_b`'s `kv_b1` and `kv_b2` fall between them, as the missing
+    // `kv_b0` does.
+    let ids = |answer: &Answer, what: &str| {
+        let (versions, next) = fixture.assert_versions(answer, what);
+        assert_eq!(next, Value::Null, "{what}: next");
+        versions
+            .iter()
+            .map(|version| id_of(version).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let uri = versions_read_uri("ten_a", "ks_a1", "after=kv_b0");
+    let between = fixture.get(TRUST_A, &uri).await;
+    assert_eq!(ids(&between, &uri), [created.as_str()], "{uri}");
+    for cursor in ["kv_b1", "kv_b2"] {
+        let uri = versions_read_uri("ten_a", "ks_a1", &format!("after={cursor}"));
+        let what = format!("ten_a's trust_admin GET {uri}");
+        let answer = fixture.get(TRUST_A, &uri).await;
+        assert_eq!(answer, between, "{what}: not the page after a missing ID");
+        assert_no_version_of(&answer, &versions_of["ten_b"], &what);
+    }
+    // `ten_b`'s `ks_b1` holds `kv_b1`: `ten_a`'s `kv_a1` and `kv_a2` fall
+    // before it, as `kv_a0` does (the whole page), and `ten_a`'s created ID
+    // after it, as `kz` does (the empty page).
+    for (missing, cursors) in [
+        ("kv_a0", vec!["kv_a1".to_owned(), "kv_a2".to_owned()]),
+        ("kz", vec![created.clone()]),
+    ] {
+        let uri = versions_read_uri("ten_b", "ks_b1", &format!("after={missing}"));
+        let reference = fixture.get(TRUST_B, &uri).await;
+        let expected: &[&str] = if missing == "kz" { &[] } else { &["kv_b1"] };
+        assert_eq!(ids(&reference, &uri), expected, "{uri}");
+        for cursor in cursors {
+            let uri = versions_read_uri("ten_b", "ks_b1", &format!("after={cursor}"));
+            let what = format!("ten_b's trust_admin GET {uri}");
+            let answer = fixture.get(TRUST_B, &uri).await;
+            assert_eq!(answer, reference, "{what}: not the page after a missing ID");
+            assert_no_version_of(&answer, &versions_of["ten_a"], &what);
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the versions reads of another tenant", &before, &after);
+    fixture.drop().await;
+}
+
+/// Without a usable peer the keyset versions read is one 401
+/// `unauthenticated`, byte for byte the 401 of an operation list without a
+/// peer: with no peer and with a verified key that names no credential, on
+/// `ten_a`'s, `ten_b`'s and an unknown tenant's path, naming either
+/// tenant's keyset or a missing one, with and without a query. The
+/// credential is decided before the keyset is read, so a missing keyset is
+/// no 404 here. Nothing is written. The controls: usable credentials get
+/// the 403 (another tenant's path, a tenant that does not exist, the
+/// tenant's `auditor`), the 404 (a missing keyset) or the 200 of their
+/// authority there, not the 401.
+#[tokio::test]
+async fn a49_neg_the_keyset_versions_read_without_a_usable_peer_is_one_401() {
+    let fixture = fixture().await;
+    seed_keysets(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        for keyset in ["ks_a1", "ks_b1", "ks_missing"] {
+            for query in ["", "limit=1&after=kv_a0"] {
+                let uri = versions_read_uri(tenant, keyset, query);
+                for (who, peer) in [
+                    ("no peer", None),
+                    ("an unenrolled key", Some(unenrolled.as_str())),
+                ] {
+                    let what = format!("GET {uri} with {who}");
+                    let answer = get_with(&fixture.router, peer, &uri, &[]).await;
+                    assert_wire_error(&answer, &unauthenticated, &what);
+                    assert_eq!(answer, reference, "{what}: not the 401 of a read");
+                    probed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(probed, 3 * 3 * 2 * 2);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a versions read without a usable peer", &before, &after);
+
+    // The controls: usable credentials are not 401 on this route.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (who, seed, tenant, keyset, expected) in [
+        ("ten_a's trust_admin", TRUST_A, "ten_b", "ks_b1", &forbidden),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_zzz",
+            "ks_a1",
+            &forbidden,
+        ),
+        ("ten_a's auditor", AUD_A, "ten_a", "ks_a1", &forbidden),
+        (
+            "ten_a's trust_admin",
+            TRUST_A,
+            "ten_a",
+            "ks_missing",
+            &not_found,
+        ),
+    ] {
+        let uri = versions_read_uri(tenant, keyset, "");
+        let answer = fixture.get(seed, &uri).await;
+        assert_wire_error(&answer, expected, &format!("{who} GET {uri}"));
+    }
+    let uri = versions_read_uri("ten_a", "ks_a1", "");
+    let what = format!("ten_a's trust_admin GET {uri}");
+    let (versions, _) = fixture.assert_versions(&fixture.get(TRUST_A, &uri).await, &what);
+    let ids: Vec<&str> = versions.iter().map(id_of).collect();
+    assert_eq!(ids, ["kv_a1"], "{what}");
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the controls", &after, &controls);
     fixture.drop().await;
 }
 
