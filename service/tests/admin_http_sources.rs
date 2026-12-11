@@ -8,6 +8,8 @@
 //! the fifteen mutable members and `expected_revision`, classified by the
 //! server (Q2): a disable-only update applied at once without the
 //! acknowledgement whatever the gate, any other update gated as a create;
+//! the short disable (`{"status":"disabled","expected_revision":n}`, the
+//! disable-only update of the stored members) and its refusals;
 //! the acknowledgement (422), a malformed body, a destination that is not
 //! canonical, an unknown algorithm name and a refused `CHECK` (400), a
 //! destination with no enabled egress entry, a name already used and a
@@ -1615,5 +1617,531 @@ async fn a_replayed_create_is_a_conflict_and_a_lost_pending_one_is_listed() {
     );
     assert_eq!(snapshot(&pool).await, before);
     assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The short disable of the `PATCH` (public-api API-157's exception):
+/// exactly `{"status":"disabled","expected_revision":n}`.
+fn short_disable(expected_revision: i64) -> Value {
+    json!({"status": "disabled", "expected_revision": expected_revision})
+}
+
+/// Every column of the stored source `id`, as JSON.
+async fn stored_row(pool: &PgPool, id: &str) -> Value {
+    let text: String =
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM trust_source t WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The last audit event's columns but its ID, sequence, hash and object.
+async fn last_event_columns(pool: &PgPool) -> Value {
+    let text: String = sqlx::query_scalar(
+        "SELECT (to_jsonb(e) - 'id' - 'sequence' - 'prev_hash' - 'object_id')::text \
+         FROM audit_event e ORDER BY sequence DESC LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn operations(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM administrative_operation")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The short disable is the disable-only update of the stored members:
+/// applied at once (200, outcome `success`), with no acknowledgement and
+/// no operation, under the gate, with it off and under
+/// `single_actor_mode`; the answer is the source as it was, but `status`
+/// `disabled` and the revision one more, and the stored row keeps every
+/// other column (the TokenReview source's nullable members and
+/// `cluster_id` included). Its audit event is the full-replace disable's
+/// (the same columns but the object). The short disable of a source
+/// already disabled applies the same way (a disable-only update of the
+/// same members: revision one more, outcome `success`).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_applies_the_stored_members_at_once() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let mut objects = Vec::new();
+    for body in [k8s("cluster"), oidc("issuer"), uploaded("keys", "ks_1")] {
+        objects.push(created(&router, &pool, &body).await);
+    }
+    for (object, (widening, single)) in
+        objects
+            .iter()
+            .zip([(true, false), (false, false), (true, true)])
+    {
+        set_policy(&pool, widening, single).await;
+        let id = object["id"].as_str().unwrap();
+        let before = stored_row(&pool, id).await;
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &source_uri("ten_a", id),
+            &short_disable(1),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        let expected = with(
+            with(object.clone(), "status", json!("disabled")),
+            "revision",
+            json!(2),
+        );
+        assert_eq!(
+            answer.body,
+            json!({"result": "applied", "object": expected})
+        );
+        let after = stored_row(&pool, id).await;
+        let unchanged = |row: &Value| without(without(row.clone(), "status"), "revision");
+        assert_eq!(unchanged(&after), unchanged(&before), "{id}");
+        assert_eq!(
+            (&after["status"], &after["revision"]),
+            (&json!("disabled"), &json!(2))
+        );
+        let (event_id, actor, action, object_id, outcome) = last_event(&pool).await;
+        assert!(event_id.starts_with("evt_"), "{event_id}");
+        let actor: Value = serde_json::from_str(&actor).unwrap();
+        assert_eq!(actor, json!({"id": "adm_trust", "type": "operator"}));
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id, "success")
+        );
+        assert_eq!(operations(&pool).await, 0);
+    }
+    let short_event = last_event_columns(&pool).await;
+
+    // The full-replace disable of a fourth source, under the same policy:
+    // the same event but its object.
+    let object = created(&router, &pool, &oidc("other")).await;
+    set_policy(&pool, true, true).await;
+    let id = object["id"].as_str().unwrap();
+    let disable = with(echo(&object), "status", json!("disabled"));
+    let answer = patch(&router, KEY_TRUST, &source_uri("ten_a", id), &disable).await;
+    assert_source(&answer, StatusCode::OK, ("ten_a", &disable, 2));
+    assert_eq!(last_event_columns(&pool).await, short_event);
+
+    // Again on a disabled source: applied, the revision one more.
+    let id = objects[0]["id"].as_str().unwrap();
+    let before = stored_row(&pool, id).await;
+    let answer = patch(
+        &router,
+        KEY_TRUST,
+        &source_uri("ten_a", id),
+        &short_disable(2),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(answer.body["object"]["status"], "disabled");
+    assert_eq!(answer.body["object"]["revision"], 3);
+    let after = stored_row(&pool, id).await;
+    assert_eq!(after, with(before, "revision", json!(3)));
+    let (_, _, action, object_id, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), object_id.as_str(), outcome.as_str()),
+        ("trust_source.update", id, "success")
+    );
+    assert_eq!(operations(&pool).await, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The short disable needs no signature algorithm policy: while the stored
+/// policy is not canonical, a widening update is 503 and the short disable
+/// applies (200), as the full-replace disable does.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_applies_while_the_algorithm_policy_is_unreadable() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    let uri = source_uri("ten_a", object["id"].as_str().unwrap());
+    sqlx::raw_sql(
+        "ALTER TABLE instance_security_policy \
+         DROP CONSTRAINT instance_security_policy_signature_algorithm_policy_check",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_algorithms(&pool, "p256=blocked").await;
+    set_policy(&pool, true, false).await;
+    let rename = with(
+        with(echo(&object), "name", json!("renamed")),
+        "acknowledge_widening",
+        json!(true),
+    );
+    let answer = patch(&router, KEY_TRUST, &uri, &rename).await;
+    assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
+    let answer = patch(&router, KEY_TRUST, &uri, &short_disable(1)).await;
+    let expected = with(
+        with(object, "status", json!("disabled")),
+        "revision",
+        json!(2),
+    );
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(
+        answer.body,
+        json!({"result": "applied", "object": expected})
+    );
+    let (_, _, action, _, outcome) = last_event(&pool).await;
+    assert_eq!(
+        (action.as_str(), outcome.as_str()),
+        ("trust_source.update", "success")
+    );
+    db.drop([pool]).await;
+}
+
+/// Every refusal of a short disable writes nothing, as the full-replace
+/// disable's: a moved revision (409 `stale_revision`); an unknown source
+/// and another tenant's on the caller's path (404); the other tenant's
+/// path, an unknown tenant and a caller without the role (403); a
+/// credential that authenticates no one, and no peer before any body
+/// (401). A body that is not exactly the short disable is a full replace
+/// with members missing (400): `"enabled"`, a member left out, one more
+/// member (the acknowledgement included).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn every_refused_short_disable_writes_nothing() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    let id = object["id"].as_str().unwrap().to_owned();
+    let uri = source_uri("ten_a", &id);
+    let answer = post(&router, KEY_TRUST_B, SOURCES_B, &oidc("other")).await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+    let other = answer.body["object"]["id"].as_str().unwrap().to_owned();
+    set_policy(&pool, true, false).await;
+    let short = short_disable(1).to_string();
+    let bad = StatusCode::BAD_REQUEST;
+    let forbidden = StatusCode::FORBIDDEN;
+    let unauthenticated = StatusCode::UNAUTHORIZED;
+    let cases: Vec<(Option<&str>, String, String, StatusCode, &str)> = vec![
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            short_disable(2).to_string(),
+            StatusCode::CONFLICT,
+            "stale_revision",
+        ),
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            short_disable(0).to_string(),
+            StatusCode::CONFLICT,
+            "stale_revision",
+        ),
+        (
+            Some(KEY_TRUST),
+            source_uri("ten_a", "tsrc_missing"),
+            short.clone(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            Some(KEY_TRUST),
+            source_uri("ten_a", &other),
+            short.clone(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            Some(KEY_TRUST),
+            source_uri("ten_b", &other),
+            short.clone(),
+            forbidden,
+            "forbidden",
+        ),
+        (
+            Some(KEY_TRUST),
+            source_uri("ten_x", &id),
+            short.clone(),
+            forbidden,
+            "forbidden",
+        ),
+        (
+            Some(KEY_TRUST_B),
+            uri.clone(),
+            short.clone(),
+            forbidden,
+            "forbidden",
+        ),
+        (
+            Some(KEY_SEC),
+            uri.clone(),
+            short.clone(),
+            forbidden,
+            "forbidden",
+        ),
+        (
+            Some(KEY_AUD),
+            uri.clone(),
+            short.clone(),
+            forbidden,
+            "forbidden",
+        ),
+        (
+            Some(KEY_CLIENT),
+            uri.clone(),
+            short.clone(),
+            forbidden,
+            "forbidden",
+        ),
+        (
+            Some(KEY_UNKNOWN),
+            uri.clone(),
+            short.clone(),
+            unauthenticated,
+            "unauthenticated",
+        ),
+        (
+            Some(KEY_OFF),
+            uri.clone(),
+            short.clone(),
+            unauthenticated,
+            "unauthenticated",
+        ),
+        (
+            None,
+            uri.clone(),
+            short.clone(),
+            unauthenticated,
+            "unauthenticated",
+        ),
+        // No peer: 401 before the body is read, a malformed one included.
+        (
+            None,
+            uri.clone(),
+            r#"{"status":"enabled","expected_revision":1}"#.into(),
+            unauthenticated,
+            "unauthenticated",
+        ),
+        (
+            None,
+            uri.clone(),
+            "{".into(),
+            unauthenticated,
+            "unauthenticated",
+        ),
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            r#"{"status":"enabled","expected_revision":1}"#.into(),
+            bad,
+            "invalid_request",
+        ),
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            r#"{"expected_revision":1}"#.into(),
+            bad,
+            "invalid_request",
+        ),
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            r#"{"status":"disabled"}"#.into(),
+            bad,
+            "invalid_request",
+        ),
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            with(short_disable(1), "name", json!("issuer")).to_string(),
+            bad,
+            "invalid_request",
+        ),
+        (
+            Some(KEY_TRUST),
+            uri.clone(),
+            with(short_disable(1), "acknowledge_widening", json!(true)).to_string(),
+            bad,
+            "invalid_request",
+        ),
+    ];
+    let before = snapshot(&pool).await;
+    let row = stored_row(&pool, &id).await;
+    for (key, uri, body, status, code) in cases {
+        let answer = send(&router, key, Method::PATCH, &uri, &body).await;
+        assert_eq!(
+            answer.status, status,
+            "{key:?} {uri} {body}: {:?}",
+            answer.body
+        );
+        assert_eq!(
+            answer.body,
+            json!({ "error": code }),
+            "{key:?} {uri} {body}"
+        );
+        assert_eq!(snapshot(&pool).await, before, "{key:?} {uri} {body}");
+    }
+    assert_eq!(stored_row(&pool, &id).await, row);
+    // The same short disable, at the right revision, applies.
+    let answer = patch(&router, KEY_TRUST, &uri, &short_disable(1)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    db.drop([pool]).await;
+}
+
+/// The short disable rebuilds the members from the stored row as read, so
+/// a stored `proof_bounds` number beyond `f64` precision (written by raw
+/// SQL; the service cannot write one) reads back rounded: the rebuilt
+/// members differ from the stored ones, the update is widening and,
+/// without the acknowledgement the short body cannot carry, 422, writing
+/// nothing, under the gate and with it off, as the full-replace disable
+/// that echoes the row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_of_bounds_beyond_f64_precision_is_widening() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    let id = object["id"].as_str().unwrap().to_owned();
+    let uri = source_uri("ten_a", &id);
+    sqlx::query(
+        "UPDATE trust_source SET proof_bounds = \
+         '{\"max_ttl_s\": 18446744073709551617, \"skew\": 0.10000000000000000001}', \
+         revision = revision + 1 WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (widening, single) in [(true, false), (false, false)] {
+        set_policy(&pool, widening, single).await;
+        let before = snapshot(&pool).await;
+        let row = stored_row(&pool, &id).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &short_disable(2)).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        assert_eq!(snapshot(&pool).await, before);
+        assert_eq!(stored_row(&pool, &id).await, row);
+    }
+    db.drop([pool]).await;
+}
+
+/// The number of audit events of `action`.
+async fn events_of(pool: &PgPool, action: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE action = $1")
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The short disable adds no algorithm name, so the signature algorithm
+/// policy neither refuses it nor flags it: a source whose stored name the
+/// policy flags, or refuses, since it was written takes the short disable
+/// (200, outcome `success`), and no `trust_source.use_flagged_algorithm`
+/// event is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_is_neither_flagged_nor_refused_for_a_stored_algorithm() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let flagged = created(&router, &pool, &oidc("flagged")).await;
+    let refused = created(&router, &pool, &oidc("refused")).await;
+    set_policy(&pool, true, false).await;
+    for (object, policy) in [(&flagged, P256_FLAGGED), (&refused, P256_REFUSED)] {
+        set_algorithms(&pool, policy).await;
+        let id = object["id"].as_str().unwrap();
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &source_uri("ten_a", id),
+            &short_disable(1),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{policy}: {:?}", answer.body);
+        assert_eq!(answer.body["object"]["status"], "disabled");
+        assert_eq!(answer.body["object"]["algorithms"], json!(["ES256"]));
+        let (_, _, action, object_id, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id, "success"),
+            "{policy}"
+        );
+    }
+    assert_eq!(
+        events_of(&pool, "trust_source.use_flagged_algorithm").await,
+        0
+    );
+    db.drop([pool]).await;
+}
+
+/// A short disable moves the revision, so a widening update pending at the
+/// earlier revision is 409 `stale_revision` at its approve, and applies
+/// nothing: the source stays disabled under its old name.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_makes_a_pending_update_stale() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    let id = object["id"].as_str().unwrap().to_owned();
+    let uri = source_uri("ten_a", &id);
+    set_policy(&pool, true, false).await;
+    let rename = with(
+        with(echo(&object), "name", json!("renamed")),
+        "acknowledge_widening",
+        json!(true),
+    );
+    let pending = patch(&router, KEY_TRUST, &uri, &rename).await;
+    let (operation, approve, _) =
+        pending_operation(&pending, ("trust_source_update", "adm_trust", 1));
+    let answer = patch(&router, KEY_TRUST, &uri, &short_disable(1)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    assert_eq!(
+        stored(&pool, &id).await,
+        ("ten_a".into(), "issuer".into(), "disabled".into(), 2)
+    );
+    db.drop([pool]).await;
+}
+
+/// A short disable changes no destination, so the egress entry of the
+/// stored one is never checked: disabled since the source was written, it
+/// does not block the short disable (200).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_ignores_a_disabled_egress_entry() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let object = created(&router, &pool, &oidc("issuer")).await;
+    assert_eq!(object["discovery_url"], DISCOVERY);
+    sqlx::query(
+        "UPDATE egress_allowlist_entry SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'egr_disc'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_policy(&pool, true, false).await;
+    let uri = source_uri("ten_a", object["id"].as_str().unwrap());
+    let answer = patch(&router, KEY_TRUST, &uri, &short_disable(1)).await;
+    let expected = with(
+        with(object, "status", json!("disabled")),
+        "revision",
+        json!(2),
+    );
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(
+        answer.body,
+        json!({"result": "applied", "object": expected})
+    );
     db.drop([pool]).await;
 }

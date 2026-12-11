@@ -1036,6 +1036,7 @@ trust/source.rs | async fn submit_update_steps( | submit_update_steps | 1
 trust/source.rs | async fn update_steps( | append_stamped | 1
 trust/source.rs | async fn update_steps( | update_steps | 1
 trust/source.rs | pub async fn submit_create_source_with_flagged_event( | submit_create_steps | 1
+trust/source.rs | pub async fn submit_disable_source( | submit_update_steps | 1
 trust/source.rs | pub async fn submit_update_source_with_flagged_event( | submit_update_steps | 1
 trust/source.rs | pub(super) async fn create_source( | create_steps | 1
 trust/source.rs | pub(super) async fn update_source( | update_steps | 1
