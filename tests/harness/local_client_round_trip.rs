@@ -1833,7 +1833,13 @@ async fn a_flagged_p256_key_bootstraps_issues_and_restores_through_the_binary() 
     );
     for n in 0..2 {
         let der = p256_spki(n);
-        for bytes in [&der[..], &der[P256_SPKI_PREFIX.len()..]] {
+        // The DER, the SEC1 point (its leading 0x04 byte too) and its
+        // 64 coordinate bytes.
+        for bytes in [
+            &der[..],
+            &der[P256_SPKI_PREFIX.len() - 1..],
+            &der[P256_SPKI_PREFIX.len()..],
+        ] {
             secret.push(bytes.to_vec());
             secret.extend(hex_forms(bytes));
             secret.extend(debug_forms(bytes));
