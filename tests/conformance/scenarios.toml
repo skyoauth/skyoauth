@@ -588,6 +588,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_keyset_versions_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_trust_source_reads_are_one_403_for_every_credential_but_the_tenants_trust_admin",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_trust_source_reads_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_policy_read_is_one_403_for_every_credential_but_an_instance_security_admin",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_policy_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential_before_its_503",
 ]
 
 [[scenario.stage]]
@@ -1388,6 +1391,10 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_a_trust_source_reads_as_the_object_its_write_answered",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_an_unserved_or_malformed_trust_source_read_shows_no_source",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_a_trimmed_trust_sources_page_has_next_and_its_walk_misses_no_source",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_each_instance_security_admin_reads_the_one_policy_whatever_the_query",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_pos_the_policy_reads_as_the_object_its_toggle_and_approve_answered",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_the_policy_read_without_a_usable_peer_is_one_401",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer",
 ]
 
 [[scenario.stage]]

@@ -39,7 +39,15 @@
 //! does not exist, another tenant's source on its own path the 404 of a
 //! missing one, another tenant's source ID as the cursor the cursor of a
 //! missing ID, a request without a usable peer the one 401, and the
-//! unserved and malformed shapes the router's own answers. The six S5d
+//! unserved and malformed shapes the router's own answers. The instance
+//! security policy's read (the `GET` of the toggle's path, #335) names no
+//! tenant and holds nothing of one: it is probed for what the wire shows of
+//! it, an instance `security_admin`'s 200 of the bare policy, exactly its
+//! six members, whatever the query, the object byte for byte that the
+//! toggle's 200 and the approve of a toggle answered (the audit sink's
+//! digest as lowercase hex, its validation time as microseconds), a
+//! request without a usable peer the one 401, and the unserved paths and
+//! methods under it the router's own answers. The six S5d
 //! operator write
 //! routes (the enrollment, the identity disable, the credential add, the
 //! revocation, the role binding create and its enable and disable) name no
@@ -54,7 +62,8 @@
 //! reads only on its own path, as a missing one elsewhere, and that applies
 //! nothing. The rest of the write semantics
 //! (an approve that applies, the toggle's 200 and its
-//! acknowledgement, stale
+//! acknowledgement but for the policy object both answer, which the
+//! policy read tests compare with the read, stale
 //! revisions and echoes, expiry, a second revocation, the request layer's
 //! 400s) are the service tests' (`service/tests/admin_http_writes.rs`,
 //! `service/tests/admin_http_keysets.rs`,
@@ -154,6 +163,22 @@
 //! before the credential); its `next` is the page's last ID exactly when a
 //! source follows it, and a page is also cut by its 1 MiB body budget.
 //!
+//! **The policy read** (module docs of `admin_http`, "The instance
+//! security policy" and "Objects"): only an instance `security_admin` (an
+//! enabled binding with no tenant) reads, in one `REPEATABLE READ`, `READ
+//! ONLY` transaction: the binding first (401 for a credential that
+//! authenticates no one, 403 for a usable one without it), then the one
+//! row. The answer is the bare policy, the object of the toggle's 200 and
+//! of the approve of a toggle (one type):
+//! `{"instance_id","widening_second_approver","single_actor_mode",
+//! "audit_sink_config_digest","audit_sink_validated_at","revision"}`, the
+//! digest the stored bytes in lowercase hex and the time whole
+//! microseconds since the Unix epoch, each `null` while unset and never
+//! left out. It takes no query (one is ignored) and has no 404. A path
+//! under it, and a method the path does not serve (`HEAD`, `PUT`,
+//! `DELETE`, `POST`), are the router's fallback: 401 without a peer, 404
+//! with one.
+//!
 //! **The wire values come from the catalogue.** The status,
 //! `Content-Type`, `Cache-Control`, the absence of `Retry-After` and the
 //! body bytes of every 401, 403, 404 and 500 are read from
@@ -198,7 +223,11 @@
 //! tenant, and that host's egress entry; the page budget test instead adds
 //! four large sources of `ten_a` and two of `ten_b` ([`seed_read_source`]).
 //! A source read test that writes does so over the wire, as `ten_a`'s
-//! `trust_admin`.
+//! `trust_admin`. The two positive policy read tests add `adm_sec_two`;
+//! the second sets the audit sink's mirrored columns and
+//! `single_actor_mode` in raw SQL as the owner, as the deployment's
+//! startup mirror would (no route writes them; a mirrored column keeps the
+//! policy's revision), and toggles the gate over the wire.
 //!
 //! - **Positive** (`a49_pos_each_reader_reads_its_own_tenants_operations`):
 //!   every reader reads, single and listed, exactly the operations the
@@ -453,6 +482,38 @@
 //!   with sources of about 400 KB, a page cut by the 1 MiB budget holds
 //!   fewer than its `limit` and has `next`, and the pages followed by
 //!   `next` list each of the tenant's sources once, none of the other's.
+//! - **Each instance `security_admin` reads the one policy, whatever the
+//!   query**
+//!   (`a49_pos_each_instance_security_admin_reads_the_one_policy_whatever_the_query`):
+//!   the bootstrapped policy, exactly its six members, the fixture's
+//!   instance ID, the gate and `single_actor_mode` off, both audit sink
+//!   members a present `null`, revision 1, no trace of either tenant; a
+//!   second instance `security_admin` and every query (unknown, refused by
+//!   the lists, with a NUL, repeated, malformed, empty) get the same bytes;
+//!   nothing is written.
+//! - **The policy reads as the object its toggle and approve answered**
+//!   (`a49_pos_the_policy_reads_as_the_object_its_toggle_and_approve_answered`):
+//!   with the audit sink's columns set, the digest reads as the lowercase
+//!   hex of the stored bytes and the time as PostgreSQL's whole
+//!   microseconds since the Unix epoch (also for a time given with
+//!   nanosecond digits, stored rounded); under the gate the toggle's 202
+//!   leaves the read as it was and the read after the approve is the
+//!   approve's `object` byte for byte; under `single_actor_mode` the read
+//!   after each toggle's 200 is its `object` byte for byte.
+//! - **The policy read without a usable peer is one 401**
+//!   (`a49_neg_the_policy_read_without_a_usable_peer_is_one_401`): no peer
+//!   and a key that names no credential, with and without a query, get the
+//!   401 of an operation list without a peer, byte for byte, writing
+//!   nothing. The controls: the instance `security_admin` reads (200),
+//!   tenant readers get the 403.
+//! - **An unserved policy path or method is the router's answer**
+//!   (`a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer`):
+//!   a trailing slash and a segment under the path, and `PUT`, `DELETE`,
+//!   `POST` (the toggle's body) and `HEAD` on it, are the router's 404 of
+//!   an unknown path for any peer (a `HEAD` with no body) and the one 401
+//!   without one, writing nothing. `axum` adds `Allow: GET,HEAD,PATCH` to
+//!   the answer of an unserved method, with a peer or without; the module
+//!   docs of `admin_http` do not name it, so it is not compared.
 //!
 //! # Not covered here
 //!
@@ -483,6 +544,12 @@
 //!   `limit` clamp, where the 1 MiB budget cuts a page and the body sizes,
 //!   PostgreSQL's estimate and numbers beyond 64 bits, a read without any
 //!   write privilege, a `HEAD`, and a malformed path segment (400).
+//! - Of the policy read, who reads is A22's wire tests' (the role matrix,
+//!   the levers, and the missing row's 503 before bootstrap), and the rest
+//!   is the service tests' (`service/tests/admin_http_policy_read.rs`): the
+//!   column's bounds as microseconds, a digest without a validation time,
+//!   a read without any write privilege, a stale revision after a read,
+//!   and a store that cannot be reached (503 without `Retry-After`).
 //! - Export and reapply (T10.5, T14.8): not built.
 //! - The exchange rejecting names instead of generated IDs: A49's M2
 //!   stage (T21.1).
@@ -914,6 +981,9 @@ async fn seed_op(pool: &PgPool, op: &Op) {
     .await;
 }
 
+/// The instance ID [`fixture`] bootstraps.
+const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a49e1";
+
 /// The instance bootstrapped with `adm_first` ([`SEC`]); tenants `ten_a`
 /// and `ten_b`; the tenant operators of the seed constants; and [`OPS`].
 async fn fixture() -> Fixture {
@@ -923,7 +993,7 @@ async fn fixture() -> Fixture {
     bootstrap_instance(
         &mut transaction,
         &BootstrapRequest {
-            instance_id: "019a9f3c-5b2e-7c41-9d8e-0000000a49e1",
+            instance_id: INSTANCE_ID,
             admin_id: "adm_first",
             credential_id: "crd_first",
             public_identity: &key(SEC),
@@ -4381,7 +4451,8 @@ impl Fixture {
     /// the instance `security_admin`'s toggle at the bootstrapped policy's
     /// revision 1 is a pending `instance_security_policy_update` (202), and
     /// `adm_sec_two` ([`SEC_TWO`], which the caller seeds) approves it (200:
-    /// the policy, the flag on, revision 2).
+    /// the policy, exactly its six members, the flag on, revision 2, the
+    /// audit sink's two members present and `null`).
     async fn gate_on(&self) {
         let body = json!({"widening_second_approver": true, "expected_revision": 1}).to_string();
         let what = "the toggle on";
@@ -4405,6 +4476,8 @@ impl Fixture {
         let json = self.assert_ok(&answer, what);
         assert_eq!(json["result"], "applied", "{what}");
         let policy = &json["object"];
+        assert_policy_members(policy, what);
+        assert_no_audit_sink(policy, what);
         assert_eq!(policy["widening_second_approver"], true, "{what}");
         assert_eq!(policy["single_actor_mode"], false, "{what}");
         assert_eq!(policy["revision"], 2, "{what}");
@@ -5910,5 +5983,527 @@ async fn a49_pos_a_trimmed_trust_sources_page_has_next_and_its_walk_misses_no_so
         }
     }
     assert_unchanged("the walks", &before, &ledger(&fixture.pool).await);
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The instance security policy's read
+
+/// The members of the policy object, sorted: the read's, the toggle's
+/// 200's and the approve of a toggle's (one type; module docs of
+/// `admin_http`, "Objects").
+const POLICY_MEMBERS: [&str; 6] = [
+    "audit_sink_config_digest",
+    "audit_sink_validated_at",
+    "instance_id",
+    "revision",
+    "single_actor_mode",
+    "widening_second_approver",
+];
+
+/// `policy` is an object of exactly the six members of the policy
+/// ([`POLICY_MEMBERS`]): none left out (the audit sink's two included,
+/// `null` or not), none more.
+#[track_caller]
+pub(super) fn assert_policy_members(policy: &Value, what: &str) {
+    assert_eq!(
+        members_of(policy),
+        POLICY_MEMBERS,
+        "{what}: the policy's members: {policy}"
+    );
+}
+
+/// `policy`'s audit sink members are present and `null`: no sink is
+/// configured (the bootstrapped policy).
+#[track_caller]
+pub(super) fn assert_no_audit_sink(policy: &Value, what: &str) {
+    let members = policy.as_object().expect("an object");
+    for member in ["audit_sink_config_digest", "audit_sink_validated_at"] {
+        assert_eq!(
+            members.get(member),
+            Some(&Value::Null),
+            "{what}: {member} is not a present null: {policy}"
+        );
+    }
+}
+
+/// The bootstrapped policy of [`fixture`] as the read answers it: the
+/// instance's ID, the gate off, not single-actor, no audit sink, revision 1.
+fn bootstrapped_policy() -> Value {
+    json!({
+        "instance_id": INSTANCE_ID,
+        "widening_second_approver": false,
+        "single_actor_mode": false,
+        "audit_sink_config_digest": null,
+        "audit_sink_validated_at": null,
+        "revision": 1,
+    })
+}
+
+/// Queries the policy read ignores (it takes none): unknown parameters,
+/// the lists' parameters with values they refuse, a NUL, repeated and
+/// malformed ones, an empty query, and the policy's own members.
+const POLICY_QUERIES: [&str; 14] = [
+    "?x=1",
+    "?limit=0",
+    "?limit=x",
+    "?limit=4294967296",
+    "?after=a%00b",
+    "?x=1&x=2",
+    "?limit=1&limit=2",
+    "?%zz=%",
+    "?=&&=",
+    "?",
+    "?revision=2",
+    "?instance_id=other",
+    "?widening_second_approver=true",
+    "?tenant=ten_b",
+];
+
+/// The policy read's URI with `query` (`?...`, or empty for none).
+fn policy_uri(query: &str) -> String {
+    format!("{INSTANCE_SECURITY_POLICY}{query}")
+}
+
+/// A stored audit sink digest: 32 bytes whose hex has every digit and
+/// letter, so an uppercase or base64 rendering differs.
+const SINK_DIGEST: [u8; 32] = [
+    0xc0, 0xff, 0xee, 0x00, 0x0a, 0xbc, 0xde, 0xf1, 0x23, 0x45, 0x67, 0x89, 0x9a, 0xbc, 0xde, 0xf0,
+    0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0,
+];
+
+/// Another digest, the reconfigured sink's.
+const SINK_DIGEST_TWO: [u8; 32] = [
+    0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
+];
+
+/// `bytes` in lowercase hex, computed here (not with the service's
+/// encoder).
+fn lowercase_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Sets the audit sink's two mirrored columns as the deployment's startup
+/// mirror does (the owner's raw SQL, one transaction; a mirrored column
+/// keeps the revision): the digest's bytes and the validation time, given
+/// as PostgreSQL text. Returns the stored digest as PostgreSQL encodes it
+/// in hex and the stored time in whole microseconds since the Unix epoch
+/// as PostgreSQL computes it (`extract(epoch ...)` is exact `numeric`).
+async fn set_audit_sink(pool: &PgPool, digest: &[u8], validated_at: &str) -> (String, i64) {
+    let mut transaction = pool.begin().await.unwrap();
+    let stored: (String, i64) = sqlx::query_as(
+        "UPDATE instance_security_policy SET audit_sink_config_digest = $1, \
+           audit_sink_validated_at = $2::text::timestamptz \
+         RETURNING encode(audit_sink_config_digest, 'hex'), \
+           (extract(epoch FROM audit_sink_validated_at) * 1000000)::bigint",
+    )
+    .bind(digest)
+    .bind(validated_at)
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    stored
+}
+
+/// Sets the deployment's mirrored `single_actor_mode` as the startup
+/// mirror does (raw SQL; the revision stays).
+async fn set_single_actor_mode(pool: &PgPool, on: bool) {
+    let mut transaction = pool.begin().await.unwrap();
+    let updated = sqlx::query("UPDATE instance_security_policy SET single_actor_mode = $1")
+        .bind(on)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    transaction.commit().await.unwrap();
+}
+
+/// The bytes of the object of an approve's body,
+/// `{"result":"applied","operation_id":"<operation>","object":<object>}`,
+/// as the body wrote them.
+#[track_caller]
+fn approved_object<'a>(answer: &'a Answer, operation: &str, what: &str) -> &'a [u8] {
+    let body = &answer.body[..];
+    let prefix = format!(r#"{{"result":"applied","operation_id":"{operation}","object":"#);
+    assert!(
+        body.starts_with(prefix.as_bytes()) && body.ends_with(b"}"),
+        "{what}: {:?}",
+        answer.body
+    );
+    &body[prefix.len()..body.len() - 1]
+}
+
+impl Fixture {
+    /// `answer` is a policy read's 200: JSON with the catalogue's
+    /// `Cache-Control`, exactly the six members. The object is returned.
+    #[track_caller]
+    fn assert_policy(&self, answer: &Answer, what: &str) -> Value {
+        let policy = self.assert_ok(answer, what);
+        assert_policy_members(&policy, what);
+        policy
+    }
+
+    /// Both instance `security_admin`s read the policy: the same bytes,
+    /// which are `object` (the bytes of a write's or approve's object),
+    /// byte for byte. The read is returned.
+    async fn assert_policy_reads_as(&self, object: &[u8], what: &str) -> Value {
+        let answer = self.get(SEC, INSTANCE_SECURITY_POLICY).await;
+        let policy = self.assert_policy(&answer, &format!("{what}: the read"));
+        assert_eq!(
+            &answer.body[..],
+            object,
+            "{what}: the read is not the answer's object byte for byte"
+        );
+        let second = self.get(SEC_TWO, INSTANCE_SECURITY_POLICY).await;
+        assert_eq!(second, answer, "{what}: adm_sec_two's read");
+        policy
+    }
+}
+
+/// Each instance `security_admin` reads the one policy, whatever the
+/// query. The bootstrapped instance `security_admin` reads the policy (200,
+/// JSON, the catalogue's `Cache-Control`): exactly the six members, the
+/// fixture's instance ID, `widening_second_approver` and
+/// `single_actor_mode` false, both audit sink members present and `null`,
+/// revision 1, with no trace of either tenant; a second instance
+/// `security_admin`, `adm_sec_two`, gets the same bytes; every query of
+/// [`POLICY_QUERIES`] (unknown, refused by the lists, with a NUL, repeated,
+/// malformed, empty, naming the policy's members or a tenant) leaves the
+/// answer as it is, byte for byte, for both (the read takes no query: one
+/// is ignored, module docs of `admin_http`, "The instance security
+/// policy"). Nothing is written.
+#[tokio::test]
+async fn a49_pos_each_instance_security_admin_reads_the_one_policy_whatever_the_query() {
+    let fixture = fixture().await;
+    operator(
+        &fixture.pool,
+        "sec_two",
+        SEC_TWO,
+        AdminRole::SecurityAdmin,
+        None,
+    )
+    .await;
+    let before = ledger(&fixture.pool).await;
+    let what = format!("adm_first GET {INSTANCE_SECURITY_POLICY}");
+    let answer = fixture.get(SEC, INSTANCE_SECURITY_POLICY).await;
+    let policy = fixture.assert_policy(&answer, &what);
+    assert_no_audit_sink(&policy, &what);
+    assert_eq!(policy, bootstrapped_policy(), "{what}");
+    assert!(policy["revision"].is_i64(), "{what}: revision {policy}");
+    for tenant in ["ten_a", "ten_b"] {
+        assert_no_trace_of(&answer, tenant, &what);
+    }
+    assert_eq!(
+        fixture.get(SEC_TWO, INSTANCE_SECURITY_POLICY).await,
+        answer,
+        "adm_sec_two GET {INSTANCE_SECURITY_POLICY}: not the same bytes"
+    );
+    for query in POLICY_QUERIES {
+        let uri = policy_uri(query);
+        for (who, seed) in [("adm_first", SEC), ("adm_sec_two", SEC_TWO)] {
+            assert_eq!(
+                fixture.get(seed, &uri).await,
+                answer,
+                "{who} GET {uri}: the query changed the answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the policy reads", &before, &after);
+    fixture.drop().await;
+}
+
+/// The policy reads as the object its toggle and the approve of a toggle
+/// answered, byte for byte. With the audit sink's mirrored columns set in
+/// raw SQL (a 32-byte digest and a validation time with six fractional
+/// digits), the read shows the digest as the lowercase hex of the stored
+/// bytes (computed here, and by PostgreSQL's `encode`) and the time as the
+/// integer of whole microseconds since the Unix epoch that PostgreSQL's
+/// `extract(epoch ...)` gives, at revision 1. Then, under the gate (the
+/// bootstrapped `single_actor_mode` off), the instance `security_admin`'s
+/// toggle on is 202 (the read unchanged), and `adm_sec_two`'s approve is
+/// 200 with the policy as its `object`: the read after it is that object
+/// byte for byte, the earlier read with the flag on and revision 2. With
+/// another digest and a time given with seven fractional digits (stored
+/// rounded to the microsecond), the read shows them, revision still 2.
+/// Under `single_actor_mode` (set in raw SQL, revision kept), a toggle
+/// applies at once (the toggle's 200, `{"result":"applied","object":...}`):
+/// the toggle off (acknowledged) and on again, each by another instance
+/// `security_admin`, and after each the read is the toggle's object byte
+/// for byte (revision 3, then 4), and both `security_admin`s read the same
+/// bytes.
+#[tokio::test]
+async fn a49_pos_the_policy_reads_as_the_object_its_toggle_and_approve_answered() {
+    let fixture = fixture().await;
+    operator(
+        &fixture.pool,
+        "sec_two",
+        SEC_TWO,
+        AdminRole::SecurityAdmin,
+        None,
+    )
+    .await;
+
+    // The audit sink's mirrored columns: lowercase hex and microseconds.
+    let (hex, micros) =
+        set_audit_sink(&fixture.pool, &SINK_DIGEST, "2026-12-11 10:20:30.123456+00").await;
+    assert_eq!(hex, lowercase_hex(&SINK_DIGEST), "PostgreSQL's hex");
+    assert_eq!(hex.len(), 64);
+    assert_eq!(micros.rem_euclid(1_000_000), 123_456, "{micros}");
+    let mut expected = bootstrapped_policy();
+    expected["audit_sink_config_digest"] = json!(hex);
+    expected["audit_sink_validated_at"] = json!(micros);
+    let what = "the read with an audit sink";
+    let read = fixture.get(SEC, INSTANCE_SECURITY_POLICY).await;
+    let policy = fixture.assert_policy(&read, what);
+    assert_eq!(policy, expected, "{what}");
+    assert!(policy["audit_sink_validated_at"].is_i64(), "{what}");
+    assert_eq!(
+        fixture.get(SEC_TWO, INSTANCE_SECURITY_POLICY).await,
+        read,
+        "{what}: adm_sec_two's read"
+    );
+
+    // Under the gate: the toggle's 202 changes nothing; the approve's
+    // object is the read.
+    let what = "the toggle on under the gate";
+    let body = json!({"widening_second_approver": true, "expected_revision": 1}).to_string();
+    let answer = fixture
+        .send(
+            Some(&key(SEC)),
+            &Method::PATCH,
+            INSTANCE_SECURITY_POLICY,
+            &body,
+        )
+        .await;
+    let toggle = fixture.assert_pending(
+        &answer,
+        ("instance_security_policy_update", None, "adm_first"),
+        what,
+    );
+    assert_eq!(
+        fixture.get(SEC, INSTANCE_SECURITY_POLICY).await,
+        read,
+        "{what}: the read of a pending toggle"
+    );
+    let uri = format!("{}/approve", instance_op_uri(id_of(&toggle)));
+    let approve = fixture
+        .send(Some(&key(SEC_TWO)), &Method::POST, &uri, &echo(&toggle))
+        .await;
+    let json = fixture.assert_ok(&approve, what);
+    assert_eq!(json["result"], "applied", "{what}");
+    assert_policy_members(&json["object"], what);
+    let object = approved_object(&approve, id_of(&toggle), what);
+    let policy = fixture.assert_policy_reads_as(object, what).await;
+    expected["widening_second_approver"] = json!(true);
+    expected["revision"] = json!(2);
+    assert_eq!(policy, expected, "{what}");
+
+    // Another digest, and a time given with nanosecond digits.
+    let (hex, micros) = set_audit_sink(
+        &fixture.pool,
+        &SINK_DIGEST_TWO,
+        "2026-12-11 10:20:31.6543217+00",
+    )
+    .await;
+    assert_eq!(hex, lowercase_hex(&SINK_DIGEST_TWO), "PostgreSQL's hex");
+    assert_eq!(micros.rem_euclid(1_000_000), 654_322, "{micros}");
+    expected["audit_sink_config_digest"] = json!(hex);
+    expected["audit_sink_validated_at"] = json!(micros);
+    let what = "the read with another audit sink";
+    let read = fixture.get(SEC_TWO, INSTANCE_SECURITY_POLICY).await;
+    assert_eq!(fixture.assert_policy(&read, what), expected, "{what}");
+
+    // Under single_actor_mode: the toggle's 200, off and on again.
+    set_single_actor_mode(&fixture.pool, true).await;
+    expected["single_actor_mode"] = json!(true);
+    let read = fixture.get(SEC, INSTANCE_SECURITY_POLICY).await;
+    assert_eq!(
+        fixture.assert_policy(&read, "single_actor_mode on"),
+        expected,
+        "single_actor_mode on"
+    );
+    for (who, seed, on, revision) in [
+        ("adm_first", SEC, false, 2),
+        ("adm_sec_two", SEC_TWO, true, 3),
+    ] {
+        let what = format!("{who}'s toggle to {on} under single_actor_mode");
+        let mut body = json!({"widening_second_approver": on, "expected_revision": revision});
+        if !on {
+            body["acknowledge_widening"] = json!(true);
+        }
+        let answer = fixture
+            .send(
+                Some(&key(seed)),
+                &Method::PATCH,
+                INSTANCE_SECURITY_POLICY,
+                &body.to_string(),
+            )
+            .await;
+        let json = fixture.assert_ok(&answer, &what);
+        assert_eq!(json["result"], "applied", "{what}");
+        assert_policy_members(&json["object"], &what);
+        let object = written_object(&answer, &what);
+        let policy = fixture.assert_policy_reads_as(object, &what).await;
+        expected["widening_second_approver"] = json!(on);
+        expected["revision"] = json!(revision + 1);
+        assert_eq!(policy, expected, "{what}");
+    }
+    fixture.drop().await;
+}
+
+/// The policy read without a usable peer is one 401. No peer and a key
+/// that names no credential, on the policy read with and without a query,
+/// get the 401 `unauthenticated` of an operation list without a peer, byte
+/// for byte, and write nothing. The controls: the instance
+/// `security_admin` reads the bootstrapped policy (200), and usable
+/// credentials without the role (`ten_a`'s `trust_admin` and `auditor`,
+/// `ten_b`'s `trust_admin`) get the 403 `forbidden`, not the 401.
+#[tokio::test]
+async fn a49_neg_the_policy_read_without_a_usable_peer_is_one_401() {
+    let fixture = fixture().await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for query in ["", "?x=1", "?limit=0", "?after=a%00b"] {
+        let uri = policy_uri(query);
+        for (who, peer) in [
+            ("no peer", None),
+            ("an unenrolled key", Some(unenrolled.as_str())),
+        ] {
+            let what = format!("GET {uri} with {who}");
+            let answer = get_with(&fixture.router, peer, &uri, &[]).await;
+            assert_wire_error(&answer, &unauthenticated, &what);
+            assert_eq!(answer, reference, "{what}: not the 401 of a read");
+            probed += 1;
+        }
+    }
+    assert_eq!(probed, 4 * 2);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("a policy read without a usable peer", &before, &after);
+
+    // The controls: the instance security_admin reads; the role-less are
+    // 403, not 401.
+    let what = format!("adm_first GET {INSTANCE_SECURITY_POLICY}");
+    let policy = fixture.assert_policy(&fixture.get(SEC, INSTANCE_SECURITY_POLICY).await, &what);
+    assert_eq!(policy, bootstrapped_policy(), "{what}");
+    for (who, seed) in [
+        ("ten_a's trust_admin", TRUST_A),
+        ("ten_a's auditor", AUD_A),
+        ("ten_b's trust_admin", TRUST_B),
+    ] {
+        let answer = fixture.get(seed, INSTANCE_SECURITY_POLICY).await;
+        assert_wire_error(
+            &answer,
+            &forbidden,
+            &format!("{who} GET {INSTANCE_SECURITY_POLICY}"),
+        );
+    }
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the controls", &after, &controls);
+    fixture.drop().await;
+}
+
+/// An unserved policy path or method is the router's own answer. Under
+/// the policy path (a trailing slash, a segment, the instance ID as a
+/// segment, a segment with a query), and with the methods the path does
+/// not serve (`PUT`, `DELETE` and `POST`, each with the toggle's
+/// well-formed body; `HEAD`, which `axum` would answer with the read), the
+/// instance `security_admin`, `ten_a`'s `trust_admin` and `auditor` and an
+/// unenrolled key get the 404 `not_found` of an unknown path, byte for
+/// byte; without a peer, the 401 of an operation list without a peer
+/// (module docs of `admin_http`, "Routes" and "Writes": the fallback). A
+/// `HEAD` gets that answer's status (404 with a peer, 401 without), and no
+/// body; its headers (`content-length` included) are not compared, as the
+/// docs state only the status. The
+/// `Allow` header (`GET,HEAD,PATCH`) that `axum` adds to the answer of an
+/// unserved method, with a peer or without, is no documented part of it
+/// and is not compared. Nothing is written, and the policy reads as before.
+#[tokio::test]
+async fn a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer() {
+    let fixture = fixture().await;
+    let unauthenticated = wire_error("unauthenticated");
+    let not_found = wire_error("not_found");
+    let before = ledger(&fixture.pool).await;
+    let policy_before = fixture.get(SEC, INSTANCE_SECURITY_POLICY).await;
+    fixture.assert_policy(&policy_before, "the read before");
+    let reference_401 = get_with(&fixture.router, None, &list_uri("ten_a", ""), &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        "an operation list without a peer",
+    );
+    let unknown_uri = "/admin/v1/no-such-route";
+    let reference_404 = fixture.get(SEC, unknown_uri).await;
+    assert_wire_error(&reference_404, &not_found, unknown_uri);
+    let unenrolled = key(UNENROLLED);
+    let peers = [
+        ("the instance security_admin", key(SEC)),
+        ("ten_a's trust_admin", key(TRUST_A)),
+        ("ten_a's auditor", key(AUD_A)),
+        ("an unenrolled key", unenrolled),
+    ];
+    let toggle = json!({"widening_second_approver": true, "expected_revision": 1}).to_string();
+    let mut probes: Vec<(Method, String, String)> = [
+        format!("{INSTANCE_SECURITY_POLICY}/"),
+        format!("{INSTANCE_SECURITY_POLICY}/x"),
+        format!("{INSTANCE_SECURITY_POLICY}/{INSTANCE_ID}"),
+        format!("{INSTANCE_SECURITY_POLICY}/x?y=1"),
+    ]
+    .into_iter()
+    .map(|uri| (Method::GET, uri, String::new()))
+    .collect();
+    for method in [Method::PUT, Method::DELETE, Method::POST] {
+        probes.push((method, INSTANCE_SECURITY_POLICY.to_owned(), toggle.clone()));
+    }
+    for uri in [policy_uri(""), policy_uri("?x=1")] {
+        probes.push((Method::HEAD, uri, String::new()));
+    }
+    // The `Allow` header `axum` adds to the answer of a method the path
+    // does not serve is no documented part of it: it is left out of the
+    // comparison (and named in the A49 module docs). A `HEAD` is pinned to
+    // the status of the `GET` of an unknown path and no body, not to its
+    // headers (the docs state only the status).
+    let assert_answer = |answer: Answer, reference: &Answer, method: &Method, what: &str| {
+        let mut answer = answer;
+        answer.headers.remove(header::ALLOW);
+        if *method == Method::HEAD {
+            assert_eq!(answer.status, reference.status, "{what}: the status");
+            assert!(answer.body.is_empty(), "{what}: a body {:?}", answer.body);
+        } else {
+            assert_eq!(&answer, reference, "{what}: not the router's answer");
+        }
+    };
+    let mut probed = 0;
+    for (method, uri, body) in &probes {
+        for (who, peer) in &peers {
+            let what = format!("{who} {method} {uri}");
+            let answer = fixture.send(Some(peer), method, uri, body).await;
+            assert_answer(answer, &reference_404, method, &what);
+            probed += 1;
+        }
+        let what = format!("{method} {uri} without a peer");
+        let answer = fixture.send(None, method, uri, body).await;
+        assert_answer(answer, &reference_401, method, &what);
+    }
+    assert_eq!(probed, probes.len() * peers.len());
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the unserved policy paths and methods", &before, &after);
+    assert_eq!(
+        fixture.get(SEC, INSTANCE_SECURITY_POLICY).await,
+        policy_before,
+        "the read after"
+    );
     fixture.drop().await;
 }
