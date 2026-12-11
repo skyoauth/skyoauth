@@ -281,6 +281,14 @@ const STEPS: [(&str, &str); 6] = [
     ("source", "apply_locked_update"),
 ];
 
+/// The fixed SQL of the library that writes a registry table itself, outside
+/// `persistence::registry`, and so names no writer: counted as the
+/// [`CALLERS`] are, by [`MENTIONS`] (the short disable's `DISABLE_SOURCE` of
+/// `trust::source`, run only by `submit_update_steps`, and named by a unit
+/// test of the module). A constant is no function, so the probes of
+/// [`CALLERS`] do not apply to it.
+const FIXED_SQL: [&str; 1] = ["DISABLE_SOURCE"];
+
 /// The callers one level up: each function of the library, other than the
 /// [`STEPS`], that names a bare registry writer, a writer of
 /// [`REGISTRY_PRIVATE`] or a step, by the module that defines it (from the
@@ -648,6 +656,9 @@ trust/source.rs | pub(crate) async fn apply_locked_update( | apply_locked_update
 trust/source.rs | pub(crate) async fn apply_locked_update( | update_trust_source | 1
 trust/source.rs | async fn update_steps( | apply_locked_update | 1
 trust/source.rs | async fn submit_update_steps( | apply_locked_update | 1
+trust/source.rs | async fn submit_update_steps( | DISABLE_SOURCE | 1
+trust/source.rs | const DISABLE_SOURCE: &str = \"UPDATE trust_source \\ | DISABLE_SOURCE | 1
+trust/source.rs | mod tests { | DISABLE_SOURCE | 1
 operation/approval.rs | use crate::trust::{ | apply_create_version | 1
 operation/approval.rs | use crate::trust::{ | apply_enable_version | 1
 operation/approval.rs | use crate::trust::{ | apply_create_source | 1
@@ -1541,6 +1552,7 @@ fn each_writer_and_step_is_crate_private_and_named_only_where_expected() {
         .chain(REGISTRY_PRIVATE.iter().map(|(_, writer)| *writer))
         .chain(STEPS.iter().map(|(_, step)| *step))
         .chain(CALLERS.iter().map(|(_, _, caller)| *caller))
+        .chain(FIXED_SQL)
         .collect();
     let mut escapes = Vec::new();
     let mut aliases = Vec::new();

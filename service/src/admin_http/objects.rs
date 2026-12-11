@@ -29,6 +29,7 @@ use crate::persistence::registry::{
     InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion,
     TrustKeysetVersionSummary, TrustSource,
 };
+use crate::trust::DisabledSource;
 
 /// A stored time as whole microseconds since the Unix epoch (as
 /// `OperationBody.expires_at`), or [`RegistryError::UnreadableTimestamp`]
@@ -128,7 +129,10 @@ pub(super) struct SourceObject {
     review_timeout_ms: Option<i32>,
     audiences: Vec<String>,
     algorithms: Option<Vec<String>>,
-    proof_bounds: JsonObject,
+    /// Always set but in the short disable's answer of stored bounds that
+    /// cannot be rendered (`null`; [`DisabledSource`]): a source never
+    /// stores `null` there.
+    proof_bounds: Option<JsonObject>,
     assertion_profile: &'static str,
     stale_revocation_acknowledged: Option<bool>,
     replay_mode: &'static str,
@@ -154,13 +158,25 @@ impl From<TrustSource> for SourceObject {
             review_timeout_ms: source.review_timeout_ms,
             audiences: source.audiences,
             algorithms: source.algorithms,
-            proof_bounds: source.proof_bounds,
+            proof_bounds: Some(source.proof_bounds),
             assertion_profile: source.assertion_profile.as_str(),
             stale_revocation_acknowledged: source.stale_revocation_acknowledged,
             replay_mode: source.replay_mode.as_str(),
             status: source.status.as_str(),
             revision: source.revision,
         }
+    }
+}
+
+/// The short disable's answer: the source as written, its `proof_bounds`
+/// `null` when the stored value cannot be rendered (the write stands).
+impl From<DisabledSource> for SourceObject {
+    fn from(disabled: DisabledSource) -> Self {
+        let mut object = Self::from(disabled.source);
+        if !disabled.proof_bounds_rendered {
+            object.proof_bounds = None;
+        }
+        object
     }
 }
 

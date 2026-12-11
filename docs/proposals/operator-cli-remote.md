@@ -648,14 +648,22 @@ it itself; one write per invocation, never repeated:
   2026-12-11; tasks §13, "S4 write router: open tasks", (e); public-api
   API-162).
 - **Gated writes**: list the open operations (`remote operations list`,
-  instance or tenant) for one of the write's kind and plan, and read the
-  target as for updates (its family's single-object `GET` where one
-  exists, so the toggle reads
+  instance or tenant) for one of the write's kind and plan. An open
+  operation found: do not send the write again; let it be approved or
+  cancel it. None found does not mean nothing was written: under
+  `single_actor_mode` (or with the toggle off) the write may have applied
+  at once and left no operation. Then a gated update, whose target it
+  knows, reads that target as for updates (its family's single-object
+  `GET` where one exists, so the toggle reads
   `GET /admin/v1/instance-security-policy`, which has no list; else the
-  family's list) (under
-  `single_actor_mode` the write may have applied at once).
-  An open operation found: do not send the write again; let it be
-  approved or cancel it.
+  family's list). A gated create, a trust source's or a keyset version's,
+  does not know the ID the server generated, so it cannot use the
+  single-object `GET`: it follows the **Creates** rule above before it
+  sends the create again: a trust source is found by its natural key (its
+  tenant and `name`) in the family's list; a keyset version, which has no
+  natural key, is reconciled by comparing its `fingerprint` together with
+  its `effective_at` and `expires_at` in the keyset's versions read, and
+  more than one match is left to the operator to reconcile.
 - **Approve, cancel and reject**: read the operation (`remote operations
   get`): `applied` (or, after a cancel, `cancelled`, after a reject,
   `rejected`) means it committed; still

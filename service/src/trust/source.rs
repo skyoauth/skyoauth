@@ -181,7 +181,9 @@
 //!   it widens nothing).
 //!   A disable-only update is not widening: it is applied at once with
 //!   outcome `success`, without the acknowledgement, whatever the policy,
-//!   and never goes pending;
+//!   and never goes pending. The short disable ([`submit_disable_source`])
+//!   is not classified at all: it is status-only and disable-only by
+//!   construction (see "The short disable");
 //! - every other update is widening: an enable, a re-enable, a disable that
 //!   also changes another member, any other change, and a write that
 //!   changes nothing on an enabled source.
@@ -223,8 +225,9 @@
 //!    `FOR NO KEY UPDATE` (`NotFound`, `StaleRevision`) and its class; a
 //!    widening update then needs the acknowledgement, the policy row and an
 //!    enabled tenant ([`SourceWriteError::TenantDisabled`]), in that order,
-//!    and a disable-only one, the short disable included, needs none of
-//!    them (inferred: the policy row and the tenant row are locked before
+//!    and a disable-only one needs none of them; the short disable reads
+//!    only the source row's revision and has no class (inferred: the
+//!    policy row and the tenant row are locked before
 //!    the source row for every update, a disable-only one included, so one
 //!    lock order holds whatever the class the stored row later gives; a
 //!    disable-only update narrows, so a disabled tenant never refuses it,
@@ -311,9 +314,9 @@
 //!    both, which the kind checks then reject;
 //! 4. the registry write: the insert (whose foreign-key checks take
 //!    `FOR KEY SHARE` on the tenant and, for `uploaded_jwks`, the keyset) or
-//!    the compare-and-set update. Every compare-and-set takes the source
-//!    row `FOR UPDATE` until the transaction ends, whatever it changes, a
-//!    status-only write or one that changes nothing included.
+//!    the compare-and-set update. Every full compare-and-set takes the
+//!    source row `FOR UPDATE` until the transaction ends, whatever it
+//!    changes, a disable or one that changes nothing included.
 //!    `update_trust_source` always sets `name`, a column of the unique key
 //!    `(tenant_id, name)`. With the `BEFORE UPDATE` row triggers of
 //!    `trust_source` (`trust_source_immutable`, `trust_source_revision`),
@@ -325,7 +328,11 @@
 //!    a `lock_timeout`; that is, binding writes and token exchanges through
 //!    the source. The steps before it (the `FOR NO KEY UPDATE` of step 2
 //!    and the operator locks) do not block those inserts. Callers must
-//!    commit promptly after an update;
+//!    commit promptly after an update. The short disable's status-only
+//!    write sets `status` and `revision`, no column of a unique key, so its
+//!    row lock stays `FOR NO KEY UPDATE`: it neither blocks those inserts
+//!    nor waits for them (lead ruling, 2026-12-11; see "The short
+//!    disable");
 //! 5. `append_audit_event` last, which locks the tenant row
 //!    `FOR KEY SHARE` and then the chain head (migrations README, "append
 //!    audit events in this order"). It must stay after the compare-and-set.
@@ -337,8 +344,9 @@
 //! a gated request only), then the tenant row (`FOR SHARE`, a gated
 //! request only: a create and every update; see "The gate"), then the
 //! source row (`FOR NO KEY UPDATE`, update
-//! only; `FOR UPDATE` from step 4 on), then the egress entry rows
-//! (`FOR SHARE`, discovery before TokenReview), then the write's own locks,
+//! only; `FOR UPDATE` from step 4 on, but for the short disable), then the
+//! egress entry rows (`FOR SHARE`, discovery before TokenReview; none for
+//! the short disable), then the write's own locks,
 //! then the audit head. A pending request writes no source: after its
 //! entries it appends its `administrative_operation.create` event (the
 //! audit head) and then inserts the operation. An approval takes its
@@ -376,14 +384,54 @@
 //!
 //! A disable-only update, the short disable ([`submit_disable_source`])
 //! and the full replace alike, reads the tenant row `FOR SHARE` too,
-//! deliberately (lead ruling, 2026-12-11): the class is known only from
-//! the source row, which comes after the tenant row, so every update takes
-//! it, and one lock order holds whatever the class. It is never refused
-//! for the tenant's status, so the incident path's disable applies in a
-//! disabled tenant; but it waits for an uncommitted tenant status write,
-//! and a tenant status write waits for it (no `lock_timeout` bounds either
-//! wait: tasks, "S4 write router: open tasks", (f)). A cancel and a reject
-//! read no tenant row.
+//! deliberately (lead ruling, 2026-12-11): the class of a full replace is
+//! known only from the source row, which comes after the tenant row, so
+//! every update takes it, and one lock order holds whatever the class. It
+//! is never refused for the tenant's status, so the incident path's
+//! disable applies in a disabled tenant; but it waits for an uncommitted
+//! tenant status write, and a tenant status write waits for it (no
+//! `lock_timeout` bounds either wait: tasks, "S4 write router: open
+//! tasks", (f)). A cancel and a reject read no tenant row.
+//!
+//! # The short disable
+//!
+//! [`submit_disable_source`], the `PATCH`'s body of exactly
+//! `{"status":"disabled","expected_revision":n}` (public-api API-157's
+//! exception), is a status-only update (lead ruling, 2026-12-11): it never
+//! reads, compares or classifies the other members, so whether it applies
+//! does not depend on them (only its answer reads `proof_bounds`, below).
+//! Under
+//! the update's locks in its order (the operator rows, the policy row
+//! `FOR SHARE`, the tenant row `FOR SHARE`, never refused, then the source
+//! row `FOR NO KEY UPDATE`), it reads the source row's revision alone
+//! (`NotFound`, `StaleRevision`), sets `status` to `disabled` and the
+//! revision one more and no other column, and appends the
+//! `trust_source.update` event with outcome `success`, as a full-replace
+//! disable does. It has no class and needs no acknowledgement (it reads
+//! none), is never gated or pending, and reads neither the signature
+//! algorithm policy (it adds no name) nor an egress entry (it changes no
+//! destination; the full replace's disable locks none either). An already
+//! disabled source takes it the same way.
+//!
+//! Two things differ from the full replace by design. Its write sets no
+//! column of a unique key, so its row lock stays `FOR NO KEY UPDATE`
+//! (step 4): a `principal_binding` or `consumed_assertion` insert that
+//! references the source neither waits for it nor makes it wait. And it
+//! never writes `proof_bounds` or reads it through `f64`: a stored number
+//! beyond `f64` precision or range, or bounds nested deeper than
+//! `serde_json` reads (only a row written outside the service holds
+//! either), keep their bytes, and the row is still disabled. Its answer is
+//! the row as written, `proof_bounds` rendered from its `jsonb` text as
+//! every answer renders it (a number beyond precision rounded) and a number
+//! beyond range, which no answer can hold, clamped to the largest finite
+//! `f64` of its sign; bounds that still cannot be rendered (nesting that
+//! reaches `serde_json`'s recursion limit of 128, or any other parse
+//! failure) answer `null` (lead ruling, 2026-12-11: the disable always
+//! applies; a valid source never stores `null` there). The stored value is
+//! unchanged either way. Any other column that fails to decode is still an
+//! error, and the write rolls back. The `GET` of such a row, the list `GET`
+//! of the page holding it and every full replace of it still fail to
+//! decode it (500; tasks, "S4 write router: open tasks", note (k)).
 //!
 //! `FOR SHARE` on the entry conflicts with the `UPDATE` that disables it,
 //! which takes a `FOR NO KEY UPDATE` row lock, and not with another
@@ -510,9 +558,9 @@
 //! [`OperatorScope::Tenant`]: crate::persistence::registry::OperatorScope::Tenant
 //! [`AdminRole::TrustAdmin`]: crate::persistence::registry::AdminRole::TrustAdmin
 
-use std::{fmt, time::SystemTime};
+use std::{borrow::Cow, fmt, time::SystemTime};
 
-use sqlx::{Postgres, Row, Transaction, types::Json};
+use sqlx::{FromRow, Postgres, Row, Transaction, postgres::PgRow, types::Json};
 use url::Url;
 
 use super::keyset::TENANT_ENABLED;
@@ -581,6 +629,35 @@ const LOCK_SOURCE: &str = "SELECT id, tenant_id, name, kind, exact_issuer, disco
 /// changes' (Q2; see [`proof_bounds_equal`]).
 const PROOF_BOUNDS_EQUAL: &str =
     "SELECT proof_bounds = $3 FROM trust_source WHERE tenant_id = $1 AND id = $2";
+
+/// Step 2 of the short disable ([`submit_disable_source`]): the source row
+/// by tenant and ID `FOR NO KEY UPDATE`, as [`LOCK_SOURCE`], but its
+/// revision only. The short disable reads no other member.
+const LOCK_SOURCE_REVISION: &str =
+    "SELECT revision FROM trust_source WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE";
+
+/// Step 4 of the short disable: its status-only write of the row
+/// [`LOCK_SOURCE_REVISION`] locked at the expected revision. It sets
+/// `status` and `revision` (one more, as `trust_source_revision` requires)
+/// and no other column, so every other one, the `jsonb` ones included,
+/// keeps its stored bytes. Neither is a column of a unique key, so the
+/// row lock it takes is `FOR NO KEY UPDATE`, not the `FOR UPDATE` of the
+/// full compare-and-set (see the module docs, "Order and locks"). It
+/// returns every column [`TrustSource`] reads, but `proof_bounds` as an
+/// empty object and the stored one as its `jsonb` text in
+/// `proof_bounds_text` ([`rendered_bounds`]).
+const DISABLE_SOURCE: &str = "UPDATE trust_source \
+     SET status = 'disabled', revision = revision + 1 \
+     WHERE tenant_id = $1 AND id = $2 \
+     RETURNING id, tenant_id, name, kind, exact_issuer, discovery_url, jwks_keyset_id, \
+     cluster_id, token_review_endpoint, ca_bundle_ref, ca_fingerprint, reviewer_credential_ref, \
+     review_timeout_ms, audiences, algorithms, '{}'::jsonb AS proof_bounds, \
+     proof_bounds::text AS proof_bounds_text, assertion_profile, stale_revocation_acknowledged, \
+     replay_mode, status, revision";
+
+/// The largest finite `f64`, as `serde_json` writes it: the answer of a
+/// stored `proof_bounds` number beyond `f64` range ([`rendered_bounds`]).
+const MAX_FINITE: &str = "1.7976931348623157e+308";
 
 /// Step 3: the entry of one purpose with exactly this destination.
 const LOCK_ENTRY: &str = "SELECT id, status FROM egress_allowlist_entry \
@@ -1423,6 +1500,121 @@ pub(crate) async fn lock_source(
     Ok(stored)
 }
 
+/// Step 2 of the short disable ([`submit_disable_source`]), as
+/// [`lock_source`]'s, but it reads the revision alone: the row of the
+/// source `id` of `tenant_id` `FOR NO KEY UPDATE`; a missing row is
+/// [`RegistryError::NotFound`] and another revision than
+/// `expected_revision` [`RegistryError::StaleRevision`]. No other column
+/// is read, so no stored value can fail to decode or be rounded.
+async fn lock_source_revision(
+    transaction: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    id: &str,
+    expected_revision: i64,
+) -> Result<(), SourceWriteError> {
+    let revision: i64 = sqlx::query_scalar(LOCK_SOURCE_REVISION)
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(RegistryError::NotFound)?;
+    if revision != expected_revision {
+        return Err(RegistryError::StaleRevision.into());
+    }
+    Ok(())
+}
+
+/// The row [`DISABLE_SOURCE`] returns, as the short disable answers it:
+/// every column as [`TrustSource`] reads it, but `proof_bounds`, which
+/// [`rendered_bounds`] reads from its `jsonb` text.
+///
+/// Any other column that does not decode is an error, as for any read: the
+/// write rolls back. Stored bounds that cannot be rendered are not: the
+/// source is answered with
+/// [`DisabledSource::proof_bounds_rendered`] false and an empty
+/// `proof_bounds`, and the write stands.
+fn disabled_source(row: &PgRow) -> Result<DisabledSource, SourceWriteError> {
+    let mut source = TrustSource::from_row(row)?;
+    let text: &str = row.try_get("proof_bounds_text")?;
+    let rendered = rendered_bounds(text);
+    let proof_bounds_rendered = rendered.is_some();
+    source.proof_bounds = rendered.unwrap_or_default();
+    Ok(DisabledSource {
+        source,
+        proof_bounds_rendered,
+    })
+}
+
+/// The short disable's answer of a stored `proof_bounds`, from its `jsonb`
+/// text (lead ruling, 2026-12-11): as every answer renders it, each number
+/// the nearest `f64` through `serde_json`, but a number beyond `f64` range,
+/// which `serde_json` refuses and only a row written outside the service
+/// holds, renders as the largest finite `f64` of its sign
+/// ([`saturated_numbers`]). The stored value is never written: the answer
+/// may show a rounded or clamped number, the row keeps the stored one.
+///
+/// `None` when the text still does not parse into a JSON object: nesting
+/// that reaches `serde_json`'s recursion limit (128 levels; 127 parse, and
+/// PostgreSQL's `jsonb` takes far deeper), or any other parse failure (lead
+/// ruling, 2026-12-11: the disable always applies, and its answer then
+/// carries `null`).
+fn rendered_bounds(text: &str) -> Option<JsonObject> {
+    serde_json::from_str(&saturated_numbers(text)).ok()
+}
+
+/// `text`, JSON, with each number token outside every string whose value
+/// is beyond `f64` range (it parses to an infinity) replaced by the largest
+/// finite `f64` of its sign ([`MAX_FINITE`]); every other byte, every
+/// string (an object's keys included) and every other number unchanged. A
+/// string is skipped from its opening quote to the first unescaped closing
+/// one; a backslash escapes the byte after it. Both are ASCII, so no byte
+/// of a multi-byte UTF-8 character is taken for one. A number token starts
+/// at a `-` or a digit outside a string and runs over the bytes a JSON
+/// number may hold (digits, `-`, `+`, `.`, `e`, `E`); one that is not a
+/// number Rust parses is left as it is, for `serde_json` to refuse.
+fn saturated_numbers(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut saturated = String::new();
+    let (mut copied, mut at) = (0, 0);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' => {
+                at += 1;
+                while let Some(&byte) = bytes.get(at) {
+                    at += if byte == b'\\' { 2 } else { 1 };
+                    if byte == b'"' {
+                        break;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = at;
+                while bytes.get(at).is_some_and(|byte| {
+                    matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                }) {
+                    at += 1;
+                }
+                let token = &text[start..at];
+                if token.parse::<f64>().is_ok_and(f64::is_infinite) {
+                    saturated.push_str(&text[copied..start]);
+                    if token.starts_with('-') {
+                        saturated.push('-');
+                    }
+                    saturated.push_str(MAX_FINITE);
+                    copied = at;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    if copied == 0 {
+        Cow::Borrowed(text)
+    } else {
+        saturated.push_str(&text[copied..]);
+        Cow::Owned(saturated)
+    }
+}
+
 /// Step 3 of an update of `stored`: each destination of `changes` that
 /// differs byte-wise from the stored one, its syntax; each algorithm name
 /// that the stored list does not hold; then each changed destination's
@@ -1671,87 +1863,102 @@ pub async fn submit_update_source_with_flagged_event(
     check_update_request(changes)?;
     let members = UpdateMembers::Replace(changes);
     in_savepoint(transaction, async |savepoint| {
-        submit_update_steps(savepoint, submission, target, members, flagged_event_id).await
+        submit_update_steps(savepoint, submission, target, members, flagged_event_id)
+            .await
+            .map(|(gated, _)| gated)
     })
     .await
 }
 
-/// [`submit_update_source`] of `target` (the tenant, the ID and the
-/// expected revision) to the stored row's own members with `status`
-/// `disabled`: the short disable of the trust source `PATCH` (public-api
-/// API-157's exception), which names no member but the status and the
-/// revision. The changes are built from the row the update locks, after
-/// the authorization and the policy row, in the same step and under the
-/// same lock as [`submit_update_source`]'s, and then take its every step
-/// unchanged: the class (Q2) of an enabled or a disabled source written
-/// with its stored members is disable-only, so the update is applied at
-/// once with outcome `success`, without the acknowledgement, whatever the
-/// gate, the policy and the tenant's status: a disabled tenant's source,
-/// an already disabled one included, is still disabled (lead ruling,
-/// 2026-12-11). D27 has nothing to check: every member is the stored
-/// row's.
+/// The short disable of the trust source `PATCH` (public-api API-157's
+/// exception) of `target` (the tenant, the ID and the expected revision),
+/// which names no member but the status and the revision: a status-only
+/// update, disable-only by construction (lead ruling, 2026-12-11).
 ///
-/// One row is the exception: a stored `proof_bounds` number beyond `f64`
-/// precision (only a row written outside the service holds one) is
-/// rounded when the row is read, so the rebuilt members differ from the
-/// stored ones and the class is widening. A short disable never widens:
-/// `submission.acknowledge_widening` is ignored (read as false), so such a
-/// row is always [`SourceWriteError::WideningNotAcknowledged`] and nothing
-/// is written, never the rounded bounds, whatever the gate; only a full
-/// replace that names every member can write it.
+/// In a savepoint, only under `READ COMMITTED`, it takes the locks of
+/// [`submit_update_source`] in its order: the requester's rows `FOR SHARE`
+/// (with its instance `security_admin` binding, if any), the policy row
+/// `FOR SHARE`, the tenant row `FOR SHARE` (deliberately, for the one lock
+/// order; never refused), then the source row `FOR NO KEY UPDATE`, of
+/// which it reads the revision alone ([`RegistryError::NotFound`],
+/// [`RegistryError::StaleRevision`]). It then sets `status` to `disabled`
+/// and the revision one more, and no other column, and appends the
+/// `trust_source.update` event with outcome `success`: applied at once,
+/// whatever the gate, the policy and the tenant's status, an already
+/// disabled source included. It locks no egress entry (no destination
+/// changes) and reads no signature algorithm policy (no name is added).
+///
+/// It never reads, compares or classifies the other members: no class, no
+/// acknowledgement (`submission.acknowledge_widening` is not read), no
+/// tenant check, never pending, and D27 has nothing to check. So stored
+/// `proof_bounds` holding a number beyond `f64` precision or range, or
+/// nested deeper than `serde_json` reads (only a row written outside the
+/// service holds either), keep their stored bytes, and the row is still
+/// disabled. The answer is the row as written, as every answer renders it,
+/// but `proof_bounds` from its `jsonb` text: a number beyond precision
+/// rounded, one beyond range clamped to the largest finite `f64` of its
+/// sign; bounds that still cannot be rendered (nesting that reaches
+/// `serde_json`'s recursion limit of 128, or any other parse failure) are
+/// no error: the disable is written all the same, and the answer says so
+/// ([`DisabledSource::proof_bounds_rendered`] false, answered `null`; see
+/// the module docs, "The short disable"). Any other column that fails to
+/// decode is an error, and the savepoint rolls back.
 pub async fn submit_disable_source(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     target: (&str, &str, i64),
-) -> Result<Gated<TrustSource>, SourceWriteError> {
-    let submission = Submission {
-        acknowledge_widening: false,
-        ..*submission
-    };
-    in_savepoint(transaction, async |savepoint| {
-        submit_update_steps(savepoint, &submission, target, UpdateMembers::Disable, None).await
+) -> Result<DisabledSource, SourceWriteError> {
+    let (gated, proof_bounds_rendered) = in_savepoint(transaction, async |savepoint| {
+        submit_update_steps(savepoint, submission, target, UpdateMembers::Disable, None).await
     })
-    .await
+    .await?;
+    match gated {
+        Gated::Applied(source) => Ok(DisabledSource {
+            source,
+            proof_bounds_rendered,
+        }),
+        Gated::Pending(_) => unreachable!("the short disable has no class and never goes pending"),
+    }
 }
 
-/// The members an update writes: the caller's, or the stored row's with
-/// `status` `disabled` ([`submit_disable_source`]).
+/// What the short disable ([`submit_disable_source`]) answers: the source
+/// as written, and whether its stored `proof_bounds` could be rendered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisabledSource {
+    /// The row as written. Its `proof_bounds` is the stored value as the
+    /// answer renders it (a number beyond `f64` precision rounded, one
+    /// beyond its range clamped), or, when `proof_bounds_rendered` is
+    /// false, an empty object that stands for nothing stored.
+    pub source: TrustSource,
+    /// False when the stored `proof_bounds` cannot be rendered (nesting
+    /// that reaches `serde_json`'s recursion limit of 128, or any other
+    /// parse failure): the
+    /// answer then carries `null` for it. The stored value is unchanged
+    /// either way.
+    pub proof_bounds_rendered: bool,
+}
+
+/// What an update writes: the caller's members (a full replace), or the
+/// status `disabled` alone ([`submit_disable_source`]).
 #[derive(Clone, Copy)]
 enum UpdateMembers<'a> {
     Replace(&'a TrustSourceChanges),
     Disable,
 }
 
-/// The mutable members of `stored` with `status` `disabled`.
-fn disabled_members(stored: &TrustSource) -> TrustSourceChanges {
-    TrustSourceChanges {
-        name: stored.name.clone(),
-        exact_issuer: stored.exact_issuer.clone(),
-        discovery_url: stored.discovery_url.clone(),
-        token_review_endpoint: stored.token_review_endpoint.clone(),
-        ca_bundle_ref: stored.ca_bundle_ref.clone(),
-        ca_fingerprint: stored.ca_fingerprint.clone(),
-        reviewer_credential_ref: stored.reviewer_credential_ref.clone(),
-        review_timeout_ms: stored.review_timeout_ms,
-        audiences: stored.audiences.clone(),
-        algorithms: stored.algorithms.clone(),
-        proof_bounds: stored.proof_bounds.clone(),
-        assertion_profile: stored.assertion_profile,
-        stale_revocation_acknowledged: stored.stale_revocation_acknowledged,
-        replay_mode: stored.replay_mode,
-        status: Status::Disabled,
-    }
-}
-
 /// Request steps 0 to 8 of [`submit_update_source`] and
-/// [`submit_disable_source`], in its savepoint.
+/// [`submit_disable_source`], in its savepoint. The short disable is a
+/// branch of its own after the policy row, which shares only the audit
+/// append with the full replace. Returns the write and whether the
+/// answer's `proof_bounds` could be rendered (true but for a short disable
+/// of stored bounds that cannot be: [`DisabledSource`]).
 async fn submit_update_steps(
     transaction: &mut Transaction<'_, Postgres>,
     submission: &Submission<'_>,
     (tenant_id, id, expected_revision): (&str, &str, i64),
     members: UpdateMembers<'_>,
     flagged_event_id: Option<&str>,
-) -> Result<Gated<TrustSource>, SourceWriteError> {
+) -> Result<(Gated<TrustSource>, bool), SourceWriteError> {
     require_read_committed::<SourceWriteError>(transaction).await?;
     let gated =
         authorize_gated_requester::<SourceWriteError>(transaction, submission, tenant_id).await?;
@@ -1759,78 +1966,111 @@ async fn submit_update_steps(
     // update, a disable-only one included (inferred: one lock order
     // whatever the class, which only the stored row decides).
     let policy = lock_policy_shared::<SourceWriteError>(transaction).await?;
-    // Its signature algorithm policy under the same lock. A value that is
-    // not canonical is no policy at all, as a missing row (that proposal's
-    // section 2, "Fail closed on a bad value"): a widening update is then
-    // refused below with `PolicyUnavailable`, and a disable-only one, which
-    // adds no name, still applies.
-    let algorithms = match policy {
-        Some(_) => read_available_algorithm_policy::<SourceWriteError>(transaction).await?,
-        None => None,
-    };
-    let policy = policy.filter(|_| algorithms.is_some());
-    // The tenant row `FOR SHARE` after the policy row and before the source
-    // row, for every update, as the policy row: only the stored row decides
-    // the class, and one lock order holds whatever it is. Only a widening
-    // update is refused for a disabled tenant, below; a disable-only one,
-    // the short disable included, never is.
-    let tenant_enabled = lock_tenant_enabled(transaction, tenant_id).await?;
-    let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
-    let disable;
-    let changes = match members {
-        UpdateMembers::Replace(changes) => changes,
+    let requester = &gated.requester;
+    let (source, event, flagged, outcome, proof_bounds_rendered) = match members {
         UpdateMembers::Disable => {
-            disable = disabled_members(&stored);
-            &disable
-        }
-    };
-    let equal = proof_bounds_equal(transaction, &stored, &changes.proof_bounds).await?;
-    let mode = match classify_source_update(&stored, changes, equal) {
-        UpdateClass::DisableOnly => Mode::Apply(OUTCOME_SUCCESS),
-        UpdateClass::Widening => {
-            require_acknowledged::<SourceWriteError>(submission)?;
-            let mode = widening_mode::<SourceWriteError>(&gated, policy.as_ref())?;
-            if !tenant_enabled {
-                return Err(SourceWriteError::TenantDisabled);
-            }
-            mode
-        }
-    };
-    let requester = gated.requester;
-    match mode {
-        Mode::Apply(outcome) => {
-            let update = (changes, algorithms.as_ref());
-            let (source, event, flagged) =
-                apply_locked_update(transaction, &requester, &stored, update).await?;
-            let flagged_use = event.flagged_use(TRUST_SOURCE_FLAGGED);
-            append_stamped(
-                transaction,
+            // The short disable, status-only (lead ruling, 2026-12-11): the
+            // tenant row `FOR SHARE`, for the one lock order, never refused;
+            // the source row's revision under `FOR NO KEY UPDATE`; then the
+            // status and the revision alone. Nothing else of the row is read
+            // before the write; its returned row is read for the answer only.
+            lock_tenant_enabled(transaction, tenant_id).await?;
+            lock_source_revision(transaction, tenant_id, id, expected_revision).await?;
+            let row = sqlx::query(DISABLE_SOURCE)
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_one(&mut **transaction)
+                .await?;
+            // Stored bounds the answer cannot render are no error: the
+            // disable stands, its event too, and the answer says so.
+            let DisabledSource {
+                source,
+                proof_bounds_rendered,
+            } = disabled_source(&row)?;
+            let event = unstamped(requester, UPDATE_ACTION, Some(expected_revision), &source);
+            let flagged = Vec::new();
+            (
+                source,
                 event,
-                submission.event_id,
-                submission.now,
-                outcome,
+                flagged,
+                OUTCOME_SUCCESS,
+                proof_bounds_rendered,
             )
-            .await?;
-            let flagged_id = (flagged_event_id, submission.now);
-            append_flagged_names(transaction, &flagged, flagged_use, flagged_id).await?;
-            Ok(Gated::Applied(source))
         }
-        Mode::Pending => {
-            let flagged = check_update(transaction, &stored, changes, algorithms.as_ref()).await?;
-            let plan = UpdateSourcePlan::new(&requester.credential_id, &stored, changes, equal);
-            let request = PendingRequest {
-                kind: OperationKind::TrustSourceUpdate,
-                tenant_id: Some(tenant_id),
-                expected_revision: stored.revision,
-                plan: plan.to_plan(),
+        UpdateMembers::Replace(changes) => {
+            // Its signature algorithm policy under the same lock. A value
+            // that is not canonical is no policy at all, as a missing row
+            // (that proposal's section 2, "Fail closed on a bad value"): a
+            // widening update is then refused below with
+            // `PolicyUnavailable`, and a disable-only one, which adds no
+            // name, still applies.
+            let algorithms = match policy {
+                Some(_) => read_available_algorithm_policy::<SourceWriteError>(transaction).await?,
+                None => None,
             };
-            let pending =
-                insert_pending::<SourceWriteError>(transaction, submission, &requester, request)
+            let policy = policy.filter(|_| algorithms.is_some());
+            // The tenant row `FOR SHARE` after the policy row and before the
+            // source row, for every update, as the policy row: only the
+            // stored row decides the class, and one lock order holds
+            // whatever it is. Only a widening update is refused for a
+            // disabled tenant, below; a disable-only one never is.
+            let tenant_enabled = lock_tenant_enabled(transaction, tenant_id).await?;
+            let stored = lock_source(transaction, tenant_id, id, expected_revision).await?;
+            let equal = proof_bounds_equal(transaction, &stored, &changes.proof_bounds).await?;
+            let mode = match classify_source_update(&stored, changes, equal) {
+                UpdateClass::DisableOnly => Mode::Apply(OUTCOME_SUCCESS),
+                UpdateClass::Widening => {
+                    require_acknowledged::<SourceWriteError>(submission)?;
+                    let mode = widening_mode::<SourceWriteError>(&gated, policy.as_ref())?;
+                    if !tenant_enabled {
+                        return Err(SourceWriteError::TenantDisabled);
+                    }
+                    mode
+                }
+            };
+            match mode {
+                Mode::Apply(outcome) => {
+                    let update = (changes, algorithms.as_ref());
+                    let (source, event, flagged) =
+                        apply_locked_update(transaction, requester, &stored, update).await?;
+                    (source, event, flagged, outcome, true)
+                }
+                Mode::Pending => {
+                    let flagged =
+                        check_update(transaction, &stored, changes, algorithms.as_ref()).await?;
+                    let plan =
+                        UpdateSourcePlan::new(&requester.credential_id, &stored, changes, equal);
+                    let request = PendingRequest {
+                        kind: OperationKind::TrustSourceUpdate,
+                        tenant_id: Some(tenant_id),
+                        expected_revision: stored.revision,
+                        plan: plan.to_plan(),
+                    };
+                    let pending = insert_pending::<SourceWriteError>(
+                        transaction,
+                        submission,
+                        requester,
+                        request,
+                    )
                     .await?;
-            warn_flagged_keys(UPDATE_SURFACE, &stored.id, &flagged);
-            Ok(Gated::Pending(pending))
+                    warn_flagged_keys(UPDATE_SURFACE, &stored.id, &flagged);
+                    return Ok((Gated::Pending(pending), true));
+                }
+            }
         }
-    }
+    };
+    let flagged_use = event.flagged_use(TRUST_SOURCE_FLAGGED);
+    append_stamped(
+        transaction,
+        event,
+        submission.event_id,
+        submission.now,
+        outcome,
+    )
+    .await?;
+    let flagged_id = (flagged_event_id, submission.now);
+    append_flagged_names(transaction, &flagged, flagged_use, flagged_id).await?;
+    Ok((Gated::Applied(source), proof_bounds_rendered))
 }
 
 #[cfg(test)]
@@ -2121,39 +2361,187 @@ mod tests {
         classify_source_update(stored, changes, stored.proof_bounds == changes.proof_bounds)
     }
 
-    /// The short disable's members are the stored row's, every one, with
-    /// `status` `disabled`, and their class is disable-only: on a row with
-    /// every nullable member set (the kinds forbid that combination, but
-    /// the copy must not depend on the kind), enabled and disabled alike.
+    /// The short disable's statements: the lock reads the revision alone,
+    /// `FOR NO KEY UPDATE`, by tenant and ID; the write sets `status` and
+    /// `revision` and no other column, by tenant and ID, and returns every
+    /// column `TrustSource` reads, `proof_bounds` as text beside it.
     #[test]
-    fn the_short_disable_keeps_every_stored_member() {
-        for status in [Status::Enabled, Status::Disabled] {
-            let populated = TrustSource {
-                jwks_keyset_id: Some("ks_1".into()),
-                cluster_id: Some("clst_1".into()),
-                token_review_endpoint: Some("https://k8s.example/review".into()),
-                ca_bundle_ref: Some("ca_k3s".into()),
-                ca_fingerprint: Some("sha256:ca".into()),
-                reviewer_credential_ref: Some("reviewer_k3s".into()),
-                review_timeout_ms: Some(5000),
-                stale_revocation_acknowledged: Some(true),
-                ..stored(status)
-            };
-            let members = disabled_members(&populated);
-            assert_eq!(
-                members,
-                TrustSourceChanges {
-                    status: Status::Disabled,
-                    ..same(&populated)
-                },
-                "{status:?}"
-            );
-            assert_eq!(
-                classify(&populated, &members),
-                UpdateClass::DisableOnly,
-                "{status:?}"
+    fn the_short_disable_sets_the_status_and_the_revision_alone() {
+        assert_eq!(
+            LOCK_SOURCE_REVISION,
+            "SELECT revision FROM trust_source WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE"
+        );
+        let (set, returning) = DISABLE_SOURCE.split_once(" RETURNING ").unwrap();
+        assert_eq!(
+            set,
+            "UPDATE trust_source SET status = 'disabled', revision = revision + 1 \
+             WHERE tenant_id = $1 AND id = $2"
+        );
+        assert_eq!(
+            returning,
+            "id, tenant_id, name, kind, exact_issuer, discovery_url, jwks_keyset_id, \
+             cluster_id, token_review_endpoint, ca_bundle_ref, ca_fingerprint, \
+             reviewer_credential_ref, review_timeout_ms, audiences, algorithms, \
+             '{}'::jsonb AS proof_bounds, proof_bounds::text AS proof_bounds_text, \
+             assertion_profile, stale_revocation_acknowledged, replay_mode, status, revision"
+        );
+    }
+
+    /// [`MAX_FINITE`] is how `serde_json` writes the largest finite `f64`,
+    /// and reads back as it.
+    #[test]
+    fn the_clamp_is_the_largest_finite_f64() {
+        assert_eq!(serde_json::to_string(&f64::MAX).unwrap(), MAX_FINITE);
+        assert_eq!(MAX_FINITE.parse::<f64>().unwrap(), f64::MAX);
+    }
+
+    /// `n` zeros after `head`: a number as PostgreSQL writes a `numeric`
+    /// beyond `f64` range (`1e400` is `1` and 400 zeros), never with an
+    /// exponent.
+    fn digits(head: &str, n: usize) -> String {
+        format!("{head}{}", "0".repeat(n))
+    }
+
+    /// The scan replaces exactly the number tokens beyond `f64` range, of
+    /// either sign, plain or with an exponent, anywhere in the value
+    /// (nested in arrays and objects, next to every delimiter), and leaves
+    /// every other byte as it is.
+    #[test]
+    fn the_scan_clamps_each_number_beyond_range() {
+        let huge = digits("1", 400);
+        let cases = [
+            (huge.clone(), MAX_FINITE.to_owned()),
+            (format!("-{huge}"), format!("-{MAX_FINITE}")),
+            ("1e400".into(), MAX_FINITE.into()),
+            ("1E+400".into(), MAX_FINITE.into()),
+            ("-2.5e309".into(), format!("-{MAX_FINITE}")),
+            (
+                format!("{{\"a\": {huge}, \"b\": 1}}"),
+                format!("{{\"a\": {MAX_FINITE}, \"b\": 1}}"),
+            ),
+            (
+                format!("{{\"a\":[{huge},[-{huge}]],\"b\":{{\"c\":{{\"d\":1e999}}}}}}"),
+                format!(
+                    "{{\"a\":[{MAX_FINITE},[-{MAX_FINITE}]],\"b\":{{\"c\":{{\"d\":{MAX_FINITE}}}}}}}"
+                ),
+            ),
+            (
+                format!("[{huge},{huge}]"),
+                format!("[{MAX_FINITE},{MAX_FINITE}]"),
+            ),
+            (
+                "{\"k\":\"1e400\",\"n\":1e400}".to_owned(),
+                format!("{{\"k\":\"1e400\",\"n\":{MAX_FINITE}}}"),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(saturated_numbers(&text), expected, "{text}");
+        }
+    }
+
+    /// The scan leaves every string as it is, an object's keys included:
+    /// one that holds a number beyond range, one that ends in an escaped
+    /// backslash or holds an escaped quote before such a number, and one
+    /// with multi-byte characters; and every number within range: beyond
+    /// `f64` precision, the largest finite `f64` itself, one that
+    /// underflows to zero, and negative ones. A token that is no number is
+    /// left for `serde_json` to refuse.
+    #[test]
+    fn the_scan_leaves_strings_and_numbers_within_range() {
+        let huge = digits("1", 400);
+        let max = digits("17976931348623157", 292);
+        let unchanged = [
+            format!("{{\"{huge}\": 1}}"),
+            format!("{{\"a\": \"{huge}\"}}"),
+            "{\"1e400\": \"-1e400\"}".to_owned(),
+            format!("{{\"a\": \"x\\\" {huge} \\\"\"}}"),
+            format!("{{\"a\\\\\": \"\\\\\", \"b\": \"\\u0022{huge}\"}}"),
+            format!("{{\"é{huge}ü\": \"✓ {huge}\"}}"),
+            "{\"skew\": 0.10000000000000000001, \"max_ttl_s\": 18446744073709551617}".to_owned(),
+            format!("{{\"a\": {max}, \"b\": -{max}}}"),
+            format!("{{\"a\": 0.{}1}}", "0".repeat(400)),
+            "[-1, -0, 0, 1.5e3, -2E-3, true, false, null]".to_owned(),
+            "{\"a\": 1e, \"b\": --1}".to_owned(),
+            String::new(),
+            "\"unterminated \\".to_owned(),
+        ];
+        for text in unchanged {
+            assert!(
+                matches!(saturated_numbers(&text), Cow::Borrowed(same) if same == text),
+                "{text}"
             );
         }
+        // After an escaped backslash ends a string, the number after it is
+        // a token again.
+        assert_eq!(
+            saturated_numbers(&format!("{{\"a\\\\\": {huge}}}")),
+            format!("{{\"a\\\\\": {MAX_FINITE}}}")
+        );
+    }
+
+    /// The answer of stored bounds: within range, exactly what the read of
+    /// the `jsonb` column gives (`serde_json` of the same text); beyond
+    /// range, the largest finite `f64`; a string beyond range is a string.
+    /// Text that is not a JSON object is not rendered (`None`), never a
+    /// panic.
+    #[test]
+    fn the_rendered_bounds_clamp_only_numbers_beyond_range() {
+        let huge = digits("1", 400);
+        let stored = "{\"skew\": 0.10000000000000000001, \"max_ttl_s\": 18446744073709551617}";
+        assert_eq!(
+            rendered_bounds(stored).unwrap(),
+            serde_json::from_str::<JsonObject>(stored).unwrap()
+        );
+        assert!(serde_json::from_str::<JsonObject>(&format!("{{\"a\": {huge}}}")).is_err());
+        let clamped =
+            rendered_bounds(&format!("{{\"a\": [{huge}, -{huge}], \"s\": \"{huge}\"}}")).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(clamped),
+            serde_json::json!({"a": [f64::MAX, -f64::MAX], "s": huge})
+        );
+        for text in [
+            "[1]",
+            "{\"a\": 1e}",
+            "",
+            "{\"a\": 1} x",
+            "\"unterminated \\",
+        ] {
+            assert_eq!(rendered_bounds(text), None, "{text}");
+        }
+    }
+
+    /// `{"a": ` then `depth` nested arrays, as `jsonb` prints them: the
+    /// object is one more level.
+    fn nested(depth: usize, inner: &str) -> String {
+        format!(
+            "{{\"a\": {}{inner}{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    }
+
+    /// Bounds nested to `serde_json`'s recursion limit (128) or beyond are
+    /// not rendered (`None`), whatever they hold, and nothing panics or
+    /// overflows the stack; bounds within it are, beyond-range numbers
+    /// clamped. The edge is `serde_json`'s: its limit of 128 counts the
+    /// level that reaches it, so 127 levels render and 128 do not.
+    #[test]
+    fn the_rendered_bounds_of_nesting_beyond_the_recursion_limit_are_none() {
+        let huge = digits("1", 400);
+        for depth in [127, 199, 10_000] {
+            assert_eq!(rendered_bounds(&nested(depth, "1")), None, "{depth}");
+            assert_eq!(rendered_bounds(&nested(depth, &huge)), None, "{depth}");
+        }
+        let within = rendered_bounds(&nested(126, &huge)).unwrap();
+        let mut value = &within["a"];
+        for _ in 0..126 {
+            value = &value[0];
+        }
+        assert_eq!(value.as_f64(), Some(f64::MAX));
+        assert_eq!(
+            rendered_bounds(&nested(100, "1")).unwrap(),
+            serde_json::from_str::<JsonObject>(&nested(100, "1")).unwrap()
+        );
     }
 
     /// Q2: a disable that changes nothing else is not widening; an enable,

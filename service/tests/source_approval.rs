@@ -65,7 +65,7 @@ use skyoauth_service::{
         },
     },
     trust::{
-        SourceAudit, SourceWriteError, submit_create_source,
+        DisabledSource, SourceAudit, SourceWriteError, submit_create_source,
         submit_create_source_with_flagged_event, submit_disable_source, submit_update_source,
         submit_update_source_with_flagged_event,
         test_support::{create_source, update_source},
@@ -558,6 +558,15 @@ fn applied(result: Submitted) -> TrustSource {
         Ok(Gated::Applied(source)) => source,
         other => panic!("not applied: {other:?}"),
     }
+}
+
+/// A short disable's result as a [`Submitted`]: the rows here hold
+/// renderable `proof_bounds`, so an applied disable carries them rendered.
+fn disable_submitted(result: Result<DisabledSource, SourceWriteError>) -> Submitted {
+    result.map(|disabled| {
+        assert!(disabled.proof_bounds_rendered, "{disabled:?}");
+        Gated::Applied(disabled.source)
+    })
 }
 
 /// An ungated write's audit input.
@@ -3192,16 +3201,17 @@ async fn submit_disable(
     let result =
         submit_disable_source(&mut transaction, &submission, ("ten_a", id, revision)).await;
     transaction.commit().await.unwrap();
-    result
+    disable_submitted(result)
 }
 
-/// The short disable never widens, whatever the caller's acknowledgement:
-/// on a row whose `proof_bounds` holds a number beyond `f64` precision
-/// (written by raw SQL), the members rebuilt from the row as read round it,
-/// so the update would widen; with the acknowledgement it is still
-/// `WideningNotAcknowledged`, under the gate and with it off, and the
-/// stored bounds are never rewritten. On a row the service wrote, the same
-/// call with the acknowledgement is a disable-only update.
+/// The short disable is status-only: it reads neither the acknowledgement
+/// nor the other members, so on a row whose `proof_bounds` holds a number
+/// beyond `f64` precision (written by raw SQL), with the acknowledgement
+/// and without, under the gate, with it off and under `single_actor_mode`,
+/// it applies at once (the revision one more, outcome `success`, no
+/// operation) and the stored bounds keep their bytes; the answer renders
+/// them as every read does (rounded). On a row the service wrote, the same
+/// call with the acknowledgement is the same disable.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_ignores_the_acknowledgement() {
@@ -3226,18 +3236,34 @@ async fn a_short_disable_ignores_the_acknowledgement() {
         stored_bounds.contains("1.50000000000000000001"),
         "{stored_bounds}"
     );
+    let mut revision = 2;
     for (widening, single) in [(true, false), (false, false), (true, true)] {
         set_policy(&pool, widening, single).await;
-        let before = snapshot(&pool).await;
         for ack in [true, false] {
-            refused(
-                submit_disable(&pool, "op_x", ack, ("src_1", 2)).await,
-                "WideningNotAcknowledged",
+            let op = format!("op_ack_{revision}");
+            let disabled = applied(submit_disable(&pool, &op, ack, ("src_1", revision)).await);
+            revision += 1;
+            assert_eq!(
+                (disabled.status, disabled.revision),
+                (Status::Disabled, revision)
             );
+            assert_eq!(
+                Value::Object(disabled.proof_bounds),
+                json!({"max_ttl_s": 600, "skew": 1.5})
+            );
+            let event = last_event(&pool).await;
+            assert_eq!(
+                (event.3.as_str(), event.4.as_str(), event.7.as_str()),
+                ("trust_source.update", "src_1", "success")
+            );
+            assert_eq!(bounds().await, stored_bounds);
         }
-        assert_eq!(snapshot(&pool).await, before);
-        assert_eq!(bounds().await, stored_bounds);
     }
+    let operations: i64 = sqlx::query_scalar("SELECT count(*) FROM administrative_operation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0);
     let source = direct_create(&pool, &uploaded("src_2")).await;
     set_policy(&pool, true, false).await;
     let disabled = applied(submit_disable(&pool, "op_2", true, ("src_2", 1)).await);
@@ -3250,6 +3276,128 @@ async fn a_short_disable_ignores_the_acknowledgement() {
         }
     );
     assert_eq!(last_event(&pool).await.7, "success");
+    db.drop([pool]).await;
+}
+
+/// The short disable's locks, held until its transaction ends: the
+/// requester's rows and the policy row and the tenant row `FOR SHARE` (an
+/// update of each waits, another `FOR SHARE` does not), and the source row
+/// `FOR NO KEY UPDATE` (status-only, it sets no column of a unique key):
+/// another writer of the row waits, a foreign-key check's `FOR KEY SHARE`
+/// does not, unlike the full replace's `FOR UPDATE`. No egress entry is
+/// locked (no destination changes).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_holds_its_locks_in_order() {
+    let (db, pool) = seeded().await;
+    direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    set_policy(&pool, true, false).await;
+    let mut held = pool.begin().await.unwrap();
+    let submission = submission("key_trust", "op_held", "evt_held", false);
+    let result = submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await;
+    assert_eq!(applied(disable_submitted(result)).status, Status::Disabled);
+    for (table, column, id) in [
+        ("admin_identity", "id", "adm_trust"),
+        ("admin_credential", "id", "crd_adm_trust"),
+        ("admin_role_binding", "id", "rb_trust"),
+        ("instance_security_policy", "instance_id", INSTANCE_ID),
+        ("tenant", "id", "ten_a"),
+    ] {
+        assert!(
+            conflicts(&pool, table, column, id, "FOR NO KEY UPDATE").await,
+            "{table}"
+        );
+        assert!(
+            !conflicts(&pool, table, column, id, "FOR SHARE").await,
+            "{table}"
+        );
+    }
+    assert!(conflicts(&pool, "trust_source", "id", "src_0", "FOR SHARE").await);
+    assert!(!conflicts(&pool, "trust_source", "id", "src_0", "FOR KEY SHARE").await);
+    for entry in ["egr_disc", "egr_disc_2"] {
+        assert!(
+            !conflicts(&pool, "egress_allowlist_entry", "id", entry, "FOR UPDATE").await,
+            "{entry}"
+        );
+    }
+    held.rollback().await.unwrap();
+    db.drop([pool]).await;
+}
+
+/// The short disable waits for an uncommitted write of the tenant row
+/// without holding the source row (the tenant row comes first), and for an
+/// uncommitted write of the source row, after which it reads the committed
+/// revision: `StaleRevision` when that write committed a new one, applied
+/// at the expected one when it rolled back.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_waits_for_the_tenant_row_and_the_source_row() {
+    let (db, pool) = seeded().await;
+    direct_create(&pool, &oidc("src_0", DISCOVERY)).await;
+    set_policy(&pool, true, false).await;
+    let spawn_disable = |mut connection: PgConnection, revision: i64| {
+        tokio::spawn(async move {
+            let event_id = format!("evt_wait_{revision}");
+            let submission = submission("key_trust", "op_wait", &event_id, false);
+            let mut transaction = connection.begin().await.unwrap();
+            let result =
+                submit_disable_source(&mut transaction, &submission, ("ten_a", "src_0", revision))
+                    .await;
+            transaction.commit().await.unwrap();
+            connection.close().await.unwrap();
+            disable_submitted(result)
+        })
+    };
+
+    // The tenant row: the source row stays free while the disable waits.
+    let (mut writer, writer_pid) = connection(&pool).await;
+    let mut writing = writer.begin().await.unwrap();
+    sqlx::query("UPDATE tenant SET revision = revision + 1 WHERE id = 'ten_a'")
+        .execute(&mut *writing)
+        .await
+        .unwrap();
+    let (waiting, pid) = connection(&pool).await;
+    let task = spawn_disable(waiting, 1);
+    wait_until_blocked(&pool, pid, writer_pid, &task).await;
+    assert!(!conflicts(&pool, "trust_source", "id", "src_0", "FOR UPDATE").await);
+    writing.commit().await.unwrap();
+    writer.close().await.unwrap();
+    let row = applied(finished(task).await);
+    assert_eq!((row.status, row.revision), (Status::Disabled, 2));
+
+    // The source row: a committed revision change makes it stale, a rolled
+    // back one leaves it applied at the expected revision.
+    for (commit, expected) in [(true, "Registry(StaleRevision)"), (false, "")] {
+        let (mut writer, writer_pid) = connection(&pool).await;
+        let mut writing = writer.begin().await.unwrap();
+        sqlx::query("UPDATE trust_source SET revision = revision + 1 WHERE id = 'src_0'")
+            .execute(&mut *writing)
+            .await
+            .unwrap();
+        let revision = source_row(&pool, "src_0").await.unwrap().revision;
+        let event_before = last_event(&pool).await;
+        let (waiting, pid) = connection(&pool).await;
+        let task = spawn_disable(waiting, revision);
+        wait_until_blocked(&pool, pid, writer_pid, &task).await;
+        if commit {
+            writing.commit().await.unwrap();
+        } else {
+            writing.rollback().await.unwrap();
+        }
+        writer.close().await.unwrap();
+        let result = finished(task).await;
+        if commit {
+            refused(result, expected);
+            assert_eq!(last_event(&pool).await, event_before);
+            let row = source_row(&pool, "src_0").await.unwrap();
+            assert_eq!((row.status, row.revision), (Status::Disabled, revision + 1));
+        } else {
+            let row = applied(result);
+            assert_eq!(row.revision, revision + 1);
+            assert_eq!(last_event(&pool).await.7, "success");
+        }
+    }
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
 
@@ -4741,7 +4889,9 @@ async fn a_disable_only_update_waits_for_the_tenant_row_and_then_applies() {
         let event_id = format!("evt_held_{case}");
         let submission = submission("key_trust", "op_held", &event_id, false);
         let result = if case == "short" {
-            submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await
+            disable_submitted(
+                submit_disable_source(&mut held, &submission, ("ten_a", "src_0", 1)).await,
+            )
         } else {
             let changes = with_status(&full, Status::Disabled);
             submit_update_source(&mut held, &submission, "ten_a", "src_1", 1, &changes).await
@@ -4778,7 +4928,10 @@ async fn a_disable_only_update_waits_for_the_tenant_row_and_then_applies() {
             let submission = submission("key_trust", &op, &event_id, false);
             let mut transaction = connection.begin().await.unwrap();
             let result = if case == "short" {
-                submit_disable_source(&mut transaction, &submission, ("ten_a", "src_0", 1)).await
+                disable_submitted(
+                    submit_disable_source(&mut transaction, &submission, ("ten_a", "src_0", 1))
+                        .await,
+                )
             } else {
                 submit_update_source(&mut transaction, &submission, "ten_a", "src_1", 1, &changes)
                     .await

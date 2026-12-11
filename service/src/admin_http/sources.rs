@@ -14,6 +14,12 @@
 //! the stored row, never the caller), the gate (`acknowledge_widening`, the
 //! policy row, the mode), the destination syntax, the algorithm names and
 //! the signature algorithm policy, the egress entries and the audit events.
+//! The short disable is status-only: it sets `status` and the revision,
+//! reads and classifies no other member, and is never gated or refused for
+//! the tenant's status; stored `proof_bounds` its answer cannot render
+//! answer `null` ([`SourceObject`] from
+//! [`DisabledSource`](crate::trust::DisabledSource)), and the disable
+//! stands.
 //! A route adds no check of its own: a source is locked by the path's
 //! tenant and its ID, so a source of another tenant is the 404 of a
 //! missing one, after the authorization.
@@ -328,8 +334,11 @@ pub(super) async fn create(
 /// `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`: a
 /// disable-only update applies at once (200), without the acknowledgement;
 /// a widening one applies (200) or waits for a second approver (202), as a
-/// create. The short disable ([`DisableBody`]) is the disable-only update
-/// of the stored members ([`submit_disable_source`]).
+/// create. The short disable ([`DisableBody`]) is a status-only update,
+/// disable-only by construction ([`submit_disable_source`]): applied at
+/// once (200) once authorized at the expected revision, never pending,
+/// its answer's `proof_bounds` `null` when the stored value cannot be
+/// rendered.
 pub(super) async fn update(
     State(state): State<AdminState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -359,7 +368,8 @@ pub(super) async fn update(
                     expected_revision, ..
                 }) => {
                     let target = (tenant_id.as_str(), source_id.as_str(), expected_revision);
-                    submit_disable_source(transaction, &submission, target).await?
+                    let disabled = submit_disable_source(transaction, &submission, target).await?;
+                    return Ok(Written::Updated(SourceObject::from(disabled)));
                 }
                 PatchBody::Replace(body) => {
                     let (changes, expected_revision, acknowledge_widening) = body.into_changes();
