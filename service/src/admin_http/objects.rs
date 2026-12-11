@@ -1,7 +1,8 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
 //! slices reuse them): a keyset version, a trust source and the instance
 //! security policy, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write will. The registry models derive no `Serialize`, so each
+//! direct write will; a keyset's versions read lists each version as the
+//! same [`KeysetVersionObject`]. The registry models derive no `Serialize`, so each
 //! body is built here, member by member, from the row the library returned
 //! (see the module docs of [`crate::admin_http`], "Objects").
 //!

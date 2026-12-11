@@ -532,7 +532,8 @@ mod tests {
 
     use super::*;
     use crate::admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, admin_router, finish, routes,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES, admin_router,
+        finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1285,16 +1286,19 @@ mod tests {
 
     /// What a route answers with a peer, by method: its own handler for a
     /// write method that `writes` lists for it (`Some(true)`) and for the
-    /// `GET` of a read of [`ADMIN_ROUTES`] (`Some(false)`), the fallback
-    /// (404) for any other method (`None`). Built from both tables, so a
-    /// path that is a read and a write expects both handlers.
+    /// `GET` of a read of [`ADMIN_ROUTES`] or [`KEYSET_READ_ROUTES`]
+    /// (`Some(false)`), the fallback (404) for any other method (`None`).
+    /// Built from the tables, so a path that is a read and a write (the
+    /// keyset versions) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
         {
             Some(true)
-        } else if ADMIN_ROUTES.contains(&route) && method == Method::GET {
+        } else if (ADMIN_ROUTES.contains(&route) || KEYSET_READ_ROUTES.contains(&route))
+            && method == Method::GET
+        {
             Some(false)
         } else {
             None

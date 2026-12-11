@@ -38,7 +38,10 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{ADMIN_WRITE_ROUTES, AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{
+        ADMIN_WRITE_ROUTES, AdminState, KEYSET_READ_ROUTES, admin_router,
+        test_support::with_admin_peer,
+    },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{Clock, DigestEnvelope, Gated, PendingOperation, Submission},
@@ -1080,7 +1083,8 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 
 /// Every write route: no peer, and a credential that authenticates no one,
 /// is 401 with any body; every other method of a route is 404 with a usable
-/// credential (401 without); nothing is written.
+/// credential (401 without), but the `GET` of the keyset versions read, 403
+/// for a credential without the tenant's `trust_admin`; nothing is written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_needs_a_usable_credential() {
@@ -1128,7 +1132,14 @@ async fn every_write_route_needs_a_usable_credential() {
             let answer = send(&router, None, other.clone(), &uri, &body).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
-            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{other} {uri}");
+            // The keyset versions path is also a read, which an instance
+            // `security_admin` without the tenant's `trust_admin` may not do.
+            let expected = if other == Method::GET && KEYSET_READ_ROUTES.contains(&route) {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(answer.status, expected, "{other} {uri}");
         }
     }
     assert_eq!(snapshot(&pool).await, before);

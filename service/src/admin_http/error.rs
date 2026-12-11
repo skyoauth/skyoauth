@@ -130,6 +130,8 @@ pub struct AdminHttpError {
 impl AdminHttpError {
     /// No verified peer identity (see [`super::AdminPeer`]).
     pub const UNAUTHENTICATED: Self = Self::of(ErrorCode::Unauthenticated);
+    /// A usable credential without the role and scope the request needs.
+    pub const FORBIDDEN: Self = Self::of(ErrorCode::Forbidden);
     /// The one `NotFound` of every admin path.
     pub const NOT_FOUND: Self = Self::of(ErrorCode::NotFound);
     /// A malformed request.
