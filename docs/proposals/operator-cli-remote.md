@@ -26,8 +26,8 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   the lead; see [Open questions](#open-questions)): the new `rustls` edge
   of `operator/` is approved for S9a; the file key source on Windows is
   accepted until S9c with no protection checked, the residual documented
-  and the help warning of it (option (b); inferred, until the lead
-  confirms the reading with the user), so every `remote` command runs on
+  and the help warning of it (option (b); the reading confirmed by the
+  user, 2026-12-11, relayed by the lead), so every `remote` command runs on
   Windows. Still open for the user: real OS and hardware signer adapters
   for S9c, and the exit code of a pending gated write (a lead interim
   until then).
@@ -481,7 +481,7 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write; after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. The file key source is accepted on Windows (option (b), inferred), so no `remote` command exits 2 for its platform. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. The file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -618,13 +618,13 @@ Windows keystores in CI need their own setup).
 - **Windows** (lead, 2026-12-03, item 13): no ACL check is claimed; the
   permission bits have no equivalent `std` reads, as for D1's seed file.
   The user accepted the file key source on Windows with no protection
-  checked until S9c (open question 2, decided 2026-12-04; read as option
-  (b), inferred): the residual is documented and the help warns of it, as
-  D1 does for the seed file. The lead's earlier recommendation, to refuse
-  the file key source on Windows in S9a (exit 2 with fixed text before any
-  file is read, as D2's online commands do), is not taken unless the
-  reading of the ruling as option (b) is corrected. The binary and its TLS
-  stack build and are tested there.
+  checked until S9c (open question 2, decided 2026-12-04; option (b),
+  confirmed by the user, 2026-12-11, relayed by the lead): the residual is
+  documented and the help warns of it, as D1 does for the seed file. The
+  lead's earlier recommendation, to refuse the file key source on Windows
+  in S9a (exit 2 with fixed text before any file is read, as D2's online
+  commands do), is not taken. The binary and its TLS stack build and are
+  tested there.
 
 ## Tests
 
@@ -709,7 +709,7 @@ Windows keystores in CI need their own setup).
 - **Per platform:** the `operator` job runs on ubuntu, macOS and Windows;
   the owner and mode refusal is Unix only. The Windows leg runs the
   `remote` commands against the test acceptor with the file key source
-  (option (b), inferred): the key file is read with no protection check,
+  (option (b), decided 2026-12-11): the key file is read with no protection check,
   the help's residual warning is asserted (pick), and the TLS client builds and
   passes its in-memory tests; the owner and mode cases do not run there.
 - **Pin test** of the `rustls` line and lock entry (above).
@@ -730,21 +730,22 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
    every target 11 plus 10 Windows crates). It widens the trust surface;
    the lead recommends approval. **Decided** (the user, 2026-12-04,
    relayed by the lead): approved for S9a.
-2. **User decision: Windows key-file protection until S9c.** **Decided**
-   (the user, 2026-12-04, relayed by the lead): accepted until S9c, that
-   is the file key source on Windows with no protection checked, read as
-   option (b) (inferred, until the lead confirms with the user). Its
+2. **User decision: Windows key-file protection until S9c.** **Decided,
+   option (b)** (the user, 2026-12-04, relayed by the lead: accepted until
+   S9c; option (b) confirmed by the user, 2026-12-11, relayed by the
+   lead): the file key source on Windows with no protection checked until
+   S9c, the residual documented and the help warning of it. Its
    consequences: no `remote` command exits 2 on Windows for its platform
    (Exit codes), and the Windows `operator` CI leg runs the `remote`
-   commands (Tests, "Per platform"). Options:
+   commands (Tests, "Per platform"). The options as put to the user:
    (a) refuse the file key source on Windows in S9a (exit 2, as D2's online
    commands) until a Windows adapter exists; (b) accept it with no
    protection checked, the residual documented and the help warning of it,
    as D1 does for the seed file; (c) check the file's ACL and owner, which
-   needs Windows API calls (FFI or a new crate). The lead recommends (a)
-   unless the user accepts the residual of (b). With (a) and S9c's adapters
-   unsupported, Windows has no working `remote` command in M1a, which the
-   user should weigh against ADR-013 item 6 and T13.7's Windows rehearsal.
+   needs Windows API calls (FFI or a new crate). The lead recommended (a)
+   unless the user accepted the residual of (b); the user did. With (a)
+   and S9c's adapters unsupported, Windows would have had no working
+   `remote` command in M1a (ADR-013 item 6, T13.7's Windows rehearsal).
 3. **User decision: S9c adapters.** The seam with every OS and hardware
    adapter unsupported in M1a (proposed), or real adapters, each with its
    FFI or new crate ([S9c](#s9c-the-signer-seam)).
