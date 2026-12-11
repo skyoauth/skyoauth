@@ -1360,6 +1360,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_an_operator_kind_operation_on_a_tenants_path_is_the_answer_to_a_missing_one",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_tenants_reads_never_show_an_operator_kind_operation",
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401",
+  "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401",
 ]
 
 [[scenario.stage]]

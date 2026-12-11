@@ -242,9 +242,19 @@
 //!   routes naming the operator-kind operations, with no peer (a well-formed
 //!   body, and `[]`) or a key that names no credential, get the 401 of a
 //!   read without a peer, byte for byte, and write nothing; every write
-//!   route of `ADMIN_WRITE_ROUTES` is probed by it or by the keyset 401
-//!   test. The controls: `ten_a`'s `trust_admin` gets its 403 and the
-//!   instance `security_admin` the 404 of a missing target, not the 401.
+//!   route of `ADMIN_WRITE_ROUTES` is probed by it, by the keyset 401 test
+//!   or by the trust source 401 test. The controls: `ten_a`'s `trust_admin`
+//!   gets its 403 and the instance `security_admin` the 404 of a missing
+//!   target, not the 401.
+//! - **A trust source write without a usable peer is one 401**
+//!   (`a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401`): the
+//!   create and the update (S4-2) on `ten_a`'s, `ten_b`'s and an unknown
+//!   tenant's path, naming a missing source, with no peer (a well-formed
+//!   body, and `[]`) or a key that names no credential, get the 401 of a
+//!   read without a peer, byte for byte, and write nothing. The controls:
+//!   usable credentials (the other tenant's `trust_admin`, the tenant's
+//!   `auditor`, its `trust_admin` on a missing source) get their 403 or
+//!   404, not the 401.
 //!
 //! # Not covered here
 //!
@@ -253,16 +263,18 @@
 //!   for the canonicalization, S5 for enrolment and credential state (the
 //!   lead's split; tasks §13 does not say).
 //! - The other writes: the router exposes no write of a tenant's object but
-//!   the keyset version writes (none of `admin`'s audited workload writes,
-//!   no trust source or keyset write; the operator writes are an instance
+//!   the keyset version and trust source writes (none of `admin`'s audited
+//!   workload writes, no keyset write; the operator writes are an instance
 //!   `security_admin`'s and name no tenant, so they have no cross-tenant
 //!   probe but the operations of their kinds), so no cross-tenant probe of
 //!   another goes over the wire; the typed write probe is [`super::a49`]'s
 //!   (`a49_neg_other_tenants_principal_id_is_not_found_as_a_missing_one`).
-//! - Of the S4-1 and S4-3 routes, everything but what an answer tells of
-//!   another tenant (see above): an approve that applies (the fixture's
-//!   plans are no real plans), the toggle's own behaviour, a gated keyset
-//!   create or enable (202) and its approval, and the routes' other
+//! - Of the S4-1, S4-2 and S4-3 routes, everything but what an answer
+//!   tells of another tenant (see above): an approve that applies (the
+//!   fixture's plans are no real plans), the toggle's own behaviour, a
+//!   gated keyset create or enable or trust source create or update (202)
+//!   and its approval, the trust source writes' cross-tenant 403 and 404
+//!   (`service/tests/admin_http_sources.rs`), and the routes' other
 //!   refusals are the service tests'.
 //! - Export and reapply (T10.5, T14.8): not built.
 //! - The exchange rejecting names instead of generated IDs: A49's M2
@@ -284,7 +296,8 @@ use skyoauth_service::{
     admin_http::{
         ADMIN_WRITE_ROUTES, AdminState, INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS,
         OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES,
-        OPERATORS, TENANT_CANCEL, admin_router, test_support::with_admin_peer,
+        OPERATORS, TENANT_CANCEL, TRUST_SOURCE, TRUST_SOURCES, admin_router,
+        test_support::with_admin_peer,
     },
     jwk::{KNOWN_ALGORITHMS, validate_keyset},
     persistence::{
@@ -2247,6 +2260,123 @@ async fn a49_neg_a_keyset_write_without_a_usable_peer_is_one_401() {
 }
 
 // ---------------------------------------------------------------------------
+// The trust source routes
+
+/// The two trust source writes (S4-2) on `tenant`'s path naming `source`,
+/// each with a well-formed body: the create (an enabled `oidc_discovery`
+/// source, acknowledged) and the disable-only update at revision 1.
+fn source_writes(tenant: &str, source: &str) -> [(Method, String, String); 2] {
+    let mut members = json!({
+        "name": "a49-source",
+        "exact_issuer": "https://issuer.example",
+        "discovery_url": "https://issuer.example/.well-known/openid-configuration",
+        "token_review_endpoint": null,
+        "ca_bundle_ref": null,
+        "ca_fingerprint": null,
+        "reviewer_credential_ref": null,
+        "review_timeout_ms": null,
+        "audiences": ["https://identity.example.com"],
+        "algorithms": ["ES256"],
+        "proof_bounds": {},
+        "assertion_profile": "on_demand_jwt",
+        "stale_revocation_acknowledged": null,
+        "replay_mode": "single_use",
+        "status": "disabled",
+    });
+    let mut create = members.clone();
+    create["kind"] = json!("oidc_discovery");
+    create["jwks_keyset_id"] = Value::Null;
+    create["status"] = json!("enabled");
+    create["acknowledge_widening"] = json!(true);
+    members["expected_revision"] = json!(1);
+    [
+        (
+            Method::POST,
+            TRUST_SOURCES.replace("{tenant}", tenant),
+            create.to_string(),
+        ),
+        (
+            Method::PATCH,
+            TRUST_SOURCE
+                .replace("{tenant}", tenant)
+                .replace("{source}", source),
+            members.to_string(),
+        ),
+    ]
+}
+
+/// Without a usable peer, the trust source create and update (S4-2) are
+/// one 401 `unauthenticated`, byte for byte the 401 of a read without a
+/// peer, on `ten_a`'s, `ten_b`'s and an unknown tenant's path, naming a
+/// source that does not exist: with no peer (a well-formed body, and `[]`),
+/// and with a verified key that names no credential (a well-formed body:
+/// with a peer, the body is read first). None of them writes anything. The
+/// controls: usable credentials get the 403 or 404 of their authority
+/// there, not the 401, and write nothing either.
+#[tokio::test]
+async fn a49_neg_a_trust_source_write_without_a_usable_peer_is_one_401() {
+    let fixture = fixture().await;
+    let unauthenticated = wire_error("unauthenticated");
+    let before = ledger(&fixture.pool).await;
+    let reference_uri = list_uri("ten_a", "");
+    let reference = get_with(&fixture.router, None, &reference_uri, &[]).await;
+    assert_wire_error(
+        &reference,
+        &unauthenticated,
+        &format!("GET {reference_uri} without a peer"),
+    );
+    let unenrolled = key(UNENROLLED);
+    let mut probed = 0;
+    for tenant in ["ten_a", "ten_b", "ten_zzz"] {
+        for (method, uri, body) in source_writes(tenant, "tsrc_missing") {
+            for (who, peer, body) in [
+                ("no peer", None, body.as_str()),
+                ("no peer", None, "[]"),
+                (
+                    "an unenrolled key",
+                    Some(unenrolled.as_str()),
+                    body.as_str(),
+                ),
+            ] {
+                let what = format!("{method} {uri} {body} with {who}");
+                let answer = fixture.send(peer, &method, &uri, body).await;
+                assert_wire_error(&answer, &unauthenticated, &what);
+                assert_eq!(answer, reference, "{what}: not the 401 of a read");
+                probed += 1;
+            }
+        }
+    }
+    assert_eq!(probed, 3 * 2 * 3);
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged(
+        "a trust source write without a usable peer",
+        &before,
+        &after,
+    );
+
+    // The controls: usable credentials are not 401 on these routes.
+    let forbidden = wire_error("forbidden");
+    let not_found = wire_error("not_found");
+    for (who, seed, tenant, methods, expected) in [
+        ("ten_a's trust_admin", TRUST_A, "ten_b", 2, &forbidden),
+        ("ten_a's trust_admin", TRUST_A, "ten_zzz", 2, &forbidden),
+        ("ten_a's auditor", AUD_A, "ten_a", 2, &forbidden),
+        // The update only: the create would write.
+        ("ten_a's trust_admin", TRUST_A, "ten_a", 1, &not_found),
+    ] {
+        let writes = source_writes(tenant, "tsrc_missing");
+        for (method, uri, body) in writes.iter().rev().take(methods) {
+            let what = format!("{who} {method} {uri}");
+            let answer = fixture.send(Some(&key(seed)), method, uri, body).await;
+            assert_wire_error(&answer, expected, &what);
+        }
+    }
+    let controls = ledger(&fixture.pool).await;
+    assert_unchanged("the refused controls", &after, &controls);
+    fixture.drop().await;
+}
+
+// ---------------------------------------------------------------------------
 // The operator kinds and the operator routes
 
 /// `adm_sec_two`: a second instance `security_admin`, the requester of
@@ -2828,7 +2958,11 @@ async fn a49_neg_the_operator_write_routes_without_a_usable_peer_are_one_401() {
             .chain(&operator_routes)
             .any(|(probed, path)| probed == method && path == route);
         let keyset = [KEYSET_VERSIONS, KEYSET_VERSION].contains(route);
-        assert!(here || keyset, "{method} {route}: no 401 test probes it");
+        let source = [TRUST_SOURCES, TRUST_SOURCE].contains(route);
+        assert!(
+            here || keyset || source,
+            "{method} {route}: no 401 test probes it"
+        );
     }
     for (method, route) in &operator_routes {
         assert!(

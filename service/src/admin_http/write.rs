@@ -1403,6 +1403,10 @@ mod tests {
             r#"{"status":"disabled"}"#
         } else if route == crate::admin_http::OPERATOR_ROLES {
             r#"{"admin_id":"adm_1","role":"auditor","tenant_id":null}"#
+        } else if route == crate::admin_http::TRUST_SOURCES {
+            r#"{"name":"s","kind":"uploaded_jwks","exact_issuer":"https://i.example","discovery_url":null,"jwks_keyset_id":"ks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a"],"algorithms":["ES256"],"proof_bounds":{},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"reusable","status":"enabled"}"#
+        } else if route == crate::admin_http::TRUST_SOURCE {
+            r#"{"name":"s","exact_issuer":"https://i.example","discovery_url":null,"token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a"],"algorithms":["ES256"],"proof_bounds":{},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"reusable","status":"disabled","expected_revision":1}"#
         } else {
             panic!("no valid body for {route}")
         }
@@ -1427,6 +1431,7 @@ mod tests {
                 ("xadmin", "xad%00min"),
                 ("xcredential", "xcreden%00tial"),
                 ("xbinding", "xbin%00ding"),
+                ("xsource", "xsou%00rce"),
             ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));

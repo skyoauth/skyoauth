@@ -3,8 +3,9 @@
 //! the request layer of the writes (S4-0), the approve, cancel and reject
 //! of a pending operation and the widening toggle (S4-1), the keyset
 //! version create, enable and disable (S4-3), the keyset's versions read
-//! (S4 write router open task (c)), the operator and role binding writes
-//! and lists (S5d), and the mapping
+//! (S4 write router open task (c)), the trust source create and update
+//! (S4-2), the operator and role binding writes and lists (S5d), and the
+//! mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -28,7 +29,7 @@
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
 //! keyset versions read ([`KEYSET_READ_ROUTES`]), the operator lists
-//! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-3 and S5d
+//! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3 and S5d
 //! ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
@@ -47,6 +48,8 @@
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | enable: 200 applied, 202 pending; disable: 200 |
+//! | `POST` | `/admin/v1/tenants/{tenant}/trust-sources` | the tenant's `trust_admin` | 201 applied, 202 pending |
+//! | `PATCH` | `/admin/v1/tenants/{tenant}/trust-sources/{source}` | the tenant's `trust_admin` | widening: 200 applied, 202 pending; disable-only: 200 |
 //! | `GET` | `/admin/v1/operators` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/operators` | instance `security_admin` | 201 applied, 202 pending |
 //! | `PATCH` | `/admin/v1/operators/{admin}` | instance `security_admin` | 200 |
@@ -61,10 +64,11 @@
 //! [`crate::admin`] (the twenty workload writes of S3a and the three egress
 //! allowlist writes of S2a), not the checker writes ([`crate::admin`], "Not
 //! done here"), not the tenant create, which needs the IR-034 generator,
-//! not the trust source writes of [`crate::trust`], not a keyset
+//! not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists); the
-//! policy's `GET` and every single-object `GET` are not served either (the
+//! policy's `GET`, the trust sources' `GET` (S4 write router open task
+//! (f)) and every single-object `GET` are not served either (the
 //! keyset versions read is one page of a keyset's versions; no single
 //! version is read, the page holds each version's revision). Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
@@ -114,8 +118,8 @@
 //! # Writes
 //!
 //! The request layer every write route is built on (S4-0; the contract's
-//! write conventions, public-api section 7.1). The routes of S4-1, S4-3
-//! and S5d use it;
+//! write conventions, public-api section 7.1). The routes of S4-1, S4-2,
+//! S4-3 and S5d use it;
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
@@ -334,6 +338,76 @@
 //! tenant exists. A keyset or a version missing from the path's tenant is
 //! 404.
 //!
+//! # Trust sources
+//!
+//! In `sources` (S4-2), for the tenant's `trust_admin` only, on
+//! [`submit_create_source`](crate::trust::submit_create_source) and
+//! [`submit_update_source`](crate::trust::submit_update_source), which
+//! authorize, classify, gate, check and audit (see the module docs of
+//! [`crate::trust::source`]); a route adds the request layer and nothing
+//! else. The tenant is the path's, never the body's (a `tenant_id` member
+//! is unknown, 400), and the source's ID is generated. So is a
+//! `kubernetes_token_review` source's `cluster_id` (an
+//! [`IdKind::TrustSourceCluster`](crate::ids::IdKind::TrustSourceCluster)
+//! ID; OQ-ADR011-1, lead review of S4-2): it names the source's own
+//! enrolment of a cluster, so two tenants, or one tenant's two sources,
+//! enrol one physical cluster each under its own `cluster_id`, and no
+//! tenant can take or probe another's. Every other kind has none.
+//!
+//! **The create** (`POST .../trust-sources`) takes every member of the
+//! source but its ID, its tenant and its `cluster_id` (each unknown here,
+//! 400, `null` included), all required, the nullable ones as `null` where
+//! the kind leaves them unset:
+//! `{"name","kind","exact_issuer","discovery_url","jwks_keyset_id",
+//! "token_review_endpoint","ca_bundle_ref","ca_fingerprint",
+//! "reviewer_credential_ref","review_timeout_ms","audiences","algorithms",
+//! "proof_bounds","assertion_profile","stale_revocation_acknowledged",
+//! "replay_mode","status"}`, and the optional `acknowledge_widening`. Every
+//! create is widening, a disabled one included (422 without the
+//! acknowledgement): applied at once, 201 `{"result":"applied","object":<the
+//! source>}`, or pending, 202 with a `trust_source_create` operation whose
+//! plan holds every member of the new source, its ID included.
+//!
+//! **The update** (`PATCH .../trust-sources/{source}`) takes the fifteen
+//! mutable members (the create's but `kind`, `jwks_keyset_id` and
+//! `cluster_id`, which are immutable and so unknown members here, 400),
+//! `expected_revision` and the optional `acknowledge_widening`; it
+//! replaces every mutable member. Its class is the server's, from the
+//! stored row, never the caller's (Q2): `"status":"disabled"` with the
+//! other fourteen members equal to the stored row's is disable-only,
+//! applied at once (200, its event's outcome `success`) without the
+//! acknowledgement, whatever the gate, and also while the signature
+//! algorithm policy is unreadable; any other update is widening, as a
+//! create (422, then 200 applied or 202 with a `trust_source_update`
+//! operation at the stored revision). A moved revision is 409
+//! `stale_revision`; a source missing from the path's tenant, another
+//! tenant's included, is 404 (the source is read by the path's tenant and
+//! its ID, after the authorization).
+//!
+//! The object a create, an update and the approve of either answer is the
+//! source (see "Objects"), built by one type. Before the authorization,
+//! whoever asks: a value a plainly typed `CHECK` refuses (a non-positive
+//! `review_timeout_ms`, an empty list or name; D27) is 400
+//! `invalid_request` for both writes, and for a create only, before D27,
+//! so is a destination that is not in canonical form and an algorithm name
+//! the service does not know. After the authorization: an update checks
+//! the syntax of each destination it changes and the name of each
+//! algorithm it adds only once it has read the stored row (unchanged ones
+//! are never refused), so those 400s come after the authorization, the 404
+//! of a missing source and the 409 of a moved revision; for both writes an
+//! algorithm name the signature algorithm policy refuses is 400, and a
+//! destination with no enabled egress allowlist entry of its purpose is
+//! 409 `conflict`. The database's own checks refuse only when the write
+//! applies: a kind-specific member of another kind is 400 (at the approve,
+//! 409 `not_approvable`), and a name already used in the tenant and a
+//! `jwks_keyset_id` the tenant does not hold are 409 `conflict` (at the
+//! approve too); a pending create checks none of them. A tenant
+//! that does not exist is 403, as a tenant on which the caller holds no
+//! `trust_admin` binding. Neither write reads the tenant's status, and
+//! neither resolves `ca_bundle_ref` or `reviewer_credential_ref` within
+//! the tenant's secret namespace: both are open items (tasks, "S4 write
+//! router: open tasks").
+//!
 //! # Operators and role bindings
 //!
 //! In `operators` (S5d), for an instance `security_admin` only, on the
@@ -543,7 +617,7 @@
 //! | | `ValidationBusy`, `PolicyUnavailable` | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Registry(_)` | as [`RegistryError`](crate::persistence::registry::RegistryError) | |
 //! | [`SourceWriteError`](crate::trust::SourceWriteError) | `Unauthorized` | 403 | `forbidden` |
-//! | | `InvalidDestination`, `AlgorithmName` (reason `Unknown`) | 400 | `invalid_request` |
+//! | | `InvalidDestination`, `AlgorithmName` (reason `Unknown`, and `Refused` by the signature algorithm policy) | 400 | `invalid_request` |
 //! | | `EgressNotAllowed` | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
@@ -625,6 +699,7 @@ mod operations;
 mod operators;
 mod peer;
 mod policy;
+mod sources;
 mod write;
 
 use std::sync::Arc;
@@ -691,6 +766,10 @@ pub const KEYSET_VERSIONS: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/v
 /// `PATCH`: enable or disable the version `{version}` of the keyset
 /// `{keyset}` of `{tenant}`.
 pub const KEYSET_VERSION: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}";
+/// `POST`: create a trust source of `{tenant}`.
+pub const TRUST_SOURCES: &str = "/admin/v1/tenants/{tenant}/trust-sources";
+/// `PATCH`: update the trust source `{source}` of `{tenant}`.
+pub const TRUST_SOURCE: &str = "/admin/v1/tenants/{tenant}/trust-sources/{source}";
 
 /// The keyset reads of [`admin_router`], all `GET`: the versions read (see
 /// the module docs, "Keyset versions"). Not in [`ADMIN_ROUTES`], which
@@ -718,7 +797,7 @@ pub const OPERATOR_READ_ROUTES: [&str; 3] = [OPERATORS, OPERATOR_CREDENTIALS, OP
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
 /// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const ADMIN_WRITE_ROUTES: [(Method, &str); 15] = [
+pub const ADMIN_WRITE_ROUTES: [(Method, &str); 17] = [
     (Method::POST, INSTANCE_APPROVE),
     (Method::POST, INSTANCE_CANCEL),
     (Method::POST, INSTANCE_REJECT),
@@ -728,6 +807,8 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 15] = [
     (Method::PATCH, INSTANCE_SECURITY_POLICY),
     (Method::POST, KEYSET_VERSIONS),
     (Method::PATCH, KEYSET_VERSION),
+    (Method::POST, TRUST_SOURCES),
+    (Method::PATCH, TRUST_SOURCE),
     (Method::POST, OPERATORS),
     (Method::PATCH, OPERATOR),
     (Method::POST, OPERATOR_CREDENTIALS),
@@ -792,7 +873,7 @@ type Route = (Method, &'static str, MethodRouter<AdminState>);
 /// [`KEYSET_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
 /// [`ADMIN_WRITE_ROUTES`], so a route missing from the tables (which drive
 /// the tests that every route is 401 without a peer) fails it.
-fn registered() -> [Route; 23] {
+fn registered() -> [Route; 25] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -808,6 +889,8 @@ fn registered() -> [Route; 23] {
         write_patch(INSTANCE_SECURITY_POLICY, policy::toggle),
         write_post(KEYSET_VERSIONS, keysets::create),
         write_patch(KEYSET_VERSION, keysets::update),
+        write_post(TRUST_SOURCES, sources::create),
+        write_patch(TRUST_SOURCE, sources::update),
         read(OPERATORS, operators::list_operators),
         read(OPERATOR_CREDENTIALS, operators::list_credentials),
         read(OPERATOR_ROLES, operators::list_roles),
@@ -962,6 +1045,7 @@ mod tests {
                 "/admin/v1/instance-security-policy",
                 "/admin/v1/operators/adm_1/credentials/acr_1/x",
                 "/admin/v1/operator-roles/rb_1/x",
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1/x",
             ]
             .map(String::from),
         );
@@ -978,6 +1062,7 @@ mod tests {
             .replace("{admin}", "adm_1")
             .replace("{credential}", "acr_1")
             .replace("{binding}", "rb_1")
+            .replace("{source}", "tsrc_1")
     }
 
     const METHODS: [Method; 6] = [
@@ -1111,6 +1196,22 @@ mod tests {
             (Method::DELETE, "/admin/v1/operator-roles/rb_1"),
             (Method::PATCH, "/admin/v1/operator-roles"),
             (Method::GET, "/admin/v1/operator-roles/rb_1/x"),
+            // The trust sources are written, not read (no list and no
+            // single read yet), and none is replaced or deleted.
+            (Method::GET, "/admin/v1/tenants/ten_a/trust-sources"),
+            (Method::PATCH, "/admin/v1/tenants/ten_a/trust-sources"),
+            (Method::PUT, "/admin/v1/tenants/ten_a/trust-sources"),
+            (Method::GET, "/admin/v1/tenants/ten_a/trust-sources/tsrc_1"),
+            (Method::POST, "/admin/v1/tenants/ten_a/trust-sources/tsrc_1"),
+            (Method::PUT, "/admin/v1/tenants/ten_a/trust-sources/tsrc_1"),
+            (
+                Method::DELETE,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1",
+            ),
+            (
+                Method::PATCH,
+                "/admin/v1/tenants/ten_a/trust-sources/tsrc_1/x",
+            ),
         ];
         let heads = ADMIN_ROUTES
             .into_iter()
