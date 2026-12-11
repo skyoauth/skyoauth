@@ -10,7 +10,8 @@
 //! sets, and resource actions; for the instance-global
 //! egress allowlist ([`egress`]; see "Egress allowlist"); and for operators,
 //! their credentials and their role bindings ([`operator`], S5b, whose own
-//! docs give its gate, its last-admin refusal and its events). Each write,
+//! docs give its gate, its pending operations (S5c), its last-admin refusal
+//! and its events). Each write,
 //! in the caller's transaction:
 //!
 //! 1. runs only under `READ COMMITTED`
@@ -539,7 +540,8 @@
 //!   (2026-12-04) names it, but an enrollment ([`operator::enroll_operator`])
 //!   creates the identity and its first credential together (R3), so no
 //!   write creates one alone. Not done either: the routes of the operator
-//!   writes (S5d) and their pending operations (S5c).
+//!   writes and of their pending operations (S5d); the operations
+//!   themselves are S5c ([`operator`], "Pending operations").
 //! - The scope, profile and constraint vocabulary of a resource server, an
 //!   assignment or an action, and the T14.4 range rules of an action
 //!   (IR-101); leaving a disabled assignment's tenant out of a checker's
@@ -841,14 +843,26 @@ async fn widening_outcome(
     acknowledge_widening: bool,
     security_admin: bool,
 ) -> Result<&'static str, AdminWriteError> {
+    match widening_mode(transaction, acknowledge_widening, security_admin).await? {
+        Mode::Apply(outcome) => Ok(outcome),
+        Mode::Pending => Err(AdminWriteError::SecondApproverRequired),
+    }
+}
+
+/// The same steps 3 and 4 for a gated write that has an operation kind
+/// (the four gated operator writes, S5c): the acknowledgement, the policy
+/// row `FOR SHARE` and the mode, [`Mode::Pending`] included, which the
+/// caller turns into a pending operation.
+async fn widening_mode(
+    transaction: &mut Transaction<'_, Postgres>,
+    acknowledge_widening: bool,
+    security_admin: bool,
+) -> Result<Mode, AdminWriteError> {
     if !acknowledge_widening {
         return Err(AdminWriteError::WideningNotAcknowledged);
     }
     let policy = lock_policy_shared::<AdminWriteError>(transaction).await?;
-    match policy_mode::<AdminWriteError>(security_admin, policy.as_ref())? {
-        Mode::Apply(outcome) => Ok(outcome),
-        Mode::Pending => Err(AdminWriteError::SecondApproverRequired),
-    }
+    policy_mode::<AdminWriteError>(security_admin, policy.as_ref())
 }
 
 #[cfg(test)]

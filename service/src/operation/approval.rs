@@ -17,16 +17,22 @@ use super::{
     UnstampedEvent,
     digest::{from_microseconds, microseconds_since_epoch},
     keyset_plan::{CreatePlan, EnablePlan},
+    operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan},
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
     toggle::{TogglePlan, apply_policy_toggle, lock_policy_at},
 };
+use crate::admin::AdminWriteError;
+use crate::admin::operator::{
+    apply_binding_create, apply_binding_enable, apply_credential_add, apply_enroll,
+    check_binding_create, check_binding_tenant, check_credential_add, check_key, lock_role_binding,
+};
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
-    AdminRole, AdministrativeOperation, ApprovalAuthority, AuditActor, AuthorizedOperator,
-    JsonObject, NewAdministrativeOperation, NewAuditEvent, OperatorRequest, OperatorScope,
-    RegistryError, append_audit_event, authorize_approval_locked, authorize_operator,
-    authorize_operator_locked, consume_administrative_operation, floor_to_microsecond,
-    insert_administrative_operation, lock_administrative_operation,
+    AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
+    AuthorizedOperator, JsonObject, NewAdministrativeOperation, NewAuditEvent, OperatorRequest,
+    OperatorScope, RegistryError, append_audit_event, authorize_approval_locked,
+    authorize_operator, authorize_operator_locked, consume_administrative_operation,
+    floor_to_microsecond, insert_administrative_operation, lock_administrative_operation,
     revoke_administrative_operation,
 };
 use crate::trust::{
@@ -75,6 +81,10 @@ enum Payload {
     TrustSourceCreate(CreateSourcePlan),
     TrustSourceUpdate(UpdateSourcePlan),
     InstanceSecurityPolicyUpdate(TogglePlan),
+    OperatorEnroll(EnrollPlan),
+    OperatorCredentialAdd(CredentialAddPlan),
+    OperatorRoleBindingCreate(BindingPlan),
+    OperatorRoleBindingEnable(BindingPlan),
 }
 
 impl Payload {
@@ -96,6 +106,16 @@ impl Payload {
             OperationKind::InstanceSecurityPolicyUpdate => {
                 TogglePlan::from_plan(plan).map(Self::InstanceSecurityPolicyUpdate)
             }
+            OperationKind::OperatorEnroll => EnrollPlan::from_plan(plan).map(Self::OperatorEnroll),
+            OperationKind::OperatorCredentialAdd => {
+                CredentialAddPlan::from_plan(plan).map(Self::OperatorCredentialAdd)
+            }
+            OperationKind::OperatorRoleBindingCreate => {
+                BindingPlan::from_plan(plan).map(Self::OperatorRoleBindingCreate)
+            }
+            OperationKind::OperatorRoleBindingEnable => {
+                BindingPlan::from_plan(plan).map(Self::OperatorRoleBindingEnable)
+            }
         }
     }
 
@@ -106,6 +126,10 @@ impl Payload {
             Self::TrustSourceCreate(_) => OperationKind::TrustSourceCreate,
             Self::TrustSourceUpdate(_) => OperationKind::TrustSourceUpdate,
             Self::InstanceSecurityPolicyUpdate(_) => OperationKind::InstanceSecurityPolicyUpdate,
+            Self::OperatorEnroll(_) => OperationKind::OperatorEnroll,
+            Self::OperatorCredentialAdd(_) => OperationKind::OperatorCredentialAdd,
+            Self::OperatorRoleBindingCreate(_) => OperationKind::OperatorRoleBindingCreate,
+            Self::OperatorRoleBindingEnable(_) => OperationKind::OperatorRoleBindingEnable,
         }
     }
 }
@@ -357,7 +381,11 @@ pub async fn prepare_approval(
         Payload::TrustKeysetVersionEnable(_)
         | Payload::TrustSourceCreate(_)
         | Payload::TrustSourceUpdate(_)
-        | Payload::InstanceSecurityPolicyUpdate(_) => None,
+        | Payload::InstanceSecurityPolicyUpdate(_)
+        | Payload::OperatorEnroll(_)
+        | Payload::OperatorCredentialAdd(_)
+        | Payload::OperatorRoleBindingCreate(_)
+        | Payload::OperatorRoleBindingEnable(_) => None,
     };
     Ok(PreparedApproval {
         operation_id: operation_id.into(),
@@ -481,6 +509,17 @@ async fn approve_steps(
             return Err(ApprovalError::RequesterNotAuthorized);
         }
     };
+    // Step 3, a binding enable only: the binding it updates FOR NO KEY
+    // UPDATE, before the operation row, in the `0005` order of the tables
+    // (`admin_role_binding` before `administrative_operation`). The ID is
+    // the prepared plan's, which step 4 compares with the locked plan; what
+    // was found is checked in step 5, after the operation's checks.
+    let binding = match &prepared.payload {
+        Payload::OperatorRoleBindingEnable(plan) => {
+            Some(lock_role_binding(transaction, &plan.binding_id).await?)
+        }
+        _ => None,
+    };
     // Step 4: the operation row FOR NO KEY UPDATE.
     let locked = lock_administrative_operation(transaction, id)
         .await?
@@ -514,6 +553,8 @@ async fn approve_steps(
         admin_id: requester.admin_id,
         credential_id: requester.credential_id,
     };
+    // An enrollment's second domain event, with the ID its plan holds.
+    let mut second = None;
     let (applied, event) = match payload {
         Payload::TrustKeysetVersionCreate(plan) => {
             apply_create(transaction, &locked, prepared, &requester, &plan).await?
@@ -537,6 +578,30 @@ async fn approve_steps(
             )
             .await?;
             (Applied::InstanceSecurityPolicy(row), event)
+        }
+        Payload::OperatorEnroll(plan) => {
+            let (applied, event, credential_event) =
+                apply_operator_enroll(transaction, &requester, &plan).await?;
+            second = Some((plan.credential_event_id, credential_event));
+            (applied, event)
+        }
+        Payload::OperatorCredentialAdd(plan) => {
+            check_credential_add(transaction, &plan.admin_id, &plan.key).await?;
+            let ids = (plan.admin_id.as_str(), plan.credential_id.as_str());
+            let (row, event) =
+                apply_credential_add(transaction, &requester, ids, &plan.key).await?;
+            (Applied::OperatorCredential(row), event)
+        }
+        Payload::OperatorRoleBindingCreate(plan) => {
+            check_binding_create(transaction, &plan.binding).await?;
+            let (row, event) =
+                apply_binding_create(transaction, &requester, &plan.binding_id, &plan.binding)
+                    .await?;
+            (Applied::OperatorRoleBinding(row), event)
+        }
+        Payload::OperatorRoleBindingEnable(plan) => {
+            let stored = binding.ok_or(ApprovalError::PlanIntegrity)?;
+            apply_operator_enable(transaction, &locked, &requester, &plan, stored).await?
         }
     };
     // Step 6: the one clock sample (D28).
@@ -582,6 +647,9 @@ async fn approve_steps(
         &event.stamp(ids.write_event_id, now, OUTCOME_SUCCESS),
     )
     .await?;
+    if let Some((event_id, event)) = second {
+        append_audit_event(transaction, &event.stamp(&event_id, now, OUTCOME_SUCCESS)).await?;
+    }
     consume_administrative_operation(transaction, id, now, OUTCOME_APPLIED).await?;
     Ok(applied)
 }
@@ -718,6 +786,62 @@ async fn apply_source_update(
     }
     let (row, event) = apply_locked_update(transaction, requester, &stored, &changes).await?;
     Ok((Applied::Source(row), event))
+}
+
+/// Step 5 of an operator enrollment's approve: the key's check again (a
+/// refusal is [`ApprovalError::Operator`], as the direct write's), then the
+/// enrollment's writes from the plan (D26), the identity created at the
+/// plan's `created_at_us`. Returns both events: the identity's, which takes
+/// the approve's `write_event_id`, and the credential's, which takes the
+/// plan's `credential_event_id`.
+async fn apply_operator_enroll(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    plan: &EnrollPlan,
+) -> Result<(Applied, UnstampedEvent, UnstampedEvent), ApprovalError> {
+    check_key(&plan.key)?;
+    let created_at = from_microseconds(plan.created_at_us).ok_or(ApprovalError::PlanIntegrity)?;
+    let ids = (plan.admin_id.as_str(), plan.credential_id.as_str());
+    let (identity, credential, [identity_event, credential_event]) =
+        apply_enroll(transaction, requester, ids, &plan.key, created_at).await?;
+    let applied = Applied::OperatorEnrolled {
+        identity,
+        credential,
+    };
+    Ok((applied, identity_event, credential_event))
+}
+
+/// Step 5 of a role binding enable's approve, on the binding step 3 locked
+/// (`None`: [`RegistryError::NotFound`] in [`ApprovalError::Operator`]):
+/// its operator, role and tenant must be the plan's (inferred: all three
+/// are immutable, so another value is [`ApprovalError::PlanIntegrity`]);
+/// then its tenant row `FOR SHARE`, a tenant disabled since the request
+/// being [`AdminWriteError::TenantDisabled`] (lead ruling, 2026-12-11);
+/// then the enable's compare-and-set at the operation's
+/// `expected_revision` (D26).
+async fn apply_operator_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &BindingPlan,
+    stored: Option<AdminRoleBinding>,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let stored = stored.ok_or(AdminWriteError::Registry(RegistryError::NotFound))?;
+    if stored.admin_id != plan.binding.admin_id
+        || stored.role != plan.binding.role
+        || stored.tenant_id != plan.binding.tenant_id
+    {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    check_binding_tenant(transaction, stored.tenant_id.as_deref()).await?;
+    let (row, event) = apply_binding_enable(
+        transaction,
+        requester,
+        &plan.binding_id,
+        locked.expected_revision,
+    )
+    .await?;
+    Ok((Applied::OperatorRoleBinding(row), event))
 }
 
 /// A cancel or a reject.

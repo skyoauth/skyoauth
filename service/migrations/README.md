@@ -3562,6 +3562,33 @@ and that the requester's credential, identity and binding of the plan
 are still enabled, and locks both operators' rows; it returns
 `ApproverNotAuthorized`, `SelfApproval` or `RequesterNotAuthorized`, in that
 order, or `Authorized`. `service/tests/registry_operation.rs` tests them.
+The operator kinds of S5c (`operator_enroll`, `operator_credential_add`,
+`operator_role_binding_create`, `operator_role_binding_enable`; the
+pending forms of the gated writes of `crate::admin::operator`) needed no
+migration: `kind` is an open, bounded name, `0005` has no kind list, no
+per-kind plan check and no kind in the open-operations index, and their
+plans are checked in code and fixed by the immutability guard and the
+digest like every other kind's. They are instance operations
+(`tenant_id` `NULL`), a tenant binding's included. Their approval writes
+through the operator writers and takes the `0005` order: both operators'
+rows `FOR SHARE`, for a binding enable the binding `FOR NO KEY UPDATE`
+(`admin_role_binding` before `administrative_operation`), the operation
+row, a tenant binding's tenant row `FOR SHARE`, the writers' own locks
+(`recovery_state` `FOR SHARE`), then the audit head. That order is not
+free of deadlocks: the approval's authorization holds both operators'
+active `security_admin` bindings `FOR SHARE`, and a binding enable (of an
+enabled binding too) then takes its target `FOR NO KEY UPDATE`, so two
+approvers each approving, at once, the enable of the other's
+`security_admin` binding wait for each other, and one fails with `40P01`.
+That is `RegistryError::Retry` (inside `ApprovalError::Operator`): it
+fails closed, the operation stays pending, and a route maps it to 503 with
+`Retry-After`. It is documented, not refused. A request goes pending
+without checking the key or the binding for uniqueness, so a key already
+registered or a binding that already exists is refused only at the
+approval, by the unique constraints `admin_credential_public_identity_key`
+and `admin_role_binding_admin_id_role_tenant_id_key`, and the operation
+stays pending until it is cancelled, rejected or expires.
+`service/tests/operator_approval.rs` tests them.
 
 Bootstrap (T13.4, T13.6; design §7.2; ADR-013 item 5; identity-registry
 §5.2): `bootstrap_instance(transaction, request)` runs in the caller's

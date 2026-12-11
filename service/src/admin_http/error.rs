@@ -312,8 +312,8 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // The gate is on and no egress, grant or operator operation kind
-        // exists, so
+        // The gate is on and no egress or grant operation kind exists
+        // (the operator writes go pending since S5c), so
         // the write cannot proceed in this state (a conflict with the
         // instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
@@ -411,7 +411,9 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// of the stored plan's values, which a direct write gives as 400 (an
 /// upload the plan's algorithms refuse, a private member in the plan's
 /// provenance, a destination that is not canonical, an algorithm name a
-/// source may not add, a check or not-null constraint), is 409
+/// source may not add, a check or not-null constraint, an operator plan's
+/// key or trust anchor reference, an operator or a binding an operator
+/// plan names that does not exist), is 409
 /// `not_approvable` here: the approver submitted none
 /// of them, and no retry of the approve can succeed.
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
@@ -441,9 +443,32 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         | ApprovalError::Source(
             SourceWriteError::InvalidDestination { .. } | SourceWriteError::AlgorithmName { .. },
         ) => code(ErrorCode::NotApprovable),
+        // The plan's key, refused at the approve as the direct write refuses
+        // it, and a plan naming an operator or a binding that does not
+        // exist: a refusal by the stored state, which no retry of the
+        // approve fixes. Not 404, which would read as the operation missing.
+        ApprovalError::Operator(
+            AdminWriteError::PublicKey(_)
+            | AdminWriteError::InvalidTrustAnchorRef
+            | AdminWriteError::Registry(RegistryError::NotFound),
+        ) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
+        | ApprovalError::Operator(AdminWriteError::Registry(err))
         | ApprovalError::Registry(err) => from_applied_registry(err),
+        ApprovalError::Operator(
+            err @ (AdminWriteError::Unauthorized
+            | AdminWriteError::UnsupportedIsolation
+            | AdminWriteError::PrincipalKindNotAllowed
+            | AdminWriteError::TenantDisabled
+            | AdminWriteError::LastSecurityAdmin
+            | AdminWriteError::InvalidDestination
+            | AdminWriteError::InvalidStoredDestination
+            | AdminWriteError::WideningNotAcknowledged
+            | AdminWriteError::PolicyUnavailable
+            | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::Id(_)),
+        ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
         ApprovalError::Keyset(
             err @ (KeysetWriteError::Unauthorized
@@ -827,7 +852,18 @@ mod tests {
 
     #[test]
     fn the_admin_write_table() {
-        let mut rows = vec![
+        let mut rows = admin_write_rows();
+        rows.extend(
+            registry_rows()
+                .into_iter()
+                .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
+        );
+        check(from_admin_write, rows, 14);
+    }
+
+    /// Every [`AdminWriteError`] but a registry error, with its response.
+    fn admin_write_rows() -> Vec<(AdminWriteError, (u16, &'static str, bool))> {
+        vec![
             (AdminWriteError::Unauthorized, FORBIDDEN),
             (AdminWriteError::UnsupportedIsolation, SERVER),
             (AdminWriteError::PrincipalKindNotAllowed, FORBIDDEN),
@@ -842,13 +878,7 @@ mod tests {
             (AdminWriteError::PublicKey(IdentityError::NotDer), INVALID),
             (AdminWriteError::Id(IdError::SourceFailed), SERVER),
             (AdminWriteError::Id(IdError::Exhausted), SERVER),
-        ];
-        rows.extend(
-            registry_rows()
-                .into_iter()
-                .map(|(err, expected)| (AdminWriteError::Registry(err), expected)),
-        );
-        check(from_admin_write, rows, 14);
+        ]
     }
 
     /// An [`OverlapError`] from two versions that give one `kid` two keys.
@@ -1012,7 +1042,31 @@ mod tests {
                 expected,
             ));
         }
-        check(from_approval, rows, 14);
+        // An operator write's: the plan's key refused is a refusal by the
+        // stored state; a disabled tenant 409 `tenant_disabled`, as the
+        // direct write's.
+        rows.extend(admin_write_rows().into_iter().map(|(err, expected)| {
+            let expected = match &err {
+                AdminWriteError::PublicKey(_) | AdminWriteError::InvalidTrustAnchorRef => {
+                    NOT_APPROVABLE
+                }
+                _ => expected,
+            };
+            (ApprovalError::Operator(err), expected)
+        }));
+        // A plan naming a missing operator or binding is 409
+        // `not_approvable` too, not the 404 of a missing operation.
+        for (err, expected) in registry_rows() {
+            let expected = match &err {
+                RegistryError::NotFound => NOT_APPROVABLE,
+                _ => stored(&err, expected),
+            };
+            rows.push((
+                ApprovalError::Operator(AdminWriteError::Registry(err)),
+                expected,
+            ));
+        }
+        check(from_approval, rows, 15);
         // The direct writes keep their 400 for the same errors.
         let check_kind = |kind| RegistryError::Invariant {
             kind,
