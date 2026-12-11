@@ -568,7 +568,19 @@ codes and their statuses are the admin wire error catalogue's,
   key, and the client reconciles by `fingerprint`, `effective_at` and
   `expires_at` from the keyset's versions read, the `GET` of the keyset
   versions row, whose elements carry all three (S4 write router open task
-  (c), tasks, done). The client recomputes the `fingerprint` from the
+  (c), tasks, done). The lost answer may have been a 202 instead. A
+  pending create writes no version, so it is not in the versions read.
+  The requester finds it among its own open operations on the tenant path,
+  `GET /admin/v1/tenants/{tenant}/operations`, which lists to a tenant
+  `trust_admin` only the open operations it requested (unconsumed,
+  unrevoked, unexpired), each with its `plan` text. A
+  `trust_keyset_version_create` plan carries `fingerprint`, `keyset_id`,
+  `effective_at_us` and `expires_at_us`, and the `version_id` the version
+  gets once approved. The list has no fingerprint filter, so the client
+  pages through it (inferred: the operation reads as served; no row names
+  this use). An operation that has expired, or was cancelled or rejected,
+  is no longer listed and can no longer write a version. A client MUST NOT
+  retry the `POST` before it has checked both reads. The client recomputes the `fingerprint` from the
   `public_jwks` it sent (inferred: the algorithm is the provisional lead
   pick of 2026-11-22 in the `jwk` and `trust::keyset` module docs; this
   text only states it for clients). It is the unpadded base64url (RFC 4648
@@ -578,11 +590,16 @@ codes and their statuses are the admin wire error catalogue's,
   version; the stored `public_jwks` is that projection, and an enable
   recomputes the digest from it and refuses a mismatch. The projection
   keeps of each key only the members it has of `alg`, `crv`, `e`, `kid`,
-  `kty`, `n`, `x` and `y` (RSA: `alg` if uploaded, `e`, `kid`, `kty`,
-  `n`; EC: `alg` if uploaded, `crv`, `kid`, `kty`, `x`, `y`; OKP: `alg` if
-  uploaded, `crv`, `kid`, `kty`, `x`), and drops `use`, `key_ops`, `x5t`
-  and `x5t#S256`. Each kept member is written as `"name":"value"`, in
-  lexicographic member order, with its value exactly as uploaded: the
+  `kty`, `n`, `x` and `y`, and drops `use`, `key_ops`, `x5t` and
+  `x5t#S256`. An RSA key keeps `alg`, `e`, `kid`, `kty`, `n`: its `alg` is
+  always there, since the upload checks refuse an RSA key without one
+  (the key type admits several algorithms). An EC key keeps `alg` (only if
+  uploaded), `crv`, `kid`, `kty`, `x`, `y`, and an OKP key `alg` (only if
+  uploaded), `crv`, `kid`, `kty`, `x`. Such a key may omit `alg` because
+  its curve fixes the one algorithm, and the projection then has no `alg`:
+  the server never writes the algorithm it derives. Each kept member is
+  written as `"name":"value"`, in lexicographic member order, with its
+  value exactly as uploaded: the
   upload checks already require canonical unpadded base64url key members
   (an RSA `n` and `e` without leading zero octets, EC and OKP coordinates
   of exactly their curve's length), an exact `alg`, `kty` and `crv` name,
