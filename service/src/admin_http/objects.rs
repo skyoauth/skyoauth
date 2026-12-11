@@ -2,7 +2,8 @@
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, as an approval returns them ([`AppliedObject`]) and as a
-//! direct write does. The registry models derive no `Serialize`, so each
+//! direct write does; a keyset's versions read lists each version as the
+//! same [`KeysetVersionObject`]. The registry models derive no `Serialize`, so each
 //! body is built here, member by member, from the row the library returned
 //! (see the module docs of [`crate::admin_http`], "Objects").
 //!

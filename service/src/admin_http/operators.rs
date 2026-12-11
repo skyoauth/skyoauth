@@ -38,10 +38,8 @@ use super::keysets::{WireStatus, status};
 use super::objects::{
     CredentialObject, CredentialSummaryObject, EnrolledObject, OperatorObject, RoleBindingObject,
 };
-use super::operations::{ListQuery, OperationBody, list_query};
-use super::write::{
-    AdminWrite, WriteCall, Written, failed, no_nul, parameter, required, run_write,
-};
+use super::operations::{ListQuery, OperationBody, end_read, list_query, next, read_as, store};
+use super::write::{AdminWrite, WriteCall, Written, no_nul, parameter, required, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::admin::{
     AdminRequest, AdminWriteError, Audited, Enrolled, OperatorKey, RoleBindingCreate,
@@ -52,9 +50,8 @@ use crate::ids::IdKind;
 use crate::jwk::base64url;
 use crate::operation::Gated;
 use crate::persistence::registry::{
-    AdminCredential, AdminRole, OperatorRequest, OperatorScope, Page, RegistryError, Status,
-    authenticate_operator, authorize_operator, get_admin_credential, get_admin_identity,
-    list_admin_credentials, list_admin_identities, list_admin_role_bindings,
+    AdminCredential, AdminRole, OperatorScope, RegistryError, Status, get_admin_credential,
+    get_admin_identity, list_admin_credentials, list_admin_identities, list_admin_role_bindings,
 };
 
 /// The body of an enrollment and of a credential add: the key's DER
@@ -176,13 +173,6 @@ pub(super) struct CredentialsPage {
 pub(super) struct RolesPage {
     operator_roles: Vec<RoleBindingObject>,
     next: Option<String>,
-}
-
-/// The cursor of the next page: the last ID when the page of `ids` is full,
-/// else `None` (as the operation lists).
-fn next(page: Page<'_>, ids: &[&str]) -> Option<String> {
-    let full = ids.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
-    ids.last().filter(|_| full).map(|last| (*last).to_owned())
 }
 
 /// The request of a [`crate::admin`] write: the authenticated identity,
@@ -431,56 +421,20 @@ pub(super) async fn update_binding(
     .await
 }
 
-/// The one transaction of a list (see the module docs).
-const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
-
-/// A read's store failure, mapped as [`RegistryError`]: a
-/// [`RegistryError::Retry`] the retryable 503 with `Retry-After`, any other
-/// a 404, 500 or 503 as its family says. A `Retry` is unreachable in
-/// practice here (a `READ ONLY`, `REPEATABLE READ` transaction that takes
-/// no row lock); it is mapped as on every other route all the same.
-fn store(err: RegistryError) -> AdminHttpError {
-    failed(&err)
-}
-
 /// The transaction of a list (see the module docs), once the caller is an
-/// instance `security_admin` in it: 401 for a credential that
-/// authenticates no one, 403 for a usable one without the role, both
-/// before any row is read.
+/// instance `security_admin` in it (401 or 403 before any row is read, as
+/// [`read_as`] says).
 async fn security_admin_read(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    let mut transaction = state.pool.begin().await.map_err(|err| store(err.into()))?;
-    sqlx::query(READ_TRANSACTION)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|err| store(err.into()))?;
-    let request = OperatorRequest {
-        public_identity: peer.public_identity(),
-        scope: OperatorScope::Instance,
-        role: AdminRole::SecurityAdmin,
-    };
-    if authorize_operator(&mut *transaction, &request)
-        .await
-        .map_err(store)?
-        .is_some()
-    {
-        return Ok(transaction);
-    }
-    let usable = authenticate_operator(&mut *transaction, peer.public_identity())
-        .await
-        .map_err(store)?;
-    Err(if usable {
-        AdminHttpError::FORBIDDEN
-    } else {
-        AdminHttpError::UNAUTHENTICATED
-    })
-}
-
-/// Ends a list's transaction, which wrote nothing.
-async fn finish(transaction: Transaction<'static, Postgres>) -> Result<(), AdminHttpError> {
-    transaction.commit().await.map_err(|err| store(err.into()))
+    read_as(
+        state,
+        peer,
+        OperatorScope::Instance,
+        AdminRole::SecurityAdmin,
+    )
+    .await
 }
 
 /// `GET /admin/v1/operators`: one page of operators by ID.
@@ -495,7 +449,7 @@ pub(super) async fn list_operators(
     let rows = list_admin_identities(&mut *transaction, page)
         .await
         .map_err(store)?;
-    finish(transaction).await?;
+    end_read(transaction).await?;
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     let next = next(page, &ids);
     let operators = rows
@@ -526,7 +480,7 @@ pub(super) async fn list_credentials(
     let rows = list_admin_credentials(&mut *transaction, &admin_id, page)
         .await
         .map_err(store)?;
-    finish(transaction).await?;
+    end_read(transaction).await?;
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     let next = next(page, &ids);
     let credentials = rows
@@ -550,7 +504,7 @@ pub(super) async fn list_roles(
     let rows = list_admin_role_bindings(&mut *transaction, page)
         .await
         .map_err(store)?;
-    finish(transaction).await?;
+    end_read(transaction).await?;
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     let next = next(page, &ids);
     let operator_roles = rows.into_iter().map(RoleBindingObject::from).collect();

@@ -2,8 +2,9 @@
 //! router with the operation reads of D4, the typed peer identity of D5,
 //! the request layer of the writes (S4-0), the approve, cancel and reject
 //! of a pending operation and the widening toggle (S4-1), the keyset
-//! version create, enable and disable (S4-3), the operator and role binding
-//! writes and lists (S5d), and the mapping
+//! version create, enable and disable (S4-3), the keyset's versions read
+//! (S4 write router open task (c)), the operator and role binding writes
+//! and lists (S5d), and the mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
 //!
@@ -26,8 +27,9 @@
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
-//! operator lists ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-3
-//! and S5d ([`ADMIN_WRITE_ROUTES`]):
+//! keyset versions read ([`KEYSET_READ_ROUTES`]), the operator lists
+//! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-3 and S5d
+//! ([`ADMIN_WRITE_ROUTES`]):
 //!
 //! | Method | Path | Callers | Success |
 //! | ------ | ---- | ------- | ------- |
@@ -42,6 +44,7 @@
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/cancel` | the requester (the tenant's `trust_admin`) | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/reject` | instance `security_admin`, not the requester | 200 |
 //! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
+//! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | enable: 200 applied, 202 pending; disable: 200 |
 //! | `GET` | `/admin/v1/operators` | instance `security_admin` | 200 |
@@ -61,7 +64,9 @@
 //! not the trust source writes of [`crate::trust`], not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
 //! operator identity re-enable (no such write exists); the
-//! policy's `GET` and every single-object `GET` are not served either. Later slices add their routes in [`admin_router`]
+//! policy's `GET` and every single-object `GET` are not served either (the
+//! keyset versions read is one page of a keyset's versions; no single
+//! version is read, the page holds each version's revision). Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
 //! to the other), each on the request layer
 //! of "Writes" below and with its error family's mapping below.
@@ -101,10 +106,10 @@
 //! to ERR-053 ask of the other credential-bearing responses). An unknown
 //! path or method under the router is 401 without a peer and 404
 //! `not_found` with one (inferred). `GET` is the only method of a read
-//! (a path that is also a write's, such as `/admin/v1/operators`, has that
-//! write's one method too): `HEAD`, which `axum` would otherwise answer
-//! with the `GET` handler, goes to that same fallback (inferred: a `HEAD`
-//! would run the whole read for no body).
+//! route (a path that is also a write's, such as `/admin/v1/operators` or
+//! the keyset versions path, has that write's one method too): `HEAD`,
+//! which `axum` would otherwise answer with the `GET` handler, goes to that
+//! same fallback (inferred: a `HEAD` would run the whole read for no body).
 //!
 //! # Writes
 //!
@@ -114,7 +119,8 @@
 //! the unit tests also run it on test-only routes that the production
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
-//! fallback's, but for a `GET` of a read on the same path.
+//! fallback's, but for a `GET` of a read on the same path (an operator
+//! list, the keyset versions read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -301,10 +307,32 @@
 //! approve of a pending create or enable is checked again (see "Approve,
 //! cancel and reject").
 //!
+//! **The versions read** (`GET .../keysets/{keyset}/versions`) is one page
+//! of the keyset's versions by ID byte-wise, enabled and disabled alike,
+//! `{"versions": [...], "next": "<last ID>" | null}`, with the query of the
+//! operation lists (`limit`, default [`DEFAULT_PAGE_SIZE`], clamped to
+//! `1..=500`, and the cursor `after`; the same 400s). Each element is the
+//! object a create, an enable, a disable and the approve of a version
+//! answer, built by the same type (see "Objects"), so the shapes cannot
+//! drift: `fingerprint`, `effective_at`, `expires_at`, `status`,
+//! `revision` and the rest, never the key set. Only the tenant's
+//! `trust_admin` reads it (inferred: the keysets row of public-api names
+//! that role for the keysets' `GET` and the version row names no other),
+//! in one `REPEATABLE READ`, `READ ONLY` transaction: the binding (401 for a
+//! credential that authenticates no one, 403 for a usable one without it),
+//! then the keyset in the path's tenant (404), then the page. It reads no
+//! tenant status: a disabled tenant's versions stay readable (inferred: a
+//! read narrows nothing, as a disable stays allowed there). A client that
+//! lost a create's answer finds the version here by its `fingerprint`,
+//! `effective_at` and `expires_at` (public-api API-162). No single version
+//! is read: no row of the contract names one, and the page carries each
+//! version's `revision`, which an enable or a disable echoes.
+//!
 //! A tenant that does not exist is 403, as any tenant on which the caller
-//! holds no `trust_admin` binding: the library authorizes before it reads
-//! any target, so a status never says whether a tenant exists. A keyset or
-//! a version missing from the path's tenant is 404.
+//! holds no `trust_admin` binding: the library (and the versions read)
+//! authorizes before it reads any target, so a status never says whether a
+//! tenant exists. A keyset or a version missing from the path's tenant is
+//! 404.
 //!
 //! # Operators and role bindings
 //!
@@ -455,7 +483,7 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor; a write's path segment with a NUL | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, the keyset versions read or the operator credentials list (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
@@ -657,11 +685,17 @@ pub const TENANT_CANCEL: &str = "/admin/v1/tenants/{tenant}/operations/{operatio
 pub const TENANT_REJECT: &str = "/admin/v1/tenants/{tenant}/operations/{operation}/reject";
 /// `PATCH`: the widening toggle of the instance security policy.
 pub const INSTANCE_SECURITY_POLICY: &str = "/admin/v1/instance-security-policy";
-/// `POST`: create a version of the keyset `{keyset}` of `{tenant}`.
+/// `POST`: create a version of the keyset `{keyset}` of `{tenant}`; `GET`:
+/// one page of its versions.
 pub const KEYSET_VERSIONS: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions";
 /// `PATCH`: enable or disable the version `{version}` of the keyset
 /// `{keyset}` of `{tenant}`.
 pub const KEYSET_VERSION: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}";
+
+/// The keyset reads of [`admin_router`], all `GET`: the versions read (see
+/// the module docs, "Keyset versions"). Not in [`ADMIN_ROUTES`], which
+/// stays the operation reads' (its wire tests read an operation on each).
+pub const KEYSET_READ_ROUTES: [&str; 1] = [KEYSET_VERSIONS];
 
 /// `GET`: one page of operators; `POST`: enroll one.
 pub const OPERATORS: &str = "/admin/v1/operators";
@@ -746,23 +780,25 @@ pub fn admin_router(state: AdminState) -> Router {
 }
 
 /// One route of [`registered`]: the method it is listed with (`GET` for a
-/// read of [`ADMIN_ROUTES`] or [`OPERATOR_READ_ROUTES`], its one method for
-/// a write of [`ADMIN_WRITE_ROUTES`]), its path and its method router. A
-/// path that is a read and a write is two routes, whose method routers
+/// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`] or
+/// [`OPERATOR_READ_ROUTES`], its one method for a write of
+/// [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path that is
+/// a read and a write is two routes, whose method routers
 /// [`routes`] merges.
 type Route = (Method, &'static str, MethodRouter<AdminState>);
 
 /// Every route of [`admin_router`], the one source of [`routes`]. A unit
 /// test pins its methods and paths to [`ADMIN_ROUTES`],
-/// [`OPERATOR_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
-/// from the tables (which drive the tests that every route is 401 without
-/// a peer) fails it.
-fn registered() -> [Route; 22] {
+/// [`KEYSET_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
+/// [`ADMIN_WRITE_ROUTES`], so a route missing from the tables (which drive
+/// the tests that every route is 401 without a peer) fails it.
+fn registered() -> [Route; 23] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
         read(TENANT_OPERATIONS, operations::list_tenant),
         read(TENANT_OPERATION, operations::read_tenant),
+        read(KEYSET_VERSIONS, keysets::list),
         write_post(INSTANCE_APPROVE, approvals::approve_instance),
         write_post(INSTANCE_CANCEL, approvals::cancel_instance),
         write_post(INSTANCE_REJECT, approvals::reject_instance),
@@ -870,17 +906,18 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the three tables, each
-    /// once: every read of [`ADMIN_ROUTES`] and [`OPERATOR_READ_ROUTES`] on
-    /// `GET` and every write of [`ADMIN_WRITE_ROUTES`] on its one method,
-    /// and nothing else. The table-driven tests (`write::tests`) prove
-    /// every listed route 401 without a peer; this one leaves no route
-    /// outside them.
+    /// The router registers exactly the routes of the four tables, each
+    /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`] and
+    /// [`OPERATOR_READ_ROUTES`] on `GET` and every write of
+    /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
+    /// table-driven tests (`write::tests`) prove every listed route 401
+    /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_three_tables() {
+    fn the_router_registers_exactly_the_four_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
+                .chain(KEYSET_READ_ROUTES)
                 .chain(OPERATOR_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
@@ -906,6 +943,7 @@ mod tests {
     fn admin_paths() -> Vec<String> {
         let mut paths: Vec<String> = ADMIN_ROUTES
             .into_iter()
+            .chain(KEYSET_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(filled)
@@ -1034,11 +1072,16 @@ mod tests {
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
             (Method::PATCH, "/admin/v1/tenants/ten_a/operations"),
             // The keyset parent is not served; a version takes only its own
-            // methods.
+            // methods, and no single version is read.
             (Method::POST, "/admin/v1/tenants/ten_a/keysets"),
+            (Method::GET, "/admin/v1/tenants/ten_a/keysets"),
             (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1"),
             (Method::PATCH, "/admin/v1/tenants/ten_a/keysets/ks_1"),
-            (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1/versions"),
+            (Method::PUT, "/admin/v1/tenants/ten_a/keysets/ks_1/versions"),
+            (
+                Method::DELETE,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
+            ),
             (
                 Method::PATCH,
                 "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
@@ -1071,6 +1114,7 @@ mod tests {
         ];
         let heads = ADMIN_ROUTES
             .into_iter()
+            .chain(KEYSET_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
@@ -1107,6 +1151,7 @@ mod tests {
             for path in [
                 "/admin/v1/operations",
                 "/admin/v1/tenants/ten_a/operations",
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions",
                 OPERATORS,
                 "/admin/v1/operators/adm_1/credentials",
                 OPERATOR_ROLES,
@@ -1121,10 +1166,21 @@ mod tests {
                 assert_eq!(body, "{\"error\":\"invalid_request\"}");
             }
         }
-        let response = admin_router(state())
-            .oneshot(request(&Method::GET, "/admin/v1/operations/%FF", true))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for path in [
+            "/admin/v1/operations/%FF",
+            "/admin/v1/tenants/ten_a/keysets/%FF/versions",
+            "/admin/v1/tenants/%FF/keysets/ks_1/versions",
+            "/admin/v1/tenants/ten_a/keysets/ks%001/versions",
+            "/admin/v1/tenants/ten%00a/keysets/ks_1/versions",
+            "/admin/v1/tenants/ten_a/keysets/ks_1/versions?after=a%00b",
+        ] {
+            let response = admin_router(state())
+                .oneshot(request(&Method::GET, path, true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, "{\"error\":\"invalid_request\"}");
+        }
     }
 }
