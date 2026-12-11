@@ -7,9 +7,10 @@
 //! [`enable_role_binding`] and [`disable_role_binding`]. See the
 //! [module docs](super) for the steps they share with the other writes
 //! (isolation, the locked authorization, IDs from the generator, the
-//! savepoint, the errors); this module's own rules are below. Library-level
-//! only: no route calls them yet (S5d). The pending forms of the gated
-//! writes and their approval are S5c (see "Pending operations").
+//! savepoint, the errors); this module's own rules are below. The routes
+//! that call them are S5d ([`crate::admin_http`], "Operators and role
+//! bindings"). The pending forms of the gated writes and their approval are
+//! S5c (see "Pending operations").
 //!
 //! # Who
 //!
@@ -141,7 +142,11 @@
 //! generator ([`IdKind::AdminIdentity`], then [`IdKind::AdminCredential`]),
 //! and appends `admin_identity.create` and then `admin_credential.create`.
 //! [`add_operator_credential`] registers another credential of an existing
-//! identity, enabled or not (a rotation; R3: no route exposes it in v1). Both
+//! identity, enabled or not (a rotation). R3 said no route exposes it in
+//! v1; S5d reverses that and serves it at
+//! `POST /admin/v1/operators/{admin}/credentials`, gated as an enrollment
+//! (the S5 gate scope covers a credential rotation, and without a route
+//! the `operator_credential_add` operation kind would have no producer). Both
 //! take the key's DER `SubjectPublicKeyInfo` ([`OperatorKey`]), never an
 //! identity string: a key [`crate::identity::canonical_public_identity`]
 //! refuses is [`AdminWriteError::PublicKey`], and a `trust_anchor_ref` that

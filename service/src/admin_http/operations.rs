@@ -122,8 +122,21 @@ pub(super) struct ListQuery {
     after: Option<String>,
 }
 
-/// The query, or 400 `invalid_request`.
-fn list_query(
+impl ListQuery {
+    /// The page the query names: `limit` (default [`DEFAULT_PAGE_SIZE`]),
+    /// after the cursor `after` when it is set.
+    pub(super) fn page(&self) -> Page<'_> {
+        let limit = self.limit.unwrap_or(DEFAULT_PAGE_SIZE);
+        match self.after.as_deref() {
+            Some(after) => Page::after(after, limit),
+            None => Page::first(limit),
+        }
+    }
+}
+
+/// The query, or 400 `invalid_request`. The operator lists (`operators`)
+/// take the same query.
+pub(super) fn list_query(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<ListQuery, AdminHttpError> {
     let Ok(Query(query)) = query else {
@@ -168,11 +181,7 @@ async fn list(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<PageBody>, AdminHttpError> {
     let query = list_query(query)?;
-    let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
-    let page = match query.after.as_deref() {
-        Some(after) => Page::after(after, limit),
-        None => Page::first(limit),
-    };
+    let page = query.page();
     let records = list_operations(
         &state.pool,
         peer.public_identity(),

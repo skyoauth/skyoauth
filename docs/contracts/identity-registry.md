@@ -562,7 +562,10 @@ slice 1a)
     binding's tenant read again (a disabled one refuses it), and a refusal
     leaves it pending. With the setting off it applies with outcome
     `success_widening`, and single-actor with `success_single_actor`
-    (`service/src/admin/operator.rs`). No route serves them yet (S5d).
+    (`service/src/admin/operator.rs`). The routes are S5d
+    (`/admin/v1/operators`, `/admin/v1/operator-roles` and their credential
+    and binding sub-paths, public-api section 7.1; the pending operations
+    are approved, cancelled and rejected on `/admin/v1/operations/{operation}`).
 - **IR-053** `single_actor_mode` (default false) is the explicit audited
   instance policy that lets one actor act where a distinct second approver is
   otherwise required: public-api API-142, API-148, API-155 and API-156,

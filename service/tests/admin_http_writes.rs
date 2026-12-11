@@ -38,7 +38,10 @@ use axum::{
 use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{ADMIN_WRITE_ROUTES, AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{
+        ADMIN_WRITE_ROUTES, AdminState, OPERATOR_READ_ROUTES, admin_router,
+        test_support::with_admin_peer,
+    },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
     operation::{Clock, DigestEnvelope, Gated, PendingOperation, Submission},
@@ -1080,7 +1083,8 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 
 /// Every write route: no peer, and a credential that authenticates no one,
 /// is 401 with any body; every other method of a route is 404 with a usable
-/// credential (401 without); nothing is written.
+/// credential (401 without), but the `GET` of an operator list on the same
+/// path (200); nothing is written.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_needs_a_usable_credential() {
@@ -1093,8 +1097,31 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{tenant}", "ten_a")
             .replace("{operation}", "op_1")
             .replace("{keyset}", "ks_1")
-            .replace("{version}", "tkv_1");
-        let body = if route.ends_with("/approve") {
+            .replace("{version}", "tkv_1")
+            .replace("{admin}", "adm_sec2")
+            .replace("{credential}", "crd_adm_sec2")
+            .replace("{binding}", "rb_adm_sec2");
+        let operator_key = json!({
+            "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+            "trust_anchor_ref": "deployment/operator-ca",
+            "acknowledge_widening": true,
+        })
+        .to_string();
+        let body = if route.ends_with("/operators") || route.ends_with("/credentials") {
+            operator_key
+        } else if route.ends_with("/operators/{admin}")
+            || route.ends_with("/credentials/{credential}")
+        {
+            r#"{"status":"disabled"}"#.to_owned()
+        } else if route.ends_with("/operator-roles") {
+            json!({
+                "admin_id": "adm_sec2", "role": "auditor", "tenant_id": null,
+                "acknowledge_widening": true,
+            })
+            .to_string()
+        } else if route.ends_with("/operator-roles/{binding}") {
+            r#"{"status":"disabled","expected_revision":1}"#.to_owned()
+        } else if route.ends_with("/approve") {
             echo(&pending)
         } else if route.ends_with("/cancel") || route.ends_with("/reject") {
             "{}".to_owned()
@@ -1128,7 +1155,12 @@ async fn every_write_route_needs_a_usable_credential() {
             let answer = send(&router, None, other.clone(), &uri, &body).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
-            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{other} {uri}");
+            let expected = if other == Method::GET && OPERATOR_READ_ROUTES.contains(&route) {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(answer.status, expected, "{other} {uri}");
         }
     }
     assert_eq!(snapshot(&pool).await, before);

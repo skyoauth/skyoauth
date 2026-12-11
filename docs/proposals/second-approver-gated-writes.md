@@ -2543,10 +2543,31 @@ the operation row and refuses such a key with the same error (409
 `admin_credential.use_flagged_algorithm` event, by the requester, follows
 the write's events when the write applies, at once or at the approve
 (whose ID comes from `approve_operation_with_flagged_event`), never at a
-pending request. No
-route requests or approves them yet (S5d): the approve route's wire form
-of an applied operator object does not exist, so it fails closed and
-rolls back; cancel and reject work.
+pending request.
+
+**S5d as implemented** (`service/src/admin_http/operators.rs`; the module
+docs of `service/src/admin_http/mod.rs`, "Operators and role bindings";
+the public-api rows of `/admin/v1/operators` and
+`/admin/v1/operator-roles`). The routes request the four kinds: `POST
+/admin/v1/operators` (an enrollment), `POST
+/admin/v1/operators/{admin}/credentials` (a rotation), `POST
+/admin/v1/operator-roles` (a binding create) and `PATCH
+/admin/v1/operator-roles/{binding}` with `"enabled"` (a re-enable), each
+201 or 200 applied and 202 pending, with the narrowing writes beside them
+(`PATCH` of an operator or a credential with exactly `{"status":"disabled"}`,
+and of a binding with `"disabled"`), and three lists. The approve, cancel
+and reject routes serve the four kinds: the approve answers the object the
+direct write would, and the plan is served verbatim as every kind's (its
+key the public DER in base64url, no secret). At the approve, a binding
+that moved since the request (`StaleRevision`) and a key or a binding
+taken since (`AlreadyExists`) are 409 `not_approvable`, like a plan naming
+a missing operator or binding: the approver cannot fix any of them, and a
+`stale_revision` or `conflict` would read as the approver's own conflict
+to retry; the operation can only be cancelled or rejected (or expire).
+`RegistryError::Retry` stays 503 with `Retry-After` on every operator
+route and at the approve, the deadlock of two approvals above included.
+No identity re-enable is served or exists: it would be widening, and so
+gated.
 
 **Line numbers.** Line numbers into the code and the migrations README
 refer to `f5adb74` (before PR 1), except the PR 4 row below, recomputed
