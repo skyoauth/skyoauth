@@ -934,8 +934,10 @@ holder.
   for alpha releases only. **Release gate** (the user, 2026-12-11, relayed
   by the lead; T13.11): the recovery key moves to ML-DSA, to a hybrid of
   Ed25519 and ML-DSA, or to SLH-DSA before the first release; ML-KEM does
-  not apply (a key encapsulation mechanism, not a signature). **Migration
-  path** (the user, 2026-12-11, relayed by the lead): the per-use rotation
+  not apply (a key encapsulation mechanism, not a signature; the lead's
+  correction, which the user agreed). **Migration
+  path** (lead proposal, accepted with the 2026-12-11 release-gate ruling;
+  not separately ruled): the per-use rotation
   above (OQ-TM-8). A break-glass transaction signed by the enrolled key
   enrolls a replacement recovery public key of the new scheme and retires
   the used key; no online path does (OQ-TM-15). In M1a that transaction is

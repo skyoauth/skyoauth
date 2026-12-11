@@ -18,9 +18,11 @@ numbers or a draft is one: no web access was used to write this note).
   Ed25519 and ML-DSA; SLH-DSA is also allowed. It is a **release gate**:
   the first release cannot ship without it; it is not a milestone gate,
   and Ed25519 stays acceptable for alpha releases. ML-KEM does not apply
-  (a key encapsulation mechanism, not a signature). The migration path is
-  the per-use rotation: every break-glass transaction enrolls a
-  replacement recovery key. Recorded in
+  (a key encapsulation mechanism, not a signature; the lead's correction,
+  which the user agreed). The migration path, the per-use rotation (every
+  break-glass transaction enrolls a replacement recovery key), is a lead
+  proposal, accepted with the 2026-12-11 release-gate ruling; it was not
+  separately ruled. Recorded in
   [tasks T13.11 and §8](../skyoauth-tasks.md#t13--independent-operator-authority-provisioning-and-recovery)
   and [threat model TM-15](../threat-model.md#tm-15--operator-recovery).
 - **Earlier user rulings it keeps:** the first alpha release accepts

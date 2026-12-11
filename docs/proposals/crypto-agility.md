@@ -25,7 +25,8 @@ fixes; **(inferred)** a reading of the sources that no text states;
   exporter exists.
 - **User rulings of 2026-12-11** (relayed by the lead): the recovery key
   moves to ML-DSA, a hybrid of Ed25519 and ML-DSA, or SLH-DSA, as a
-  release gate (tasks T13.11); the migration path is per-use rotation.
+  release gate (tasks T13.11); the migration path, per-use rotation, is a
+  lead proposal accepted with that ruling, not separately ruled.
   Its format is in
   [the recovery-key signature format note](recovery-key-signature-format.md).
 - **Earlier rulings it keeps:** the canonical public identity accepts
