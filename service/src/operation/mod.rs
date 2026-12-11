@@ -110,13 +110,22 @@
 //!    `FOR NO KEY UPDATE` (missing: [`ApprovalError::PolicyUnavailable`],
 //!    D18), its revision against `expected_revision`
 //!    ([`ApprovalError::StaleRevision`], D19), and its compare-and-set. A
-//!    keyset create: the provenance check again, then the create's steps
+//!    keyset create: the provenance check again, then the operation's
+//!    tenant row `FOR SHARE`, a disabled tenant being
+//!    [`KeysetWriteError::TenantDisabled`] (lead ruling, 2026-12-11: a
+//!    create or an enable requested before its tenant was disabled is not
+//!    applied after; the operation stays pending, and its cancel and reject
+//!    read no tenant and stay allowed), then the create's steps
 //!    from the plan in the operation's tenant (the parent lock, the cap,
-//!    the overlap check, the insert). A keyset enable: the version's keyset
+//!    the overlap check, the insert). A keyset enable: the tenant row as for
+//!    a create, then the version's keyset
 //!    and fingerprint against the plan's (inferred: both immutable, so
 //!    another value is [`ApprovalError::PlanIntegrity`]), then the enable's
 //!    steps at `expected_revision`. A keyset write's refusal, its stale
-//!    revision included, is [`ApprovalError::Keyset`]. A source create: a
+//!    revision and a disabled tenant included, is [`ApprovalError::Keyset`].
+//!    The tenant is read after steps 2 to 4, so a caller the approval
+//!    refuses (an approver without the role, the requester, an operation
+//!    outside the path) learns nothing of its status. A source create: a
 //!    plan whose tenant is not the operation's is
 //!    [`ApprovalError::PlanIntegrity`] (inferred), then the create's steps
 //!    (the syntax, the algorithm names, the egress entries `FOR SHARE`, the
@@ -220,7 +229,10 @@
 //! in the `0005` order; the pending operation row `FOR NO KEY UPDATE`
 //! (approve, cancel, reject); the policy row `FOR NO KEY UPDATE` (the
 //! toggle, request and approve) or `FOR SHARE` (a keyset or source
-//! request); the `trust_keyset` row `FOR NO KEY UPDATE` (a keyset request
+//! request); the `tenant` row `FOR SHARE` (a keyset request, after the
+//! policy row, and a keyset approve, after the operation row; see
+//! [`crate::trust::keyset`], "Order and locks"; a cancel or a reject takes
+//! none); the `trust_keyset` row `FOR NO KEY UPDATE` (a keyset request
 //! and approve) or the `trust_source` row `FOR NO KEY UPDATE` (a source
 //! update's request and approve) and then the egress entries `FOR SHARE`;
 //! the registry write; the clock sample (approve); the audit head last.
@@ -575,8 +587,9 @@ pub enum ApprovalError {
     /// ([`RegistryError::StaleRevision`] inside), an overlap, the cap, a
     /// stored version that does not parse, no in-transaction worker in time
     /// ([`KeysetWriteError::ValidationBusy`], retryable), a database
-    /// constraint; or, at [`prepare_approval`], the plan's projection
-    /// refused against the allowed algorithms (D25). The operation stays
+    /// constraint, a tenant disabled since the request
+    /// ([`KeysetWriteError::TenantDisabled`]); or, at [`prepare_approval`],
+    /// the plan's projection refused against the allowed algorithms (D25). The operation stays
     /// pending (D14).
     Keyset(KeysetWriteError),
     /// The trust source write of an approved source kind refused it, as it
