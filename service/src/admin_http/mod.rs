@@ -410,18 +410,21 @@
 //!
 //! **The short disable** (public-api API-157's one exception, lead ruling
 //! 2026-12-11) is a `PATCH` body of exactly
-//! `{"status":"disabled","expected_revision":n}`: the disable-only update
-//! of the stored members
-//! ([`submit_disable_source`](crate::trust::submit_disable_source), which
-//! builds them from the row it locks and then runs the update's steps
-//! unchanged), so the same authorization, 404, 409, audit event and
-//! answer as an echoed disable. A body with any member more, the
-//! acknowledgement included, is the full replace (400 for the members it
-//! lacks), and `"enabled"` with the revision alone is 400. A short disable
-//! never takes the acknowledgement, so on a row whose stored
-//! `proof_bounds` holds a number beyond `f64` precision (raw SQL only),
-//! whose rebuilt members widen, it is 422 `widening_not_acknowledged`
-//! however it is resent: only the full replace disables that row.
+//! `{"status":"disabled","expected_revision":n}`: a status-only update
+//! ([`submit_disable_source`](crate::trust::submit_disable_source)), under
+//! the update's locks in its order, that sets `status` `disabled` and the
+//! revision one more and reads, classifies and writes no other member. It
+//! is disable-only by construction: no acknowledgement, never gated, never
+//! refused for the tenant's status (200, applied at once), with the same
+//! authorization, 404, 409 `stale_revision`, audit event and answer as an
+//! echoed disable. A body with any member more, the acknowledgement
+//! included, is the full replace (400 for the members it lacks), and
+//! `"enabled"` with the revision alone is 400. On a row whose stored
+//! `proof_bounds` holds a number beyond `f64` precision or range (raw SQL
+//! only), the short disable applies and the stored value keeps its bytes;
+//! its answer renders a number beyond precision rounded and one beyond
+//! range clamped to the largest finite `f64` of its sign. The `GET` and the
+//! full replace of a row beyond range stay 500.
 //!
 //! The object a create, an update and the approve of either answer is the
 //! source (see "Objects"), built by one type. Before the authorization,

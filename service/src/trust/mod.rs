@@ -18,8 +18,9 @@
 //!   write path of a trust source, through the second-approver gate: a
 //!   create and a widening update applied at once or pending, a
 //!   disable-only update applied at once as not widening;
-//!   [`submit_disable_source`] is that update with the stored row's own
-//!   members and `status` `disabled` (the `PATCH`'s short disable). Each
+//!   [`submit_disable_source`] is the `PATCH`'s short disable, a
+//!   status-only update that sets `status` `disabled` and reads no other
+//!   member, disable-only by construction. Each
 //!   authorizes
 //!   the operator, checks the source's egress destinations against the
 //!   egress allowlist and the algorithm names it adds against the known

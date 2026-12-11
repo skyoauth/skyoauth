@@ -2090,97 +2090,228 @@ async fn every_refused_short_disable_writes_nothing() {
     db.drop([pool]).await;
 }
 
-/// The short disable rebuilds the members from the stored row as read, so
-/// a stored `proof_bounds` number beyond `f64` precision (written by raw
-/// SQL; the service cannot write one) reads back rounded: the rebuilt
-/// members differ from the stored ones, the update is widening and,
-/// without the acknowledgement the short body cannot carry, 422, writing
-/// nothing, under the gate and with it off, as the full-replace disable
-/// that echoes the row. In a disabled tenant neither disables it (the
-/// known gap of the tasks' S4 write router note (m)).
-#[tokio::test]
-#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
-async fn a_short_disable_of_bounds_beyond_f64_precision_is_widening() {
-    let (db, pool) = seeded().await;
-    let router = router(&pool);
-    let object = created(&router, &pool, &oidc("issuer")).await;
-    let id = object["id"].as_str().unwrap().to_owned();
-    let uri = source_uri("ten_a", &id);
-    sqlx::query(
-        "UPDATE trust_source SET proof_bounds = \
-         '{\"max_ttl_s\": 18446744073709551617, \"skew\": 0.10000000000000000001}', \
-         revision = revision + 1 WHERE id = $1",
+/// Every column of the stored source `id` but `status` and `revision`, as
+/// the database's own text (`to_jsonb` keeps each `jsonb` number as
+/// stored, and the spelling of its scale), and its `proof_bounds` as text:
+/// what the short disable must keep byte for byte. A JSON value read
+/// through `serde_json` would round a number beyond `f64` precision and
+/// refuse one beyond its range.
+async fn kept_columns(pool: &PgPool, id: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT (to_jsonb(t) - 'status' - 'revision')::text, proof_bounds::text \
+         FROM trust_source t WHERE id = $1",
     )
-    .bind(&id)
-    .execute(&pool)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Writes `text` as the stored `proof_bounds` of the source `id` by raw
+/// SQL, the revision one more: the service cannot write a number beyond
+/// `f64` precision or range.
+async fn set_raw_bounds(pool: &PgPool, id: &str, text: &str) {
+    sqlx::query(
+        "UPDATE trust_source SET proof_bounds = $2::jsonb, revision = revision + 1 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(text)
+    .execute(pool)
     .await
     .unwrap();
-    for (widening, single) in [(true, false), (false, false)] {
-        set_policy(&pool, widening, single).await;
-        let before = snapshot(&pool).await;
-        let row = stored_row(&pool, &id).await;
-        assert_error(
-            &patch(&router, KEY_TRUST, &uri, &short_disable(2)).await,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "widening_not_acknowledged",
-        );
-        assert_eq!(snapshot(&pool).await, before);
-        assert_eq!(stored_row(&pool, &id).await, row);
-    }
+}
 
-    // The known gap of the tasks' S4 write router note (m), pinned until
-    // its follow-up (a status-only short disable that never reads
-    // `proof_bounds` through `f64`) changes it: in a disabled tenant this
-    // source cannot be disabled. The short disable is still 422, and the
-    // acknowledged full replace that echoes the row (its bounds rounded on
-    // the way in, as any JSON echo is) is widening, so 409
-    // `tenant_disabled`. The stored `jsonb` is kept byte for byte (read
-    // as text: a JSON value would round it).
-    let bounds = async || -> String {
-        sqlx::query_scalar("SELECT proof_bounds::text FROM trust_source WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-    };
-    let stored_bounds = bounds().await;
-    assert_eq!(
-        stored_bounds,
-        "{\"skew\": 0.10000000000000000001, \"max_ttl_s\": 18446744073709551617}"
-    );
-    set_tenant(&pool, "ten_a", "disabled").await;
-    let full_replace = with(
+/// Stored bounds beyond `f64` precision: 17 to 20 significant digits.
+const PRECISE_BOUNDS: &str = "{\"max_ttl_s\": 18446744073709551617, \
+     \"skew\": 0.10000000000000000001, \"a\": 12345678901234567, \"b\": 1234567890123456789, \
+     \"c\": 12345678901234567890, \"d\": -0.12345678901234567891}";
+
+/// Stored bounds beyond `f64` range (PostgreSQL keeps `1e400` exactly, as
+/// a `numeric`), nested in arrays and objects, beside a string and a key
+/// that look like numbers beyond range, and a number within range.
+const HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e400, \"nested\": [-1e400, [1e400], \
+     {\"x\": 2.5e400}], \"s\": \"1e400\", \"1e400\": 600}";
+
+/// The short disable is status-only (the tasks' S4 write router note (m),
+/// fixed): on a row whose stored `proof_bounds` holds numbers beyond `f64`
+/// precision or beyond its range (written by raw SQL), in an enabled
+/// tenant and in a disabled one, under the gate, it applies at once (200,
+/// the revision one more, `status` `disabled`, its `trust_source.update`
+/// event with outcome `success`, no operation), and every other column,
+/// the `jsonb` ones included, keeps its stored text byte for byte. Its
+/// answer is the source as written, its `proof_bounds` rendered as every
+/// read renders it (a number beyond precision rounded) and a number beyond
+/// range clamped to the largest finite `f64` of its sign (strings and keys
+/// as stored). Again on the disabled source, it applies the same way.
+///
+/// The full replace is unchanged: its echo of the imprecise row is
+/// widening (422 without the acknowledgement; 409 `tenant_disabled` with it
+/// in a disabled tenant), and a row beyond range does not decode, so the
+/// `GET` and every full replace of it are 500 (the tasks' note (k)).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, true, false).await;
+    let max = f64::MAX;
+    let precise: Value = serde_json::from_str(PRECISE_BOUNDS).unwrap();
+    let huge = json!({
+        "max_ttl_s": max, "nested": [-max, [max], {"x": max}], "s": "1e400", "1e400": 600
+    });
+    let mut cases = Vec::new();
+    for (bounds, answered) in [(PRECISE_BOUNDS, &precise), (HUGE_BOUNDS, &huge)] {
+        for tenant in ["enabled", "disabled"] {
+            let name = format!("issuer-{}-{tenant}", cases.len());
+            let object = created(&router, &pool, &oidc(&name)).await;
+            let id = object["id"].as_str().unwrap().to_owned();
+            set_raw_bounds(&pool, &id, bounds).await;
+            cases.push((object, id, bounds, answered, tenant));
+        }
+    }
+    let precise_id = cases[0].1.clone();
+    let huge_id = cases[2].1.clone();
+
+    // The full replace, unchanged, in an enabled tenant: the echo of the
+    // imprecise row is widening, and the row beyond range is 500, as its
+    // `GET`.
+    let echoed = |object: &Value, bounds: Value| {
         with(
-            with(echo(&object), "expected_revision", json!(2)),
-            "proof_bounds",
-            serde_json::from_str(
-                "{\"max_ttl_s\": 18446744073709551617, \"skew\": 0.10000000000000000001}",
-            )
-            .unwrap(),
-        ),
-        "status",
-        json!("disabled"),
+            with(
+                with(echo(object), "expected_revision", json!(2)),
+                "proof_bounds",
+                bounds,
+            ),
+            "status",
+            json!("disabled"),
+        )
+    };
+    let before = snapshot(&pool).await;
+    assert_error(
+        &patch(
+            &router,
+            KEY_TRUST,
+            &source_uri("ten_a", &precise_id),
+            &echoed(&cases[0].0, precise.clone()),
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "widening_not_acknowledged",
     );
-    let full_replace = with(full_replace, "acknowledge_widening", json!(true));
-    for (widening, single) in [(true, false), (false, false)] {
-        set_policy(&pool, widening, single).await;
-        let before = snapshot(&pool).await;
+    for ack in [false, true] {
+        let body = with(
+            echoed(&cases[2].0, cases[2].0["proof_bounds"].clone()),
+            "acknowledge_widening",
+            json!(ack),
+        );
+        let uri = source_uri("ten_a", &huge_id);
         assert_error(
-            &patch(&router, KEY_TRUST, &uri, &short_disable(2)).await,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "widening_not_acknowledged",
+            &patch(&router, KEY_TRUST, &uri, &body).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
         );
-        assert_error(
-            &patch(&router, KEY_TRUST, &uri, &full_replace).await,
-            StatusCode::CONFLICT,
-            "tenant_disabled",
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_error(&get, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    for tenant in ["enabled", "disabled"] {
+        set_tenant(&pool, "ten_a", tenant).await;
+        for (object, id, bounds, answered, _) in cases.iter().filter(|case| case.4 == tenant) {
+            let uri = source_uri("ten_a", id);
+            if tenant == "disabled" && *bounds == PRECISE_BOUNDS {
+                // The acknowledged full replace that echoes the imprecise
+                // row is widening: 409 in a disabled tenant.
+                let body = with(
+                    echoed(object, precise.clone()),
+                    "acknowledge_widening",
+                    json!(true),
+                );
+                let before = snapshot(&pool).await;
+                assert_error(
+                    &patch(&router, KEY_TRUST, &uri, &body).await,
+                    StatusCode::CONFLICT,
+                    "tenant_disabled",
+                );
+                assert_eq!(snapshot(&pool).await, before);
+            }
+            let kept = kept_columns(&pool, id).await;
+            assert!(kept.1.contains(if *bounds == PRECISE_BOUNDS {
+                "18446744073709551617"
+            } else {
+                "1000000000000000000000"
+            }));
+            for revision in [2, 3] {
+                let answer = patch(&router, KEY_TRUST, &uri, &short_disable(revision)).await;
+                assert_eq!(answer.status, StatusCode::OK, "{tenant} {:?}", answer.body);
+                let expected = with(
+                    with(
+                        with(object.clone(), "status", json!("disabled")),
+                        "revision",
+                        json!(revision + 1),
+                    ),
+                    "proof_bounds",
+                    (*answered).clone(),
+                );
+                assert_eq!(
+                    answer.body,
+                    json!({"result": "applied", "object": expected}),
+                    "{tenant} {bounds}"
+                );
+                assert_eq!(kept_columns(&pool, id).await, kept, "{tenant} {bounds}");
+                assert_eq!(
+                    stored(&pool, id).await,
+                    (
+                        "ten_a".into(),
+                        object["name"].as_str().unwrap().into(),
+                        "disabled".into(),
+                        revision + 1
+                    )
+                );
+                let (_, _, action, object_id, outcome) = last_event(&pool).await;
+                assert_eq!(
+                    (action.as_str(), object_id.as_str(), outcome.as_str()),
+                    ("trust_source.update", id.as_str(), "success")
+                );
+            }
+        }
+    }
+    assert_eq!(operations(&pool).await, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The short disable writes `status` and `revision` and no other column:
+/// on sources of every kind, with every nullable member their kind sets
+/// (the TokenReview source's included), the other columns keep their
+/// stored text byte for byte, a `proof_bounds` number spelled with a
+/// scale (`600.0`, which `jsonb` keeps) and a key order included.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_short_disable_writes_the_status_and_the_revision_alone() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    for body in [k8s("cluster"), oidc("issuer"), uploaded("keys", "ks_1")] {
+        let object = created(&router, &pool, &body).await;
+        let id = object["id"].as_str().unwrap();
+        set_raw_bounds(&pool, id, "{\"z\": 600.0, \"a\": [1.50, -0.0]}").await;
+        let kept = kept_columns(&pool, id).await;
+        assert!(
+            kept.1.contains("600.0") && kept.1.contains("1.50"),
+            "{}",
+            kept.1
         );
-        assert_eq!(snapshot(&pool).await, before);
-        assert_eq!(bounds().await, stored_bounds);
-        assert_eq!(
-            stored(&pool, &id).await,
-            ("ten_a".into(), "issuer".into(), "enabled".into(), 2)
-        );
+        let answer = patch(
+            &router,
+            KEY_TRUST,
+            &source_uri("ten_a", id),
+            &short_disable(2),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        assert_eq!(kept_columns(&pool, id).await, kept, "{id}");
+        let (_, _, status, revision) = stored(&pool, id).await;
+        assert_eq!((status.as_str(), revision), ("disabled", 3));
     }
     db.drop([pool]).await;
 }
