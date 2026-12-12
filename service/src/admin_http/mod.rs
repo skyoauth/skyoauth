@@ -949,6 +949,17 @@ mod operators;
 mod page_body;
 mod peer;
 mod policy;
+// The serve loop of the admin listener (S7a-4): only its unit tests run it
+// until the rustls acceptor (S7b) implements its `Accepted` and `serve()`
+// calls it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the rustls acceptor and serve() of S7b are the serve loop's callers"
+    )
+)]
+mod serve;
 mod sources;
 mod write;
 

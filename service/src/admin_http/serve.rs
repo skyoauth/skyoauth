@@ -1,0 +1,1652 @@
+//! The admin listener's serve loop (S7a-4 of
+//! `docs/proposals/s7-admin-listener.md`, sections 2(d) to 2(f)): the accept
+//! loop, one task per connection in a [`JoinSet`], the per-connection
+//! service that gives every request the connection's [`AdminPeer`], the
+//! caps, the request deadline D of each route class, and the drain.
+//!
+//! Nothing serves it yet: the rustls acceptor (S7b) is the one production
+//! implementor of [`Accepted`] and `serve()`'s configuration its caller, so
+//! the whole module carries an `expect(dead_code)` outside `cfg(test)`
+//! (`mod serve` in the module root), as `AdminPeer::from_peer_spki` does.
+//! The unit tests run it over real sockets with a stub acceptor (`stub`,
+//! `cfg(test)` only).
+//!
+//! # The loop
+//!
+//! [`serve`] accepts on a bound [`TcpListener`]. Before any handshake work,
+//! the accepted stream takes one of the [`ServeLimits`]' connection slots
+//! (a semaphore of `max_connections` permits, handshakes included, the
+//! note's `SKYOAUTH_ADMIN_MAX_CONNECTIONS`); with none free, it is closed at
+//! once. Otherwise a task of the loop's `JoinSet` runs the handshake (the
+//! acceptor's, under the handshake timeout), then serves the connection
+//! with `hyper`'s HTTP/1.1 server connection (`http1::Builder`: HTTP/1.1
+//! only; `header_read_timeout`, whose timer starts each time the connection
+//! waits for a request head, so it bounds a slow head and an idle keep-alive
+//! alike; a read buffer of [`MAX_BUF_SIZE`]). The bodies keep the router's
+//! own bounds (`WRITE_BODY_LIMIT`, `KEYSET_UPLOAD_BODY_LIMIT`). The slot is
+//! freed when the task ends.
+//!
+//! **The peer.** The connection's service holds the [`AdminPeer`] the
+//! acceptor gave it and inserts a clone into every request's extensions
+//! before it calls the router, replacing whatever the request held (an
+//! extension of that type can come from nowhere else, and a header is never
+//! read: D5, the note's item 6); it strips nothing else.
+//!
+//! **Closing between requests.** A connection serves at most
+//! `max_requests` requests: the last one's answer carries `Connection:
+//! close`, after which `hyper` closes it. At its lifetime the connection's
+//! `graceful_shutdown` runs: an idle connection closes at once, and one with
+//! a request in flight answers it (with `Connection: close`) and then
+//! closes. Neither cuts a request.
+//!
+//! # The request deadline D
+//!
+//! Outside the router, each request runs under the deadline of its route
+//! class ([`RouteClass`], looked up in [`DEADLINE_CLASSES`] by method and
+//! route), derived from the bounds the request's phases wait under, never
+//! a constant under configurable bounds (lead ruling, 2026-12-12): a
+//! *phase* is one pool acquisition and the transaction it opens, budgeted
+//! as the pool's acquire timeout (`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`)
+//! plus the statement bound (`SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`, which
+//! covers the lock bound, at most the statement bound, as a lock wait is
+//! part of a statement), and D is the class's phases times that, plus
+//! [`DEADLINE_MARGIN`](super::DEADLINE_MARGIN) (10 s) once:
+//!
+//! | Class | Routes | Phases (from the handlers) | D by default | D at the bounds' maximum |
+//! | --- | --- | --- | --- | --- |
+//! | read | every `GET` | 1: the read's bounded transaction | 50 s | 610 s |
+//! | write | every other write | 1: `run_write`'s transaction | 50 s | 610 s |
+//! | keyset create | `POST .../keysets/{keyset}/versions` | 2: `authenticate`, then `run_write` (Stage A between them) | 90 s | 1210 s |
+//! | approve | `POST .../operations/{operation}/approve` | 3: `authenticate`, `read_approval`, then `run_write` (Stage A before the last, for a keyset create's plan) | 130 s | 1810 s |
+//!
+//! Bounded waits that are not statements (the in-transaction parse permit,
+//! `IN_TRANSACTION_WAIT`, 2 s, of a keyset write or an approve) fit in the
+//! margin. The Stage A wait (a worker for an upload's or a keyset create
+//! plan's parse) has no bound, so D bounds it: past D the answer is the
+//! write's. [`Deadlines::of_state`] derives the table from the state the
+//! router serves (its pool's acquire timeout, its statement bound), so the
+//! deadlines cannot drift from the bounds in force.
+//!
+//! Past D, the request's future is dropped (its transaction, if any, rolls
+//! back as its connection returns to the pool) and the answer is 503
+//! `auth_unavailable`, `Cache-Control: no-store`, no `Allow`: for a read
+//! with `Retry-After: 1` (a read writes nothing); for a write **without**
+//! `Retry-After` (lead ruling, item 2: a `COMMIT` may have been in flight,
+//! so the outcome is unknown, public-api API-162, and the client reads
+//! before it writes again). A request no table route matches (the router's
+//! fallback answers it from the request alone) takes the longest D and the
+//! write's answer.
+//!
+//! # The drain
+//!
+//! When the shutdown future resolves, the loop stops accepting (the
+//! listener is dropped) and every connection's `graceful_shutdown` runs:
+//! idle keep-alive connections and handshakes close at once, a request in
+//! flight is answered (each within its own D) with `Connection: close`.
+//! The loop waits for the `JoinSet` to empty for at most the longest D of
+//! the table, then aborts what is left (a response stuck on a client that
+//! does not read) and joins it, so the drain ends within the longest D
+//! plus the abort.
+//!
+//! Logging: a connection's end or a refused or failed handshake at DEBUG,
+//! a deadline passed at WARN, with its class only; never a peer identity,
+//! a source address or a request's content.
+
+use std::{
+    convert::Infallible,
+    fmt,
+    ops::RangeInclusive,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::Request,
+    http::{HeaderValue, Method, header},
+    response::{IntoResponse, Response},
+};
+use hyper::{
+    body::Incoming,
+    server::conn::http1,
+    service::{Service as _, service_fn},
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::JoinSet,
+};
+
+use super::{
+    AdminHttpError, AdminPeer, AdminState, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_OPERATION,
+    INSTANCE_OPERATIONS, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
+    KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
+    OPERATOR_ROLES, OPERATORS, RETRY_AFTER_SECONDS, TENANT_APPROVE, TENANT_CANCEL,
+    TENANT_OPERATION, TENANT_OPERATIONS, TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES, admin_router,
+    request_deadline, response_headers,
+};
+
+/// The seal of [`Accepted`]: a trait no code outside this module can name,
+/// so no type outside it can implement [`Accepted`].
+mod sealed {
+    /// Implemented by the acceptors of this module only.
+    pub trait Sealed {}
+}
+
+/// A connection the admin acceptor accepted: its verified peer and its
+/// byte stream. Sealed: implemented only in this module, by the rustls
+/// acceptor's connection (S7b) and, in a test build, by the stub
+/// acceptor's; no production implementor exists yet.
+pub(crate) trait Accepted: sealed::Sealed + Send + 'static {
+    /// The stream the HTTP connection runs on (TLS in production).
+    type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// The connection's verified peer, which every request of the
+    /// connection carries (and no other).
+    fn peer(&self) -> AdminPeer;
+
+    /// The stream, once the handshake is done.
+    fn into_io(self) -> Self::Io;
+}
+
+/// The read buffer of a connection, which bounds a request head (the
+/// note's "Limits": 64 KiB, set explicitly).
+pub(crate) const MAX_BUF_SIZE: usize = 64 * 1024;
+
+/// How long the loop waits after a failed `accept` (descriptors exhausted,
+/// say) before it accepts again, so a persistent error does not spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The bounds of [`ServeLimits::with_max_connections`]
+/// (`local_transport`'s, the note's `SKYOAUTH_ADMIN_MAX_CONNECTIONS`).
+const MAX_CONNECTIONS: RangeInclusive<usize> = 1..=1024;
+/// The bounds of [`ServeLimits::with_max_requests`].
+const MAX_REQUESTS: RangeInclusive<u32> = 1..=100_000;
+/// The bounds of [`ServeLimits::with_lifetime`].
+const LIFETIME: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(3_600);
+/// The bounds of [`ServeLimits::with_header_read_timeout`] and
+/// [`ServeLimits::with_handshake_timeout`].
+const TIMEOUT: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(60);
+
+/// The connection limits of the serve loop, each within its bounds; the
+/// `Default` is the note's: 64 connections, 1000 requests a connection, a
+/// lifetime of 300 s, a header read timeout and a handshake timeout of
+/// 10 s each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServeLimits {
+    max_connections: usize,
+    max_requests: u32,
+    lifetime: Duration,
+    header_read_timeout: Duration,
+    handshake_timeout: Duration,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 64,
+            max_requests: 1_000,
+            lifetime: Duration::from_secs(300),
+            header_read_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// A limit of [`ServeLimits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServeLimit {
+    MaxConnections,
+    MaxRequests,
+    Lifetime,
+    HeaderReadTimeout,
+    HandshakeTimeout,
+}
+
+/// A [`ServeLimits`] value outside its limit's bounds; it names the limit,
+/// never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutOfBounds(pub(crate) ServeLimit);
+
+impl fmt::Display for OutOfBounds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (limit, bounds) = match self.0 {
+            ServeLimit::MaxConnections => ("the connection limit", "1 to 1024"),
+            ServeLimit::MaxRequests => ("the requests per connection", "1 to 100000"),
+            ServeLimit::Lifetime => ("the connection lifetime", "100 ms to 3600 s"),
+            ServeLimit::HeaderReadTimeout => ("the header read timeout", "100 ms to 60 s"),
+            ServeLimit::HandshakeTimeout => ("the handshake timeout", "100 ms to 60 s"),
+        };
+        write!(f, "{limit} of the admin listener must be {bounds}")
+    }
+}
+
+impl std::error::Error for OutOfBounds {}
+
+/// `value` if `bounds` holds it, else the error naming `limit`.
+fn within<T: PartialOrd>(
+    value: T,
+    bounds: &RangeInclusive<T>,
+    limit: ServeLimit,
+) -> Result<T, OutOfBounds> {
+    if bounds.contains(&value) {
+        Ok(value)
+    } else {
+        Err(OutOfBounds(limit))
+    }
+}
+
+impl ServeLimits {
+    /// Connections at once, handshakes included: 1 to 1024.
+    pub(crate) fn with_max_connections(self, max: usize) -> Result<Self, OutOfBounds> {
+        let max_connections = within(max, &MAX_CONNECTIONS, ServeLimit::MaxConnections)?;
+        Ok(Self {
+            max_connections,
+            ..self
+        })
+    }
+
+    /// Requests a connection serves before it closes: 1 to 100000.
+    pub(crate) fn with_max_requests(self, max: u32) -> Result<Self, OutOfBounds> {
+        let max_requests = within(max, &MAX_REQUESTS, ServeLimit::MaxRequests)?;
+        Ok(Self {
+            max_requests,
+            ..self
+        })
+    }
+
+    /// A connection's lifetime from the end of its handshake, after which
+    /// it closes between requests: 100 ms to 3600 s.
+    pub(crate) fn with_lifetime(self, lifetime: Duration) -> Result<Self, OutOfBounds> {
+        let lifetime = within(lifetime, &LIFETIME, ServeLimit::Lifetime)?;
+        Ok(Self { lifetime, ..self })
+    }
+
+    /// `hyper`'s `header_read_timeout`: a request head, and an idle
+    /// keep-alive, past it closes the connection: 100 ms to 60 s.
+    pub(crate) fn with_header_read_timeout(self, timeout: Duration) -> Result<Self, OutOfBounds> {
+        let header_read_timeout = within(timeout, &TIMEOUT, ServeLimit::HeaderReadTimeout)?;
+        Ok(Self {
+            header_read_timeout,
+            ..self
+        })
+    }
+
+    /// The acceptor's handshake, past which the connection closes and its
+    /// slot is freed: 100 ms to 60 s.
+    pub(crate) fn with_handshake_timeout(self, timeout: Duration) -> Result<Self, OutOfBounds> {
+        let handshake_timeout = within(timeout, &TIMEOUT, ServeLimit::HandshakeTimeout)?;
+        Ok(Self {
+            handshake_timeout,
+            ..self
+        })
+    }
+}
+
+/// The route class of a request, which picks its deadline D and its answer
+/// past it (see the module docs, "The request deadline D").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteClass {
+    /// Every `GET`: one bounded read transaction.
+    Read,
+    /// Every write but the keyset version create and the approve: one
+    /// transaction, `run_write`'s.
+    Write,
+    /// The keyset version create: the bounded credential check
+    /// (`authenticate`), the Stage A validation, then `run_write`.
+    KeysetCreate,
+    /// The approve: the bounded credential check (`authenticate`), the
+    /// bounded approval reads (`read_approval`), the plan's parse (on
+    /// Stage A for a keyset create), then `run_write`.
+    Approve,
+}
+
+impl RouteClass {
+    /// Every class, in the order of [`Deadlines`]' table.
+    pub(crate) const ALL: [Self; 4] = [Self::Read, Self::Write, Self::KeysetCreate, Self::Approve];
+
+    /// The class's phases: the pool acquisitions its handler makes one
+    /// after the other, each opening a transaction bounded by the
+    /// statement bound (read from the handlers, the S7 note's open item of
+    /// 2(b)).
+    pub(crate) const fn phases(self) -> u32 {
+        match self {
+            Self::Read | Self::Write => 1,
+            Self::KeysetCreate => 2,
+            Self::Approve => 3,
+        }
+    }
+
+    /// Whether a 503 past D carries `Retry-After: 1`: a read's only (it
+    /// writes nothing); a write's outcome is unknown.
+    pub(crate) const fn retryable(self) -> bool {
+        matches!(self, Self::Read)
+    }
+
+    /// The name logged when the class's deadline passes.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::KeysetCreate => "keyset_create",
+            Self::Approve => "approve",
+        }
+    }
+
+    /// The class of the route `target` (a request's path) with `method`
+    /// matches in [`DEADLINE_CLASSES`], as the router matches it: segment
+    /// by segment, a `{parameter}` taking one non-empty segment. `None`
+    /// when no route matches (the router's fallback answers it).
+    pub(crate) fn of(method: &Method, target: &str) -> Option<Self> {
+        DEADLINE_CLASSES.iter().find_map(|(class, routes)| {
+            routes
+                .iter()
+                .any(|(routed, route)| routed == method && matches_route(route, target))
+                .then_some(*class)
+        })
+    }
+}
+
+/// Whether `target` matches the route template `route`.
+fn matches_route(route: &str, target: &str) -> bool {
+    let mut templates = route.split('/');
+    let mut segments = target.split('/');
+    loop {
+        match (templates.next(), segments.next()) {
+            (None, None) => return true,
+            (Some(template), Some(segment))
+                if template.starts_with('{') && template.ends_with('}') =>
+            {
+                if segment.is_empty() {
+                    return false;
+                }
+            }
+            (Some(template), Some(segment)) if template == segment => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Every route of the admin router, by route class: the one table of the
+/// deadlines (a unit test pins it to the router's routes, each once).
+pub(crate) const DEADLINE_CLASSES: [(RouteClass, &[(Method, &str)]); 4] = [
+    (
+        RouteClass::Read,
+        &[
+            (Method::GET, INSTANCE_OPERATIONS),
+            (Method::GET, INSTANCE_OPERATION),
+            (Method::GET, TENANT_OPERATIONS),
+            (Method::GET, TENANT_OPERATION),
+            (Method::GET, KEYSET_VERSIONS),
+            (Method::GET, KEYSET_VERSION),
+            (Method::GET, TRUST_SOURCES),
+            (Method::GET, TRUST_SOURCE),
+            (Method::GET, INSTANCE_SECURITY_POLICY),
+            (Method::GET, OPERATORS),
+            (Method::GET, OPERATOR),
+            (Method::GET, OPERATOR_CREDENTIALS),
+            (Method::GET, OPERATOR_CREDENTIAL),
+            (Method::GET, OPERATOR_ROLES),
+            (Method::GET, OPERATOR_ROLE),
+        ],
+    ),
+    (
+        RouteClass::Write,
+        &[
+            (Method::POST, INSTANCE_CANCEL),
+            (Method::POST, INSTANCE_REJECT),
+            (Method::POST, TENANT_CANCEL),
+            (Method::POST, TENANT_REJECT),
+            (Method::PATCH, INSTANCE_SECURITY_POLICY),
+            (Method::PATCH, KEYSET_VERSION),
+            (Method::POST, TRUST_SOURCES),
+            (Method::PATCH, TRUST_SOURCE),
+            (Method::POST, OPERATORS),
+            (Method::PATCH, OPERATOR),
+            (Method::POST, OPERATOR_CREDENTIALS),
+            (Method::PATCH, OPERATOR_CREDENTIAL),
+            (Method::POST, OPERATOR_ROLES),
+            (Method::PATCH, OPERATOR_ROLE),
+        ],
+    ),
+    (RouteClass::KeysetCreate, &[(Method::POST, KEYSET_VERSIONS)]),
+    (
+        RouteClass::Approve,
+        &[
+            (Method::POST, INSTANCE_APPROVE),
+            (Method::POST, TENANT_APPROVE),
+        ],
+    ),
+];
+
+/// The request deadline D of each [`RouteClass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deadlines([Duration; 4]);
+
+impl Deadlines {
+    /// The deadlines of the bounds `acquire_timeout` (the pool's) and
+    /// `statement_bound` (the admin transactions'): for each class, its
+    /// [`RouteClass::phases`] times both, plus
+    /// [`DEADLINE_MARGIN`](super::DEADLINE_MARGIN) once
+    /// ([`request_deadline`] of the multiplied bounds); saturating.
+    pub(crate) fn derive(acquire_timeout: Duration, statement_bound: Duration) -> Self {
+        Self(RouteClass::ALL.map(|class| {
+            let phases = class.phases();
+            request_deadline(
+                acquire_timeout.saturating_mul(phases),
+                statement_bound.saturating_mul(phases),
+            )
+        }))
+    }
+
+    /// The deadlines of the bounds `state` serves with: its pool's acquire
+    /// timeout and its statement bound.
+    pub(crate) fn of_state(state: &AdminState) -> Self {
+        Self::derive(
+            state.pool.options().get_acquire_timeout(),
+            state.statement_timeout,
+        )
+    }
+
+    /// D of `class`.
+    pub(crate) fn of(&self, class: RouteClass) -> Duration {
+        self.0[class as usize]
+    }
+
+    /// The longest D of the table: the drain's bound.
+    pub(crate) fn longest(&self) -> Duration {
+        self.0.into_iter().max().unwrap_or(Duration::ZERO)
+    }
+
+    /// Deadlines of a test's own, by class (the derived ones are at least
+    /// [`DEADLINE_MARGIN`](super::DEADLINE_MARGIN) each).
+    #[cfg(test)]
+    pub(in crate::admin_http) fn fixed(by_class: [Duration; 4]) -> Self {
+        Self(by_class)
+    }
+}
+
+/// The answer to a request past its deadline: 503 `auth_unavailable`, with
+/// `Retry-After: 1` for a read only, through the router's response layer
+/// (`Cache-Control: no-store`, no `Allow`).
+async fn past_deadline(class: Option<RouteClass>) -> Response {
+    tracing::warn!(
+        class = class.map_or("unrouted", RouteClass::name),
+        "an admin request passed its deadline"
+    );
+    let mut response = AdminHttpError::AUTH_UNAVAILABLE.into_response();
+    if class.is_some_and(RouteClass::retryable) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECONDS));
+    }
+    response_headers(response).await
+}
+
+/// The service of one connection: the router, the connection's peer, the
+/// deadlines and the request count.
+struct ConnectionService {
+    router: Router,
+    peer: AdminPeer,
+    deadlines: Deadlines,
+    max_requests: u32,
+    served: AtomicU32,
+}
+
+impl ConnectionService {
+    /// Answers one request of the connection: the connection's peer in
+    /// place of any the request holds, the router under the request's
+    /// deadline, and `Connection: close` on the connection's last request.
+    async fn respond(&self, mut request: Request) -> Response {
+        let count = self
+            .served
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        // Overwritten, never kept: the connection's peer is the only one.
+        request.extensions_mut().insert(self.peer.clone());
+        let class = RouteClass::of(request.method(), request.uri().path());
+        let deadline = class.map_or(self.deadlines.longest(), |class| self.deadlines.of(class));
+        let router = TowerToHyperService::new(self.router.clone());
+        let mut response = match tokio::time::timeout(deadline, router.call(request)).await {
+            Ok(answered) => answered.unwrap_or_else(|never| match never {}),
+            Err(_elapsed) => past_deadline(class).await,
+        };
+        if count >= self.max_requests {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
+    }
+}
+
+/// Resolves once the loop is stopping (or has gone).
+async fn stopping(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+/// One connection's task: the handshake under its timeout, then the HTTP
+/// connection until it closes, its lifetime, the request cap or the stop
+/// closing it between requests. `slot` is freed when the task ends.
+async fn connection<A: Accepted>(
+    handshake: impl Future<Output = Option<A>> + Send,
+    slot: OwnedSemaphorePermit,
+    router: Router,
+    deadlines: Deadlines,
+    limits: ServeLimits,
+    mut stop: watch::Receiver<bool>,
+) {
+    let _slot = slot;
+    let accepted = tokio::select! {
+        accepted = tokio::time::timeout(limits.handshake_timeout, handshake) => accepted,
+        () = stopping(&mut stop) => return,
+    };
+    let Ok(Some(accepted)) = accepted else {
+        tracing::debug!("an admin handshake failed or timed out");
+        return;
+    };
+    let service = Arc::new(ConnectionService {
+        router,
+        peer: accepted.peer(),
+        deadlines,
+        max_requests: limits.max_requests,
+        served: AtomicU32::new(0),
+    });
+    let io = TokioIo::new(accepted.into_io());
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout)
+        .keep_alive(true)
+        .max_buf_size(MAX_BUF_SIZE);
+    let served = builder.serve_connection(
+        io,
+        service_fn(move |request: Request<Incoming>| {
+            let service = Arc::clone(&service);
+            async move { Ok::<_, Infallible>(service.respond(request.map(Body::new)).await) }
+        }),
+    );
+    tokio::pin!(served);
+    let lifetime = tokio::time::sleep(limits.lifetime);
+    tokio::pin!(lifetime);
+    let mut closing = false;
+    loop {
+        tokio::select! {
+            ended = served.as_mut() => {
+                if ended.is_err() {
+                    tracing::debug!("an admin connection ended with an error");
+                }
+                return;
+            }
+            () = &mut lifetime, if !closing => {
+                closing = true;
+                served.as_mut().graceful_shutdown();
+            }
+            () = stopping(&mut stop), if !closing => {
+                closing = true;
+                served.as_mut().graceful_shutdown();
+            }
+        }
+    }
+}
+
+/// Serves the admin router of `state` on `listener` until `shutdown`
+/// resolves, then drains (see the module docs). `handshake` is the
+/// acceptor's: it turns an accepted TCP stream into an [`Accepted`]
+/// connection, or `None` for a refused one; it is called only once the
+/// stream has a connection slot. The deadlines are `state`'s
+/// ([`Deadlines::of_state`]).
+pub(crate) async fn serve<A, H, F>(
+    listener: TcpListener,
+    handshake: H,
+    state: AdminState,
+    limits: ServeLimits,
+    shutdown: impl Future<Output = ()>,
+) where
+    A: Accepted,
+    H: Fn(TcpStream) -> F,
+    F: Future<Output = Option<A>> + Send + 'static,
+{
+    let deadlines = Deadlines::of_state(&state);
+    serve_router(
+        listener,
+        handshake,
+        admin_router(state),
+        deadlines,
+        limits,
+        shutdown,
+    )
+    .await;
+}
+
+/// [`serve`] of any router with `deadlines`: the loop itself.
+pub(in crate::admin_http) async fn serve_router<A, H, F>(
+    listener: TcpListener,
+    handshake: H,
+    router: Router,
+    deadlines: Deadlines,
+    limits: ServeLimits,
+    shutdown: impl Future<Output = ()>,
+) where
+    A: Accepted,
+    H: Fn(TcpStream) -> F,
+    F: Future<Output = Option<A>> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let (stop, stopped) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            Some(ended) = connections.join_next() => {
+                if ended.is_err_and(|err| err.is_panic()) {
+                    tracing::warn!("an admin connection task panicked");
+                }
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => match Arc::clone(&slots).try_acquire_owned() {
+                    Ok(slot) => {
+                        connections.spawn(connection(
+                            handshake(stream),
+                            slot,
+                            router.clone(),
+                            deadlines,
+                            limits,
+                            stopped.clone(),
+                        ));
+                    }
+                    Err(_) => {
+                        tracing::debug!("an admin connection over the limit was closed");
+                        drop(stream);
+                    }
+                },
+                Err(_) => {
+                    tracing::debug!("the admin listener failed to accept");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            },
+        }
+    }
+    drop(listener);
+    stop.send_replace(true);
+    let drained = tokio::time::timeout(deadlines.longest(), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!("admin connections still open after the drain were aborted");
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
+}
+
+/// The stub acceptor of the tests (`cfg(test)` only) and their HTTP/1.1
+/// client: real sockets, a handshake of one line naming the peer.
+#[cfg(test)]
+pub(in crate::admin_http) mod stub {
+    use std::{collections::BTreeMap, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+
+    use axum::Router;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        task::JoinHandle,
+    };
+
+    use super::{Accepted, AdminPeer, Deadlines, ServeLimits, sealed, serve_router};
+
+    /// A connection of the stub acceptor: the stream and the peer its
+    /// handshake line named.
+    pub(in crate::admin_http) struct Stub {
+        stream: TcpStream,
+        peer: AdminPeer,
+    }
+
+    impl sealed::Sealed for Stub {}
+
+    impl Accepted for Stub {
+        type Io = TcpStream;
+
+        fn peer(&self) -> AdminPeer {
+            self.peer.clone()
+        }
+
+        fn into_io(self) -> TcpStream {
+            self.stream
+        }
+    }
+
+    /// The handshake's future.
+    pub(in crate::admin_http) type Handshaking = Pin<Box<dyn Future<Output = Option<Stub>> + Send>>;
+
+    /// The stub's handshake: one line, up to `\n`, naming a peer of
+    /// `peers`; a name not in it, or a line over 256 bytes, refuses the
+    /// connection. Read byte by byte, so no HTTP byte is consumed.
+    pub(in crate::admin_http) fn handshake(
+        peers: BTreeMap<String, AdminPeer>,
+    ) -> impl Fn(TcpStream) -> Handshaking + Clone {
+        let peers = Arc::new(peers);
+        move |mut stream: TcpStream| {
+            let peers = Arc::clone(&peers);
+            Box::pin(async move {
+                let mut line = Vec::new();
+                loop {
+                    let byte = stream.read_u8().await.ok()?;
+                    if byte == b'\n' {
+                        break;
+                    }
+                    if line.len() == 256 {
+                        return None;
+                    }
+                    line.push(byte);
+                }
+                let peer = peers.get(std::str::from_utf8(&line).ok()?)?.clone();
+                Some(Stub { stream, peer })
+            })
+        }
+    }
+
+    /// A serve loop on `127.0.0.1:0`, run by a task.
+    pub(in crate::admin_http) struct Served {
+        pub(in crate::admin_http) addr: SocketAddr,
+        stop: oneshot::Sender<()>,
+        task: JoinHandle<()>,
+    }
+
+    impl Served {
+        /// [`serve_router`] of `router` with the stub acceptor of `peers`.
+        pub(in crate::admin_http) async fn spawn(
+            router: Router,
+            deadlines: Deadlines,
+            limits: ServeLimits,
+            peers: BTreeMap<String, AdminPeer>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let task = tokio::spawn(serve_router(
+                listener,
+                handshake(peers),
+                router,
+                deadlines,
+                limits,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            Self { addr, stop, task }
+        }
+
+        /// A loop run with a listener and a future of the caller's.
+        pub(in crate::admin_http) fn of(
+            addr: SocketAddr,
+            stop: oneshot::Sender<()>,
+            task: JoinHandle<()>,
+        ) -> Self {
+            Self { addr, stop, task }
+        }
+
+        /// Resolves the shutdown future: the loop's task, which ends once
+        /// the drain does.
+        pub(in crate::admin_http) fn shutdown(self) -> JoinHandle<()> {
+            let _ = self.stop.send(());
+            self.task
+        }
+    }
+
+    /// One HTTP/1.1 answer: status, fields (names in lowercase) and body.
+    #[derive(Debug)]
+    pub(in crate::admin_http) struct Answer {
+        pub(in crate::admin_http) status: u16,
+        pub(in crate::admin_http) fields: Vec<(String, String)>,
+        pub(in crate::admin_http) body: String,
+    }
+
+    impl Answer {
+        /// The value of the field `name` (lowercase), if present.
+        pub(in crate::admin_http) fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// An HTTP/1.1 client over one connection of the stub acceptor.
+    pub(in crate::admin_http) struct Client {
+        stream: TcpStream,
+        buffered: Vec<u8>,
+    }
+
+    impl Client {
+        /// A connection to `addr` whose handshake names `name`.
+        pub(in crate::admin_http) async fn connect(addr: SocketAddr, name: &str) -> Self {
+            let mut client = Self::open(addr).await;
+            client.raw(format!("{name}\n").as_bytes()).await;
+            client
+        }
+
+        /// A connection to `addr` that has sent nothing.
+        pub(in crate::admin_http) async fn open(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            Self {
+                stream,
+                buffered: Vec::new(),
+            }
+        }
+
+        /// Sends `bytes`; a write the server refused (the connection
+        /// closed) is ignored.
+        pub(in crate::admin_http) async fn raw(&mut self, bytes: &[u8]) {
+            let _ = self.stream.write_all(bytes).await;
+        }
+
+        /// Sends one request, with `extra` lines (`Name: value`) and `body`
+        /// as JSON.
+        pub(in crate::admin_http) async fn send_with(
+            &mut self,
+            method: &str,
+            target: &str,
+            extra: &[&str],
+            body: &str,
+        ) {
+            let mut head = format!(
+                "{method} {target} HTTP/1.1\r\nHost: admin.test\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            for line in extra {
+                head.push_str(line);
+                head.push_str("\r\n");
+            }
+            head.push_str("\r\n");
+            head.push_str(body);
+            self.raw(head.as_bytes()).await;
+        }
+
+        /// Sends one request with `body`.
+        pub(in crate::admin_http) async fn send(&mut self, method: &str, target: &str, body: &str) {
+            self.send_with(method, target, &[], body).await;
+        }
+
+        /// The next answer; panics if the connection closes first or none
+        /// comes within 30 s.
+        pub(in crate::admin_http) async fn answer(&mut self) -> Answer {
+            tokio::time::timeout(Duration::from_secs(30), self.read_answer())
+                .await
+                .expect("an answer within 30 s")
+                .expect("the connection closed before an answer")
+        }
+
+        /// The next answer, or `None` if the connection closes first.
+        pub(in crate::admin_http) async fn try_answer(&mut self) -> Option<Answer> {
+            self.read_answer().await
+        }
+
+        /// One request and its answer.
+        pub(in crate::admin_http) async fn request(
+            &mut self,
+            method: &str,
+            target: &str,
+            body: &str,
+        ) -> Answer {
+            self.send(method, target, body).await;
+            self.answer().await
+        }
+
+        async fn fill(&mut self) -> bool {
+            let mut chunk = [0_u8; 4096];
+            match self.stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => false,
+                Ok(read) => {
+                    self.buffered.extend_from_slice(&chunk[..read]);
+                    true
+                }
+            }
+        }
+
+        async fn read_answer(&mut self) -> Option<Answer> {
+            let end = loop {
+                if let Some(at) = self.buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at;
+                }
+                if !self.fill().await {
+                    return None;
+                }
+            };
+            let head = String::from_utf8(self.buffered[..end].to_vec()).unwrap();
+            self.buffered.drain(..end + 4);
+            let mut lines = head.split("\r\n");
+            let status = lines.next().unwrap()[9..12].parse().unwrap();
+            let fields: Vec<(String, String)> = lines
+                .map(|line| {
+                    let (name, value) = line.split_once(':').unwrap();
+                    (name.to_ascii_lowercase(), value.trim().to_owned())
+                })
+                .collect();
+            let length: usize = fields
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .map_or(0, |(_, value)| value.parse().unwrap());
+            while self.buffered.len() < length {
+                assert!(self.fill().await, "the connection closed inside a body");
+            }
+            let body = String::from_utf8(self.buffered.drain(..length).collect()).unwrap();
+            Some(Answer {
+                status,
+                fields,
+                body,
+            })
+        }
+
+        /// The bytes the server sends before it closes the connection, if
+        /// it closes it within `within`; `None` if it is still open then.
+        pub(in crate::admin_http) async fn until_closed(
+            &mut self,
+            within: Duration,
+        ) -> Option<Vec<u8>> {
+            let closed = tokio::time::timeout(within, async { while self.fill().await {} }).await;
+            closed.ok().map(|()| std::mem::take(&mut self.buffered))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, time::Instant};
+
+    use axum::{
+        extract::Path,
+        routing::{get, patch, post},
+    };
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    use super::stub::{Client, Served};
+    use super::*;
+    use crate::admin_http::test_support::with_admin_peer;
+    use crate::admin_http::{AdminTimeouts, DEADLINE_MARGIN, registered};
+    use crate::operation::SystemClock;
+    use crate::persistence::{ACQUIRE_TIMEOUT_VAR, DATABASE_URL_VAR, DatabaseConfig, Purpose};
+    use crate::trust::keyset::IN_TRANSACTION_WAIT;
+
+    /// The fake acceptor's peer `identity` (unchecked: these tests reach
+    /// no store).
+    fn peer(identity: &str) -> AdminPeer {
+        with_admin_peer(Request::new(Body::empty()), identity)
+            .extensions()
+            .get::<AdminPeer>()
+            .cloned()
+            .unwrap()
+    }
+
+    /// The stub acceptor's names `alpha` and `beta`, the peers `key-alpha`
+    /// and `key-beta`.
+    fn peers() -> BTreeMap<String, AdminPeer> {
+        [("alpha", "key-alpha"), ("beta", "key-beta")]
+            .into_iter()
+            .map(|(name, identity)| (name.to_owned(), peer(identity)))
+            .collect()
+    }
+
+    /// Sleeps for the sum of the path's numeric parameters, in
+    /// milliseconds, then answers the request's peer identity.
+    async fn slow(peer: AdminPeer, Path(parameters): Path<BTreeMap<String, String>>) -> String {
+        let millis: u64 = parameters
+            .values()
+            .filter_map(|value| value.parse::<u64>().ok())
+            .sum();
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+        peer.public_identity().to_owned()
+    }
+
+    async fn who(peer: AdminPeer) -> String {
+        peer.public_identity().to_owned()
+    }
+
+    /// A router on real admin routes, one of each class, that answers the
+    /// peer's identity, after the delay its path's numbers name.
+    fn echo_router() -> Router {
+        Router::new()
+            .route(OPERATORS, get(who).post(who))
+            .route(OPERATOR, get(slow).patch(slow))
+            .route(KEYSET_VERSIONS, post(slow))
+            .route(INSTANCE_APPROVE, post(slow))
+            .route(INSTANCE_SECURITY_POLICY, patch(who))
+    }
+
+    /// Deadlines no test reaches unless it means to.
+    fn long() -> Deadlines {
+        Deadlines::fixed([Duration::from_secs(60); 4])
+    }
+
+    fn limits() -> ServeLimits {
+        ServeLimits::default()
+    }
+
+    /// A state on a pool that never connects (port 1).
+    fn state(acquire: Duration) -> AdminState {
+        let options = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(acquire)
+            .connect_lazy_with(options);
+        AdminState::new(pool, Arc::new(SystemClock))
+    }
+
+    /// `route` with each parameter a segment of its own.
+    fn filled(route: &str) -> String {
+        route
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "x_1"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// The first answer to `GET` of [`OPERATORS`] on a new connection named
+    /// `name`, retried while connections are closed unanswered (a slot not
+    /// yet freed), for at most 5 s.
+    async fn first_answer(addr: std::net::SocketAddr, name: &str) -> stub::Answer {
+        let start = Instant::now();
+        loop {
+            let mut client = Client::connect(addr, name).await;
+            client.send("GET", OPERATORS, "").await;
+            let attempt = tokio::time::timeout(Duration::from_secs(1), client.try_answer()).await;
+            if let Ok(Some(answer)) = attempt {
+                return answer;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no slot was freed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The table holds every route of the router, each once, and nothing
+    /// else, so every request a route answers has a class (the pattern of
+    /// `the_read_paths_are_every_get_route`); each route's filled path
+    /// classifies as its table entry; a path no route matches has none.
+    #[test]
+    fn the_deadline_table_holds_every_route_once() {
+        let mut table: Vec<(String, String)> = DEADLINE_CLASSES
+            .iter()
+            .flat_map(|(_, routes)| routes.iter())
+            .map(|(method, route)| (method.to_string(), (*route).to_owned()))
+            .collect();
+        table.sort();
+        let mut router: Vec<(String, String)> = registered()
+            .into_iter()
+            .map(|(method, route, _)| (method.to_string(), route.to_owned()))
+            .collect();
+        router.sort();
+        assert_eq!(table, router);
+        let mut once = table.clone();
+        once.dedup();
+        assert_eq!(once, table, "a route listed twice");
+        assert_eq!(table.len(), 32);
+        for (class, routes) in DEADLINE_CLASSES {
+            for (method, route) in routes {
+                assert_eq!(
+                    RouteClass::of(method, &filled(route)),
+                    Some(class),
+                    "{method} {route}"
+                );
+            }
+        }
+        for (method, target) in [
+            (Method::HEAD, "/admin/v1/operators"),
+            (Method::GET, "/admin/v1/operators/"),
+            (Method::GET, "/admin/v1/operators/x/y"),
+            (Method::GET, "/admin/v1/tenants//trust-sources"),
+            (Method::PUT, "/admin/v1/operators/x"),
+            (Method::POST, "/admin/v1/operations/x/approve/"),
+            (Method::GET, "/admin/v1/operations/x/approve"),
+            (Method::GET, "/admin"),
+        ] {
+            assert_eq!(RouteClass::of(&method, target), None, "{method} {target}");
+        }
+        assert_eq!(
+            RouteClass::of(&Method::POST, "/admin/v1/tenants/t/operations/o/approve"),
+            Some(RouteClass::Approve)
+        );
+        assert_eq!(
+            RouteClass::of(&Method::POST, "/admin/v1/tenants/t/keysets/k/versions"),
+            Some(RouteClass::KeysetCreate)
+        );
+        assert_eq!(
+            RouteClass::of(&Method::PATCH, "/admin/v1/tenants/t/keysets/k/versions/v"),
+            Some(RouteClass::Write)
+        );
+    }
+
+    /// The pool's acquire timeout as `DatabaseConfig` parses
+    /// `SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS` (`""`: its default).
+    fn acquire_timeout(secs: &str) -> Duration {
+        DatabaseConfig::from_lookup(DATABASE_URL_VAR, Purpose::Runtime, |var| match var {
+            DATABASE_URL_VAR => Some("postgres://localhost/skyoauth".to_owned()),
+            ACQUIRE_TIMEOUT_VAR => Some(secs.to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .acquire_timeout()
+    }
+
+    /// The statement bound as `AdminTimeouts` parses `vars`.
+    fn statement_bound(vars: &[(&str, &str)]) -> Duration {
+        AdminTimeouts::from_lookup(|name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| (*value).into())
+        })
+        .unwrap()
+        .statement_timeout()
+    }
+
+    /// Each class's D is its phases times the acquire timeout and the
+    /// statement bound, plus the margin once: at least the sum of its
+    /// phases' bounds under non-default bounds, 50, 50, 90 and 130 s by
+    /// default, and bounded at the bounds' maximum (610, 610, 1210 and
+    /// 1810 s). The phases are the handlers' (read, write: 1; keyset
+    /// create: 2; approve: 3), and the margin holds the in-transaction
+    /// permit wait.
+    #[test]
+    fn each_class_budgets_its_phases() {
+        let phases: Vec<u32> = RouteClass::ALL.map(RouteClass::phases).to_vec();
+        assert_eq!(phases, [1, 1, 2, 3]);
+        assert!(IN_TRANSACTION_WAIT < DEADLINE_MARGIN);
+        for (acquire, statement) in [(7_000, 13_000), (1, 1), (300_000, 1), (1_000, 300_000)] {
+            let (acquire, statement) = (
+                Duration::from_millis(acquire),
+                Duration::from_millis(statement),
+            );
+            let deadlines = Deadlines::derive(acquire, statement);
+            for class in RouteClass::ALL {
+                let phase_bounds = (acquire + statement) * class.phases();
+                let deadline = deadlines.of(class);
+                assert!(deadline >= phase_bounds + DEADLINE_MARGIN, "{class:?}");
+                assert_eq!(deadline, phase_bounds + DEADLINE_MARGIN, "{class:?}");
+            }
+            assert_eq!(deadlines.longest(), deadlines.of(RouteClass::Approve));
+        }
+        let by_default = Deadlines::derive(acquire_timeout(""), statement_bound(&[]));
+        let at_maximum = Deadlines::derive(
+            acquire_timeout("300"),
+            statement_bound(&[("SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS", "300000")]),
+        );
+        for (class, default, maximum) in [
+            (RouteClass::Read, 50, 610),
+            (RouteClass::Write, 50, 610),
+            (RouteClass::KeysetCreate, 90, 1_210),
+            (RouteClass::Approve, 130, 1_810),
+        ] {
+            assert_eq!(by_default.of(class), Duration::from_secs(default));
+            assert_eq!(at_maximum.of(class), Duration::from_secs(maximum));
+        }
+        assert_eq!(
+            Deadlines::derive(Duration::MAX, Duration::MAX).longest(),
+            Duration::MAX
+        );
+    }
+
+    /// The deadlines follow the state's bounds: the statement bound
+    /// (`SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`) and the pool's acquire
+    /// timeout move every class's D by their phases; the lock bound
+    /// (`SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS`), at most the statement bound, is
+    /// inside it and moves none.
+    #[tokio::test]
+    async fn the_configured_bounds_move_the_deadlines() {
+        let parsed = |vars: &[(&str, &str)]| {
+            AdminTimeouts::from_lookup(|name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| (*value).into())
+            })
+            .unwrap()
+        };
+        let of = |acquire: u64, vars: &[(&str, &str)]| {
+            Deadlines::of_state(&state(Duration::from_secs(acquire)).with_timeouts(parsed(vars)))
+        };
+        let base = of(10, &[]);
+        assert_eq!(
+            base,
+            Deadlines::derive(Duration::from_secs(10), Duration::from_secs(30))
+        );
+        let statement = of(10, &[("SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS", "45000")]);
+        let acquire = of(25, &[]);
+        let lock = of(10, &[("SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS", "20000")]);
+        for class in RouteClass::ALL {
+            let moved = Duration::from_secs(15) * class.phases();
+            assert_eq!(statement.of(class), base.of(class) + moved, "{class:?}");
+            assert_eq!(acquire.of(class), base.of(class) + moved, "{class:?}");
+            assert_eq!(lock.of(class), base.of(class), "{class:?}");
+        }
+    }
+
+    /// Each limit is taken within its bounds and refused outside them,
+    /// naming the limit only.
+    #[test]
+    fn the_limits_are_bounded() {
+        let limits = ServeLimits::default();
+        assert_eq!(
+            limits,
+            ServeLimits {
+                max_connections: 64,
+                max_requests: 1_000,
+                lifetime: Duration::from_secs(300),
+                header_read_timeout: Duration::from_secs(10),
+                handshake_timeout: Duration::from_secs(10),
+            }
+        );
+        let ms = Duration::from_millis;
+        for (ok, limit) in [
+            (limits.with_max_connections(1), None),
+            (limits.with_max_connections(1_024), None),
+            (
+                limits.with_max_connections(0),
+                Some(ServeLimit::MaxConnections),
+            ),
+            (
+                limits.with_max_connections(1_025),
+                Some(ServeLimit::MaxConnections),
+            ),
+            (limits.with_max_requests(1), None),
+            (limits.with_max_requests(100_000), None),
+            (limits.with_max_requests(0), Some(ServeLimit::MaxRequests)),
+            (
+                limits.with_max_requests(100_001),
+                Some(ServeLimit::MaxRequests),
+            ),
+            (limits.with_lifetime(ms(100)), None),
+            (limits.with_lifetime(ms(3_600_000)), None),
+            (limits.with_lifetime(ms(99)), Some(ServeLimit::Lifetime)),
+            (
+                limits.with_lifetime(ms(3_600_001)),
+                Some(ServeLimit::Lifetime),
+            ),
+            (limits.with_header_read_timeout(ms(100)), None),
+            (limits.with_header_read_timeout(ms(60_000)), None),
+            (
+                limits.with_header_read_timeout(ms(99)),
+                Some(ServeLimit::HeaderReadTimeout),
+            ),
+            (
+                limits.with_header_read_timeout(ms(60_001)),
+                Some(ServeLimit::HeaderReadTimeout),
+            ),
+            (limits.with_handshake_timeout(ms(100)), None),
+            (limits.with_handshake_timeout(ms(60_000)), None),
+            (
+                limits.with_handshake_timeout(ms(99)),
+                Some(ServeLimit::HandshakeTimeout),
+            ),
+            (
+                limits.with_handshake_timeout(Duration::ZERO),
+                Some(ServeLimit::HandshakeTimeout),
+            ),
+        ] {
+            assert_eq!(ok.err().map(|OutOfBounds(limit)| limit), limit);
+        }
+        let set = limits
+            .with_max_connections(3)
+            .and_then(|limits| limits.with_max_requests(4))
+            .and_then(|limits| limits.with_lifetime(ms(500)))
+            .and_then(|limits| limits.with_header_read_timeout(ms(600)))
+            .and_then(|limits| limits.with_handshake_timeout(ms(700)))
+            .unwrap();
+        assert_eq!(
+            (
+                set.max_connections,
+                set.max_requests,
+                set.lifetime,
+                set.header_read_timeout,
+                set.handshake_timeout
+            ),
+            (3, 4, ms(500), ms(600), ms(700))
+        );
+        assert_eq!(
+            OutOfBounds(ServeLimit::MaxConnections).to_string(),
+            "the connection limit of the admin listener must be 1 to 1024"
+        );
+        for limit in [
+            ServeLimit::MaxRequests,
+            ServeLimit::Lifetime,
+            ServeLimit::HeaderReadTimeout,
+            ServeLimit::HandshakeTimeout,
+        ] {
+            assert!(
+                OutOfBounds(limit)
+                    .to_string()
+                    .contains("of the admin listener must be")
+            );
+        }
+    }
+
+    /// Requests on two keep-alive connections with different peers,
+    /// interleaved, each answer as their own connection's peer; a header
+    /// naming another peer changes nothing.
+    #[tokio::test]
+    async fn each_connection_answers_as_its_own_peer() {
+        let served = Served::spawn(echo_router(), long(), limits(), peers()).await;
+        let mut alpha = Client::connect(served.addr, "alpha").await;
+        let mut beta = Client::connect(served.addr, "beta").await;
+        for _ in 0..3 {
+            for (client, identity, other) in [
+                (&mut alpha, "key-alpha", "key-beta"),
+                (&mut beta, "key-beta", "key-alpha"),
+            ] {
+                client
+                    .send_with(
+                        "GET",
+                        OPERATORS,
+                        &[
+                            &format!("X-Client-Cert: {other}"),
+                            &format!("X-Forwarded-Client-Cert: {other}"),
+                            &format!("Authorization: Bearer {other}"),
+                        ],
+                        "",
+                    )
+                    .await;
+                let answer = client.answer().await;
+                assert_eq!((answer.status, answer.body.as_str()), (200, identity));
+                assert_eq!(answer.field("connection"), None);
+            }
+        }
+        served.shutdown().await.unwrap();
+    }
+
+    /// The connection's peer replaces one a request already holds: the
+    /// request's own extensions cannot set it.
+    #[tokio::test]
+    async fn the_connections_peer_replaces_the_requests() {
+        let service = ConnectionService {
+            router: echo_router(),
+            peer: peer("key-alpha"),
+            deadlines: long(),
+            max_requests: 10,
+            served: AtomicU32::new(0),
+        };
+        let mut request = axum::http::Request::builder()
+            .uri(OPERATORS)
+            .header("x-client-cert", "key-beta")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(peer("key-beta"));
+        let response = service.respond(request).await;
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "key-alpha");
+    }
+
+    /// With a limit of two connections, a third is closed at once, unanswered,
+    /// and once one of the two closes a new one is served.
+    #[tokio::test]
+    async fn connections_over_the_limit_are_closed_at_once() {
+        let limits = limits().with_max_connections(2).unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let mut first = Client::connect(served.addr, "alpha").await;
+        let mut second = Client::connect(served.addr, "beta").await;
+        for client in [&mut first, &mut second] {
+            assert_eq!(client.request("GET", OPERATORS, "").await.status, 200);
+        }
+        let mut third = Client::connect(served.addr, "alpha").await;
+        third.send("GET", OPERATORS, "").await;
+        assert_eq!(
+            third.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new()),
+            "the third connection is closed, unanswered"
+        );
+        // Both first connections are still served.
+        assert_eq!(second.request("GET", OPERATORS, "").await.body, "key-beta");
+        drop(first);
+        assert_eq!(first_answer(served.addr, "alpha").await.body, "key-alpha");
+        served.shutdown().await.unwrap();
+    }
+
+    /// A handshake that does not finish within its timeout closes the
+    /// connection and frees its slot; one that names no peer is refused.
+    #[tokio::test]
+    async fn a_stalled_handshake_closes_at_its_bound() {
+        let limits = limits()
+            .with_max_connections(1)
+            .and_then(|limits| limits.with_handshake_timeout(Duration::from_millis(300)))
+            .unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let mut stalled = Client::open(served.addr).await;
+        let start = Instant::now();
+        let mut refused = Client::connect(served.addr, "alpha").await;
+        assert_eq!(
+            refused.until_closed(Duration::from_millis(250)).await,
+            Some(Vec::new()),
+            "the one slot is the stalled handshake's"
+        );
+        assert_eq!(
+            stalled.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new())
+        );
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        let mut unknown = Client::connect(served.addr, "gamma").await;
+        assert_eq!(
+            unknown.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new())
+        );
+        assert_eq!(first_answer(served.addr, "alpha").await.status, 200);
+        served.shutdown().await.unwrap();
+    }
+
+    /// `header_read_timeout` closes a connection whose head does not
+    /// arrive in time (a slow head) and an idle keep-alive one, but never
+    /// a request whose handler takes longer.
+    #[tokio::test]
+    async fn the_header_read_timeout_closes_slow_heads_and_idle_connections() {
+        let bound = Duration::from_millis(500);
+        let limits = limits().with_header_read_timeout(bound).unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+
+        let mut slow_head = Client::connect(served.addr, "alpha").await;
+        slow_head
+            .raw(b"GET /admin/v1/operators HTTP/1.1\r\nHost: admin.test\r\n")
+            .await;
+        let start = Instant::now();
+        assert!(
+            slow_head
+                .until_closed(Duration::from_secs(3))
+                .await
+                .is_some(),
+            "a slow head closes the connection"
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed >= bound && elapsed < bound * 4, "{elapsed:?}");
+
+        let mut idle = Client::connect(served.addr, "alpha").await;
+        assert_eq!(idle.request("GET", OPERATORS, "").await.status, 200);
+        let start = Instant::now();
+        assert_eq!(
+            idle.until_closed(Duration::from_secs(3)).await,
+            Some(Vec::new()),
+            "an idle keep-alive connection closes"
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed >= bound - Duration::from_millis(50), "{elapsed:?}");
+
+        let mut slow_handler = Client::connect(served.addr, "beta").await;
+        let answer = slow_handler
+            .request("GET", "/admin/v1/operators/1500", "")
+            .await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        served.shutdown().await.unwrap();
+    }
+
+    /// The last request a connection may serve is answered, then the
+    /// connection closes: its answer carries `Connection: close`, a slow
+    /// one included; the ones before keep the connection open.
+    #[tokio::test]
+    async fn the_request_cap_closes_after_the_last_answer() {
+        let limits = limits().with_max_requests(3).unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let mut client = Client::connect(served.addr, "alpha").await;
+        for _ in 0..2 {
+            let answer = client.request("GET", OPERATORS, "").await;
+            assert_eq!((answer.status, answer.field("connection")), (200, None));
+        }
+        let answer = client.request("GET", "/admin/v1/operators/700", "").await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, "key-alpha");
+        assert_eq!(answer.field("connection"), Some("close"));
+        assert_eq!(
+            client.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new())
+        );
+        served.shutdown().await.unwrap();
+    }
+
+    /// At its lifetime an idle connection closes at once and one with a
+    /// request in flight answers it, with `Connection: close`, and then
+    /// closes: the lifetime never cuts a request.
+    #[tokio::test]
+    async fn the_lifetime_closes_between_requests() {
+        let lifetime = Duration::from_millis(600);
+        let limits = limits().with_lifetime(lifetime).unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let start = Instant::now();
+        let mut idle = Client::connect(served.addr, "alpha").await;
+        let mut busy = Client::connect(served.addr, "beta").await;
+        assert_eq!(idle.request("GET", OPERATORS, "").await.status, 200);
+        busy.send("GET", "/admin/v1/operators/1500", "").await;
+        assert_eq!(
+            idle.until_closed(Duration::from_secs(3)).await,
+            Some(Vec::new())
+        );
+        let closed = start.elapsed();
+        assert!(
+            closed >= lifetime && closed < Duration::from_millis(1_400),
+            "{closed:?}"
+        );
+        let answer = busy.answer().await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        assert_eq!(answer.field("connection"), Some("close"));
+        assert!(start.elapsed() >= Duration::from_millis(1_500));
+        assert_eq!(
+            busy.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new())
+        );
+        served.shutdown().await.unwrap();
+    }
+
+    /// Past its class's D a request answers 503 `auth_unavailable` with
+    /// `no-store` and no `Allow`: a read with `Retry-After: 1`, a write, a
+    /// keyset create and an approve without; each at its own D. A request
+    /// within D answers as the router does.
+    #[tokio::test]
+    async fn past_its_deadline_a_request_answers_by_its_class() {
+        let ms = Duration::from_millis;
+        let deadlines = Deadlines::fixed([ms(300), ms(500), ms(700), ms(900)]);
+        let served = Served::spawn(echo_router(), deadlines, limits(), peers()).await;
+        let mut client = Client::connect(served.addr, "alpha").await;
+        for (method, target, deadline, retry) in [
+            ("GET", "/admin/v1/operators/5000", ms(300), Some("1")),
+            ("PATCH", "/admin/v1/operators/5000", ms(500), None),
+            (
+                "POST",
+                "/admin/v1/tenants/5000/keysets/k/versions",
+                ms(700),
+                None,
+            ),
+            ("POST", "/admin/v1/operations/5000/approve", ms(900), None),
+        ] {
+            let start = Instant::now();
+            let answer = client.request(method, target, "{}").await;
+            let elapsed = start.elapsed();
+            assert_eq!(answer.status, 503, "{method} {target}");
+            assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+            assert_eq!(answer.field("retry-after"), retry, "{method} {target}");
+            assert_eq!(answer.field("cache-control"), Some("no-store"));
+            assert_eq!(answer.field("allow"), None);
+            assert!(
+                elapsed >= deadline && elapsed < deadline + ms(1_500),
+                "{method} {target} {elapsed:?}"
+            );
+        }
+        let answer = client.request("GET", "/admin/v1/operators/100", "").await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-alpha"));
+        served.shutdown().await.unwrap();
+    }
+
+    /// On shutdown the loop stops accepting, an idle keep-alive connection
+    /// closes at once, a request in flight is answered (with `Connection:
+    /// close`), and the loop ends once it is, within the longest D.
+    #[tokio::test]
+    async fn the_drain_answers_requests_in_flight_and_closes_idle_connections() {
+        let deadlines = Deadlines::fixed([Duration::from_secs(4); 4]);
+        let served = Served::spawn(echo_router(), deadlines, limits(), peers()).await;
+        let addr = served.addr;
+        let mut idle = Client::connect(addr, "alpha").await;
+        assert_eq!(idle.request("GET", OPERATORS, "").await.status, 200);
+        let mut busy = Client::connect(addr, "beta").await;
+        busy.send("GET", "/admin/v1/operators/1200", "").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let start = Instant::now();
+        let task = served.shutdown();
+        assert_eq!(
+            idle.until_closed(Duration::from_millis(500)).await,
+            Some(Vec::new()),
+            "an idle connection closes at once"
+        );
+        let answer = busy.answer().await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        assert_eq!(answer.field("connection"), Some("close"));
+        tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .expect("the drain ends within the longest D")
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "the listener is closed"
+        );
+    }
+
+    /// `serve` serves the admin router of its state: an unknown path is the
+    /// router's 404 with `no-store`, reached without the store.
+    #[tokio::test]
+    async fn serve_serves_the_admin_router() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve(
+            listener,
+            stub::handshake(peers()),
+            state(Duration::from_secs(1)),
+            limits(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        let served = Served::of(addr, stop, task);
+        let mut client = Client::connect(addr, "alpha").await;
+        let answer = client.request("GET", "/admin/v1/unknown", "").await;
+        assert_eq!(answer.status, 404);
+        assert_eq!(answer.body, "{\"error\":\"not_found\"}");
+        assert_eq!(answer.field("cache-control"), Some("no-store"));
+        served.shutdown().await.unwrap();
+    }
+}

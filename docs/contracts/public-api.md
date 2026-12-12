@@ -627,7 +627,12 @@ codes and their statuses are the admin wire error catalogue's,
   `COMMIT` would, through the same mapping. Only a `COMMIT` that fails
   with no SQLSTATE (an I/O failure, a closed connection) or with one of
   class `08` or `57P0x` answers 503 `auth_unavailable` without
-  `Retry-After`, as its outcome is unknown. A client cannot tell that 503
+  `Retry-After`, as its outcome is unknown. A request the admin listener
+  has not answered within its request deadline (derived from the database
+  acquire timeout and the statement bound, longer for a route that reads
+  before its write: a keyset version create and an approve) MUST answer
+  503 `auth_unavailable`: a write without `Retry-After`, as its outcome is
+  unknown, and a read with `Retry-After: 1`, as a read writes nothing. A client cannot tell that 503
   from the other 503s without `Retry-After` (an unavailable store before
   `COMMIT`), so after every 503 without `Retry-After` to a write it reads
   before it writes again: an update reads the object by its ID; a create,

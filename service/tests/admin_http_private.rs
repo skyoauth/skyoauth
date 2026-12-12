@@ -124,7 +124,9 @@ fn is_item_header(line: &str) -> bool {
 fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let sources = library_sources();
     for (name, code) in &sources {
-        let squeezed = squeezed(code);
+        // A function that returns a peer (`-> AdminPeer {`, as the serve
+        // loop's `Accepted::peer` does) builds none.
+        let squeezed = squeezed(code).replace("->AdminPeer{", "");
         if name == "service/src/admin_http/peer.rs" {
             continue;
         }
@@ -193,6 +195,26 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let write = squeezed(write);
     assert!(write.contains("parts.headers.get_all(header::CONTENT_TYPE)"));
     assert!(write.contains("parts.uri.query().is_some()"));
+    // The serve loop (`serve.rs`, up to its test stub) reads the request's
+    // method and path once, to pick the request deadline, and no header;
+    // it writes the connection's peer into every request's extensions.
+    let serve = read_stripped("admin_http/serve.rs");
+    let serve = &serve[..serve.find("mod stub").expect("serve.rs has its test stub")];
+    for (word, count) in [
+        ("headers", 0),
+        ("uri", 1),
+        ("Uri", 0),
+        ("OriginalUri", 0),
+        ("Host", 0),
+        ("extensions_mut", 1),
+    ] {
+        assert_eq!(
+            identifier_count(serve, word),
+            count,
+            "serve.rs names `{word}`"
+        );
+    }
+    assert!(squeezed(serve).contains("request.extensions_mut().insert(self.peer.clone());"));
 
     let peer = read_stripped("admin_http/peer.rs");
     // The unit tests at the end build peers through `from_peer_spki` only;

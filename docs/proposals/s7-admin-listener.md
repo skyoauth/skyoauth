@@ -76,12 +76,27 @@ timeout (`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`, default 10 s,
 `persistence/config.rs`:447) + the statement bound + 10 s, so D is 50 s
 by default and at most 610 s, never below a configurable bound (**ruled
 (lead, 2026-12-12)**: derived, no constant under configurable bounds); the
-in-flight request cap (11). Open for S7a-4: since S7a-3 the approve takes
-three sequential pool acquisitions (`authenticate`, the approval reads, the
-write) plus the Stage A wait of a keyset create's parse, and a keyset
-version create two plus its Stage A wait, while D budgets one
-acquisition: S7a-4 must account for it (re-derive D, or budget the
-acquisitions per phase). Constants (proposed): handshake timeout 10 s;
+in-flight request cap (11). Done in S7a-4 (`admin_http/serve.rs`): D is
+budgeted per route class, one phase per sequential pool acquisition with
+its bounded transaction, D = phases × (acquire timeout + statement bound)
++ 10 s once (`request_deadline`, `DEADLINE_MARGIN`); the phases are read
+from the handlers, and one table keyed by route class holds every routed
+method and path once (a unit test checks it against the router):
+
+| Class | Routes | Phases | D by default | D at the maximum bounds |
+| --- | --- | --- | --- | --- |
+| read | every `GET` | 1 (`bounded_read`) | 50 s | 610 s |
+| other write | cancels, rejects, the `PATCH`es, source and operator writes | 1 (`run_write` only) | 50 s | 610 s |
+| keyset version create | `POST .../keysets/{keyset}/versions` | 2 (`authenticate`, `run_write`) | 90 s | 1210 s |
+| approve | the two `.../approve` | 3 (`authenticate`, the approval reads, `run_write`) | 130 s | 1810 s |
+
+The keyset create's and the approve's Stage A wait (a keyset create
+plan's parse) has no bound of its own; it runs between the phases, so the
+class's D bounds it and the 10 s covers the in-transaction wait (2 s).
+`SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` does not move D: a lock wait is part of a
+statement, so the statement bound covers it. A request without a route
+(a 404 or 405) takes the longest D. Constants (proposed): handshake
+timeout 10 s;
 `hyper`'s `header_read_timeout` 10 s (3); connection lifetime 300 s,
 closing only between requests (3); drain grace 10 s (the local
 transport's `SHUTDOWN_GRACE`, `local_transport/mod.rs`:731; that transport
@@ -321,7 +336,9 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   it promises no rollback. On a read it answers 503 with `Retry-After: 1`
   (proposed). D can still fire inside a write of many statements each under
   the bound, or in the approve's unbounded Stage A wait; the unknown-outcome
-  answer is then the right one.
+  answer is then the right one. Done in S7a-4: past its class's D a request
+  answers 503 `{"error":"auth_unavailable"}` with `Cache-Control: no-store`,
+  a read with `Retry-After: 1` and a write without it.
 - **Item 10, ruled:** API-001 applies: the admin address is for a private
   network only, enforced by the deployment (T50.1, its NetworkPolicies); a
   wildcard bind (`0.0.0.0`, `[::]`) logs a WARN at start; no default
@@ -357,7 +374,10 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    remote client proposal](operator-cli-remote.md), "Timeouts":
    `--idle-wait` 60 s (above D's 50 s default) and `--total-wait` 180 s
    (two handshakes, three reads and one write near D); a deployment that
-   raises the bounds raises both.
+   raises the bounds raises both. Open since S7a-4: the keyset version
+   create's D (90 s by default) and the approve's (130 s) exceed the
+   proposed `--idle-wait` of 60 s, so the client's waits need the class
+   D, not the read's (2(b)).
 6. `AdminState::new` keeps `DEFAULT_ALLOWED_ALGORITHMS` (OQ-TP-3).
 7. **Item 15, ruled:** the doc edits folding S6 into S7b needs (made in
    S7b, listed here): tasks §13 "D5 admin transport" (:1033, "S6 is the
@@ -588,7 +608,21 @@ section 2 and 4. Still open, each with a recommendation:
    on the unused listener). The approve now takes three sequential pool
    acquisitions (`authenticate`, the approval reads, the write) plus the
    Stage A wait, and D budgets one acquisition: S7a-4 must account for it
-   (re-derive D or budget acquisitions per phase; 2(b), D).
+   (re-derive D or budget acquisitions per phase; 2(b), D). Done in
+   `admin_http/serve.rs`: the sealed `Accepted` trait and a stub acceptor
+   in the unit tests (no production implementor until S7b); per
+   connection a `JoinSet` task whose service overwrites the peer extension
+   on every request; the connection limit (a semaphore taken before the
+   handshake, a connection over it closed at once), the handshake timeout,
+   `header_read_timeout` 10 s (also the idle keep-alive bound), the
+   requests-per-connection cap and the lifetime (both closing only between
+   requests, `Connection: close` on the last answer), HTTP/1 only; D per
+   route class (2(b), D); the drain (stop accepting, idle connections
+   closed at once, in-flight requests answered up to the longest D, then
+   the `JoinSet` aborted). The direct `hyper` (`http1`, `server`) and
+   `hyper-util` (`service`, `tokio`) edges change only `Cargo.lock`'s
+   edges. Not in S7a-4: the per-source handshake cap and the in-flight
+   request cap (item 11).
 5. **Instance-identity route** (small).
 6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
 7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only
