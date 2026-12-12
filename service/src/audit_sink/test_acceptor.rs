@@ -26,13 +26,14 @@ use tokio_rustls::rustls::{
     time_provider::TimeProvider,
 };
 
-/// The committed TLS fixture set.
-pub(super) struct Fixture {
+/// The committed TLS fixture set (the admin listener's configuration tests
+/// read it too).
+pub(crate) struct Fixture {
     json: serde_json::Value,
 }
 
 impl Fixture {
-    pub(super) fn load() -> Self {
+    pub(crate) fn load() -> Self {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../tests/conformance/fixtures/_tls/tls.test-key.json"
@@ -52,7 +53,7 @@ impl Fixture {
     }
 
     /// The PEM certificate of the entry `name`.
-    pub(super) fn certificate(&self, name: &str) -> String {
+    pub(crate) fn certificate(&self, name: &str) -> String {
         self.entry(name)["certificate"]
             .as_str()
             .expect("a certificate")
@@ -60,7 +61,7 @@ impl Fixture {
     }
 
     /// The PEM private key of the entry `name`.
-    pub(super) fn private_key(&self, name: &str) -> String {
+    pub(crate) fn private_key(&self, name: &str) -> String {
         self.entry(name)["private_key"]
             .as_str()
             .expect("a private key")
