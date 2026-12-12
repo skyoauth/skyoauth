@@ -583,7 +583,7 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | Code | Meaning |
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
-| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose list re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
+| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
@@ -631,8 +631,8 @@ it itself; one write per invocation, never repeated:
   take exactly `{"status":"disabled"}` with no revision: these two are
   state-idempotent, not revision-guarded. A 409 `stale_revision` on a
   repeat means the row is already in that state or changed; the command
-  re-reads it through the list route (the operators list, the operator's
-  credentials list) and reports its current status: a row already
+  re-reads it through the family's single-object `GET` (the operator's,
+  the credential's) and reports its current status: a row already
   disabled (or revoked) is reported as such, exit 0. A row the re-read
   still shows enabled (which should not happen) is exit 1 with the
   message `unexpected state: still enabled after stale_revision`, the row

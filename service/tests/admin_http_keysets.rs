@@ -2247,6 +2247,13 @@ async fn the_version_read_has_the_versions_reads_checks_in_its_order() {
     };
     let own = uri("ten_a", "ks_1", &v1);
     let missing = uri("ten_a", "ks_1", "kver_missing");
+    // IDs match byte for byte: no case folding, no padding.
+    let inexact = [
+        uri("ten_a", "ks_1", &v1.to_uppercase()),
+        uri("ten_a", "ks_1", &format!("{v1}%20")),
+        uri("ten_a", "KS_1", &v1),
+        uri("ten_a", "ks_1%20", &v1),
+    ];
     let before = snapshot(&pool).await;
 
     for tenant_status in ["enabled", "disabled"] {
@@ -2304,7 +2311,10 @@ async fn the_version_read_has_the_versions_reads_checks_in_its_order() {
             (KEY_TRUST, uri("ten_a", "ks_1", &vb)),
             (KEY_TRUST_B, uri("ten_b", "ks_b", &v1)),
             (KEY_TRUST_B, uri("ten_b", "ks_1", &v1)),
-        ] {
+        ]
+        .into_iter()
+        .chain(inexact.iter().map(|path| (KEY_TRUST, path.clone())))
+        {
             assert_error(
                 &get(&router, Some(key), &path).await,
                 StatusCode::NOT_FOUND,

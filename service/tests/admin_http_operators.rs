@@ -1328,6 +1328,13 @@ async fn the_single_reads_have_the_lists_checks_in_their_order() {
         "/admin/v1/operators/adm_trust/credentials/rb_adm_trust",
         "/admin/v1/operator-roles/crd_adm_trust",
         "/admin/v1/operator-roles/rb_none",
+        // IDs match byte for byte: no case folding, no padding.
+        "/admin/v1/operators/ADM_TRUST",
+        "/admin/v1/operators/adm_trust%20",
+        "/admin/v1/operators/adm_trust/credentials/CRD_ADM_TRUST",
+        "/admin/v1/operators/adm_trust/credentials/crd_adm_trust%20",
+        "/admin/v1/operator-roles/RB_ADM_TRUST",
+        "/admin/v1/operator-roles/rb_adm_trust%20",
     ];
     assert_eq!(
         read_one(&router, KEY_SEC1, operator).await,
