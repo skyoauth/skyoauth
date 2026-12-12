@@ -1,7 +1,9 @@
 # Proposal: the recovery key's signature format after Ed25519 (T13.11)
 
 Status: design note for the lead, 2026-12-11; revised the same day for
-the owner's rulings on the scheme and the crypto provider (below). Docs
+the owner's rulings on the scheme and the crypto provider, and again on
+2026-12-12 for the owner's rulings of that day (randomized signing, the
+v2 format, "the first release" and the alpha migration; below). Docs
 only: no code, no migration, no dependency, no contract and no test
 registry change. It answers the lead's brief of 2026-12-11 for the T13.11
 release gate and leaves every open decision in
@@ -21,8 +23,30 @@ build; this note re-checked none of them.
 
 ## Who decided what
 
-- **The owner's rulings of 2026-12-11** (relayed by the lead), which this
-  revision records:
+- **The owner's rulings of 2026-12-12** (relayed by the lead), which this
+  revision records (text it changed is marked **(revised 2026-12-12)**):
+  - **Randomized signing is accepted** for the recovery pair's signer,
+    with the OS random source (option (i) of
+    [Randomized signing](#randomized-signing-decided-2026-12-12)): the
+    operator crate's "no random source" rule no longer holds for the
+    recovery signer. Verification stays deterministic.
+  - **The v2 signed-message format is confirmed** (section 4; decision
+    8): the versioned challenge `C` with its eleven-member plan and
+    `M = "skyoauth.recovery_challenge.v2\n" || C`, which both halves of
+    the pair sign.
+  - **"The first release"** of T13.11 is the first release that is not
+    an alpha (decision 5). Alpha releases keep the Ed25519 recovery key,
+    accepted for the alpha.
+  - **The alpha migration is restoration-based** (section 8; decision
+    4): an existing alpha deployment moves its recovery key by an
+    operator restoration, the break-glass transaction, which revokes the
+    operator credentials and enrolls a replacement `security_admin`
+    (T13.5), not by an in-place rotation.
+  - **The recovery key stays exempt** from the signature algorithm
+    policy before and after the move (already decided on 2026-12-12,
+    crypto agility question 4; decision 3; unchanged).
+- **The owner's rulings of 2026-12-11** (relayed by the lead), which the
+  2026-12-11 revision records:
   - **The scheme:** the recovery key moves off Ed25519 to a "hybrid
     ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)". It is a **release
     gate** (T13.11), not a milestone gate; Ed25519 stays acceptable for
@@ -45,13 +69,15 @@ build; this note re-checked none of them.
   correction, which the user agreed) are the same in both. The migration
   path, the per-use rotation (every break-glass transaction enrolls a
   replacement recovery key), is a lead proposal, accepted with the
-  2026-12-11 release-gate ruling; it was not separately ruled. Recorded in
+  2026-12-11 release-gate ruling; it was not separately ruled then, and
+  the owner's 2026-12-12 ruling makes the alpha move an operator
+  restoration (above; section 8). Recorded in
   [tasks T13.11 and §8](../skyoauth-tasks.md#t13--independent-operator-authority-provisioning-and-recovery)
   and [threat model TM-15](../threat-model.md#tm-15--operator-recovery).
-- **Not decided: randomized signing.** `aws-lc-rs` signs both halves
-  with a random nonce (the migration plan, 3(a) and 3(b)); the lead is
-  putting the consequences to the owner
-  ([Open question: randomized signing](#open-question-randomized-signing)).
+- **Randomized signing: decided** (the owner, 2026-12-12, above).
+  `aws-lc-rs` signs both halves with a random nonce (the migration plan,
+  3(a) and 3(b)); the owner accepted that
+  ([Randomized signing](#randomized-signing-decided-2026-12-12)).
 - **Platforms:** macOS and Windows support is deferred for the first
   release (PR #316, `docs/proposals/linux-only-first-release.md`, not on
   `main` when this was written). This revision adds no per-platform
@@ -78,12 +104,15 @@ build; this note re-checked none of them.
   ([recovery-verified-response](recovery-verified-response.md), Status),
   while the same document lists "the format of `M`, with a closed plan"
   among the user's rulings. Section 4 changes both, so this note reads
-  the change as needing the user's confirmation (inferred).
+  the change as needing the user's confirmation (inferred). **Confirmed**
+  (revised 2026-12-12): the owner confirmed the v2 format on 2026-12-12
+  (above; decision 8).
 - **The lead's brief** (2026-12-11): a hybrid carries two signatures and
   both must verify. Everything else below is proposed here and labelled.
-  Text that this revision changed is marked **(revised 2026-12-11)**;
-  the first version's recommendations that the owner's rulings replaced
-  are kept in [Superseded](#superseded-2026-12-11).
+  Text that the 2026-12-11 revision changed is marked **(revised
+  2026-12-11)**, text the 2026-12-12 revision changed **(revised
+  2026-12-12)**; the first version's recommendations that the owner's
+  rulings replaced are kept in [Superseded](#superseded-2026-12-11).
 
 ## 1. What is fixed to Ed25519 today
 
@@ -152,8 +181,9 @@ from the RFC 5480 layout, not measured **(to verify)**.
 - **Signing is randomized for both** in `aws-lc-rs` 1.19.0: two
   signatures of the same message by the same key differed, and no
   deterministic call (no RFC 6979 call for ECDSA) was found in its
-  sources (plan 3(a), 3(b)). This reverses nothing yet: it is the
-  [open question](#open-question-randomized-signing).
+  sources (plan 3(a), 3(b)). Accepted (the owner, 2026-12-12; revised
+  2026-12-12): the recovery pair is signed this way, with the OS random
+  source ([Randomized signing](#randomized-signing-decided-2026-12-12)).
 
 ### Fit with today's bounds
 
@@ -247,12 +277,15 @@ SLH-DSA `f` sets, which did not fit, are out of scope with the ruling.
   to verify (plan 3(b)). The operator has no such code and cannot depend
   on the service; it relies on the provider's parse when it checks a new
   key (to verify, the same item).
-- **Signing:** randomized in the provider as read (section 2); whether
-  that is accepted is the
-  [open question](#open-question-randomized-signing). The first
+- **Signing** (revised 2026-12-12): randomized, in the provider as read
+  (section 2), with the OS random source: accepted (the owner,
+  2026-12-12; [Randomized signing](#randomized-signing-decided-2026-12-12)).
+  Two signatures of the same `M` by the same pair differ; nothing relies
+  on their equality: the service verifies and never compares signatures
+  (inferred). **Verification stays deterministic**: the same stored key,
+  `M` and signature verify, or fail, the same way every time. The first
   version's pick of deterministic signing is in
-  [Superseded](#superseded-2026-12-11) and holds only if option (ii)
-  there is found.
+  [Superseded](#superseded-2026-12-11), superseded for good.
 
 ## 4. A versioned challenge and signature format
 
@@ -260,7 +293,9 @@ SLH-DSA `f` sets, which did not fit, are out of scope with the ruling.
 format and its fixtures do not change.
 
 **v2** (pick; revised 2026-12-11: an eleventh member, and the pair's
-name and sizes):
+name and sizes). **Confirmed** (the owner, 2026-12-12, relayed by the
+lead; decision 8): the format below is the v2 signed message of the
+recovery pair.
 
 ```text
 C  = canonical JSON of {"actor_id", "expected_revision", "expires_at",
@@ -282,8 +317,9 @@ sig = Sign(current recovery private key, M), in the encoding of
   from every other signed message, as in v1 (kept); the algorithm
   members name the schemes, so the signer displays, and signs, which
   scheme it signs with and which it enrolls. Both are needed for the
-  migration: the first v2 challenge of an alpha instance is signed by an
-  Ed25519 key and enrolls a pair (section 8).
+  migration: the first v2 challenge of an alpha instance, an operator
+  restoration's, is signed by an Ed25519 key and enrolls a pair
+  (section 8).
 - `recovery_public_key` (new): it makes `M` name both public keys of the
   signing pair (section 3, "Cross-component binding"), and lets the
   workstation check, before it signs, that the seed file it holds is the
@@ -369,7 +405,15 @@ every figure from section 2):
   wrong scheme); `parse_challenge` accepts v1 and v2, shows the
   algorithm members before signing and checks `recovery_public_key`
   against the seed file's public key (section 4). The pair's seed file:
-  section 5a (revised 2026-12-11).
+  section 5a (revised 2026-12-11). The pair's signer draws on the OS
+  random source through the provider (revised 2026-12-12; randomized
+  signing accepted, the owner, 2026-12-12): the crate's rule "No I/O,
+  clock or random source is used" (`operator/src/recovery/mod.rs`:70;
+  `operator/src/lib.rs`:40, at `c357af1`) gains that exception for the
+  recovery signer, and the manifest comment that leaves out `rand_core`
+  "since Ed25519 signing is deterministic" (`operator/Cargo.toml`:25)
+  stays true of the alpha Ed25519 signer only. Both texts change with
+  the implementation PR, not here.
 - **The policy** (revised 2026-12-11): the recovery key stays exempt
   from the signature algorithm policy (U1; unchanged by the owner's
   rulings). The exemption WARN says the recovery key "stays Ed25519"
@@ -380,8 +424,9 @@ every figure from section 2):
   and which, if it ever came under the policy, would be governed by the
   pair's own key under the owner's "blocking is at combo level"
   ([crypto agility](crypto-agility.md), section 3). The recovery key does
-  not come under the policy: ruled (the user, 2026-12-12; crypto agility
-  question 4; decision 3 below), before and after the move.
+  not come under the policy: ruled (the owner, 2026-12-12, relayed by
+  the lead; crypto agility question 4; decision 3 below), before and
+  after the move.
 
 ## 5a. The seed file for the pair (added 2026-12-11)
 
@@ -471,48 +516,66 @@ went through review before.
 
 ## 7. Tests the implementation would need (a list, not a registration)
 
-Revised 2026-12-11 for the pair. Known answers for ML-DSA-87 (the
-standard's vectors, **to verify** which, and whether signing vectors can
-be used at all with a randomized sign: the
-[open question](#open-question-randomized-signing)) and for ECDSA P-384;
-a pinned v2 `C`, `M` and signature in `_recovery/*.v2.json`, with v1
-kept; a pair signature with either half flipped, cut off, swapped with
+Revised 2026-12-11 for the pair, and 2026-12-12 for randomized signing.
+Known answers for ML-DSA-87 (the standard's verification vectors,
+**to verify** which; its signing vectors need a deterministic mode the
+provider does not expose as read, so they are not used:
+[Randomized signing](#randomized-signing-decided-2026-12-12)) and for
+ECDSA P-384 (verify only, the same reason); a pinned v2 `C` and `M`, and
+a pinned verify-only signature over that `M`, in `_recovery/*.v2.json`,
+with v1 kept; a pair signature with either half flipped, cut off, swapped with
 the other pair's half or zeroed refused as `BadSignature`; a half
 presented alone; a wrong length for each algorithm; a P-384 half that is
 compressed, off the curve, with a coordinate at or above the prime, or
 the `00` point, refused at enrollment; a `recovery_public_key` that does
 not match the seed file refused by the workstation; a v1 row refused
 after the move; the migration journey (section 8: an Ed25519 key signs a
-v2 challenge that enrolls a pair; the next challenge needs the pair);
-weak Ed25519 keys still refused at enrollment and verify; the bounds of
-section 4 at their edges; the CLI's seed file forms (section 5a). If
-signing stays randomized, sign tests become sign-then-verify and the
-fixtures pin verify-only vectors. Conformance rows A32 and A64 are the
+v2 operator restoration challenge that enrolls a pair, the operator
+credentials are revoked and a replacement `security_admin` enrolled;
+the next challenge needs the pair); weak Ed25519 keys still refused at
+enrollment and verify; the bounds of section 4 at their edges; the CLI's
+seed file forms (section 5a). Signing is randomized (accepted, the
+owner, 2026-12-12), so the pair's sign tests are sign-then-verify, not
+byte equality, and the fixtures pin verify-only vectors (a fixed key,
+`M` and signature that must verify); two signatures of one `M` differing
+is expected, not a failure. The alpha Ed25519 signer stays deterministic
+and keeps its byte-exact v1 fixtures. Conformance rows A32 and A64 are the
 affected ones; registering cases is the test session's.
 
-## 8. The migration path (revised 2026-12-11)
+## 8. The migration path (revised 2026-12-11; revised 2026-12-12)
 
-Kept from the first version: the per-use rotation T13.5 already
-requires (a lead proposal, accepted with the 2026-12-11 release-gate
-ruling; not separately ruled). Adapted to the pair:
+**Decided** (the owner, 2026-12-12, relayed by the lead): the move of an
+existing alpha deployment is **restoration-based**. Its recovery key
+moves by an operator restoration, the break-glass transaction, which
+revokes the operator credentials and enrolls a replacement
+`security_admin` (T13.5), not by an in-place rotation: the new key is
+enrolled by the replacement of the recovery key that every break-glass
+transaction makes (the per-use rotation T13.5 already requires; the lead
+proposal accepted with the 2026-12-11 release-gate ruling), inside that
+restoration, and by no transaction that rotates the key alone. "The
+first release" is the first
+release that is not an alpha (the owner, 2026-12-12). Adapted to the
+pair:
 
 1. **Alpha instances** bootstrap and rotate Ed25519 keys as today
-   (Ed25519 stays acceptable for the alpha).
+   (Ed25519 stays acceptable for the alpha, accepted by the owner).
 2. **The release binary** issues v2 challenges only (section 4). On an
-   instance whose stored key is Ed25519, the next break-glass challenge
-   has `recovery_key_algorithm` `ed25519`, `recovery_public_key` the
-   enrolled Ed25519 key, `new_recovery_key_algorithm` `mldsa87+p384` and
+   instance whose stored key is Ed25519, the move is the next operator
+   restoration: its challenge has `recovery_key_algorithm` `ed25519`,
+   `recovery_public_key` the enrolled Ed25519 key,
+   `new_recovery_key_algorithm` `mldsa87+p384` and
    `new_recovery_public_key` the new pair's 2689 bytes as hex. The
    workstation signs it with the Ed25519 seed file; the service verifies
    it with today's Ed25519 checks (verify-only: the release enrolls no
-   new Ed25519 key, pick) and, in the same transaction, enrolls the pair
-   and retires the Ed25519 key (OQ-TM-8). Every later challenge is
-   signed by the pair.
+   new Ed25519 key, pick) and, in the same transaction, revokes every
+   operator credential, enrolls the replacement `security_admin`,
+   enrolls the pair and retires the Ed25519 key (OQ-TM-8). Every later
+   challenge is signed by the pair.
 3. **A fresh release instance** enrolls a pair at bootstrap; it never
    holds an Ed25519 recovery key (pick).
-4. **Cost** (kept): in M1a that transaction is an operator restoration,
-   so the move also revokes every operator credential and enrolls a
-   replacement `security_admin` (T13.5; decision 4).
+4. **Cost** (decided, the owner, 2026-12-12): the move revokes every
+   operator credential and enrolls a replacement `security_admin`
+   (T13.5; decision 4).
 5. **Until it commits** the enrolled Ed25519 key is trusted, so the move
    must happen before Ed25519 forgery is practical (TM-15).
 6. **Rollback:** before any instance enrolls a pair, a revert of the
@@ -520,48 +583,54 @@ ruling; not separately ruled). Adapted to the pair:
    verify the enrolled key, so the rollback is a forward fix (the
    migration plan, PR 3, inferred there).
 7. **When the Ed25519 verify-only path ends** is open (decision 10).
+   That the release keeps it at all follows from the restoration-based
+   move: the restoration that moves an alpha key is signed by that
+   Ed25519 key (inferred).
 
-## Open question: randomized signing
+## Randomized signing (decided 2026-12-12)
 
-**Not decided; the lead is putting it to the owner.** `aws-lc-rs` 1.19.0
-signed the same message twice with different ML-DSA-87 signatures and
-different ECDSA P-384 signatures, and no deterministic call was found in
-its sources (the migration plan, 3(a), 3(b); its "Decisions needed"
-states the same options). This note's first version picked
-deterministic signing (section 3, now in
-[Superseded](#superseded-2026-12-11)); that pick cannot hold with the
-API as read. The options:
+**Decided** (the owner, 2026-12-12, relayed by the lead): randomized
+signing is accepted for the recovery pair's signer, with the OS random
+source, option (i) below. `aws-lc-rs` 1.19.0 signed the same message
+twice with different ML-DSA-87 signatures and different ECDSA P-384
+signatures, and no deterministic call was found in its sources (the
+migration plan, 3(a), 3(b); its "Decisions needed" states the same
+options). This note's first version picked deterministic signing
+(section 3, now in [Superseded](#superseded-2026-12-11)); that pick is
+reversed for good.
 
-- **(i) Accept hedged or randomized signing with the OS random source**
-  for the recovery pair (that AWS-LC seeds from the OS is to verify, as
-  the migration plan says). What it costs:
+- **(i) Randomized or hedged signing with the OS random source** for
+  the recovery pair (chosen; that AWS-LC seeds from the OS is to verify,
+  as the migration plan says). What it means:
   - the operator crate's rule "No I/O, clock or random source is used"
     (`operator/src/recovery/mod.rs`:70; the crate-level statement,
     `operator/src/lib.rs`:40, at `c357af1`) gets an exception for the
-    recovery signer;
+    recovery signer (section 5);
   - the operator manifest's comment that leaves out `rand_core` "since
     Ed25519 signing is deterministic" (`operator/Cargo.toml`:25) no
-    longer describes the pair's signer;
-  - fixtures can only check verify: the `_recovery` fixtures hold
-    verify-only vectors (a fixed key, `M` and signature that must
-    verify), and sign tests become sign-then-verify, not byte equality;
+    longer describes the pair's signer (it stays true of the alpha
+    Ed25519 signer);
+  - fixtures check verify only: the `_recovery` fixtures for the pair
+    hold verify-only vectors (a fixed key, `M` and signature that must
+    verify), and its sign tests are sign-then-verify, not byte equality
+    (section 7);
+  - verification is unchanged and deterministic: the service verifies
+    each half over `M` with the stored key and never compares signature
+    bytes (section 3);
   - the first version's choice of deterministic signing (now in
     [Superseded](#superseded-2026-12-11)) is reversed for good.
-- **(ii) A deterministic variant**, if a crate version exposes one: none
-  in 1.19.0's API as read for ML-DSA or ECDSA; a newer release, or the
-  `unstable` feature, may add one (**to verify** in the version PR 3
-  pins). It would keep the operator's rule, byte-exact fixtures and the
-  first version's pick.
+- **(ii) A deterministic variant**, if a crate version exposes one: not
+  chosen. None in 1.19.0's API as read for ML-DSA or ECDSA (**to
+  verify** in the version PR 3 pins). Kept for the record.
 - **(iii) Other**, for example a second crate for a deterministic half
   (against the owner's one-provider ruling) or deriving the ECDSA nonce
-  in our own code (hand-written signing code). Not advisable.
-
-This note does not decide between them.
+  in our own code (hand-written signing code): not chosen, not
+  advisable.
 
 ## Decisions needed
 
-Revised 2026-12-11. For the user or the owner (each widens or changes a
-user ruling or the trust surface):
+Revised 2026-12-11 and 2026-12-12. For the user or the owner (each
+widens or changes a user ruling or the trust surface):
 
 1. **The scheme. Decided** (the owner, 2026-12-11, relayed by the lead):
    "hybrid ML-DSA-87 + ECDSA P-384 (CNSA 2.0 aligned)". ADR-013 item 7
@@ -573,23 +642,30 @@ user ruling or the trust surface):
    "option A: one crypto provider, aws-lc-rs". The dependency PRs still
    need the lead's approval and the owner's check (the migration plan).
 3. **The recovery key under the policy** after the move. **Decided**
-   (the user, 2026-12-12; also [crypto agility](crypto-agility.md)
-   question 4): it stays exempt, before and after the move. The
+   (the owner, 2026-12-12, relayed by the lead; also
+   [crypto agility](crypto-agility.md) question 4): it stays exempt,
+   before and after the move. The
    alternative, giving the recovery algorithm a policy key (under the
    owner's "blocking is at combo level" the pair's own key, not `p384`),
    is not taken: refusing the algorithm of the *current* recovery key would
    leave no way to restore (no online path, OQ-TM-15), and such a key would
    need a nothing-usable rule.
-4. **The migration's cost.** In M1a the only break-glass transaction is
-   an operator restoration, so moving an enrolled key also revokes every
-   operator credential and enrolls a replacement `security_admin`
-   (T13.5). A rotation-only signed transaction would avoid that, but
-   design §7.2 permits only restoration and the provider switch or
-   rollback; adding one is a scope change for the user.
-5. **"The first release"**: read here as the first release that is not
-   an alpha (inferred, tasks §8); does a beta count?
-6. **Randomized signing** (open; the lead is putting it to the owner):
-   [the open question](#open-question-randomized-signing).
+4. **The migration. Decided** (the owner, 2026-12-12, relayed by the
+   lead): restoration-based. An existing alpha deployment moves its
+   recovery key by an operator restoration, the break-glass transaction,
+   which revokes every operator credential and enrolls a replacement
+   `security_admin` (T13.5), not by an in-place rotation (section 8).
+   This supersedes the option this item weighed before, a rotation-only
+   signed transaction that would have avoided the revocation (a scope
+   change: design §7.2 permits only restoration and the provider switch
+   or rollback); it is not proposed any more.
+5. **"The first release". Decided** (the owner, 2026-12-12, relayed by
+   the lead): the first release that is not an alpha; a beta, if one
+   comes first, counts (inferred from "not an alpha"). Alpha releases
+   keep the Ed25519 recovery key, accepted for the alpha.
+6. **Randomized signing. Decided** (the owner, 2026-12-12, relayed by
+   the lead): accepted, with the OS random source
+   ([Randomized signing](#randomized-signing-decided-2026-12-12)).
 
 For the lead:
 
@@ -600,16 +676,17 @@ For the lead:
 8. v2 with an eleven-member plan (two algorithm members and
    `recovery_public_key`) over a self-describing key text; v1 rows
    refused after the move. The user listed the format of `M` among the
-   2026-11-24 rulings, so the lead's choice goes to the user for
-   confirmation (inferred, "Who decided what").
+   2026-11-24 rulings, so the lead's choice went for confirmation
+   (inferred, "Who decided what"). **Confirmed** (the owner, 2026-12-12,
+   relayed by the lead): the v2 signed-message format of section 4.
 9. `recovery_state.recovery_key_algorithm` as a column with a `CHECK`,
    and whether the first alpha is a tagged release under
    `service/migrations/README.md`'s rule (if so, the column is a forward
    migration with `DEFAULT 'ed25519'`).
 10. Whether the release still accepts an Ed25519 *current* key for
-    verification only (needed by the per-use migration of an alpha
-    instance, section 8) while enrolling only the pair, and when that
-    verify-only support ends.
+    verification only (needed by the restoration that moves an alpha
+    instance, section 8; inferred from decision 4) while enrolling only
+    the pair, and when that verify-only support ends.
 11. The seed file (section 5a): one seed per component in one
     `mldsa87+p384:<hex>:<hex>` line with a larger cap (recommended), or
     one master seed and a labelled KDF.
@@ -635,8 +712,9 @@ proposed any more.
   `pk = pk_ed25519 (32) || pk_mldsa (1952)`, `sig = sig_ed25519 (64) ||
   sig_mldsa (3309)`; the self-describing alternative
   `hybrid-ed25519-mldsa65:<hex>`.
-- **Deterministic signing** (pick; superseded unless option (ii) of the
-  [open question](#open-question-randomized-signing) is found): "for an
+- **Deterministic signing** (pick; superseded for good by the owner's
+  acceptance of randomized signing, 2026-12-12,
+  [Randomized signing](#randomized-signing-decided-2026-12-12)): "for an
   offline workstation that signs once per break-glass, deterministic is
   proposed", to keep the operator's "no I/O, clock or random source".
 - **The seed file** (pick; superseded by section 5a): "one 32-byte seed
@@ -679,13 +757,16 @@ proposed any more.
 
 ## Open questions
 
-- **Randomized signing** of the recovery pair:
-  [the open question](#open-question-randomized-signing) (the lead is
-  putting it to the owner).
+- **Randomized signing** of the recovery pair: decided (the owner,
+  2026-12-12): accepted, with the OS random source
+  ([Randomized signing](#randomized-signing-decided-2026-12-12)).
+- **The v2 format, "the first release" and the alpha migration**:
+  decided (the owner, 2026-12-12): v2 confirmed (decision 8), the first
+  non-alpha release (decision 5), restoration-based (decision 4).
 - **Crypto agility question 1**, promoting slice 4 (`blocked`) to
   release scope: decided (the owner, 2026-12-12, all default
   recommendations): promoted; the vocabulary and the `0002` `CHECK` carry
-  `blocked`, enforcement is not built
+  `blocked` (done, merged), its enforcement is implementation pending
   ([crypto agility](crypto-agility.md#questions)).
 - **Crypto agility question 2**, the introduction state of a key added
   after the first release (which the pair's key would be): decided (the

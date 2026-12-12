@@ -86,8 +86,13 @@ tenant preparation and instance approval (design §4.2).
    tested implementation for the latest releases"): Ed25519 via
    `ed25519-dalek` holds for alpha releases; before the first release the
    recovery signature becomes that pair, both halves verified with
-   `aws-lc-rs` inside `restore_operator` (T13.11). Its format is open:
-   docs/proposals/recovery-key-signature-format.md.
+   `aws-lc-rs` inside `restore_operator` (T13.11). Amended (the owner,
+   2026-12-12, relayed by the lead): "the first release" is the first
+   release that is not an alpha; the pair's v2 signed-message format is
+   confirmed; the workstation signs the pair with randomized signing
+   from the OS random source; an existing alpha deployment moves its key
+   by an operator restoration, not by an in-place rotation. The pair's
+   encoding is open: docs/proposals/recovery-key-signature-format.md.
 8. **Break-glass recovery.** The restricted local service emits a
    short-lived, single-use challenge with the instance identity, the
    operation/arguments digest and the expected revision. The workstation

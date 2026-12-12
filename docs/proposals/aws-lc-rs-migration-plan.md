@@ -1,6 +1,8 @@
 # Proposal (plan): one crypto provider, aws-lc-rs
 
-Status: plan for the lead, 2026-12-11. Docs only: no code, no manifest,
+Status: plan for the lead, 2026-12-11; updated 2026-12-12 for the
+owner's ruling on randomized signing (accepted) and the audit sink's
+key-exchange order. Docs only: no code, no manifest,
 no lock file, no `deny.toml`, no CI, no test and no contract change.
 Nothing in it is approved: no code or dependency change starts until the
 lead approves this plan, and the dependency change itself is its own PR
@@ -230,9 +232,10 @@ there, then `cargo tree --offline`; the repository was not modified.
   its sources. The recovery note picked deterministic signing to keep the
   operator crate's "no I/O, clock or random source"
   (`operator/src/recovery/mod.rs`:70). That pick cannot hold with this
-  API as read; the recovery note's revision must say so. Not decided:
-  see the open question in
-  [Decisions needed](#open-question-randomized-signing-of-the-recovery-pair).
+  API as read; the recovery note's revision says so. **Decided** (the
+  owner, 2026-12-12, relayed by the lead): randomized signing with the
+  OS random source is accepted for the recovery pair's signer; see
+  [Decisions needed](#randomized-signing-of-the-recovery-pair-decided-2026-12-12).
 - Still to verify: the stability promise in the crate's own words
   (semver policy, CHANGELOG), the version PR 3 pins once resolved
   online, known-answer tests against the FIPS 204 vectors, and whether a
@@ -560,8 +563,10 @@ point cases of `jwk/point.rs`).
   swapped or zeroed refused as one `BadSignature`; wrong lengths; points
   off the curve; the migration journey from an Ed25519 key; A32 and A64
   (the test session's).
-- **Risks:** randomized ML-DSA and ECDSA signing (3(a), 3(b)) against the
-  operator's "no random source" property; ML-DSA API movement between
+- **Risks:** randomized ML-DSA and ECDSA signing (3(a), 3(b)), accepted
+  (the owner, 2026-12-12, relayed by the lead): the operator's "no random
+  source" property gains its exception for the recovery signer in this
+  PR, and the pair's fixtures are verify-only; ML-DSA API movement between
   versions (pin exactly); the seed form of a P-384 key; FIPS
   expectations (D7); the policy interplay (section 6).
 - **Rollback:** revert before any instance enrolls a hybrid key; after
@@ -671,9 +676,10 @@ point cases of `jwk/point.rs`).
   deprecation notes (3(a)); still young. Pin exactly; review every bump.
 - **Randomized signing** of ML-DSA and ECDSA (3(a), 3(b)): the recovery
   note's deterministic pick and the operator's "no random source" no
-  longer hold with the API as read. **Open question, not decided**: the
-  lead is putting it to the owner; options and a recommendation in
-  [Decisions needed](#open-question-randomized-signing-of-the-recovery-pair).
+  longer hold with the API as read. **Decided** (the owner, 2026-12-12,
+  relayed by the lead): accepted, with the OS random source, for the
+  recovery pair's signer; the options as weighed are in
+  [Decisions needed](#randomized-signing-of-the-recovery-pair-decided-2026-12-12).
 - **The policy vocabulary and the recovery key.** The policy keys
   include `p384` (`service/src/algorithm_policy.rs`:78-99); the recovery
   key is exempt (U1, :385-391), and its WARN says it "stays Ed25519".
@@ -830,15 +836,19 @@ recommendation this plan made.
    code. Recommendation (as made): the same, because S9a then never ships
    `ring` and its pin test is written once, with the `aws-lc-rs` line.
 
-### Open question: randomized signing of the recovery pair
+### Randomized signing of the recovery pair (decided 2026-12-12)
 
-**Not decided; the lead is putting it to the owner.** `aws-lc-rs` 1.19.0
-signed the same message twice with different ML-DSA-87 signatures and
-different ECDSA P-384 signatures (3(a), 3(b)); no deterministic call was
-found in its sources. The options:
+**Decided** (the owner, 2026-12-12, relayed by the lead): option (i),
+randomized signing with the OS random source, is accepted for the
+recovery pair's signer, as recommended below; verification stays
+deterministic. Recorded in
+[the recovery-key signature format note](recovery-key-signature-format.md#randomized-signing-decided-2026-12-12).
+`aws-lc-rs` 1.19.0 signed the same message twice with different
+ML-DSA-87 signatures and different ECDSA P-384 signatures (3(a), 3(b));
+no deterministic call was found in its sources. The options as weighed:
 
-- **(i) Accept randomized or hedged signing with the OS RNG** for both
-  halves (AWS-LC draws its randomness itself; that it seeds from the OS
+- **(i) Accept randomized or hedged signing with the OS RNG** (chosen)
+  for both halves (AWS-LC draws its randomness itself; that it seeds from the OS
   is to verify). What it changes: the operator crate's rule "no I/O,
   clock or random source" (`operator/src/recovery/mod.rs`:70) gains an
   exception for the recovery signer, and its manifest comment that
@@ -849,21 +859,22 @@ found in its sources. The options:
   sign-then-verify, not equality, and the FIPS 204 signing known answers
   need the deterministic mode the crate does not expose (to verify);
   the recovery note's pick of deterministic signing (its section 3) is
-  reversed in its revision. Signing on the same input never repeats a
+  reversed (done in its 2026-12-12 revision). Signing on the same input never repeats a
   signature, which the service does not rely on (inferred: it verifies,
   never compares signatures).
-- **(ii) A deterministic variant**, if the crate exposes one: none found
+- **(ii) A deterministic variant** (not chosen), if the crate exposes one: none found
   in 1.19.0's safe API for ML-DSA or ECDSA (no RFC 6979 call); a newer
   release, or the `unstable` feature, may add one (**to verify** in the
   version PR 3 pins). It would keep the operator's rule, byte-exact
   fixtures and the recovery note's pick.
-- **(iii) Other:** for example, a second crate for a deterministic half
+- **(iii) Other** (not chosen): for example, a second crate for a deterministic half
   (contradicts ruling 1's one provider), or deriving the ECDSA nonce in
   our own code (needs primitives the crate does not offer, and
   hand-written signing code; not advisable).
 
-Recommendation (not decided): **(i)**, hedged signing with the OS RNG,
-unless (ii) is found in the pinned version before PR 3. Reason: ruling 1
+Recommendation (as made; the owner's ruling took (i)): **(i)**, hedged
+signing with the OS RNG, unless (ii) is found in the pinned version
+before PR 3. Reason: ruling 1
 puts both halves on `aws-lc-rs`, whose API as read is randomized; FIPS
 204 treats the hedged variant as the default and the deterministic one
 as optional (to verify), and hedged signing is less exposed to fault
@@ -916,7 +927,8 @@ For the owner or the user (through the lead):
 9. The dependency PRs (PR 1, PR 3): the owner's check that ruling 3
    requires, and the user shown PR 1 before merge (D1).
 10. ADR-013 item 7 and the recovery format (the recovery note's
-    revision), and the open question on randomized signing above.
+    revision). Randomized signing (above) and the v2 format are decided
+    (the owner, 2026-12-12, relayed by the lead).
 11. If D8 sends it back: the scope of the 2026-11-22 elliptic-curve
     ruling.
 12. Licensing of the shipped binaries with AWS-LC's notices (3(g)), if
