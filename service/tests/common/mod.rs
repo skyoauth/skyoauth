@@ -318,6 +318,11 @@ impl TestDb {
 
     /// One statement each: `DROP DATABASE` cannot run in the implicit
     /// transaction of a multi-statement query.
+    ///
+    /// A role that is not a superuser needs `pg_signal_backend` for the
+    /// `WITH (FORCE)`: without it, a failing role-based test (its runtime
+    /// role's backends still connected) cannot drop its database, and the
+    /// database and the `<db>_runtime` role are left behind.
     fn cleanup_statements(&self) -> Vec<String> {
         let database = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
         let roles = self
