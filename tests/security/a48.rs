@@ -73,9 +73,12 @@
 //! The SQL of the module is read-only, documented where it is:
 //! [`events`], [`startup_events`], [`operation_ids`] and
 //! [`operator_rows`], since the registry lists neither audit events,
-//! operations nor operator rows, except for two operator-kind tests that
-//! write a row past `0005`'s immutability triggers as the database owner
-//! ([`rewrite_plan`], [`rewrite_binding`]; see "The operator kinds").
+//! operations nor operator rows, and [`sw_kept`] and [`sw_stored`], which
+//! read a stored trust source as the database's text, except for two
+//! operator-kind tests that write a row past `0005`'s immutability
+//! triggers as the database owner ([`rewrite_plan`], [`rewrite_binding`];
+//! see "The operator kinds") and three trust source tests that store
+//! `proof_bounds` no write of the service stores ([`sw_set_raw_bounds`]).
 //!
 //! - **Positive, a distinct approver.** With `single_actor_mode` off (as
 //!   bootstrap leaves it), a `security_admin`'s request to turn
@@ -4521,10 +4524,11 @@ async fn a48_pos_an_operator_operation_approved_a_microsecond_before_its_expiry_
 // catalogue, the whole ledger unchanged by every refusal, the operation
 // lists, and the short disable's 409 compared byte for byte with the
 // full replace's and with a stale approve's. The trust source reads (the
-// `GET` of both paths) are served, but these tests do not use them: a
-// source's state is observed through the answers of the writes and the
-// operation reads (the reads are probed by the A49 and A22 wire tests and
-// `service/tests/admin_http_sources_read.rs`).
+// `GET` of both paths) are served; these tests observe a source's state
+// through the answers of the writes, the operation reads and, for a row
+// written by raw SQL with stored `proof_bounds` the service cannot write,
+// the stored row itself and its single read (the reads are probed by the
+// A49 and A22 wire tests and `service/tests/admin_http_sources_read.rs`).
 
 /// `ten_a`'s trust sources, or its source `source`.
 fn sw_uri(source: Option<&str>) -> String {
@@ -4534,12 +4538,12 @@ fn sw_uri(source: Option<&str>) -> String {
     }
 }
 
-/// The create body of an `uploaded_jwks` source of `ten_a` on the keyset
-/// `ks_a` ([`ow_tenant_operations`] creates it) with `status`,
+/// The create body of an `uploaded_jwks` source of `ten_a` named `name` on
+/// the keyset `ks_a` ([`ow_tenant_operations`] creates it) with `status`,
 /// acknowledged: no destination, so no egress entry is needed.
-fn sw_create_body(status: &str) -> String {
+fn sw_create_body(name: &str, status: &str) -> String {
     json!({
-        "name": "sw-source",
+        "name": name,
         "kind": "uploaded_jwks",
         "exact_issuer": "https://issuer.example",
         "discovery_url": null,
@@ -4674,14 +4678,14 @@ fn sw_updated(source: &str, revision: i64) -> Event {
     )
 }
 
-/// A source of `ten_a` with `status`, as an outsider creates it under the
-/// gate: the create by [`TRUST`] is 202 with a pending
+/// A source of `ten_a` named `name` with `status`, as an outsider creates
+/// it under the gate: the create by [`TRUST`] is 202 with a pending
 /// `trust_source_create` (every create is widening), listed among `ten_a`'s
 /// open operations; until it is approved, the source its plan names is not
 /// an object: its short disable is the 404 of a source that does not exist,
 /// byte for byte, and writes nothing. [`OW_APPROVER`] then approves it on
 /// `ten_a`'s path (200 `applied`), whose object, revision 1, is returned.
-async fn sw_source(router: &axum::Router, pool: &PgPool, status: &str) -> Value {
+async fn sw_source(router: &axum::Router, pool: &PgPool, name: &str, status: &str) -> Value {
     use axum::http::{Method, StatusCode};
 
     use super::ledger::{assert_unchanged, ledger as whole};
@@ -4692,7 +4696,7 @@ async fn sw_source(router: &axum::Router, pool: &PgPool, status: &str) -> Value 
         TRUST,
         Method::POST,
         &sw_uri(None),
-        &sw_create_body(status),
+        &sw_create_body(name, status),
     )
     .await;
     assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.body);
@@ -4738,18 +4742,23 @@ async fn sw_source(router: &axum::Router, pool: &PgPool, status: &str) -> Value 
 /// short disable at its revision n, 200 `{"result":"applied","object":...}`
 /// with the object as created but for the revision, n + 1, never 202, with
 /// one `trust_source.update` event of `adm_trust` from n to n + 1, outcome
-/// `success` (a disable-only update: `submit_disable_source`, the class
-/// `DisableOnly` of `classify_source_update`, `Mode::Apply(OUTCOME_SUCCESS)`
-/// in `submit_update_steps`), and no operation (`ten_a`'s open list stays
-/// empty); again at n + 1, the same with n + 2. A short disable at any
-/// other revision, the previous one or one ahead, is 409 `stale_revision`
-/// (`lock_source`'s `RegistryError::StaleRevision`, mapped by
+/// `success` (the status-only short disable, `submit_disable_source`: in
+/// `submit_update_steps`, with no class, the tenant row `FOR SHARE`
+/// (`lock_tenant_enabled`, never refused), the source row's revision alone
+/// under `FOR NO KEY UPDATE` (`lock_source_revision`), then `status` and
+/// `revision` alone (`DISABLE_SOURCE`)), and no operation (`ten_a`'s open
+/// list stays empty); again at n + 1, the same with n + 2. A short disable
+/// at any other revision, the previous one or one ahead, is 409
+/// `stale_revision` (`lock_source_revision`'s
+/// `RegistryError::StaleRevision`, mapped by
 /// `admin_http::error::from_source_write`), the catalogue's bytes, byte
-/// for byte the answer of the full-replace disable at the same revision,
-/// writing nothing (the whole ledger). The full-replace disable that
-/// echoes the disabled source at its revision, without the
-/// acknowledgement, is treated as the short disable: the same answer but
-/// the revision, the same event.
+/// for byte the answer of the full-replace disable at the same revision
+/// (`lock_source`'s), writing nothing (the whole ledger). The full-replace
+/// disable that echoes the disabled source at its revision, without the
+/// acknowledgement, is disable-only (the class `DisableOnly` of
+/// `classify_source_update`, `Mode::Apply(OUTCOME_SUCCESS)`) and answers as
+/// the short disable does: the same answer but the revision, the same
+/// event.
 #[tokio::test]
 async fn a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_the_revision() {
     use axum::http::StatusCode;
@@ -4759,7 +4768,7 @@ async fn a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_
 
     let (db, pool, router) = ow_fixture().await;
     ow_tenant_operations(&router, &pool, &[]).await;
-    let object = sw_source(&router, &pool, "disabled").await;
+    let object = sw_source(&router, &pool, "sw-source", "disabled").await;
     let source = object["id"].as_str().unwrap().to_owned();
     assert_eq!(sw_open(&router).await, []);
 
@@ -4855,7 +4864,7 @@ async fn a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revoca
         ],
     )
     .await;
-    let object = sw_source(&router, &pool, "enabled").await;
+    let object = sw_source(&router, &pool, "sw-source", "enabled").await;
     let source = object["id"].as_str().unwrap().to_owned();
 
     // Two widening updates, each pending at revision 1.
@@ -4960,4 +4969,281 @@ async fn a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revoca
     assert_eq!(object["name"], "sw-source");
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
+}
+
+// --- the short disable of stored `proof_bounds` the service cannot write ---
+//
+// A row written outside the service (raw SQL here, a future importer) can
+// store `proof_bounds` that no service write produces: a number beyond
+// `f64` range or precision, or nesting deeper than `serde_json` reads. The
+// short disable is status-only (`submit_disable_source`; the module docs of
+// `service/src/trust/source.rs`, "The short disable"): it never reads the
+// stored bounds before its write and never writes them, and its answer
+// renders them from their `jsonb` text (`rendered_bounds`). The service
+// tests (`service/tests/admin_http_sources.rs`, the short disable of bounds
+// beyond `f64` precision or range and of bounds too deep to render) pin the
+// semantics; these pin the outsider's view on A48's fixture: the answer's
+// bytes as JSON, the stored row read back raw, the audit event and the
+// whole ledger, in an enabled and a disabled tenant.
+
+/// Stored bounds beyond `f64` range, one of each sign (PostgreSQL's `jsonb`
+/// keeps `1e400` exactly, as a `numeric`).
+const SW_HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e400, \"skew\": -1e400}";
+
+/// Stored bounds beyond `f64` precision but within its range: `2^64 + 1`,
+/// beyond the 64-bit integers `serde_json` keeps exactly, and the 34
+/// significant digits of the `f64` nearest 0.1, cut short.
+const SW_PRECISE_BOUNDS: &str =
+    "{\"max_ttl_s\": 18446744073709551617, \"skew\": 0.1000000000000000055511151231257827}";
+
+/// The levels of [`sw_deep_bounds`]: PostgreSQL's `jsonb` takes them,
+/// `serde_json` stops at its recursion limit of 128.
+const SW_DEEP: usize = 200;
+
+/// Stored bounds with [`SW_DEEP`] objects nested under `deep`, a number at
+/// the bottom, beside a member within range.
+fn sw_deep_bounds() -> String {
+    format!(
+        "{{\"max_ttl_s\": 600, \"deep\": {}1{}}}",
+        "{\"d\": ".repeat(SW_DEEP),
+        "}".repeat(SW_DEEP)
+    )
+}
+
+/// Writes `text` as the stored `proof_bounds` of `ten_a`'s source `source`
+/// by raw SQL, the revision one more (`trust_source_revision`): no write of
+/// the service stores such bounds.
+async fn sw_set_raw_bounds(pool: &PgPool, source: &str, text: &str) {
+    let written = sqlx::query(
+        "UPDATE trust_source SET proof_bounds = $3::jsonb, revision = revision + 1 \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind("ten_a")
+    .bind(source)
+    .bind(text)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(written.rows_affected(), 1, "{source}");
+}
+
+/// Every column of `ten_a`'s stored source `source` but `status` and
+/// `revision`, as the database's own text, and its `proof_bounds` as text:
+/// read-only SQL, never through `serde_json`, which would round a number
+/// beyond `f64` precision and refuse one beyond its range.
+async fn sw_kept(pool: &PgPool, source: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT (to_jsonb(t) - 'status' - 'revision')::text, proof_bounds::text \
+         FROM trust_source t WHERE tenant_id = 'ten_a' AND id = $1",
+    )
+    .bind(source)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The stored `status` and `revision` of `ten_a`'s source `source`.
+async fn sw_stored(pool: &PgPool, source: &str) -> (String, i64) {
+    sqlx::query_as(
+        "SELECT status::text, revision FROM trust_source WHERE tenant_id = 'ten_a' AND id = $1",
+    )
+    .bind(source)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// `before` and `after` differ in `trust_source`, `audit_event` and
+/// `audit_chain_head` only, and the audit chain moved by one: an applied
+/// short disable wrote its source and its one event, and nothing else.
+#[track_caller]
+fn sw_assert_disable_written(
+    before: &super::ledger::Ledger,
+    after: &super::ledger::Ledger,
+    what: &str,
+) {
+    assert_eq!(after.head, before.head + 1, "{what}: the audit chain");
+    assert_eq!(
+        after.tables.len(),
+        before.tables.len(),
+        "{what}: the tables"
+    );
+    for (old, new) in before.tables.iter().zip(&after.tables) {
+        assert_eq!(old.0, new.0, "{what}: the tables");
+        let written = ["audit_chain_head", "audit_event", "trust_source"];
+        if !written.contains(&new.0.as_str()) {
+            assert!(old == new, "{what}: a write in the table {}", new.0);
+        }
+    }
+}
+
+/// The short disable of a source whose stored `proof_bounds` are `bounds`
+/// (raw SQL), at the wire, under the gate. Two enabled sources of `ten_a`
+/// ([`sw_source`]) get `bounds` (revision 2), each stored text holding each
+/// of `marks`. On the first in the enabled tenant, then on the second once
+/// `ten_a` is disabled (the short disable takes the tenant row
+/// `FOR SHARE`, `lock_tenant_enabled`, and is never refused for its
+/// status), the short disable at 2 and again, on the source it disabled,
+/// at 3: each 200 `{"result":"applied","object":...}`, the object as
+/// created but `status` `disabled`, the revision one more and
+/// `proof_bounds` `answered`; the stored row then holds `disabled` and
+/// that revision, every other column its text byte for byte, `proof_bounds`
+/// included; one `trust_source.update` event of `adm_trust` from the
+/// revision to the next, outcome `success` ([`sw_updated`]); and nothing
+/// else in the ledger. When `read` is given, the single `GET` of the source
+/// by [`TRUST`] after each is that error, the catalogue's bytes, writing
+/// nothing.
+async fn sw_short_disable_of_raw_bounds(
+    bounds: &str,
+    marks: &[&str],
+    answered: &Value,
+    read: Option<&super::wire_fixture::WireError>,
+) {
+    use axum::http::StatusCode;
+
+    use super::ledger::{assert_unchanged, ledger as whole};
+    use super::wire_fixture::assert_wire_error;
+
+    let (db, pool, router) = ow_fixture().await;
+    ow_tenant_operations(&router, &pool, &[]).await;
+    let mut sources = Vec::new();
+    for name in ["sw-bounds-1", "sw-bounds-2"] {
+        let object = sw_source(&router, &pool, name, "enabled").await;
+        let source = object["id"].as_str().unwrap().to_owned();
+        sw_set_raw_bounds(&pool, &source, bounds).await;
+        assert_eq!(sw_stored(&pool, &source).await, ("enabled".into(), 2));
+        sources.push((object, source));
+    }
+
+    for (tenant, (object, source)) in ["enabled", "disabled"].into_iter().zip(&sources) {
+        if tenant == "disabled" {
+            let disabled = registry::test_support::update_tenant(
+                &pool,
+                "ten_a",
+                1,
+                &registry::TenantPatch {
+                    name: None,
+                    status: Some(Status::Disabled),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(disabled.status, Status::Disabled);
+        }
+        let kept = sw_kept(&pool, source).await;
+        for mark in marks {
+            assert!(kept.1.contains(mark), "{tenant}: {mark} not in {}", kept.1);
+        }
+        // The enabled source, then the source it disabled.
+        for revision in [2, 3] {
+            let what = format!("the {tenant} tenant, the short disable at {revision}");
+            let before = whole(&pool).await;
+            let answer = sw_patch(&router, source, &sw_short(revision)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{what}: {:?}", answer.body);
+            let mut expected = sw_object(object, "disabled", revision + 1);
+            expected["proof_bounds"] = answered.clone();
+            assert_eq!(
+                answer.json(),
+                json!({"result": "applied", "object": expected}),
+                "{what}"
+            );
+            assert_eq!(sw_kept(&pool, source).await, kept, "{what}: the stored row");
+            assert_eq!(
+                sw_stored(&pool, source).await,
+                ("disabled".into(), revision + 1),
+                "{what}"
+            );
+            assert_eq!(
+                sw_last_event(&pool).await,
+                sw_updated(source, revision),
+                "{what}"
+            );
+            let after = whole(&pool).await;
+            sw_assert_disable_written(&before, &after, &what);
+
+            if let Some(read) = read {
+                let get = ow_get(&router, TRUST, &sw_uri(Some(source))).await;
+                assert_wire_error(&get, read, &format!("{what}: its GET"));
+                assert_unchanged(&format!("{what}: its GET"), &after, &whole(&pool).await);
+            }
+        }
+    }
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The short disable of stored bounds beyond `f64` range, at the wire
+/// ([`sw_short_disable_of_raw_bounds`] with [`SW_HUGE_BOUNDS`]): in an
+/// enabled and a disabled tenant, on an enabled source and again on the
+/// source it disabled, 200 applied, the revision one more, the stored row
+/// unchanged but `status` and `revision` (the stored `1e400` and `-1e400`
+/// are the 401-digit integers `jsonb` writes), one `trust_source.update`
+/// event with outcome `success`, nothing else written. The answer's
+/// `proof_bounds` holds each number clamped to the largest finite `f64` of
+/// its sign (`saturated_numbers`, `MAX_FINITE`): `max_ttl_s`
+/// `1.7976931348623157e308`, `skew` `-1.7976931348623157e308`, compared as
+/// JSON numbers. The single `GET` of the row is 500 `server_error`, which
+/// writes nothing: its `proof_bounds` does not decode (the module docs,
+/// "The short disable"; the tasks' S4 write router note (k)).
+#[tokio::test]
+async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_answers_them_clamped()
+ {
+    let digits = format!("1{}", "0".repeat(400));
+    let negative = format!("-{digits}");
+    sw_short_disable_of_raw_bounds(
+        SW_HUGE_BOUNDS,
+        &[
+            &format!("\"max_ttl_s\": {digits}"),
+            &format!("\"skew\": {negative}"),
+        ],
+        &json!({"max_ttl_s": f64::MAX, "skew": -f64::MAX}),
+        Some(&super::wire_fixture::wire_error("server_error")),
+    )
+    .await;
+}
+
+/// The short disable of stored bounds nested deeper than `serde_json`
+/// reads, at the wire ([`sw_short_disable_of_raw_bounds`] with
+/// [`sw_deep_bounds`], 200 levels): in an enabled and a disabled tenant,
+/// on an enabled source and again on the source it disabled, 200 applied,
+/// the revision one more, the stored row unchanged but `status` and
+/// `revision`, one `trust_source.update` event with outcome `success`,
+/// nothing else written. The answer's `proof_bounds` is `null`: the stored
+/// bounds cannot be rendered (`rendered_bounds` is `None`,
+/// `DisabledSource::proof_bounds_rendered` false), and the disable stands.
+/// The single `GET` of the row is 500 `server_error`, which writes nothing
+/// (the module docs, "The short disable").
+#[tokio::test]
+async fn a48_pos_a_short_disable_of_stored_bounds_too_deep_to_render_applies_and_answers_null() {
+    sw_short_disable_of_raw_bounds(
+        &sw_deep_bounds(),
+        &[&"{\"d\": ".repeat(SW_DEEP), "\"max_ttl_s\": 600"],
+        &Value::Null,
+        Some(&super::wire_fixture::wire_error("server_error")),
+    )
+    .await;
+}
+
+/// The short disable of stored bounds beyond `f64` precision but within
+/// its range, at the wire ([`sw_short_disable_of_raw_bounds`] with
+/// [`SW_PRECISE_BOUNDS`]): in an enabled and a disabled tenant, on an
+/// enabled source and again on the source it disabled, 200 applied, the
+/// revision one more, the stored row unchanged but `status` and `revision`
+/// (the stored digits kept), one `trust_source.update` event with outcome
+/// `success`, nothing else written. The answer's `proof_bounds` holds each
+/// number as the nearest `f64` (`2^64` and `0.1`, compared as JSON
+/// numbers). Its single `GET` is not pinned here.
+#[tokio::test]
+async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_precision_applies_and_answers_them_rounded()
+ {
+    sw_short_disable_of_raw_bounds(
+        SW_PRECISE_BOUNDS,
+        &[
+            "\"max_ttl_s\": 18446744073709551617",
+            "\"skew\": 0.1000000000000000055511151231257827",
+        ],
+        &json!({"max_ttl_s": 18_446_744_073_709_551_616.0_f64, "skew": 0.1}),
+        None,
+    )
+    .await;
 }

@@ -3461,8 +3461,8 @@ async fn a49_neg_a_short_disable_without_a_usable_peer_is_the_401_of_the_full_bo
 /// an `f64` would read as 1, and `2^63`, one past `i64`). A revision that
 /// is an `i64` makes it a short disable, read exactly: `2^53 + 1`, which an
 /// `f64` would round, `i64::MAX` and `-1` are not the stored revision, so
-/// 409 `stale_revision`. None is a 422: the short disable's one 422 is a
-/// stored row's (`service/tests/admin_http_sources.rs`).
+/// 409 `stale_revision`. None is a 422: the short disable is status-only
+/// and never widening.
 fn short_shaped_bodies() -> Vec<(&'static str, &'static str)> {
     let invalid = "invalid_request";
     let stale = "stale_revision";
