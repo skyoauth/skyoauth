@@ -246,9 +246,12 @@
 //! transaction (a keyset create's projection is parsed in full there, on
 //! the Stage A pool, with no lock held),
 //! and then runs the write: `BEGIN ISOLATION LEVEL READ COMMITTED`, the
-//! credential again, three IDs (the approve's operation, its event and the
-//! applied write's event), `approve_operation` with the state's clock, and
-//! `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
+//! transaction's `lock_timeout` and `statement_timeout` (see "The
+//! transaction"), the credential again, four IDs (the approve's operation,
+//! its event, the applied write's event and the signature algorithm
+//! policy's flagged-use event, written only when the approved write uses a
+//! flagged key), `approve_operation_with_flagged_event` with the state's
+//! clock, and `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
 //! `{"result":"applied","operation_id":"<the approved operation>",
 //! "object":{...}}`, the object the approval applied (see "Objects"). The
 //! approve of a pending keyset version create or enable, of a pending trust
@@ -329,8 +332,11 @@
 //! peer's credential on the pool (401), runs
 //! [`validate_upload`](crate::trust::validate_upload) of the raw set against
 //! the state's allowed algorithms on the Stage A pool, outside any
-//! transaction (a set the upload checks refuse is 400), and then the write:
-//! three IDs (the version, the operation and the event) and
+//! transaction (a set the upload checks refuse is 400), and then the write
+//! (its timeouts set first, see "The transaction"): four IDs (the version,
+//! the operation, the event and the signature algorithm policy's
+//! flagged-use event, written only when an applied create uses a flagged
+//! key) and
 //! [`submit_create_version`](crate::trust::submit_create_version) with the
 //! same allowed set. Applied, 201 `{"result":"applied","object":<the
 //! version>}`; pending, 202 `{"result":"pending","operation":{...}}`, the
@@ -717,7 +723,7 @@
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
 //! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
-//! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; any other as its row | |
+//! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; `55P03`, `57014` (the write's lock or statement timeout, a deferred trigger's wait at `COMMIT` say) 503 + `Retry-After: 1`, rolled back; any other as its row | |
 //! | [`IdError`](crate::ids::IdError) | `SourceFailed`, `Exhausted` | 500 | `server_error` (D1: writes nothing) |
 //! | [`IdentityError`](crate::identity::IdentityError) | every variant | 400 | `invalid_request` |
 //! | [`RegistryError`](crate::persistence::registry::RegistryError) | `NotFound` | 404 | `not_found` |

@@ -383,7 +383,8 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 /// A `COMMIT` that fails with a SQLSTATE maps as the same error from any
 /// other step would ([`RegistryError::from`], then
 /// [`from_registry`](super::from_registry); [`commit_failed`]). A `40001`
-/// or `40P01`, from any step or from the `COMMIT`, is therefore 503 with
+/// or `40P01`, and a `55P03` or `57014` (step 2's timeouts), from any step
+/// or from the `COMMIT`, is therefore 503 with
 /// `Retry-After: 1`: the server rolled back, a retry of the whole request
 /// may succeed, and the server never retries it itself. Any other SQLSTATE
 /// but one of class 08 or `57P0x` was answered by the server, which rolled

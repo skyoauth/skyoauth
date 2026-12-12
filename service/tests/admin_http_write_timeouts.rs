@@ -19,7 +19,11 @@
 //! The approve's `prepare_approval` and the reads, outside the write's
 //! transaction, are not delayed; another operator's write is not either. A
 //! `FOR SHARE` holder of the tenant and policy rows blocks no write. Once
-//! the holder ends, the same requests apply. That the bounds are set for
+//! the holder ends, the same requests apply. With the audit chain head held,
+//! one valid request of each of the seventeen write routes
+//! (`ADMIN_WRITE_ROUTES`, the test's list checked against it), the operator
+//! routes and the keyset version disable among them, times out the same
+//! way. That the bounds are set for
 //! the transaction only, before the credential check, and that a
 //! statement past the `statement_timeout` is cut while one past the
 //! `lock_timeout` alone is not, are the unit tests' of `admin_http::write`.
@@ -48,9 +52,12 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use common::TestDb;
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_service::{
-    admin_http::{AdminState, admin_router, test_support::with_admin_peer},
+    admin_http::{
+        self, ADMIN_WRITE_ROUTES, AdminState, admin_router, test_support::with_admin_peer,
+    },
     ids::test_support::SequentialIds,
     operation::Clock,
     persistence::{
@@ -70,6 +77,19 @@ const HOUR: u64 = 3_600_000_000;
 const KEY_TRUST: &str = "spki-sha256:trust";
 /// An instance `security_admin`: the approver and the toggle's caller.
 const KEY_SEC: &str = "spki-sha256:sec";
+/// Another instance `security_admin` (`adm_sec2`): the approver of an
+/// instance operation [`KEY_SEC`] requested.
+const KEY_SEC2: &str = "spki-sha256:sec2";
+/// An instance `auditor` (`adm_aud`), with the disabled `auditor` binding
+/// of `ten_a` `rb_aud_off` too.
+const KEY_AUD: &str = "spki-sha256:aud";
+
+const ANCHOR: &str = "deployment/operator-ca";
+
+/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
 const DISCOVERY: &str = "https://issuer.example/.well-known/openid-configuration";
 const SOURCES_A: &str = "/admin/v1/tenants/ten_a/trust-sources";
@@ -150,43 +170,47 @@ async fn seeded() -> (TestDb, PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    for (admin, key, role, tenant) in [
-        ("adm_trust", KEY_TRUST, "trust_admin", Some("ten_a")),
-        ("adm_sec", KEY_SEC, "security_admin", None),
-    ] {
-        sqlx::query(
-            "INSERT INTO admin_identity (id, status, created_at) \
-             VALUES ($1, 'enabled', timestamptz 'epoch' + $2 * interval '1 microsecond')",
-        )
-        .bind(admin)
-        .bind(micros(0))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO admin_credential \
-               (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
-             VALUES ($1, $2, $3, 'ed25519', 'deployment/operator-ca', 'enabled')",
-        )
-        .bind(format!("crd_{admin}"))
-        .bind(admin)
-        .bind(key)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
-             VALUES ($1, $2, $3, $4, 'enabled')",
-        )
-        .bind(format!("rb_{admin}"))
-        .bind(admin)
-        .bind(role)
-        .bind(tenant)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
+    insert_operator(&pool, "adm_trust", KEY_TRUST, "trust_admin", Some("ten_a")).await;
+    insert_operator(&pool, "adm_sec", KEY_SEC, "security_admin", None).await;
     (db, pool)
+}
+
+/// Inserts the enabled operator `admin` with the enabled credential
+/// `crd_<admin>` of `key` and the enabled binding `rb_<admin>` of `role`
+/// (of `tenant`, or the instance's).
+async fn insert_operator(pool: &PgPool, admin: &str, key: &str, role: &str, tenant: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO admin_identity (id, status, created_at) \
+         VALUES ($1, 'enabled', timestamptz 'epoch' + $2 * interval '1 microsecond')",
+    )
+    .bind(admin)
+    .bind(micros(0))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO admin_credential \
+           (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+         VALUES ($1, $2, $3, 'ed25519', $4, 'enabled')",
+    )
+    .bind(format!("crd_{admin}"))
+    .bind(admin)
+    .bind(key)
+    .bind(ANCHOR)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+         VALUES ($1, $2, $3, $4, 'enabled')",
+    )
+    .bind(format!("rb_{admin}"))
+    .bind(admin)
+    .bind(role)
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// A response: its status, `Retry-After` and JSON body, and how long it
@@ -347,6 +371,40 @@ fn version(kid: &str) -> Value {
     })
 }
 
+/// The DER `SubjectPublicKeyInfo` of the Ed25519 key of the seed `n`.
+fn spki(n: u8) -> Vec<u8> {
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(&SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes());
+    der
+}
+
+/// Unpadded base64url (RFC 4648 section 5), as `admin_http_operators.rs`
+/// writes it out.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut block = [0u8; 3];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from(block[0]) << 16 | u32::from(block[1]) << 8 | u32::from(block[2]);
+        for index in 0..=chunk.len() {
+            let sextet = (bits >> (18 - 6 * index)) & 0x3f;
+            text.push(char::from(ALPHABET[sextet as usize]));
+        }
+    }
+    text
+}
+
+/// The body of an enrollment or a credential add of [`spki`]`(n)`,
+/// acknowledged.
+fn key_body(n: u8) -> Value {
+    json!({
+        "public_key_der": base64url(&spki(n)),
+        "trust_anchor_ref": ANCHOR,
+        "acknowledge_widening": true,
+    })
+}
+
 /// The applied source of `answer` (201 or 200).
 #[track_caller]
 fn applied(answer: &Answer, status: StatusCode) -> Value {
@@ -373,10 +431,16 @@ fn operation_uri(id: &str, action: &str) -> String {
 }
 
 /// What a write could change: the operation rows, the audit events, the
-/// trust sources, the keyset versions and the policy and tenant rows.
+/// trust sources, the keyset versions, the policy and tenant rows and the
+/// operators' identities, credentials and bindings.
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut rows = Vec::new();
     for statement in [
+        "SELECT id || ':' || status FROM admin_identity ORDER BY id",
+        "SELECT id || ':' || admin_id || ':' || public_identity || ':' || status \
+           FROM admin_credential ORDER BY id",
+        "SELECT id || ':' || admin_id || ':' || role || ':' || coalesce(tenant_id, '-') \
+           || ':' || status || ':' || revision FROM admin_role_binding ORDER BY id",
         "SELECT id || ':' || outcome || ':' || revision FROM administrative_operation ORDER BY id",
         "SELECT id || ':' || action || ':' || outcome FROM audit_event ORDER BY id",
         "SELECT id || ':' || name || ':' || status || ':' || revision \
@@ -878,6 +942,247 @@ async fn a_held_for_share_lock_blocks_no_write() {
         StatusCode::CREATED,
     );
     holder.commit().await.unwrap();
+    assert_chain_intact(&pool).await;
+    db.drop([pool, holders]).await;
+}
+
+/// Whether `uri` is a path of the route `pattern`: as many segments, each
+/// `{...}` of `pattern` any non-empty one, the others the same.
+fn is_path_of(pattern: &str, uri: &str) -> bool {
+    let pattern: Vec<&str> = pattern.split('/').collect();
+    let uri: Vec<&str> = uri.split('/').collect();
+    pattern.len() == uri.len()
+        && pattern.iter().zip(&uri).all(|(expected, found)| {
+            if expected.starts_with('{') {
+                !found.is_empty()
+            } else {
+                expected == found
+            }
+        })
+}
+
+/// One valid request of each write route, in the order of
+/// [`ADMIN_WRITE_ROUTES`] (the test's list is checked against it, so a new
+/// route without a request fails here), with the audit chain head held
+/// `FOR UPDATE`: every write, applied or pending, appends an event last,
+/// so each waits for the head no longer than the `lock_timeout` and answers
+/// 503 `auth_unavailable` with `Retry-After: 1`, writing nothing (no
+/// operation, event, source, version, policy or operator change). That
+/// covers the writes drawing no ID (the six operator routes) or one (the
+/// keyset version disable) as much as the approve's four. Under the gate,
+/// the narrowing writes apply (200) and the widening ones are pending
+/// (202); once the holder rolls back, each of the same requests is
+/// answered 200, 201 or 202.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_timeout() {
+    let (db, pool) = seeded().await;
+    let holders = db.pool().await;
+    let router = bounded(&state(&pool), LOCK, STATEMENT);
+    for (admin, key, role) in [
+        ("adm_sec2", KEY_SEC2, "security_admin"),
+        ("adm_aud", KEY_AUD, "auditor"),
+        ("adm_x1", "spki-sha256:x1", "auditor"),
+        ("adm_x2", "spki-sha256:x2", "auditor"),
+    ] {
+        insert_operator(&pool, admin, key, role, None).await;
+    }
+    sqlx::query(
+        "INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) \
+         VALUES ('rb_aud_off', 'adm_aud', 'auditor', 'ten_a', 'disabled')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The gate off: a source and a keyset version to disable.
+    let created = post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await;
+    let source = applied(&created, StatusCode::CREATED)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = post(&router, KEY_TRUST, VERSIONS_A, &version("k1")).await;
+    let version_id = applied(&created, StatusCode::CREATED)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The gate on: the operations to approve, cancel and reject.
+    set_gate(&pool, true).await;
+    let mut tenant_operations = Vec::new();
+    for name in ["one", "two", "three"] {
+        let answer = post(&router, KEY_TRUST, SOURCES_A, &oidc(name)).await;
+        tenant_operations.push(pending(&answer));
+    }
+    let mut instance_operations = Vec::new();
+    for n in 10..13 {
+        let answer = post(&router, KEY_SEC, admin_http::OPERATORS, &key_body(n)).await;
+        instance_operations.push(pending(&answer));
+    }
+    let policy = get(&router, KEY_SEC, POLICY).await;
+    assert_status(&policy, StatusCode::OK);
+    let policy_revision = policy.body["revision"].as_i64().unwrap();
+    let instance =
+        |(id, _): &(String, Value), action: &str| format!("/admin/v1/operations/{id}/{action}");
+    let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
+    let echo = |(_, echo): &(String, Value)| echo.clone();
+
+    let cases: [(Method, &str, &str, String, Value); 17] = [
+        (
+            Method::POST,
+            admin_http::INSTANCE_APPROVE,
+            KEY_SEC2,
+            instance(&instance_operations[0], "approve"),
+            echo(&instance_operations[0]),
+        ),
+        (
+            Method::POST,
+            admin_http::INSTANCE_CANCEL,
+            KEY_SEC,
+            instance(&instance_operations[1], "cancel"),
+            json!({}),
+        ),
+        (
+            Method::POST,
+            admin_http::INSTANCE_REJECT,
+            KEY_SEC2,
+            instance(&instance_operations[2], "reject"),
+            json!({}),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANT_APPROVE,
+            KEY_SEC,
+            tenant(&tenant_operations[0], "approve"),
+            echo(&tenant_operations[0]),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANT_CANCEL,
+            KEY_TRUST,
+            tenant(&tenant_operations[1], "cancel"),
+            json!({}),
+        ),
+        (
+            Method::POST,
+            admin_http::TENANT_REJECT,
+            KEY_SEC,
+            tenant(&tenant_operations[2], "reject"),
+            json!({}),
+        ),
+        (
+            Method::PATCH,
+            admin_http::INSTANCE_SECURITY_POLICY,
+            KEY_SEC,
+            POLICY.to_owned(),
+            toggle(false, policy_revision),
+        ),
+        (
+            Method::POST,
+            admin_http::KEYSET_VERSIONS,
+            KEY_TRUST,
+            VERSIONS_A.to_owned(),
+            version("k1"),
+        ),
+        (
+            Method::PATCH,
+            admin_http::KEYSET_VERSION,
+            KEY_TRUST,
+            format!("{VERSIONS_A}/{version_id}"),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::TRUST_SOURCES,
+            KEY_TRUST,
+            SOURCES_A.to_owned(),
+            oidc("four"),
+        ),
+        (
+            Method::PATCH,
+            admin_http::TRUST_SOURCE,
+            KEY_TRUST,
+            source_uri(&source),
+            short_disable(1),
+        ),
+        (
+            Method::POST,
+            admin_http::OPERATORS,
+            KEY_SEC,
+            admin_http::OPERATORS.to_owned(),
+            key_body(1),
+        ),
+        (
+            Method::PATCH,
+            admin_http::OPERATOR,
+            KEY_SEC,
+            "/admin/v1/operators/adm_x1".to_owned(),
+            json!({"status": "disabled"}),
+        ),
+        (
+            Method::POST,
+            admin_http::OPERATOR_CREDENTIALS,
+            KEY_SEC,
+            "/admin/v1/operators/adm_aud/credentials".to_owned(),
+            key_body(2),
+        ),
+        (
+            Method::PATCH,
+            admin_http::OPERATOR_CREDENTIAL,
+            KEY_SEC,
+            "/admin/v1/operators/adm_x2/credentials/crd_adm_x2".to_owned(),
+            json!({"status": "disabled"}),
+        ),
+        (
+            Method::POST,
+            admin_http::OPERATOR_ROLES,
+            KEY_SEC,
+            admin_http::OPERATOR_ROLES.to_owned(),
+            json!({
+                "admin_id": "adm_aud", "role": "trust_admin", "tenant_id": "ten_a",
+                "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::OPERATOR_ROLE,
+            KEY_SEC,
+            "/admin/v1/operator-roles/rb_aud_off".to_owned(),
+            json!({"status": "enabled", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+    ];
+    let routes: Vec<(Method, &str)> = (cases.iter())
+        .map(|(method, route, ..)| (method.clone(), *route))
+        .collect();
+    assert_eq!(routes, ADMIN_WRITE_ROUTES.to_vec());
+    for (_, route, _, uri, _) in &cases {
+        assert!(is_path_of(route, uri), "{uri} is not a path of {route}");
+    }
+    let before = snapshot(&pool).await;
+
+    let holder = hold(&holders, &["SELECT 1 FROM audit_chain_head FOR UPDATE"]).await;
+    for (method, route, key, uri, body) in &cases {
+        let answer = send(&router, key, method.clone(), uri, body).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {route}: {:?}",
+            answer.body
+        );
+        assert_timed_out(&answer, LOCK);
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    holder.rollback().await.unwrap();
+
+    for (method, route, key, uri, body) in &cases {
+        let answer = send(&router, key, method.clone(), uri, body).await;
+        assert!(
+            [StatusCode::OK, StatusCode::CREATED, StatusCode::ACCEPTED].contains(&answer.status),
+            "{method} {route}: {} {:?}",
+            answer.status,
+            answer.body
+        );
+        assert_eq!(answer.retry_after, None);
+    }
+    assert_ne!(snapshot(&pool).await, before);
     assert_chain_intact(&pool).await;
     db.drop([pool, holders]).await;
 }
