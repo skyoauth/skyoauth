@@ -105,7 +105,8 @@ B's source (the wrong tenant): each is the one
 `SelectionError::NotSelectable`, the value a never-written grant ID gives,
 with one text and no source error, and the ledger of every table and the
 audit chain is unchanged. A grant of `release-pipeline` that lists
-`audit-pipeline`'s binding is refused at create by the `0004` foreign key
+`audit-pipeline`'s binding, and one that lists tenant B's binding, are each
+refused at create by the `0004` foreign key
 (`service_grant_binding_binding_id_fkey`), nothing written. Against the
 row: "the selector the server generated" is the grant ID the S3b write
 takes from the request's generator (T10.2; the deterministic
@@ -115,7 +116,9 @@ and the name: `select_grant` takes no subject or target, so a subject or
 target override is M2's, as are the proof verification at the selected
 source and the wire `invalid_grant` (ERR-020). The bindings are written
 with the bare binding writer (`registry::test_support`), since no audited
-binding write exists, and the tenants with the bare tenant writer (the
+binding write exists, the two tenants' `trust_admin`s with the bare admin
+writers (identity, credential, role binding; set up directly, not through
+an audited write), and the tenants with the bare tenant writer (the
 `secret_namespace` generator awaits a ruling, IR-034). Not served: the S4
 grant routes and the admin listener (S7b, into which S6 is folded); the
 served form of this journey needs both, and selection on the wire needs

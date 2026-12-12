@@ -81,5 +81,7 @@
 {"step":80,"type":"caption","text":"The pairing selection relies on: a grant may list only its own actor's bindings"}
 {"step":81,"type":"command","text":"admin::create_service_grant(tenant A, \"a-borrowed\", direct, actor: release-pipeline, listing audit-repo)"}
 {"step":82,"type":"output","text":"refused: invariant foreign_key service_grant_binding_binding_id_fkey\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
-{"step":83,"type":"note","text":"Not shown: proof verification at the source, a subject or target override and the wire invalid_grant (M2)\nNot served yet: the grant routes (S4) and the admin listener (S7b)"}
-{"step":84,"type":"caption","text":"Each generated grant ID selects its own actor; another mode, a name or the wrong tenant selects nothing"}
+{"step":83,"type":"command","text":"admin::create_service_grant(tenant A, \"a-crossed\", direct, actor: release-pipeline, listing tenant B's release-deploy)"}
+{"step":84,"type":"output","text":"refused: invariant foreign_key service_grant_binding_binding_id_fkey\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
+{"step":85,"type":"note","text":"Not shown: proof verification at the source, a subject or target override and the wire invalid_grant (M2)\nNot served yet: the grant routes (S4) and the admin listener (S7b)"}
+{"step":86,"type":"caption","text":"Each generated grant ID selects its own actor; another mode, a name or the wrong tenant selects nothing"}

@@ -49,8 +49,9 @@
 //!    nothing, with the value a never-written grant ID gives; tenant B's
 //!    grant under tenant B selects its own actor (the control);
 //! 9. the actor pairing selection relies on: a grant of `release-pipeline`
-//!    that lists `audit-pipeline`'s binding is refused at create by the
-//!    `0004` foreign key, nothing written.
+//!    that lists `audit-pipeline`'s binding, and one that lists tenant B's
+//!    binding, are each refused at create by the `0004` foreign key,
+//!    nothing written.
 //!
 //! After each class of denial, [`unchanged_line`] reads every table and
 //! the audit chain back against the ledger taken before it
@@ -445,6 +446,8 @@ async fn create_grant(
             &row.actor_principal_id,
             &row.target_service_id,
             row.mode,
+            &row.scopes,
+            &row.default_scopes,
             &row.allowed_binding_ids,
             &row.resource_server_ids,
         ) == (
@@ -452,6 +455,8 @@ async fn create_grant(
             &new.actor_principal_id,
             &new.target_service_id,
             new.mode,
+            &new.scopes,
+            &new.default_scopes,
             &new.allowed_binding_ids,
             &new.resource_server_ids,
         ),
@@ -1169,43 +1174,54 @@ async fn journey(pool: &PgPool) -> Transcript {
 
     // 9. The actor pairing selection relies on.
     t.caption("The pairing selection relies on: a grant may list only its own actor's bindings");
-    let before = ledger(pool).await;
-    t.command(
-        "admin::create_service_grant(tenant A, \"a-borrowed\", direct, actor: release-pipeline, listing audit-repo)",
-    );
-    let mut transaction = pool.begin().await.unwrap();
-    let outcome = admin::create_service_grant(
-        &mut transaction,
-        &request(a.key, &ids, at(30)),
-        &a.id,
-        &grant_input(
-            "a-borrowed",
-            GrantMode::Direct,
-            &release,
-            None,
-            &[audit_binding.id.as_str()],
-            &audience,
+    // (name, what it lists, the binding listed)
+    let borrowed: [(&str, &str, &str); 2] = [
+        ("a-borrowed", "audit-repo", audit_binding.id.as_str()),
+        (
+            "a-crossed",
+            "tenant B's release-deploy",
+            b_binding.id.as_str(),
         ),
-        true,
-    )
-    .await;
-    transaction.commit().await.unwrap();
-    let shown = match &outcome {
-        Err(AdminWriteError::Registry(RegistryError::Invariant {
-            kind: InvariantKind::ForeignKey,
-            constraint: Some(constraint),
-        })) => format!("refused: invariant foreign_key {constraint}"),
-        Ok(_) => "applied".into(),
-        Err(_) => "refused: another write error".into(),
-    };
-    assert!(
-        shown == "refused: invariant foreign_key service_grant_binding_binding_id_fkey",
-        "the borrowed binding: {shown}"
-    );
-    t.output(&[
-        shown,
-        unchanged_line(pool, "the borrowed binding", &before).await,
-    ]);
+    ];
+    for (i, (name, listing, binding_id)) in borrowed.into_iter().enumerate() {
+        let before = ledger(pool).await;
+        t.command(format!(
+            "admin::create_service_grant(tenant A, \"{name}\", direct, actor: release-pipeline, listing {listing})"
+        ));
+        let mut transaction = pool.begin().await.unwrap();
+        let outcome = admin::create_service_grant(
+            &mut transaction,
+            &request(a.key, &ids, at(30 + i as u64)),
+            &a.id,
+            &grant_input(
+                name,
+                GrantMode::Direct,
+                &release,
+                None,
+                &[binding_id],
+                &audience,
+            ),
+            true,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        let shown = match &outcome {
+            Err(AdminWriteError::Registry(RegistryError::Invariant {
+                kind: InvariantKind::ForeignKey,
+                constraint: Some(constraint),
+            })) => format!("refused: invariant foreign_key {constraint}"),
+            Ok(_) => "applied".into(),
+            Err(_) => "refused: another write error".into(),
+        };
+        assert!(
+            shown == "refused: invariant foreign_key service_grant_binding_binding_id_fkey",
+            "the grant {name}: {shown}"
+        );
+        t.output(&[
+            shown,
+            unchanged_line(pool, &format!("the grant {name}"), &before).await,
+        ]);
+    }
 
     t.note(
         "Not shown: proof verification at the source, a subject or target override and the wire \
