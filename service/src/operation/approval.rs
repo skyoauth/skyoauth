@@ -1158,9 +1158,92 @@ async fn revoke_steps(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::*;
+    use crate::jwk::{DEFAULT_ALLOWED_ALGORITHMS, validate_keyset};
+    use crate::operation::keyset_plan::CreateRequest;
+    use crate::persistence::registry::Status;
+    use crate::trust::keyset::{VALIDATION_WORKERS, stage_a_pool};
+
+    /// A bound on every wait of the Stage A test, so a hang fails instead
+    /// (as `trust::keyset`'s tests' bound of the same name).
+    const HANG: Duration = Duration::from_secs(10);
+
+    /// The RFC 7517 appendix A.1 P-256 key.
+    fn p256() -> Value {
+        json!({"keys": [{
+            "kty": "EC", "kid": "k", "crv": "P-256",
+            "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+            "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+        }]})
+    }
+
+    /// A keyset create's plan of [`p256`], as its request stored it.
+    fn keyset_create_plan() -> CreatePlan {
+        let keys = validate_keyset(&p256(), DEFAULT_ALLOWED_ALGORITHMS).unwrap();
+        CreatePlan::new(&CreateRequest {
+            requester_credential_id: "crd_1",
+            version_id: "ver_1",
+            keyset_id: "ks_1",
+            keys: &keys,
+            allowed: DEFAULT_ALLOWED_ALGORITHMS,
+            effective_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000),
+            expires_at: None,
+            status: Status::Enabled,
+            provenance: &JsonObject::new(),
+        })
+        .unwrap()
+    }
+
+    /// The approve's parse of a keyset create's projection
+    /// ([`prepare_keys`], the step of [`prepare_approval`] after its reads)
+    /// shares Stage A's pool with the uploads (the S7 design note, sections
+    /// 2(a) and 4(a)): with Stage A's permits all held, neither it nor an
+    /// upload's [`validate_upload`] finishes; once one permit is released,
+    /// both finish (on that one permit: the other is still held). Under
+    /// `cargo test`, other lib tests may run uploads on Stage A meanwhile,
+    /// so the permit counts are not checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_approvals_keyset_parse_waits_for_stage_a() {
+        let (_statics, pool) = stage_a_pool().await;
+        let workers = u32::try_from(VALIDATION_WORKERS).unwrap();
+        let mut held = tokio::time::timeout(HANG, pool.acquire_many(workers))
+            .await
+            .expect("Stage A has fewer permits than its workers")
+            .unwrap();
+        let plan = keyset_create_plan();
+        let fingerprint = plan.fingerprint.clone();
+        let approval =
+            tokio::spawn(async move { prepare_keys(&plan, DEFAULT_ALLOWED_ALGORITHMS).await });
+        let upload = tokio::spawn(validate_upload(p256(), DEFAULT_ALLOWED_ALGORITHMS));
+        // A margin far past one parse of one key, in a debug build.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !approval.is_finished(),
+            "the approval's parse ran without a Stage A permit"
+        );
+        assert!(
+            !upload.is_finished(),
+            "the upload ran without a Stage A permit"
+        );
+        drop(held.split(1).unwrap());
+        let keys = tokio::time::timeout(HANG, approval)
+            .await
+            .expect("the approval's parse hangs with a Stage A permit free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(keys.fingerprint().as_str(), fingerprint);
+        let uploaded = tokio::time::timeout(HANG, upload)
+            .await
+            .expect("the upload hangs with a Stage A permit free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(uploaded.fingerprint().as_str(), fingerprint);
+        drop(held);
+    }
 
     /// A pending toggle row whose digest is the one recomputed from it.
     fn locked_row() -> AdministrativeOperation {
