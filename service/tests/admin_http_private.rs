@@ -207,6 +207,42 @@ fn is_binding(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The route-adding calls in squeezed code, by method name: a call is
+/// counted with or without explicit generic arguments (`.merge(` and
+/// `.merge::<_>(`), and `.route_layer(` is not a route-adding call.
+fn route_adding_calls(code: &str) -> Vec<&'static str> {
+    let mut calls = Vec::new();
+    for (call, generic) in [
+        (".route(", ".route::<"),
+        (".route_service(", ".route_service::<"),
+        (".nest(", ".nest::<"),
+        (".nest_service(", ".nest_service::<"),
+        (".merge(", ".merge::<"),
+    ] {
+        for _ in code.matches(call).chain(code.matches(generic)) {
+            calls.push(call);
+        }
+    }
+    calls
+}
+
+#[test]
+fn the_route_scan_counts_generic_argument_calls_and_not_route_layer() {
+    for code in [
+        "r.route(\"/a\",m)",
+        "r.merge(o)",
+        "r.merge::<_>(o)",
+        "r.nest::<S>(\"/a\",o)",
+        "r.route_service::<S>(\"/a\",o)",
+        "r.nest_service(\"/a\",o)",
+    ] {
+        assert_eq!(route_adding_calls(code).len(), 1, "{code}");
+    }
+    for code in ["r.route_layer(l)", "r.route_layer::<_>(l)", "r.layer(l)"] {
+        assert!(route_adding_calls(code).is_empty(), "{code}");
+    }
+}
+
 /// The admin router is built from its route registration alone: the one
 /// route-adding call (`.route(`, `.route_service(`, `.nest(`,
 /// `.nest_service(` or `.merge(`) of the library's `admin_http` code is
@@ -227,16 +263,8 @@ fn the_admin_router_is_built_from_its_registration_only() {
             continue;
         };
         let code = squeezed(&code);
-        for call in [
-            ".route(",
-            ".route_service(",
-            ".nest(",
-            ".nest_service(",
-            ".merge(",
-        ] {
-            for _ in code.matches(call) {
-                calls.push((file.to_owned(), call));
-            }
+        for call in route_adding_calls(&code) {
+            calls.push((file.to_owned(), call));
         }
     }
     assert_eq!(calls, [("mod.rs".to_owned(), ".route(")]);

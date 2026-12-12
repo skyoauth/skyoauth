@@ -1326,18 +1326,12 @@ mod tests {
         let fixture = Fixture::load();
         let directory = scratch_directory("size");
         let ca = fixture.certificate("server_ca");
-        // The CA padded with blank lines to `size` bytes.
-        let padded = |size: u64| {
-            let mut pem = ca.clone().into_bytes();
-            pem.resize(usize::try_from(size).unwrap(), b'\n');
-            pem
-        };
         let at_limit = directory.join("at-limit.pem");
-        std::fs::write(&at_limit, padded(MAX_FILE_SIZE)).unwrap();
+        std::fs::write(&at_limit, padded(&ca, ONE_MIB)).unwrap();
         let config = from_file_system(&at_limit).unwrap().unwrap();
         assert_eq!(config.ca_sha256.len(), 1);
         let over = directory.join("over.pem");
-        std::fs::write(&over, padded(MAX_FILE_SIZE + 1)).unwrap();
+        std::fs::write(&over, padded(&ca, ONE_MIB + 1)).unwrap();
         let error = from_file_system(&over).unwrap_err();
         assert_eq!(error, SinkConfigError::TooLarge(CA_FILE_VAR));
         let message = error.to_string();
@@ -1346,8 +1340,14 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// The documented bound of a file the sink reads, 1 MiB, written out
+    /// here and not taken from [`MAX_FILE_SIZE`], so that a change of that
+    /// constant fails the boundary tests (the contract is
+    /// `docs/proposals/audit-sink-forwarder.md`).
+    const ONE_MIB: u64 = 1_048_576;
+
     /// `pem` padded with blank lines to `size` bytes: the same PEM, so a
-    /// file of [`MAX_FILE_SIZE`] bytes passes the size check and is read.
+    /// file of [`ONE_MIB`] bytes passes the size check and is read.
     fn padded(pem: &str, size: u64) -> Vec<u8> {
         let mut bytes = pem.as_bytes().to_vec();
         bytes.resize(usize::try_from(size).unwrap(), b'\n');
@@ -1371,9 +1371,9 @@ mod tests {
             };
             with_files(Some(ca.as_bytes()), Some(&cert), Some(&key))
         };
-        let config = with_size(MAX_FILE_SIZE).unwrap().unwrap();
+        let config = with_size(ONE_MIB).unwrap().unwrap();
         assert_eq!(config.client_cert_sha256.as_ref().unwrap().len(), 1);
-        let error = with_size(MAX_FILE_SIZE + 1).unwrap_err();
+        let error = with_size(ONE_MIB + 1).unwrap_err();
         assert_eq!(error, SinkConfigError::TooLarge(var));
         assert_eq!(error.variable(), var);
         let message = error.to_string();
