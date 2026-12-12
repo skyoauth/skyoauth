@@ -45,25 +45,36 @@ const IMAGE = /^postgres:(\d+)\.(\d+)@sha256:[0-9a-f]{64}$/;
 
 // One pass over the jobs of a workflow, for both what is found and what
 // cannot be read, so that the two never disagree about which lines belong
-// to a service. Returns
+// to a service. The levels are read by indentation, relative to each other
+// (the first line under a key sets the indent of its children), so the
+// parse does not depend on how far a file indents. Returns
 //   images  job id -> the raw `image:` values (everything after `image:`, a
 //           trailing comment included, so that it fails the form check
-//           instead of hiding) of its postgres services: every `image:`
-//           line under a service named `postgres`, and every other `image:`
-//           line that mentions postgres; a service named `postgres` without
-//           an `image:` line gives the value '';
+//           instead of hiding) of its postgres services: the `image:` child
+//           of a service named `postgres`, and every other `image:` line
+//           that mentions postgres; a service named `postgres` without an
+//           `image:` child gives the value '';
 //   layout  the layouts the parse cannot read, each with its line number: a
 //           job, `services:` or a service with an inline value (a flow
-//           mapping, an alias), or an `image` inside a flow mapping under
-//           `services:`; a postgres service cannot be written in a form the
-//           scan does not see.
+//           mapping, an alias), or a child of a service that is not a
+//           `key:` line (a flow mapping on a line of its own, a list, an
+//           alias); a postgres service cannot be written in a form the
+//           scan does not see. Lines below a child (a service's `env:`
+//           values, a step's script) are values and are never looked at.
 // A trailing comment after a block key (`services: # note`) is allowed.
 export function scan(text) {
   const images = new Map();
   const layout = [];
   const add = (job, value) => images.set(job, [...(images.get(job) ?? []), value]);
   const inline = (rest) => rest.replace(/(^|\s)#.*$/, '').trim() !== '';
+  const KEY = /^(\s*)(["']?)([A-Za-z0-9_.-]+)\2:(.*)$/;
   let inJobs = false;
+  // Indent of the keys at each level, once known: jobs, a job's fields,
+  // the services, a service's children.
+  let jobIndent = null;
+  let fieldIndent = null;
+  let serviceIndent = null;
+  let childIndent = null;
   let job = null;
   let inServices = false;
   let service = null;
@@ -71,45 +82,62 @@ export function scan(text) {
   const closeService = () => {
     if (job !== null && service === 'postgres' && !serviceHasImage) add(job, '');
     service = null;
+    childIndent = null;
   };
   text.split('\n').forEach((line, index) => {
     const at = `line ${index + 1}`;
-    if (/^jobs:\s*(#.*)?$/.test(line)) { inJobs = true; return; }
+    if (/^jobs:\s*(#.*)?$/.test(line)) { inJobs = true; jobIndent = null; return; }
     if (!inJobs) return;
     if (/^\S/.test(line) && !line.startsWith('#')) { closeService(); inJobs = false; return; }
     if (/^\s*(#.*)?$/.test(line)) return;
-    const key = line.match(/^ {2}([A-Za-z0-9_-]+):(.*)$/);
-    if (key) {
+    const indent = line.length - line.trimStart().length;
+    if (jobIndent === null) jobIndent = indent;
+    if (indent < jobIndent) { closeService(); inJobs = false; return; }
+    const m = line.match(KEY);
+    if (indent === jobIndent) {
       closeService();
-      job = key[1];
       inServices = false;
-      if (inline(key[2])) layout.push(`${at}: a job written inline ('${line.trim()}'); write each job as a block`);
+      fieldIndent = null;
+      serviceIndent = null;
+      if (!m) { layout.push(`${at}: not a job key ('${line.trim()}'); write each job as a block`); return; }
+      job = m[3];
+      if (inline(m[4])) layout.push(`${at}: a job written inline ('${line.trim()}'); write each job as a block`);
       return;
     }
-    const field = line.match(/^ {4}([A-Za-z0-9_-]+):(.*)$/);
-    if (field) {
+    if (fieldIndent === null) fieldIndent = indent;
+    if (indent === fieldIndent) {
       closeService();
-      inServices = field[1] === 'services';
-      if (inServices && inline(field[2])) layout.push(`${at}: 'services:' with an inline value ('${line.trim()}'); write each service as a block`);
+      serviceIndent = null;
+      inServices = m !== null && m[3] === 'services';
+      if (inServices && inline(m[4])) layout.push(`${at}: 'services:' with an inline value ('${line.trim()}'); write each service as a block`);
       return;
     }
     if (inServices) {
-      const svc = line.match(/^ {6}([A-Za-z0-9_-]+):(.*)$/);
-      if (svc) {
+      if (serviceIndent === null) serviceIndent = indent;
+      if (indent === serviceIndent) {
         closeService();
-        service = svc[1];
+        if (!m) { layout.push(`${at}: not a service key ('${line.trim()}'); write each service as a block`); return; }
+        service = m[3];
         serviceHasImage = false;
-        if (inline(svc[2])) layout.push(`${at}: a service written inline ('${line.trim()}'); write each service as a block`);
+        if (inline(m[4])) layout.push(`${at}: a service written inline ('${line.trim()}'); write each service as a block`);
         return;
       }
-      if (/[{,]\s*['"]?image['"]?\s*:/.test(line)) layout.push(`${at}: an image inside a flow mapping ('${line.trim()}'); write 'image:' on a line of its own`);
+      if (service !== null) {
+        if (childIndent === null) childIndent = indent;
+        if (indent === childIndent) {
+          if (!m) { layout.push(`${at}: not a 'key:' line in a service ('${line.trim()}'); write the service as a block mapping`); return; }
+          if (m[3] === 'image') {
+            serviceHasImage = true;
+            const value = m[4].trim();
+            if (service === 'postgres' || value.includes('postgres')) add(job, value);
+            return;
+          }
+        }
+        return;
+      }
     }
     const image = line.match(/^\s+image:\s*(.*?)\s*$/);
-    if (image && job !== null) {
-      const underPostgresService = inServices && service === 'postgres' && /^ {8}image:/.test(line);
-      if (underPostgresService) serviceHasImage = true;
-      if (underPostgresService || image[1].includes('postgres')) add(job, image[1]);
-    }
+    if (image && job !== null && image[1].includes('postgres')) add(job, image[1]);
   });
   closeService();
   return { images, layout };

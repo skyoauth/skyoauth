@@ -41,7 +41,7 @@ const withImage = (job, image) => {
   let current = null;
   let done = false;
   const out = lines.map((line) => {
-    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
+    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(#.*)?$/);
     if (key) current = key[1];
     if (!done && current === job && line.includes(`image: ${old}`)) { done = true; return line.replace(old, image); }
     return line;
@@ -55,11 +55,12 @@ const renameService = (text, job, from, to) => {
   let current = null;
   let inServices = false;
   return text.split('\n').map((line) => {
-    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
+    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(#.*)?$/);
     if (key) { current = key[1]; inServices = false; }
     const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
     if (field) inServices = field[1] === 'services';
-    if (current === job && inServices && line === `      ${from}:`) return `      ${to}:`;
+    const service = line.match(/^ {6}([A-Za-z0-9_-]+):(\s*#.*)?$/);
+    if (current === job && inServices && service && service[1] === from) return line.replace(`${from}:`, `${to}:`);
     return line;
   }).join('\n');
 };
@@ -202,7 +203,7 @@ describe('a postgres service is found whatever its image value looks like', () =
     for (const job of JOBS) assert.match(check(text, job).join('\n'), /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/, job);
   });
   test('a commented services header of a listed job still reads its image', () => {
-    const text = CI.replace(/(  scenarios-pg15:[\s\S]*?    services:)\n/, '$1 # the database\n');
+    const text = CI.replace(/(  scenarios-pg15:[\s\S]*?    services:)[ \t]*(#[^\n]*)?\n/, '$1 # the database\n');
     assert.notEqual(text, CI);
     for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
   });
@@ -239,5 +240,58 @@ describe('a postgres service is found whatever its image value looks like', () =
     const noImage = withImage('scenarios-pg', '@@drop@@').split('\n').filter((l) => !l.includes('@@drop@@')).join('\n');
     assert.notEqual(noImage, CI);
     for (const job of JOBS) assert.match(check(noImage, job).join('\n'), /job 'scenarios-pg': image '' is not exactly/, job);
+  });
+});
+
+// Layout cases on a small fixed workflow, not on the real one, so that a
+// comment or a reindent of ci.yml cannot break them; the real file has its
+// own smoke tests above.
+describe('layouts, on a fixed workflow', () => {
+  const D17 = 'sha256:' + 'a'.repeat(64);
+  const D15 = 'sha256:' + 'b'.repeat(64);
+  const IMAGES = { 'rust-coverage': `postgres:17.12@${D17}`, 'service-nextest': `postgres:17.12@${D17}`, 'scenarios-pg': `postgres:17.12@${D17}`, 'scenarios-pg15': `postgres:15.20@${D15}` };
+  const FIXED_SERVER = { 17: { num: '170012', version: '17.12 (Debian)' }, 15: { num: '150020', version: '15.20 (Debian)' } };
+  // `unit` spaces per level; `job` lines as written; `extra` jobs appended.
+  const workflow = ({ unit = 2, jobHeader = (name) => `${name}:`, serviceEnv = ['POSTGRES_USER: x'], extra = '' } = {}) => {
+    const sp = (n) => ' '.repeat(n * unit);
+    const jobs = Object.entries(IMAGES).map(([name, image]) => [
+      `${sp(1)}${jobHeader(name)}`,
+      `${sp(2)}runs-on: ubuntu-24.04`,
+      `${sp(2)}services:`,
+      `${sp(3)}postgres:`,
+      `${sp(4)}image: ${image}`,
+      `${sp(4)}env:`,
+      ...serviceEnv.map((e) => `${sp(5)}${e}`),
+      `${sp(2)}steps:`,
+      `${sp(3)}- run: |`,
+      `${sp(5)}echo '{"image":"example"}'`,
+    ].join('\n')).join('\n');
+    return `name: CI\non: push\njobs:\n${jobs}\n${extra}`;
+  };
+  const check = (text, job) => pinProblems({ text, job, serverVersionNum: FIXED_SERVER[EXPECTED_MAJORS[job]].num, serverVersion: FIXED_SERVER[EXPECTED_MAJORS[job]].version });
+  const unlisted = (unit, image) => {
+    const sp = (n) => ' '.repeat(n * unit);
+    return `${sp(1)}extra:\n${sp(2)}services:\n${sp(3)}postgres:\n${sp(4)}image: ${image}\n`;
+  };
+
+  for (const unit of [2, 3, 4]) {
+    test(`the fixed workflow passes with ${unit} spaces per level`, () => {
+      const text = workflow({ unit });
+      for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
+    });
+    test(`an unlisted postgres job is refused with ${unit} spaces per level`, () => {
+      const text = workflow({ unit, extra: unlisted(unit, 'registry.example/db:17') });
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/, job);
+    });
+  }
+  test('a comment after a job id, and a JSON value in a service env or a step, are fine', () => {
+    const text = workflow({ jobHeader: (n) => `${n}: # the ${n} job`, serviceEnv: ['POSTGRES_USER: x', `CONFIG: '{"image":"example"}'`] });
+    for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
+  });
+  test('a flow mapping on a line of its own under a service, a list, an alias are unreadable', () => {
+    for (const child of ['{image: postgres:17}', '- image: postgres:17', '*defaults']) {
+      const text = workflow({ extra: `  extra:\n    services:\n      postgres:\n        ${child}\n` });
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), /cannot read: line \d+: /, `${job} ${child}`);
+    }
   });
 });
