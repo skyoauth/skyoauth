@@ -144,6 +144,13 @@ jobs:
         if: success() || failure()
         run: node --test scripts/ci/root-transport-run.test.mjs
 
+      # The PostgreSQL pin check that the four postgres jobs' `Check
+      # PostgreSQL is reachable` steps call, against the real pins and its
+      # mutants (layout section 4).
+      - name: Self-test the PostgreSQL pin check
+        if: success() || failure()
+        run: node --test scripts/ci/check-postgres-pins.test.mjs
+
       # TLS test fixtures (docs/testing/conformance-layout.md 1.3): the
       # committed _tls set against its documented properties with openssl
       # (preinstalled on the runner), the checker's mutants and a fresh
@@ -382,63 +389,23 @@ jobs:
           tool: cargo-llvm-cov@0.9.1
 
       # Proves the service container is reachable from the runner with the
-      # URL the tests use and is the pinned major version; that every
-      # `postgres` service in this file is pinned as tag@digest, that those
-      # of the job's major version (`expected_major`) are one and the same
-      # pin, and that the server version matches that tag (catches a tag
-      # bumped without its digest, or the reverse, or a pin bumped in one
-      # job only); and that
+      # URL the tests use; that the pins of every `postgres` service in
+      # this file, the server's version and this job's own image agree
+      # (scripts/ci/check-postgres-pins.mjs: the jobs of a major share one
+      # tag@digest pin, and the live server has the major and the
+      # server_version of this job's own image, so a tag or digest bumped
+      # in one job only, or a tag swapped between majors, fails); and that
       # the role can create, connect to and drop a database, as tests that
-      # create a database each need. The step is identical in
-      # `rust-coverage`, `service-nextest` and `scenarios-pg`, which share
-      # the PostgreSQL 17 pin.
+      # create a database each need. The step is the same in all four
+      # postgres jobs (`rust-coverage` and `service-nextest` byte for byte,
+      # publish-badges.test.mjs).
       - name: Check PostgreSQL is reachable
         run: |
           pg_isready -d "$SKYOAUTH_IT_DATABASE_URL" -t 30
           version="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version_num')"
           echo "server_version_num: $version"
-          expected_major=17
-          if [ "${version%????}" != "$expected_major" ]; then
-            echo "::error::Expected PostgreSQL $expected_major, got server_version_num '$version'"
-            exit 1
-          fi
-          workflow=.github/workflows/ci.yml
-          services="$(grep -c '^ *postgres: *$' "$workflow" || true)"
-          images="$(grep '^ *image: .*postgres' "$workflow" | sed 's/^ *image: *//; s/ *$//')"
-          count="$(printf '%s' "$images" | grep -c '' || true)"
-          pinned="$(printf '%s' "$images" | grep -cx 'postgres:[0-9][0-9.]*@sha256:[0-9a-f]\{64\}' || true)"
-          echo "postgres services in $workflow: $services"
-          printf '%s\n' "$images" | sed 's/^/  image: /'
-          if [ "$services" -eq 0 ] || [ "$count" != "$services" ] || [ "$pinned" != "$services" ]; then
-            echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
-            exit 1
-          fi
-          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
-          for major in $majors; do
-            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
-              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
-              exit 1
-            fi
-            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
-            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
-              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
-              exit 1
-            fi
-          done
-          pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
-          if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
-            exit 1
-          fi
-          tag="${pin#postgres:}"
-          tag="${tag%%@*}"
           server="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version')"
-          server="${server%% *}"
-          echo "image tag: $tag, server_version: $server"
-          if [ "$tag" != "$server" ]; then
-            echo "::error::Image tag '$tag' does not match server_version '$server'; update tag and digest together"
-            exit 1
-          fi
+          node scripts/ci/check-postgres-pins.mjs --job "$GITHUB_JOB" --server-version-num "$version" --server-version "$server"
           db="skyoauth_smoke_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
           trap 'psql "$SKYOAUTH_IT_DATABASE_URL" -qc "DROP DATABASE IF EXISTS $db" || echo "::warning::Could not drop $db"' EXIT
           psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $db"
@@ -558,63 +525,23 @@ jobs:
           tool: cargo-nextest@0.9.151
 
       # Proves the service container is reachable from the runner with the
-      # URL the tests use and is the pinned major version; that every
-      # `postgres` service in this file is pinned as tag@digest, that those
-      # of the job's major version (`expected_major`) are one and the same
-      # pin, and that the server version matches that tag (catches a tag
-      # bumped without its digest, or the reverse, or a pin bumped in one
-      # job only); and that
+      # URL the tests use; that the pins of every `postgres` service in
+      # this file, the server's version and this job's own image agree
+      # (scripts/ci/check-postgres-pins.mjs: the jobs of a major share one
+      # tag@digest pin, and the live server has the major and the
+      # server_version of this job's own image, so a tag or digest bumped
+      # in one job only, or a tag swapped between majors, fails); and that
       # the role can create, connect to and drop a database, as tests that
-      # create a database each need. The step is identical in
-      # `rust-coverage`, `service-nextest` and `scenarios-pg`, which share
-      # the PostgreSQL 17 pin.
+      # create a database each need. The step is the same in all four
+      # postgres jobs (`rust-coverage` and `service-nextest` byte for byte,
+      # publish-badges.test.mjs).
       - name: Check PostgreSQL is reachable
         run: |
           pg_isready -d "$SKYOAUTH_IT_DATABASE_URL" -t 30
           version="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version_num')"
           echo "server_version_num: $version"
-          expected_major=17
-          if [ "${version%????}" != "$expected_major" ]; then
-            echo "::error::Expected PostgreSQL $expected_major, got server_version_num '$version'"
-            exit 1
-          fi
-          workflow=.github/workflows/ci.yml
-          services="$(grep -c '^ *postgres: *$' "$workflow" || true)"
-          images="$(grep '^ *image: .*postgres' "$workflow" | sed 's/^ *image: *//; s/ *$//')"
-          count="$(printf '%s' "$images" | grep -c '' || true)"
-          pinned="$(printf '%s' "$images" | grep -cx 'postgres:[0-9][0-9.]*@sha256:[0-9a-f]\{64\}' || true)"
-          echo "postgres services in $workflow: $services"
-          printf '%s\n' "$images" | sed 's/^/  image: /'
-          if [ "$services" -eq 0 ] || [ "$count" != "$services" ] || [ "$pinned" != "$services" ]; then
-            echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
-            exit 1
-          fi
-          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
-          for major in $majors; do
-            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
-              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
-              exit 1
-            fi
-            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
-            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
-              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
-              exit 1
-            fi
-          done
-          pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
-          if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
-            exit 1
-          fi
-          tag="${pin#postgres:}"
-          tag="${tag%%@*}"
           server="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version')"
-          server="${server%% *}"
-          echo "image tag: $tag, server_version: $server"
-          if [ "$tag" != "$server" ]; then
-            echo "::error::Image tag '$tag' does not match server_version '$server'; update tag and digest together"
-            exit 1
-          fi
+          node scripts/ci/check-postgres-pins.mjs --job "$GITHUB_JOB" --server-version-num "$version" --server-version "$server"
           db="skyoauth_smoke_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
           trap 'psql "$SKYOAUTH_IT_DATABASE_URL" -qc "DROP DATABASE IF EXISTS $db" || echo "::warning::Could not drop $db"' EXIT
           psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $db"
@@ -965,63 +892,23 @@ jobs:
           tool: cargo-nextest@0.9.151
 
       # Proves the service container is reachable from the runner with the
-      # URL the tests use and is the pinned major version; that every
-      # `postgres` service in this file is pinned as tag@digest, that those
-      # of the job's major version (`expected_major`) are one and the same
-      # pin, and that the server version matches that tag (catches a tag
-      # bumped without its digest, or the reverse, or a pin bumped in one
-      # job only); and that
+      # URL the tests use; that the pins of every `postgres` service in
+      # this file, the server's version and this job's own image agree
+      # (scripts/ci/check-postgres-pins.mjs: the jobs of a major share one
+      # tag@digest pin, and the live server has the major and the
+      # server_version of this job's own image, so a tag or digest bumped
+      # in one job only, or a tag swapped between majors, fails); and that
       # the role can create, connect to and drop a database, as tests that
-      # create a database each need. The step is identical in
-      # `rust-coverage`, `service-nextest` and `scenarios-pg`, which share
-      # the PostgreSQL 17 pin.
+      # create a database each need. The step is the same in all four
+      # postgres jobs (`rust-coverage` and `service-nextest` byte for byte,
+      # publish-badges.test.mjs).
       - name: Check PostgreSQL is reachable
         run: |
           pg_isready -d "$SKYOAUTH_IT_DATABASE_URL" -t 30
           version="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version_num')"
           echo "server_version_num: $version"
-          expected_major=17
-          if [ "${version%????}" != "$expected_major" ]; then
-            echo "::error::Expected PostgreSQL $expected_major, got server_version_num '$version'"
-            exit 1
-          fi
-          workflow=.github/workflows/ci.yml
-          services="$(grep -c '^ *postgres: *$' "$workflow" || true)"
-          images="$(grep '^ *image: .*postgres' "$workflow" | sed 's/^ *image: *//; s/ *$//')"
-          count="$(printf '%s' "$images" | grep -c '' || true)"
-          pinned="$(printf '%s' "$images" | grep -cx 'postgres:[0-9][0-9.]*@sha256:[0-9a-f]\{64\}' || true)"
-          echo "postgres services in $workflow: $services"
-          printf '%s\n' "$images" | sed 's/^/  image: /'
-          if [ "$services" -eq 0 ] || [ "$count" != "$services" ] || [ "$pinned" != "$services" ]; then
-            echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
-            exit 1
-          fi
-          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
-          for major in $majors; do
-            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
-              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
-              exit 1
-            fi
-            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
-            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
-              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
-              exit 1
-            fi
-          done
-          pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
-          if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
-            exit 1
-          fi
-          tag="${pin#postgres:}"
-          tag="${tag%%@*}"
           server="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version')"
-          server="${server%% *}"
-          echo "image tag: $tag, server_version: $server"
-          if [ "$tag" != "$server" ]; then
-            echo "::error::Image tag '$tag' does not match server_version '$server'; update tag and digest together"
-            exit 1
-          fi
+          node scripts/ci/check-postgres-pins.mjs --job "$GITHUB_JOB" --server-version-num "$version" --server-version "$server"
           db="skyoauth_smoke_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
           trap 'psql "$SKYOAUTH_IT_DATABASE_URL" -qc "DROP DATABASE IF EXISTS $db" || echo "::warning::Could not drop $db"' EXIT
           psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $db"
@@ -1189,63 +1076,23 @@ jobs:
           tool: cargo-nextest@0.9.151
 
       # Proves the service container is reachable from the runner with the
-      # URL the tests use and is the pinned major version; that every
-      # `postgres` service in this file is pinned as tag@digest, that those
-      # of the job's major version (`expected_major`) are one and the same
-      # pin, and that the server version matches that tag (catches a tag
-      # bumped without its digest, or the reverse, or a pin bumped in one
-      # job only); and that
+      # URL the tests use; that the pins of every `postgres` service in
+      # this file, the server's version and this job's own image agree
+      # (scripts/ci/check-postgres-pins.mjs: the jobs of a major share one
+      # tag@digest pin, and the live server has the major and the
+      # server_version of this job's own image, so a tag or digest bumped
+      # in one job only, or a tag swapped between majors, fails); and that
       # the role can create, connect to and drop a database, as tests that
-      # create a database each need. The step is identical in
-      # `rust-coverage`, `service-nextest`, `scenarios-pg` and
-      # `scenarios-pg15`, which differ in `expected_major`.
+      # create a database each need. The step is the same in all four
+      # postgres jobs (`rust-coverage` and `service-nextest` byte for byte,
+      # publish-badges.test.mjs).
       - name: Check PostgreSQL is reachable
         run: |
           pg_isready -d "$SKYOAUTH_IT_DATABASE_URL" -t 30
           version="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version_num')"
           echo "server_version_num: $version"
-          expected_major=15
-          if [ "${version%????}" != "$expected_major" ]; then
-            echo "::error::Expected PostgreSQL $expected_major, got server_version_num '$version'"
-            exit 1
-          fi
-          workflow=.github/workflows/ci.yml
-          services="$(grep -c '^ *postgres: *$' "$workflow" || true)"
-          images="$(grep '^ *image: .*postgres' "$workflow" | sed 's/^ *image: *//; s/ *$//')"
-          count="$(printf '%s' "$images" | grep -c '' || true)"
-          pinned="$(printf '%s' "$images" | grep -cx 'postgres:[0-9][0-9.]*@sha256:[0-9a-f]\{64\}' || true)"
-          echo "postgres services in $workflow: $services"
-          printf '%s\n' "$images" | sed 's/^/  image: /'
-          if [ "$services" -eq 0 ] || [ "$count" != "$services" ] || [ "$pinned" != "$services" ]; then
-            echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
-            exit 1
-          fi
-          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
-          for major in $majors; do
-            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
-              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
-              exit 1
-            fi
-            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
-            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
-              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
-              exit 1
-            fi
-          done
-          pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
-          if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
-            exit 1
-          fi
-          tag="${pin#postgres:}"
-          tag="${tag%%@*}"
           server="$(psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -tAc 'SHOW server_version')"
-          server="${server%% *}"
-          echo "image tag: $tag, server_version: $server"
-          if [ "$tag" != "$server" ]; then
-            echo "::error::Image tag '$tag' does not match server_version '$server'; update tag and digest together"
-            exit 1
-          fi
+          node scripts/ci/check-postgres-pins.mjs --job "$GITHUB_JOB" --server-version-num "$version" --server-version "$server"
           db="skyoauth_smoke_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
           trap 'psql "$SKYOAUTH_IT_DATABASE_URL" -qc "DROP DATABASE IF EXISTS $db" || echo "::warning::Could not drop $db"' EXIT
           psql "$SKYOAUTH_IT_DATABASE_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $db"
