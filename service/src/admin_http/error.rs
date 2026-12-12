@@ -385,8 +385,9 @@ pub fn from_source_write(err: &SourceWriteError) -> AdminHttpError {
 /// at approve only), and a cancel, reject or toggle submits no value a
 /// constraint checks, so a check or not-null refusal is one by the stored
 /// state, 409 `not_approvable`; every other error maps as
-/// [`from_registry`]. Every variant is named, so a new one fails the build
-/// here too.
+/// [`from_registry`] (an approved write's `StaleRevision` and
+/// `AlreadyExists` are mapped before this, in [`from_approval`]). Every
+/// variant is named, so a new one fails the build here too.
 fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
     match err {
         RegistryError::Invariant {
@@ -422,7 +423,11 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// key or trust anchor reference, an operator or a binding an operator
 /// plan names that does not exist), is 409
 /// `not_approvable` here: the approver submitted none
-/// of them, and no retry of the approve can succeed.
+/// of them, and no retry of the approve can succeed. So is a refusal of an
+/// approved write by the stored state that the approver cannot fix: a
+/// target that moved since the request, a unique value already taken, and
+/// a keyset version's overlap or the cap (the operator, keyset and trust
+/// source kinds; not the toggle's [`ApprovalError::StaleRevision`]).
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
     match err {
         ApprovalError::Unauthorized | ApprovalError::SelfApproval => code(ErrorCode::Forbidden),
@@ -478,6 +483,26 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
                 | RegistryError::AlreadyExists { .. },
             ),
         ) => code(ErrorCode::NotApprovable),
+        // The keyset and trust source kinds, for the same reason (lead
+        // ruling, 2026-12-12): a version or source that moved since the
+        // request (`StaleRevision`), a name, a cluster or an ID already
+        // taken (`AlreadyExists`), and a version that would now overlap an
+        // enabled one (a `kid` or key taken in its window) or pass the cap
+        // of enabled versions: the approver can change neither the plan nor
+        // the tenant's versions, so `not_approvable`, and the operation stays
+        // pending. The direct writes keep `stale_revision` and `conflict`
+        // ([`from_keyset_write`], [`from_source_write`]); a `Retry` stays the
+        // retryable 503.
+        ApprovalError::Keyset(
+            KeysetWriteError::Overlap(_)
+            | KeysetWriteError::TooManyEnabledVersions
+            | KeysetWriteError::Registry(
+                RegistryError::StaleRevision | RegistryError::AlreadyExists { .. },
+            ),
+        )
+        | ApprovalError::Source(SourceWriteError::Registry(
+            RegistryError::StaleRevision | RegistryError::AlreadyExists { .. },
+        )) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
         | ApprovalError::Operator(AdminWriteError::Registry(err))
@@ -498,10 +523,8 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         // Every other variant, named so that a new one fails the build.
         ApprovalError::Keyset(
             err @ (KeysetWriteError::Unauthorized
-            | KeysetWriteError::Overlap(_)
             | KeysetWriteError::StoredVersion { .. }
             | KeysetWriteError::StoredFingerprintMismatch
-            | KeysetWriteError::TooManyEnabledVersions
             | KeysetWriteError::UnsupportedIsolation
             | KeysetWriteError::WorkerUnavailable
             | KeysetWriteError::ValidationBusy
@@ -1036,11 +1059,21 @@ mod tests {
             } => NOT_APPROVABLE,
             _ => expected,
         };
+        // A moved target, a unique value taken, an overlap and the cap are
+        // refusals by the stored state that the approver cannot fix: 409
+        // `not_approvable`, not the direct write's `stale_revision` or
+        // `conflict` (lead ruling, 2026-12-12).
+        let unfixable = |err: &RegistryError, expected| match err {
+            RegistryError::StaleRevision | RegistryError::AlreadyExists { .. } => NOT_APPROVABLE,
+            _ => stored(err, expected),
+        };
         rows.extend(keyset_rows().into_iter().map(|(err, expected)| {
             let expected = match &err {
-                KeysetWriteError::Upload(_) | KeysetWriteError::PrivateMemberInProvenance => {
-                    NOT_APPROVABLE
-                }
+                KeysetWriteError::Upload(_)
+                | KeysetWriteError::PrivateMemberInProvenance
+                | KeysetWriteError::Overlap(_)
+                | KeysetWriteError::TooManyEnabledVersions => NOT_APPROVABLE,
+                KeysetWriteError::Registry(err) => unfixable(err, expected),
                 _ => expected,
             };
             (ApprovalError::Keyset(err), expected)
@@ -1049,23 +1082,27 @@ mod tests {
             let expected = match &err {
                 SourceWriteError::InvalidDestination { .. }
                 | SourceWriteError::AlgorithmName { .. } => NOT_APPROVABLE,
+                SourceWriteError::Registry(err) => unfixable(err, expected),
                 _ => expected,
             };
             (ApprovalError::Source(err), expected)
         }));
+        // The approval's own registry errors (the operation row, the audit
+        // head; the cancel, reject and toggle too) keep their family's
+        // `stale_revision` and `conflict`.
         for (err, expected) in registry_rows() {
             let expected = stored(&err, expected);
             rows.push((ApprovalError::Registry(err), expected));
         }
         for (err, expected) in registry_rows() {
-            let expected = stored(&err, expected);
+            let expected = unfixable(&err, expected);
             rows.push((
                 ApprovalError::Keyset(KeysetWriteError::Registry(err)),
                 expected,
             ));
         }
         for (err, expected) in registry_rows() {
-            let expected = stored(&err, expected);
+            let expected = unfixable(&err, expected);
             rows.push((
                 ApprovalError::Source(SourceWriteError::Registry(err)),
                 expected,
@@ -1101,10 +1138,10 @@ mod tests {
             ));
         }
         check(from_approval, rows, 15);
-        // The operator kinds' approval refusals that no approver can fix,
-        // against the same errors elsewhere: the direct operator write keeps
-        // `stale_revision` and `conflict`, a keyset kind's approval
-        // `stale_revision`, and a deadlock of two approvals is retryable.
+        // The approval refusals that no approver can fix, against the same
+        // errors elsewhere: the direct writes keep `stale_revision` and
+        // `conflict`, the toggle's approval `stale_revision`, and a deadlock
+        // or serialization failure of an approval is retryable.
         let operator = |err| ApprovalError::Operator(AdminWriteError::Registry(err));
         let taken = || RegistryError::AlreadyExists {
             constraint: "admin_credential_public_identity_key",
@@ -1125,15 +1162,77 @@ mod tests {
             CONFLICT
         );
         assert_eq!(
-            seen(from_approval(&ApprovalError::Keyset(
-                KeysetWriteError::Registry(RegistryError::StaleRevision)
-            ))),
-            STALE
-        );
-        assert_eq!(
             seen(from_approval(&operator(database("40P01", None)))),
             RETRY
         );
+        let keyset = |err| ApprovalError::Keyset(KeysetWriteError::Registry(err));
+        let source = |err| ApprovalError::Source(SourceWriteError::Registry(err));
+        let name_taken = || RegistryError::AlreadyExists {
+            constraint: "trust_source_tenant_id_name_key",
+        };
+        let id_taken = || RegistryError::AlreadyExists {
+            constraint: "trust_keyset_version_pkey",
+        };
+        for (approval, direct, expected) in [
+            (
+                seen(from_approval(&keyset(RegistryError::StaleRevision))),
+                seen(from_keyset_write(&KeysetWriteError::Registry(
+                    RegistryError::StaleRevision,
+                ))),
+                STALE,
+            ),
+            (
+                seen(from_approval(&keyset(id_taken()))),
+                seen(from_keyset_write(&KeysetWriteError::Registry(id_taken()))),
+                CONFLICT,
+            ),
+            (
+                seen(from_approval(&source(RegistryError::StaleRevision))),
+                seen(from_source_write(&SourceWriteError::Registry(
+                    RegistryError::StaleRevision,
+                ))),
+                STALE,
+            ),
+            (
+                seen(from_approval(&source(name_taken()))),
+                seen(from_source_write(&SourceWriteError::Registry(name_taken()))),
+                CONFLICT,
+            ),
+        ] {
+            assert_eq!(approval, NOT_APPROVABLE);
+            assert_eq!(direct, expected);
+        }
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Keyset(
+                KeysetWriteError::Overlap(overlap())
+            ))),
+            NOT_APPROVABLE
+        );
+        assert_eq!(
+            seen(from_keyset_write(&KeysetWriteError::Overlap(overlap()))),
+            CONFLICT
+        );
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Keyset(
+                KeysetWriteError::TooManyEnabledVersions
+            ))),
+            NOT_APPROVABLE
+        );
+        assert_eq!(
+            seen(from_keyset_write(&KeysetWriteError::TooManyEnabledVersions)),
+            CONFLICT
+        );
+        assert_eq!(seen(from_approval(&ApprovalError::StaleRevision)), STALE);
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Registry(
+                RegistryError::StaleRevision
+            ))),
+            STALE
+        );
+        for code in ["40001", "40P01"] {
+            assert_eq!(seen(from_approval(&keyset(database(code, None)))), RETRY);
+            assert_eq!(seen(from_approval(&source(database(code, None)))), RETRY);
+        }
         // The direct writes keep their 400 for the same errors.
         let check_kind = |kind| RegistryError::Invariant {
             kind,

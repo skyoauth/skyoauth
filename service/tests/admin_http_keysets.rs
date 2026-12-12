@@ -1395,6 +1395,160 @@ async fn an_approve_in_a_disabled_tenant_is_409_and_applies_nothing() {
     db.drop([pool]).await;
 }
 
+/// The outcome of the operation `id`.
+async fn outcome(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT outcome FROM administrative_operation WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The approve of `operation` with `echo` by `KEY_SEC` is 409
+/// `not_approvable`, without `Retry-After`; it writes nothing and the
+/// operation stays pending.
+async fn not_approvable((router, pool): (&Router, &PgPool), operation: &str, echo: &Value) {
+    let before = snapshot(pool).await;
+    let approve = format!("{OP_A}/{operation}/approve");
+    let answer = post(router, KEY_SEC, &approve, echo).await;
+    assert_error(&answer, StatusCode::CONFLICT, "not_approvable");
+    assert_eq!(answer.retry_after, None);
+    assert_eq!(snapshot(pool).await, before, "{operation}");
+    assert_eq!(outcome(pool, operation).await, "pending", "{operation}");
+}
+
+/// An approve whose plan the stored state refuses in a way the approver
+/// cannot fix is 409 `not_approvable` (lead ruling, 2026-12-12), without
+/// `Retry-After`, not the direct write's `conflict` or `stale_revision`: a
+/// pending create whose `kid` was taken since the request (an enabled
+/// version with another key under it, in its window: an overlap), whose
+/// version ID was taken since (a row written with plain SQL, as only such a
+/// row can be), or that would now pass the cap of enabled versions, and a
+/// pending enable whose version moved since the request. Nothing is
+/// applied, each operation stays pending, and its cancel and reject stay
+/// allowed. The same conditions on the direct writes answer 409 `conflict`
+/// (the overlap, the cap) and `stale_revision` (the enable and the disable
+/// at the earlier revision).
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_approve_the_stored_state_refuses_is_not_approvable() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let ks_2 = "/admin/v1/tenants/ten_a/keysets/ks_2/versions";
+    set_policy(&pool, false, false).await;
+    let target = created(&router, ks_2, &create("k1", "disabled")).await;
+    let target_uri = version_uri("ks_2", &target);
+    let mut key_b = create("k1", "enabled");
+    key_b["public_jwks"] = json!({"keys": [p256("k1", B_X, B_Y)]});
+
+    // Under the gate: key B under `k1` (nothing in `ks_1` yet), a disabled
+    // create, key A under `k1`, and the enable of `ks_2`'s version at
+    // revision 1.
+    set_policy(&pool, true, false).await;
+    let (overlap_op, overlap_echo) =
+        pending_operation(&post(&router, KEY_TRUST, VERSIONS_A, &key_b).await);
+    let pending = post(&router, KEY_TRUST, VERSIONS_A, &create("k3", "disabled")).await;
+    let plan: Value =
+        serde_json::from_str(pending.body["operation"]["plan"].as_str().unwrap()).unwrap();
+    let taken_id = plan["version_id"].as_str().unwrap().to_owned();
+    let (taken_op, taken_echo) = pending_operation(&pending);
+    let (cap_op, cap_echo) =
+        pending_operation(&post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await);
+    let enable = status("enabled", 1, Some(true));
+    let (moved_op, moved_echo) =
+        pending_operation(&patch(&router, KEY_TRUST, &target_uri, &enable).await);
+
+    // Since the requests, with the gate off, each refusal in turn; the same
+    // condition on the direct write (the gate off) keeps its code. `k1`
+    // taken by key A in `ks_1`: the overlap.
+    set_policy(&pool, false, false).await;
+    let first = created(&router, VERSIONS_A, &create("k1", "enabled")).await;
+    not_approvable((&router, &pool), &overlap_op, &overlap_echo).await;
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_TRUST, VERSIONS_A, &key_b).await,
+        StatusCode::CONFLICT,
+        "conflict",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Eight enabled versions of key A under `k1`: the cap.
+    for _ in 1..8 {
+        created(&router, VERSIONS_A, &create("k1", "enabled")).await;
+    }
+    not_approvable((&router, &pool), &cap_op, &cap_echo).await;
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await,
+        StatusCode::CONFLICT,
+        "conflict",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The disabled create's version ID taken.
+    sqlx::query(
+        "INSERT INTO trust_keyset_version \
+           (id, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, \
+            status, provenance) \
+         SELECT $1, tenant_id, keyset_id, public_jwks, fingerprint, effective_at, expires_at, \
+                'disabled', provenance \
+         FROM trust_keyset_version WHERE id = $2",
+    )
+    .bind(&taken_id)
+    .bind(&first)
+    .execute(&pool)
+    .await
+    .unwrap();
+    not_approvable((&router, &pool), &taken_op, &taken_echo).await;
+
+    // `ks_2`'s version enabled at once: revision 2.
+    let answer = patch(&router, KEY_TRUST, &target_uri, &enable).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_version(&answer.body["object"], "ks_2", "enabled", 2);
+    not_approvable((&router, &pool), &moved_op, &moved_echo).await;
+    let before = snapshot(&pool).await;
+    for body in [enable, status("disabled", 1, None)] {
+        assert_error(
+            &patch(&router, KEY_TRUST, &target_uri, &body).await,
+            StatusCode::CONFLICT,
+            "stale_revision",
+        );
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Each refused operation can still be cancelled or rejected.
+    let cancelled = post(
+        &router,
+        KEY_TRUST,
+        &format!("{OP_A}/{overlap_op}/cancel"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (cancelled.status, cancelled.body),
+        (
+            StatusCode::OK,
+            json!({"id": overlap_op, "outcome": "cancelled"})
+        )
+    );
+    let rejected = post(
+        &router,
+        KEY_SEC,
+        &format!("{OP_A}/{moved_op}/reject"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (rejected.status, rejected.body),
+        (
+            StatusCode::OK,
+            json!({"id": moved_op, "outcome": "rejected"})
+        )
+    );
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// Sets the policy row's signature algorithm policy to `text`, without a
 /// revision bump (`docs/proposals/signature-algorithm-policy.md`).
 async fn set_algorithms(pool: &PgPool, text: &str) {

@@ -243,7 +243,14 @@
 //! authorization (an approver without the role, or the requester, is 403
 //! first) and the operation's own checks; nothing is applied and the
 //! operation stays pending, so the approve succeeds once the tenant is
-//! enabled again (lead rulings, 2026-12-11).
+//! enabled again (lead rulings, 2026-12-11). An approve of one of those
+//! kinds whose plan the stored state refuses in a way the approver cannot
+//! fix (a version or source that moved since the request, a name, cluster
+//! or ID already taken, a version that would now overlap an enabled one or
+//! pass the cap of enabled versions) is 409 `not_approvable`, as for the
+//! operator kinds, not the direct write's `stale_revision` or `conflict`;
+//! nothing is applied, and the operation stays pending, its cancel and
+//! reject allowed (lead ruling, 2026-12-12).
 //!
 //! **The cancel and the reject** take exactly `{}`, two IDs (the revoking
 //! operation and its event), and answer 200 `{"id":"<the operation>",
@@ -430,7 +437,8 @@
 //! algorithm policy is unreadable; any other update is widening, as a
 //! create (422, then 200 applied or 202 with a `trust_source_update`
 //! operation at the stored revision). A moved revision is 409
-//! `stale_revision`; a source missing from the path's tenant, another
+//! `stale_revision` (at the approve of a pending update, 409
+//! `not_approvable`); a source missing from the path's tenant, another
 //! tenant's included, is 404 (the source is read by the path's tenant and
 //! its ID, after the authorization).
 //!
@@ -472,8 +480,9 @@
 //! destination with no enabled egress allowlist entry of its purpose is
 //! 409 `conflict`. The database's own checks refuse only when the write
 //! applies: a kind-specific member of another kind is 400 (at the approve,
-//! 409 `not_approvable`), and a name already used in the tenant and a
-//! `jwks_keyset_id` the tenant does not hold are 409 `conflict` (at the
+//! 409 `not_approvable`), a name already used in the tenant is 409
+//! `conflict` (at the approve, 409 `not_approvable`), and a
+//! `jwks_keyset_id` the tenant does not hold is 409 `conflict` (at the
 //! approve too); a pending create checks none of them. A tenant
 //! that does not exist is 403, as a tenant on which the caller holds no
 //! `trust_admin` binding.
@@ -731,7 +740,7 @@
 //! | | `NotFound` (an operation outside the path, and a cancel of another operator's operation on a tenant path) | 404 | `not_found` |
 //! | | `NotApprovable(_)` (every reason) | 409 | `not_approvable` |
 //! | | `EchoMismatch`, `RequesterNotAuthorized` | 409 | `conflict` |
-//! | | `StaleRevision` | 409 | `stale_revision` |
+//! | | `StaleRevision` (the toggle's: the policy row is not at its `expected_revision`, at the request or at the approve) | 409 | `stale_revision` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `PlanIntegrity`, `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PolicyUnavailable` (the policy read's missing row too) | 503 + `Retry-After: 1` | `auth_unavailable` |
@@ -739,11 +748,12 @@
 //! | | `Registry(Invariant Check, NotNull)`, also inside `Keyset(_)`, `Source(_)` and `Operator(Registry(_))` (D7: the constraints run at approve only) | 409 | `not_approvable` |
 //! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(AlgorithmRefused)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
 //! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved since the request, or a key or binding already taken, at the request or since: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
-//! | | `Operator(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `Keyset(Registry(StaleRevision))`, `Source(Registry(StaleRevision))`, `Keyset(Registry(AlreadyExists))`, `Source(Registry(AlreadyExists))`, `Keyset(Overlap(_))`, `Keyset(TooManyEnabledVersions)` (a version or source moved since the request; a name, cluster or ID already taken; a version that would now overlap an enabled one or pass the cap: the approver cannot fix it; lead ruling, 2026-12-12; the direct writes keep `stale_revision` and `conflict`) | 409 | `not_approvable` |
+//! | | `Operator(Registry(Retry))`, `Keyset(Registry(Retry))`, `Source(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
-//! | | `Overlap(_)`, `TooManyEnabledVersions` | 409 | `conflict` |
+//! | | `Overlap(_)`, `TooManyEnabledVersions` (at the approve, 409 `not_approvable`) | 409 | `conflict` |
 //! | | `TenantDisabled` (a create or an enable in a disabled tenant, at the request or at the approve) | 409 | `tenant_disabled` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
 //! | | `StoredVersion`, `StoredFingerprintMismatch`, `UnsupportedIsolation` | 500 | `server_error` |

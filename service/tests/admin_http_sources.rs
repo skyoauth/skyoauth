@@ -14,7 +14,8 @@
 //! canonical, an unknown algorithm name and a refused `CHECK` (400), a
 //! destination with no enabled egress entry, a name already used and a
 //! keyset the tenant does not hold (409), a moved revision
-//! (409), another tenant, an unknown tenant and a caller without the role
+//! (409; at the approve, a moved revision and a name taken since the
+//! request are 409 `not_approvable`), another tenant, an unknown tenant and a caller without the role
 //! (403), an unknown source or another tenant's (404), a member of another
 //! kind (400 when the write applies, 409 `not_approvable` at the approve),
 //! each refusal writing nothing; the peer before the body (401); the signature
@@ -1642,10 +1643,11 @@ async fn a_create_in_a_disabled_tenant_is_409_before_an_unreadable_algorithm_pol
 /// writes nothing; replayed after it went pending (202), it is a second
 /// pending operation, and the requester finds both by the plan's `name`
 /// among its own open operations on the tenant path. The first approve
-/// applies; the second is then 409 `conflict` (the name is taken) and
-/// applies nothing. An update replayed after it applied is 409
-/// `stale_revision`. A pending create on another tenant's keyset is 409
-/// `conflict` at the approve.
+/// applies; the second is then 409 `not_approvable` (the name is taken:
+/// the approver cannot fix it; lead ruling, 2026-12-12) and applies
+/// nothing. An update replayed after it applied is 409 `stale_revision`. A
+/// pending create on another tenant's keyset is 409 `conflict` at the
+/// approve.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_replayed_create_is_a_conflict_and_a_lost_pending_one_is_listed() {
@@ -1702,7 +1704,7 @@ async fn a_replayed_create_is_a_conflict_and_a_lost_pending_one_is_listed() {
     assert_error(
         &post(&router, KEY_SEC, &approve_uri(&second), &second_echo).await,
         StatusCode::CONFLICT,
-        "conflict",
+        "not_approvable",
     );
     assert_eq!(snapshot(&pool).await, before);
     // A pending create checks no foreign key: another tenant's keyset is
@@ -2538,8 +2540,9 @@ async fn a_short_disable_is_neither_flagged_nor_refused_for_a_stored_algorithm()
 }
 
 /// A short disable moves the revision, so a widening update pending at the
-/// earlier revision is 409 `stale_revision` at its approve, and applies
-/// nothing: the source stays disabled under its old name.
+/// earlier revision is 409 `not_approvable` at its approve (the approver
+/// cannot fix it; lead ruling, 2026-12-12), and applies nothing: the source
+/// stays disabled under its old name, and the operation stays pending.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_makes_a_pending_update_stale() {
@@ -2563,13 +2566,148 @@ async fn a_short_disable_makes_a_pending_update_stale() {
     assert_error(
         &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
         StatusCode::CONFLICT,
-        "stale_revision",
+        "not_approvable",
     );
     assert_eq!(snapshot(&pool).await, before);
     assert_eq!(
         stored(&pool, &id).await,
         ("ten_a".into(), "issuer".into(), "disabled".into(), 2)
     );
+    assert_eq!(outcome(&pool, &operation).await, "pending");
+    db.drop([pool]).await;
+}
+
+/// An approve whose plan the stored state refuses in a way the approver
+/// cannot fix is 409 `not_approvable` (lead ruling, 2026-12-12), without
+/// `Retry-After`, not the direct write's `conflict` or `stale_revision`: a
+/// pending create whose name was taken since the request, a pending update
+/// whose source moved since (a direct rename, and the short disable), and a
+/// pending rename to a name taken since. Nothing is applied, each operation
+/// stays pending, and its cancel and reject stay allowed. The same
+/// conditions on the direct writes (the create, the full update and the
+/// short disable) answer 409 `conflict` and `stale_revision`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_approve_the_stored_state_refuses_is_not_approvable() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let issuer = created(&router, &pool, &oidc("issuer")).await;
+    let other = created(&router, &pool, &oidc("other")).await;
+    let third = created(&router, &pool, &oidc("third")).await;
+    let uri = |object: &Value| source_uri("ten_a", object["id"].as_str().unwrap());
+    let rename = |object: &Value, name: &str| {
+        with(
+            with(echo(object), "name", json!(name)),
+            "acknowledge_widening",
+            json!(true),
+        )
+    };
+    let update = ("trust_source_update", "adm_trust", 1);
+
+    // Under the gate: a create, and three renames at revision 1.
+    set_policy(&pool, true, false).await;
+    let answer = post(&router, KEY_TRUST, SOURCES_A, &oidc("fresh")).await;
+    let (create_op, create_echo, _) =
+        pending_operation(&answer, ("trust_source_create", "adm_trust", 0));
+    let answer = patch(
+        &router,
+        KEY_TRUST,
+        &uri(&issuer),
+        &rename(&issuer, "renamed"),
+    )
+    .await;
+    let (moved_op, moved_echo, _) = pending_operation(&answer, update);
+    let answer = patch(
+        &router,
+        KEY_TRUST,
+        &uri(&third),
+        &rename(&third, "renamed_3"),
+    )
+    .await;
+    let (disabled_op, disabled_echo, _) = pending_operation(&answer, update);
+    let answer = patch(&router, KEY_TRUST, &uri(&other), &rename(&other, "wanted")).await;
+    let (taken_op, taken_echo, _) = pending_operation(&answer, update);
+
+    // Since the requests, with the gate off: the names `fresh` and
+    // `wanted` taken, `issuer` renamed and `third` disabled.
+    set_policy(&pool, false, false).await;
+    created(&router, &pool, &oidc("fresh")).await;
+    created(&router, &pool, &oidc("wanted")).await;
+    let answer = patch(&router, KEY_TRUST, &uri(&issuer), &rename(&issuer, "moved")).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let answer = patch(&router, KEY_TRUST, &uri(&third), &short_disable(1)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+    let before = snapshot(&pool).await;
+    for (operation, echo) in [
+        (&create_op, &create_echo),
+        (&moved_op, &moved_echo),
+        (&disabled_op, &disabled_echo),
+        (&taken_op, &taken_echo),
+    ] {
+        let answer = post(&router, KEY_SEC, &approve_uri(operation), echo).await;
+        assert_error(&answer, StatusCode::CONFLICT, "not_approvable");
+        assert_eq!(answer.retry_after, None);
+        assert_eq!(outcome(&pool, operation).await, "pending", "{operation}");
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The same conditions on the direct writes (the gate off) keep their
+    // codes.
+    for key in [KEY_TRUST, KEY_BOTH] {
+        assert_error(
+            &post(&router, key, SOURCES_A, &oidc("fresh")).await,
+            StatusCode::CONFLICT,
+            "conflict",
+        );
+    }
+    assert_error(
+        &patch(&router, KEY_TRUST, &uri(&issuer), &rename(&issuer, "again")).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    );
+    assert_error(
+        &patch(&router, KEY_TRUST, &uri(&third), &short_disable(1)).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    );
+    assert_error(
+        &patch(&router, KEY_TRUST, &uri(&other), &rename(&other, "wanted")).await,
+        StatusCode::CONFLICT,
+        "conflict",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+
+    // Each refused operation can still be cancelled or rejected.
+    let cancelled = post(
+        &router,
+        KEY_TRUST,
+        &format!("{OP_A}/{create_op}/cancel"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (cancelled.status, cancelled.body),
+        (
+            StatusCode::OK,
+            json!({"id": create_op, "outcome": "cancelled"})
+        )
+    );
+    let rejected = post(
+        &router,
+        KEY_SEC,
+        &format!("{OP_A}/{moved_op}/reject"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        (rejected.status, rejected.body),
+        (
+            StatusCode::OK,
+            json!({"id": moved_op, "outcome": "rejected"})
+        )
+    );
+    assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
 
