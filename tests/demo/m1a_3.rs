@@ -105,6 +105,7 @@ use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
 use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::wire_fixture;
 
 /// The journey's ids and title (§6.1, §6.2).
 pub(super) static JOURNEY: Journey = Journey {
@@ -123,11 +124,19 @@ const PROOF_AUDIENCE: &str = "https://skyoauth.example";
 /// The `sub` and repository every binding names.
 const PIPELINE_SUB: &str = "pipeline:example/release";
 const REPOSITORY_ID: &str = "987654";
-/// The operators' canonical public identities: the bootstrapped
+/// The operators' canonical public identities, as the acceptor computes
+/// them from a key (`identity::canonical_public_identity` of its SPKI, by
+/// the wire fixture's deterministic keys): the bootstrapped
 /// `security_admin` and the two tenants' `trust_admin`s.
-const FIRST_KEY: &str = "spki-sha256:demo-first-operator";
-const TRUST_KEY_A: &str = "spki-sha256:demo-trust-admin-a";
-const TRUST_KEY_B: &str = "spki-sha256:demo-trust-admin-b";
+fn first_key() -> String {
+    wire_fixture::key(11)
+}
+fn trust_key_a() -> String {
+    wire_fixture::key(12)
+}
+fn trust_key_b() -> String {
+    wire_fixture::key(13)
+}
 /// The instance's ID, a UUIDv7 (IR-057); not shown.
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000003";
 /// The one denial every miss gives, as [`selection_outcome`] shows it.
@@ -173,7 +182,7 @@ struct Tenant {
     label: &'static str,
     id: String,
     /// The tenant's `trust_admin` key.
-    key: &'static str,
+    key: String,
     /// The partner CI source.
     source: String,
 }
@@ -431,7 +440,7 @@ async fn create_grant(
     let mut transaction = pool.begin().await.unwrap();
     let audited = admin::create_service_grant(
         &mut transaction,
-        &request(tenant.key, ids, now),
+        &request(&tenant.key, ids, now),
         &tenant.id,
         new,
         true,
@@ -522,7 +531,7 @@ async fn create_source(
     let outcome = submit_create_source(
         &mut transaction,
         &Submission {
-            public_identity: tenant.key,
+            public_identity: &tenant.key,
             acknowledge_widening: true,
             operation_id: &operation,
             event_id: &event,
@@ -560,7 +569,7 @@ async fn create_trust_admin(pool: &PgPool, ids: &SequentialIds, tenant: &Tenant)
         &NewAdminCredential {
             id: credential,
             admin_id: admin_id.clone(),
-            public_identity: tenant.key.into(),
+            public_identity: tenant.key.clone(),
             trust_anchor_ref: "deployment/operator-ca".into(),
             status: Status::Enabled,
         },
@@ -613,8 +622,8 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.command("registry::test_support::create_tenant(name: \"example-a\"), (name: \"example-b\")");
     let mut tenants = Vec::new();
     for (label, name, key) in [
-        ("A", "example-a", TRUST_KEY_A),
-        ("B", "example-b", TRUST_KEY_B),
+        ("A", "example-a", trust_key_a()),
+        ("B", "example-b", trust_key_b()),
     ] {
         let id = new_id(&ids, IdKind::Tenant);
         registry::test_support::create_tenant(
@@ -655,7 +664,7 @@ async fn journey(pool: &PgPool) -> Transcript {
             instance_id: INSTANCE_ID,
             admin_id: &first,
             credential_id: &first_credential,
-            public_identity: FIRST_KEY,
+            public_identity: &first_key(),
             trust_anchor_ref: "deployment/operator-ca",
             binding_id: &first_binding,
             recovery_public_key: &recovery_public_key,
@@ -681,7 +690,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     let mut transaction = pool.begin().await.unwrap();
     let entry = admin::create_egress_entry(
         &mut transaction,
-        &request(FIRST_KEY, &ids, at(1)),
+        &request(&first_key(), &ids, at(1)),
         &EgressEntryCreate {
             purpose: EgressPurpose::OidcDiscovery,
             exact_destination: CI_DISCOVERY.into(),
@@ -721,7 +730,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     let mut transaction = pool.begin().await.unwrap();
     let server = admin::create_resource_server(
         &mut transaction,
-        &request(FIRST_KEY, &ids, at(3)),
+        &request(&first_key(), &ids, at(3)),
         &ResourceServerCreate {
             audience: AUDIENCE.into(),
             name: "api".into(),
@@ -751,7 +760,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         let mut transaction = pool.begin().await.unwrap();
         let assignment = admin::create_audience_tenant_assignment(
             &mut transaction,
-            &request(FIRST_KEY, &ids, at(4)),
+            &request(&first_key(), &ids, at(4)),
             &AssignmentCreate {
                 resource_server_id: audience.clone(),
                 tenant_id: tenant.id.clone(),
@@ -784,7 +793,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         let mut transaction = pool.begin().await.unwrap();
         let principal = admin::create_workload_principal(
             &mut transaction,
-            &request(a.key, &ids, at(5)),
+            &request(&a.key, &ids, at(5)),
             &a.id,
             &PrincipalCreate {
                 name: name.into(),
@@ -810,7 +819,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         let mut transaction = pool.begin().await.unwrap();
         let created = admin::create_service_principal(
             &mut transaction,
-            &request(a.key, &ids, at(6)),
+            &request(&a.key, &ids, at(6)),
             &a.id,
             &ServiceCreate {
                 name: name.into(),
@@ -948,7 +957,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     let mut transaction = pool.begin().await.unwrap();
     let b_release = admin::create_workload_principal(
         &mut transaction,
-        &request(b.key, &ids, at(20)),
+        &request(&b.key, &ids, at(20)),
         &b.id,
         &PrincipalCreate {
             name: "release-pipeline".into(),
@@ -1191,7 +1200,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         let mut transaction = pool.begin().await.unwrap();
         let outcome = admin::create_service_grant(
             &mut transaction,
-            &request(a.key, &ids, at(30 + i as u64)),
+            &request(&a.key, &ids, at(30 + i as u64)),
             &a.id,
             &grant_input(
                 name,
