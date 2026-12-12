@@ -50,6 +50,20 @@ const withImage = (job, image) => {
   return out.join('\n');
 };
 
+// Renames the service key `from` of `job` (its `services:` block only).
+const renameService = (text, job, from, to) => {
+  let current = null;
+  let inServices = false;
+  return text.split('\n').map((line) => {
+    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
+    if (key) { current = key[1]; inServices = false; }
+    const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
+    if (field) inServices = field[1] === 'services';
+    if (current === job && inServices && line === `      ${from}:`) return `      ${to}:`;
+    return line;
+  }).join('\n');
+};
+
 describe('the real ci.yml', () => {
   test('has the postgres jobs of the table and no other', () => {
     assert.deepEqual([...images.keys()].sort(), [...JOBS].sort());
@@ -138,7 +152,7 @@ describe('the table', () => {
   test('a postgres job missing from it, a job of it without an image, an unknown running job', () => {
     const extra = CI.replace('  scenarios-pg15:\n', '  scenarios-pg16:\n');
     assert.match(check(extra, 'scenarios-pg').join('\n'), /scenarios-pg16' has a postgres service image but is not in EXPECTED_MAJORS/);
-    const without = withImage('scenarios-pg15', 'registry.example/other:1').replace(/(\n {6})postgres:(\n {8}# postgres:15)/, '$1db:$2');
+    const without = renameService(withImage('scenarios-pg15', 'registry.example/other:1'), 'scenarios-pg15', 'postgres', 'db');
     assert.notEqual(without, CI);
     assert.match(check(without, 'scenarios-pg').join('\n'), /scenarios-pg15' has no postgres service image/);
     assert.match(check(CI, 'no-such-job', SERVER[17]).join('\n'), /not in EXPECTED_MAJORS/);
@@ -181,12 +195,26 @@ describe('a postgres service is found whatever its image value looks like', () =
     ['no image line at all', '      postgres:\n        env:\n          POSTGRES_USER: x', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
     ['another service name', '      db:\n        image: postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
   ];
+  const UNREADABLE = /cannot read: line \d+: /;
+  cases.push(
+    ['a flow-mapping service', "      postgres: { image: 'postgres:17' }", UNREADABLE],
+    ['a flow-mapping service with a digest', '      postgres: {image: postgres:17.12@sha256:' + '0'.repeat(64) + '}', UNREADABLE],
+    ['an aliased service', '      postgres: *postgres_service', UNREADABLE],
+    ['an image inside a flow mapping', '      postgres:\n        {image: postgres:17}', UNREADABLE],
+  );
   for (const [name, lines, want] of cases) {
     test(`an unlisted job with ${name}`, () => {
       const text = withExtraJob(lines);
       for (const job of JOBS) assert.match(check(text, job).join('\n'), want, job);
     });
   }
+  test('a job or `services:` written inline is unreadable, not missed', () => {
+    const jobInline = `${CI.replace(/\n+$/, '')}\n\n  extra: { runs-on: ubuntu-24.04, services: { postgres: { image: 'postgres:17' } } }\n`;
+    const servicesInline = `${CI.replace(/\n+$/, '')}\n\n  extra:\n    runs-on: ubuntu-24.04\n    services: { postgres: { image: 'postgres:17' } }\n`;
+    for (const text of [jobInline, servicesInline]) {
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), /cannot read: line \d+: /, job);
+    }
+  });
   test('a listed job whose image has an inline comment, or no image line, fails its own form check', () => {
     const own = IMAGE_OF('scenarios-pg');
     const commented = withImage('scenarios-pg', `${own} # pinned`);

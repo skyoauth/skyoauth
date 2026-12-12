@@ -82,9 +82,38 @@ export function imagesByJob(text) {
   return jobs;
 }
 
+// Layouts of the jobs that the line-based parse cannot read and so must
+// not accept: a flow mapping for a job, for `services:`, for a service or
+// for an image (`postgres: { image: ... }`), or a service given by an
+// alias. Each is an error with its line number, so that a postgres service
+// cannot be written in a form the scan does not see.
+export function layoutProblems(text) {
+  const out = [];
+  let inJobs = false;
+  let inServices = false;
+  text.split('\n').forEach((line, index) => {
+    const at = `line ${index + 1}`;
+    if (/^jobs:\s*$/.test(line)) { inJobs = true; return; }
+    if (!inJobs) return;
+    if (/^\S/.test(line) && !line.startsWith('#')) { inJobs = false; return; }
+    if (/^\s*(#.*)?$/.test(line)) return;
+    if (/^ {2}[A-Za-z0-9_-]+:\s*[^\s#]/.test(line)) out.push(`${at}: a job written inline ('${line.trim()}'); write each job as a block`);
+    const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
+    if (field) {
+      inServices = field[1] === 'services';
+      if (inServices && !/^ {4}services:\s*(#.*)?$/.test(line)) out.push(`${at}: 'services:' with an inline value ('${line.trim()}'); write each service as a block`);
+    }
+    if (inServices && /^ {6}[A-Za-z0-9_-]+:\s*[^\s#]/.test(line)) out.push(`${at}: a service written inline ('${line.trim()}'); write each service as a block`);
+    if (/[{,]\s*['"]?image['"]?\s*:/.test(line)) out.push(`${at}: an image inside a flow mapping ('${line.trim()}'); write 'image:' on a line of its own`);
+  });
+  return out;
+}
+
 // The problems of `text` (a ci.yml) for job `job` on a server that reports
 // `serverVersionNum` and `serverVersion`; empty when there are none.
 export function pinProblems({ text, job, serverVersionNum, serverVersion, expected = EXPECTED_MAJORS }) {
+  const layout = layoutProblems(text);
+  if (layout.length > 0) return [`ci.yml has a layout that check-postgres-pins.mjs cannot read: ${layout[0]}`];
   const images = imagesByJob(text);
   for (const [name, list] of images) {
     if (!(name in expected)) return [`job '${name}' has a postgres service image but is not in EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs; add it with its major version`];
