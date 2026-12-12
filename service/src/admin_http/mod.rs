@@ -1550,8 +1550,28 @@ mod tests {
                 }
             }
         }
-        // Every path has at least one wrong method, `HEAD` among them.
-        assert!(probed >= 2 * served().len() * 2, "{probed}");
+        // The paths probed are exactly those of the six route tables
+        // (which `registered` is tested against), not a prefix of them.
+        let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
+            .iter()
+            .chain(&KEYSET_READ_ROUTES)
+            .chain(&SOURCE_READ_ROUTES)
+            .chain(&POLICY_READ_ROUTES)
+            .chain(&OPERATOR_READ_ROUTES)
+            .copied()
+            .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
+            .map(filled)
+            .collect();
+        let probed_paths: std::collections::BTreeSet<String> =
+            served().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(probed_paths, tables);
+        // Each path is probed with every offered method it does not serve,
+        // with and without a peer: a path serving k methods has 7 - k, and
+        // the registered (method, path) pairs are the sum of the k.
+        assert_eq!(
+            probed,
+            2 * (OFFERED.len() * served().len() - registered().len())
+        );
     }
 
     /// A route's own answers carry no `Allow` either: every registered
