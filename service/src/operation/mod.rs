@@ -102,7 +102,13 @@
 //! it then parses the plan's projection in full on the Stage A pool, against
 //! the plan's algorithms that the caller's `allowed` holds too (D25; a
 //! refusal is [`ApprovalError::Keyset`]), and checks its fingerprint
-//! ([`ApprovalError::PlanIntegrity`]).
+//! ([`ApprovalError::PlanIntegrity`]). Its reads and its parse are two
+//! steps, the crate-private `read_approval_in` and `ApprovalRead::prepare`:
+//! [`prepare_approval`] runs the reads on one pooled connection and
+//! releases it before the parse; the admin router's approve runs them in
+//! its bounded read transaction instead and ends that before the parse, so
+//! no connection, snapshot or lock is held while a keyset create's parse
+//! waits for a Stage A worker (the S7 note, 2(c)).
 //!
 //! [`approve_operation`] runs in a savepoint of the caller's transaction,
 //! only under `READ COMMITTED` (section 3, approve steps 2 to 7):
@@ -337,6 +343,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub(crate) use approval::{ApprovalRead, read_approval_in};
 pub use approval::{
     PreparedApproval, approve_operation, approve_operation_with_flagged_event, cancel_operation,
     prepare_approval, reject_operation,

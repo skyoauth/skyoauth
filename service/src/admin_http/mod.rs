@@ -209,10 +209,8 @@
 //! the incident path's disable of a trust source included, longer than the
 //! bound: the wait fails with `55P03` (or `57014`), 503 `auth_unavailable`
 //! with `Retry-After: 1`, and the transaction rolls back, whichever
-//! statement it stopped, so nothing is written. The approve's
-//! `prepare_approval` and the credential checks some handlers run before
-//! the transaction are lock-free reads outside it, not bounded by these
-//! timeouts. Every `GET` reads in one transaction bounded the same way
+//! statement it stopped, so nothing is written. Every `GET` reads in one
+//! transaction bounded the same way
 //! (S7 note, 2(c)): `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`
 //! (stated in `BEGIN`: PostgreSQL refuses a `SET TRANSACTION` after the
 //! first query), then the same timeouts' statement with the same bounds,
@@ -221,9 +219,17 @@
 //! conflicts with it (an `ACCESS EXCLUSIVE` one, a migration's or a `LOCK
 //! TABLE`) holds it, and then no longer than the bound: the same 503
 //! `auth_unavailable` with `Retry-After: 1` (a read writes nothing, so a
-//! retry is safe). Then
+//! retry is safe). So do the reads a write runs before its transaction,
+//! each in such a read transaction of its own, ended before the handler
+//! goes on: the credential check of the approve and of a keyset version
+//! create, and the approve's approval reads (`prepare_approval`'s, whose
+//! plan is parsed only once that transaction has ended, so a keyset
+//! create's parse waits for a Stage A worker holding no connection); a
+//! wait past a bound there is the same 503 with `Retry-After: 1`, before
+//! anything is written. Then, in the write's transaction (after those
+//! bounded pre-reads have ended, and after its own timeouts' statement),
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
-//! in that transaction, a credential that is not usable being 401, the
+//! again, a credential that is not usable being 401, the
 //! bytes of no peer; then the write's new IDs from [`AdminState`]'s
 //! generator ([`RandomIds`] in production; a failure is 500, D1); then the
 //! one library call, with the state's allowed algorithm set (interim:
@@ -267,10 +273,12 @@
 //! "expected_revision":<integer>}`, both required and nothing else: the
 //! digest and the revision the operation reads return, echoed (a digest
 //! that is not canonical unpadded base64url of exactly 32 bytes is 400). It
-//! authenticates the peer's credential on the pool (401), calls
-//! [`prepare_approval`](crate::operation::prepare_approval) outside any
-//! transaction (a keyset create's projection is parsed in full there, on
-//! the Stage A pool, with no lock held),
+//! authenticates the peer's credential (401) in a bounded read transaction
+//! of its own, runs the reads of
+//! [`prepare_approval`](crate::operation::prepare_approval) in another,
+//! ended before the plan is parsed (a keyset create's projection is parsed
+//! in full, on the Stage A pool, with no transaction open and no lock
+//! held; see "The transaction"),
 //! and then runs the write: `BEGIN ISOLATION LEVEL READ COMMITTED`, the
 //! transaction's `lock_timeout` and `statement_timeout` (see "The
 //! transaction"), the credential again, four IDs (the approve's operation,
@@ -362,7 +370,8 @@
 //! Unix epoch (as an operation's `expires_at`), within the range the
 //! registry stores; an `expires_at` not after `effective_at` is 400 from
 //! the request's bytes, whatever the gate. The handler authenticates the
-//! peer's credential on the pool (401), runs
+//! peer's credential (401) in a bounded read transaction of its own, ended
+//! before the upload is validated (see "The transaction"), runs
 //! [`validate_upload`](crate::trust::validate_upload) of the raw set against
 //! the state's allowed algorithms on the Stage A pool, outside any
 //! transaction (a set the upload checks refuse is 400), and then the write
@@ -793,7 +802,7 @@
 //! | | `UnreadableTimestamp` | 500 | `server_error` |
 //! | | `Retry` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: `Io`, `Tls`, `PoolTimedOut`, `PoolClosed`; SQLSTATE class `08`, `53`, prefix `57P0` (`57P01` to `57P05`) | 503 | `auth_unavailable` |
-//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's or a read's `lock_timeout` or `statement_timeout`, each the effective bound of "The transaction", [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by default and smaller under a stricter session setting; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's or a read's, a `GET`'s or one a write runs before its transaction, `lock_timeout` or `statement_timeout`, each the effective bound of "The transaction", [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by default and smaller under a stricter session setting; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: anything else (a decode failure, an unknown SQLSTATE, a constraint not in [`KNOWN_CONSTRAINTS`](crate::persistence::registry::KNOWN_CONSTRAINTS)) | 500 | `server_error` |
 //! | | `ReservedActorId`, `RequiredPredicate` | 400 | `invalid_request` |
 //! | [`AdminWriteError`](crate::admin::AdminWriteError) | `Unauthorized`, `PrincipalKindNotAllowed` | 403 | `forbidden` |

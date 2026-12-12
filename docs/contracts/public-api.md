@@ -609,7 +609,12 @@ codes and their statuses are the admin wire error catalogue's,
   takes the read's snapshot, so the binding lookup and the fetch see the
   data as of that statement. A read waits for no row lock, but one that
   waits past either bound behind a table lock (a migration's, say) MUST
-  answer the same 503 with `Retry-After: 1`, as a read writes nothing. A
+  answer the same 503 with `Retry-After: 1`, as a read writes nothing.
+  The reads a write runs before its transaction (the credential check of
+  an approve and of a keyset version create, and an approve's read of the
+  operation and its approver) run in such read transactions too, each
+  ended before the write goes on, and a wait past either bound there MUST
+  answer the same 503 with `Retry-After: 1`: nothing was written. A
   `COMMIT` that
   fails with a SQLSTATE other than class `08` (connection exception) or
   `57P0x` (operator intervention: a shutdown) was answered by the server,

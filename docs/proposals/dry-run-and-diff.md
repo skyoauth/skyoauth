@@ -238,8 +238,11 @@ write with a flag.
    with the writes, are now set on every admin write's transaction (5 s and
    30 s, `AdminState` defaults until the S7 listener's configuration; tasks,
    "S7 router hardening: admin write timeouts"); a dry-run wrapper would
-   take the same. The reads (`read_as`) and the lock-free reads before a
-   write's transaction (`authenticate`, `prepare_approval`) still set
-   none. Their refusal maps to a retryable 503 (section 4).
+   take the same. The reads (`read_as`, the operation reads) and the
+   lock-free reads before a write's transaction (`authenticate`, the
+   approve's `prepare_approval` reads) run in bounded read transactions
+   (`REPEATABLE READ`, `READ ONLY`, then the same minimum-timeouts
+   statement; S7a-3, [the S7 note](s7-admin-listener.md), 2(c)). Their
+   refusal maps to a retryable 503 (section 4).
 6. **Contract text.** None of this is in `docs/contracts/`; the response
    shapes need contract wording before a client relies on them.
