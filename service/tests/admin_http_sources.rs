@@ -2176,8 +2176,8 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
     let huge_id = cases[2].1.clone();
 
     // The full replace, unchanged, in an enabled tenant: the echo of the
-    // imprecise row is widening, and the row beyond range is 500, as its
-    // `GET`.
+    // imprecise row is widening, and the row beyond range is 500 (the
+    // stored row cannot be read under the replace's lock; its `GET` is 200).
     let echoed = |object: &Value, bounds: Value| {
         with(
             with(
@@ -2382,6 +2382,33 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
                 "server_error",
             );
         }
+        // A client that echoes the `GET`'s answer as a full replace sends
+        // `"proof_bounds": null`, which is no object: 400, before the store
+        // is read, and nothing written.
+        let echoed = with(
+            with(read.clone(), "status", json!("disabled")),
+            "acknowledge_widening",
+            json!(true),
+        );
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &echoed).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+        // Another tenant's `trust_admin` reads such a row as a source that
+        // does not exist.
+        assert_error(
+            &send(
+                &router,
+                Some(KEY_TRUST_B),
+                Method::GET,
+                &source_uri("ten_b", id),
+                "",
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        );
         assert_eq!(snapshot(&pool).await, before, "{tenant}");
 
         let kept = kept_columns(&pool, id).await;
