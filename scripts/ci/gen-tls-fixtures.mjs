@@ -48,6 +48,7 @@ const PASSWORD = 'skyoauth-tls-test-key-password';
 const KEYGEN = {
   'P-256': ['-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-pkeyopt', 'ec_param_enc:named_curve'],
   'P-384': ['-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-384', '-pkeyopt', 'ec_param_enc:named_curve'],
+  'P-521': ['-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-521', '-pkeyopt', 'ec_param_enc:named_curve'],
   Ed25519: ['-algorithm', 'ED25519'],
   'RSA-2048': ['-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'],
 };
@@ -74,10 +75,12 @@ const LEAVES = [
   { name: 'server_cn_only', role: 'server', cn: 'localhost', serial: '2006', alg: 'P-256', san: null, description: 'CN localhost and no subjectAltName extension: a client that falls back to the CN would accept it; rustls (webpki) checks SANs only and refuses the name.', verify: serverOk },
   { name: 'server_expired', role: 'server', cn: 'skyoauth TEST-ONLY server localhost (expired)', serial: '2007', alg: 'P-256', window: EXPIRED, description: 'server_localhost, expired at the clock (2026-01-01 to 2026-02-01).', verify: [{ ca: 'server_ca', purpose: 'sslserver', result: 'expired' }] },
   { name: 'server_not_yet_valid', role: 'server', cn: 'skyoauth TEST-ONLY server localhost (not yet valid)', serial: '2008', alg: 'P-256', window: NOT_YET_VALID, description: 'server_localhost, not yet valid at the clock (2125-01-01 to 2126-01-01).', verify: [{ ca: 'server_ca', purpose: 'sslserver', result: 'not_yet_valid' }] },
+  { name: 'server_localhost_p521', role: 'server', cn: 'skyoauth TEST-ONLY server localhost P-521', serial: '2009', alg: 'P-521', description: 'The good server leaf with a P-521 key (the aws-lc-rs provider offers a P-521 signature scheme; ring did not).', verify: serverOk },
   { name: 'client_ed25519', role: 'client', cn: 'skyoauth TEST-ONLY operator client Ed25519', serial: '3001', alg: 'Ed25519', description: 'The good client leaf (clientAuth, no SAN), Ed25519: an accepted key form of #238 key loading step 4.', verify: clientVerify },
   { name: 'client_p256', role: 'client', cn: 'skyoauth TEST-ONLY operator client P-256', serial: '3002', alg: 'P-256', description: 'The good client leaf with a P-256 key: the other accepted key form of #238 key loading step 4.', verify: clientVerify },
   { name: 'client_p384', role: 'client', cn: 'skyoauth TEST-ONLY operator client P-384', serial: '3003', alg: 'P-384', description: 'A client leaf with a P-384 key and its matching key: refused only by the byte comparison of #238 key loading step 4 (any_ecdsa_type loads it, keys_match passes).', verify: clientVerify },
   { name: 'client_rsa2048', role: 'client', cn: 'skyoauth TEST-ONLY operator client RSA', serial: '3004', alg: 'RSA-2048', description: 'A client leaf with an RSA 2048 key (PKCS#8) and its matching key: refused by #238 key loading step 4.', verify: clientVerify },
+  { name: 'client_p521', role: 'client', cn: 'skyoauth TEST-ONLY operator client P-521', serial: '3005', alg: 'P-521', description: 'A client leaf with a P-521 key and its matching key: a key form the audit sink client certificate accepts under the aws-lc-rs provider.', verify: clientVerify },
 ];
 
 function run(args, { cwd, input } = {}) {

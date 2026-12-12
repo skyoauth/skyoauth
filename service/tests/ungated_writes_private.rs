@@ -1866,7 +1866,8 @@ fn assert_seal_stays_private(file: &str, expected: &[&str]) {
 
 /// The manifest line of the admin listener's TLS acceptor dependency
 /// (`docs/skyoauth-tasks.md`, "TLS dependency"): `tokio-rustls` 0.26.6 with
-/// no default features and exactly `ring` and `tls12`, in this crate only.
+/// no default features and exactly `aws-lc-rs` and `tls12`, in this crate
+/// only (docs/proposals/aws-lc-rs-migration-plan.md, PR 1).
 /// Nothing uses it yet, so no build shows a change of this line; this pins it.
 #[test]
 fn the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only() {
@@ -1883,7 +1884,20 @@ fn the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only() {
     assert_eq!(
         dependency_lines(&service),
         [
-            r#"tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }"#
+            r#"tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }"#
+        ],
+    );
+    // The database TLS uses the same provider: `tls-rustls` would mean the
+    // `ring` provider, which sqlx prefers when both are on.
+    let sqlx: Vec<String> = service
+        .lines()
+        .filter(|line| line.trim_start().starts_with("sqlx ="))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        sqlx,
+        [
+            r#"sqlx = { version = "=0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }"#
         ],
     );
     let operator = fs::read_to_string(root.join("operator/Cargo.toml")).unwrap();
