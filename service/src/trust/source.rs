@@ -391,9 +391,10 @@
 //! every update takes it, and one lock order holds whatever the class. It
 //! is never refused for the tenant's status, so the incident path's
 //! disable applies in a disabled tenant; but it waits for an uncommitted
-//! tenant status write, and a tenant status write waits for it (no
-//! `lock_timeout` bounds either wait: tasks, "S4 write router: open
-//! tasks", (f)). A cancel and a reject read no tenant row.
+//! tenant status write, and a tenant status write waits for it (on the
+//! admin router, the write's `lock_timeout` bounds its wait: tasks, "S7
+//! router hardening", admin write timeouts). A cancel and a reject read no
+//! tenant row.
 //!
 //! # The short disable
 //!

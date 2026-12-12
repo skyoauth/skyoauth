@@ -8,7 +8,12 @@
 //! callers; the items only a later slice calls carry an `expect(dead_code)`
 //! that names it.
 
-use std::{collections::BTreeSet, fmt, pin::Pin, time::SystemTime};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    pin::Pin,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
     Json,
@@ -48,6 +53,39 @@ pub const KEYSET_UPLOAD_BODY_LIMIT: usize = 128 * 1024;
 /// level is stated rather than taken from the role's or the database's
 /// default.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+/// The `lock_timeout` of every write's transaction (lead decision,
+/// 2026-12-12; tasks, "S7 router hardening", admin write timeouts): a write
+/// that waits longer for a lock, a row another session holds and never
+/// releases, say, fails with `55P03` and answers 503 `auth_unavailable`
+/// with `Retry-After: 1`, having written nothing. The
+/// [`AdminState`](super::AdminState) default; no configuration sets it
+/// until the S7 listener's configuration does.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `statement_timeout` of every write's transaction (as
+/// [`DEFAULT_LOCK_TIMEOUT`]): a statement that runs longer, a lock wait
+/// included, fails with `57014`, the same 503.
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The write transaction's `lock_timeout`, `$1`, and `statement_timeout`,
+/// `$2`, as text such as `5000ms`, set for that transaction only (the third
+/// argument, `is_local`): neither outlives its `COMMIT` or `ROLLBACK`, so
+/// the pooled connection goes back to the pool with the role's or the
+/// database's own settings. As the registry mirror sets its own.
+const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
+     set_config('statement_timeout', $2, true)";
+
+/// The largest value either timeout takes, in milliseconds: PostgreSQL's
+/// `INT_MAX`; a larger one would fail the `set_config`.
+const MAX_TIMEOUT_MILLIS: u128 = 2_147_483_647;
+
+/// `bound` as a timeout's text for [`SET_TIMEOUTS`]: whole milliseconds,
+/// at least 1 (0 would turn the timeout off) and at most
+/// [`MAX_TIMEOUT_MILLIS`].
+fn timeout_text(bound: Duration) -> String {
+    format!("{}ms", bound.as_millis().clamp(1, MAX_TIMEOUT_MILLIS))
+}
 
 /// A write request's verified peer and its body, `T`, or the request's
 /// refusal: 401 `unauthenticated` without a peer, before a byte of the body
@@ -314,16 +352,33 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 /// handler's path, from the request's bytes alone).
 ///
 /// 1. `BEGIN ISOLATION LEVEL READ COMMITTED` on the state's pool.
-/// 2. [`authenticate_operator`] in that transaction: a peer that names no
+/// 2. The transaction's `lock_timeout` and `statement_timeout`, the state's
+///    bounds ([`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by
+///    default), for that transaction only ([`SET_TIMEOUTS`]), before any
+///    other statement: they bound every later step, the credential check
+///    included (it takes no row lock, but waits for a table lock such as a
+///    migration's) and every lock the library call takes (the operator,
+///    policy, tenant, object, operation and audit head rows). A wait past
+///    either bound fails with `55P03` or `57014`, which maps to 503
+///    `auth_unavailable` with `Retry-After: 1`, and the transaction is
+///    rolled back: nothing is written, whichever statement it stopped.
+/// 3. [`authenticate_operator`] in that transaction: a peer that names no
 ///    usable credential is 401 `unauthenticated`, the same bytes as no
 ///    peer. The library write's own `Unauthorized` is then a 403 only.
-/// 3. One new ID of each of `kinds` from the state's generator: a failure is
+/// 4. One new ID of each of `kinds` from the state's generator: a failure is
 ///    500 `server_error` (D1: nothing written).
-/// 4. `call`, with the transaction and a [`WriteCall`].
-/// 5. `COMMIT` when the call returned `Ok`, `ROLLBACK` when any step
+/// 5. `call`, with the transaction and a [`WriteCall`].
+/// 6. `COMMIT` when the call returned `Ok`, `ROLLBACK` when any step
 ///    failed. The error maps through its family's function (the
 ///    `From<&E> for AdminHttpError` of `error`); a 5xx is logged with the
 ///    error's `Debug`, which holds no value of the request.
+///
+/// What a handler runs before this, outside any transaction, is not
+/// bounded by these timeouts: the approve's and a keyset version create's
+/// [`authenticate`], and the approve's `prepare_approval`. They are plain
+/// reads that take no row lock, so a held row never blocks them; only a
+/// table lock that conflicts with a read (an `ACCESS EXCLUSIVE` one, such
+/// as a migration's) would.
 ///
 /// A `COMMIT` that fails with a SQLSTATE maps as the same error from any
 /// other step would ([`RegistryError::from`], then
@@ -357,6 +412,15 @@ where
         Ok(transaction) => transaction,
         Err(err) => return Err(failed::<RegistryError>(&err.into())),
     };
+    let timeouts = sqlx::query(SET_TIMEOUTS)
+        .bind(timeout_text(state.lock_timeout))
+        .bind(timeout_text(state.statement_timeout))
+        .execute(&mut *transaction)
+        .await;
+    if let Err(err) = timeouts {
+        rollback(transaction).await;
+        return Err(failed::<RegistryError>(&err.into()));
+    }
     match authenticate_operator(&mut *transaction, peer.public_identity()).await {
         Ok(true) => {}
         Ok(false) => {
@@ -396,7 +460,7 @@ where
     }
 }
 
-/// [`run_write`]'s credential check (its step 2) on the pool, outside any
+/// [`run_write`]'s credential check (its step 3) on the pool, outside any
 /// transaction: 401 `unauthenticated` for a peer that names no usable
 /// credential, the bytes of no peer; a store failure maps as
 /// [`RegistryError`]. For a handler that must read before its transaction
@@ -619,6 +683,9 @@ mod tests {
         name: String,
         acknowledge_widening: bool,
         isolation: Option<String>,
+        /// The transaction's `lock_timeout` and `statement_timeout`, as
+        /// `current_setting` reads them, space separated.
+        timeouts: Option<String>,
         allowed: usize,
         revision: i64,
     }
@@ -634,8 +701,10 @@ mod tests {
     /// `database::Db::create`) named `body.name` with the first generated
     /// ID, and then, by name: `fail` returns an error (409), `serialize`
     /// raises a `40001`, `commit-<SQLSTATE>` queues a deferred trigger
-    /// that raises that SQLSTATE at `COMMIT`, and `isolation` reads the
-    /// transaction's isolation level.
+    /// that raises that SQLSTATE at `COMMIT`, `isolation` reads the
+    /// transaction's isolation level, `timeouts` its `lock_timeout` and
+    /// `statement_timeout`, and `sleep` runs a statement of 300 ms that
+    /// takes no lock.
     async fn probe(
         transaction: &mut Transaction<'static, Postgres>,
         call: WriteCall<'_, 1>,
@@ -648,7 +717,23 @@ mod tests {
             .execute(&mut **transaction)
             .await?;
         let mut isolation = None;
+        let mut timeouts = None;
         match body.name.as_str() {
+            "timeouts" => {
+                timeouts = Some(
+                    sqlx::query_scalar(
+                        "SELECT current_setting('lock_timeout') || ' ' \
+                           || current_setting('statement_timeout')",
+                    )
+                    .fetch_one(&mut **transaction)
+                    .await?,
+                );
+            }
+            "sleep" => {
+                sqlx::raw_sql("SELECT pg_sleep(0.3)")
+                    .execute(&mut **transaction)
+                    .await?;
+            }
             "fail" => return Err(RegistryError::Guard),
             "serialize" => {
                 sqlx::raw_sql(
@@ -686,6 +771,7 @@ mod tests {
             name: body.name,
             acknowledge_widening: body.acknowledge_widening,
             isolation,
+            timeouts,
             allowed: call.allowed.len(),
             revision: 1,
         })
@@ -723,6 +809,7 @@ mod tests {
                         name: body.name,
                         acknowledge_widening: true,
                         isolation: None,
+                        timeouts: None,
                         allowed: call.allowed.len(),
                         revision: body.expected_revision + 1,
                     })
@@ -1622,9 +1709,45 @@ mod tests {
         assert_eq!(new_ids(&ids, []).unwrap(), [] as [String; 0]);
     }
 
+    /// The timeouts are set for the transaction only, each from its own
+    /// parameter, in whole milliseconds within PostgreSQL's range; the
+    /// defaults are 5 s and 30 s, and a new state has them.
+    #[tokio::test]
+    async fn the_write_timeouts_are_transaction_local_and_bounded() {
+        assert_eq!(
+            SET_TIMEOUTS,
+            "SELECT set_config('lock_timeout', $1, true), \
+             set_config('statement_timeout', $2, true)"
+        );
+        assert_eq!(DEFAULT_LOCK_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(DEFAULT_STATEMENT_TIMEOUT, Duration::from_secs(30));
+        let state = state();
+        assert_eq!(
+            (state.lock_timeout, state.statement_timeout),
+            (DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT)
+        );
+        let state = state.with_write_timeouts(Duration::from_millis(7), Duration::from_secs(9));
+        assert_eq!(
+            (state.lock_timeout, state.statement_timeout),
+            (Duration::from_millis(7), Duration::from_secs(9))
+        );
+        assert_eq!(timeout_text(DEFAULT_LOCK_TIMEOUT), "5000ms");
+        assert_eq!(timeout_text(DEFAULT_STATEMENT_TIMEOUT), "30000ms");
+        assert_eq!(timeout_text(Duration::from_micros(150_900)), "150ms");
+        // Never 0, which turns a timeout off, and never past `INT_MAX`.
+        assert_eq!(timeout_text(Duration::ZERO), "1ms");
+        assert_eq!(timeout_text(Duration::from_micros(999)), "1ms");
+        assert_eq!(
+            timeout_text(Duration::from_millis(2_147_483_647)),
+            "2147483647ms"
+        );
+        assert_eq!(timeout_text(Duration::MAX), "2147483647ms");
+    }
+
     /// The helper against a real PostgreSQL server: the transaction's
     /// level, the credential check, the ID failure, commit and rollback,
-    /// and the 503s of a serialization failure and of a failed `COMMIT`.
+    /// the 503s of a serialization failure and of a failed `COMMIT`, and
+    /// the transaction's timeouts.
     /// Needs `SKYOAUTH_IT_DATABASE_URL`, as the `service/tests` database
     /// tests (see `service/tests/common/mod.rs`).
     mod database {
@@ -1878,7 +2001,7 @@ mod tests {
                     "id": "tsrc_00000000000000000000000001",
                     "event_id": "evt_00000000000000000000000001",
                     "by": KEY, "at": AT, "name": "kept",
-                    "acknowledge_widening": false, "isolation": null,
+                    "acknowledge_widening": false, "isolation": null, "timeouts": null,
                     "allowed": DEFAULT_ALLOWED_ALGORITHMS_LEN, "revision": 1,
                 }})
             );
@@ -2146,6 +2269,129 @@ mod tests {
             assert_eq!(cuts.load(Ordering::SeqCst), 1);
             assert_eq!(rows(db.pool(), "cut").await, 0);
             pool.close().await;
+            db.drop().await;
+        }
+
+        /// The session's `lock_timeout` and `statement_timeout`, as
+        /// `current_setting` reads them, space separated.
+        async fn session_timeouts(pool: &PgPool) -> String {
+            sqlx::query_scalar(
+                "SELECT current_setting('lock_timeout') || ' ' \
+                   || current_setting('statement_timeout')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        /// The write's transaction runs with the state's two bounds, each
+        /// its own (the defaults, 5 s and 30 s, then a test's), and
+        /// neither outlives it: on a pool of one connection, the session
+        /// reads its own settings again after the `COMMIT`, and after a
+        /// `ROLLBACK`.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_timeouts_hold_for_the_write_transaction_only() {
+            let db = Db::create().await;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_with(
+                    PgConnectOptions::from_str(&db.admin_url)
+                        .unwrap()
+                        .database(&db.name),
+                )
+                .await
+                .unwrap();
+            let before = session_timeouts(&pool).await;
+            assert_ne!(before, "5s 30s");
+            let defaults = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (status, _, body) = create(&defaults, KEY, "timeouts").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["object"]["timeouts"], "5s 30s");
+            assert_eq!(session_timeouts(&pool).await, before);
+
+            // A test's bounds, the same generator (the IDs go on).
+            let short = defaults
+                .with_write_timeouts(Duration::from_millis(1234), Duration::from_millis(4567));
+            let (status, _, body) = create(&short, KEY, "timeouts").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["object"]["timeouts"], "1234ms 4567ms");
+            assert_eq!(session_timeouts(&pool).await, before);
+            let (status, _, _) = create(&short, KEY, "fail").await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(session_timeouts(&pool).await, before);
+            assert_eq!(rows(&pool, "timeouts").await, 2);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// A statement that runs past the `statement_timeout`, waiting for
+        /// no lock, is 503 `auth_unavailable` with `Retry-After: 1`, not
+        /// before the bound, and the call's insert is rolled back; a
+        /// `lock_timeout` shorter than the statement does not cut it.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_statement_past_the_statement_timeout_is_503_and_writes_nothing() {
+            let db = Db::create().await;
+            let base = state_of(&db);
+            let short_statement = base
+                .clone()
+                .with_write_timeouts(Duration::from_secs(10), Duration::from_millis(100));
+            let start = std::time::Instant::now();
+            let (status, retry, body) = create(&short_statement, KEY, "sleep").await;
+            let elapsed = start.elapsed();
+            assert_eq!(
+                (status, retry.as_deref()),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
+            );
+            assert_eq!(body, error("auth_unavailable"));
+            assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+            assert_eq!(rows(db.pool(), "sleep").await, 0);
+
+            let short_lock =
+                base.with_write_timeouts(Duration::from_millis(100), Duration::from_secs(10));
+            let (status, _, body) = create(&short_lock, KEY, "sleep").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(rows(db.pool(), "sleep").await, 1);
+            db.drop().await;
+        }
+
+        /// The timeouts are set before the credential check: a session
+        /// that holds a lock the check's read waits for (an `ACCESS
+        /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
+        /// the write by the `lock_timeout` only, 503 `auth_unavailable`
+        /// with `Retry-After: 1`, and nothing is written; once the lock is
+        /// released, the same write applies.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_the_credential_check() {
+            let db = Db::create().await;
+            let bound = Duration::from_millis(150);
+            let state = state_of(&db).with_write_timeouts(bound, Duration::from_secs(10));
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let start = std::time::Instant::now();
+            let (status, retry, body) =
+                tokio::time::timeout(Duration::from_secs(10), create(&state, KEY, "locked"))
+                    .await
+                    .expect("the credential check waits no longer than the lock_timeout");
+            let elapsed = start.elapsed();
+            assert_eq!(
+                (status, retry.as_deref()),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
+            );
+            assert_eq!(body, error("auth_unavailable"));
+            assert!(elapsed >= bound, "{elapsed:?}");
+            holder.rollback().await.unwrap();
+            assert_eq!(rows(db.pool(), "locked").await, 0);
+            let (status, _, body) = create(&state, KEY, "locked").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(rows(db.pool(), "locked").await, 1);
             db.drop().await;
         }
     }

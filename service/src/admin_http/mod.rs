@@ -180,7 +180,22 @@
 //!
 //! **The transaction** (`run_write` in `write`): `BEGIN ISOLATION LEVEL
 //! READ COMMITTED`, stated rather than taken from the database's default
-//! (the library writes refuse any other level); then
+//! (the library writes refuse any other level); then its `lock_timeout`
+//! and `statement_timeout`, for that transaction only (`set_config` with
+//! `is_local` true, as the registry mirror sets its own), before any other
+//! statement: [`AdminState`]'s bounds, [`DEFAULT_LOCK_TIMEOUT`] (5 s) and
+//! [`DEFAULT_STATEMENT_TIMEOUT`] (30 s), constants until the S7 listener's
+//! configuration sets them (lead decision, 2026-12-12; tasks, "S7 router
+//! hardening", admin write timeouts). So a session that holds a row the
+//! write locks (an operator, the policy, a tenant, the object, an
+//! operation or the audit head) and never finishes cannot block a write,
+//! the incident path's disable of a trust source included, longer than the
+//! bound: the wait fails with `55P03` (or `57014`), 503 `auth_unavailable`
+//! with `Retry-After: 1`, and the transaction rolls back, whichever
+//! statement it stopped, so nothing is written. The approve's
+//! `prepare_approval` and the credential checks some handlers run before
+//! the transaction are lock-free reads outside it, not bounded by these
+//! timeouts. Then
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
 //! in that transaction, a credential that is not usable being 401, the
 //! bytes of no peer; then the write's new IDs from [`AdminState`]'s
@@ -714,7 +729,7 @@
 //! | | `UnreadableTimestamp` | 500 | `server_error` |
 //! | | `Retry` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: `Io`, `Tls`, `PoolTimedOut`, `PoolClosed`; SQLSTATE class `08`, `53`, prefix `57P0` (`57P01` to `57P05`) | 503 | `auth_unavailable` |
-//! | | `Other`: `55P03`, `57014` (lock or statement timeout) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's `lock_timeout` of [`DEFAULT_LOCK_TIMEOUT`] or `statement_timeout` of [`DEFAULT_STATEMENT_TIMEOUT`], see "The transaction"; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: anything else (a decode failure, an unknown SQLSTATE, a constraint not in [`KNOWN_CONSTRAINTS`](crate::persistence::registry::KNOWN_CONSTRAINTS)) | 500 | `server_error` |
 //! | | `ReservedActorId`, `RequiredPredicate` | 400 | `invalid_request` |
 //! | [`AdminWriteError`](crate::admin::AdminWriteError) | `Unauthorized`, `PrincipalKindNotAllowed` | 403 | `forbidden` |
@@ -844,7 +859,7 @@ mod policy;
 mod sources;
 mod write;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -864,7 +879,9 @@ pub use peer::AdminPeer;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use peer::test_support;
-pub use write::{KEYSET_UPLOAD_BODY_LIMIT, WRITE_BODY_LIMIT};
+pub use write::{
+    DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT, KEYSET_UPLOAD_BODY_LIMIT, WRITE_BODY_LIMIT,
+};
 
 use crate::ids::{IdGenerator, RandomIds};
 use crate::jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS};
@@ -975,26 +992,33 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 17] = [
 ];
 
 /// What the admin handlers share: the pool, the clock (a list's "open at
-/// now", a write's time), the ID generator of the writes and the allowed
-/// algorithm set of the keyset writes and approvals.
+/// now", a write's time), the ID generator of the writes, the allowed
+/// algorithm set of the keyset writes and approvals, and the
+/// `lock_timeout` and `statement_timeout` of every write's transaction.
 #[derive(Clone)]
 pub struct AdminState {
     pool: PgPool,
     clock: Arc<dyn Clock + Send>,
     ids: Arc<dyn IdGenerator>,
     allowed: &'static [Algorithm],
+    lock_timeout: Duration,
+    statement_timeout: Duration,
 }
 
 impl AdminState {
-    /// The state of the production router: [`RandomIds`], and
+    /// The state of the production router: [`RandomIds`],
     /// [`DEFAULT_ALLOWED_ALGORITHMS`] as the allowed set (interim, until
-    /// the deployment configures it; OQ-TP-3).
+    /// the deployment configures it; OQ-TP-3), and the writes' timeouts
+    /// [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] (no
+    /// configuration sets them until the S7 listener's does).
     pub fn new(pool: PgPool, clock: Arc<dyn Clock + Send>) -> Self {
         Self {
             pool,
             clock,
             ids: Arc::new(RandomIds::new()),
             allowed: DEFAULT_ALLOWED_ALGORITHMS,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
         }
     }
 
@@ -1003,6 +1027,19 @@ impl AdminState {
     #[must_use]
     pub fn with_ids(self, ids: Arc<dyn IdGenerator>) -> Self {
         Self { ids, ..self }
+    }
+
+    /// The same state with `lock_timeout` and `statement_timeout` as the
+    /// bounds of every write's transaction (see the module docs, "The
+    /// transaction"): a test's shorter ones. Each is taken in whole
+    /// milliseconds, at least 1 (PostgreSQL reads 0 as no timeout).
+    #[must_use]
+    pub fn with_write_timeouts(self, lock_timeout: Duration, statement_timeout: Duration) -> Self {
+        Self {
+            lock_timeout,
+            statement_timeout,
+            ..self
+        }
     }
 }
 
