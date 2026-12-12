@@ -471,8 +471,8 @@ server yet. Where it settles what the text above leaves open (each a
   PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY` (PKCS#1); any other label, an
   `ENCRYPTED PRIVATE KEY` or a `CERTIFICATE` among them, is refused. The
   key kinds the `aws-lc-rs` provider accepts are RSA of 2048 to 8192 bits,
-  ECDSA on P-256, P-384 or P-521 and Ed25519; another kind is
-  `InvalidClientKey`. A sink certificate with a P-521 key validates. Under
+  ECDSA on P-256, P-384 or P-521 and Ed25519; a key the provider cannot
+  load is `InvalidClientKey` (ML-DSA keys load, below). A sink certificate with a P-521 key validates. Under
   the `ring` provider, before
   [the aws-lc-rs plan](aws-lc-rs-migration-plan.md)'s PR 1, RSA stopped at
   4096 bits and P-521 was refused for both; the widening is accepted (TLS
