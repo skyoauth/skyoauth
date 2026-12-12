@@ -160,10 +160,10 @@ use tokio::{
 };
 
 use super::{
-    AdminHttpError, AdminPeer, AdminState, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_OPERATION,
-    INSTANCE_OPERATIONS, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
-    KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
-    OPERATOR_ROLES, OPERATORS, RETRY_AFTER_SECONDS, TENANT_APPROVE, TENANT_CANCEL,
+    AdminHttpError, AdminPeer, AdminState, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_IDENTITY,
+    INSTANCE_OPERATION, INSTANCE_OPERATIONS, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY,
+    KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
+    OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, RETRY_AFTER_SECONDS, TENANT_APPROVE, TENANT_CANCEL,
     TENANT_OPERATION, TENANT_OPERATIONS, TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES, admin_router,
     request_deadline, response_headers,
 };
@@ -474,6 +474,7 @@ pub(crate) const DEADLINE_CLASSES: [(RouteClass, &[(Method, &str)]); 4] = [
             (Method::GET, TRUST_SOURCES),
             (Method::GET, TRUST_SOURCE),
             (Method::GET, INSTANCE_SECURITY_POLICY),
+            (Method::GET, INSTANCE_IDENTITY),
             (Method::GET, OPERATORS),
             (Method::GET, OPERATOR),
             (Method::GET, OPERATOR_CREDENTIALS),
@@ -1320,7 +1321,7 @@ mod tests {
         let mut once = table.clone();
         once.dedup();
         assert_eq!(once, table, "a route listed twice");
-        assert_eq!(table.len(), 32);
+        assert_eq!(table.len(), 33);
         for (class, routes) in DEADLINE_CLASSES {
             for (method, route) in routes {
                 assert_eq!(
@@ -1339,6 +1340,9 @@ mod tests {
             (Method::POST, "/admin/v1/operations/x/approve/"),
             (Method::GET, "/admin/v1/operations/x/approve"),
             (Method::GET, "/admin"),
+            (Method::GET, "/admin/v1/instance-identity/"),
+            (Method::POST, "/admin/v1/instance-identity"),
+            (Method::PATCH, "/admin/v1/instance-identity"),
         ] {
             assert_eq!(RouteClass::of(&method, target), None, "{method} {target}");
         }
