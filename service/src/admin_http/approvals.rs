@@ -3,18 +3,24 @@
 //! [`crate::admin_http`], "Approve, cancel and reject").
 //!
 //! The approve is exactly: the peer and the request's bytes
-//! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], on the
-//! pool), [`prepare_approval`] outside any transaction, then [`run_write`]:
+//! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], in a
+//! bounded read transaction of its own), the approval's reads
+//! ([`read_approval`]: `prepare_approval`'s reads, in another bounded read
+//! transaction, ended before the plan is parsed), the parse
+//! ([`ApprovalRead::prepare`], a keyset create's projection on the Stage A
+//! pool, with no transaction open), then [`run_write`]:
 //! `BEGIN ISOLATION LEVEL READ COMMITTED`, the transaction's `lock_timeout`
 //! and `statement_timeout` (the state's bounds, for that transaction
 //! only), the credential again, four IDs (the approve's operation, its
 //! event, the applied write's event and the signature algorithm policy's
 //! flagged-use event, written only for a flagged key),
 //! [`approve_operation_with_flagged_event`] and nothing else, `COMMIT`.
-//! [`authenticate`] and [`prepare_approval`] are lock-free reads outside
-//! the transaction, which those timeouts do not bound. No prepared approval is
-//! kept or reused across requests; `approve_operation` rechecks everything
-//! under its locks and is the authority (the policy proposal's hook H2).
+//! The two read transactions before it take no row lock and run with the
+//! same bounds (the S7 note, 2(c)): a wait past either, behind a table
+//! lock, is 503 `auth_unavailable` with `Retry-After: 1`. No prepared
+//! approval is kept or reused across requests; `approve_operation`
+//! rechecks everything under its locks and is the authority (the policy
+//! proposal's hook H2).
 
 use axum::{
     Json,
@@ -26,14 +32,15 @@ use serde::{
 };
 
 use super::objects::AppliedObject;
+use super::operations::{bounded_read, end_read};
 use super::write::{AdminWrite, authenticate, failed, no_nul, parameter, run_write};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::IdKind;
 use crate::jwk::base64url;
 use crate::operation::{
-    ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, OUTCOME_CANCELLED, OUTCOME_REJECTED,
-    RequestDigest, RevokeIds, approve_operation_with_flagged_event, cancel_operation,
-    prepare_approval, reject_operation,
+    ApprovalEcho, ApprovalError, ApprovalIds, ApprovalRead, ApprovalScope, OUTCOME_CANCELLED,
+    OUTCOME_REJECTED, RequestDigest, RevokeIds, approve_operation_with_flagged_event,
+    cancel_operation, read_approval_in, reject_operation,
 };
 
 /// The body of an approve: the pending operation's `request_digest`
@@ -109,6 +116,41 @@ fn scope_of(tenant_id: Option<&str>) -> ApprovalScope<'_> {
     }
 }
 
+/// The approval's reads ([`read_approval_in`], `prepare_approval`'s reads
+/// with its errors) in one bounded read transaction ([`bounded_read`]:
+/// `REPEATABLE READ`, `READ ONLY`, the state's timeouts set first), ended
+/// before this returns, so the caller parses the plan with no transaction
+/// open (the S7 note, 2(c)). A wait past either bound, behind a table lock
+/// (the reads take no row lock), is 503 `auth_unavailable` with
+/// `Retry-After: 1`: nothing was written.
+async fn read_approval(
+    state: &AdminState,
+    peer: &AdminPeer,
+    scope: ApprovalScope<'_>,
+    operation_id: &str,
+) -> Result<ApprovalRead, AdminHttpError> {
+    let mut transaction = bounded_read(state).await?;
+    let read = read_approval_in(
+        &mut transaction,
+        peer.public_identity(),
+        scope,
+        operation_id,
+        state.clock.now(),
+    )
+    .await;
+    match read {
+        Ok(read) => {
+            end_read(transaction).await?;
+            Ok(read)
+        }
+        Err(err) => {
+            // Rolled back as the transaction drops: it wrote nothing.
+            drop(transaction);
+            Err(failed(&err))
+        }
+    }
+}
+
 async fn approve(
     state: &AdminState,
     peer: &AdminPeer,
@@ -116,16 +158,13 @@ async fn approve(
     body: ApproveBody,
 ) -> Result<Json<ApprovedBody>, AdminHttpError> {
     authenticate(state, peer).await?;
-    let prepared = prepare_approval(
-        &state.pool,
-        peer.public_identity(),
-        scope_of(tenant_id.as_deref()),
-        &operation_id,
-        state.allowed,
-        state.clock.now(),
-    )
-    .await
-    .map_err(|err| failed(&err))?;
+    let read = read_approval(state, peer, scope_of(tenant_id.as_deref()), &operation_id).await?;
+    // The read transaction has ended: the parse (a keyset create's on the
+    // Stage A pool) holds no connection, snapshot or lock.
+    let prepared = read
+        .prepare(state.allowed)
+        .await
+        .map_err(|err| failed(&err))?;
     let echo = ApprovalEcho {
         request_digest: body.request_digest,
         expected_revision: body.expected_revision,

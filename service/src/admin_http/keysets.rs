@@ -5,8 +5,10 @@
 //! The tenant and the keyset are the path's, never the body's: the body
 //! names neither. A create is exactly: the peer and the request's bytes
 //! ([`AdminWrite`] with the upload's bound, [`parameter`], the window), the
-//! credential ([`authenticate`], on the pool, so a credential that
-//! authenticates no one takes no validation worker), [`validate_upload`] of
+//! credential ([`authenticate`], in a bounded read transaction of its own,
+//! ended before the upload is validated, so a credential that
+//! authenticates no one takes no validation worker and no connection is
+//! held while the validation waits for one), [`validate_upload`] of
 //! the raw set against the state's allowed algorithms on the Stage A pool,
 //! outside any transaction, then [`run_write`] with
 //! [`submit_create_version`] and the same allowed set. An enable is

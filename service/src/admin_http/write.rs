@@ -31,6 +31,7 @@ use serde::{
 };
 use sqlx::{Postgres, Transaction};
 
+use super::operations::{bounded_read, end_read};
 use super::{AdminHttpError, AdminPeer, AdminState};
 use crate::ids::{IdError, IdGenerator, IdKind};
 use crate::jwk::Algorithm;
@@ -474,12 +475,14 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    `From<&E> for AdminHttpError` of `error`); a 5xx is logged with the
 ///    error's `Debug`, which holds no value of the request.
 ///
-/// What a handler runs before this, outside any transaction, is not
-/// bounded by these timeouts: the approve's and a keyset version create's
-/// [`authenticate`], and the approve's `prepare_approval`. They are plain
-/// reads that take no row lock, so a held row never blocks them; only a
-/// table lock that conflicts with a read (an `ACCESS EXCLUSIVE` one, such
-/// as a migration's) would.
+/// What a handler reads before this runs in bounded read transactions of
+/// its own, each ended before the handler goes on (the S7 note, 2(c)): the
+/// approve's and a keyset version create's [`authenticate`], and the
+/// approve's approval reads (`approvals`), ended before the plan is
+/// parsed. They take no row lock, so a held row never blocks them; a table
+/// lock that conflicts with a read (an `ACCESS EXCLUSIVE` one, such as a
+/// migration's) holds them no longer than these bounds, the same 503 with
+/// `Retry-After: 1`.
 ///
 /// A `COMMIT` that fails with a SQLSTATE maps as the same error from any
 /// other step would ([`RegistryError::from`], then
@@ -554,22 +557,39 @@ where
     }
 }
 
-/// [`run_write`]'s credential check (its step 3) on the pool, outside any
-/// transaction: 401 `unauthenticated` for a peer that names no usable
-/// credential, the bytes of no peer; a store failure maps as
-/// [`RegistryError`]. For a handler that must read before its transaction
-/// and must not answer that read's own refusal (a 403) to a credential that
-/// authenticates no one: the approve, whose `prepare_approval` runs outside
-/// any transaction (`approvals`). [`run_write`] checks again in its
-/// transaction.
+/// [`run_write`]'s credential check (its step 3) before the write's
+/// transaction, in a read transaction of its own
+/// ([`bounded_read`](super::operations::bounded_read): `REPEATABLE READ`,
+/// `READ ONLY`, the state's timeouts set first, as every `GET`'s), ended
+/// before this returns: 401 `unauthenticated` for a peer that names no
+/// usable credential, the bytes of no peer; a store failure maps as
+/// [`RegistryError`], a wait past either bound (`55P03`, `57014`, behind a
+/// table lock: the check takes no row lock) being 503 `auth_unavailable`
+/// with `Retry-After: 1`, as nothing was written (the S7 note, 2(c)). For a
+/// handler that must work before its transaction and must not answer that
+/// work's own refusal (a 403, a 400) to a credential that authenticates no
+/// one, nor spend a Stage A worker on it: the approve, whose approval reads
+/// and parse come before its transaction (`approvals`), and a keyset
+/// version create, whose upload is validated before it (`keysets`).
+/// [`run_write`] checks again in its transaction.
 pub(super) async fn authenticate(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<(), AdminHttpError> {
-    match authenticate_operator(&state.pool, peer.public_identity()).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(AdminHttpError::UNAUTHENTICATED),
-        Err(err) => Err(failed::<RegistryError>(&err)),
+    let mut transaction = bounded_read(state).await?;
+    match authenticate_operator(&mut *transaction, peer.public_identity()).await {
+        Ok(usable) => {
+            end_read(transaction).await?;
+            if usable {
+                Ok(())
+            } else {
+                Err(AdminHttpError::UNAUTHENTICATED)
+            }
+        }
+        Err(err) => {
+            rollback(transaction).await;
+            Err(failed::<RegistryError>(&err))
+        }
     }
 }
 
@@ -2103,7 +2123,7 @@ mod tests {
                 .headers()
                 .get(header::RETRY_AFTER)
                 .map(|value| value.to_str().unwrap().to_owned());
-            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
             (status, retry_after, serde_json::from_slice(&bytes).unwrap())
         }
 
@@ -2862,6 +2882,253 @@ mod tests {
             let (status, _, body) = create(&state, KEY, "locked").await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
             assert_eq!(rows(db.pool(), "locked").await, 1);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// `ten_a`'s `trust_admin`: the requester of the approval tests.
+        const KEY_TRUST: &str = "key_adm_trust";
+        /// An instance `security_admin`: their approver.
+        const KEY_SEC: &str = "key_adm_sec";
+        /// The keyset version create of `ten_a`'s keyset `ks_1`.
+        const VERSIONS: &str = "/admin/v1/tenants/ten_a/keysets/ks_1/versions";
+
+        /// The approval tests' rows, besides [`seed`]'s (plain SQL, as
+        /// there): the policy row with the gate on, the tenant `ten_a` and
+        /// its keyset `ks_1`, and the operators of [`KEY_TRUST`] and
+        /// [`KEY_SEC`], each with its binding.
+        async fn seed_approval(pool: &PgPool) {
+            sqlx::raw_sql(
+                "INSERT INTO instance_security_policy \
+                   (instance_id, widening_second_approver, single_actor_mode) \
+                   VALUES ('019a9f3c-5b2e-7c41-9d8e-0123456789ab', true, false); \
+                 INSERT INTO tenant (id, name, secret_namespace, status) \
+                   VALUES ('ten_a', 'Tenant A', 'ns_a', 'enabled'); \
+                 INSERT INTO trust_keyset (id, tenant_id, name, status) \
+                   VALUES ('ks_1', 'ten_a', 'keyset-1', 'enabled'); \
+                 INSERT INTO admin_identity (id, status, created_at) VALUES \
+                   ('adm_trust', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'), \
+                   ('adm_sec', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+                   ('crd_adm_trust', 'adm_trust', 'key_adm_trust', 'ed25519', \
+                    'deployment/operator-ca', 'enabled'), \
+                   ('crd_adm_sec', 'adm_sec', 'key_adm_sec', 'ed25519', \
+                    'deployment/operator-ca', 'enabled'); \
+                 INSERT INTO admin_role_binding (id, admin_id, role, tenant_id, status) VALUES \
+                   ('rb_adm_trust', 'adm_trust', 'trust_admin', 'ten_a', 'enabled'), \
+                   ('rb_adm_sec', 'adm_sec', 'security_admin', NULL, 'enabled');",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        /// A keyset version create's body: the RFC 7517 appendix A.1 P-256
+        /// key, enabled from a minute before [`AT`], acknowledged.
+        fn version_body() -> String {
+            serde_json::json!({
+                "public_jwks": {"keys": [{
+                    "kty": "EC", "kid": "k1", "crv": "P-256",
+                    "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+                    "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+                }]},
+                "effective_at": (AT - 60) * 1_000_000,
+                "expires_at": null,
+                "status": "enabled",
+                "provenance": {"supplied_by": "operator", "via": ["upload"]},
+                "acknowledge_widening": true,
+            })
+            .to_string()
+        }
+
+        /// A keyset version create by [`KEY_TRUST`] under the gate, pending
+        /// (202): its approve path and the approve's body.
+        async fn pending_create(state: &AdminState) -> (String, String) {
+            let (status, _, body) =
+                send(state, KEY_TRUST, Method::POST, VERSIONS, &version_body()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            approval_of(&body)
+        }
+
+        /// The approve path and body of the pending operation of `body`, a
+        /// 202's.
+        fn approval_of(body: &serde_json::Value) -> (String, String) {
+            let operation = &body["operation"];
+            let approve = format!(
+                "/admin/v1/tenants/ten_a/operations/{}/approve",
+                operation["id"].as_str().unwrap()
+            );
+            let echo = serde_json::json!({
+                "request_digest": operation["request_digest"],
+                "expected_revision": operation["expected_revision"],
+            });
+            (approve, echo.to_string())
+        }
+
+        /// The reads a write runs before its transaction are bounded (the
+        /// S7 note, 2(c)): while a session holds a table they read in
+        /// `ACCESS EXCLUSIVE` mode (as a migration would; they wait for no
+        /// row lock), each answers 503 `auth_unavailable` with
+        /// `Retry-After: 1` by the `lock_timeout`, or by the
+        /// `statement_timeout` when that is the shorter, within
+        /// [200 ms, 2 s): `admin_credential` holds the credential check
+        /// ([`authenticate`]) of the approve and of a keyset version create;
+        /// `admin_role_binding` (the approver's lookup) and
+        /// `administrative_operation` (the operation's state) hold only the
+        /// approve's approval reads, after its credential check. Once the
+        /// lock is released, the approve applies and a create is pending
+        /// again. The session's own timeouts are set to none
+        /// ([`untimed_pool`]), so that a login role's or a database's
+        /// setting cannot answer first, and a read the bound misses waits
+        /// past the test's guard.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_the_reads_before_the_write() {
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let long = Duration::from_secs(30);
+            let hang = Duration::from_secs(10);
+            let pool = untimed_pool(&db, 2).await;
+            // One generator for every state of the test: the approve's IDs
+            // follow the pending create's.
+            let base = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (approve, echo) = pending_create(&base).await;
+            let version = version_body();
+            let approving = (KEY_SEC, approve.as_str(), echo.as_str());
+            let creating = (KEY_TRUST, VERSIONS, version.as_str());
+            for (table, requests) in [
+                ("admin_credential", vec![approving, creating]),
+                ("admin_role_binding", vec![approving]),
+                ("administrative_operation", vec![approving]),
+            ] {
+                let mut holder = db.pool().begin().await.unwrap();
+                // The table's name is one of the three above.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+                )))
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+                for (lock, statement) in [(bound, long), (long, bound)] {
+                    let state = base.clone().with_write_timeouts(lock, statement);
+                    for &(key, path, body) in &requests {
+                        let start = std::time::Instant::now();
+                        let (status, retry, answer) =
+                            tokio::time::timeout(hang, send(&state, key, Method::POST, path, body))
+                                .await
+                                .expect("the read waits no longer than its bound");
+                        let elapsed = start.elapsed();
+                        let case = format!("{table} {path} {lock:?} {statement:?}");
+                        assert_eq!(
+                            (status, retry.as_deref()),
+                            (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                            "{case} {answer}"
+                        );
+                        assert_eq!(answer, error("auth_unavailable"), "{case}");
+                        assert!(elapsed >= bound && elapsed < ceiling, "{case} {elapsed:?}");
+                    }
+                }
+                holder.rollback().await.unwrap();
+            }
+            let (status, retry, answer) = send(&base, KEY_SEC, Method::POST, &approve, &echo).await;
+            assert_eq!((status, retry), (StatusCode::OK, None), "{answer}");
+            assert_eq!(answer["result"], "applied");
+            let (status, _, answer) =
+                send(&base, KEY_TRUST, Method::POST, VERSIONS, &version).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// `key`'s `POST path` with `body` on `state`, whose pool has one
+        /// connection, sent while Stage A's permits are all held: once the
+        /// request is queued on Stage A's semaphore (`trust::keyset`'s
+        /// `STAGE_A_ACQUIRES` tells the test), the pool's one connection is
+        /// free, back at the session's own settings (none, [`untimed_pool`],
+        /// not a read transaction's bounds), and no session of the database
+        /// is in a transaction: the request holds no connection, snapshot or
+        /// lock while it waits. Then the permits are released, and the
+        /// answer is returned.
+        async fn sent_while_stage_a_is_held(
+            state: &AdminState,
+            pool: &PgPool,
+            (key, path, body): (&'static str, String, String),
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
+            use crate::trust::keyset::{STAGE_A_ACQUIRES, VALIDATION_WORKERS, stage_a_pool};
+
+            let hang = Duration::from_secs(10);
+            let (_statics, stage_a) = stage_a_pool().await;
+            let workers = u32::try_from(VALIDATION_WORKERS).unwrap();
+            let held = tokio::time::timeout(hang, stage_a.acquire_many(workers))
+                .await
+                .expect("Stage A has fewer permits than its workers")
+                .unwrap();
+            let (acquires, mut acquiring) = tokio::sync::mpsc::unbounded_channel();
+            let sending = tokio::spawn(STAGE_A_ACQUIRES.scope(acquires, {
+                let state = state.clone();
+                async move { send(&state, key, Method::POST, &path, &body).await }
+            }));
+            tokio::time::timeout(hang, acquiring.recv())
+                .await
+                .expect("the request never waited for Stage A")
+                .expect("the request ended without waiting for Stage A");
+            assert!(
+                !sending.is_finished(),
+                "the request parsed without a permit"
+            );
+            let mut connection = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
+                .await
+                .expect("the request holds the pool's one connection while it waits for Stage A")
+                .unwrap();
+            let (timeouts, in_transaction): (String, i64) = sqlx::query_as(
+                "SELECT current_setting('lock_timeout') || ' ' \
+                   || current_setting('statement_timeout'), \
+                   (SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND backend_type = 'client backend' \
+                       AND xact_start IS NOT NULL AND pid <> pg_backend_pid())",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            assert_eq!(timeouts, "0 0");
+            assert_eq!(in_transaction, 0, "a session is in a transaction");
+            drop(connection);
+            drop(held);
+            tokio::time::timeout(hang, sending)
+                .await
+                .expect("the request hangs with Stage A's permits free")
+                .unwrap()
+        }
+
+        /// The reads before a write's transaction end before Stage A (the S7
+        /// note, 2(c)), as [`sent_while_stage_a_is_held`] checks: a keyset
+        /// version create's credential check ([`authenticate`]) before its
+        /// upload is validated (pending, 202, under the gate), and the
+        /// approve's credential check and approval reads before the plan's
+        /// projection of a pending keyset version create is parsed (200).
+        /// Afterwards the session's settings are its own again.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_reads_before_the_write_end_before_stage_a() {
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let pool = untimed_pool(&db, 1).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let create = (KEY_TRUST, VERSIONS.to_owned(), version_body());
+            let (status, retry, answer) = sent_while_stage_a_is_held(&state, &pool, create).await;
+            assert_eq!((status, retry), (StatusCode::ACCEPTED, None), "{answer}");
+            let (approve, echo) = approval_of(&answer);
+            let approving = (KEY_SEC, approve, echo);
+            let (status, retry, answer) =
+                sent_while_stage_a_is_held(&state, &pool, approving).await;
+            assert_eq!((status, retry), (StatusCode::OK, None), "{answer}");
+            assert_eq!(answer["result"], "applied");
+            assert_eq!(session_timeouts(&pool).await, "0 0");
             pool.close().await;
             db.drop().await;
         }

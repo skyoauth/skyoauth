@@ -18,8 +18,9 @@
 //! pending. With the audit chain head held, a write times out after its
 //! own statements ran (the source's `UPDATE`, the approve's insert, seen
 //! as their table locks while the write waits), and they are rolled back.
-//! The approve's `prepare_approval` and the reads, outside the write's
-//! transaction, are not delayed; another operator's write is not either. A
+//! The approve's approval reads and the reads, outside the write's
+//! transaction, are not delayed (they take no row lock); another
+//! operator's write is not either. A
 //! `FOR SHARE` holder of the tenant and policy rows blocks no write. Once
 //! the holder ends, the same requests apply. With the audit chain head held,
 //! one valid request of each of the seventeen write routes
@@ -737,10 +738,10 @@ async fn a_held_keyset_row_bounds_the_keyset_version_create() {
 /// Under the gate: with the tenant row's status `UPDATE` held, the approve
 /// of a pending trust source create waits for the tenant row no longer
 /// than the `lock_timeout`, and the operation stays pending; its
-/// `prepare_approval`, outside the transaction, does not wait for the row
-/// (the approve of an unknown operation answers its 404, which it would
-/// never do while waiting: no timeout bounds that read), nor does the
-/// operation's read. With
+/// approval reads, in their own read transaction before the write's, do not
+/// wait for the row (the approve of an unknown operation answers its 404 at
+/// once: those reads take no row lock; a table lock they wait behind is the
+/// unit tests' of `admin_http::write`), nor does the operation's read. With
 /// two operation rows held `FOR UPDATE`, their cancel and reject time out
 /// the same way. Once the holders end, the three apply.
 #[tokio::test]
