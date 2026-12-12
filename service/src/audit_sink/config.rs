@@ -12,6 +12,7 @@ use std::{
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::{
     self, ClientConfig, RootCertStore,
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{
         CertificateDer, DnsName, PrivateKeyDer, ServerName,
         pem::{PemObject, SectionKind},
@@ -94,7 +95,8 @@ impl Name {
 /// reads the CA file and the optional client certificate and key files once
 /// and builds the TLS client configuration: the CA file's certificates are
 /// the only trust anchors, with `rustls`'s default protocol versions (TLS
-/// 1.2 and 1.3) and the `ring` provider.
+/// 1.2 and 1.3) and the `aws-lc-rs` provider, which offers the hybrid
+/// post-quantum key exchange X25519MLKEM768 first (`tls_provider`).
 ///
 /// `Debug` shows the number of CA certificates and whether a client
 /// certificate is configured, never the endpoint, a name, a path or key
@@ -329,11 +331,10 @@ impl SinkConfig {
         ca_sha256.sort();
         ca_sha256.dedup();
 
-        let builder =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("the ring provider supports the default protocol versions")
-                .with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the aws-lc-rs provider supports the default protocol versions")
+            .with_root_certificates(roots);
 
         let (client_config, client_cert_sha256) = match client_files {
             None => (builder.with_no_client_auth(), None),
@@ -588,6 +589,29 @@ fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
     PrivateKeyDer::from_pem(kind, der).ok_or(invalid)
 }
 
+/// The audit sink client's TLS provider: `rustls`'s `aws-lc-rs` provider
+/// with its default cipher suites, signature verification and key
+/// exchange groups, the hybrid post-quantum group X25519MLKEM768 moved to
+/// the front (docs/proposals/aws-lc-rs-migration-plan.md, PR 1). The
+/// provider's own order offers it last; first, the client sends its key
+/// share with one for X25519, so a sink with X25519 but without the hybrid
+/// group completes a fresh handshake without a retry when it selects
+/// X25519 (a sink that prefers P-256 can still ask for a P-256 share and
+/// cost a retry; `rustls` also remembers the group a server negotiated and
+/// may reuse it on a reconnect, so a reconnect to another backend under the
+/// same name may need one). TLS 1.2 never uses it.
+/// Passed to the configuration explicitly: no process-wide default
+/// provider is installed.
+fn tls_provider() -> CryptoProvider {
+    let preferred = aws_lc_rs::kx_group::X25519MLKEM768;
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() != preferred.name());
+    provider.kx_groups.insert(0, preferred);
+    provider
+}
+
 /// The lowercase hex SHA-256 of `der`.
 fn sha256_hex(der: &[u8]) -> String {
     Sha256::digest(der)
@@ -666,6 +690,28 @@ mod tests {
         assert_eq!(config.port(), 6514);
         assert!(config.host() == &Name::Dns("sink.example".into()));
         assert!(config.client_cert_sha256.is_none());
+    }
+
+    #[test]
+    fn the_client_offers_the_hybrid_post_quantum_group_first() {
+        use rustls::NamedGroup;
+        let config = with_endpoint(ENDPOINT).unwrap().unwrap();
+        let groups: Vec<NamedGroup> = config
+            .client_config()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
     }
 
     #[test]
@@ -872,6 +918,7 @@ mod tests {
             ("client_p256", fixture.private_key("client_p256_sec1")),
             ("client_ed25519", fixture.private_key("client_ed25519")),
             ("client_p384", fixture.private_key("client_p384")),
+            ("client_p521", fixture.private_key("client_p521")),
             ("client_rsa2048", fixture.private_key("client_rsa2048")),
             (
                 "client_rsa2048",
@@ -1448,13 +1495,13 @@ mod tests {
         let config = with_endpoint(ENDPOINT).unwrap().unwrap();
         assert_eq!(
             config.canonical_json(),
-            "{\"ca_sha256\":[\"14a7198864e29e13810d5ab91fb5aaffe4432ee4755529d6330542e71b43d67d\"],\
+            "{\"ca_sha256\":[\"05a357879d7b93164f27ea8a1a9511f82864c63a9d0f1571b3beedb6353744b5\"],\
              \"client_cert_sha256\":null,\"endpoint\":\"sink.example:6514\",\
              \"server_name\":\"sink.example\"}"
         );
         assert_eq!(
             hex(&config.digest()),
-            "d20ac87482188d5ef815cf2f8f24c67867f0c3bcfbad67c868428553adce462c"
+            "5bab5425256c42a6cb538fc3300bb571a412d46dfc974806772bfb0cd77d12a8"
         );
 
         // Two CAs out of order with a duplicate, a two-certificate client
@@ -1483,7 +1530,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex(&config.digest()),
-            "db0c9dde54575b79b67dc9d9e0a3409f2ec0c4577ef578d07a82724e065d5594"
+            "05872861f0f6f6181781f68b70759b720c1322c6dcd3d4a94d3abfa4ca92fe90"
         );
     }
 

@@ -234,7 +234,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   `CA:TRUE` certificate from a default `openssl req -x509` fails with
   `CaUsedAsEndEntity`. Other `PG*` variables (`PGHOST`, `PGUSER`,
   `PGSSLROOTCERT` and so on) are still read for settings the URL omits; put
-  what matters in the URL.
+  what matters in the URL. The database TLS is sqlx's `rustls` client with
+  the `aws-lc-rs` provider and that provider's default key exchange
+  order, X25519MLKEM768 last (sqlx builds the configuration itself).
 - The migrate URL and the runtime URL are checked and get this TLS default
   each on its own: nothing written in one is inherited by the other, and
   errors name the variable that was read. The ambient `PG*` variables
@@ -440,11 +442,22 @@ these variables after its start checks:
   client certificate file, the leaf and each intermediate, must parse as
   an X.509 certificate (as `rustls`'s certificate checks parse one), so a
   malformed intermediate is refused before the digest is computed.
-- The client key may be RSA of 2048 to 4096 bits (PKCS#8 or PKCS#1), ECDSA
-  on P-256 or P-384 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds the
-  `ring` provider signs with. Any other kind (ECDSA on P-521, Ed448, RSA
-  outside 2048 to 4096 bits) is refused as an unsupported key, and so is a
-  key that does not match the client certificate.
+- The client key may be RSA of 2048 to 8192 bits (PKCS#8 or PKCS#1), ECDSA
+  on P-256, P-384 or P-521 (PKCS#8 or SEC 1) or Ed25519 (PKCS#8), the kinds
+  the `aws-lc-rs` provider signs with, and the supported kinds. Any other
+  kind that the provider does not load (Ed448, ECDSA on another curve, RSA
+  outside 2048 to 8192 bits) is refused as an unsupported key, and so is a
+  key that does not match the client certificate. P-521 and RSA above 4096 bits came with the move from the
+  `ring` provider to `aws-lc-rs`
+  ([plan](docs/proposals/aws-lc-rs-migration-plan.md), PR 1); TLS is
+  outside the signature algorithm policy. The supported kinds are the ones
+  listed above. The sink does not restrict beyond what the provider loads
+  and verifies, so the provider also loads ML-DSA-44, -65 and -87 client
+  keys and its verifier has ML-DSA signature schemes for a peer
+  certificate: that is an unadvertised consequence of the provider, in both
+  directions (the client key and the sink's certificate), not a supported
+  kind, with no fixture or test here (tracked in the tasks: refuse or pin
+  ML-DSA client keys).
 - The endpoint's host is not an unspecified address: `0.0.0.0`, `[::]` and
   `[::ffff:0.0.0.0]` are refused. A DNS name, in the endpoint or the server
   name, is ASCII: a U-label (a name with non-ASCII characters) is refused;
@@ -473,11 +486,20 @@ these variables after its start checks:
   (`resolve`, `connect`, `handshake`, `certificate_untrusted`,
   `certificate_name`, `certificate_expired`, `protocol`, `peer_alert`,
   `write`, `drain`, `peer_silent`, `timeout`).
-- The sink's certificate must use a key the `ring` provider verifies (RSA,
-  ECDSA on P-256 or P-384, Ed25519): we do not offer the P-521 signature
-  schemes, so a sink certificate with a P-521 key fails validation, as
-  `peer_alert` when the sink answers with an alert (a review observation;
-  the test fixtures hold no P-521 certificate).
+- The sink's certificate must use a key the `aws-lc-rs` provider verifies
+  (the supported ones: RSA, ECDSA on P-256, P-384 or P-521, Ed25519; the
+  verifier also has ML-DSA schemes, not a supported kind, see above); a P-521 sink certificate
+  validates (a test fixture holds one, and so does a P-521 client key).
+- The client offers the key exchange groups X25519MLKEM768 (the hybrid
+  post-quantum group, preferred), X25519, P-256 and P-384, in that order,
+  with key shares for X25519MLKEM768 and X25519, so a sink with X25519 but
+  without the hybrid group completes a fresh handshake without a retry when
+  it selects X25519; a sink that supports X25519 but prefers P-256 can
+  still ask for a P-256 share and cost a retry. `rustls` remembers the group a server negotiated and
+  may offer only that share on a reconnect to the same name, so a
+  reconnect to another backend behind that name that supports neither the
+  remembered group may need a retry. TLS 1.2 uses the classical groups
+  only.
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.
