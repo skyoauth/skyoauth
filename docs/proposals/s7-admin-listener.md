@@ -328,7 +328,14 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   :391; its timer starts when `hyper` polls for a request head,
   `proto/h1/conn.rs`:216-235, so it bounds an idle keep-alive as well,
   inferred and pinned by a test). The lifetime calls the connection's
-  `graceful_shutdown`, so it closes only between requests.
+  `graceful_shutdown`, so it closes only between requests. A connection
+  that has sent no HTTP byte is idle there: `hyper`'s dispatcher closes a
+  connection with no read or write yet at `graceful_shutdown`
+  (`proto/h1/dispatch.rs`:91-100, `conn.rs`:200-204), so it closes at once
+  at the stop and at its lifetime (pinned by socket tests). A first head
+  partly read at the lifetime is not cut: finished within
+  `header_read_timeout` it is answered with `Connection: close`, and
+  otherwise that timeout closes the connection, with no byte.
 - **Item 4, ruled:** connection tasks live in an S7-owned `JoinSet`. On
   stop: stop accepting, `graceful_shutdown` every connection, wait the
   drain grace (G2: 10 s by default; the wait is min(grace, longest D)),
@@ -339,8 +346,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   grace: 10 s by default, 100 ms to 60 s, cut to the longest D if
   longer), not the longest D, and below a typical pod termination grace
   (30 s in Kubernetes), so the drain ends before the pod is killed. Idle
-  connections close at once; a request in flight may finish within the
-  grace; at the grace the `JoinSet` is aborted and its connections are
+  connections, those that have sent no HTTP byte included, close at once;
+  a request in flight may finish within the grace; at the grace the `JoinSet` is aborted and its connections are
   dropped unanswered: an aborted write is an unknown outcome (its
   transaction rolls back as its pool connection returns, or had already
   committed). A connection whose first request head was partly read when
@@ -566,9 +573,14 @@ handshake closes at its bound and returns its permit; a head not finished
 within `header_read_timeout` closes the connection, and so does an idle
 keep-alive past it (pins the inferred timer start); **a handler slower than
 that bound still answers** (item 3); at the lifetime an in-flight request
-is answered and the connection closes after it; requests over the in-flight
+is answered and the connection closes after it; a connection that has
+sent no HTTP byte closes at its lifetime with no byte, and its slot is
+free; at the lifetime a partly read head finished within
+`header_read_timeout` is answered (`Connection: close`) and one never
+finished is closed at that timeout; requests over the in-flight
 cap wait, then 503 with `Retry-After: 1`; on the drain an idle
-connection closes at once, a request in flight within the grace is
+connection, one that has sent no HTTP byte and one still in its handshake
+close at once, a request in flight within the grace is
 answered and one held past it is aborted at the grace (its connection
 dropped unanswered, the drain ended within the grace plus the abort); a
 client that never reads a large answer holds its connection only for the

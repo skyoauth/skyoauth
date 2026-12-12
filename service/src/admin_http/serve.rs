@@ -52,7 +52,11 @@
 //! close`, after which `hyper` closes it. At its lifetime the connection's
 //! `graceful_shutdown` runs: an idle connection closes at once, and one with
 //! a request in flight answers it (with `Connection: close`) and then
-//! closes. Neither cuts a request.
+//! closes. Neither cuts a request. A connection that has sent no HTTP byte
+//! is idle there (`hyper` closes a connection with no read or write yet at
+//! `graceful_shutdown`), at its lifetime and at the drain alike; one whose
+//! first head was partly read is answered if the head ends within
+//! `header_read_timeout`, which otherwise closes it.
 //!
 //! # The request deadline D
 //!
@@ -100,7 +104,8 @@
 //!
 //! When the shutdown future resolves, the loop stops accepting (the
 //! listener is dropped) and every connection's `graceful_shutdown` runs:
-//! idle keep-alive connections and handshakes close at once, a request in
+//! idle keep-alive connections, those that have sent no HTTP byte and
+//! handshakes close at once, a request in
 //! flight may be answered (with `Connection: close`). The loop waits for
 //! the `JoinSet` to empty for at most the drain grace (a [`ServeLimits`]
 //! limit, 10 s by default, below a typical pod termination grace, and at
@@ -1934,6 +1939,108 @@ mod tests {
         assert_eq!(
             busy.until_closed(Duration::from_secs(2)).await,
             Some(Vec::new())
+        );
+        served.shutdown().await.unwrap();
+    }
+
+    /// A connection that has sent no HTTP byte is idle to the drain: on
+    /// shutdown it closes at once, with no byte, and so does one still in
+    /// its handshake (no byte at all), long before the header read
+    /// timeout, the handshake timeout or the grace (all 5 s here); the
+    /// drain ends with them.
+    #[tokio::test]
+    async fn a_connection_that_sent_no_request_closes_at_once_on_stop() {
+        let bound = Duration::from_secs(5);
+        let limits = limits()
+            .with_header_read_timeout(bound)
+            .and_then(|limits| limits.with_handshake_timeout(bound))
+            .and_then(|limits| limits.with_drain_grace(bound))
+            .unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let mut untouched = Client::connect(served.addr, "alpha").await;
+        let mut silent = Client::open(served.addr).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let start = Instant::now();
+        let task = served.shutdown();
+        for (case, client) in [("untouched", &mut untouched), ("silent", &mut silent)] {
+            assert_eq!(
+                client.until_closed(Duration::from_millis(500)).await,
+                Some(Vec::new()),
+                "the {case} connection closes at once, with no byte"
+            );
+        }
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("the drain ends at once")
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    /// A connection that has sent no HTTP byte closes at its lifetime, with
+    /// no byte, before the header read timeout would close it, and its slot
+    /// is free then.
+    #[tokio::test]
+    async fn a_connection_that_sent_no_request_closes_at_its_lifetime() {
+        let lifetime = Duration::from_millis(600);
+        let limits = limits()
+            .with_lifetime(lifetime)
+            .and_then(|limits| limits.with_header_read_timeout(Duration::from_secs(5)))
+            .and_then(|limits| limits.with_max_connections(1))
+            .unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let start = Instant::now();
+        let mut untouched = Client::connect(served.addr, "alpha").await;
+        assert_eq!(
+            untouched.until_closed(Duration::from_secs(3)).await,
+            Some(Vec::new()),
+            "the untouched connection closes with no byte"
+        );
+        let closed = start.elapsed();
+        assert!(
+            closed >= lifetime && closed < lifetime + Duration::from_millis(400),
+            "{closed:?}"
+        );
+        let answer = first_answer(served.addr, "beta").await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        served.shutdown().await.unwrap();
+    }
+
+    /// At its lifetime a connection whose first head was partly read is not
+    /// idle to `hyper` and is not closed: a head finished within the header
+    /// read timeout is answered, with `Connection: close`, and the
+    /// connection then closes; one never finished is closed by the header
+    /// read timeout, with no byte.
+    #[tokio::test]
+    async fn at_its_lifetime_a_partly_read_head_is_answered_or_timed_out() {
+        let ms = Duration::from_millis;
+        let (lifetime, head_bound) = (ms(600), ms(1_500));
+        let limits = limits()
+            .with_lifetime(lifetime)
+            .and_then(|limits| limits.with_header_read_timeout(head_bound))
+            .unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let start = Instant::now();
+        let mut finished = Client::connect(served.addr, "alpha").await;
+        let mut abandoned = Client::connect(served.addr, "beta").await;
+        let part = b"GET /admin/v1/operators HTTP/1.1\r\nHost: admin.test\r\n";
+        finished.raw(part).await;
+        abandoned.raw(part).await;
+        tokio::time::sleep_until((start + ms(1_000)).into()).await;
+        finished.raw(b"\r\n").await;
+        let answer = finished.answer().await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-alpha"));
+        assert_eq!(answer.field("connection"), Some("close"));
+        assert_eq!(finished.until_closed(ms(500)).await, Some(Vec::new()));
+        assert_eq!(
+            abandoned.until_closed(ms(3_000)).await,
+            Some(Vec::new()),
+            "the abandoned head is closed with no byte"
+        );
+        let closed = start.elapsed();
+        assert!(
+            closed >= head_bound && closed < head_bound + ms(600),
+            "{closed:?}"
         );
         served.shutdown().await.unwrap();
     }
