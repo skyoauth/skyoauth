@@ -74,7 +74,12 @@ timeout (`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`, default 10 s,
 `persistence/config.rs`:447) + the statement bound + 10 s, so D is 50 s
 by default and at most 610 s, never below a configurable bound (**ruled
 (lead, 2026-12-12)**: derived, no constant under configurable bounds); the
-in-flight request cap (11). Constants (proposed): handshake timeout 10 s;
+in-flight request cap (11). Open for S7a-4: since S7a-3 the approve takes
+three sequential pool acquisitions (`authenticate`, the approval reads, the
+write) plus the Stage A wait of a keyset create's parse, and a keyset
+version create two plus its Stage A wait, while D budgets one
+acquisition: S7a-4 must account for it (re-derive D, or budget the
+acquisitions per phase). Constants (proposed): handshake timeout 10 s;
 `hyper`'s `header_read_timeout` 10 s (3); connection lifetime 300 s,
 closing only between requests (3); drain grace 10 s (the local
 transport's `SHUTDOWN_GRACE`, `local_transport/mod.rs`:731; that transport
@@ -140,8 +145,9 @@ create's credential check, one of `admin_role_binding` or
 `administrative_operation` the approve's approval reads, each 503 with
 `Retry-After: 1` within [200 ms, 2 s) by either bound) and
 `the_reads_before_the_write_end_before_stage_a` (a pool of one
-connection, Stage A's permits held: while the keyset create and then the
-approve wait on Stage A, the connection is free, at the session's own
+connection, Stage A's permits held: while the keyset create, the
+library's `prepare_approval` and then the approve wait on Stage A, the
+connection is free, at the session's own
 settings, and no session of the database is in a transaction) of
 `admin_http::write`. The operation reads take the caller's
 transaction (done by S7a-3: the crate-private `read_operation_in` and
@@ -526,7 +532,10 @@ section 2 and 4. Still open, each with a recommendation:
    edges, the sealed trait, the per-connection peer service, `JoinSet`,
    caps, header timeout, lifetime, deadline and in-flight layers, drain,
    the stub acceptor; source checks amended by TEST; `expect(dead_code)`
-   on the unused listener).
+   on the unused listener). The approve now takes three sequential pool
+   acquisitions (`authenticate`, the approval reads, the write) plus the
+   Stage A wait, and D budgets one acquisition: S7a-4 must account for it
+   (re-derive D or budget acquisitions per phase; 2(b), D).
 5. **Instance-identity route** (small).
 6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
 7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only

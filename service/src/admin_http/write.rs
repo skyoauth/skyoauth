@@ -2981,10 +2981,16 @@ mod tests {
         /// again. The session's own timeouts are set to none
         /// ([`untimed_pool`]), so that a login role's or a database's
         /// setting cannot answer first, and a read the bound misses waits
-        /// past the test's guard.
+        /// past the test's guard. The approve of an enabled version parses
+        /// the keyset's stored versions on the process-wide in-transaction
+        /// pool, so the test holds `trust::keyset`'s lock of those pools
+        /// throughout (its `STATICS` hazard), or a test of that module
+        /// holding every permit in the same process makes it
+        /// `ValidationBusy`.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_held_table_lock_bounds_the_reads_before_the_write() {
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
             let db = Db::create().await;
             seed_approval(db.pool()).await;
             let bound = Duration::from_millis(200);
@@ -3044,45 +3050,39 @@ mod tests {
             db.drop().await;
         }
 
-        /// `key`'s `POST path` with `body` on `state`, whose pool has one
-        /// connection, sent while Stage A's permits are all held: once the
-        /// request is queued on Stage A's semaphore (`trust::keyset`'s
-        /// `STAGE_A_ACQUIRES` tells the test), the pool's one connection is
-        /// free, back at the session's own settings (none, [`untimed_pool`],
-        /// not a read transaction's bounds), and no session of the database
-        /// is in a transaction: the request holds no connection, snapshot or
-        /// lock while it waits. Then the permits are released, and the
-        /// answer is returned.
-        async fn sent_while_stage_a_is_held(
-            state: &AdminState,
+        /// `work` (a request, or a library call) on `pool`, a pool of one
+        /// connection, run while every permit of `stage_a` (Stage A's pool,
+        /// taken by the caller with `trust::keyset`'s `stage_a_pool`, whose
+        /// lock it holds) is held: once `work` is queued on Stage A's
+        /// semaphore (`trust::keyset`'s `STAGE_A_ACQUIRES` tells the test),
+        /// the pool's one connection is free, back at the session's own
+        /// settings (none, [`untimed_pool`], not a read transaction's
+        /// bounds), and no session of the database is in a transaction:
+        /// `work` holds no connection, snapshot or lock while it waits. Then
+        /// the permits are released, and `work`'s output is returned.
+        async fn while_stage_a_is_held<T: Send + 'static>(
+            stage_a: &'static tokio::sync::Semaphore,
             pool: &PgPool,
-            (key, path, body): (&'static str, String, String),
-        ) -> (StatusCode, Option<String>, serde_json::Value) {
-            use crate::trust::keyset::{STAGE_A_ACQUIRES, VALIDATION_WORKERS, stage_a_pool};
+            work: impl Future<Output = T> + Send + 'static,
+        ) -> T {
+            use crate::trust::keyset::{STAGE_A_ACQUIRES, VALIDATION_WORKERS};
 
             let hang = Duration::from_secs(10);
-            let (_statics, stage_a) = stage_a_pool().await;
             let workers = u32::try_from(VALIDATION_WORKERS).unwrap();
             let held = tokio::time::timeout(hang, stage_a.acquire_many(workers))
                 .await
                 .expect("Stage A has fewer permits than its workers")
                 .unwrap();
             let (acquires, mut acquiring) = tokio::sync::mpsc::unbounded_channel();
-            let sending = tokio::spawn(STAGE_A_ACQUIRES.scope(acquires, {
-                let state = state.clone();
-                async move { send(&state, key, Method::POST, &path, &body).await }
-            }));
+            let working = tokio::spawn(STAGE_A_ACQUIRES.scope(acquires, work));
             tokio::time::timeout(hang, acquiring.recv())
                 .await
-                .expect("the request never waited for Stage A")
-                .expect("the request ended without waiting for Stage A");
-            assert!(
-                !sending.is_finished(),
-                "the request parsed without a permit"
-            );
+                .expect("the work never waited for Stage A")
+                .expect("the work ended without waiting for Stage A");
+            assert!(!working.is_finished(), "the work parsed without a permit");
             let mut connection = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
                 .await
-                .expect("the request holds the pool's one connection while it waits for Stage A")
+                .expect("the work holds the pool's one connection while it waits for Stage A")
                 .unwrap();
             let (timeouts, in_transaction): (String, i64) = sqlx::query_as(
                 "SELECT current_setting('lock_timeout') || ' ' \
@@ -3098,34 +3098,69 @@ mod tests {
             assert_eq!(in_transaction, 0, "a session is in a transaction");
             drop(connection);
             drop(held);
-            tokio::time::timeout(hang, sending)
+            tokio::time::timeout(hang, working)
                 .await
-                .expect("the request hangs with Stage A's permits free")
+                .expect("the work hangs with Stage A's permits free")
                 .unwrap()
         }
 
         /// The reads before a write's transaction end before Stage A (the S7
-        /// note, 2(c)), as [`sent_while_stage_a_is_held`] checks: a keyset
+        /// note, 2(c)), as [`while_stage_a_is_held`] checks: a keyset
         /// version create's credential check ([`authenticate`]) before its
-        /// upload is validated (pending, 202, under the gate), and the
-        /// approve's credential check and approval reads before the plan's
-        /// projection of a pending keyset version create is parsed (200).
-        /// Afterwards the session's settings are its own again.
+        /// upload is validated (pending, 202, under the gate); the library's
+        /// public `prepare_approval` of that pending create, on the
+        /// same one-connection pool, which releases its connection before
+        /// the plan's projection is parsed; and the approve's credential
+        /// check and approval reads before that parse (200). Afterwards the
+        /// session's settings are its own again. The test holds
+        /// `trust::keyset`'s lock of the process-wide pools throughout (its
+        /// `STATICS` hazard: the approve parses the stored versions on the
+        /// in-transaction pool).
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn the_reads_before_the_write_end_before_stage_a() {
+            use crate::jwk::DEFAULT_ALLOWED_ALGORITHMS;
+            use crate::operation::{ApprovalScope, Clock, OperationKind, prepare_approval};
+
+            let (_statics, stage_a) = crate::trust::keyset::stage_a_pool().await;
             let db = Db::create().await;
             seed_approval(db.pool()).await;
             let pool = untimed_pool(&db, 1).await;
             let state = AdminState::new(pool.clone(), Arc::new(Fixed))
                 .with_ids(Arc::new(SequentialIds::new()));
-            let create = (KEY_TRUST, VERSIONS.to_owned(), version_body());
-            let (status, retry, answer) = sent_while_stage_a_is_held(&state, &pool, create).await;
+            let creating = {
+                let state = state.clone();
+                async move { send(&state, KEY_TRUST, Method::POST, VERSIONS, &version_body()).await }
+            };
+            let (status, retry, answer) = while_stage_a_is_held(stage_a, &pool, creating).await;
             assert_eq!((status, retry), (StatusCode::ACCEPTED, None), "{answer}");
+            let operation_id = answer["operation"]["id"].as_str().unwrap().to_owned();
             let (approve, echo) = approval_of(&answer);
-            let approving = (KEY_SEC, approve, echo);
-            let (status, retry, answer) =
-                sent_while_stage_a_is_held(&state, &pool, approving).await;
+
+            let preparing = {
+                let pool = pool.clone();
+                async move {
+                    prepare_approval(
+                        &pool,
+                        KEY_SEC,
+                        ApprovalScope::Tenant("ten_a"),
+                        &operation_id,
+                        DEFAULT_ALLOWED_ALGORITHMS,
+                        Fixed.now(),
+                    )
+                    .await
+                }
+            };
+            let prepared = while_stage_a_is_held(stage_a, &pool, preparing)
+                .await
+                .unwrap();
+            assert_eq!(prepared.kind(), OperationKind::TrustKeysetVersionCreate);
+
+            let approving = {
+                let state = state.clone();
+                async move { send(&state, KEY_SEC, Method::POST, &approve, &echo).await }
+            };
+            let (status, retry, answer) = while_stage_a_is_held(stage_a, &pool, approving).await;
             assert_eq!((status, retry), (StatusCode::OK, None), "{answer}");
             assert_eq!(answer["result"], "applied");
             assert_eq!(session_timeouts(&pool).await, "0 0");

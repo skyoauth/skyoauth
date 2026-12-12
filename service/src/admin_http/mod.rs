@@ -226,9 +226,10 @@
 //! plan is parsed only once that transaction has ended, so a keyset
 //! create's parse waits for a Stage A worker holding no connection); a
 //! wait past a bound there is the same 503 with `Retry-After: 1`, before
-//! anything is written. Then
+//! anything is written. Then, in the write's transaction (after those
+//! bounded pre-reads have ended, and after its own timeouts' statement),
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
-//! in that transaction, a credential that is not usable being 401, the
+//! again, a credential that is not usable being 401, the
 //! bytes of no peer; then the write's new IDs from [`AdminState`]'s
 //! generator ([`RandomIds`] in production; a failure is 500, D1); then the
 //! one library call, with the state's allowed algorithm set (interim:
