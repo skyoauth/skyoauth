@@ -595,10 +595,11 @@ fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
 /// the front (docs/proposals/aws-lc-rs-migration-plan.md, PR 1). The
 /// provider's own order offers it last; first, the client sends its key
 /// share with one for X25519, so a sink with X25519 but without the hybrid
-/// group completes a fresh handshake without a retry (`rustls` remembers
-/// the group a server negotiated and may reuse it on a reconnect, so a
-/// reconnect to another backend under the same name may need one). TLS 1.2
-/// never uses it.
+/// group completes a fresh handshake without a retry when it selects
+/// X25519 (a sink that prefers P-256 can still ask for a P-256 share and
+/// cost a retry; `rustls` also remembers the group a server negotiated and
+/// may reuse it on a reconnect, so a reconnect to another backend under the
+/// same name may need one). TLS 1.2 never uses it.
 /// Passed to the configuration explicitly: no process-wide default
 /// provider is installed.
 fn tls_provider() -> CryptoProvider {
