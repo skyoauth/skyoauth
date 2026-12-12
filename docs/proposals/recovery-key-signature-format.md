@@ -683,11 +683,16 @@ proposed any more.
   [the open question](#open-question-randomized-signing) (the lead is
   putting it to the owner).
 - **Crypto agility question 1**, promoting slice 4 (`blocked`) to
-  release scope: open ([crypto agility](crypto-agility.md#questions)).
+  release scope: decided (the owner, 2026-12-12, all default
+  recommendations): promoted; the vocabulary and the `0002` `CHECK` carry
+  `blocked`, enforcement is not built
+  ([crypto agility](crypto-agility.md#questions)).
 - **Crypto agility question 2**, the introduction state of a key added
-  after the first release (which the pair's key would be): open.
+  after the first release (which the pair's key would be): decided (the
+  owner, 2026-12-12): a new key starts `allowed`.
 - **Crypto agility question 4**, the recovery key under the policy:
-  open (decision 3 above).
+  decided (the owner, 2026-12-12): the recovery key is exempt from the
+  policy (decision 3 above).
 - **The P-384 public-key encoding**: the raw 97-byte point is only
   recommended (section 3); the lead confirms it (decision 7).
 - **The exact policy key name for the pair**: `mldsa87+p384` is a
