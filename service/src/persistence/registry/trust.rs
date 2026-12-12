@@ -63,6 +63,19 @@ macro_rules! source_columns {
 }
 pub(super) use source_columns;
 
+/// The columns of a [`TrustSourceText`]: those of `source_columns!` but
+/// `proof_bounds`, an empty object, and the stored one as its `jsonb` text
+/// in `proof_bounds_text`, as the short disable returns them.
+macro_rules! source_text_columns {
+    () => {
+        "id, tenant_id, name, kind, exact_issuer, discovery_url, jwks_keyset_id, cluster_id, \
+         token_review_endpoint, ca_bundle_ref, ca_fingerprint, reviewer_credential_ref, \
+         review_timeout_ms, audiences, algorithms, '{}'::jsonb AS proof_bounds, \
+         proof_bounds::text AS proof_bounds_text, assertion_profile, \
+         stale_revocation_acknowledged, replay_mode, status, revision"
+    };
+}
+
 /// Creates a keyset at revision 1.
 #[cfg_attr(
     not(feature = "test-support"),
@@ -799,6 +812,51 @@ pub async fn get_trust_source<'e>(
     .ok_or(RegistryError::NotFound)
 }
 
+/// A trust source as the admin API's reads and the short disable answer it
+/// ([`crate::trust::source`]): every column as [`TrustSource`] reads it but
+/// `proof_bounds`, an empty object that stands for nothing stored, and the
+/// stored `proof_bounds` as the text PostgreSQL prints, not parsed, so the
+/// caller renders it ([`crate::trust::rendered_source`]) and no stored
+/// value that `serde_json` refuses (a number beyond `f64` range, nesting
+/// beyond its recursion limit) fails the read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrustSourceText {
+    /// The row, its `proof_bounds` an empty object.
+    pub(crate) source: TrustSource,
+    /// The stored `proof_bounds` as its `jsonb` text.
+    pub(crate) proof_bounds: String,
+}
+
+impl FromRow<'_, PgRow> for TrustSourceText {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            source: TrustSource::from_row(row)?,
+            proof_bounds: row.try_get("proof_bounds_text")?,
+        })
+    }
+}
+
+/// Reads a trust source of `tenant_id` by ID as [`TrustSourceText`], for
+/// the admin API's source read: [`get_trust_source`] but its
+/// `proof_bounds` as text. A missing row is [`RegistryError::NotFound`].
+/// Takes no lock and writes nothing.
+pub(crate) async fn read_trust_source_text<'e>(
+    executor: impl PgExecutor<'e>,
+    tenant_id: &str,
+    id: &str,
+) -> Result<TrustSourceText, RegistryError> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        source_text_columns!(),
+        " FROM trust_source WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(RegistryError::NotFound)
+}
+
 /// Lists the trust sources of `tenant_id` by ID.
 pub async fn list_trust_sources<'e>(
     executor: impl PgExecutor<'e>,
@@ -815,11 +873,12 @@ pub async fn list_trust_sources<'e>(
     )
 }
 
-/// The sources [`list_trust_source_page`] fetched, by ID, and whether the
-/// tenant holds a source after the last of them.
+/// The sources [`list_trust_source_page`] fetched, by ID, each with its
+/// `proof_bounds` as text ([`TrustSourceText`]), and whether the tenant
+/// holds a source after the last of them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TrustSourcePage {
-    pub(crate) sources: Vec<TrustSource>,
+    pub(crate) sources: Vec<TrustSourceText>,
     /// A further source exists after the last one fetched: the fetch was
     /// cut by its budget, or it is full and one follows. Never set on an
     /// empty fetch.
@@ -848,16 +907,19 @@ const SOURCE_PROBE: &str = concat!(
 );
 
 /// The rows of [`list_trust_source_page`]: every column of the sources of
-/// the tenant `$1` whose IDs are in `$2`, by ID byte-wise.
+/// the tenant `$1` whose IDs are in `$2`, by ID byte-wise, `proof_bounds`
+/// as its text ([`TrustSourceText`]).
 const SOURCE_ROWS: &str = concat!(
     "SELECT ",
-    source_columns!(),
+    source_text_columns!(),
     " FROM trust_source WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id COLLATE \"C\""
 );
 
 /// The leading trust sources of `tenant_id` by ID byte-wise (the order
 /// and cursor of [`list_trust_sources`]) that a page of the admin API may
-/// hold, each row whole: at most `page.limit()`, and while the running sum
+/// hold, each row whole (its `proof_bounds` as text, [`TrustSourceText`],
+/// so a stored value `serde_json` refuses fails no page): at most
+/// `page.limit()`, and while the running sum
 /// of their sizes as [`SOURCE_PROBE`] estimates them stays at most
 /// `fetch_budget`, but always the first, whatever its size.
 /// [`TrustSourcePage::more`] says whether a source follows the last one
@@ -1080,7 +1142,25 @@ mod tests {
             ),
             "{SOURCE_ROWS}"
         );
-        assert!(SOURCE_ROWS.contains(source_columns!()), "{SOURCE_ROWS}");
+        assert!(
+            SOURCE_ROWS.starts_with(concat!("SELECT ", source_text_columns!(), " FROM ")),
+            "{SOURCE_ROWS}"
+        );
+    }
+
+    /// The columns of a [`TrustSourceText`] are every column of
+    /// [`TrustSource`], in its order, but `proof_bounds`, an empty object,
+    /// and the stored one as its text, so a read decodes no stored
+    /// `proof_bounds` as JSON.
+    #[test]
+    fn the_source_text_columns_read_the_bounds_as_text() {
+        assert_eq!(
+            source_text_columns!(),
+            source_columns!().replace(
+                " proof_bounds,",
+                " '{}'::jsonb AS proof_bounds, proof_bounds::text AS proof_bounds_text,"
+            )
+        );
     }
 
     /// Neither statement of the summaries names the key set; the probe

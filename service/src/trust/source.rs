@@ -173,10 +173,12 @@
 //!   other fourteen members equal the stored row's. `proof_bounds` is
 //!   compared by the database's `jsonb` equality on the locked row
 //!   (`proof_bounds_equal`): key order does not count, numbers compare by
-//!   value (`1` equals `1.0`), and a stored number beyond `f64` precision
-//!   (only a row written outside the service, by raw SQL or a future
-//!   importer, can hold one) is compared exactly, so a caller's echo of the
-//!   row, which rounds it, is a change and widening (inferred). A disabled
+//!   value (`1` equals `1.0`), and a stored number the answer rounds (one
+//!   beyond `f64` precision that is not an integer from `i64::MIN` to
+//!   `u64::MAX`, which `serde_json` keeps exact; only a row written outside
+//!   the service, by raw SQL or a future importer, can hold one) is
+//!   compared exactly, so a caller's echo of the row, which rounds it, is a
+//!   change and widening (inferred). A disabled
 //!   source written with its stored members is disable-only too (inferred:
 //!   it widens nothing).
 //!   A disable-only update is not widening: it is applied at once with
@@ -422,16 +424,27 @@
 //! `serde_json` reads (only a row written outside the service holds
 //! either), keep their bytes, and the row is still disabled. Its answer is
 //! the row as written, `proof_bounds` rendered from its `jsonb` text as
-//! every answer renders it (a number beyond precision rounded) and a number
-//! beyond range, which no answer can hold, clamped to the largest finite
-//! `f64` of its sign; bounds that still cannot be rendered (nesting that
-//! reaches `serde_json`'s recursion limit of 128, or any other parse
-//! failure) answer `null` (lead ruling, 2026-12-11: the disable always
-//! applies; a valid source never stores `null` there). The stored value is
-//! unchanged either way. Any other column that fails to decode is still an
-//! error, and the write rolls back. The `GET` of such a row, the list `GET`
-//! of the page holding it and every full replace of it still fail to
-//! decode it (500; tasks, "S4 write router: open tasks", note (k)).
+//! every answer renders it (an integer from `i64::MIN` to `u64::MAX`
+//! exact, any other number the nearest `f64`, so one beyond `f64`
+//! precision rounded) and a number beyond range, which no answer can hold,
+//! clamped to the largest finite `f64` of its sign; bounds that still
+//! cannot be rendered (nesting that reaches `serde_json`'s recursion limit
+//! of 128, or any other parse failure) answer `null` (lead ruling,
+//! 2026-12-11: the disable always applies; a valid source never stores
+//! `null` there). The stored value is unchanged either way. Any other
+//! column that fails to decode is still an error, and the write rolls back.
+//!
+//! The admin API's trust source reads (the `GET` of a source and the list
+//! `GET`) read `proof_bounds` as text too and answer each source the same
+//! way (`rendered_source`). A row whose numbers are beyond `f64` precision
+//! only was always read (200, rounded as above); a row beyond `f64` range or nested
+//! too deep failed both reads (500, the list's for the whole page holding
+//! it) before they read the text, and now reads too: a number beyond range
+//! clamped, bounds that cannot be rendered `null` for that source alone,
+//! so no stored `proof_bounds` fails a read, and a page never loses its
+//! other sources for one such row. Every full replace of a row beyond range
+//! or too deep still fails to decode it (500; tasks, "S4 write router:
+//! open tasks", note (k)).
 //!
 //! `FOR SHARE` on the entry conflicts with the `UPDATE` that disables it,
 //! which takes a `FOR NO KEY UPDATE` row lock, and not with another
@@ -504,7 +517,9 @@
 //!   request layer's generated IDs, NUL rejection
 //!   and the tenant from the path (see [`crate::admin_http`], "Trust
 //!   sources"). The router's trust source reads (`GET` of both paths) go to
-//!   the registry directly, not through this module.
+//!   the registry directly, not through this module's writes: they read
+//!   `proof_bounds` as text and render each source with this module's
+//!   `rendered_source`, as the short disable answers it.
 //! - Widening: a trust source write counts as widening and needs an IR-054
 //!   approval by a second approver while `widening_second_approver` is on
 //!   (ruled by the user, 2026-11-22, relayed by the lead; this decides the
@@ -560,7 +575,7 @@
 
 use std::{borrow::Cow, fmt, time::SystemTime};
 
-use sqlx::{FromRow, Postgres, Row, Transaction, postgres::PgRow, types::Json};
+use sqlx::{Postgres, Row, Transaction, types::Json};
 use url::Url;
 
 use super::keyset::TENANT_ENABLED;
@@ -580,7 +595,8 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     AuditActor, EgressPurpose, InvariantKind, JsonObject, NewTrustSource, RegistryError, Status,
-    TrustSource, TrustSourceChanges, append_audit_event, create_trust_source, update_trust_source,
+    TrustSource, TrustSourceChanges, TrustSourceText, append_audit_event, create_trust_source,
+    update_trust_source,
 };
 
 /// The member name of a trust source's discovery URL, as errors name it.
@@ -1524,40 +1540,49 @@ async fn lock_source_revision(
     Ok(())
 }
 
-/// The row [`DISABLE_SOURCE`] returns, as the short disable answers it:
+/// A source read with its `proof_bounds` as text (the row
+/// [`DISABLE_SOURCE`] returns, and the admin API's trust source reads,
+/// [`TrustSourceText`]), as the short disable and those reads answer it:
 /// every column as [`TrustSource`] reads it, but `proof_bounds`, which
 /// [`rendered_bounds`] reads from its `jsonb` text.
 ///
-/// Any other column that does not decode is an error, as for any read: the
-/// write rolls back. Stored bounds that cannot be rendered are not: the
-/// source is answered with
+/// Any other column that does not decode has failed the read already, as
+/// for any read (the short disable then rolls back, a read is 500). Stored
+/// bounds that cannot be rendered are no error: the source is answered with
 /// [`DisabledSource::proof_bounds_rendered`] false and an empty
-/// `proof_bounds`, and the write stands.
-fn disabled_source(row: &PgRow) -> Result<DisabledSource, SourceWriteError> {
-    let mut source = TrustSource::from_row(row)?;
-    let text: &str = row.try_get("proof_bounds_text")?;
-    let rendered = rendered_bounds(text);
+/// `proof_bounds`, and the short disable stands; a page of the list loses
+/// no other source for it.
+pub(crate) fn rendered_source(stored: TrustSourceText) -> DisabledSource {
+    let TrustSourceText {
+        mut source,
+        proof_bounds,
+    } = stored;
+    let rendered = rendered_bounds(&proof_bounds);
     let proof_bounds_rendered = rendered.is_some();
     source.proof_bounds = rendered.unwrap_or_default();
-    Ok(DisabledSource {
+    DisabledSource {
         source,
         proof_bounds_rendered,
-    })
+    }
 }
 
-/// The short disable's answer of a stored `proof_bounds`, from its `jsonb`
-/// text (lead ruling, 2026-12-11): as every answer renders it, each number
-/// the nearest `f64` through `serde_json`, but a number beyond `f64` range,
-/// which `serde_json` refuses and only a row written outside the service
-/// holds, renders as the largest finite `f64` of its sign
-/// ([`saturated_numbers`]). The stored value is never written: the answer
-/// may show a rounded or clamped number, the row keeps the stored one.
+/// The answer of a stored `proof_bounds`, the short disable's and the trust
+/// source reads', from its `jsonb` text (lead ruling, 2026-12-11): as every
+/// answer renders it through `serde_json` (without `arbitrary_precision`),
+/// an integer written without a fraction or an exponent from `i64::MIN` to
+/// `u64::MAX` exact (`9007199254740993` answers `9007199254740993`), and
+/// any other number, an integer beyond those or one with a fraction or an
+/// exponent, the nearest `f64`; but a number beyond `f64` range, which
+/// `serde_json` refuses and only a row written outside the service holds,
+/// renders as the largest finite `f64` of its sign ([`saturated_numbers`]).
+/// The stored value is never written: the answer may show a rounded or
+/// clamped number, the row keeps the stored one.
 ///
 /// `None` when the text still does not parse into a JSON object: nesting
 /// that reaches `serde_json`'s recursion limit (128 levels; 127 parse, and
 /// PostgreSQL's `jsonb` takes far deeper), or any other parse failure (lead
 /// ruling, 2026-12-11: the disable always applies, and its answer then
-/// carries `null`).
+/// carries `null`; a read answers `null` for that source alone).
 fn rendered_bounds(text: &str) -> Option<JsonObject> {
     serde_json::from_str(&saturated_numbers(text)).ok()
 }
@@ -1895,9 +1920,9 @@ pub async fn submit_update_source_with_flagged_event(
 /// nested deeper than `serde_json` reads (only a row written outside the
 /// service holds either), keep their stored bytes, and the row is still
 /// disabled. The answer is the row as written, as every answer renders it,
-/// but `proof_bounds` from its `jsonb` text: a number beyond precision
-/// rounded, one beyond range clamped to the largest finite `f64` of its
-/// sign; bounds that still cannot be rendered (nesting that reaches
+/// but `proof_bounds` from its `jsonb` text: an integer from `i64::MIN` to
+/// `u64::MAX` exact, any other number beyond `f64` precision rounded, one
+/// beyond range clamped to the largest finite `f64` of its sign; bounds that still cannot be rendered (nesting that reaches
 /// `serde_json`'s recursion limit of 128, or any other parse failure) are
 /// no error: the disable is written all the same, and the answer says so
 /// ([`DisabledSource::proof_bounds_rendered`] false, answered `null`; see
@@ -1923,12 +1948,15 @@ pub async fn submit_disable_source(
 
 /// What the short disable ([`submit_disable_source`]) answers: the source
 /// as written, and whether its stored `proof_bounds` could be rendered.
+/// The admin API's trust source reads answer each source they read the same
+/// way (`rendered_source`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisabledSource {
-    /// The row as written. Its `proof_bounds` is the stored value as the
-    /// answer renders it (a number beyond `f64` precision rounded, one
-    /// beyond its range clamped), or, when `proof_bounds_rendered` is
-    /// false, an empty object that stands for nothing stored.
+    /// The row as written (or read). Its `proof_bounds` is the stored value
+    /// as the answer renders it (an integer from `i64::MIN` to `u64::MAX`
+    /// exact, any other number beyond `f64` precision rounded, one beyond
+    /// its range clamped), or, when `proof_bounds_rendered` is false, an
+    /// empty object that stands for nothing stored.
     pub source: TrustSource,
     /// False when the stored `proof_bounds` cannot be rendered (nesting
     /// that reaches `serde_json`'s recursion limit of 128, or any other
@@ -1976,7 +2004,7 @@ async fn submit_update_steps(
             // before the write; its returned row is read for the answer only.
             lock_tenant_enabled(transaction, tenant_id).await?;
             lock_source_revision(transaction, tenant_id, id, expected_revision).await?;
-            let row = sqlx::query(DISABLE_SOURCE)
+            let row: TrustSourceText = sqlx::query_as(DISABLE_SOURCE)
                 .bind(tenant_id)
                 .bind(id)
                 .fetch_one(&mut **transaction)
@@ -1986,7 +2014,7 @@ async fn submit_update_steps(
             let DisabledSource {
                 source,
                 proof_bounds_rendered,
-            } = disabled_source(&row)?;
+            } = rendered_source(row);
             let event = unstamped(requester, UPDATE_ACTION, Some(expected_revision), &source);
             let flagged = Vec::new();
             (
@@ -2510,6 +2538,26 @@ mod tests {
         }
     }
 
+    /// An integer from `i64::MIN` to `u64::MAX` renders exact, beyond `f64`
+    /// precision too; an integer beyond them, and a number with a fraction
+    /// or an exponent, renders as the nearest `f64`.
+    #[test]
+    fn the_rendered_bounds_keep_64_bit_integers_exact() {
+        let rendered = rendered_bounds(
+            "{\"a\": 9007199254740993, \"b\": 18446744073709551615, \
+             \"c\": -9223372036854775808, \"d\": 18446744073709551616, \
+             \"e\": -9223372036854775809, \"f\": 9007199254740993.0, \"g\": 9007199254740993e0}",
+        )
+        .unwrap();
+        let text = serde_json::to_string(&rendered).unwrap();
+        assert_eq!(
+            text,
+            "{\"a\":9007199254740993,\"b\":18446744073709551615,\
+             \"c\":-9223372036854775808,\"d\":1.8446744073709552e+19,\
+             \"e\":-9.223372036854776e+18,\"f\":9007199254740992.0,\"g\":9007199254740992.0}"
+        );
+    }
+
     /// `{"a": ` then `depth` nested arrays, as `jsonb` prints them: the
     /// object is one more level.
     fn nested(depth: usize, inner: &str) -> String {
@@ -2542,6 +2590,58 @@ mod tests {
             rendered_bounds(&nested(100, "1")).unwrap(),
             serde_json::from_str::<JsonObject>(&nested(100, "1")).unwrap()
         );
+    }
+
+    /// A source read with its `proof_bounds` as text, as the short disable
+    /// and the trust source reads answer it: every other column as read,
+    /// `proof_bounds` rendered (a number beyond range clamped) and
+    /// `proof_bounds_rendered` true, or, for bounds that cannot be rendered,
+    /// an empty object and `proof_bounds_rendered` false; the read's
+    /// placeholder never shows through.
+    #[test]
+    fn a_source_read_as_text_renders_its_bounds_or_says_it_cannot() {
+        let huge = digits("1", 400);
+        let read = |text: String| {
+            let mut source = stored(Status::Disabled);
+            source.proof_bounds = object(serde_json::json!({"placeholder": true}));
+            rendered_source(TrustSourceText {
+                source,
+                proof_bounds: text,
+            })
+        };
+        let expected = |bounds: serde_json::Value| {
+            let mut source = stored(Status::Disabled);
+            source.proof_bounds = object(bounds);
+            source
+        };
+        let text =
+            format!("{{\"max_ttl_s\": {huge}, \"skew\": [-{huge}, 1.5], \"s\": \"{huge}\"}}");
+        assert_eq!(
+            read(text),
+            DisabledSource {
+                source: expected(serde_json::json!({
+                    "max_ttl_s": f64::MAX, "skew": [-f64::MAX, 1.5], "s": huge
+                })),
+                proof_bounds_rendered: true,
+            }
+        );
+        assert_eq!(
+            read("{\"a\": 1, \"b\": [true]}".to_owned()),
+            DisabledSource {
+                source: stored(Status::Disabled),
+                proof_bounds_rendered: true,
+            }
+        );
+        for text in [nested(127, "1"), nested(199, &huge), "[1]".to_owned()] {
+            assert_eq!(
+                read(text.clone()),
+                DisabledSource {
+                    source: expected(serde_json::json!({})),
+                    proof_bounds_rendered: false,
+                },
+                "{text}"
+            );
+        }
     }
 
     /// Q2: a disable that changes nothing else is not widening; an enable,

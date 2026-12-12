@@ -5093,19 +5093,18 @@ fn sw_assert_disable_written(
 /// that revision, every other column its text byte for byte, `proof_bounds`
 /// included; one `trust_source.update` event of `adm_trust` from the
 /// revision to the next, outcome `success` ([`sw_updated`]); and nothing
-/// else in the ledger. When `read` is given, the single `GET` of the source
-/// by [`TRUST`] after each is that error, the catalogue's bytes, writing
-/// nothing.
+/// else in the ledger. When `read` is true, the single `GET` of the source
+/// by [`TRUST`] after each is 200 with the bare source object, the object
+/// the write answered (so `proof_bounds` `answered` too), writing nothing.
 async fn sw_short_disable_of_raw_bounds(
     bounds: &str,
     marks: &[&str],
     answered: &Value,
-    read: Option<&super::wire_fixture::WireError>,
+    read: bool,
 ) {
     use axum::http::StatusCode;
 
     use super::ledger::{assert_unchanged, ledger as whole};
-    use super::wire_fixture::assert_wire_error;
 
     let (db, pool, router) = ow_fixture().await;
     ow_tenant_operations(&router, &pool, &[]).await;
@@ -5164,9 +5163,15 @@ async fn sw_short_disable_of_raw_bounds(
             let after = whole(&pool).await;
             sw_assert_disable_written(&before, &after, &what);
 
-            if let Some(read) = read {
+            if read {
                 let get = ow_get(&router, TRUST, &sw_uri(Some(source))).await;
-                assert_wire_error(&get, read, &format!("{what}: its GET"));
+                assert_eq!(
+                    get.status,
+                    StatusCode::OK,
+                    "{what}: its GET: {:?}",
+                    get.body
+                );
+                assert_eq!(get.json(), expected, "{what}: its GET");
                 assert_unchanged(&format!("{what}: its GET"), &after, &whole(&pool).await);
             }
         }
@@ -5185,13 +5190,11 @@ async fn sw_short_disable_of_raw_bounds(
 /// `proof_bounds` holds each number clamped to the largest finite `f64` of
 /// its sign (`saturated_numbers`, `MAX_FINITE`): `max_ttl_s`
 /// `1.7976931348623157e308`, `skew` `-1.7976931348623157e308`, compared as
-/// JSON numbers. The single `GET` of the row is 500 `server_error`, which
-/// writes nothing: its `proof_bounds` does not decode (the module docs,
-/// "The short disable"; the tasks' S4 write router note (k)). That `GET`
-/// answer is the documented current behaviour, to change with the reads fix
-/// (the single and list `GET` of such a row answering 200): when that
-/// lands, this assertion flips by a deliberate edit of this test, not by
-/// surprise.
+/// JSON numbers. The single `GET` of the row is 200 with the bare source
+/// object, the one the write answered, its `proof_bounds` clamped the same
+/// way (the trust source reads render a stored number beyond range as the
+/// disable's answer does), and writes nothing. It was 500 `server_error`
+/// until the reads fix (PR #339), which flipped this assertion.
 #[tokio::test]
 async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_answers_them_clamped()
  {
@@ -5204,7 +5207,7 @@ async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_a
             &format!("\"skew\": {negative}"),
         ],
         &json!({"max_ttl_s": f64::MAX, "skew": -f64::MAX}),
-        Some(&super::wire_fixture::wire_error("server_error")),
+        true,
     )
     .await;
 }
@@ -5218,17 +5221,17 @@ async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_a
 /// nothing else written. The answer's `proof_bounds` is `null`: the stored
 /// bounds cannot be rendered (`rendered_bounds` is `None`,
 /// `DisabledSource::proof_bounds_rendered` false), and the disable stands.
-/// The single `GET` of the row is 500 `server_error`, which writes nothing
-/// (the module docs, "The short disable"): the documented current
-/// behaviour, to change with the reads fix (200 with `proof_bounds` per its
-/// scan and `null` rules), when this assertion flips by a deliberate edit.
+/// The single `GET` of the row is 200 with the bare source object, the one
+/// the write answered, its `proof_bounds` `null` for this source alone, and
+/// writes nothing. It was 500 `server_error` until the reads fix (PR #339),
+/// which flipped this assertion.
 #[tokio::test]
 async fn a48_pos_a_short_disable_of_stored_bounds_too_deep_to_render_applies_and_answers_null() {
     sw_short_disable_of_raw_bounds(
         &sw_deep_bounds(),
         &[&"{\"d\": ".repeat(SW_DEEP), "\"max_ttl_s\": 600"],
         &Value::Null,
-        Some(&super::wire_fixture::wire_error("server_error")),
+        true,
     )
     .await;
 }
@@ -5241,7 +5244,8 @@ async fn a48_pos_a_short_disable_of_stored_bounds_too_deep_to_render_applies_and
 /// (the stored digits kept), one `trust_source.update` event with outcome
 /// `success`, nothing else written. The answer's `proof_bounds` holds each
 /// number as the nearest `f64` (`2^64` and `0.1`, compared as JSON
-/// numbers). Its single `GET` is not pinned here.
+/// numbers). Its single `GET` is 200 with that same object, writing
+/// nothing.
 #[tokio::test]
 async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_precision_applies_and_answers_them_rounded()
  {
@@ -5252,7 +5256,7 @@ async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_precision_applies_a
             "\"skew\": 0.1000000000000000055511151231257827",
         ],
         &json!({"max_ttl_s": 18_446_744_073_709_551_616.0_f64, "skew": 0.1}),
-        None,
+        true,
     )
     .await;
 }

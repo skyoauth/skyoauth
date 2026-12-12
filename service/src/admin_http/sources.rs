@@ -33,6 +33,12 @@
 //! so both see one snapshot. A page holds at most `limit` sources and its
 //! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes but for a
 //! single larger source; its `next` is set exactly when a source follows.
+//! Both read `proof_bounds` as text and answer each source as the short
+//! disable does ([`rendered`]): a stored number beyond `f64` range clamped
+//! to the largest finite `f64` of its sign, and bounds that cannot be
+//! rendered (nesting to `serde_json`'s recursion limit or deeper) `null`,
+//! for that source alone, so a page never loses its other sources for one
+//! such row, and a page measures each element as rendered.
 
 use std::str::FromStr;
 
@@ -57,11 +63,12 @@ use crate::ids::IdKind;
 use crate::operation::{Gated, Submission};
 use crate::persistence::registry::{
     AssertionProfile, JsonObject, NewTrustSource, ReplayMode, TrustSource, TrustSourceChanges,
-    TrustSourceKind, TrustSourcePage, get_trust_source, list_trust_source_page,
+    TrustSourceKind, TrustSourcePage, TrustSourceText, list_trust_source_page,
+    read_trust_source_text,
 };
 use crate::trust::{
-    SourceWriteError, submit_create_source_with_flagged_event, submit_disable_source,
-    submit_update_source_with_flagged_event,
+    SourceWriteError, rendered_source, submit_create_source_with_flagged_event,
+    submit_disable_source, submit_update_source_with_flagged_event,
 };
 
 /// The `deserialize_with` of a body's `kind`, `assertion_profile` and
@@ -455,9 +462,17 @@ pub(super) async fn list(
             .await
             .map_err(store)?;
     end_read(transaction).await?;
-    let sources = sources.into_iter().map(SourceObject::from).collect();
+    let sources = sources.into_iter().map(rendered).collect();
     let page = trimmed(sources, more, SOURCES_PAGE_BUDGET).map_err(unwritable)?;
     Ok(Json(page))
+}
+
+/// The object of a source read with its `proof_bounds` as text, as the
+/// short disable answers it ([`rendered_source`]): a stored number beyond
+/// `f64` range clamped, and bounds that cannot be rendered `null`, for this
+/// source alone. A page measures each element as rendered here.
+fn rendered(stored: TrustSourceText) -> SourceObject {
+    SourceObject::from(rendered_source(stored))
 }
 
 /// `GET /admin/v1/tenants/{tenant}/trust-sources/{source}`: the source, as
@@ -472,11 +487,11 @@ pub(super) async fn read(
     let Path((tenant_id, source_id)) = parameter(path)?;
     no_nul([tenant_id.as_str(), source_id.as_str()])?;
     let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
-    let source = get_trust_source(&mut *transaction, &tenant_id, &source_id)
+    let source = read_trust_source_text(&mut *transaction, &tenant_id, &source_id)
         .await
         .map_err(store)?;
     end_read(transaction).await?;
-    Ok(Json(SourceObject::from(source)))
+    Ok(Json(rendered(source)))
 }
 
 #[cfg(test)]
@@ -869,12 +884,116 @@ mod tests {
     #[test]
     fn a_page_holds_the_sources_its_written_body_fits() {
         let pads = [100, 0, 300, 50, 7];
-        let count = pads.len();
         let sources = || -> Vec<SourceObject> {
             (pads.iter().enumerate())
                 .map(|(n, pad)| page_source(n, *pad))
                 .collect()
         };
+        assert_pages_fit(&sources);
+        // No source: the envelope and `null`.
+        let page = trimmed(Vec::new(), false, 0).unwrap();
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"sources":[],"next":null}"#
+        );
+        assert_eq!(PAGE_ENVELOPE, r#"{"sources":[],"next":}"#.len());
+        // The number beyond `u64` is written with an exponent.
+        let one = serde_json::to_string(&page_source(0, 0)).unwrap();
+        assert!(one.contains(r#""big":1.8446744073709552e+19"#), "{one}");
+    }
+
+    /// The source `n` of [`page_source`], read with its `proof_bounds` as
+    /// the text `bounds` ([`rendered`]).
+    fn rendered_page_source(n: usize, bounds: String) -> SourceObject {
+        let source = TrustSource {
+            id: page_source(n, 0).id().to_owned(),
+            tenant_id: "ten_a".into(),
+            name: format!("source-{n}"),
+            kind: TrustSourceKind::UploadedJwks,
+            exact_issuer: "https://issuer.example".into(),
+            discovery_url: None,
+            jwks_keyset_id: Some("ks_1".into()),
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://identity.example.com".into()],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds: JsonObject::new(),
+            assertion_profile: AssertionProfile::ReusableJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::Reusable,
+            status: Status::Enabled,
+            revision: 1,
+        };
+        rendered(TrustSourceText {
+            source,
+            proof_bounds: bounds,
+        })
+    }
+
+    /// A page of sources read with their `proof_bounds` as text measures
+    /// each as rendered, as it writes it: a number beyond `f64` range
+    /// clamped (a stored text far longer than its element), bounds nested
+    /// beyond `serde_json`'s recursion limit `null`, beside sources that
+    /// render as stored, and a number beyond `u64` (an element longer than
+    /// its stored text). Each element is exactly its rendering, and every
+    /// page body fits its budget as written.
+    #[test]
+    fn a_page_measures_each_source_as_rendered() {
+        let huge = "9".repeat(400);
+        let deep = format!("{{\"d\": {}1{}}}", "[".repeat(200), "]".repeat(200));
+        let bounds = [
+            format!("{{\"n\": {huge}, \"m\": [-{huge}], \"s\": \"{huge}\"}}"),
+            deep.clone(),
+            "{\"max_ttl_s\": 600}".to_owned(),
+            format!(
+                "{{\"big\": [{}], \"pad\": \"{}\"}}",
+                ["18446744073709551617"; 5].join(", "),
+                "x".repeat(90)
+            ),
+            deep,
+        ];
+        let sources = || -> Vec<SourceObject> {
+            (bounds.iter().enumerate())
+                .map(|(n, text)| rendered_page_source(n, text.clone()))
+                .collect()
+        };
+        let written: Vec<Value> = sources()
+            .iter()
+            .map(|source| serde_json::to_value(source).unwrap()["proof_bounds"].clone())
+            .collect();
+        let max = f64::MAX;
+        assert_eq!(
+            written,
+            [
+                json!({"n": max, "m": [-max], "s": huge}),
+                Value::Null,
+                json!({"max_ttl_s": 600}),
+                json!({"big": vec![1.8446744073709552e19; 5], "pad": "x".repeat(90)}),
+                Value::Null,
+            ]
+        );
+        let first = serde_json::to_string(&sources()[0]).unwrap();
+        assert!(
+            first.contains(r#""m":[-1.7976931348623157e+308],"n":1.7976931348623157e+308"#),
+            "{first}"
+        );
+        // Clamped, far shorter than stored; beyond `u64`, longer.
+        let len = |value: &Value| serde_json::to_string(value).unwrap().len();
+        assert!(len(&written[0]) + 700 < bounds[0].len(), "{first}");
+        assert!(len(&written[3]) > bounds[3].len(), "{}", bounds[3]);
+        assert_pages_fit(&sources);
+    }
+
+    /// For every budget at, one byte below and one byte above each prefix's
+    /// written body of `sources()`, the page is that prefix, written exactly
+    /// as measured, and its `next` is its last ID exactly when a source
+    /// follows it (one left out, or `more`).
+    fn assert_pages_fit(sources: &dyn Fn() -> Vec<SourceObject>) {
+        let count = sources().len();
         let ids: Vec<String> = sources().iter().map(|s| s.id().to_owned()).collect();
         for more in [false, true] {
             let written = |taken: usize| {
@@ -900,15 +1019,5 @@ mod tests {
                 assert_eq!(page.next, next, "{more} {budget}");
             }
         }
-        // No source: the envelope and `null`.
-        let page = trimmed(Vec::new(), false, 0).unwrap();
-        assert_eq!(
-            serde_json::to_string(&page).unwrap(),
-            r#"{"sources":[],"next":null}"#
-        );
-        assert_eq!(PAGE_ENVELOPE, r#"{"sources":[],"next":}"#.len());
-        // The number beyond `u64` is written with an exponent.
-        let one = serde_json::to_string(&page_source(0, 0)).unwrap();
-        assert!(one.contains(r#""big":1.8446744073709552e+19"#), "{one}");
     }
 }
