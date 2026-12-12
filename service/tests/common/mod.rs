@@ -320,12 +320,14 @@ impl TestDb {
     /// transaction of a multi-statement query.
     ///
     /// A role that is not a superuser needs `pg_signal_backend` for the
-    /// `WITH (FORCE)`: without it, a failing role-based test whose login
-    /// role (the member of its `<db>_runtime` group, see
-    /// [`TestDb::runtime_login`]) still has a session connected cannot
-    /// drop its database (SQLSTATE 42501), and the database and roles are
-    /// left behind. The README's `GRANT pg_signal_backend TO <role>` row
-    /// lists the tests that hold such sessions.
+    /// `WITH (FORCE)`: without it, the cleanup can leave the database and
+    /// roles behind if a session the cleanup role cannot signal remains
+    /// connected through the five-second retry window (SQLSTATE 42501).
+    /// The usual case is a failing role-based test whose login role (the
+    /// member of its `<db>_runtime` group, see
+    /// [`TestDb::runtime_login`]) still has a session connected. The
+    /// README's `GRANT pg_signal_backend TO <role>` row lists the tests
+    /// that hold such sessions.
     fn cleanup_statements(&self) -> Vec<String> {
         let database = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
         let roles = self
