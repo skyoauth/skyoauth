@@ -271,8 +271,8 @@
 //! - **The identity read is every bound operator's**
 //!   (`a22_neg_the_identity_read_is_every_bound_operators_and_no_header_changes_it`):
 //!   every usable credential with an enabled binding (the instance
-//!   `security_admin` and `auditor`, each tenant role of `ten_a` and
-//!   `ten_b`) reads exactly `{"instance_id": ...}` (200), without and with
+//!   `security_admin` and `auditor`, and each of the four tenant roles of
+//!   `ten_a` and of `ten_b`) reads exactly `{"instance_id": ...}` (200), without and with
 //!   a query, the same bytes with every header set; a usable credential
 //!   whose only binding is on a disabled tenant gets the 403 of an instance
 //!   `auditor`'s operator list; no peer, a never-registered key, a
@@ -3563,6 +3563,56 @@ async fn a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential
 /// only binding does not count for the identity read.
 const OFF_TENANT: u8 = 0x47;
 
+/// `adm_idn_provider_a`, `adm_idn_provider_b` and `adm_idn_client_b`: the
+/// tenant roles the fixture does not seed, so that each tenant has all four.
+const IDN_PROVIDER_A: u8 = 0x48;
+const IDN_PROVIDER_B: u8 = 0x49;
+const IDN_CLIENT_B: u8 = 0x4a;
+
+/// The controls of the identity reads, added to [`fixture`] (and
+/// [`seed_targets`], which seeds `ten_a`'s `auditor`): the disabled tenant
+/// `ten_off` with `adm_off_tenant`, a `trust_admin` whose only binding is
+/// there, and the tenant roles missing from the fixture, so that `ten_a`
+/// and `ten_b` each have `trust_admin`, `auditor`, `client_admin` and
+/// `provider_admin`.
+async fn seed_identity_controls(pool: &PgPool) {
+    registry::test_support::create_tenant(
+        pool,
+        &NewTenant {
+            id: "ten_off".into(),
+            name: "Tenant ten_off".into(),
+            secret_namespace: "ns_off".into(),
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    let enabled = Some(Status::Enabled);
+    for (name, seed, role, tenant) in [
+        ("off_tenant", OFF_TENANT, AdminRole::TrustAdmin, "ten_off"),
+        (
+            "idn_provider_a",
+            IDN_PROVIDER_A,
+            AdminRole::ProviderAdmin,
+            "ten_a",
+        ),
+        (
+            "idn_provider_b",
+            IDN_PROVIDER_B,
+            AdminRole::ProviderAdmin,
+            "ten_b",
+        ),
+        (
+            "idn_client_b",
+            IDN_CLIENT_B,
+            AdminRole::ClientAdmin,
+            "ten_b",
+        ),
+    ] {
+        operator(pool, name, seed, role, Some(tenant), enabled).await;
+    }
+}
+
 fn identity_reads() -> [String; 2] {
     [
         INSTANCE_IDENTITY.to_owned(),
@@ -3583,9 +3633,11 @@ impl Fixture {
 /// The identity read is every authenticated operator's, and no claim,
 /// token, session or header changes what it answers. Every usable
 /// credential with an enabled binding, instance or tenant (the instance
-/// `security_admin`, an instance `auditor`, each tenant role of `ten_a` and
-/// `ten_b`), reads exactly `{"instance_id": ...}` (200, no other member),
-/// without and with a query, the same bytes with every header set
+/// `security_admin`, an instance `auditor`, and each of the four tenant
+/// roles, `trust_admin`, `auditor`, `client_admin` and `provider_admin`, of
+/// `ten_a` and of `ten_b`), reads exactly `{"instance_id": ...}` (200, no
+/// other member), without and with a query, the same bytes with every header
+/// set
 /// ([`header_sets`]). A usable credential whose only binding is on a
 /// disabled tenant gets byte for byte the 403 `forbidden` of an instance
 /// `auditor`'s operator list; no peer, a key no row names, a credential
@@ -3596,26 +3648,7 @@ impl Fixture {
 async fn a22_neg_the_identity_read_is_every_bound_operators_and_no_header_changes_it() {
     let fixture = fixture().await;
     seed_targets(&fixture.pool).await;
-    registry::test_support::create_tenant(
-        &fixture.pool,
-        &NewTenant {
-            id: "ten_off".into(),
-            name: "Tenant ten_off".into(),
-            secret_namespace: "ns_off".into(),
-            status: Status::Disabled,
-        },
-    )
-    .await
-    .unwrap();
-    operator(
-        &fixture.pool,
-        "off_tenant",
-        OFF_TENANT,
-        AdminRole::TrustAdmin,
-        Some("ten_off"),
-        Some(Status::Enabled),
-    )
-    .await;
+    seed_identity_controls(&fixture.pool).await;
     let unauthenticated = wire_error("unauthenticated");
     let forbidden = wire_error("forbidden");
     let admin = key(ADMIN);
@@ -3632,8 +3665,11 @@ async fn a22_neg_the_identity_read_is_every_bound_operators_and_no_header_change
         ("ten_a's trust_admin", TRUST_A),
         ("ten_a's auditor", TARGET),
         ("ten_a's client_admin", CLIENT_A),
+        ("ten_a's provider_admin", IDN_PROVIDER_A),
         ("ten_b's trust_admin", TRUST_B),
         ("ten_b's auditor", AUD_B),
+        ("ten_b's client_admin", IDN_CLIENT_B),
+        ("ten_b's provider_admin", IDN_PROVIDER_B),
     ];
     let mut read = 0;
     for (who, seed) in bound {
@@ -3713,26 +3749,7 @@ async fn a22_neg_the_identity_read_is_every_bound_operators_and_no_header_change
 async fn a22_neg_each_lever_flips_the_identity_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_a_binding()
  {
     let fixture = fixture().await;
-    registry::test_support::create_tenant(
-        &fixture.pool,
-        &NewTenant {
-            id: "ten_off".into(),
-            name: "Tenant ten_off".into(),
-            secret_namespace: "ns_off".into(),
-            status: Status::Disabled,
-        },
-    )
-    .await
-    .unwrap();
-    operator(
-        &fixture.pool,
-        "off_tenant",
-        OFF_TENANT,
-        AdminRole::TrustAdmin,
-        Some("ten_off"),
-        Some(Status::Enabled),
-    )
-    .await;
+    seed_identity_controls(&fixture.pool).await;
     let levered = [
         ("adm_revoked", REVOKED),
         ("adm_id_off", ID_OFF),
