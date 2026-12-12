@@ -72,8 +72,10 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The write transaction's `lock_timeout` and `statement_timeout`: for
-/// each, the minimum of the session's own value (the role's or the
-/// database's setting, which apply at session start) and the state's
+/// each, the minimum of the session's own value (the login role's or the
+/// database's setting, which apply at session start; a setting on the
+/// `NOLOGIN` group role is not applied to its members, and a startup
+/// option of the connection overrides a stricter role value) and the state's
 /// bound, `$1` and `$2` in whole milliseconds, a session value of 0 meaning
 /// "none" (the state's bound then applies): the rule of
 /// [`effective_bound`]. Set for that transaction only (the third argument,
@@ -82,8 +84,14 @@ pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// settings. (The registry mirror sets its own timeouts and, unlike this
 /// statement, still overrides a stricter session setting.)
 ///
-/// The session's values come from `pg_settings.setting`, in the unit its
-/// `unit` column names; the statement requires `ms` (both settings' unit
+/// The session's values come from `pg_show_all_settings()`, the function
+/// the `pg_settings` view wraps, in the unit its `unit` column names. The
+/// view is not read: a view is a relation, and PostgreSQL takes a relation
+/// lock on it before evaluating either `set_config`, which could wait,
+/// with both session timeouts 0, behind a conflicting catalog lock and
+/// before any timeout is in force. The function reads the session's
+/// settings and locks no relation, so this first statement waits on
+/// nothing. The statement requires `ms` (both settings' unit
 /// on every supported PostgreSQL, 15 and later) rather than parse
 /// `current_setting`, which prints a value in the largest unit that
 /// divides it (`1min`). Should the unit ever differ, the statement returns
@@ -96,7 +104,7 @@ const SET_TIMEOUTS: &str = "SELECT \
        pg_catalog.set_config('statement_timeout', \
          (CASE WHEN s.setting::bigint = 0 THEN $2::bigint \
                ELSE least(s.setting::bigint, $2::bigint) END)::text || 'ms', true) \
-     FROM pg_catalog.pg_settings l, pg_catalog.pg_settings s \
+     FROM pg_catalog.pg_show_all_settings() l, pg_catalog.pg_show_all_settings() s \
      WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
        AND s.name = 'statement_timeout' AND s.unit = 'ms'";
 
@@ -1790,7 +1798,7 @@ mod tests {
              pg_catalog.set_config('statement_timeout', \
              (CASE WHEN s.setting::bigint = 0 THEN $2::bigint \
              ELSE least(s.setting::bigint, $2::bigint) END)::text || 'ms', true) \
-             FROM pg_catalog.pg_settings l, pg_catalog.pg_settings s \
+             FROM pg_catalog.pg_show_all_settings() l, pg_catalog.pg_show_all_settings() s \
              WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
              AND s.name = 'statement_timeout' AND s.unit = 'ms'"
         );
@@ -2399,7 +2407,9 @@ mod tests {
         /// its own (the defaults, 5 s and 30 s, then a test's), and
         /// neither outlives it: on a pool of one connection, the session
         /// reads its own settings again after the `COMMIT`, and after a
-        /// `ROLLBACK`.
+        /// `ROLLBACK`. The session's own settings are set to none first, so
+        /// that the test holds for a login role or a database with timeouts
+        /// of its own.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn the_timeouts_hold_for_the_write_transaction_only() {
@@ -2414,8 +2424,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // A known baseline, whatever the login role's or the
+            // database's own settings are: none (0), so that the state's
+            // bounds are the transaction's, as the minimum rule gives.
+            sqlx::query("SET lock_timeout = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("SET statement_timeout = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
             let before = session_timeouts(&pool).await;
-            assert_ne!(before, "5s 30s");
+            assert_eq!(before, "0 0");
             let defaults = AdminState::new(pool.clone(), Arc::new(Fixed))
                 .with_ids(Arc::new(SequentialIds::new()));
             let (status, _, body) = create(&defaults, KEY, "timeouts").await;
@@ -2434,6 +2455,48 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(session_timeouts(&pool).await, before);
             assert_eq!(rows(&pool, "timeouts").await, 2);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The setup statement reads no relation: another session holding
+        /// `ACCESS EXCLUSIVE` on the `pg_settings` view (which the statement
+        /// would queue behind, before any timeout is in force, if it read
+        /// the view) does not delay it, so the write finishes at once.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_setup_statement_takes_no_relation_lock() {
+            let db = Db::create().await;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_with(
+                    PgConnectOptions::from_str(&db.admin_url)
+                        .unwrap()
+                        .database(&db.name),
+                )
+                .await
+                .unwrap();
+            let mut holder = PgConnection::connect_with(
+                &PgConnectOptions::from_str(&db.admin_url)
+                    .unwrap()
+                    .database(&db.name),
+            )
+            .await
+            .unwrap();
+            sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+            sqlx::query("LOCK TABLE pg_catalog.pg_settings IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (status, _, body) =
+                tokio::time::timeout(Duration::from_secs(5), create(&state, KEY, "locked"))
+                    .await
+                    .expect("the write waited behind the lock on the view");
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
             pool.close().await;
             db.drop().await;
         }

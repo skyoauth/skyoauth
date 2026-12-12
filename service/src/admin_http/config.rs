@@ -16,14 +16,21 @@ use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
 /// Environment variable holding the `lock_timeout` of every admin write's
 /// transaction, in milliseconds: from 1 to 60000, and at most the
 /// statement bound ([`STATEMENT_TIMEOUT_VAR`]); unset or empty is 5000
-/// ([`DEFAULT_LOCK_TIMEOUT`]). A stricter `lock_timeout` of the database
-/// role or the database still wins (the minimum, see
-/// [`effective_bound`](super::effective_bound)).
+/// ([`DEFAULT_LOCK_TIMEOUT`]). A stricter `lock_timeout` of the session
+/// still wins (the minimum, see [`effective_bound`](super::effective_bound)):
+/// the setting of the login role the service connects as, or of the
+/// database. A setting on the `NOLOGIN` group role (the runtime role the
+/// login is a member of) is not applied to its members, and a startup
+/// option of the connection (`PGOPTIONS`, the connection options) overrides
+/// a stricter role value, so the session's value can be looser than the
+/// role's.
 pub const LOCK_TIMEOUT_VAR: &str = "SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS";
 /// Environment variable holding the `statement_timeout` of every admin
 /// write's transaction, in milliseconds: from 1 to 300000; unset or empty
-/// is 30000 ([`DEFAULT_STATEMENT_TIMEOUT`]). A stricter role or database
-/// setting still wins, as for [`LOCK_TIMEOUT_VAR`].
+/// is 30000 ([`DEFAULT_STATEMENT_TIMEOUT`]). A value below the lock
+/// bound's default, 5000, also needs [`LOCK_TIMEOUT_VAR`], set to at most
+/// that value: the lock bound is at most the statement bound. A stricter
+/// session setting still wins, as for [`LOCK_TIMEOUT_VAR`].
 pub const STATEMENT_TIMEOUT_VAR: &str = "SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS";
 
 /// The bounds of [`LOCK_TIMEOUT_VAR`], in milliseconds.
@@ -45,7 +52,10 @@ pub const DEADLINE_MARGIN: Duration = Duration::from_secs(10);
 /// [`DEADLINE_MARGIN`]: 50 s by default, 610 s at most, and never below
 /// either bound. Saturating, so never a panic.
 ///
-/// Nothing reads it yet: the S7a-4 serve loop's deadline layer will.
+/// On a write the deadline answers 503 without `Retry-After` (the outcome
+/// is unknown, API-162; lead ruling, 2026-12-12), never a promise of a
+/// rollback. Nothing reads it yet: the S7a-4 serve loop's deadline layer
+/// will.
 #[must_use]
 pub fn request_deadline(acquire_timeout: Duration, statement_bound: Duration) -> Duration {
     acquire_timeout
@@ -90,6 +100,11 @@ pub enum AdminConfigError {
     /// [`LOCK_TIMEOUT_VAR`] is above the statement bound (the value of
     /// [`STATEMENT_TIMEOUT_VAR`], or its default).
     LockAboveStatement,
+    /// [`STATEMENT_TIMEOUT_VAR`] is below the lock bound's default
+    /// ([`DEFAULT_LOCK_TIMEOUT`]) while [`LOCK_TIMEOUT_VAR`] is unset: the
+    /// lock bound, which the operator never set, would be above it. It
+    /// names the statement variable, which the operator did set.
+    StatementBelowLockDefault,
 }
 
 impl fmt::Display for AdminConfigError {
@@ -106,6 +121,12 @@ impl fmt::Display for AdminConfigError {
                 f,
                 "{LOCK_TIMEOUT_VAR} must be at most the statement bound \
                  ({STATEMENT_TIMEOUT_VAR}, default 30000)"
+            ),
+            Self::StatementBelowLockDefault => write!(
+                f,
+                "{STATEMENT_TIMEOUT_VAR} must be at least the lock bound, whose default \
+                 is 5000 ({LOCK_TIMEOUT_VAR} unset): set {LOCK_TIMEOUT_VAR} to at most \
+                 the statement bound too"
             ),
         }
     }
@@ -124,6 +145,7 @@ impl AdminConfigError {
             | Self::BelowRange { var, .. }
             | Self::AboveRange { var, .. } => var,
             Self::LockAboveStatement => LOCK_TIMEOUT_VAR,
+            Self::StatementBelowLockDefault => STATEMENT_TIMEOUT_VAR,
         }
     }
 }
@@ -150,7 +172,11 @@ impl AdminTimeouts {
         let lock_timeout = lock.map_or(defaults.lock_timeout, Duration::from_millis);
         let statement_timeout = statement.map_or(defaults.statement_timeout, Duration::from_millis);
         if lock_timeout > statement_timeout {
-            return Err(AdminConfigError::LockAboveStatement);
+            return Err(if lock.is_none() {
+                AdminConfigError::StatementBelowLockDefault
+            } else {
+                AdminConfigError::LockAboveStatement
+            });
         }
         Ok(Self {
             lock_timeout,
@@ -340,7 +366,9 @@ mod tests {
             ),
             // The statement bound's default, 30000, bounds the lock too.
             (vec![(lock, text("30001"))], LockAboveStatement),
-            (vec![(statement, text("4999"))], LockAboveStatement),
+            // A statement bound below the lock default, with the lock
+            // unset: the error names the statement variable.
+            (vec![(statement, text("4999"))], StatementBelowLockDefault),
             // The lock variable is checked first.
             (
                 vec![(lock, text("x")), (statement, text("0"))],
@@ -362,6 +390,13 @@ mod tests {
             assert!(!message.contains('\u{fffd}'), "{message}");
         }
         assert_eq!(LockAboveStatement.variable(), LOCK_TIMEOUT_VAR);
+        assert_eq!(StatementBelowLockDefault.variable(), STATEMENT_TIMEOUT_VAR);
+        assert_eq!(
+            StatementBelowLockDefault.to_string(),
+            "SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS must be at least the lock bound, whose \
+             default is 5000 (SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS unset): set \
+             SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS to at most the statement bound too"
+        );
         assert_eq!(
             LockAboveStatement.to_string(),
             "SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS must be at most the statement bound \

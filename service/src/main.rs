@@ -22,6 +22,7 @@ use skyoauth_service::{
             },
         },
     },
+    runtime::server_runtime,
 };
 #[cfg(unix)]
 use skyoauth_service::{
@@ -93,12 +94,26 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
                 it, with $SKYOAUTH_DATABASE_URL, granting nothing";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Runs [`run`] on the server runtime ([`server_runtime`], which pins its
+/// blocking pool; `docs/proposals/s7-admin-listener.md`, section 2(a)). A
+/// runtime whose driver cannot be created is logged and exits 1; a worker
+/// thread that cannot be spawned still panics inside tokio (exit 101).
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
+    match server_runtime() {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(err) => {
+            tracing::error!("cannot build the tokio runtime: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The command line: serve, migrate or the usage text.
+async fn run() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match (args.next().as_deref(), args.next()) {
         (None, _) => serve().await,

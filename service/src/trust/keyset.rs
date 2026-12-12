@@ -258,7 +258,9 @@
 //!   pool, the bounded wait and [`KeysetWriteError::ValidationBusy`] above.
 //!   A runtime built with `max_blocking_threads` must leave room for both
 //!   pools ([`VALIDATION_WORKERS`] plus [`IN_TRANSACTION_WORKERS`]) and
-//!   headroom for other blocking work (sqlx's lookups, tokio's own).
+//!   headroom for other blocking work (sqlx's lookups, tokio's own): the
+//!   server's runtime ([`crate::runtime::server_runtime`]) pins it and
+//!   its unit test checks that room.
 //!   Follow-up: a change of
 //!   [`KeysetVersion`] to take stored keys, or a stored marker that a
 //!   projection passed the point checks, would remove the parse.
@@ -514,6 +516,16 @@ static VALIDATION: Semaphore = Semaphore::const_new(VALIDATION_WORKERS);
 
 /// The permits of the in-transaction parse pool.
 static IN_TRANSACTION: Semaphore = Semaphore::const_new(IN_TRANSACTION_WORKERS);
+
+/// Test hook for a unit test outside this module (the S7 design note,
+/// section 4(a)): Stage A's process-wide pool, after the lock that
+/// serializes the tests holding permits of the process-wide pools
+/// (`tests::STATICS`), which the caller keeps for as long as it holds
+/// permits.
+#[cfg(test)]
+pub(crate) async fn stage_a_pool() -> (tokio::sync::MutexGuard<'static, ()>, &'static Semaphore) {
+    (tests::STATICS.lock().await, &VALIDATION)
+}
 
 /// The audit action of `create_version` (identity-registry IR-059).
 const CREATE_ACTION: &str = "trust_keyset_version.create";
@@ -2169,11 +2181,9 @@ mod tests {
     /// database test for about 5 s, in a debug build). A test that only
     /// runs [`validate_upload`] waits while Stage A's permits are held, and
     /// does not fail.
-    static STATICS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// tokio's default `max_blocking_threads` (the runtime of `main` and of
-    /// `#[tokio::test]` keeps it).
-    const TOKIO_DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
+    ///
+    /// [`super::stage_a_pool`] takes it for a test outside this module.
+    pub(super) static STATICS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A bound on every wait of these tests, so a hang fails instead.
     const HANG: Duration = Duration::from_secs(10);
@@ -2223,16 +2233,16 @@ mod tests {
         assert!(!std::ptr::eq(&IN_TRANSACTION, &VALIDATION));
     }
 
-    /// Both pools fit far inside tokio's default blocking pool, which they
-    /// share with other blocking work (see the module docs, "Cost"). That is
-    /// all this checks: it does not read the service runtime's
-    /// configuration. The endpoint-wiring PR owns the runtime builder and
-    /// carries the test that pins `max_blocking_threads`.
+    /// Both pools fit far inside the server runtime's blocking pool, which
+    /// they share with other blocking work (see the module docs, "Cost").
+    /// The pin of `max_blocking_threads` itself, with the host lookups and
+    /// a reserve, is `crate::runtime`'s
+    /// `the_server_runtime_pins_its_blocking_threads`.
     #[test]
     fn both_pools_fit_far_inside_the_blocking_pool() {
         let workers = VALIDATION_WORKERS + IN_TRANSACTION_WORKERS;
         assert!(
-            workers <= TOKIO_DEFAULT_MAX_BLOCKING_THREADS / 64,
+            workers <= crate::runtime::SERVER_MAX_BLOCKING_THREADS / 64,
             "{workers}"
         );
     }

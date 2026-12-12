@@ -51,7 +51,9 @@ pub const SIGNATURE_ALGORITHMS_VAR: &str = "SKYOAUTH_SIGNATURE_ALGORITHMS";
 pub const ACKNOWLEDGE_ALGORITHMS_WIDENING_VAR: &str =
     "SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING";
 
-const MAX_CONNECTIONS: RangeInclusive<u32> = 1..=100;
+/// The values `SKYOAUTH_DATABASE_MAX_CONNECTIONS` accepts (the server
+/// runtime's sizing test reads its top, `crate::runtime`).
+pub(crate) const MAX_CONNECTIONS: RangeInclusive<u32> = 1..=100;
 const ACQUIRE_TIMEOUT_SECS: RangeInclusive<u32> = 1..=300;
 
 /// The query keys sqlx 0.9.1 acts on (`PgConnectOptions::parse_from_url` in

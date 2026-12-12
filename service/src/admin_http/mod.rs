@@ -190,8 +190,10 @@
 //! (the library writes refuse any other level); then its `lock_timeout`
 //! and `statement_timeout`, for that transaction only (`set_config` with
 //! `is_local` true, as the registry mirror sets its own), before any other
-//! statement: each the minimum of the session's own setting (the role's or
-//! the database's, 0 meaning none) and [`AdminState`]'s bound,
+//! statement: each the minimum of the session's own setting (the login
+//! role's or the database's, 0 meaning none; a setting on the `NOLOGIN` group
+//! role is not applied to its members, and a startup option of the
+//! connection overrides a stricter role value) and [`AdminState`]'s bound,
 //! [`DEFAULT_LOCK_TIMEOUT`] (5 s) and [`DEFAULT_STATEMENT_TIMEOUT`] (30 s)
 //! by default ([`effective_bound`]; lead decision, 2026-12-12; tasks, "S7
 //! router hardening", admin write timeouts), so a stricter role setting is
@@ -780,7 +782,7 @@
 //! | | `UnreadableTimestamp` | 500 | `server_error` |
 //! | | `Retry` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: `Io`, `Tls`, `PoolTimedOut`, `PoolClosed`; SQLSTATE class `08`, `53`, prefix `57P0` (`57P01` to `57P05`) | 503 | `auth_unavailable` |
-//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's `lock_timeout` of [`DEFAULT_LOCK_TIMEOUT`] or `statement_timeout` of [`DEFAULT_STATEMENT_TIMEOUT`], see "The transaction"; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's `lock_timeout` or `statement_timeout`, each the effective bound of "The transaction", [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by default and smaller under a stricter session setting; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: anything else (a decode failure, an unknown SQLSTATE, a constraint not in [`KNOWN_CONSTRAINTS`](crate::persistence::registry::KNOWN_CONSTRAINTS)) | 500 | `server_error` |
 //! | | `ReservedActorId`, `RequiredPredicate` | 400 | `invalid_request` |
 //! | [`AdminWriteError`](crate::admin::AdminWriteError) | `Unauthorized`, `PrincipalKindNotAllowed` | 403 | `forbidden` |
@@ -1277,6 +1279,25 @@ mod tests {
         let options = PgConnectOptions::new().host("127.0.0.1").port(1);
         let pool = PgPoolOptions::new().connect_lazy_with(options);
         AdminState::new(pool, Arc::new(SystemClock))
+    }
+
+    /// `with_timeouts` puts each parsed bound in its own field: a lock
+    /// bound of 150 ms and a statement bound of 9 s, which a swap of the
+    /// two arguments would show, and the defaults without a configuration.
+    #[tokio::test]
+    async fn with_timeouts_sets_each_bound_in_its_own_field() {
+        let configured = AdminTimeouts::from_lookup(|name| match name {
+            "SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS" => Some("150".into()),
+            "SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS" => Some("9000".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = state().with_timeouts(configured);
+        assert_eq!(state.lock_timeout, Duration::from_millis(150));
+        assert_eq!(state.statement_timeout, Duration::from_millis(9000));
+        let state = self::state().with_timeouts(AdminTimeouts::default());
+        assert_eq!(state.lock_timeout, DEFAULT_LOCK_TIMEOUT);
+        assert_eq!(state.statement_timeout, DEFAULT_STATEMENT_TIMEOUT);
     }
 
     /// `(method, path)` pairs in one order (a [`Method`] has none of its
