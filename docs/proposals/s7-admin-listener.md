@@ -135,8 +135,11 @@ cold. Catalog maintenance holding a conflicting lock there (`VACUUM FULL`,
 `REINDEX`, `LOCK TABLE` on a system catalog) is operator-induced and can
 hold that first statement before either timeout applies when both session
 timeouts are 0. It is outside the write timeouts and is accepted: the
-pool's acquire and connect timeouts and the request deadline D bound it
-for a served request. Reading only the two settings with `current_setting`
+statement has no deadline of its own: the connection is already acquired
+and the transaction begun, so the pool's timeouts no longer apply. For a
+served request the request deadline D bounds only how long the client
+waits for an answer; the backend and its pool connection stay occupied
+until the lock clears. Reading only the two settings with `current_setting`
 would avoid the lookup but needs time-unit parsing; the fail-closed `ms`
 check is kept.
 

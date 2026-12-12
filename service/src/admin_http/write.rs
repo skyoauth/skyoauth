@@ -98,8 +98,11 @@ pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `LOCK TABLE` on a system catalog: operator-induced) can still hold this
 /// first statement of a non-superuser connection, before either timeout
 /// applies, when both session timeouts are 0. That wait is outside the
-/// write timeouts and is bounded by the pool's acquire and connect timeouts
-/// and, once served, the request deadline (the S7 note, 2(c)). The
+/// write timeouts and has no deadline of its own: the connection is
+/// already acquired and the transaction begun, so the pool's timeouts no
+/// longer apply. Once served, the request deadline bounds only how long the
+/// client waits for an answer; the backend and its pool connection stay
+/// occupied until the lock clears (the S7 note, 2(c)). The
 /// statement requires `ms` (both settings' unit
 /// on every supported PostgreSQL, 15 and later) rather than parse
 /// `current_setting`, which prints a value in the largest unit that
