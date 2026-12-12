@@ -281,6 +281,11 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
   [the S7 note](s7-admin-listener.md), 2(e) item 13), so a handshake with
   it will be TLS 1.3; the provider follows the
   [aws-lc-rs plan](aws-lc-rs-migration-plan.md), not changed here.
+  **Ruled (lead, 2026-12-12):** the remote operator client is TLS 1.3 only
+  as well, since it talks only to our listener, which is TLS 1.3 only: its
+  `rustls` client configuration sets the protocol versions to TLS 1.3
+  alone (no TLS 1.2, no downgrade). The S9a client PR enforces it and
+  tests that a TLS 1.2-only server is refused.
 - **Trust:** only the CA file the operator names (`--ca`): no system roots,
   no `webpki-roots`, no `rustls-pemfile` (PEM through
   `rustls::pki_types::pem`). `--server-name` defaults to the endpoint
