@@ -1906,7 +1906,14 @@ mod tests {
         impl Db {
             /// A fresh database, migrated, with the operator `adm_probe`
             /// (credential [`KEY`], no binding), the probe tables, and a
-            /// pool whose sessions default to `REPEATABLE READ`.
+            /// pool whose sessions default to `REPEATABLE READ`. Every
+            /// session, the setup pool's (migration and seed) included,
+            /// starts with no `lock_timeout` and no `statement_timeout` (0,
+            /// startup parameters of every connection, which take
+            /// precedence over a role's or a database's settings): a known
+            /// baseline, so that a login role or a database with timeouts
+            /// of its own cannot change a test's bounds, which the minimum
+            /// rule would otherwise cut.
             async fn create() -> Self {
                 let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
                     .ok()
@@ -1937,7 +1944,8 @@ mod tests {
                 };
                 let connect = PgConnectOptions::from_str(&db.admin_url)
                     .unwrap()
-                    .database(&db.name);
+                    .database(&db.name)
+                    .options([("lock_timeout", "0"), ("statement_timeout", "0")]);
                 let config =
                     DatabaseConfig::new(connect.clone(), None, 2, Duration::from_secs(10)).unwrap();
                 let setup = persistence::connect(&config).await.unwrap();
@@ -2610,7 +2618,9 @@ mod tests {
         /// A statement that runs past the `statement_timeout`, waiting for
         /// no lock, is 503 `auth_unavailable` with `Retry-After: 1`, not
         /// before the bound, and the call's insert is rolled back; a
-        /// `lock_timeout` shorter than the statement does not cut it.
+        /// `lock_timeout` shorter than the statement does not cut it. The
+        /// pool's sessions have no timeouts of their own ([`Db::create`]),
+        /// so the state's bounds are the transaction's.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_statement_past_the_statement_timeout_is_503_and_writes_nothing() {
