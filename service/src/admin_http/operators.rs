@@ -1,8 +1,9 @@
 //! The operator routes (S5d): the enrollment, credential add (a rotation),
 //! identity disable and credential revocation under `/admin/v1/operators`,
 //! the role binding create, enable and disable under
-//! `/admin/v1/operator-roles`, and the three lists of those rows (see the
-//! module docs of [`crate::admin_http`], "Operators and role bindings").
+//! `/admin/v1/operator-roles`, the three lists of those rows and the
+//! single-object read of each (see the module docs of
+//! [`crate::admin_http`], "Operators and role bindings").
 //!
 //! Every route is an instance `security_admin`'s. A write is the request
 //! layer ([`AdminWrite`], [`parameter`], [`no_nul`]), then [`run_write`] with
@@ -14,10 +15,11 @@
 //! the audit events. A route adds no check of its own but the one of a
 //! credential's path: the credential must be the path operator's.
 //!
-//! A list reads in one `REPEATABLE READ`, `READ ONLY` transaction: the
-//! caller's instance `security_admin` binding, then the page, so both see
-//! one snapshot; a credential that authenticates no one is 401, a usable
-//! one without the role 403, before any row is read.
+//! A list, and a single-object read, reads in one `REPEATABLE READ`,
+//! `READ ONLY` transaction: the caller's instance `security_admin` binding,
+//! then the page or the row, so both see one snapshot; a credential that
+//! authenticates no one is 401, a usable one without the role 403, before
+//! any row is read.
 
 use std::str::FromStr;
 
@@ -51,7 +53,8 @@ use crate::jwk::base64url;
 use crate::operation::Gated;
 use crate::persistence::registry::{
     AdminCredential, AdminRole, OperatorScope, RegistryError, Status, get_admin_credential,
-    get_admin_identity, list_admin_credentials, list_admin_identities, list_admin_role_bindings,
+    get_admin_identity, get_admin_role_binding, list_admin_credentials, list_admin_identities,
+    list_admin_role_bindings,
 };
 
 /// The body of an enrollment and of a credential add: the key's DER
@@ -459,6 +462,66 @@ pub(super) async fn list_operators(
         .collect::<Result<_, _>>()
         .map_err(store)?;
     Ok(Json(OperatorsPage { operators, next }))
+}
+
+/// `GET /admin/v1/operators/{admin}`: the operator, as the list lists it
+/// and as its disable answers it (the bare object, as an operation read
+/// answers its operation); an operator that does not exist is 404.
+pub(super) async fn read_operator(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<OperatorObject>, AdminHttpError> {
+    let Path(admin_id) = parameter(path)?;
+    no_nul([admin_id.as_str()])?;
+    let mut transaction = security_admin_read(&state, &peer).await?;
+    let row = get_admin_identity(&mut *transaction, &admin_id)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    Ok(Json(OperatorObject::try_from(row).map_err(store)?))
+}
+
+/// `GET /admin/v1/operators/{admin}/credentials/{credential}`: the
+/// credential, as its add and its revocation answer it (the bare object,
+/// its public identity and trust anchor reference included, which the
+/// list's summary leaves out); a credential that is not the path
+/// operator's, another operator's included, is 404, the bytes of a missing
+/// one.
+pub(super) async fn read_credential(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<CredentialObject>, AdminHttpError> {
+    let Path((admin_id, credential_id)) = parameter(path)?;
+    no_nul([admin_id.as_str(), credential_id.as_str()])?;
+    let mut transaction = security_admin_read(&state, &peer).await?;
+    let row = get_admin_credential(&mut *transaction, &credential_id)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    if row.admin_id != admin_id {
+        return Err(store(RegistryError::NotFound));
+    }
+    Ok(Json(CredentialObject::try_from(row).map_err(store)?))
+}
+
+/// `GET /admin/v1/operator-roles/{binding}`: the role binding, as the list
+/// lists it and as its create, enable and disable answer it (the bare
+/// object); a binding that does not exist is 404.
+pub(super) async fn read_binding(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<RoleBindingObject>, AdminHttpError> {
+    let Path(binding_id) = parameter(path)?;
+    no_nul([binding_id.as_str()])?;
+    let mut transaction = security_admin_read(&state, &peer).await?;
+    let row = get_admin_role_binding(&mut *transaction, &binding_id)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    Ok(Json(RoleBindingObject::from(row)))
 }
 
 /// `GET /admin/v1/operators/{admin}/credentials`: one page of the

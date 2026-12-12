@@ -3,7 +3,8 @@
 //! security policy and, since S5d, an operator identity, its credential and
 //! a role binding, as an approval returns them ([`AppliedObject`]) and as a
 //! direct write does; a keyset's versions read lists each version as the
-//! same [`KeysetVersionObject`]. The registry models derive no `Serialize`, so each
+//! same [`KeysetVersionObject`], and each single-object read answers its
+//! row as the same type its writes answer. The registry models derive no `Serialize`, so each
 //! body is built here, member by member, from the row the library returned
 //! (see the module docs of [`crate::admin_http`], "Objects").
 //!
