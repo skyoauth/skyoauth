@@ -61,12 +61,18 @@ pub use config::{
     CA_FILE_VAR, CLIENT_CERT_FILE_VAR, CLIENT_KEY_FILE_VAR, ENDPOINT_VAR, SERVER_NAME_VAR,
     SinkConfig, SinkConfigError,
 };
+// The PEM file reading the admin listener's configuration shares
+// (`admin_http/config/listener.rs`, `docs/proposals/s7-admin-listener.md`
+// 2(b): "PEM read as `audit_sink/config.rs` reads it").
+pub(crate) use config::{
+    CERTIFICATE_LABELS, KEY_LABELS, MAX_FILE_SIZE, only_labels, read_regular_file,
+};
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;
 pub use task::{MirroredDigest, SinkTask};
 pub use validate::{StepKind, ValidateError, validate};
 
 #[cfg(test)]
-mod test_acceptor;
+pub(crate) mod test_acceptor;
 #[cfg(test)]
 mod test_logs;

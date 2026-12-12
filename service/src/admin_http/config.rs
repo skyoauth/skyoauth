@@ -7,11 +7,32 @@
 //! A library only: nothing reads the process environment here, and no
 //! listener reads these yet (the S7a-4 serve loop does, and S7b runs it). The
 //! other admin listener variables of the note (the address, the TLS files,
-//! the trust anchors, the connection limit) belong to later slices.
+//! the trust anchors, the connection limit) are parsed by the `listener`
+//! child module (S7b-2), the server key's kinds checked by `server_key`.
 
 use std::{ffi::OsString, fmt, ops::RangeInclusive, time::Duration};
 
 use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
+
+// The listener's configuration (S7b-2): only its unit tests read it until
+// the rustls acceptor (S7b-3) builds its TLS configuration from it and
+// `serve()` (the wiring PR) calls the parse.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the rustls acceptor and serve() of S7b read the listener's configuration"
+    )
+)]
+mod listener;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the listener's configuration, read by S7b's acceptor, checks the key's kind"
+    )
+)]
+mod server_key;
 
 /// Environment variable holding the `lock_timeout` of every admin
 /// transaction, the writes' and the reads', in milliseconds: from 1 to
