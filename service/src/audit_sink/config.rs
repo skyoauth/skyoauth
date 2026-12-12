@@ -914,6 +914,7 @@ mod tests {
             ("client_p256", fixture.private_key("client_p256_sec1")),
             ("client_ed25519", fixture.private_key("client_ed25519")),
             ("client_p384", fixture.private_key("client_p384")),
+            ("client_p521", fixture.private_key("client_p521")),
             ("client_rsa2048", fixture.private_key("client_rsa2048")),
             (
                 "client_rsa2048",
@@ -1490,13 +1491,13 @@ mod tests {
         let config = with_endpoint(ENDPOINT).unwrap().unwrap();
         assert_eq!(
             config.canonical_json(),
-            "{\"ca_sha256\":[\"14a7198864e29e13810d5ab91fb5aaffe4432ee4755529d6330542e71b43d67d\"],\
+            "{\"ca_sha256\":[\"05a357879d7b93164f27ea8a1a9511f82864c63a9d0f1571b3beedb6353744b5\"],\
              \"client_cert_sha256\":null,\"endpoint\":\"sink.example:6514\",\
              \"server_name\":\"sink.example\"}"
         );
         assert_eq!(
             hex(&config.digest()),
-            "d20ac87482188d5ef815cf2f8f24c67867f0c3bcfbad67c868428553adce462c"
+            "5bab5425256c42a6cb538fc3300bb571a412d46dfc974806772bfb0cd77d12a8"
         );
 
         // Two CAs out of order with a duplicate, a two-certificate client
@@ -1525,7 +1526,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex(&config.digest()),
-            "db0c9dde54575b79b67dc9d9e0a3409f2ec0c4577ef578d07a82724e065d5594"
+            "05872861f0f6f6181781f68b70759b720c1322c6dcd3d4a94d3abfa4ca92fe90"
         );
     }
 

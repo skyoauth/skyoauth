@@ -609,6 +609,15 @@ mod tests {
         assert!(report.client_close_notify);
     }
 
+    /// A sink certificate with a P-521 key validates under the `aws-lc-rs`
+    /// provider (the `ring` provider offered no P-521 signature scheme).
+    #[tokio::test]
+    async fn a_p521_sink_certificate_validates() {
+        let (result, acceptor) = against("server_localhost_p521", Behaviour::Clean, None).await;
+        result.unwrap();
+        assert!(acceptor.report().await.client_close_notify);
+    }
+
     #[tokio::test]
     async fn the_addresses_are_tried_in_order_until_one_accepts() {
         // The refused address is refused by the connector itself, not by a
