@@ -379,10 +379,9 @@ every figure from section 2):
   does not govern the P-384 half of the recovery pair, which is exempt,
   and which, if it ever came under the policy, would be governed by the
   pair's own key under the owner's "blocking is at combo level"
-  ([crypto agility](crypto-agility.md), section 3). Whether the recovery
-  key comes under the policy at all is still open (crypto agility
-  question 4; decision 3 below; the user's, since U1's exemption was for
-  the first alpha release).
+  ([crypto agility](crypto-agility.md), section 3). The recovery key does
+  not come under the policy: ruled (the user, 2026-12-12; crypto agility
+  question 4; decision 3 below), before and after the move.
 
 ## 5a. The seed file for the pair (added 2026-12-11)
 
@@ -573,13 +572,14 @@ user ruling or the trust surface):
 2. **The crate. Decided** (the owner, 2026-12-11, relayed by the lead):
    "option A: one crypto provider, aws-lc-rs". The dependency PRs still
    need the lead's approval and the owner's check (the migration plan).
-3. **The recovery key under the policy** after the move (open; also
-   [crypto agility](crypto-agility.md) question 4): keep it exempt (U1's
-   exemption was for the first alpha release), or give the recovery
-   algorithm a policy key, which under the owner's "blocking is at combo
-   level" would be the pair's own key, not `p384`. Refusing the algorithm
-   of the *current* recovery key would leave no way to restore (no online
-   path, OQ-TM-15), so such a key would need a nothing-usable rule.
+3. **The recovery key under the policy** after the move. **Decided**
+   (the user, 2026-12-12; also [crypto agility](crypto-agility.md)
+   question 4): it stays exempt, before and after the move. The
+   alternative, giving the recovery algorithm a policy key (under the
+   owner's "blocking is at combo level" the pair's own key, not `p384`),
+   is not taken: refusing the algorithm of the *current* recovery key would
+   leave no way to restore (no online path, OQ-TM-15), and such a key would
+   need a nothing-usable rule.
 4. **The migration's cost.** In M1a the only break-glass transaction is
    an operator restoration, so moving an enrolled key also revokes every
    operator credential and enrolls a replacement `security_admin`
