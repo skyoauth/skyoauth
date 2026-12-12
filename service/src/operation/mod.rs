@@ -28,8 +28,9 @@
 //! call [`cancel_operation`] and their `/reject` twins
 //! [`reject_operation`]; `PATCH /admin/v1/instance-security-policy` calls
 //! [`submit_widening_toggle`]. The router's `GET` routes call the read
-//! path ([`read_operation`], [`list_operations`]; Q1, D22, D29, and D4 of
-//! the M1a lead decisions). Nothing calls them at startup. The keyset
+//! path (the crate-private `read_operation_in` and `list_operations_in`,
+//! in the router's bounded read transaction; Q1, D22, D29, and D4 of the
+//! M1a lead decisions). Nothing calls them at startup. The keyset
 //! version routes (`POST /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
 //! and `PATCH .../versions/{version}`) call the gated keyset requests of
 //! [`crate::trust`] ([`crate::trust::submit_create_version`],
@@ -344,10 +345,8 @@ pub use digest::{
     DIGEST_PREFIX, DigestEnvelope, DigestLengthError, NotCanonical, RequestDigest, canonical_plan,
 };
 pub(crate) use digest::{from_microseconds, microseconds_since_epoch};
-pub use read::{
-    OperationReadError, OperationRecord, list_operations, list_operations_in, read_operation,
-    read_operation_in,
-};
+pub use read::{OperationReadError, OperationRecord};
+pub(crate) use read::{list_operations_in, read_operation_in};
 pub use toggle::submit_widening_toggle;
 pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
 

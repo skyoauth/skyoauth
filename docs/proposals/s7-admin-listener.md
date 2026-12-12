@@ -104,26 +104,29 @@ WHERE l.name = 'lock_timeout' AND s.name = 'statement_timeout'
 
 **(c) Bounding the reads outside a write's transaction** (**ruled** task:
 the same bullet, "Not bounded, for S7 to bound the same way"). Read in
-code: (1) `authenticate` (write.rs:472-483), autocommit on the pool, in the
+code: (1) `authenticate` (write.rs:565-575), autocommit on the pool, in the
 approve (`admin_http/approvals.rs`:118) and the keyset version create
 (`admin_http/keysets.rs`:299); (2) `prepare_approval(&state.pool, ...)`
-(approvals.rs:119; approval.rs:352); (3) every `GET`: `read_as`
-(`admin_http/operations.rs`:183, which ran `pool.begin()` then `SET
-TRANSACTION` before S7a-3) and `begin_read` (`service/src/operation/read.rs`:337) under
-`read_operation` and `list_operations`. A read opens `BEGIN ISOLATION
+(approvals.rs:119; approval.rs:352); (3) every `GET`: before S7a-3,
+`read_as` (now `admin_http/operations.rs`:206) ran `pool.begin()` then
+`SET TRANSACTION`, and the operation library's `begin_read` did the same
+under its pool-taking `read_operation` and `list_operations`; S7a-3
+removed those three (the operation reads now run in the router's
+transaction, see below). A read opens `BEGIN ISOLATION
 LEVEL REPEATABLE READ, READ ONLY` and only then runs the minimum statement
 (never `SET TRANSACTION` after a query, which PostgreSQL refuses) (**ruled
 (lead, 2026-12-12)**); the bounded pre-transaction reads use one bounded
 transaction each. `prepare_approval` is split so its reads end **before**
 the Stage A parse (proposed). The operation reads take the caller's
-transaction (proposed: `read_operation` and `list_operations` variants that
-take one), so the edge's anchored check (e) runs in it; the library's
+transaction (done by S7a-3: the crate-private `read_operation_in` and
+`list_operations_in`, which replace the pool-taking `read_operation` and
+`list_operations`), so the edge's anchored check (e) runs in it; the library's
 `authorize_reader` and `authorize_operator` are unchanged. A wait past a
 bound maps through `from_registry` to 503 `auth_unavailable`,
-`Retry-After: 1` (mod.rs:777), the operation reads included: verified,
+`Retry-After: 1` (mod.rs:796), the operation reads included: verified,
 `from_operation_read` passes `Registry` to `from_registry`
 (`admin_http/error.rs`:559-568) and its unit test checks `57014`
-(:866-872).
+(:865-871).
 
 **Accepted residual: the setup statement's own wait** (**ruled (lead,
 2026-12-12)**, from vicaya's review of the S7a-2 PR). The minimum
@@ -134,7 +137,10 @@ function's visibility check of restricted settings can take an
 cold. Catalog maintenance holding a conflicting lock there (`VACUUM FULL`,
 `REINDEX`, `LOCK TABLE` on a system catalog) is operator-induced and can
 hold that first statement before either timeout applies when both session
-timeouts are 0. It is outside the write timeouts and is accepted: the
+timeouts are 0. It is outside the write timeouts, and outside a read's
+(S7a-3: the same statement opens every read's transaction and, as its
+first query, takes the read's snapshot; public-api API-162), and is
+accepted: the
 statement has no deadline of its own: the connection is already acquired
 and the transaction begun, so the pool's timeouts no longer apply. For a
 served request the request deadline D bounds only how long the client
@@ -475,8 +481,16 @@ section 2 and 4. Still open, each with a recommendation:
    check in `run_write`, `read_as`, the operation reads and the approve).
    First part done: every `GET` reads in a bounded transaction (`BEGIN
    ... READ ONLY`, then `run_write`'s minimum statement, shared as
-   `begin_bounded`), the operation reads in it through
-   `read_operation_in` and `list_operations_in`. Next part: the bounded
+   `begin_bounded`), the operation reads in it through the crate-private
+   `read_operation_in` and `list_operations_in`, which return the fetched
+   rows so that the caller commits before the records are built; the
+   pool-taking `read_operation` and `list_operations` and their unbounded
+   `begin_read` are removed, so no `GET` reads outside a bounded
+   transaction. The
+   bounds apply from the end of the setup statement on: that `SELECT` can
+   itself wait (the accepted residual above, as for a write) and, as the
+   transaction's first query, takes the read's snapshot before the first
+   binding lookup (public-api API-162). Next part: the bounded
    `authenticate`, the `prepare_approval` split and the anchored check.
 4. **S7a-4, the serve loop** (large: the direct `hyper` and `hyper-util`
    edges, the sealed trait, the per-connection peer service, `JoinSet`,

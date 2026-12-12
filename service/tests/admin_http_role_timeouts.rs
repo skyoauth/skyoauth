@@ -511,12 +511,17 @@ async fn the_reads_time_out(
     db.drop([owner, runtime]).await;
 }
 
-/// A role `lock_timeout` of 150 ms beats the state's 5 s on a read.
+/// A role `lock_timeout` of 150 ms beats the state's 5 s on a read (the
+/// role's `statement_timeout` set too, to 60 s, so that no inherited
+/// shorter one answers first).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_stricter_role_lock_timeout_bounds_the_reads() {
     the_reads_time_out(
-        &[("lock_timeout", "150ms", "150ms")],
+        &[
+            ("lock_timeout", "150ms", "150ms"),
+            ("statement_timeout", "60s", "1min"),
+        ],
         (Duration::from_secs(5), Duration::from_secs(30)),
         Duration::from_millis(150),
         Duration::from_secs(2),
@@ -525,12 +530,15 @@ async fn a_stricter_role_lock_timeout_bounds_the_reads() {
 }
 
 /// A role `lock_timeout` of 60 s is capped by the state's 200 ms on a
-/// read.
+/// read (the role's `statement_timeout` set too, to 60 s, as above).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_looser_role_lock_timeout_is_capped_on_the_reads() {
     the_reads_time_out(
-        &[("lock_timeout", "60s", "1min")],
+        &[
+            ("lock_timeout", "60s", "1min"),
+            ("statement_timeout", "60s", "1min"),
+        ],
         (Duration::from_millis(200), Duration::from_secs(30)),
         Duration::from_millis(200),
         Duration::from_secs(5),

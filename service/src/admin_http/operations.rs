@@ -264,7 +264,7 @@ async fn read(
     operation_id: &str,
 ) -> Result<Json<OperationBody>, AdminHttpError> {
     let mut transaction = bounded_read(state).await?;
-    let record = read_operation_in(
+    let fetched = read_operation_in(
         &mut transaction,
         peer.public_identity(),
         scope,
@@ -273,6 +273,7 @@ async fn read(
     .await
     .map_err(|err| failed(&err))?;
     end_read(transaction).await?;
+    let record = fetched.record().map_err(|err| failed(&err))?;
     Ok(Json(OperationBody::from(record)))
 }
 
@@ -285,7 +286,7 @@ async fn list(
     let query = list_query(query)?;
     let page = query.page();
     let mut transaction = bounded_read(state).await?;
-    let records = list_operations_in(
+    let fetched = list_operations_in(
         &mut transaction,
         peer.public_identity(),
         scope,
@@ -295,6 +296,7 @@ async fn list(
     .await
     .map_err(|err| failed(&err))?;
     end_read(transaction).await?;
+    let records = fetched.records().map_err(|err| failed(&err))?;
     let full = records.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
     let next = records.last().filter(|_| full).map(|last| last.id.clone());
     Ok(Json(PageBody {

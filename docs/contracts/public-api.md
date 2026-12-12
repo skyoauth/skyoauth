@@ -602,10 +602,15 @@ codes and their statuses are the admin wire error catalogue's,
   is capped. A write that waits longer for a row another session holds is
   rolled back and writes nothing. Every admin `GET` reads in one
   `REPEATABLE READ`, `READ ONLY` transaction with the same two bounds,
-  set the same way before its first read: a read waits for no row lock,
-  but one that waits past either bound behind a table lock (a
-  migration's, say) MUST answer the same 503 with `Retry-After: 1`, as a
-  read writes nothing. A `COMMIT` that
+  set the same way by the transaction's first statement, before the
+  caller's binding is read. The bounds apply from the end of that setup
+  statement on, not to it: the setup statement (a `SELECT`) can itself
+  wait, as a write's can, and, being the transaction's first query, it
+  takes the read's snapshot, so the binding lookup and the fetch see the
+  data as of that statement. A read waits for no row lock, but one that
+  waits past either bound behind a table lock (a migration's, say) MUST
+  answer the same 503 with `Retry-After: 1`, as a read writes nothing. A
+  `COMMIT` that
   fails with a SQLSTATE other than class `08` (connection exception) or
   `57P0x` (operator intervention: a shutdown) was answered by the server,
   which rolled the transaction back: it answers as the same error before

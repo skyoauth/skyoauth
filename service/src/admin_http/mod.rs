@@ -90,10 +90,11 @@
 //!
 //! # Routes
 //!
-//! The reads are [`crate::operation::read_operation_in`] and
-//! [`crate::operation::list_operations_in`], in the router's bounded read
-//! transaction (see "The transaction" under "Writes"); see their module
-//! docs for who may read what. The single read returns an operation in any state; the list
+//! The reads are the operation library's read path (the crate-private
+//! `read_operation_in` and `list_operations_in` of [`crate::operation`]),
+//! run in the router's bounded read transaction (see "The transaction"
+//! under "Writes"), which is ended before the records are built; see that
+//! read path's module docs for who may read what. The single read returns an operation in any state; the list
 //! returns the open ones (unconsumed, unrevoked, unexpired at the server's
 //! clock) by ID byte-wise. A response body is one operation:
 //!
@@ -1357,15 +1358,8 @@ mod tests {
     /// Each route, read or write, with its parameters filled in, and other
     /// `/admin` paths.
     fn admin_paths() -> Vec<String> {
-        let mut paths: Vec<String> = ADMIN_ROUTES
-            .into_iter()
-            .chain(KEYSET_READ_ROUTES)
-            .chain(SOURCE_READ_ROUTES)
-            .chain(POLICY_READ_ROUTES)
-            .chain(OPERATOR_READ_ROUTES)
-            .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
-            .map(filled)
-            .collect();
+        let mut paths = read_paths();
+        paths.extend(ADMIN_WRITE_ROUTES.map(|(_, route)| filled(route)));
         paths.extend(
             [
                 "/admin",
@@ -1385,6 +1379,49 @@ mod tests {
             .map(String::from),
         );
         paths
+    }
+
+    /// Every read route, of the five read tables ([`ADMIN_ROUTES`],
+    /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
+    /// [`POLICY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`]), with its
+    /// parameters filled in ([`filled`]); for the read tests of
+    /// `write::tests` too.
+    pub(super) fn read_paths() -> Vec<String> {
+        ADMIN_ROUTES
+            .into_iter()
+            .chain(KEYSET_READ_ROUTES)
+            .chain(SOURCE_READ_ROUTES)
+            .chain(POLICY_READ_ROUTES)
+            .chain(OPERATOR_READ_ROUTES)
+            .map(filled)
+            .collect()
+    }
+
+    /// Every `GET` route [`registered`] gives the router, with its
+    /// parameters filled in ([`filled`]): what [`read_paths`] must cover.
+    pub(super) fn registered_read_paths() -> Vec<String> {
+        registered()
+            .into_iter()
+            .filter(|(method, _, _)| *method == Method::GET)
+            .map(|(_, route, _)| filled(route))
+            .collect()
+    }
+
+    /// [`read_paths`], the five read tables, is exactly the router's `GET`
+    /// routes, each once: a read route added to the router but to no table
+    /// read here (a sixth read table, say) fails this, so the tests driven
+    /// by [`read_paths`] (the held table lock of `write::tests` among them)
+    /// cannot miss it.
+    #[test]
+    fn the_read_paths_are_every_get_route() {
+        let mut tables = read_paths();
+        tables.sort();
+        let mut router = registered_read_paths();
+        router.sort();
+        assert_eq!(tables, router);
+        let mut once = tables.clone();
+        once.dedup();
+        assert_eq!(once, tables, "a read route listed twice");
     }
 
     /// `route` with its parameters filled in.
