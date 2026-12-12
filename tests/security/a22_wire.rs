@@ -1276,11 +1276,34 @@ fn operator_lists() -> Vec<Call> {
     .collect()
 }
 
-/// Every write route of the operators and the lists: [`operator_writes`]
-/// and [`operator_lists`].
+/// The three single-object operator reads (`OPERATOR_READ_ROUTES`):
+/// `adm_target`, its credential `crd_target` and its binding `rb_target`.
+fn operator_single_reads() -> Vec<Call> {
+    [
+        (OPERATOR, "/admin/v1/operators/adm_target"),
+        (
+            OPERATOR_CREDENTIAL,
+            "/admin/v1/operators/adm_target/credentials/crd_target",
+        ),
+        (OPERATOR_ROLE, "/admin/v1/operator-roles/rb_target"),
+    ]
+    .into_iter()
+    .map(|(route, uri)| Call {
+        route,
+        method: Method::GET,
+        uri: uri.to_owned(),
+        body: String::new(),
+        applied: StatusCode::OK,
+    })
+    .collect()
+}
+
+/// Every write route of the operators and the reads: [`operator_writes`],
+/// [`operator_lists`] and [`operator_single_reads`].
 fn operator_calls() -> Vec<Call> {
     let mut calls = operator_writes();
     calls.extend(operator_lists());
+    calls.extend(operator_single_reads());
     calls
 }
 
@@ -1571,7 +1594,12 @@ async fn a22_neg_the_operator_write_routes_never_take_a_claim_a_token_or_a_heade
         .into_iter()
         .map(|(call, code)| (call, Some(wire_error(code))))
         .collect();
-    admin_calls.extend(operator_lists().into_iter().map(|call| (call, None)));
+    admin_calls.extend(
+        operator_lists()
+            .into_iter()
+            .chain(operator_single_reads())
+            .map(|call| (call, None)),
+    );
     for (call, refusal) in &admin_calls {
         let plain = fixture.call(Some(&admin), call, &[]).await;
         match refusal {

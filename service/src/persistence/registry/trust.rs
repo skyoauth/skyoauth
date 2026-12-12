@@ -330,6 +330,33 @@ const SUMMARY_ROWS: &str = concat!(
      ORDER BY id COLLATE \"C\""
 );
 
+/// The row of [`get_trust_keyset_version_summary`]: the summary columns (no
+/// `public_jwks`) of the version `$3` of the keyset `$2` of the tenant `$1`.
+const SUMMARY_ROW: &str = concat!(
+    "SELECT ",
+    summary_columns!(),
+    " FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 AND id = $3"
+);
+
+/// Reads the version `id` of the keyset `keyset_id` of `tenant_id` as a
+/// [`TrustKeysetVersionSummary`]: the statement never selects
+/// `public_jwks` (the admin API's single version read answers the stored
+/// `fingerprint`, never the key set, as its versions read). A version of
+/// another keyset or tenant is [`RegistryError::NotFound`], as a missing
+/// one. Takes no lock and writes nothing.
+pub(crate) async fn get_trust_keyset_version_summary<'e>(
+    executor: impl PgExecutor<'e>,
+    (tenant_id, keyset_id, id): (&str, &str, &str),
+) -> Result<TrustKeysetVersionSummary, RegistryError> {
+    sqlx::query_as(SUMMARY_ROW)
+        .bind(tenant_id)
+        .bind(keyset_id)
+        .bind(id)
+        .fetch_optional(executor)
+        .await?
+        .ok_or(RegistryError::NotFound)
+}
+
 /// How many of the leading `sizes` a fetch takes: at most `limit`, and
 /// while the running sum of their sizes stays at most `budget`, but always
 /// the first (a page never stops short of one row). The sizes are
@@ -1163,11 +1190,12 @@ mod tests {
         );
     }
 
-    /// Neither statement of the summaries names the key set; the probe
-    /// returns no `jsonb`, only each version's ID and size.
+    /// No statement of the summaries (the page's two, the single
+    /// version's one) names the key set; the probe returns no `jsonb`, only
+    /// each version's ID and size.
     #[test]
     fn the_summary_statements_never_read_the_key_set() {
-        for statement in [SUMMARY_PROBE, SUMMARY_ROWS] {
+        for statement in [SUMMARY_PROBE, SUMMARY_ROWS, SUMMARY_ROW] {
             assert!(!statement.contains("public_jwks"), "{statement}");
         }
         assert!(

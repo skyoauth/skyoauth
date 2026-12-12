@@ -6,7 +6,9 @@
 //! keyset version create, enable and disable (S4-3), the keyset's versions
 //! read (S4 write router open task (c)), the trust source create and update
 //! (S4-2) and their reads (S4 write router open task (f), precondition
-//! (1)), the operator and role binding writes and lists (S5d), and the
+//! (1)), the operator and role binding writes and lists (S5d), the
+//! single-object reads of an operator, a credential, a role binding and a
+//! keyset version (S4 write router open task (l)), and the
 //! mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
@@ -30,9 +32,9 @@
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
-//! keyset versions read ([`KEYSET_READ_ROUTES`]), the trust source reads
+//! keyset version reads ([`KEYSET_READ_ROUTES`]), the trust source reads
 //! ([`SOURCE_READ_ROUTES`]), the instance security policy's read
-//! ([`POLICY_READ_ROUTES`]), the operator lists
+//! ([`POLICY_READ_ROUTES`]), the operator reads
 //! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3 and S5d
 //! ([`ADMIN_WRITE_ROUTES`]):
 //!
@@ -52,6 +54,7 @@
 //! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
+//! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | 200 |
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | enable: 200 applied, 202 pending; disable: 200 |
 //! | `GET` | `/admin/v1/tenants/{tenant}/trust-sources` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/trust-sources` | the tenant's `trust_admin` | 201 applied, 202 pending |
@@ -59,12 +62,15 @@
 //! | `PATCH` | `/admin/v1/tenants/{tenant}/trust-sources/{source}` | the tenant's `trust_admin` | widening: 200 applied, 202 pending; disable-only: 200 |
 //! | `GET` | `/admin/v1/operators` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/operators` | instance `security_admin` | 201 applied, 202 pending |
+//! | `GET` | `/admin/v1/operators/{admin}` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/operators/{admin}` | instance `security_admin` | 200 |
 //! | `GET` | `/admin/v1/operators/{admin}/credentials` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/operators/{admin}/credentials` | instance `security_admin` | 201 applied, 202 pending |
+//! | `GET` | `/admin/v1/operators/{admin}/credentials/{credential}` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/operators/{admin}/credentials/{credential}` | instance `security_admin` | 200 |
 //! | `GET` | `/admin/v1/operator-roles` | instance `security_admin` | 200 |
 //! | `POST` | `/admin/v1/operator-roles` | instance `security_admin` | 201 applied, 202 pending |
+//! | `GET` | `/admin/v1/operator-roles/{binding}` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/operator-roles/{binding}` | instance `security_admin` | enable: 200 applied, 202 pending; disable: 200 |
 //!
 //! No other write is exposed: none of the twenty-three audited writes of
@@ -73,11 +79,11 @@
 //! done here"), not the tenant create, which needs the IR-034 generator,
 //! not a keyset
 //! parent's create or update (no writer and no operation kind yet), and no
-//! operator identity re-enable (no such write exists); no single-object
-//! `GET` is served but a trust source's and the instance security
-//! policy's, the one row of its table (the
-//! keyset versions read is one page of a keyset's versions; no single
-//! version is read, the page holds each version's revision). Later slices add their routes in [`admin_router`]
+//! operator identity re-enable (no such write exists). The single-object
+//! `GET`s served are an operation's, a trust source's, a keyset version's,
+//! an operator's, a credential's, a role binding's and the instance
+//! security policy's, the one row of its table; each answers the bare
+//! object the family's writes answer. Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
 //! to the other), each on the request layer
 //! of "Writes" below and with its error family's mapping below.
@@ -122,8 +128,9 @@
 //! same neutral answer as an unknown path (lead, 2026-12-12). `GET` is the
 //! only method of a read
 //! route (a path that is also a write's, such as `/admin/v1/operators`,
-//! the keyset versions path, a trust source's or the instance security
-//! policy's, has that write's one method too): `HEAD`,
+//! an operator's, the keyset versions path, a version's, a trust source's
+//! or the instance security policy's, has that write's one method too):
+//! `HEAD`,
 //! which `axum` would otherwise answer with the `GET` handler, goes to that
 //! same fallback (inferred: a `HEAD` would run the whole read for no body).
 //!
@@ -136,8 +143,8 @@
 //! router does not have. A write route has one method, `POST`, `PATCH`,
 //! `PUT` or `DELETE`; its other methods, `HEAD` included, are the
 //! fallback's, but for a `GET` of a read on the same path (an operator
-//! list, the keyset versions read, a trust sources read, the instance
-//! security policy's read).
+//! list or single-object read, a keyset version read, a trust sources
+//! read, the instance security policy's read).
 //!
 //! **The request.** A write handler's body extractor (`AdminWrite` in
 //! `write`) takes the [`AdminPeer`] first (401 without one, before a byte
@@ -406,9 +413,19 @@
 //! tenant status: a disabled tenant's versions stay readable (inferred: a
 //! read narrows nothing, as a disable stays allowed there). A client that
 //! lost a create's answer finds the version here by its `fingerprint`,
-//! `effective_at` and `expires_at` (public-api API-162). No single version
-//! is read: no row of the contract names one, and the page carries each
-//! version's `revision`, which an enable or a disable echoes.
+//! `effective_at` and `expires_at` (public-api API-162).
+//!
+//! **The version read** (`GET .../versions/{version}`) answers 200 with the
+//! bare version object (as an operation read answers its operation), the
+//! object the page lists and a create, an enable, a disable and the approve
+//! answer, built by the same type, never the key set (its statement does
+//! not select `public_jwks`). Its checks are the versions read's, in its
+//! order, in one such transaction: the binding (401, 403, on another
+//! tenant's path and on a tenant that does not exist), then the keyset in
+//! the path's tenant (404), then the version on that keyset (404: a version
+//! of another keyset or tenant is the bytes of a missing one). It reads no
+//! tenant status, and a query is ignored, as on a trust source's read. Its
+//! `revision` is what an enable or a disable echoes.
 //!
 //! A tenant that does not exist is 403, as any tenant on which the caller
 //! holds no `trust_admin` binding: the library (and the versions read)
@@ -634,9 +651,22 @@
 //! its public identity and trust anchor reference; an operator that does
 //! not exist is 404. Each list reads in one `REPEATABLE READ`, `READ ONLY`
 //! transaction: the caller's binding, then the page; a credential that
-//! authenticates no one is 401, a usable one without the role 403. There
-//! is no single-object `GET` (inferred: the narrowest form the contract
-//! allows).
+//! authenticates no one is 401, a usable one without the role 403.
+//!
+//! **The single-object reads** (`GET /admin/v1/operators/{admin}`,
+//! `GET /admin/v1/operators/{admin}/credentials/{credential}`,
+//! `GET /admin/v1/operator-roles/{binding}`; S4 write router open task (l))
+//! answer 200 with the bare object (as an operation read answers its
+//! operation), the object the row's writes answer (see "Objects"): the
+//! operator as its disable answers it and as the list lists it, the binding
+//! as its create, enable and disable answer it and as the list lists it,
+//! and the credential as its add and its revocation answer it, its public
+//! identity and trust anchor reference included, of which the list's
+//! summary is the other members. The role and the order are the lists':
+//! the binding in one such transaction (401, 403), then the row; one that
+//! does not exist is 404, and so is a credential that is not the path
+//! operator's, the bytes of a missing one. A query is ignored, as on an
+//! operation's read.
 //!
 //! **Their operations** (`operator_enroll`, `operator_credential_add`,
 //! `operator_role_binding_create`, `operator_role_binding_enable`) are
@@ -721,7 +751,7 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, the keyset versions read, a trust sources read or the operator credentials list (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
+//! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read or an operator read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
 //! | (request) | an approve's `request_digest` that is not canonical unpadded base64url of 32 bytes; a cancel's or reject's body other than `{}` | 400 | `invalid_request` |
@@ -940,7 +970,7 @@ pub const INSTANCE_SECURITY_POLICY: &str = "/admin/v1/instance-security-policy";
 /// one page of its versions.
 pub const KEYSET_VERSIONS: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions";
 /// `PATCH`: enable or disable the version `{version}` of the keyset
-/// `{keyset}` of `{tenant}`.
+/// `{keyset}` of `{tenant}`; `GET`: read it.
 pub const KEYSET_VERSION: &str = "/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}";
 /// `POST`: create a trust source of `{tenant}`; `GET`: one page of its
 /// trust sources.
@@ -949,10 +979,11 @@ pub const TRUST_SOURCES: &str = "/admin/v1/tenants/{tenant}/trust-sources";
 /// it.
 pub const TRUST_SOURCE: &str = "/admin/v1/tenants/{tenant}/trust-sources/{source}";
 
-/// The keyset reads of [`admin_router`], all `GET`: the versions read (see
-/// the module docs, "Keyset versions"). Not in [`ADMIN_ROUTES`], which
-/// stays the operation reads' (its wire tests read an operation on each).
-pub const KEYSET_READ_ROUTES: [&str; 1] = [KEYSET_VERSIONS];
+/// The keyset reads of [`admin_router`], all `GET`: the versions read and
+/// one version (see the module docs, "Keyset versions"). Not in
+/// [`ADMIN_ROUTES`], which stays the operation reads' (its wire tests read
+/// an operation on each).
+pub const KEYSET_READ_ROUTES: [&str; 2] = [KEYSET_VERSIONS, KEYSET_VERSION];
 
 /// The trust source reads of [`admin_router`], all `GET`: the page of a
 /// tenant's sources and one source (see the module docs, "Trust
@@ -968,21 +999,30 @@ pub const POLICY_READ_ROUTES: [&str; 1] = [INSTANCE_SECURITY_POLICY];
 
 /// `GET`: one page of operators; `POST`: enroll one.
 pub const OPERATORS: &str = "/admin/v1/operators";
-/// `PATCH`: disable the operator `{admin}`.
+/// `PATCH`: disable the operator `{admin}`; `GET`: read it.
 pub const OPERATOR: &str = "/admin/v1/operators/{admin}";
 /// `GET`: one page of the credentials of `{admin}`; `POST`: add one.
 pub const OPERATOR_CREDENTIALS: &str = "/admin/v1/operators/{admin}/credentials";
-/// `PATCH`: revoke the credential `{credential}` of `{admin}`.
+/// `PATCH`: revoke the credential `{credential}` of `{admin}`; `GET`: read
+/// it.
 pub const OPERATOR_CREDENTIAL: &str = "/admin/v1/operators/{admin}/credentials/{credential}";
 /// `GET`: one page of role bindings; `POST`: create one.
 pub const OPERATOR_ROLES: &str = "/admin/v1/operator-roles";
-/// `PATCH`: enable or disable the role binding `{binding}`.
+/// `PATCH`: enable or disable the role binding `{binding}`; `GET`: read it.
 pub const OPERATOR_ROLE: &str = "/admin/v1/operator-roles/{binding}";
 
 /// Every operator read route of [`admin_router`], all `GET` (see the module
-/// docs, "Operators and role bindings"): a table of its own, beside
-/// [`ADMIN_ROUTES`], which stays the operation reads'.
-pub const OPERATOR_READ_ROUTES: [&str; 3] = [OPERATORS, OPERATOR_CREDENTIALS, OPERATOR_ROLES];
+/// docs, "Operators and role bindings"): the three lists and the one
+/// object of each; a table of its own, beside [`ADMIN_ROUTES`], which stays
+/// the operation reads'.
+pub const OPERATOR_READ_ROUTES: [&str; 6] = [
+    OPERATORS,
+    OPERATOR,
+    OPERATOR_CREDENTIALS,
+    OPERATOR_CREDENTIAL,
+    OPERATOR_ROLES,
+    OPERATOR_ROLE,
+];
 
 /// Every write route of [`admin_router`], with its one method (see the
 /// module docs, "Writes"). Each later write route is listed here, not in
@@ -1085,13 +1125,14 @@ type Route = (Method, &'static str, MethodRouter<AdminState>);
 /// [`OPERATOR_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it.
-fn registered() -> [Route; 28] {
+fn registered() -> [Route; 32] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
         read(TENANT_OPERATIONS, operations::list_tenant),
         read(TENANT_OPERATION, operations::read_tenant),
         read(KEYSET_VERSIONS, keysets::list),
+        read(KEYSET_VERSION, keysets::read),
         read(TRUST_SOURCES, sources::list),
         read(TRUST_SOURCE, sources::read),
         read(INSTANCE_SECURITY_POLICY, policy::read),
@@ -1107,8 +1148,11 @@ fn registered() -> [Route; 28] {
         write_post(TRUST_SOURCES, sources::create),
         write_patch(TRUST_SOURCE, sources::update),
         read(OPERATORS, operators::list_operators),
+        read(OPERATOR, operators::read_operator),
         read(OPERATOR_CREDENTIALS, operators::list_credentials),
+        read(OPERATOR_CREDENTIAL, operators::read_credential),
         read(OPERATOR_ROLES, operators::list_roles),
+        read(OPERATOR_ROLE, operators::read_binding),
         write_post(OPERATORS, operators::enroll),
         write_patch(OPERATOR, operators::disable),
         write_post(OPERATOR_CREDENTIALS, operators::add_credential),
@@ -1396,7 +1440,8 @@ mod tests {
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
             (Method::PATCH, "/admin/v1/tenants/ten_a/operations"),
             // The keyset parent is not served; a version takes only its own
-            // methods, and no single version is read.
+            // methods, and nothing under it, or its path with a trailing
+            // slash, is read.
             (Method::POST, "/admin/v1/tenants/ten_a/keysets"),
             (Method::GET, "/admin/v1/tenants/ten_a/keysets"),
             (Method::GET, "/admin/v1/tenants/ten_a/keysets/ks_1"),
@@ -1420,20 +1465,40 @@ mod tests {
             ),
             (
                 Method::GET,
-                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1",
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1/",
             ),
-            // An operator, a credential and a binding have no single read,
-            // and no route deletes or replaces one.
-            (Method::GET, "/admin/v1/operators/adm_1"),
+            (
+                Method::GET,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv_1/x",
+            ),
+            (
+                Method::GET,
+                "/admin/v1/tenants/ten_a/keysets/ks_1/versions/",
+            ),
+            // No route deletes or replaces an operator, a credential or a
+            // binding, and nothing under one, or its path with a trailing
+            // slash, is read.
             (Method::DELETE, "/admin/v1/operators/adm_1"),
             (Method::PUT, "/admin/v1/operators/adm_1"),
             (Method::PATCH, "/admin/v1/operators"),
+            (Method::GET, "/admin/v1/operators/"),
+            (Method::GET, "/admin/v1/operators/adm_1/"),
             (Method::DELETE, "/admin/v1/operators/adm_1/credentials"),
-            (Method::GET, "/admin/v1/operators/adm_1/credentials/acr_1"),
+            (Method::GET, "/admin/v1/operators/adm_1/credentials/"),
+            (Method::GET, "/admin/v1/operators/adm_1/credentials/acr_1/"),
+            (Method::GET, "/admin/v1/operators/adm_1/credentials/acr_1/x"),
             (Method::POST, "/admin/v1/operators/adm_1/credentials/acr_1"),
-            (Method::GET, "/admin/v1/operator-roles/rb_1"),
+            (
+                Method::DELETE,
+                "/admin/v1/operators/adm_1/credentials/acr_1",
+            ),
+            (Method::PUT, "/admin/v1/operators/adm_1/credentials/acr_1"),
             (Method::DELETE, "/admin/v1/operator-roles/rb_1"),
+            (Method::PUT, "/admin/v1/operator-roles/rb_1"),
+            (Method::POST, "/admin/v1/operator-roles/rb_1"),
             (Method::PATCH, "/admin/v1/operator-roles"),
+            (Method::GET, "/admin/v1/operator-roles/"),
+            (Method::GET, "/admin/v1/operator-roles/rb_1/"),
             (Method::GET, "/admin/v1/operator-roles/rb_1/x"),
             // A trust source is not replaced or deleted, and nothing
             // under it is read.
@@ -1527,6 +1592,17 @@ mod tests {
             "/admin/v1/tenants/ten_a/trust-sources/%FF",
             "/admin/v1/tenants/ten%00a/trust-sources/tsrc_1",
             "/admin/v1/tenants/ten_a/trust-sources/tsrc%001",
+            "/admin/v1/tenants/ten_a/keysets/ks_1/versions/%FF",
+            "/admin/v1/tenants/ten_a/keysets/ks_1/versions/tkv%001",
+            "/admin/v1/tenants/ten_a/keysets/ks%001/versions/tkv_1",
+            "/admin/v1/tenants/ten%00a/keysets/ks_1/versions/tkv_1",
+            "/admin/v1/operators/%FF",
+            "/admin/v1/operators/adm%001",
+            "/admin/v1/operators/adm_1/credentials/%FF",
+            "/admin/v1/operators/adm_1/credentials/acr%001",
+            "/admin/v1/operators/adm%001/credentials/acr_1",
+            "/admin/v1/operator-roles/%FF",
+            "/admin/v1/operator-roles/rb%001",
         ] {
             let response = admin_router(state())
                 .oneshot(request(&Method::GET, path, true))
