@@ -527,6 +527,16 @@ pub(crate) async fn stage_a_pool() -> (tokio::sync::MutexGuard<'static, ()>, &'s
     (tests::STATICS.lock().await, &VALIDATION)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook for the same test: a task run in this scope sends one
+    /// signal each time it asks for a permit of Stage A's pool, before it
+    /// waits for one, so that the test knows the task reached the pool
+    /// without sleeping for it. Tasks outside the scope (other tests'
+    /// uploads) send nothing.
+    pub(crate) static STAGE_A_ACQUIRES: tokio::sync::mpsc::UnboundedSender<()>;
+}
+
 /// The audit action of `create_version` (identity-registry IR-059).
 const CREATE_ACTION: &str = "trust_keyset_version.create";
 
@@ -829,6 +839,11 @@ async fn on_pool<T: Send + 'static>(
     pool: &'static Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, KeysetWriteError> {
+    #[cfg(test)]
+    if std::ptr::eq(pool, &VALIDATION) {
+        // No receiver left is the test's end: nothing to tell.
+        let _ = STAGE_A_ACQUIRES.try_with(|acquires| acquires.send(()));
+    }
     let permit = pool
         .acquire()
         .await
