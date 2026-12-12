@@ -804,8 +804,9 @@
 //! references the client chain verified under (the anchored check, D5: the
 //! stored reference compared byte for byte with the names the acceptor
 //! passes, before the credential's state or any binding is read, at every
-//! entry of a request: `run_write`'s transaction, `read_as`,
-//! `read_as_any_binding` and the
+//! entry of a request: `run_write`'s transaction, and `bounded_read`, the
+//! one transaction of every read path, which checks before handing it to
+//! its caller: `read_as`, `read_as_any_binding` and the
 //! operation reads' transaction, the approve's and a keyset version
 //! create's credential check, and the approve's approval reads), and a
 //! verified identity that names no usable credential: none that is enabled

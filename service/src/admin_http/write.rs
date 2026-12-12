@@ -521,7 +521,10 @@ where
         Ok(transaction) => transaction,
         Err(err) => return Err(failed::<RegistryError>(&err)),
     };
-    // Step 3: the anchor first, then the credential.
+    // Step 3: the anchor first, then the credential. A read's transaction
+    // runs the same check in `bounded_read`; a write's is not a read's
+    // (`READ COMMITTED`, not `READ ONLY`) and is rolled back before the
+    // answer, so it checks here.
     if let Err(err) = peer.check_anchor(&mut transaction).await {
         rollback(transaction).await;
         return Err(err);
@@ -569,8 +572,8 @@ where
 /// transaction, in a read transaction of its own
 /// ([`bounded_read`](super::operations::bounded_read): `REPEATABLE READ`,
 /// `READ ONLY`, the state's timeouts set first, as every `GET`'s), ended
-/// before this returns: the anchored check ([`AdminPeer::check_anchor`])
-/// first, then the credential, 401 `unauthenticated` for a peer whose
+/// before this returns: the anchored check ([`AdminPeer::check_anchor`],
+/// run by `bounded_read`) first, then the credential, 401 `unauthenticated` for a peer whose
 /// credential's `trust_anchor_ref` is not one of its references and for a
 /// peer that names no usable credential, the bytes of no peer; a store
 /// failure maps as
@@ -587,11 +590,8 @@ pub(super) async fn authenticate(
     state: &AdminState,
     peer: &AdminPeer,
 ) -> Result<(), AdminHttpError> {
-    let mut transaction = bounded_read(state).await?;
-    if let Err(err) = peer.check_anchor(&mut transaction).await {
-        rollback(transaction).await;
-        return Err(err);
-    }
+    // The anchor (in `bounded_read`) first, then the credential.
+    let mut transaction = bounded_read(state, peer).await?;
     match authenticate_operator(&mut *transaction, peer.public_identity()).await {
         Ok(usable) => {
             end_read(transaction).await?;
@@ -2613,7 +2613,8 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-                let mut transaction = bounded_read(&state).await.unwrap();
+                // The unchecked peer: its anchored check runs no statement.
+                let mut transaction = bounded_read(&state, &peer_of(KEY, None)).await.unwrap();
                 let read: String = sqlx::query_scalar(
                     "SELECT current_setting('lock_timeout') || ' ' \
                        || current_setting('statement_timeout') || ' ' \
@@ -3616,7 +3617,8 @@ mod tests {
         }
 
         /// The anchored check of every read (in its bounded read
-        /// transaction, before the binding: [`read_as`] for the operator,
+        /// transaction, `bounded_read`, which runs it before the caller
+        /// reads anything, so before the binding: [`read_as`] for the operator,
         /// keyset version, trust source and policy reads,
         /// `read_as_any_binding` for the instance-identity read, and the
         /// operation reads before the library's authorization): on every
@@ -3638,8 +3640,16 @@ mod tests {
             let state = state_of(&db);
             let (approve, _) = pending_create(&state).await;
             let operation = approve.trim_end_matches("/approve").to_owned();
+            // Every `GET` route of the router: each reaches the store only
+            // through `bounded_read`, which runs the anchored check, so a
+            // read route added later is anchored by construction (pinned in
+            // `service/tests/admin_http_private.rs`) and driven here.
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 16, "a read route added: {paths:?}");
+            let mut covered = paths.clone();
+            covered.sort();
+            let mut routed = crate::admin_http::tests::registered_read_paths();
+            routed.sort();
+            assert_eq!(covered, routed, "a GET route this test does not read");
             let checked = |key: &'static str, path: String, expected: StatusCode| {
                 let state = state.clone();
                 async move {
@@ -3705,6 +3715,18 @@ mod tests {
             db.drop().await;
         }
 
+        /// Approval reads (`approvals::read_approval`, in the tenant scope
+        /// of [`seed_approval`]) that refuse a matching or unchecked peer on
+        /// their own, with that refusal: the probe operator, which holds no
+        /// binding, on the pending operation `operation_id`, and a tenant
+        /// approver on an operation that does not exist.
+        fn refused_reads(operation_id: &str) -> [(&'static str, &str, AdminHttpError); 2] {
+            [
+                (KEY, operation_id, AdminHttpError::FORBIDDEN),
+                (KEY_SEC, "op_unknown", AdminHttpError::NOT_FOUND),
+            ]
+        }
+
         /// The rows a refused request must not write: keyset versions,
         /// operations and audit events.
         async fn written(pool: &PgPool) -> (i64, i64, i64) {
@@ -3729,9 +3751,12 @@ mod tests {
         /// once the check passes), the approve, a reject and a cancel
         /// (through [`run_write`]). A [`MISMATCHED`] peer is 401
         /// `unauthenticated` everywhere, with no version, operation or audit
-        /// event written and the operation still pending; a [`MATCHING`] or
-        /// an unchecked one passes; the approve then applies, and a create
-        /// is pending again. The test holds `trust::keyset`'s lock of the
+        /// event written and the operation still pending, also where the
+        /// approval reads would refuse on their own ([`refused_reads`]: the
+        /// anchor before the approver's lookup and the operation's); a
+        /// [`MATCHING`] or an unchecked one passes (or gets the reads' own
+        /// refusal); the approve then applies, and a create is pending
+        /// again. The test holds `trust::keyset`'s lock of the
         /// process-wide pools (its `STATICS` hazard).
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
@@ -3790,6 +3815,17 @@ mod tests {
                     Some(AdminHttpError::UNAUTHENTICATED),
                     "{refs:?}"
                 );
+                // The anchor before any read: where the approval reads
+                // would refuse on their own (`refused_reads`), a mismatched
+                // peer is 401 all the same.
+                for (key, id, _) in refused_reads(&operation_id) {
+                    let read = read_approval(&state, &peer_of(key, Some(refs)), scope, id).await;
+                    assert_eq!(
+                        read.err(),
+                        Some(AdminHttpError::UNAUTHENTICATED),
+                        "{key} {id} {refs:?}"
+                    );
+                }
             }
             assert_eq!(written(db.pool()).await, before);
 
@@ -3801,6 +3837,10 @@ mod tests {
                 let peer = peer_of(KEY_SEC, refs);
                 let read = read_approval(&state, &peer, scope, &operation_id).await;
                 assert_eq!(read.err(), None, "{refs:?}");
+                for (key, id, refusal) in refused_reads(&operation_id) {
+                    let read = read_approval(&state, &peer_of(key, refs), scope, id).await;
+                    assert_eq!(read.err(), Some(refusal), "{key} {id} {refs:?}");
+                }
                 let (status, _, answer) =
                     send_as(&state, KEY_TRUST, refs, Method::POST, VERSIONS, &no_keys).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{refs:?} {answer}");

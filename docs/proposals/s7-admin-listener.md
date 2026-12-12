@@ -323,7 +323,17 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   the operation reads' transaction before `read_operation_in` and
   `list_operations_in`, in `authenticate` (the keyset create's and the
   approve's credential check) and at the entry of the approve's approval
-  reads (`read_approval`). `AdminPeer` has two private fields, the
+  reads (`read_approval`). Since the follow-up of the review of #360, every
+  read path gets it from one place: `bounded_read(state, peer)`
+  (`service/src/admin_http/operations.rs`) begins the bounded read
+  transaction, runs the check in it and only then hands the transaction to
+  its caller, so no read path calls `check_anchor` itself; `run_write`
+  keeps its own call (its transaction is the write's, not a read's), and
+  the source test
+  `every_admin_transaction_begins_with_the_anchored_check`
+  (`service/tests/admin_http_private.rs`) pins that these two are the only
+  callers of `check_anchor` and the only ones to begin an admin
+  transaction. `AdminPeer` has two private fields, the
   identity and the set; the production constructor takes the set (a unit
   test pins the signature). The tests' fake acceptor keeps
   `with_admin_peer(request, id)`, whose peer is unchecked (an
