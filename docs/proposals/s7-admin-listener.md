@@ -403,7 +403,12 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   the bound, or in the approve's unbounded Stage A wait; the unknown-outcome
   answer is then the right one. Done in S7a-4: past its class's D a request
   answers 503 `{"error":"auth_unavailable"}` with `Cache-Control: no-store`,
-  a read with `Retry-After: 1` and a write without it.
+  a read with `Retry-After: 1` and a write without it. So a write 503
+  carries `Retry-After: 1` only when nothing was applied (a bound, a
+  serialization failure, the validation pool busy, an unreadable policy,
+  the full in-flight cap of 7.3) and none when the outcome is unknown;
+  the remote client exits 1 for the first and 5 for the second (lead,
+  2026-12-12; 7.3).
 - **Item 10, ruled:** API-001 applies: the admin address is for a private
   network only, enforced by the deployment (T50.1, its NetworkPolicies); a
   wildcard bind (`0.0.0.0`, `[::]`) logs a WARN at start; no default
@@ -449,7 +454,11 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    reads. Before it sends any write the client checks that the total wait
    left is at least the write's class idle wait, and otherwise ends with
    exit 6, "not sent": it never sends a write it cannot wait out. A
-   deployment that raises the bounds raises all of them.
+   deployment that raises the bounds raises all of them. A 503 to a
+   write is read by its `Retry-After` (lead, 2026-12-12): with
+   `Retry-After: 1` nothing was applied, exit 1, "not applied, retry
+   later"; without it the outcome is unknown, exit 5 and reconcile first;
+   neither is replayed automatically (7.3).
 6. `AdminState::new` keeps `DEFAULT_ALLOWED_ALGORITHMS` (OQ-TP-3).
 7. **Item 15, ruled:** the doc edits folding S6 into S7b needs (made in
    S7b, listed here): tasks §13 "D5 admin transport" (:1033, "S6 is the
@@ -906,7 +915,8 @@ The acceptor's flow, in order:
   `ED25519`, `ECDSA_NISTP256_SHA256`, `ECDSA_NISTP384_SHA384`,
   `ECDSA_NISTP521_SHA512`, `RSA_PSS_SHA256`, `RSA_PSS_SHA384`,
   `RSA_PSS_SHA512`, `RSA_PKCS1_SHA256`, `RSA_PKCS1_SHA384` and
-  `RSA_PKCS1_SHA512` (pick, the narrowed mapping's schemes; the PKCS#1
+  `RSA_PKCS1_SHA512` (**ruled (lead, 2026-12-12)**: the pick accepted;
+  the narrowed mapping's schemes; the PKCS#1
   ones for certificate signatures only, since `rustls` refuses them in a
   TLS 1.3 CertificateVerify, `supported_in_tls13` in
   `webpki/verify.rs`, `verify_tls13_signature`). The leaf rule stays
@@ -916,8 +926,9 @@ The acceptor's flow, in order:
   `ED25519` and `ECDSA_NISTP256_SHA256` can verify, and the wrapper's
   `verify_tls13_signature` also refuses every other scheme before it
   delegates (pick, a second check); `verify_tls12_signature` refuses
-  (unreachable with TLS 1.3 only). A client whose leaf key is P-384 or
-  RSA therefore sends its certificate and is refused in
+  (unreachable with TLS 1.3 only). A client whose leaf key is P-384,
+  P-521 or RSA (issuer algorithms only, Q12) therefore sends its
+  certificate and is refused in
   `verify_client_cert` (to verify per client; the tests pin "the
   handshake fails, no HTTP byte", not the alert).
 - `root_hint_subjects()`: empty (**ruled (lead, 2026-12-12, Q14)**): the
@@ -942,21 +953,31 @@ were:
 | V2 | ECDSA P-256 and P-384, Ed25519 only (no RSA or P-521 CA) | as V1 |
 | V3 | the provider's, ML-DSA included, pinned by a test | the provider's, narrowed only by `supported_verify_schemes` |
 
-**Ruled (lead, 2026-12-12, Q12):** until the owner decides otherwise,
-the listener refuses ML-DSA, and every key kind outside the identity set
-(Ed25519, ECDSA P-256) plus P-384 and the kinds already documented for
-the audit sink and its CAs (RSA 2048 to 8192 bits, ECDSA P-521), on its
-server key and on the client's chain; consistent with #356's follow-up
-row "refuse or pin ML-DSA client keys". The approved families are
+**Ruled (lead, 2026-12-12, Q12; wording corrected the same day):**
+until the owner decides otherwise, three sets, kept apart:
+- **Leaf identity keys: Ed25519 and ECDSA P-256 only** (the user's
+  standing ruling for enrolled identities), enforced by
+  `canonical_public_identity_with_algorithm` in `verify_client_cert`;
+  a P-384, P-521, RSA or ML-DSA leaf is refused.
+- **Issuer chain algorithms** (the signatures in the client's chain and
+  the CA keys that make them): the identity pair plus ECDSA P-384 and
+  P-521 and RSA PKCS#1 and PSS of 2048 to 8192 bits, accepted as issuer
+  algorithms only, never as a leaf's key.
+- **The audit sink's kinds** (its own certificates and CAs, after
+  #356) are a separate list, not identities; the listener's server key
+  loader takes the same kinds (below).
+
+ML-DSA, and every family outside these lists, is refused on the server
+key and on the client's chain; consistent with #356's follow-up row
+"refuse or pin ML-DSA client keys". The approved chain families are
 **selected directly**, as an allowlist (review of PR #362): Ed25519;
 ECDSA on P-256, P-384 and P-521; RSA PKCS#1 and PSS of 2048 to 8192
 bits. Never "the provider's list less ML-DSA": that would admit a family
 a later provider adds on a dependency upgrade. Today (`rustls` 0.23.46)
 the provider's list less ML-DSA happens to hold the same families (read
-in `crypto/aws_lc_rs/mod.rs`), but the selection does not rely on it; a
-leaf is further held to Ed25519 and P-256 by
-`canonical_public_identity_with_algorithm`. The CA's algorithm stays the
-deployment's choice within the allowlist (TLS is outside the policy).
+in `crypto/aws_lc_rs/mod.rs`), but the selection does not rely on it.
+The CA's algorithm stays the deployment's choice within the issuer
+list (TLS is outside the policy).
 How: a narrowed `WebPkiSupportedAlgorithms` holds `&'static` slices; the
 algorithm values live in `rustls-webpki`, which `rustls` does not
 re-export (to verify), so without a new direct edge they are taken from
@@ -986,7 +1007,8 @@ on the client's chain; (3) an ML-DSA CertificateVerify. (3) is closed by
 fails `canonical_public_identity`); (2) by V1 (ruled, Q12). For (1)
 (**ruled (lead, 2026-12-12, Q12)**): the server key loader refuses at
 start every kind but Ed25519, ECDSA P-256, P-384 and P-521 and RSA of
-2048 to 8192 bits (the README's list for the sink after #356), ML-DSA
+2048 to 8192 bits (the README's list for the sink after #356: the
+audit sink's kinds for its own certificates, not identity kinds), ML-DSA
 included, naming `SKYOAUTH_ADMIN_TLS_KEY_FILE`, never the value; not
 pinned, refused. The listener's line joins #356's tasks row (or a row of
 its own) when S7b lands; not edited here.
@@ -1060,18 +1082,27 @@ accept arm after the connection slot (pick):
 
 **In-flight request cap** (item 11, proposed `max(1,
 SKYOAUTH_DATABASE_MAX_CONNECTIONS - 2)`, 8 by default). **Ruled (lead,
-2026-12-12, Q11):** no queueing, neither of the two waits proposed (before
-D or inside it): a request that finds the cap full answers at once 503
-`auth_unavailable` with `Retry-After: 1`. Nothing of the request was
-started, so from the server's side a **later retry by the operator** is
-safe for every class, a write included (unlike a write past its D, item
-2, whose outcome is unknown). That is not an **automatic replay**: the
-remote client sends one write per invocation and never retries it
-automatically; it reports any 503 after a write as exit 5, outcome
-unknown, and prints what to reconcile first, since a 503 alone does not
-tell it which cause the server had ([remote
-client](operator-cli-remote.md), exit codes and "Reconcile first"). This
-supersedes item 11's "waits at most the acquire timeout" (2(f)).
+2026-12-12, Q11):** no queueing: neither of the two waits proposed
+(before D or inside it) is taken. A request that finds the cap full
+answers at once 503 `auth_unavailable` with `Retry-After: 1`. Nothing of
+the request was started, so a **later retry by the operator** is safe
+for every class, a write included (unlike a write past its D, item 2,
+whose outcome is unknown). **The write 503s, ruled (lead, 2026-12-12):**
+the server already tells them apart. With `Retry-After: 1` nothing was
+applied, rolled back or never started: the full in-flight cap, a lock
+or statement bound (`55P03`, `57014`), a serialization failure or
+deadlock (API-162), the validation pool busy (`ValidationBusy`) and an
+unreadable signature algorithm policy (`PolicyUnavailable`, both 503
+with `Retry-After: 1` in `admin_http/error.rs`). Without `Retry-After`
+the outcome is unknown: past the class's D (item 2), a `COMMIT` that
+failed without an answer, an unavailable store; a write aborted at the
+end of the drain gets no answer at all. The remote client exits 1, "not
+applied, retry later", for the former and 5, reconcile first, for the
+latter. That is not an **automatic replay**: it sends one write per
+invocation and never retries one itself; the later run is the
+operator's ([remote client](operator-cli-remote.md), "Timeouts", exit
+codes and "Reconcile first"). This supersedes item 11's "waits at most
+the acquire timeout" (2(f)).
 Where (pick): a semaphore shared by every connection, created in
 `serve_router`, taken with `try_acquire_owned` in
 `ConnectionService::respond` after its HTTP/1.1 check, the peer and the
@@ -1079,9 +1110,9 @@ route class and before the deadline starts; when none is free, the 503
 through
 `response_headers`. The permit lives as long as the router call. The
 cap adds no wait for the client: its waits (2(g)5, item 9) need to cover
-only its class's D, and a full cap costs it one fast 503: after a read,
-exit 1 and the operator may run it again; after a write, exit 5 and the
-reconcile first (inferred from the remote client's exit table).
+only its class's D, and a full cap costs it one fast 503 with
+`Retry-After: 1`: exit 1, after a read or a write, and the operator may
+run the command again (ruled, above).
 
 **The drain** (S7a-4 leftover; done). Before the ruling, the drain
 waited for the `JoinSet` up to `Deadlines::longest()` (130 s by default,
@@ -1277,17 +1308,26 @@ The instance-identity route (section 6, step 5) is independent of these.
 11. **The in-flight cap.** **Ruled (lead, 2026-12-12):** no wait and no
     queue: a full cap answers 503 `auth_unavailable` with `Retry-After:
     1` at once; nothing was started, so a later retry by the operator is
-    safe for writes too, while the remote client never replays a write
-    automatically (any 503 after a write is its exit 5); the client's
-    waits need cover only the class's D (7.3).
+    safe for writes too. A write 503 with `Retry-After: 1` (the full cap,
+    a lock or statement bound, a serialization failure or deadlock, the
+    validation pool busy, an unreadable policy) means not applied, and
+    the remote client exits 1, "not applied, retry later"; a write 503
+    without it (past D, a `COMMIT` without an answer, an unavailable
+    store) is an unknown outcome, exit 5 (lead, 2026-12-12); the client
+    never replays a write automatically; its waits need cover only the
+    class's D (7.3).
 12. **ML-DSA and the chain algorithms on the listener.** **Ruled (lead,
-    2026-12-12):** refused on the server key and on the client's chain,
-    with every kind outside Ed25519, ECDSA P-256 and P-384 and the kinds
-    documented for the audit sink and its CAs (RSA 2048 to 8192 bits,
-    P-521), until the owner decides; V1 for the chain (7.2), the
-    families selected directly as an allowlist, never the provider's
-    list less ML-DSA (review of PR #362); consistent with #356's "refuse
-    or pin ML-DSA client keys" row.
+    2026-12-12; wording corrected the same day):** leaf identity keys
+    Ed25519 and ECDSA P-256 only; P-384, P-521 and RSA (2048 to 8192
+    bits) accepted as issuer chain algorithms only; the audit sink's
+    kinds (its own certificates and CAs) are a separate list, not
+    identities. ML-DSA and every other family refused on the server key
+    and on the client's chain until the owner decides; V1 for the chain
+    (7.2), the families selected directly as an allowlist, never the
+    provider's list less ML-DSA (review of PR #362); the advertised
+    schemes, RSA PKCS#1 included for certificate signatures only, the
+    pick accepted (7.2); consistent with #356's "refuse or pin ML-DSA
+    client keys" row.
 13. **A chain that verifies under two references.** **Ruled (lead,
     2026-12-12):** both kept in the set (7.3); the fixtures always hold a
     cross-certified chain to test it (7.5).

@@ -568,14 +568,18 @@ class a command's phases reach decides it). A deployment that raises the
 listener's bounds raises them in step. A 503 answered at the deadline is,
 for a write, a **final unknown outcome** (no `Retry-After`): the client
 never retries it automatically and reports exit 5; for a read it is
-retryable (`Retry-After: 1`). A 503 from the listener's full in-flight
-request cap ([the S7 listener note](s7-admin-listener.md), 7.3, Q11)
-carries `Retry-After: 1` for a write too, because nothing of the request
-was started: that makes a later run by the operator safe from the
-server's side, not an automatic replay. The client cannot tell that 503
-from the others, so for a write it still sends nothing again, reports
-exit 5 and prints what to reconcile first; the operator reruns the
-command after reconciling.
+retryable (`Retry-After: 1`). The server tells the two kinds of write
+503 apart (API-162; [the S7 listener note](s7-admin-listener.md), 7.3):
+a write 503 **with** `Retry-After: 1` means nothing was applied (a
+serialization failure or deadlock, a lock or statement bound, the
+validation pool busy, an unreadable signature algorithm policy, the
+listener's full in-flight cap: each rolled back or never started); a
+write 503 **without** `Retry-After` is an unknown outcome (past the
+class's deadline, a `COMMIT` that failed without an answer, an
+unavailable store). **Ruled (lead, 2026-12-12):** the former exits 1,
+"not applied, retry later"; the latter exits 5 and reconcile first.
+Neither is replayed automatically: one write per invocation, and a
+later run is the operator's.
 
 **Total wait, derived** (lead ruling, 2026-12-12): `--total-wait`
 defaults to 300 s, derived from the same class table for the longest
@@ -622,8 +626,9 @@ status or code outside the catalogue or a mismatched pair, or its wait
 runs out. An answer of the closed catalogue is not a failure of the phase:
 after any read (the instance read and the operation read included) every
 catalogue error, `server_error` 500 and `auth_unavailable` 503 included,
-is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
-([Exit codes](#exit-codes)).
+is exit 1, as D2; after a write a catalogue 4xx is 1, a 503 with
+`Retry-After: 1` is 1 (nothing applied, lead 2026-12-12), and a 500 or a
+503 without `Retry-After` is 5 ([Exit codes](#exit-codes)).
 
 | Phase | Exit when it fails |
 | ----- | ------------------ |
@@ -642,11 +647,11 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | Code | Meaning |
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
-| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
+| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 **with** `Retry-After: 1`, "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
-| 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
+| 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 **without** `Retry-After` (a write 503 with `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
 | 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or a read before the write failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). Not a catalogue error after a read: that, 500 and 503 included, is 1. The same command may be run again. |
 
 **Hints** (D2 style; each refusal that can hide an earlier success adds its
@@ -910,8 +915,9 @@ what).
   value; a 2xx write body with an unknown member exits 5, a read's exits 6;
   every catalogue code with its status exits 1; a code outside the
   catalogue and a mismatched pair exit 5 after a write and 6 after a read;
-  500 and 503 after a write exit 5, after a read 1; a write 503 with
-  `Retry-After: 1` (the listener's full in-flight cap) also exits 5 and
+  after a read 500 and 503 exit 1; after a write 500 and a 503 without
+  `Retry-After` exit 5, and a 503 with `Retry-After: 1` exits 1 with
+  "not applied, retry later" (lead, 2026-12-12); in each case the write
   is not sent again.
 - **Timeouts and phases:** a hung resolver (a test hook), a hung connect,
   a stalled handshake, a server silent after the write: each within the
