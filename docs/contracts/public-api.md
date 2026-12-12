@@ -635,7 +635,21 @@ codes and their statuses are the admin wire error catalogue's,
   unknown, and a read with `Retry-After: 1`, as a read writes nothing.
   A write still in flight when the listener stops at the end of its drain
   grace gets no answer, its connection dropped: its outcome is unknown,
-  as for that 503. The admin listener serves HTTP/1.1 only: a request in
+  as for the deadline 503 of a write (without `Retry-After`).
+  A request that finds the admin listener's in-flight request cap full
+  (the requests it runs at once across all its connections, 8 by
+  default) MUST answer at once 503 `auth_unavailable` with exactly one
+  `Retry-After` field, of value `1`, whatever its route, a write
+  included: nothing of the request was started (no store access, no audit
+  event), so a later retry is safe for every route; it never waits for
+  room under the cap. That 503 also carries `Connection: close`, and the
+  connection closes after it, when the request's body may not have been
+  received whole (a `Content-Length` over 8 KiB, or a chunked body). A
+  request body not received whole within the listener's body read
+  timeout (10 s by default, counted from when the server starts to read
+  the body) MUST answer 400 `invalid_request` with `Connection: close`,
+  and its connection closes: the request was refused before anything of
+  it was applied. The admin listener serves HTTP/1.1 only: a request in
   another version (HTTP/1.0) MUST answer 400 `invalid_request` (the
   catalogue has no 505) and close its connection; a request head (start
   line and header fields) over 64 KiB is answered 431 with no body, a

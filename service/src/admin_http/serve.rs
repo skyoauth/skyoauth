@@ -23,8 +23,47 @@
 //! and HTTP/1.0 refused below; `header_read_timeout`, whose timer starts
 //! each time the connection waits for a request head, so it bounds a slow
 //! head and an idle keep-alive alike; a read buffer of [`MAX_BUF_SIZE`]). The bodies keep the router's
-//! own bounds (`WRITE_BODY_LIMIT`, `KEYSET_UPLOAD_BODY_LIMIT`). The slot is
+//! own bounds (`WRITE_BODY_LIMIT`, `KEYSET_UPLOAD_BODY_LIMIT`), and their
+//! read is bounded in time (the body read timeout, below). The slot is
 //! freed when the task ends.
+//!
+//! **The handshake caps** (S7b-1, the note's 7.3). After its slot, the
+//! stream's handshake takes a count of its source (the per-source handshake
+//! cap, 4 handshakes in flight per source by default) and a permit of the
+//! handshake sub-budget (`max(1, max_connections / 4)` handshakes in flight
+//! from all sources, 16 by default; derived from the connection limit, not
+//! a limit of its own). A source is the peer's IP address, the port
+//! ignored, an IPv4-mapped IPv6 address read as IPv4 ([`source_of`]); only
+//! the admission and the handshake's ticket (to give the count back) hold
+//! it, never a request. Over either cap the stream is closed at once, as
+//! over the connection limit: a stream waiting for its turn would hold a
+//! slot. Both are given back at the handshake's end
+//! (success, refusal, timeout or stop), not the connection's, and a source
+//! with no handshake in flight has no entry left in the counts.
+//!
+//! **The in-flight request cap** (S7b-1, the note's 7.3; 8 requests in
+//! flight across all connections by default). A request takes a permit of
+//! it after the HTTP/1.1 check, the peer and the route class, before its
+//! deadline starts, and holds it for its router call. With none free it is
+//! answered at once 503 `auth_unavailable` with exactly one `Retry-After:
+//! 1`, whatever its class, a write included: nothing of it was started (the
+//! router never sees it, so no store access and no audit event), and a
+//! later retry is safe (public-api API-162). Nothing waits for a permit.
+//! The 503 adds `Connection: close` when the request's body may still be
+//! on the wire ([`may_be_unreceived`]: a declared length over 8 KiB, or a
+//! chunked body), since `hyper` then closes the connection after it; a
+//! small body (sent with its head in practice) keeps the connection.
+//!
+//! **The body read timeout** (S7b-1, from the review of PR 364; 10 s by
+//! default). `header_read_timeout` bounds the head only, so a body
+//! trickled in (a byte every 500 ms) would hold its request's in-flight
+//! permit up to the class's D. Each request's body is wrapped
+//! ([`BodyReadBounded`]): the whole body must be read within the body read
+//! timeout, counted from the first time the handler polls it (not an idle
+//! bound per chunk). Past it the read fails; the router's one body reader
+//! (`to_bytes` in `AdminWrite`) answers 400 `invalid_request` through the
+//! error encoder, before the handler runs, the permit is freed as the
+//! router call ends, and the service adds `Connection: close`.
 //!
 //! **HTTP/1.1 only.** `hyper`'s HTTP/1 parser also takes an HTTP/1.0
 //! request; the connection's service answers any request whose version is
@@ -118,32 +157,37 @@
 //! began is not idle to `hyper`, which keeps serving it; the abort at the
 //! grace ends it too.
 //!
-//! Logging: a connection's end or a refused or failed handshake at DEBUG,
-//! a deadline passed at WARN, with its class only; never a peer identity,
-//! a source address or a request's content.
+//! Logging: a connection's end, a refused or failed handshake, a stream
+//! closed over a cap or a body not read within its bound at DEBUG, a
+//! deadline passed at WARN, with its class only, and the requests over the
+//! in-flight cap at WARN, in aggregate (one line with their count at most
+//! every 10 s); never a peer identity, a source address or a request's
+//! content.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     fmt, io,
+    net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 
 use axum::{
-    Router,
-    body::Body,
+    BoxError, Router,
+    body::{Body, Bytes},
     extract::Request,
     http::{HeaderValue, Method, Version, header},
     response::{IntoResponse, Response},
 };
 use hyper::{
-    body::Incoming,
+    body::{Body as HttpBody, Frame, Incoming, SizeHint},
     server::conn::http1,
     service::{Service as _, service_fn},
 };
@@ -160,10 +204,10 @@ use tokio::{
 };
 
 use super::{
-    AdminHttpError, AdminPeer, AdminState, INSTANCE_APPROVE, INSTANCE_CANCEL, INSTANCE_IDENTITY,
-    INSTANCE_OPERATION, INSTANCE_OPERATIONS, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY,
-    KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
-    OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, RETRY_AFTER_SECONDS, TENANT_APPROVE, TENANT_CANCEL,
+    AdminHttpError, AdminPeer, AdminState, ErrorCode, INSTANCE_APPROVE, INSTANCE_CANCEL,
+    INSTANCE_IDENTITY, INSTANCE_OPERATION, INSTANCE_OPERATIONS, INSTANCE_REJECT,
+    INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL,
+    OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, TENANT_APPROVE, TENANT_CANCEL,
     TENANT_OPERATION, TENANT_OPERATIONS, TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES, admin_router,
     request_deadline, response_headers,
 };
@@ -211,14 +255,23 @@ const MAX_REQUESTS: RangeInclusive<u32> = 1..=100_000;
 const LIFETIME: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(3_600);
 /// The bounds of [`ServeLimits::with_header_read_timeout`],
 /// [`ServeLimits::with_handshake_timeout`],
-/// [`ServeLimits::with_response_write_timeout`] and
-/// [`ServeLimits::with_drain_grace`].
+/// [`ServeLimits::with_response_write_timeout`],
+/// [`ServeLimits::with_drain_grace`] and
+/// [`ServeLimits::with_body_read_timeout`].
 const TIMEOUT: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(60);
+/// The bounds of [`ServeLimits::with_handshakes_per_source`].
+const HANDSHAKES_PER_SOURCE: RangeInclusive<usize> = 1..=64;
+/// The bounds of [`ServeLimits::with_requests_in_flight`] (at most the
+/// connection limit's maximum).
+const REQUESTS_IN_FLIGHT: RangeInclusive<usize> = 1..=1024;
 
 /// The connection limits of the serve loop, each within its bounds; the
 /// `Default` is the note's: 64 connections, 1000 requests a connection, a
-/// lifetime of 300 s, and a header read timeout, a handshake timeout, a
-/// response write timeout and a drain grace of 10 s each.
+/// lifetime of 300 s, a header read timeout, a handshake timeout, a
+/// response write timeout, a drain grace and a body read timeout of 10 s
+/// each, 4 handshakes in flight per source and 8 requests in flight. The
+/// handshake sub-budget is derived from the connection limit
+/// ([`ServeLimits::handshake_budget`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ServeLimits {
     max_connections: usize,
@@ -228,6 +281,9 @@ pub(crate) struct ServeLimits {
     handshake_timeout: Duration,
     response_write_timeout: Duration,
     drain_grace: Duration,
+    handshakes_per_source: usize,
+    requests_in_flight: usize,
+    body_read_timeout: Duration,
 }
 
 impl Default for ServeLimits {
@@ -240,6 +296,9 @@ impl Default for ServeLimits {
             handshake_timeout: Duration::from_secs(10),
             response_write_timeout: Duration::from_secs(10),
             drain_grace: Duration::from_secs(10),
+            handshakes_per_source: 4,
+            requests_in_flight: 8,
+            body_read_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -254,6 +313,9 @@ pub(crate) enum ServeLimit {
     HandshakeTimeout,
     ResponseWriteTimeout,
     DrainGrace,
+    HandshakesPerSource,
+    RequestsInFlight,
+    BodyReadTimeout,
 }
 
 /// A [`ServeLimits`] value outside its limit's bounds; it names the limit,
@@ -271,6 +333,9 @@ impl fmt::Display for OutOfBounds {
             ServeLimit::HandshakeTimeout => ("the handshake timeout", "100 ms to 60 s"),
             ServeLimit::ResponseWriteTimeout => ("the response write timeout", "100 ms to 60 s"),
             ServeLimit::DrainGrace => ("the drain grace", "100 ms to 60 s"),
+            ServeLimit::HandshakesPerSource => ("the handshakes per source", "1 to 64"),
+            ServeLimit::RequestsInFlight => ("the requests in flight", "1 to 1024"),
+            ServeLimit::BodyReadTimeout => ("the body read timeout", "100 ms to 60 s"),
         };
         write!(f, "{limit} of the admin listener must be {bounds}")
     }
@@ -365,10 +430,183 @@ impl ServeLimits {
         })
     }
 
+    /// The per-source handshake cap: handshakes in flight at once from one
+    /// source (see [`source_of`]), past which a new stream of the source is
+    /// closed at once: 1 to 64.
+    pub(crate) fn with_handshakes_per_source(self, max: usize) -> Result<Self, OutOfBounds> {
+        let handshakes_per_source =
+            within(max, &HANDSHAKES_PER_SOURCE, ServeLimit::HandshakesPerSource)?;
+        Ok(Self {
+            handshakes_per_source,
+            ..self
+        })
+    }
+
+    /// The in-flight request cap: requests in their router call at once,
+    /// across all connections, past which a request is answered at once
+    /// 503 `auth_unavailable` with `Retry-After: 1`: 1 to 1024.
+    pub(crate) fn with_requests_in_flight(self, max: usize) -> Result<Self, OutOfBounds> {
+        let requests_in_flight = within(max, &REQUESTS_IN_FLIGHT, ServeLimit::RequestsInFlight)?;
+        Ok(Self {
+            requests_in_flight,
+            ..self
+        })
+    }
+
+    /// The bound of a request body's whole read (see [`BodyReadBounded`]):
+    /// from the first time the body is polled to its end, past which the
+    /// read fails, the request answers 400 `invalid_request` with
+    /// `Connection: close` and its in-flight permit is freed: 100 ms to
+    /// 60 s, as the other timeouts. The class's deadline D still bounds the
+    /// whole request; a body read timeout above it is cut by D.
+    pub(crate) fn with_body_read_timeout(self, timeout: Duration) -> Result<Self, OutOfBounds> {
+        let body_read_timeout = within(timeout, &TIMEOUT, ServeLimit::BodyReadTimeout)?;
+        Ok(Self {
+            body_read_timeout,
+            ..self
+        })
+    }
+
     /// The grace the drain waits under `deadlines`: the configured one, at
     /// most the longest D (no request in flight needs longer).
     fn drain_grace(&self, deadlines: &Deadlines) -> Duration {
         self.drain_grace.min(deadlines.longest())
+    }
+
+    /// The handshake sub-budget: handshakes in flight at once from all
+    /// sources, `max(1, max_connections / 4)` (16 by default). Derived from
+    /// the connection limit, not set on its own (the note's 7.3, pick), so
+    /// it can never exceed it.
+    fn handshake_budget(&self) -> usize {
+        (self.max_connections / 4).max(1)
+    }
+}
+
+/// The source of a peer address for the per-source handshake cap: its IP
+/// address, the port ignored, an IPv4-mapped IPv6 address
+/// (`::ffff:a.b.c.d`) read as the IPv4 address; any other IPv6 address
+/// whole (no prefix grouping: the listener's network is private).
+fn source_of(peer: SocketAddr) -> IpAddr {
+    peer.ip().to_canonical()
+}
+
+/// The handshakes in flight by source: a count per source, taken in the
+/// accept arm ([`HandshakeSources::enter`]) and given back when the
+/// [`SourceHandshake`] it returned is dropped. A source is in the map only
+/// while it has a handshake in flight.
+#[derive(Clone)]
+struct HandshakeSources {
+    cap: usize,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl HandshakeSources {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            counts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// One more handshake of `source`, or `None` when `cap` of its
+    /// handshakes are already in flight.
+    fn enter(&self, source: IpAddr) -> Option<SourceHandshake> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts.get(&source).copied().unwrap_or(0) >= self.cap {
+            return None;
+        }
+        *counts.entry(source).or_insert(0) += 1;
+        Some(SourceHandshake {
+            counts: Arc::clone(&self.counts),
+            source,
+        })
+    }
+
+    /// The handshakes of `source` in flight, `None` when it has no entry.
+    #[cfg(test)]
+    fn count(&self, source: IpAddr) -> Option<usize> {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&source)
+            .copied()
+    }
+}
+
+/// One handshake's count of its source; dropping it gives the count back
+/// and removes the source's entry at zero.
+struct SourceHandshake {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    source: IpAddr,
+}
+
+impl Drop for SourceHandshake {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.source);
+            }
+        }
+    }
+}
+
+/// What a stream holds while its handshake runs: its source's count and a
+/// permit of the handshake sub-budget, both given back when it is dropped
+/// at the handshake's end (success, refusal, timeout or stop).
+struct HandshakeTicket {
+    _source: SourceHandshake,
+    _budget: OwnedSemaphorePermit,
+}
+
+/// An admitted stream's connection slot, held until its task ends, and its
+/// handshake ticket.
+struct Admitted {
+    slot: OwnedSemaphorePermit,
+    handshake: HandshakeTicket,
+}
+
+/// The loop's admission caps: the connection slots, the per-source
+/// handshake counts and the handshake sub-budget.
+struct Admission {
+    slots: Arc<Semaphore>,
+    sources: HandshakeSources,
+    budget: Arc<Semaphore>,
+}
+
+impl Admission {
+    fn new(limits: &ServeLimits) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limits.max_connections)),
+            sources: HandshakeSources::new(limits.handshakes_per_source),
+            budget: Arc::new(Semaphore::new(limits.handshake_budget())),
+        }
+    }
+
+    /// A stream from `peer`'s slot and handshake ticket, taken in that
+    /// order without waiting; `None` when one of them is not free (what
+    /// was taken is given back at once, so the stream holds nothing).
+    fn admit(&self, peer: SocketAddr) -> Option<Admitted> {
+        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            tracing::debug!("an admin connection over the limit was closed");
+            return None;
+        };
+        let Some(source) = self.sources.enter(source_of(peer)) else {
+            tracing::debug!("an admin connection over its source's handshake cap was closed");
+            return None;
+        };
+        let Ok(budget) = Arc::clone(&self.budget).try_acquire_owned() else {
+            tracing::debug!("an admin connection over the handshake sub-budget was closed");
+            return None;
+        };
+        Some(Admitted {
+            slot,
+            handshake: HandshakeTicket {
+                _source: source,
+                _budget: budget,
+            },
+        })
     }
 }
 
@@ -560,37 +798,198 @@ impl Deadlines {
 }
 
 /// The answer to a request past its deadline: 503 `auth_unavailable`, with
-/// `Retry-After: 1` for a read only, through the router's response layer
+/// `Retry-After: 1` for a read only (the error encoder's retryable 503; a
+/// write's is the plain one), through the router's response layer
 /// (`Cache-Control: no-store`, no `Allow`).
 async fn past_deadline(class: Option<RouteClass>) -> Response {
     tracing::warn!(
         class = class.map_or("unrouted", RouteClass::name),
         "an admin request passed its deadline"
     );
-    let mut response = AdminHttpError::AUTH_UNAVAILABLE.into_response();
-    if class.is_some_and(RouteClass::retryable) {
+    let refused = if class.is_some_and(RouteClass::retryable) {
+        AdminHttpError::retry(ErrorCode::AuthUnavailable)
+    } else {
+        AdminHttpError::AUTH_UNAVAILABLE
+    };
+    response_headers(refused.into_response()).await
+}
+
+/// The answer to a request that finds the in-flight request cap full: 503
+/// `auth_unavailable` with exactly one `Retry-After: 1` (the error
+/// encoder's retryable 503), whatever its class, a write included (nothing
+/// of it was started), through the router's response layer
+/// (`Cache-Control: no-store`, no `Allow`); with `Connection: close` when
+/// `close` (its body may not have been received whole, see
+/// [`may_be_unreceived`]).
+async fn in_flight_cap_full(close: bool) -> Response {
+    let refused = AdminHttpError::retry(ErrorCode::AuthUnavailable);
+    let mut response = response_headers(refused.into_response()).await;
+    if close {
         response
             .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECONDS));
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
-    response_headers(response).await
+    response
+}
+
+/// The largest declared body (its `Content-Length`, as the body's exact
+/// size hint gives it) that a request answered unread by the full-cap 503
+/// keeps its connection with: 8 KiB, sent with its head in practice.
+const RECEIVED_BODY: u64 = 8 * 1024;
+
+/// Whether `body`, answered unread, may still be partly on the wire: it is
+/// not known to be empty, and its length is unknown (chunked) or above
+/// [`RECEIVED_BODY`]. After the answer `hyper` drains a body it already
+/// holds and keeps the connection, but closes the connection when the rest
+/// is not there, with no `Connection: close` of its own; the answer then
+/// carries it, so the client knows that answer is the connection's last
+/// (the remote client reads the 503 before the close). What `hyper` has
+/// buffered is not observable from the body, so the rule is the declared
+/// length's: a body of at most 8 KiB still on the wire is closed by `hyper`
+/// as before, without the field.
+fn may_be_unreceived(body: &Body) -> bool {
+    !body.is_end_stream()
+        && body
+            .size_hint()
+            .exact()
+            .is_none_or(|length| length > RECEIVED_BODY)
+}
+
+/// A request body whose whole read is bounded by the body read timeout
+/// ([`ServeLimits::with_body_read_timeout`]): the bound starts the first
+/// time the body is polled (when the handler starts to read it, not when
+/// the head arrived) and covers the whole body, however its bytes trickle
+/// in (not an idle bound per chunk). Past it every poll fails, so the
+/// handler's read (`to_bytes` in `AdminWrite`, the one reader of an admin
+/// body) fails and the router answers 400 `invalid_request` through its
+/// error encoder; `timed_out` tells the connection's service, which adds
+/// `Connection: close` to that answer. A body never polled (a `GET`'s, or
+/// one past the full cap) starts no bound. Its end and size are the inner
+/// body's.
+struct BodyReadBounded<B> {
+    body: B,
+    timeout: Duration,
+    deadline: Option<Pin<Box<Sleep>>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl<B> BodyReadBounded<B> {
+    fn new(body: B, timeout: Duration, timed_out: Arc<AtomicBool>) -> Self {
+        Self {
+            body,
+            timeout,
+            deadline: None,
+            timed_out,
+        }
+    }
+}
+
+impl<B> HttpBody for BodyReadBounded<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let timeout = this.timeout;
+        let deadline = this
+            .deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        // Checked first, so a steady trickle cannot outrun it; the poll
+        // also registers the waker, so a stalled body fails at its bound.
+        if deadline.as_mut().poll(cx).is_ready() {
+            this.timed_out.store(true, Ordering::Relaxed);
+            let late = io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the request body was not read within its bound",
+            );
+            return Poll::Ready(Some(Err(late.into())));
+        }
+        Pin::new(&mut this.body).poll_frame(cx).map_err(Into::into)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// How often the refusals of a full in-flight cap are logged: one WARN with
+/// their count per interval, never a line per request, so a flood of
+/// requests cannot flood the log.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The in-flight request cap all connections share: the permits and the
+/// count of the requests refused for want of one, logged in aggregate.
+struct InFlight {
+    permits: Arc<Semaphore>,
+    refused: AtomicU64,
+    last_logged: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl InFlight {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(permits)),
+            refused: AtomicU64::new(0),
+            last_logged: Mutex::new(None),
+        }
+    }
+
+    /// A permit, or `None` when the cap is full.
+    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    /// Counts one refused request at `now`. The first one, and the first
+    /// after [`REFUSAL_LOG_INTERVAL`] since the last line, gives the count
+    /// of the refusals since that line (itself included) for one WARN; the
+    /// others give `None` and log nothing.
+    fn refusal(&self, now: tokio::time::Instant) -> Option<u64> {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        let mut last = self
+            .last_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < REFUSAL_LOG_INTERVAL) {
+            return None;
+        }
+        *last = Some(now);
+        Some(self.refused.swap(0, Ordering::Relaxed))
+    }
 }
 
 /// The service of one connection: the router, the connection's peer, the
-/// deadlines and the request count.
+/// deadlines, the in-flight request cap all connections share, the body
+/// read timeout and the request count.
 struct ConnectionService {
     router: Router,
     peer: AdminPeer,
     deadlines: Deadlines,
+    in_flight: Arc<InFlight>,
+    body_read_timeout: Duration,
     max_requests: u32,
     served: AtomicU32,
 }
 
 impl ConnectionService {
     /// Answers one request of the connection: the connection's peer in
-    /// place of any the request holds, the router under the request's
-    /// deadline, and `Connection: close` on the connection's last request.
-    async fn respond(&self, mut request: Request) -> Response {
+    /// place of any the request holds, its body's read bounded
+    /// ([`BodyReadBounded`]), a permit of the in-flight request cap (none
+    /// free: the 503 of [`in_flight_cap_full`] at once, the router never
+    /// called), the router under the request's deadline, and `Connection:
+    /// close` on the connection's last request and on an answer to a body
+    /// not read within its bound.
+    async fn respond(&self, request: Request) -> Response {
         if request.version() != Version::HTTP_11 {
             return not_http_1_1().await;
         }
@@ -598,15 +997,44 @@ impl ConnectionService {
             .served
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let mut request = request.map(|body| {
+            Body::new(BodyReadBounded::new(
+                body,
+                self.body_read_timeout,
+                Arc::clone(&timed_out),
+            ))
+        });
         // Overwritten, never kept: the connection's peer is the only one.
         request.extensions_mut().insert(self.peer.clone());
         let class = RouteClass::of(request.method(), request.uri().path());
-        let deadline = class.map_or(self.deadlines.longest(), |class| self.deadlines.of(class));
-        let router = TowerToHyperService::new(self.router.clone());
-        let mut response = match tokio::time::timeout(deadline, router.call(request)).await {
-            Ok(answered) => answered.unwrap_or_else(|never| match never {}),
-            Err(_elapsed) => past_deadline(class).await,
+        // Taken before the deadline starts, held for the router call.
+        let mut response = match self.in_flight.try_acquire() {
+            Some(_in_flight) => {
+                let deadline =
+                    class.map_or(self.deadlines.longest(), |class| self.deadlines.of(class));
+                let router = TowerToHyperService::new(self.router.clone());
+                match tokio::time::timeout(deadline, router.call(request)).await {
+                    Ok(answered) => answered.unwrap_or_else(|never| match never {}),
+                    Err(_elapsed) => past_deadline(class).await,
+                }
+            }
+            None => {
+                if let Some(refused) = self.in_flight.refusal(tokio::time::Instant::now()) {
+                    tracing::warn!(
+                        refused,
+                        "admin requests found the in-flight request cap full"
+                    );
+                }
+                in_flight_cap_full(may_be_unreceived(request.body())).await
+            }
         };
+        if timed_out.load(Ordering::Relaxed) {
+            tracing::debug!("an admin request body was not read within its bound");
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         if count >= self.max_requests {
             response
                 .headers_mut()
@@ -741,20 +1169,27 @@ async fn stopping(stop: &mut watch::Receiver<bool>) {
 
 /// One connection's task: the handshake under its timeout, then the HTTP
 /// connection until it closes, its lifetime, the request cap or the stop
-/// closing it between requests. `slot` is freed when the task ends.
+/// closing it between requests. The admitted slot is freed when the task
+/// ends, its handshake ticket when the handshake does (success, refusal,
+/// timeout or stop).
 async fn connection<A: Accepted>(
     handshake: impl Future<Output = Option<A>> + Send,
-    slot: OwnedSemaphorePermit,
+    admitted: Admitted,
     router: Router,
+    in_flight: Arc<InFlight>,
     deadlines: Deadlines,
     limits: ServeLimits,
     mut stop: watch::Receiver<bool>,
 ) {
-    let _slot = slot;
+    let Admitted {
+        slot: _slot,
+        handshake: ticket,
+    } = admitted;
     let accepted = tokio::select! {
         accepted = tokio::time::timeout(limits.handshake_timeout, handshake) => accepted,
         () = stopping(&mut stop) => return,
     };
+    drop(ticket);
     let Ok(Some(accepted)) = accepted else {
         tracing::debug!("an admin handshake failed or timed out");
         return;
@@ -763,6 +1198,8 @@ async fn connection<A: Accepted>(
         router,
         peer: accepted.peer(),
         deadlines,
+        in_flight,
+        body_read_timeout: limits.body_read_timeout,
         max_requests: limits.max_requests,
         served: AtomicU32::new(0),
     });
@@ -850,7 +1287,8 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
     H: Fn(TcpStream) -> F,
     F: Future<Output = Option<A>> + Send + 'static,
 {
-    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let admission = Admission::new(&limits);
+    let in_flight = Arc::new(InFlight::new(limits.requests_in_flight));
     let (stop, stopped) = watch::channel(false);
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
@@ -864,21 +1302,23 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
                 }
             }
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => match Arc::clone(&slots).try_acquire_owned() {
-                    Ok(slot) => {
+                // The peer's address goes to the admission only: a ticket
+                // keeps its source to give the count back, and no request
+                // ever sees it.
+                Ok((stream, peer)) => match admission.admit(peer) {
+                    Some(admitted) => {
                         connections.spawn(connection(
                             handshake(stream),
-                            slot,
+                            admitted,
                             router.clone(),
+                            Arc::clone(&in_flight),
                             deadlines,
                             limits,
                             stopped.clone(),
                         ));
                     }
-                    Err(_) => {
-                        tracing::debug!("an admin connection over the limit was closed");
-                        drop(stream);
-                    }
+                    // Closed at once, holding nothing.
+                    None => drop(stream),
                 },
                 Err(_) => {
                     tracing::debug!("the admin listener failed to accept");
@@ -904,12 +1344,18 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
 /// client: real sockets, a handshake of one line naming the peer.
 #[cfg(test)]
 pub(in crate::admin_http) mod stub {
-    use std::{collections::BTreeMap, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        net::{IpAddr, SocketAddr},
+        pin::Pin,
+        sync::Arc,
+        time::Duration,
+    };
 
     use axum::Router;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
+        net::{TcpListener, TcpSocket, TcpStream},
         sync::oneshot,
         task::JoinHandle,
     };
@@ -1047,9 +1493,35 @@ pub(in crate::admin_http) mod stub {
             client
         }
 
+        /// A connection to `addr` from the local address `source` (its port
+        /// the system's) whose handshake names `name`; `None` when `source`
+        /// cannot be bound on this host.
+        pub(in crate::admin_http) async fn connect_from(
+            addr: SocketAddr,
+            source: IpAddr,
+            name: &str,
+        ) -> Option<Self> {
+            let socket = TcpSocket::new_v4().ok()?;
+            socket.bind(SocketAddr::new(source, 0)).ok()?;
+            let stream = socket.connect(addr).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut client = Self {
+                stream,
+                buffered: Vec::new(),
+            };
+            client.raw(format!("{name}\n").as_bytes()).await;
+            Some(client)
+        }
+
         /// A connection to `addr` that has sent nothing.
         pub(in crate::admin_http) async fn open(addr: SocketAddr) -> Self {
             let stream = TcpStream::connect(addr).await.unwrap();
+            Self::over(stream)
+        }
+
+        /// A client over `stream`, a connection of the caller's (to a
+        /// test's own peer, say).
+        pub(in crate::admin_http) fn over(stream: TcpStream) -> Self {
             stream.set_nodelay(true).unwrap();
             Self {
                 stream,
@@ -1127,17 +1599,28 @@ pub(in crate::admin_http) mod stub {
             }
         }
 
+        /// Cancel-safe: the buffer is consumed only by [`Self::take_answer`],
+        /// once a whole answer is in it, so a read dropped at its `await`
+        /// (a caller's timeout) leaves every byte read so far for the next.
         async fn read_answer(&mut self) -> Option<Answer> {
-            let end = loop {
-                if let Some(at) = self.buffered.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break at;
+            loop {
+                if let Some(answer) = self.take_answer() {
+                    return Some(answer);
                 }
                 if !self.fill().await {
+                    let head = self.buffered.windows(4).any(|w| w == b"\r\n\r\n");
+                    assert!(!head, "the connection closed inside a body");
                     return None;
                 }
-            };
+            }
+        }
+
+        /// The first answer of the buffer, head and body (its
+        /// `Content-Length`, none meaning empty) taken together, if the
+        /// buffer holds all of it; else nothing is taken.
+        fn take_answer(&mut self) -> Option<Answer> {
+            let end = self.buffered.windows(4).position(|w| w == b"\r\n\r\n")?;
             let head = String::from_utf8(self.buffered[..end].to_vec()).unwrap();
-            self.buffered.drain(..end + 4);
             let mut lines = head.split("\r\n");
             let status = lines.next().unwrap()[9..12].parse().unwrap();
             let fields: Vec<(String, String)> = lines
@@ -1150,10 +1633,12 @@ pub(in crate::admin_http) mod stub {
                 .iter()
                 .find(|(name, _)| name == "content-length")
                 .map_or(0, |(_, value)| value.parse().unwrap());
-            while self.buffered.len() < length {
-                assert!(self.fill().await, "the connection closed inside a body");
+            let start = end + 4;
+            if self.buffered.len() < start + length {
+                return None;
             }
-            let body = String::from_utf8(self.buffered.drain(..length).collect()).unwrap();
+            let body = String::from_utf8(self.buffered[start..start + length].to_vec()).unwrap();
+            self.buffered.drain(..start + length);
             Some(Answer {
                 status,
                 fields,
@@ -1225,6 +1710,66 @@ mod tests {
         peer.public_identity().to_owned()
     }
 
+    /// A boxed handler future, so a handler with state can be named.
+    type Answering = Pin<Box<dyn Future<Output = String> + Send>>;
+
+    /// A handler that counts its calls in `calls`, then answers the peer's
+    /// identity: called only once its extractors passed.
+    fn counting(
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl Fn(AdminPeer) -> Answering + Clone + Send + Sync + 'static {
+        let calls = Arc::clone(calls);
+        move |peer: AdminPeer| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { peer.public_identity().to_owned() })
+        }
+    }
+
+    /// A request held in its handler until the test releases it: the
+    /// handler signals `entered`, then waits for `release`; no sleep.
+    #[derive(Clone, Default)]
+    struct Hold {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl Hold {
+        /// The holding handler.
+        fn handler(&self) -> impl Fn(AdminPeer) -> Answering + Clone + Send + Sync + 'static {
+            let hold = self.clone();
+            move |peer: AdminPeer| {
+                let hold = hold.clone();
+                Box::pin(async move {
+                    hold.entered.notify_one();
+                    hold.release.notified().await;
+                    peer.public_identity().to_owned()
+                })
+            }
+        }
+
+        /// Resolves once a request has entered the handler.
+        async fn entered(&self) {
+            tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+                .await
+                .expect("the held request enters its handler within 5 s");
+        }
+
+        /// Lets the held request answer.
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    /// The values of the `Retry-After` fields of `answer`, in order.
+    fn retry_after(answer: &stub::Answer) -> Vec<&str> {
+        answer
+            .fields
+            .iter()
+            .filter(|(name, _)| name == "retry-after")
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
     /// Never answers within a test.
     async fn stall() -> String {
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1252,8 +1797,15 @@ mod tests {
         Deadlines::fixed([Duration::from_secs(60); 4])
     }
 
+    /// The default limits, but with a per-source handshake cap and an
+    /// in-flight request cap at their maximum, which no test reaches unless
+    /// it sets its own: every test client connects from the same loopback
+    /// address (`the_limits_are_bounded` pins the defaults).
     fn limits() -> ServeLimits {
         ServeLimits::default()
+            .with_handshakes_per_source(64)
+            .and_then(|limits| limits.with_requests_in_flight(1_024))
+            .unwrap()
     }
 
     /// A state on a pool that never connects (port 1).
@@ -1612,8 +2164,12 @@ mod tests {
                 handshake_timeout: Duration::from_secs(10),
                 response_write_timeout: Duration::from_secs(10),
                 drain_grace: Duration::from_secs(10),
+                handshakes_per_source: 4,
+                requests_in_flight: 8,
+                body_read_timeout: Duration::from_secs(10),
             }
         );
+        assert_eq!(limits.handshake_budget(), 16);
         let ms = Duration::from_millis;
         for (ok, limit) in [
             (limits.with_max_connections(1), None),
@@ -1680,6 +2236,36 @@ mod tests {
                 limits.with_drain_grace(ms(60_001)),
                 Some(ServeLimit::DrainGrace),
             ),
+            (limits.with_handshakes_per_source(1), None),
+            (limits.with_handshakes_per_source(64), None),
+            (
+                limits.with_handshakes_per_source(0),
+                Some(ServeLimit::HandshakesPerSource),
+            ),
+            (
+                limits.with_handshakes_per_source(65),
+                Some(ServeLimit::HandshakesPerSource),
+            ),
+            (limits.with_requests_in_flight(1), None),
+            (limits.with_requests_in_flight(1_024), None),
+            (
+                limits.with_requests_in_flight(0),
+                Some(ServeLimit::RequestsInFlight),
+            ),
+            (
+                limits.with_requests_in_flight(1_025),
+                Some(ServeLimit::RequestsInFlight),
+            ),
+            (limits.with_body_read_timeout(ms(100)), None),
+            (limits.with_body_read_timeout(ms(60_000)), None),
+            (
+                limits.with_body_read_timeout(ms(99)),
+                Some(ServeLimit::BodyReadTimeout),
+            ),
+            (
+                limits.with_body_read_timeout(ms(60_001)),
+                Some(ServeLimit::BodyReadTimeout),
+            ),
         ] {
             assert_eq!(ok.err().map(|OutOfBounds(limit)| limit), limit);
         }
@@ -1691,6 +2277,9 @@ mod tests {
             .and_then(|limits| limits.with_handshake_timeout(ms(700)))
             .and_then(|limits| limits.with_response_write_timeout(ms(800)))
             .and_then(|limits| limits.with_drain_grace(ms(900)))
+            .and_then(|limits| limits.with_handshakes_per_source(5))
+            .and_then(|limits| limits.with_requests_in_flight(6))
+            .and_then(|limits| limits.with_body_read_timeout(ms(1_100)))
             .unwrap();
         assert_eq!(
             (
@@ -1701,9 +2290,39 @@ mod tests {
                 set.handshake_timeout,
                 set.response_write_timeout,
                 set.drain_grace,
+                set.handshakes_per_source,
+                set.requests_in_flight,
+                set.body_read_timeout,
             ),
-            (3, 4, ms(500), ms(600), ms(700), ms(800), ms(900))
+            (
+                3,
+                4,
+                ms(500),
+                ms(600),
+                ms(700),
+                ms(800),
+                ms(900),
+                5,
+                6,
+                ms(1_100)
+            )
         );
+        // The handshake sub-budget is a quarter of the connection limit,
+        // at least 1.
+        for (connections, budget) in [
+            (1, 1),
+            (3, 1),
+            (4, 1),
+            (7, 1),
+            (8, 2),
+            (64, 16),
+            (1_024, 256),
+        ] {
+            let limits = ServeLimits::default()
+                .with_max_connections(connections)
+                .unwrap();
+            assert_eq!(limits.handshake_budget(), budget, "{connections}");
+        }
         // The drain waits its grace, at most the longest D.
         let deadlines = Deadlines::fixed([ms(300), ms(400), ms(500), ms(600)]);
         assert_eq!(set.drain_grace(&long()), ms(900));
@@ -1719,6 +2338,18 @@ mod tests {
             OutOfBounds(ServeLimit::MaxConnections).to_string(),
             "the connection limit of the admin listener must be 1 to 1024"
         );
+        assert_eq!(
+            OutOfBounds(ServeLimit::HandshakesPerSource).to_string(),
+            "the handshakes per source of the admin listener must be 1 to 64"
+        );
+        assert_eq!(
+            OutOfBounds(ServeLimit::RequestsInFlight).to_string(),
+            "the requests in flight of the admin listener must be 1 to 1024"
+        );
+        assert_eq!(
+            OutOfBounds(ServeLimit::BodyReadTimeout).to_string(),
+            "the body read timeout of the admin listener must be 100 ms to 60 s"
+        );
         for limit in [
             ServeLimit::MaxRequests,
             ServeLimit::Lifetime,
@@ -1726,6 +2357,9 @@ mod tests {
             ServeLimit::HandshakeTimeout,
             ServeLimit::ResponseWriteTimeout,
             ServeLimit::DrainGrace,
+            ServeLimit::HandshakesPerSource,
+            ServeLimit::RequestsInFlight,
+            ServeLimit::BodyReadTimeout,
         ] {
             assert!(
                 OutOfBounds(limit)
@@ -1776,6 +2410,8 @@ mod tests {
             router: echo_router(),
             peer: peer("key-alpha"),
             deadlines: long(),
+            in_flight: Arc::new(InFlight::new(1)),
+            body_read_timeout: Duration::from_secs(10),
             max_requests: 10,
             served: AtomicU32::new(0),
         };
@@ -1793,16 +2429,16 @@ mod tests {
     }
 
     /// With a limit of two connections, a third is closed at once, unanswered,
-    /// and once one of the two closes a new one is served.
+    /// and once one of the two closes a new one is served. (The two are
+    /// opened one after the other: the limit's handshake sub-budget is 1.)
     #[tokio::test]
     async fn connections_over_the_limit_are_closed_at_once() {
         let limits = limits().with_max_connections(2).unwrap();
         let served = Served::spawn(echo_router(), long(), limits, peers()).await;
         let mut first = Client::connect(served.addr, "alpha").await;
+        assert_eq!(first.request("GET", OPERATORS, "").await.status, 200);
         let mut second = Client::connect(served.addr, "beta").await;
-        for client in [&mut first, &mut second] {
-            assert_eq!(client.request("GET", OPERATORS, "").await.status, 200);
-        }
+        assert_eq!(second.request("GET", OPERATORS, "").await.status, 200);
         let mut third = Client::connect(served.addr, "alpha").await;
         third.send("GET", OPERATORS, "").await;
         assert_eq!(
@@ -2097,7 +2733,12 @@ mod tests {
                 assert_eq!(answer.status, 503, "{case}");
                 assert_eq!(answer.field("cache-control"), Some("no-store"), "{case}");
                 assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
-                assert_eq!(answer.field("retry-after"), retry, "{case}");
+                // Exactly one `Retry-After: 1` on a read, none on a write.
+                assert_eq!(
+                    retry_after(&answer),
+                    Vec::from_iter(retry),
+                    "{case}: its `Retry-After` fields"
+                );
             } else {
                 assert_eq!(
                     (answer.status, answer.body.as_str()),
@@ -2287,7 +2928,7 @@ mod tests {
             let elapsed = start.elapsed();
             assert_eq!(answer.status, 503, "{target}");
             assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
-            assert_eq!(answer.field("retry-after"), retry, "{target}");
+            assert_eq!(retry_after(&answer), Vec::from_iter(retry), "{target}");
             assert!(
                 elapsed >= ms(deadline) && elapsed < ms(next),
                 "{target} {elapsed:?}"
@@ -2399,6 +3040,601 @@ mod tests {
             assert_eq!(answer.field("connection"), None);
         }
         served.shutdown().await.unwrap();
+    }
+
+    /// A source is the peer's IP address: the port ignored, an IPv4-mapped
+    /// IPv6 address read as the IPv4 one, any other IPv6 address whole (an
+    /// IPv4-compatible or NAT64 one included, and no prefix grouping).
+    #[test]
+    fn a_source_is_the_peers_address_and_a_mapped_one_reads_as_ipv4() {
+        let of = |peer: &str| source_of(peer.parse().unwrap());
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        for peer in [
+            "192.0.2.7:443",
+            "192.0.2.7:50000",
+            "[::ffff:192.0.2.7]:443",
+            "[::ffff:c000:207]:1",
+        ] {
+            assert_eq!(of(peer), v4, "{peer}");
+        }
+        for kept in [
+            "2001:db8::7",
+            "::1",
+            "fe80::1",
+            "::192.0.2.7",
+            "64:ff9b::c000:207",
+        ] {
+            let address: IpAddr = kept.parse().unwrap();
+            assert!(address.is_ipv6());
+            assert_eq!(of(&format!("[{kept}]:443")), address, "{kept}");
+            assert_eq!(of(&format!("[{kept}]:1")), address, "{kept}");
+        }
+        assert_ne!(of("[2001:db8::7]:1"), of("[2001:db8::8]:1"));
+    }
+
+    /// The refusals of a full in-flight cap are logged in aggregate: the
+    /// first at once with a count of one, the others silent until the
+    /// interval has passed since that line, then one line with the count of
+    /// all since. The clock is the argument, so no test sleeps.
+    #[test]
+    fn the_refusals_of_a_full_cap_are_logged_once_per_interval() {
+        let cap = InFlight::new(1);
+        let start = tokio::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        assert_eq!(cap.refusal(at(0)), Some(1), "the first is logged at once");
+        for second in 1..10 {
+            assert_eq!(cap.refusal(at(second)), None, "second {second} is silent");
+        }
+        assert_eq!(
+            cap.refusal(at(10)),
+            Some(10),
+            "the first past the interval counts the nine silent ones and itself"
+        );
+        assert_eq!(cap.refusal(at(19)), None, "the interval restarts at 10");
+        assert_eq!(cap.refusal(at(20)), Some(2));
+        assert_eq!(cap.refusal(at(500)), Some(1), "a quiet spell logs one");
+        let held = cap.try_acquire().expect("the only permit is free");
+        assert!(cap.try_acquire().is_none(), "the cap is full");
+        drop(held);
+        assert!(cap.try_acquire().is_some(), "a freed permit is taken again");
+    }
+
+    /// A source's count rises with each handshake up to its cap, past which
+    /// a handshake is refused and takes nothing; each guard dropped gives
+    /// one back, sources count apart, and a source's entry is removed when
+    /// its last handshake ends, so the map holds only sources mid-handshake.
+    #[test]
+    fn a_sources_entry_is_removed_when_its_last_handshake_ends() {
+        let sources = HandshakeSources::new(2);
+        let one: IpAddr = "192.0.2.1".parse().unwrap();
+        let two: IpAddr = "192.0.2.2".parse().unwrap();
+        let first = sources.enter(one).unwrap();
+        let second = sources.enter(one).unwrap();
+        assert_eq!(sources.count(one), Some(2));
+        assert!(sources.enter(one).is_none(), "past the cap");
+        assert_eq!(sources.count(one), Some(2), "a refusal takes nothing");
+        let other = sources.enter(two).expect("another source counts apart");
+        assert_eq!(sources.count(two), Some(1));
+        drop(first);
+        assert_eq!(sources.count(one), Some(1));
+        let third = sources.enter(one).expect("a count given back is free");
+        assert_eq!(sources.count(one), Some(2));
+        drop(second);
+        drop(third);
+        assert_eq!(sources.count(one), None, "removed at zero");
+        assert_eq!(sources.count(two), Some(1));
+        drop(other);
+        assert!(
+            sources
+                .counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    /// Over its per-source handshake cap (here 2) a source's new stream is
+    /// closed at once, unanswered, long before the handshake timeout (10 s),
+    /// and holds no slot: more such streams than the connection limit (12)
+    /// leave a slot for another source, whose handshake proceeds meanwhile.
+    /// Once one of the source's handshakes ends, its next one is served.
+    /// The other source is `127.0.0.2`: on a host where it cannot be bound,
+    /// that part is skipped, saying so.
+    #[tokio::test]
+    async fn a_source_past_its_cap_is_closed_at_once_while_another_proceeds() {
+        let limits = limits()
+            .with_handshakes_per_source(2)
+            .and_then(|limits| limits.with_max_connections(12))
+            .unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let stalled = Client::open(served.addr).await;
+        let _held = Client::open(served.addr).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        for attempt in 0..16 {
+            let mut probe = Client::connect(served.addr, "alpha").await;
+            probe.send("GET", OPERATORS, "").await;
+            assert_eq!(
+                probe.until_closed(Duration::from_secs(1)).await,
+                Some(Vec::new()),
+                "probe {attempt} is closed at once, unanswered"
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+        let second = Client::connect_from(served.addr, other, "beta").await;
+        // Linux routes the whole 127/8 to loopback, so there the second
+        // source must bind and a failure to is a failure of the test;
+        // elsewhere (macOS, say, with 127.0.0.1 alone) this part is
+        // skipped, saying so.
+        let second = if cfg!(target_os = "linux") {
+            Some(second.expect(
+                "127.0.0.2 cannot be bound on this Linux host, so the handshake of a \
+                 second source while the first is at its cap was not tested",
+            ))
+        } else {
+            second
+        };
+        match second {
+            Some(mut client) => {
+                let answer = client.request("GET", OPERATORS, "").await;
+                assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+            }
+            None => {
+                eprintln!(
+                    "skipped: 127.0.0.2 cannot be bound on this host, so the handshake of a \
+                     second source while the first is at its cap is not tested here"
+                );
+            }
+        }
+        drop(stalled);
+        assert_eq!(first_answer(served.addr, "alpha").await.body, "key-alpha");
+        served.shutdown().await.unwrap();
+    }
+
+    /// A handshake's end gives back its source's count and its sub-budget
+    /// permit, whether it succeeds (its connection still open), is refused
+    /// or times out: under a cap of one, the per-source cap and then the
+    /// sub-budget (a connection limit of 7), each end lets the next
+    /// handshake through, and while one is in flight a new stream is closed
+    /// at once.
+    #[tokio::test]
+    async fn a_handshakes_end_frees_its_count_and_its_budget() {
+        let timeout = Duration::from_millis(500);
+        for (case, limits) in [
+            ("per-source cap", limits().with_handshakes_per_source(1)),
+            ("sub-budget", limits().with_max_connections(7)),
+        ] {
+            let limits = limits
+                .and_then(|limits| limits.with_handshake_timeout(timeout))
+                .unwrap();
+            let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+            // Success: the first connection stays open, its handshake over.
+            let mut first = Client::connect(served.addr, "alpha").await;
+            assert_eq!(first.request("GET", OPERATORS, "").await.status, 200);
+            let mut second = Client::connect(served.addr, "beta").await;
+            let answer = second.request("GET", OPERATORS, "").await;
+            assert_eq!(answer.body, "key-beta", "{case}: after a success");
+            let answer = first.request("GET", OPERATORS, "").await;
+            assert_eq!(answer.body, "key-alpha", "{case}");
+            // A handshake in flight holds the cap until it times out.
+            let mut stalled = Client::open(served.addr).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut probe = Client::connect(served.addr, "alpha").await;
+            probe.send("GET", OPERATORS, "").await;
+            assert_eq!(
+                probe.until_closed(Duration::from_millis(200)).await,
+                Some(Vec::new()),
+                "{case}: closed at once while a handshake is in flight"
+            );
+            assert_eq!(
+                stalled.until_closed(Duration::from_secs(2)).await,
+                Some(Vec::new()),
+                "{case}: the stalled handshake times out"
+            );
+            let answer = first_answer(served.addr, "alpha").await;
+            assert_eq!(answer.body, "key-alpha", "{case}: after a timeout");
+            // A refused handshake.
+            let mut refused = Client::connect(served.addr, "gamma").await;
+            assert_eq!(
+                refused.until_closed(Duration::from_secs(2)).await,
+                Some(Vec::new()),
+                "{case}: refused"
+            );
+            let answer = first_answer(served.addr, "beta").await;
+            assert_eq!(answer.body, "key-beta", "{case}: after a refusal");
+            served.shutdown().await.unwrap();
+        }
+    }
+
+    /// Past the handshake sub-budget (2, a quarter of a connection limit of
+    /// 8) a new stream is closed at once, unanswered, though slots and the
+    /// source's cap are free; connections past their handshake do not
+    /// count, and once a handshake ends the next stream is served.
+    #[tokio::test]
+    async fn past_the_handshake_sub_budget_a_new_stream_is_closed_at_once() {
+        let limits = limits().with_max_connections(8).unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let mut alpha = Client::connect(served.addr, "alpha").await;
+        let mut beta = Client::connect(served.addr, "beta").await;
+        for client in [&mut alpha, &mut beta] {
+            assert_eq!(client.request("GET", OPERATORS, "").await.status, 200);
+        }
+        let stalled = Client::open(served.addr).await;
+        let _held = Client::open(served.addr).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut probe = Client::connect(served.addr, "alpha").await;
+        probe.send("GET", OPERATORS, "").await;
+        assert_eq!(
+            probe.until_closed(Duration::from_secs(1)).await,
+            Some(Vec::new()),
+            "the third handshake is closed at once, unanswered"
+        );
+        assert_eq!(alpha.request("GET", OPERATORS, "").await.body, "key-alpha");
+        assert_eq!(beta.request("GET", OPERATORS, "").await.body, "key-beta");
+        drop(stalled);
+        assert_eq!(first_answer(served.addr, "alpha").await.body, "key-alpha");
+        served.shutdown().await.unwrap();
+    }
+
+    /// A request that finds the in-flight request cap full (here 1, held in
+    /// its handler on another connection until the test releases it) is
+    /// answered at once 503 `auth_unavailable`, `no-store`, no `Allow`,
+    /// with exactly one `Retry-After` field, of value `1`, whatever its
+    /// class, the writes included, and nothing of it is started: no handler
+    /// of the router is called (so no store access and no audit event). Its
+    /// connection stays open (its body, `{}`, was received), and once the
+    /// permit is freed its next request, a write, is served.
+    #[tokio::test]
+    async fn a_full_in_flight_cap_answers_503_at_once_and_starts_nothing() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = counting(&calls);
+        let hold = Hold::default();
+        let router = Router::new()
+            .route(OPERATORS, get(counted.clone()).post(counted.clone()))
+            .route(OPERATOR, get(hold.handler()).patch(counted.clone()))
+            .route(KEYSET_VERSIONS, post(counted.clone()))
+            .route(INSTANCE_APPROVE, post(counted.clone()))
+            .route(INSTANCE_SECURITY_POLICY, patch(counted));
+        let limits = limits().with_requests_in_flight(1).unwrap();
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let mut holder = Client::connect(served.addr, "alpha").await;
+        holder.send("GET", "/admin/v1/operators/held", "").await;
+        hold.entered().await;
+        let mut client = Client::connect(served.addr, "beta").await;
+        for (method, target) in [
+            ("GET", OPERATORS),
+            ("POST", OPERATORS),
+            ("PATCH", "/admin/v1/operators/x"),
+            ("PATCH", INSTANCE_SECURITY_POLICY),
+            ("POST", "/admin/v1/tenants/t/keysets/k/versions"),
+            ("POST", "/admin/v1/operations/o/approve"),
+            ("GET", "/admin/v1/unknown"),
+        ] {
+            let case = format!("{method} {target}");
+            let start = Instant::now();
+            let answer = client.request(method, target, "{}").await;
+            let elapsed = start.elapsed();
+            assert_eq!(answer.status, 503, "{case}");
+            assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}", "{case}");
+            assert_eq!(answer.field("cache-control"), Some("no-store"), "{case}");
+            assert_eq!(answer.field("allow"), None, "{case}");
+            assert_eq!(
+                retry_after(&answer),
+                ["1"],
+                "{case}: exactly one `Retry-After: 1`"
+            );
+            assert_eq!(answer.field("connection"), None, "{case}");
+            assert!(elapsed < Duration::from_millis(500), "{case}: {elapsed:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler was called");
+        hold.release();
+        let answer = holder.answer().await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-alpha"));
+        let answer = client.request("POST", OPERATORS, "{}").await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        served.shutdown().await.unwrap();
+    }
+
+    /// Under a full cap, a request whose body may not have been received
+    /// whole (a declared length over 8 KiB, here a 120 KiB `POST`, or a
+    /// chunked body) gets the same 503, exactly one `Retry-After: 1`, with
+    /// `Connection: close`, and its connection closes after it; one with a
+    /// small body (`{}`) keeps its connection, which is served once the
+    /// permit is freed.
+    #[tokio::test]
+    async fn a_full_cap_closes_after_its_503_when_the_body_may_be_unread() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hold = Hold::default();
+        let router = Router::new()
+            .route(OPERATORS, post(counting(&calls)))
+            .route(OPERATOR, get(hold.handler()));
+        let limits = limits().with_requests_in_flight(1).unwrap();
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let mut holder = Client::connect(served.addr, "alpha").await;
+        holder.send("GET", "/admin/v1/operators/held", "").await;
+        hold.entered().await;
+        let chunked = "POST /admin/v1/operators HTTP/1.1\r\nHost: admin.test\r\n\
+                       Content-Type: application/json\r\n\
+                       Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n";
+        for (case, large) in [("120 KiB", true), ("chunked", false)] {
+            let mut client = Client::connect(served.addr, "beta").await;
+            if large {
+                let body = format!("{{\"pad\":\"{}\"}}", "x".repeat(120 * 1024));
+                client.send("POST", OPERATORS, &body).await;
+            } else {
+                client.raw(chunked.as_bytes()).await;
+            }
+            let answer = client.answer().await;
+            assert_eq!(answer.status, 503, "{case}");
+            assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}", "{case}");
+            assert_eq!(retry_after(&answer), ["1"], "{case}");
+            assert_eq!(answer.field("connection"), Some("close"), "{case}");
+            assert!(
+                client.until_closed(Duration::from_secs(2)).await.is_some(),
+                "{case}: the connection closes after the 503"
+            );
+        }
+        let mut small = Client::connect(served.addr, "beta").await;
+        let answer = small.request("POST", OPERATORS, "{}").await;
+        assert_eq!((answer.status, retry_after(&answer)), (503, vec!["1"]));
+        assert_eq!(answer.field("connection"), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler was called");
+        hold.release();
+        assert_eq!(holder.answer().await.status, 200);
+        let answer = small.request("POST", OPERATORS, "{}").await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        served.shutdown().await.unwrap();
+    }
+
+    /// The HTTP/1.1 check comes before the in-flight cap: under a full cap
+    /// a request in HTTP/1.0 still answers 400 `invalid_request` with
+    /// `Connection: close`, not the cap's 503.
+    #[tokio::test]
+    async fn under_a_full_cap_a_request_not_in_http_1_1_is_still_400() {
+        let hold = Hold::default();
+        let router = Router::new()
+            .route(OPERATORS, get(who))
+            .route(OPERATOR, get(hold.handler()));
+        let limits = limits().with_requests_in_flight(1).unwrap();
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let mut holder = Client::connect(served.addr, "alpha").await;
+        holder.send("GET", "/admin/v1/operators/held", "").await;
+        hold.entered().await;
+        let mut client = Client::connect(served.addr, "beta").await;
+        client
+            .raw(format!("GET {OPERATORS} HTTP/1.0\r\nHost: admin.test\r\n\r\n").as_bytes())
+            .await;
+        let answer = client.answer().await;
+        assert_eq!(answer.status, 400);
+        assert_eq!(answer.body, "{\"error\":\"invalid_request\"}");
+        assert_eq!(answer.field("retry-after"), None);
+        assert_eq!(answer.field("connection"), Some("close"));
+        hold.release();
+        assert_eq!(holder.answer().await.status, 200);
+        served.shutdown().await.unwrap();
+    }
+
+    /// A request past its deadline gives its in-flight permit back: under a
+    /// cap of one, a read held past its D (300 ms) answers 503 with
+    /// `Retry-After: 1`, and the next request is served.
+    #[tokio::test]
+    async fn the_permit_is_freed_past_the_deadline() {
+        let ms = Duration::from_millis;
+        let deadlines = Deadlines::fixed([ms(300), ms(60_000), ms(60_000), ms(60_000)]);
+        let router = Router::new()
+            .route(OPERATORS, get(who))
+            .route(OPERATOR, get(stall));
+        let limits = limits().with_requests_in_flight(1).unwrap();
+        let served = Served::spawn(router, deadlines, limits, peers()).await;
+        let mut client = Client::connect(served.addr, "alpha").await;
+        let answer = client
+            .request("GET", "/admin/v1/operators/stalled", "")
+            .await;
+        assert_eq!((answer.status, retry_after(&answer)), (503, vec!["1"]));
+        assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+        for name in ["alpha", "beta"] {
+            let mut next = Client::connect(served.addr, name).await;
+            let answer = next.request("GET", OPERATORS, "").await;
+            assert_eq!(answer.status, 200, "{name}: the permit was freed");
+        }
+        served.shutdown().await.unwrap();
+    }
+
+    /// A body that trickles in (one byte every 500 ms) cannot hold the
+    /// in-flight permit past the body read timeout (300 ms here, D 60 s):
+    /// the body's read fails there, the request answers 400
+    /// `invalid_request` with `Connection: close` (the router's own reader,
+    /// `AdminWrite`, refuses it before the handler is called) and its
+    /// connection closes; the permit, held meanwhile (another request gets
+    /// the cap's 503), is freed, and the next request is served at once.
+    #[tokio::test]
+    async fn a_trickling_body_frees_its_permit_at_the_body_read_timeout() {
+        let bound = Duration::from_millis(300);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = {
+            let calls = Arc::clone(&calls);
+            move |write: crate::admin_http::write::AdminWrite<serde_json::Value>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { write.peer.public_identity().to_owned() }
+            }
+        };
+        let router = Router::new().route(OPERATORS, get(who).post(written));
+        let limits = limits()
+            .with_requests_in_flight(1)
+            .and_then(|limits| limits.with_body_read_timeout(bound))
+            .unwrap();
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let addr = served.addr;
+        let trickle = tokio::spawn(async move {
+            let mut client = Client::connect(addr, "alpha").await;
+            client
+                .raw(
+                    format!(
+                        "POST {OPERATORS} HTTP/1.1\r\nHost: admin.test\r\n\
+                         Content-Type: application/json\r\nContent-Length: 16\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let start = Instant::now();
+            for _ in 0..16 {
+                client.raw(b" ").await;
+                let wait = tokio::time::timeout(Duration::from_millis(500), client.try_answer());
+                if let Ok(answer) = wait.await {
+                    let answered = start.elapsed();
+                    let closed = client.until_closed(Duration::from_secs(2)).await;
+                    return (answer, answered, closed);
+                }
+            }
+            panic!("the trickling body was never answered");
+        });
+        // The cap is the trickle's: polled until its 503, then until a
+        // request is served again, each within its own bound.
+        let mut probe = Client::connect(addr, "beta").await;
+        let start = Instant::now();
+        let mut held = false;
+        let served_again = loop {
+            let answer = probe.request("GET", OPERATORS, "").await;
+            match answer.status {
+                503 => held = true,
+                200 if held => break start.elapsed(),
+                200 => {}
+                other => panic!("unexpected {other}"),
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the permit was not freed (held: {held})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(served_again < Duration::from_secs(2), "{served_again:?}");
+        let (answer, answered, closed) = trickle.await.unwrap();
+        let answer = answer.expect("the trickling request is answered");
+        assert_eq!(answer.status, 400);
+        assert_eq!(answer.body, "{\"error\":\"invalid_request\"}");
+        assert_eq!(answer.field("connection"), Some("close"));
+        assert!(
+            answered >= bound && answered < Duration::from_millis(1_500),
+            "{answered:?}"
+        );
+        assert!(closed.is_some(), "the trickling connection closes");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "its handler was never called"
+        );
+        let answer = probe.request("POST", OPERATORS, "{}").await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        served.shutdown().await.unwrap();
+    }
+
+    /// The body read timeout bounds the whole body, from its first read,
+    /// not the wait for each frame: a body whose bytes keep coming every
+    /// 100 ms, faster than its 300 ms bound, but would take 2 s in all, is
+    /// still answered 400 `invalid_request` with `Connection: close` at the
+    /// bound (well before the trickle ends, which a timer restarted by each
+    /// frame would wait for), and its handler is never called.
+    #[tokio::test]
+    async fn a_body_arriving_faster_than_its_bound_is_cut_at_the_bound() {
+        let bound = Duration::from_millis(300);
+        let gap = Duration::from_millis(100);
+        let frames = 20;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = {
+            let calls = Arc::clone(&calls);
+            move |write: crate::admin_http::write::AdminWrite<serde_json::Value>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { write.peer.public_identity().to_owned() }
+            }
+        };
+        let router = Router::new().route(OPERATORS, post(written));
+        let limits = limits().with_body_read_timeout(bound).unwrap();
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let mut client = Client::connect(served.addr, "alpha").await;
+        // Timed from before the head: the bound starts no earlier than
+        // the body's first read, after the head is in.
+        let start = Instant::now();
+        client
+            .raw(
+                format!(
+                    "POST {OPERATORS} HTTP/1.1\r\nHost: admin.test\r\n\
+                     Content-Type: application/json\r\nContent-Length: {frames}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+        let mut answered = None;
+        for _ in 0..frames {
+            client.raw(b" ").await;
+            if let Ok(answer) = tokio::time::timeout(gap, client.try_answer()).await {
+                answered = Some((answer, start.elapsed()));
+                break;
+            }
+        }
+        let (answer, elapsed) = answered.expect("the body is cut before its last frame");
+        let answer = answer.expect("the request is answered");
+        assert_eq!(answer.status, 400);
+        assert_eq!(answer.body, "{\"error\":\"invalid_request\"}");
+        assert_eq!(answer.field("connection"), Some("close"));
+        assert!(
+            elapsed >= bound && elapsed < Duration::from_millis(700),
+            "cut at {elapsed:?}, not at the bound counted from the first read"
+        );
+        let closed = client.until_closed(Duration::from_secs(2)).await;
+        assert!(closed.is_some(), "the connection closes");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "its handler was never called"
+        );
+        served.shutdown().await.unwrap();
+    }
+
+    /// The test client's reader is cancel-safe, as the tests that read
+    /// under a timeout need: an answer split at any point (inside the
+    /// head, at the head's end, inside the body), whose read is cancelled
+    /// while only its first part is in, is read whole by the next call,
+    /// and the answer after it too, from a peer of the test's own.
+    #[tokio::test]
+    async fn the_clients_read_survives_a_cancel_inside_an_answer() {
+        use tokio::io::AsyncWriteExt;
+        let first: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 27\r\n\
+                             Connection: close\r\n\r\n{\"error\":\"invalid_request\"}";
+        let head_end = first.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        for (case, split) in [
+            ("inside the head", 20),
+            ("at the head's end", head_end),
+            ("inside the body", head_end + 10),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = Client::over(TcpStream::connect(addr).await.unwrap());
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(&first[..split]).await.unwrap();
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(100), client.try_answer()).await;
+            assert!(cancelled.is_err(), "{case}: no answer from a part");
+            peer.write_all(&first[split..]).await.unwrap();
+            peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            drop(peer);
+            let answer = client.try_answer().await.expect(case);
+            assert_eq!(answer.status, 400, "{case}");
+            assert_eq!(answer.field("connection"), Some("close"), "{case}");
+            assert_eq!(answer.body, "{\"error\":\"invalid_request\"}", "{case}");
+            let next = client.try_answer().await.expect(case);
+            assert_eq!((next.status, next.body.as_str()), (204, ""), "{case}");
+            assert!(
+                client.try_answer().await.is_none(),
+                "{case}: then the close"
+            );
+        }
     }
 
     /// `serve` serves the admin router of its state: an unknown path is the
