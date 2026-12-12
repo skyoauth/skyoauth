@@ -4580,7 +4580,8 @@ async fn set_tenant(pool: &PgPool, id: &str, status: &str) {
 /// only `status`; written outside the service, since the request applies
 /// such an update at once) skips the tenant only to be held to its class
 /// against the row locked at its revision: the row moved since is
-/// `StaleRevision` (409 `stale_revision`), and members that are not the
+/// `StaleRevision` (409 `not_approvable`: the approver cannot fix it; lead
+/// ruling, 2026-12-12), and members that are not the
 /// row's are `PlanIntegrity`, never applied. A widening plan, a stale one
 /// included, a re-enable whose `changed` is only `status`, and a disable
 /// that also renames (`status` `disabled`, `changed` naming `name` too)
@@ -4655,7 +4656,7 @@ async fn a_disable_only_plan_skips_the_tenant_only_as_the_locked_rows_class() {
     let clock = TestClock::new(at(10));
     let before = snapshot(&pool).await;
     for (index, expected, code) in [
-        (0, "Source(Registry(StaleRevision))", "stale_revision"),
+        (0, "Source(Registry(StaleRevision))", "not_approvable"),
         (1, "Source(TenantDisabled)", "tenant_disabled"),
         (2, "Source(TenantDisabled)", "tenant_disabled"),
         (3, "PlanIntegrity", "server_error"),
