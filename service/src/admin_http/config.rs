@@ -1,6 +1,6 @@
 //! The admin listener's timeout configuration (S7a-2 of
 //! `docs/proposals/s7-admin-listener.md`, section 2(b)): the two bounds of
-//! every admin write's transaction, [`LOCK_TIMEOUT_VAR`] and
+//! every admin transaction, the writes' and the reads', [`LOCK_TIMEOUT_VAR`] and
 //! [`STATEMENT_TIMEOUT_VAR`], parsed by [`AdminTimeouts::from_lookup`], and
 //! the request deadline D derived from them ([`request_deadline`]).
 //!
@@ -13,8 +13,9 @@ use std::{ffi::OsString, fmt, ops::RangeInclusive, time::Duration};
 
 use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
 
-/// Environment variable holding the `lock_timeout` of every admin write's
-/// transaction, in milliseconds: from 1 to 60000, and at most the
+/// Environment variable holding the `lock_timeout` of every admin
+/// transaction, the writes' and the reads', in milliseconds: from 1 to
+/// 60000, and at most the
 /// statement bound ([`STATEMENT_TIMEOUT_VAR`]); unset or empty is 5000
 /// ([`DEFAULT_LOCK_TIMEOUT`]). A stricter `lock_timeout` of the session
 /// still wins (the minimum, see [`effective_bound`](super::effective_bound)):
@@ -26,7 +27,8 @@ use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
 /// role's.
 pub const LOCK_TIMEOUT_VAR: &str = "SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS";
 /// Environment variable holding the `statement_timeout` of every admin
-/// write's transaction, in milliseconds: from 1 to 300000; unset or empty
+/// transaction, the writes' and the reads', in milliseconds: from 1 to
+/// 300000; unset or empty
 /// is 30000 ([`DEFAULT_STATEMENT_TIMEOUT`]). A value below the lock
 /// bound's default, 5000, also needs [`LOCK_TIMEOUT_VAR`], set to at most
 /// that value: the lock bound is at most the statement bound. A stricter
@@ -63,7 +65,7 @@ pub fn request_deadline(acquire_timeout: Duration, statement_bound: Duration) ->
         .saturating_add(DEADLINE_MARGIN)
 }
 
-/// The admin writes' two bounds, as parsed from [`LOCK_TIMEOUT_VAR`] and
+/// The two bounds of the admin writes and reads, as parsed from [`LOCK_TIMEOUT_VAR`] and
 /// [`STATEMENT_TIMEOUT_VAR`] ([`AdminTimeouts::from_lookup`]); `Default`
 /// is the unset configuration, 5 s and 30 s. An
 /// [`AdminState`](super::AdminState) takes them with
@@ -184,14 +186,14 @@ impl AdminTimeouts {
         })
     }
 
-    /// The `lock_timeout` of every admin write's transaction (the upper
+    /// The `lock_timeout` of every admin write's and read's transaction (the upper
     /// bound: a stricter role or database setting wins).
     #[must_use]
     pub fn lock_timeout(&self) -> Duration {
         self.lock_timeout
     }
 
-    /// The `statement_timeout` of every admin write's transaction (the
+    /// The `statement_timeout` of every admin write's and read's transaction (the
     /// upper bound, as [`AdminTimeouts::lock_timeout`]); the statement
     /// bound of [`request_deadline`].
     #[must_use]
