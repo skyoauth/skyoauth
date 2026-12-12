@@ -195,6 +195,22 @@ describe('a postgres service is found whatever its image value looks like', () =
     ['no image line at all', '      postgres:\n        env:\n          POSTGRES_USER: x', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
     ['another service name', '      db:\n        image: postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
   ];
+  // A commented block header is a block header: the service is still found.
+  const withExtraJobRaw = (body) => `${CI.replace(/\n+$/, '')}\n\n  extra:\n    runs-on: ubuntu-24.04\n${body}\n    steps:\n      - run: true\n`;
+  test('a commented services header does not hide a postgres service', () => {
+    const text = withExtraJobRaw('    services: # integration dependencies\n      postgres: # the database\n        image: registry.example/db:17');
+    for (const job of JOBS) assert.match(check(text, job).join('\n'), /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/, job);
+  });
+  test('a commented services header of a listed job still reads its image', () => {
+    const text = CI.replace(/(  scenarios-pg15:[\s\S]*?    services:)\n/, '$1 # the database\n');
+    assert.notEqual(text, CI);
+    for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
+  });
+  test('a JSON string in a run step is not a flow-mapping image', () => {
+    const text = CI.replace(/(  scenarios-pg15:[\s\S]*?    steps:\n)/, `$1      - run: echo '{"image":"example"}'\n`);
+    assert.notEqual(text, CI);
+    for (const job of JOBS) assert.deepEqual(check(text, job), [], job);
+  });
   const UNREADABLE = /cannot read: line \d+: /;
   cases.push(
     ['a flow-mapping service', "      postgres: { image: 'postgres:17' }", UNREADABLE],

@@ -43,14 +43,26 @@ export const EXPECTED_MAJORS = {
 
 const IMAGE = /^postgres:(\d+)\.(\d+)@sha256:[0-9a-f]{64}$/;
 
-// Job id -> the raw `image:` values (everything after `image:`, a trailing
-// comment included, so that it fails the form check instead of hiding) of
-// its postgres services: every `image:` line under a service named
-// `postgres`, and every other `image:` line that mentions postgres. A
-// service named `postgres` without an `image:` line gives the value ''.
-export function imagesByJob(text) {
-  const jobs = new Map();
-  const add = (job, value) => jobs.set(job, [...(jobs.get(job) ?? []), value]);
+// One pass over the jobs of a workflow, for both what is found and what
+// cannot be read, so that the two never disagree about which lines belong
+// to a service. Returns
+//   images  job id -> the raw `image:` values (everything after `image:`, a
+//           trailing comment included, so that it fails the form check
+//           instead of hiding) of its postgres services: every `image:`
+//           line under a service named `postgres`, and every other `image:`
+//           line that mentions postgres; a service named `postgres` without
+//           an `image:` line gives the value '';
+//   layout  the layouts the parse cannot read, each with its line number: a
+//           job, `services:` or a service with an inline value (a flow
+//           mapping, an alias), or an `image` inside a flow mapping under
+//           `services:`; a postgres service cannot be written in a form the
+//           scan does not see.
+// A trailing comment after a block key (`services: # note`) is allowed.
+export function scan(text) {
+  const images = new Map();
+  const layout = [];
+  const add = (job, value) => images.set(job, [...(images.get(job) ?? []), value]);
+  const inline = (rest) => rest.replace(/(^|\s)#.*$/, '').trim() !== '';
   let inJobs = false;
   let job = null;
   let inServices = false;
@@ -60,54 +72,51 @@ export function imagesByJob(text) {
     if (job !== null && service === 'postgres' && !serviceHasImage) add(job, '');
     service = null;
   };
-  for (const line of text.split('\n')) {
-    if (/^jobs:\s*$/.test(line)) { inJobs = true; continue; }
-    if (!inJobs) continue;
-    if (/^\S/.test(line) && !line.startsWith('#')) { closeService(); inJobs = false; continue; }
-    if (/^\s*(#.*)?$/.test(line)) continue;
-    const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
-    if (key) { closeService(); job = key[1]; inServices = false; continue; }
-    const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
-    if (field) { closeService(); inServices = field[1] === 'services' && /^ {4}services:\s*$/.test(line); continue; }
-    const svc = inServices && line.match(/^ {6}([A-Za-z0-9_-]+):\s*$/);
-    if (svc) { closeService(); service = svc[1]; serviceHasImage = false; continue; }
+  text.split('\n').forEach((line, index) => {
+    const at = `line ${index + 1}`;
+    if (/^jobs:\s*(#.*)?$/.test(line)) { inJobs = true; return; }
+    if (!inJobs) return;
+    if (/^\S/.test(line) && !line.startsWith('#')) { closeService(); inJobs = false; return; }
+    if (/^\s*(#.*)?$/.test(line)) return;
+    const key = line.match(/^ {2}([A-Za-z0-9_-]+):(.*)$/);
+    if (key) {
+      closeService();
+      job = key[1];
+      inServices = false;
+      if (inline(key[2])) layout.push(`${at}: a job written inline ('${line.trim()}'); write each job as a block`);
+      return;
+    }
+    const field = line.match(/^ {4}([A-Za-z0-9_-]+):(.*)$/);
+    if (field) {
+      closeService();
+      inServices = field[1] === 'services';
+      if (inServices && inline(field[2])) layout.push(`${at}: 'services:' with an inline value ('${line.trim()}'); write each service as a block`);
+      return;
+    }
+    if (inServices) {
+      const svc = line.match(/^ {6}([A-Za-z0-9_-]+):(.*)$/);
+      if (svc) {
+        closeService();
+        service = svc[1];
+        serviceHasImage = false;
+        if (inline(svc[2])) layout.push(`${at}: a service written inline ('${line.trim()}'); write each service as a block`);
+        return;
+      }
+      if (/[{,]\s*['"]?image['"]?\s*:/.test(line)) layout.push(`${at}: an image inside a flow mapping ('${line.trim()}'); write 'image:' on a line of its own`);
+    }
     const image = line.match(/^\s+image:\s*(.*?)\s*$/);
     if (image && job !== null) {
       const underPostgresService = inServices && service === 'postgres' && /^ {8}image:/.test(line);
       if (underPostgresService) serviceHasImage = true;
       if (underPostgresService || image[1].includes('postgres')) add(job, image[1]);
     }
-  }
+  });
   closeService();
-  return jobs;
+  return { images, layout };
 }
 
-// Layouts of the jobs that the line-based parse cannot read and so must
-// not accept: a flow mapping for a job, for `services:`, for a service or
-// for an image (`postgres: { image: ... }`), or a service given by an
-// alias. Each is an error with its line number, so that a postgres service
-// cannot be written in a form the scan does not see.
-export function layoutProblems(text) {
-  const out = [];
-  let inJobs = false;
-  let inServices = false;
-  text.split('\n').forEach((line, index) => {
-    const at = `line ${index + 1}`;
-    if (/^jobs:\s*$/.test(line)) { inJobs = true; return; }
-    if (!inJobs) return;
-    if (/^\S/.test(line) && !line.startsWith('#')) { inJobs = false; return; }
-    if (/^\s*(#.*)?$/.test(line)) return;
-    if (/^ {2}[A-Za-z0-9_-]+:\s*[^\s#]/.test(line)) out.push(`${at}: a job written inline ('${line.trim()}'); write each job as a block`);
-    const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
-    if (field) {
-      inServices = field[1] === 'services';
-      if (inServices && !/^ {4}services:\s*(#.*)?$/.test(line)) out.push(`${at}: 'services:' with an inline value ('${line.trim()}'); write each service as a block`);
-    }
-    if (inServices && /^ {6}[A-Za-z0-9_-]+:\s*[^\s#]/.test(line)) out.push(`${at}: a service written inline ('${line.trim()}'); write each service as a block`);
-    if (/[{,]\s*['"]?image['"]?\s*:/.test(line)) out.push(`${at}: an image inside a flow mapping ('${line.trim()}'); write 'image:' on a line of its own`);
-  });
-  return out;
-}
+export const imagesByJob = (text) => scan(text).images;
+export const layoutProblems = (text) => scan(text).layout;
 
 // The problems of `text` (a ci.yml) for job `job` on a server that reports
 // `serverVersionNum` and `serverVersion`; empty when there are none.
