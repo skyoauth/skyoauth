@@ -256,11 +256,15 @@ fn the_library_sources_leave_out_unit_tests() {
 /// first), not by text (where `foo.rs` would be first).
 #[test]
 fn the_files_are_sorted_as_paths() {
-    // A directory of this test binary's own: each binary declaring this
-    // module runs the test.
+    // A directory of this run's own: each binary declaring this module runs
+    // the test, and two runs of one binary may share a target directory.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("source-scan")
-        .join(env!("CARGO_CRATE_NAME"));
+        .join(format!(
+            "{}-{}",
+            env!("CARGO_CRATE_NAME"),
+            std::process::id()
+        ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("foo")).unwrap();
     for file in ["foo.rs", "foo/bar.rs", "foo/notes.txt"] {
