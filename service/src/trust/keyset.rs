@@ -530,10 +530,11 @@ pub(crate) async fn stage_a_pool() -> (tokio::sync::MutexGuard<'static, ()>, &'s
 #[cfg(test)]
 tokio::task_local! {
     /// Test hook for the same test: a task run in this scope sends one
-    /// signal each time it asks for a permit of Stage A's pool, before it
-    /// waits for one, so that the test knows the task reached the pool
-    /// without sleeping for it. Tasks outside the scope (other tests'
-    /// uploads) send nothing.
+    /// signal for each permit acquisition of Stage A's pool that blocks,
+    /// on its first `Poll::Pending`, once the task is queued on the
+    /// semaphore (none for an acquisition granted at once), so that the
+    /// test knows the task waits on the pool without sleeping for it.
+    /// Tasks outside the scope (other tests' uploads) send nothing.
     pub(crate) static STAGE_A_ACQUIRES: tokio::sync::mpsc::UnboundedSender<()>;
 }
 
@@ -839,16 +840,34 @@ async fn on_pool<T: Send + 'static>(
     pool: &'static Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, KeysetWriteError> {
+    let acquire = pool.acquire();
     #[cfg(test)]
-    if std::ptr::eq(pool, &VALIDATION) {
-        // No receiver left is the test's end: nothing to tell.
-        let _ = STAGE_A_ACQUIRES.try_with(|acquires| acquires.send(()));
-    }
-    let permit = pool
-        .acquire()
+    let acquire = signalled_when_blocked(pool, acquire);
+    let permit = acquire
         .await
         .map_err(|_| KeysetWriteError::WorkerUnavailable)?;
     run_holding(permit, work).await
+}
+
+/// `acquire`, a permit acquisition of `pool`, awaited; when `pool` is
+/// Stage A's and the task runs in the scope of [`STAGE_A_ACQUIRES`], it
+/// sends one signal there the first time the acquisition is pending, that
+/// is once the task is queued on the semaphore, and none if a permit was
+/// free at once.
+#[cfg(test)]
+async fn signalled_when_blocked<F: Future>(pool: &Semaphore, acquire: F) -> F::Output {
+    let mut acquire = std::pin::pin!(acquire);
+    let mut unsignalled = std::ptr::eq(pool, &VALIDATION);
+    std::future::poll_fn(|cx| {
+        let poll = acquire.as_mut().poll(cx);
+        if poll.is_pending() && std::mem::take(&mut unsignalled) {
+            // Outside the scope, or no receiver left (the test's end):
+            // nothing to tell.
+            let _ = STAGE_A_ACQUIRES.try_with(|acquires| acquires.send(()));
+        }
+        poll
+    })
+    .await
 }
 
 /// [`on_in_transaction_worker`] on the pool `pool`, waiting at most `wait`

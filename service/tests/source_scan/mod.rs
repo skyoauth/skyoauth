@@ -124,16 +124,24 @@ pub fn identifier_count(text: &str, word: &str) -> usize {
         .count()
 }
 
-/// Every library source file of the workspace (the service's `src` and the
-/// scenario crate's `src`), relative to the workspace, with its stripped
-/// text, its unit tests left out ([`without_unit_tests`]).
-pub fn library_sources() -> Vec<(String, String)> {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+/// Every `.rs` file under the directories `dirs`, sorted as paths (by
+/// component, so `foo/bar.rs` comes before `foo.rs`, unlike their text).
+pub fn sorted_rust_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    rust_files(&service_src(), &mut files);
-    rust_files(&workspace.join("tests/src"), &mut files);
+    for dir in dirs {
+        rust_files(dir, &mut files);
+    }
     files.sort();
     files
+}
+
+/// Every library source file of the workspace (the service's `src` and the
+/// scenario crate's `src`), relative to the workspace, with its stripped
+/// text, its unit tests left out ([`without_unit_tests`]), in the order of
+/// [`sorted_rust_files`].
+pub fn library_sources() -> Vec<(String, String)> {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    sorted_rust_files(&[service_src(), workspace.join("tests/src")])
         .into_iter()
         .map(|file| {
             let name = file
@@ -230,10 +238,9 @@ fn the_library_sources_leave_out_unit_tests() {
             "{file} is not listed"
         );
     }
-    let mut names: Vec<&str> = sources.iter().map(|(name, _)| name.as_str()).collect();
-    names.dedup();
-    assert_eq!(names.len(), sources.len());
-    assert!(names.is_sorted());
+    // Sorted and unique as paths, the order of `sorted_rust_files`.
+    let names: Vec<&Path> = sources.iter().map(|(name, _)| Path::new(name)).collect();
+    assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
     assert_eq!(
         without_unit_tests("fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\n".into()),
         "fn a() {}"
@@ -242,4 +249,34 @@ fn the_library_sources_leave_out_unit_tests() {
         without_unit_tests("fn a() {}\n#[cfg(test)]\nmod other;\n".into()),
         "fn a() {}\n#[cfg(test)]\nmod other;\n"
     );
+}
+
+/// A file `foo.rs` beside a directory `foo` holding `bar.rs`: the files
+/// are listed, `.rs` files only, sorted by path component (`foo/bar.rs`
+/// first), not by text (where `foo.rs` would be first).
+#[test]
+fn the_files_are_sorted_as_paths() {
+    // A directory of this test binary's own: each binary declaring this
+    // module runs the test.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("source-scan")
+        .join(env!("CARGO_CRATE_NAME"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("foo")).unwrap();
+    for file in ["foo.rs", "foo/bar.rs", "foo/notes.txt"] {
+        fs::write(dir.join(file), "").unwrap();
+    }
+    let files = sorted_rust_files(std::slice::from_ref(&dir));
+    let names: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let name = file.strip_prefix(&dir).unwrap().to_string_lossy();
+            name.replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(names, ["foo/bar.rs", "foo.rs"]);
+    assert!(!names.is_sorted(), "the text order differs");
+    let paths: Vec<&Path> = names.iter().map(Path::new).collect();
+    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+    fs::remove_dir_all(&dir).unwrap();
 }

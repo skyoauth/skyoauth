@@ -1204,8 +1204,10 @@ mod tests {
     /// 2(a) and 4(a)): with Stage A's permits all held, neither it nor an
     /// upload's [`validate_upload`] finishes; once one permit is released,
     /// both finish (on that one permit: the other is still held). The test
-    /// releases the permit only once each of the two has asked Stage A for
-    /// a permit ([`STAGE_A_ACQUIRES`]), not after a sleep. Under
+    /// releases the permit only once each of the two is queued on Stage A's
+    /// semaphore, its acquisition pending ([`STAGE_A_ACQUIRES`]), not after
+    /// a sleep; an acquisition that did not block sends nothing, and the
+    /// test fails within [`HANG`]. Under
     /// `cargo test`, other lib tests may run uploads on Stage A meanwhile,
     /// so the permit counts are not checked.
     #[tokio::test(flavor = "multi_thread")]
@@ -1226,13 +1228,13 @@ mod tests {
             acquires,
             validate_upload(p256(), DEFAULT_ALLOWED_ALGORITHMS),
         ));
-        // One signal from each: both wait on Stage A, whose permits are
-        // all held.
+        // One signal from each: both are queued on Stage A, whose permits
+        // are all held.
         for _ in 0..2 {
             tokio::time::timeout(HANG, acquiring.recv())
                 .await
-                .expect("the approval's parse or the upload never asked Stage A for a permit")
-                .expect("a task ended before asking Stage A for a permit");
+                .expect("the approval's parse or the upload never blocked on Stage A")
+                .expect("the tasks ended without both blocking on Stage A");
         }
         assert!(
             !approval.is_finished(),

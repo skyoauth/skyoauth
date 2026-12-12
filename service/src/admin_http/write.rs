@@ -1906,11 +1906,14 @@ mod tests {
         impl Db {
             /// A fresh database, migrated, with the operator `adm_probe`
             /// (credential [`KEY`], no binding), the probe tables, and a
-            /// pool whose sessions default to `REPEATABLE READ` and start
-            /// with no `lock_timeout` and no `statement_timeout` (0, set on
-            /// every connection): a known baseline, so that a login role
-            /// or a database with timeouts of its own cannot change a
-            /// test's bounds, which the minimum rule would otherwise cut.
+            /// pool whose sessions default to `REPEATABLE READ`. Every
+            /// session, the setup pool's (migration and seed) included,
+            /// starts with no `lock_timeout` and no `statement_timeout` (0,
+            /// startup parameters of every connection, which take
+            /// precedence over a role's or a database's settings): a known
+            /// baseline, so that a login role or a database with timeouts
+            /// of its own cannot change a test's bounds, which the minimum
+            /// rule would otherwise cut.
             async fn create() -> Self {
                 let admin_url = std::env::var("SKYOAUTH_IT_DATABASE_URL")
                     .ok()
@@ -1941,7 +1944,8 @@ mod tests {
                 };
                 let connect = PgConnectOptions::from_str(&db.admin_url)
                     .unwrap()
-                    .database(&db.name);
+                    .database(&db.name)
+                    .options([("lock_timeout", "0"), ("statement_timeout", "0")]);
                 let config =
                     DatabaseConfig::new(connect.clone(), None, 2, Duration::from_secs(10)).unwrap();
                 let setup = persistence::connect(&config).await.unwrap();
@@ -1951,14 +1955,6 @@ mod tests {
                 let pool = PgPoolOptions::new()
                     .max_connections(4)
                     .acquire_timeout(Duration::from_secs(10))
-                    .after_connect(|conn, _| {
-                        Box::pin(async move {
-                            sqlx::raw_sql("SET lock_timeout = 0; SET statement_timeout = 0")
-                                .execute(conn)
-                                .await
-                                .map(drop)
-                        })
-                    })
                     .connect_with(
                         connect.options([("default_transaction_isolation", "repeatable read")]),
                     )
