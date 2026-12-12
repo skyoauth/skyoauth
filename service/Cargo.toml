@@ -26,12 +26,15 @@ getrandom = { version = "0.4.3", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 # Exact pin: persistence::migrate calls the `#[doc(hidden)]` `Migrator::run_direct`.
 # `json` decodes and binds the registry's jsonb columns.
-sqlx = { version = "=0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls"] }
-# In-process rustls only, the `ring` provider, TLS 1.2 and 1.3
+# `tls-rustls-aws-lc-rs`, never `tls-rustls`: that alias means the `ring`
+# provider, which sqlx prefers whenever both are on
+# (docs/proposals/aws-lc-rs-migration-plan.md, 3(d)).
+sqlx = { version = "=0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+# In-process rustls only, the `aws-lc-rs` provider, TLS 1.2 and 1.3
 # (docs/skyoauth-tasks.md "TLS dependency"). The audit sink's client uses it
 # (`audit_sink`, D6); the admin listener's acceptor (D5) is wired at S7.
 # `skyoauth-operator` must not depend on it (ADR-013 item 6).
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # `time`: the bounded wait of the in-transaction parse permit (`trust::keyset`)
 # and the audit sink's deadlines. `io-util`: the audit sink's reads and its
 # `close_notify` (`audit_sink`).

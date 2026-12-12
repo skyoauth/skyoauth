@@ -219,30 +219,40 @@ needs no `tokio` and no `tokio-rustls`. The change to `operator/Cargo.toml`
 is exactly this line:
 
 ```toml
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 ```
 
+The provider is `aws-lc-rs`, not the `ring` of the line approved on
+2026-12-04: the owner's ruling 1 (2026-12-11, "Option A, one crypto
+provider") moved every TLS surface to `aws-lc-rs`, and
+[the aws-lc-rs plan](aws-lc-rs-migration-plan.md) (section 5; D1 and D3,
+decided by the lead) has S9a land with this line, after its PR 1, so S9a
+never ships `ring`. Still without `logging` and without
+`prefer-post-quantum`.
+
 - **Lock file:** one edge line, ` "rustls",` in the `skyoauth-operator`
-  entry's `dependencies`, and no new locked package (`rustls` 0.23.46 is
-  locked already, for the service's `tokio-rustls`).
-- **Closure growth** of `skyoauth-operator`, normal and build edges,
-  checked offline with `cargo tree` in a scratch copy of the workspace with
-  the line above added. **On x86_64 Linux** (`--target
-  x86_64-unknown-linux-gnu`): 11 packages, `rustls`, `rustls-pki-types`,
-  `rustls-webpki`, `ring`, `untrusted`, `once_cell`, `getrandom` 0.2.17,
-  `libc` (which the operator does not build on x86_64 Linux today), and
-  `cc`, `find-msvc-tools` and `shlex` (build-time only, for `ring`'s C and
-  assembly). **Over every target** (`--target all`): the same 11 less
-  `libc` (already in the all-target closure, through `cpufeatures`) plus
-  `wasi`, and 10 Windows crates (`windows-sys` 0.52.0, `windows-targets`
-  0.52.6 and its eight `windows_*` target crates).
+  entry's `dependencies`, and no new locked package (`rustls` 0.23.46,
+  `aws-lc-rs` and `aws-lc-sys` are locked already, for the service's
+  `tokio-rustls` and `sqlx`, since the plan's PR 1).
+- **Closure growth** of `skyoauth-operator`, normal and build edges, from
+  the plan's scratch copy (offline `cargo tree`, the plan's PR 1 and this
+  line). **On x86_64 Linux:** 16 packages, `rustls`, `rustls-pki-types`,
+  `rustls-webpki`, `aws-lc-rs`, `aws-lc-sys`, `untrusted` 0.9.0,
+  `once_cell`, `libc`, and build-time `cc`, `cmake`, `dunce`,
+  `find-msvc-tools`, `fs_extra`, `jobserver`, `pkg-config` and `shlex`
+  (for AWS-LC's C and assembly). **Over every target:** those less `libc`
+  (already in the all-target closure) plus `getrandom` 0.4.3 and `r-efi`
+  (through `jobserver`), 17, and none of `ring`'s ten Windows crates. No
+  `webpki-roots`. (With `ring`, the count was 11 on x86_64 Linux.)
 - **Features:** `std` is already enabled on the locked `rustls` by the
   service's `tokio-rustls` (`cargo tree -e features`), so a `--workspace`
   build's features do not change; a build of the operator alone gets
-  exactly `ring`, `std` and `tls12` (no `logging`, no `aws-lc-rs`). It also
-  turns on `zeroize`'s `alloc` feature in that build (through
-  `rustls-pki-types`), so the operator manifest's comment that its
-  `zeroize` is "Without `alloc`" must be amended with the edge.
+  exactly `aws-lc-rs`, `std` and `tls12` (no `logging`, no
+  `prefer-post-quantum`, no `ring`). It also turns on `zeroize`'s `alloc`
+  feature in that build (through `rustls-pki-types`, and `aws-lc-rs`
+  depends on `zeroize` with its defaults), so the operator manifest's
+  comment that its `zeroize` is "Without `alloc`" must be amended with the
+  edge.
 - **Pin test**, as the service pins `tokio-rustls`
   (`service/tests/ungated_writes_private.rs`,
   `the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only`):
@@ -252,22 +262,36 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
   lists `"rustls"` and not `"tokio-rustls"`. The service's own pin test
   keeps passing (the operator still has no `tokio-rustls` line).
 - **User decision** (lead, 2026-12-03): a new direct dependency edge of
-  `operator/` widens the workstation client's trust surface (ring's C and
-  assembly, a TLS stack, the PEM decoder), so it goes to the user. The
-  lead recommended approval: ADR-013 item 6 allows it (`rustls` is not a
-  server, database or native-OAuth dependency), it adds no locked package,
-  and it is the stack the service's listener uses. **Decided** (the user,
-  2026-12-04, relayed by the lead): approved for S9a.
-- Whether `ring` builds in all three `native-3os` legs (Windows needs the
-  C toolchain the leg already has) is checked in S9a. With macOS and
-  Windows deferred (Who decided what), only the Linux leg is checked until
-  that support returns.
+  `operator/` widens the workstation client's trust surface (then `ring`'s
+  C and assembly, a TLS stack, the PEM decoder), so it goes to the user.
+  The lead recommended approval: ADR-013 item 6 allows it (`rustls` is not
+  a server, database or native-OAuth dependency), it adds no locked
+  package, and it is the stack the service's listener uses. **Decided**
+  (the user, 2026-12-04, relayed by the lead): approved for S9a, with the
+  `ring` line and an 11-package closure. The provider change to
+  `aws-lc-rs` (a C library, AWS-LC, and the 16-package closure above) is
+  covered by the owner's ruling 1 (the plan's D1, decided by the lead,
+  provisional) and is shown to the user with the plan's PR 1 before merge.
+- Whether `aws-lc-rs` builds on the operator's legs is checked in S9a: on
+  Linux only for the first release (macOS and Windows deferred, Who
+  decided what); macOS and Windows with the needs of
+  [the aws-lc-rs plan](aws-lc-rs-migration-plan.md), 3(c), when that
+  support returns. The CI's Windows-target check and lint step of the
+  operator job (cross-compiles, links nothing) then needs a C toolchain
+  for the Windows target, or must be dropped or adjusted (its REVISIT
+  note).
 
 ### TLS configuration
 
 (lead, 2026-12-03, item 4)
 
-- The `ring` provider and TLS 1.3 and 1.2 only, as the service.
+- The `aws-lc-rs` provider (`rustls::crypto::aws_lc_rs::default_provider()`)
+  and TLS 1.3 and 1.2 only, as the service. Against the `ring` provider
+  the client also offers the hybrid post-quantum group X25519MLKEM768 and
+  verifies P-521 server signatures; S7's listener decides what is used.
+  Whether the operator offers X25519MLKEM768 first, as the audit sink's
+  client does since the plan's PR 1, or last (the provider's own order),
+  is S9a's to settle.
 - **Trust:** only the CA file the operator names (`--ca`): no system roots,
   no `webpki-roots`, no `rustls-pemfile` (PEM through
   `rustls::pki_types::pem`). `--server-name` defaults to the endpoint
@@ -327,7 +351,7 @@ loaded as follows, every step before any connection:
    formatted: `pki_types::pem::Error` can hold a line of the input, the
    key's base64 included.
 4. The algorithm (lead, 2026-12-03, N1): the key is loaded with
-   `rustls::crypto::ring::sign::any_eddsa_type`, else `any_ecdsa_type`
+   `rustls::crypto::aws_lc_rs::sign::any_eddsa_type`, else `any_ecdsa_type`
    (never `any_supported_type`, which tries RSA first), and its public key
    (`SigningKey::public_key()`; `None` is refused) must equal, byte for
    byte, one of the two accepted forms of tasks §13, "Canonical public
@@ -335,14 +359,15 @@ loaded as follows, every step before any connection:
    32-byte key (44 bytes in all); or P-256, the 26 bytes
    `3059301306072a8648ce3d020106082a8648ce3d030107034200` then a 65-byte
    point whose first byte is `04` (91 bytes in all). Any other key is
-   refused (exit 1); `any_ecdsa_type` also loads a P-384 key, which only
-   this comparison refuses. The operator's `public_identity_of_spki` is not
+   refused (exit 1); `any_ecdsa_type` also loads a P-384 or P-521 key,
+   which only this comparison refuses (a P-521 case joins the P-384 case;
+   its fixture material comes from the TLS fixture generator, TEST). The operator's `public_identity_of_spki` is not
    enough here: it checks the size and computes the hash, not the
    algorithm.
 5. `CertifiedKey::keys_match()`: the end-entity certificate's public key
    must be the key's; a mismatch is refused (exit 1).
 6. The owned `PrivateKeyDer` is wiped explicitly (`Zeroize`; it has no
-   wipe on drop) once `ring` has parsed it.
+   wipe on drop) once `aws-lc-rs` has parsed it.
 
 The two key forms of step 4 are the operator credential's, which signs
 the handshake; the recovery key is D1's and no `remote` command uses it.
@@ -354,8 +379,10 @@ release gate, T13.11, with Ed25519 kept for the alpha) and
 [the crypto-agility spike](crypto-agility.md) (disallowing an algorithm,
 an operator credential's included, without recompiling).
 
-**Residuals**, documented in the help and the module docs: `ring`'s key
-pair and rustls's `SigningKey` are not wiped (neither has `zeroize`);
+**Residuals**, documented in the help and the module docs: `aws-lc-rs`'s
+key pair and rustls's `SigningKey` are not wiped by the client (whether
+AWS-LC clears the key's memory when it frees the key is to verify; until
+then no text may claim it);
 `PrivateKeyDer` is wiped only where the client holds an owned copy, not in
 copies made inside rustls; the PEM parser's internal base64 buffer
 (`SliceIter`'s `b64_buf`, the key's base64 text) is not wiped; on macOS
@@ -1000,7 +1027,8 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 - The two accepted public key forms of key loading step 4 were taken from
   the lead's ruling and the DER of the two algorithm identifiers, not
   checked against rustls's output for a real key.
-- That `ring` 0.17.14 builds in the macOS and Windows legs: not tried.
+- That `aws-lc-rs` builds in the macOS and Windows legs: not tried
+  (deferred with that support).
 - rustls API names (`Resumption::disabled`, `enable_early_data`,
   `CertifiedKey::keys_match`, `pki_types::pem`'s slice parser and its
   `b64_buf`) were read from the locked sources, not exercised.

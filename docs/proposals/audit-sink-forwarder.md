@@ -51,7 +51,9 @@ the `RootCertStore` come from `rustls` and its re-exported `pki_types`. The
 the lease owner and the backoff jitter. No `libc`, no `unsafe`. The
 `operator` crate takes no part (it must not depend on `tokio-rustls`).
 The TLS versions are `rustls`'s defaults for a client (1.2 and 1.3) with the
-`ring` provider and the `tls12` feature that #231 enabled.
+`aws-lc-rs` provider (the `ring` provider until
+[the aws-lc-rs plan](aws-lc-rs-migration-plan.md)'s PR 1) and the `tls12`
+feature that #231 enabled; the client offers X25519MLKEM768 first.
 
 ## Configuration
 
@@ -468,12 +470,14 @@ server yet. Where it settles what the text above leaves open (each a
   file holds exactly one section, labelled `PRIVATE KEY` (PKCS#8), `EC
   PRIVATE KEY` (SEC 1) or `RSA PRIVATE KEY` (PKCS#1); any other label, an
   `ENCRYPTED PRIVATE KEY` or a `CERTIFICATE` among them, is refused. The
-  key kinds the `ring` provider accepts are RSA of 2048 to 4096 bits, ECDSA
-  on P-256 or P-384 and Ed25519; another kind is `InvalidClientKey`. A
-  sink certificate with a P-521 key fails validation, as `peer_alert` when
-  the sink sends an alert, since the client offers no P-521 signature
-  scheme (a review observation, not tested: the fixture set holds no P-521
-  certificate).
+  key kinds the `aws-lc-rs` provider accepts are RSA of 2048 to 8192 bits,
+  ECDSA on P-256, P-384 or P-521 and Ed25519; another kind is
+  `InvalidClientKey`. A sink certificate with a P-521 key validates. Under
+  the `ring` provider, before
+  [the aws-lc-rs plan](aws-lc-rs-migration-plan.md)'s PR 1, RSA stopped at
+  4096 bits and P-521 was refused for both; the widening is accepted (TLS
+  is outside the signature algorithm policy). The fixture set holds no
+  P-521 material yet.
 - The digest's `endpoint` writes an IPv6 host in brackets
   (`[2001:db8::1]:6514`), and `server_name` writes an IP literal without
   them.

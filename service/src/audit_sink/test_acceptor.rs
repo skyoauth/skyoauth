@@ -20,7 +20,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::rustls::{
-    self, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
+    self, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     server::WebPkiClientVerifier,
     time_provider::TimeProvider,
@@ -149,6 +149,8 @@ pub(super) struct Report {
     pub(super) client_fin: bool,
     /// The negotiated protocol version, once the handshake completed.
     pub(super) version: Option<ProtocolVersion>,
+    /// The negotiated key exchange group, once the handshake completed.
+    pub(super) kx_group: Option<NamedGroup>,
     /// The application data the client sent before its `close_notify`.
     pub(super) data: Vec<u8>,
 }
@@ -282,7 +284,7 @@ fn server_config(
     client_ca: Option<&str>,
     behaviour: Behaviour,
 ) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] = match behaviour {
         Behaviour::CleanTls12 => &[&rustls::version::TLS12],
         _ => rustls::DEFAULT_VERSIONS,
@@ -341,6 +343,9 @@ async fn serve(
     report.handshake = true;
     report.client_certificate = conn.peer_certificates().is_some();
     report.version = conn.protocol_version();
+    report.kx_group = conn
+        .negotiated_key_exchange_group()
+        .map(|group| group.name());
     if wait_for_close_notify(&mut conn, &mut tcp, &mut report.data)
         .await
         .is_err()
