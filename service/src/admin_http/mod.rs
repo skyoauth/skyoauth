@@ -116,7 +116,11 @@
 //! (inferred: an operation's digest and plan are not for caches, as ERR-051
 //! to ERR-053 ask of the other credential-bearing responses). An unknown
 //! path or method under the router is 401 without a peer and 404
-//! `not_found` with one (inferred). `GET` is the only method of a read
+//! `not_found` with one (inferred). No response of the router carries an
+//! `Allow` header (the layer of `no-store` removes the one `axum` adds to
+//! the answer of a method a path does not serve), so a wrong method is the
+//! same neutral answer as an unknown path (lead, 2026-12-12). `GET` is the
+//! only method of a read
 //! route (a path that is also a write's, such as `/admin/v1/operators`,
 //! the keyset versions path, a trust source's or the instance security
 //! policy's, has that write's one method too): `HEAD`,
@@ -1084,14 +1088,24 @@ fn routes() -> Router<AdminState> {
         })
 }
 
-/// `routes` with the fallbacks, the state and the `no-store` layer: the
+/// `routes` with the fallbacks, the state and the response layer: the
 /// router of [`admin_router`], and of the unit tests' write routes.
+///
+/// The layer wraps the routed router whole, as the one service of an outer
+/// router with no route: `axum` adds `Allow` to a method-not-allowed answer
+/// after a layer of [`Router::layer`] ran (that layer wraps each route's
+/// handlers, inside the method routing), so only a layer outside the
+/// routing sees, and removes, it. The outer router calls the inner one as
+/// a nested service: it adds no `Allow`, no matched path and no path
+/// parameter of its own.
 fn finish(routes: Router<AdminState>, state: AdminState) -> Router {
-    routes
+    let routed = routes
         .fallback(unknown)
         .method_not_allowed_fallback(unknown)
-        .with_state(state)
-        .layer(map_response(no_store))
+        .with_state(state);
+    Router::new()
+        .fallback_service(routed)
+        .layer(map_response(response_headers))
 }
 
 /// An unknown path or method, and a route's `HEAD`: 401 without a peer,
@@ -1100,11 +1114,15 @@ async fn unknown(_: AdminPeer) -> AdminHttpError {
     AdminHttpError::NOT_FOUND
 }
 
-/// Sets `Cache-Control: no-store` on every response of the router.
-async fn no_store(mut response: Response) -> Response {
+/// Sets `Cache-Control: no-store` on every response of the router, and
+/// removes the `Allow` header that `axum` adds to the answer of a method a
+/// path does not serve: a wrong method is the neutral answer of an unknown
+/// path, which names no method.
+async fn response_headers(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().remove(header::ALLOW);
     response
 }
 
@@ -1451,6 +1469,148 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
             let body = to_bytes(response.into_body(), 1024).await.unwrap();
             assert_eq!(body, "{\"error\":\"invalid_request\"}");
+        }
+    }
+
+    /// Every method `axum` could name in an `Allow` header for a route of
+    /// this router.
+    const OFFERED: [Method; 7] = [
+        Method::GET,
+        Method::HEAD,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::OPTIONS,
+    ];
+
+    /// Each registered path, filled in, with the methods it serves (a
+    /// read's `HEAD` is not one: the fallback answers it).
+    fn served() -> Vec<(String, Vec<Method>)> {
+        let mut served: Vec<(String, Vec<Method>)> = Vec::new();
+        for (method, route, _) in registered() {
+            let path = filled(route);
+            match served.iter_mut().find(|(known, _)| *known == path) {
+                Some((_, methods)) => methods.push(method),
+                None => served.push((path, vec![method])),
+            }
+        }
+        served
+    }
+
+    /// The answer's status, `Cache-Control` and body, and no `Allow`.
+    async fn assert_no_allow(
+        response: Response,
+        method: &Method,
+        status: StatusCode,
+        body: &str,
+        what: &str,
+    ) {
+        assert_eq!(response.status(), status, "{what}");
+        assert!(
+            response.headers().get(header::ALLOW).is_none(),
+            "{what}: Allow {:?}",
+            response.headers().get(header::ALLOW)
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "{what}"
+        );
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        // A `HEAD` response has no body.
+        let expected = if *method == Method::HEAD { "" } else { body };
+        assert_eq!(bytes, expected, "{what}");
+    }
+
+    /// A method a route's path does not serve, on every registered path,
+    /// is the neutral answer of an unknown path, with no `Allow` header
+    /// naming the methods the path does serve: 401 `unauthenticated`
+    /// without a peer, 404 `not_found` with one, `no-store` either way.
+    #[tokio::test]
+    async fn a_wrong_method_answers_no_allow_header() {
+        let mut probed = 0;
+        for (path, methods) in served() {
+            for method in OFFERED.iter().filter(|method| !methods.contains(method)) {
+                for (peer, status, body) in [
+                    (
+                        false,
+                        StatusCode::UNAUTHORIZED,
+                        "{\"error\":\"unauthenticated\"}",
+                    ),
+                    (true, StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+                ] {
+                    let response = admin_router(state())
+                        .oneshot(request(method, &path, peer))
+                        .await
+                        .unwrap();
+                    let what = format!("{method} {path}, peer {peer}");
+                    assert_no_allow(response, method, status, body, &what).await;
+                    probed += 1;
+                }
+            }
+        }
+        // Every path has at least one wrong method, `HEAD` among them.
+        assert!(probed >= 2 * served().len() * 2, "{probed}");
+    }
+
+    /// A route's own answers carry no `Allow` either: every registered
+    /// route's 401 without a peer, a list's 400 for a malformed query and a
+    /// write's 400 for a body without `Content-Type`, each with `no-store`.
+    #[tokio::test]
+    async fn a_routes_own_answers_carry_no_allow_header() {
+        for (method, route, _) in registered() {
+            let path = filled(route);
+            let response = admin_router(state())
+                .oneshot(request(&method, &path, false))
+                .await
+                .unwrap();
+            let what = format!("{method} {path} without a peer");
+            assert_no_allow(
+                response,
+                &method,
+                StatusCode::UNAUTHORIZED,
+                "{\"error\":\"unauthenticated\"}",
+                &what,
+            )
+            .await;
+        }
+        for route in ADMIN_ROUTES
+            .into_iter()
+            .chain(KEYSET_READ_ROUTES)
+            .chain(OPERATOR_READ_ROUTES)
+            .filter(|route| !route.ends_with('}'))
+            .chain([TRUST_SOURCES])
+        {
+            let uri = format!("{}?limit=x", filled(route));
+            let response = admin_router(state())
+                .oneshot(request(&Method::GET, &uri, true))
+                .await
+                .unwrap();
+            assert_no_allow(
+                response,
+                &Method::GET,
+                StatusCode::BAD_REQUEST,
+                "{\"error\":\"invalid_request\"}",
+                &uri,
+            )
+            .await;
+        }
+        for (method, route) in ADMIN_WRITE_ROUTES {
+            let path = filled(route);
+            let response = admin_router(state())
+                .oneshot(request(&method, &path, true))
+                .await
+                .unwrap();
+            let what = format!("{method} {path} without a Content-Type");
+            assert_no_allow(
+                response,
+                &method,
+                StatusCode::BAD_REQUEST,
+                "{\"error\":\"invalid_request\"}",
+                &what,
+            )
+            .await;
         }
     }
 }

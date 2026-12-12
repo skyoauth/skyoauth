@@ -288,7 +288,8 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     // bodies, the router) reads no header and no URI; the write extractor
     // (`write.rs`) reads exactly the `Content-Type` header and whether the
     // URI has a query, once each; only the response side writes headers
-    // (`headers_mut`, in `error.rs` and the `no-store` layer).
+    // (`headers_mut`, in `error.rs` and the response layer, which sets
+    // `no-store` and removes `Allow`).
     for file in [
         "peer.rs",
         "operations.rs",
