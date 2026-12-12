@@ -27,8 +27,13 @@
 //!   or `include!`;
 //! - the phases a request runs before its write's transaction
 //!   (`authenticate`, `read_approval`) are called only from the keyset
-//!   version create and the approve, the routes the serve loop's deadline
-//!   table gives more than one phase.
+//!   version create and the approve, the routes whose registered deadline
+//!   class has more than one phase;
+//! - the admin router is built from its route registration alone (the
+//!   fold of `routes` over `registered` in `mod.rs`, where each route is
+//!   given its deadline class): no other `route`, `route_service`,
+//!   `route_layer`, `nest`, `nest_service` or `merge` call in
+//!   `admin_http`.
 //!
 //! The compile probes check the library as a dependent crate sees it,
 //! without features, as `ungated_writes_private.rs` does (and in its target
@@ -128,10 +133,11 @@ fn enclosing_function(code: &str) -> String {
 /// The pre-transaction phases of a request (`authenticate`, the credential
 /// check in a read transaction of its own, and `read_approval`, the
 /// approve's reads) are called, outside unit tests, only by
-/// `keysets::create` and `approvals::approve`: the deadline table of
-/// `admin_http::serve` (`DEADLINE_CLASSES`, `RouteClass::phases`) gives
-/// exactly those routes more than one phase, so a new caller, which adds a
-/// phase to another route, fails here until the table is reviewed.
+/// `keysets::create` and `approvals::approve`: the route registration of
+/// `admin_http` (`registered`, each route's class) and
+/// `admin_http::serve` (`RouteClass::phases`) give exactly those routes
+/// more than one phase, so a new caller, which adds a phase to another
+/// route, fails here until the classes are reviewed.
 #[test]
 fn the_pre_transaction_phases_are_the_tabled_ones() {
     let mut callers = Vec::new();
@@ -171,6 +177,46 @@ fn the_pre_transaction_phases_are_the_tabled_ones() {
             ),
             ("keysets.rs".to_owned(), "create".to_owned(), "authenticate"),
         ]
+    );
+}
+
+/// The admin router is built from its route registration alone: the one
+/// `.route(` call of the library's `admin_http` code is the fold of
+/// `routes` over `registered` in `mod.rs`, which gives every route its
+/// deadline class and which the serve loop's classifier (`route_class`)
+/// reads, and nothing routes a service or a layer, nests or merges another
+/// router into it. A route added to the router outside the registration,
+/// so without a class, fails here; one added to the registration without
+/// a class does not compile.
+#[test]
+fn the_admin_router_is_built_from_its_registration_only() {
+    let mut calls = Vec::new();
+    for (name, code) in library_sources() {
+        let Some(file) = name.strip_prefix("service/src/admin_http/") else {
+            continue;
+        };
+        let code = squeezed(&code);
+        for call in [
+            ".route(",
+            ".route_service(",
+            ".route_layer(",
+            ".nest(",
+            ".nest_service(",
+            ".merge(",
+        ] {
+            for _ in code.matches(call) {
+                calls.push((file.to_owned(), call));
+            }
+        }
+    }
+    assert_eq!(calls, [("mod.rs".to_owned(), ".route(")]);
+    let module = squeezed(&read_stripped("admin_http/mod.rs"));
+    assert!(
+        module.contains(
+            "fnroutes()->Router<AdminState>{registered().into_iter()\
+             .fold(Router::new(),|router,(_,path,_,methods)|{router.route(path,methods)})}"
+        ),
+        "`routes` folds `registered` alone"
     );
 }
 
