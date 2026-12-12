@@ -24,7 +24,11 @@
 //               so a tag changed in one job, or swapped between majors,
 //               fails (the digest is what Docker pulls; the tag is a claim).
 // The parse is line-based (no YAML library): a job is a two-space-indented
-// key under `jobs:`, an image line is `image: postgres:...` anywhere in it.
+// key under `jobs:`; a postgres service is found by its service key
+// (`postgres:` under the job's `services:`) as well as by an `image:` line
+// that mentions postgres, and its image value is taken raw, so a trailing
+// comment, a missing tag or a missing image line is an error, not a way to
+// be missed.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -39,20 +43,42 @@ export const EXPECTED_MAJORS = {
 
 const IMAGE = /^postgres:(\d+)\.(\d+)@sha256:[0-9a-f]{64}$/;
 
-// Job id -> the postgres image strings of its `image:` lines.
+// Job id -> the raw `image:` values (everything after `image:`, a trailing
+// comment included, so that it fails the form check instead of hiding) of
+// its postgres services: every `image:` line under a service named
+// `postgres`, and every other `image:` line that mentions postgres. A
+// service named `postgres` without an `image:` line gives the value ''.
 export function imagesByJob(text) {
   const jobs = new Map();
+  const add = (job, value) => jobs.set(job, [...(jobs.get(job) ?? []), value]);
   let inJobs = false;
   let job = null;
+  let inServices = false;
+  let service = null;
+  let serviceHasImage = false;
+  const closeService = () => {
+    if (job !== null && service === 'postgres' && !serviceHasImage) add(job, '');
+    service = null;
+  };
   for (const line of text.split('\n')) {
     if (/^jobs:\s*$/.test(line)) { inJobs = true; continue; }
     if (!inJobs) continue;
-    if (/^\S/.test(line) && !line.startsWith('#')) { inJobs = false; continue; }
+    if (/^\S/.test(line) && !line.startsWith('#')) { closeService(); inJobs = false; continue; }
+    if (/^\s*(#.*)?$/.test(line)) continue;
     const key = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
-    if (key) { job = key[1]; continue; }
-    const image = line.match(/^\s+image:\s*(\S*postgres\S*)\s*$/);
-    if (image && job !== null) jobs.set(job, [...(jobs.get(job) ?? []), image[1]]);
+    if (key) { closeService(); job = key[1]; inServices = false; continue; }
+    const field = line.match(/^ {4}([A-Za-z0-9_-]+):/);
+    if (field) { closeService(); inServices = field[1] === 'services' && /^ {4}services:\s*$/.test(line); continue; }
+    const svc = inServices && line.match(/^ {6}([A-Za-z0-9_-]+):\s*$/);
+    if (svc) { closeService(); service = svc[1]; serviceHasImage = false; continue; }
+    const image = line.match(/^\s+image:\s*(.*?)\s*$/);
+    if (image && job !== null) {
+      const underPostgresService = inServices && service === 'postgres' && /^ {8}image:/.test(line);
+      if (underPostgresService) serviceHasImage = true;
+      if (underPostgresService || image[1].includes('postgres')) add(job, image[1]);
+    }
   }
+  closeService();
   return jobs;
 }
 
@@ -69,7 +95,7 @@ export function pinProblems({ text, job, serverVersionNum, serverVersion, expect
   }
   if (!(job in expected)) return [`job '${job}' is not in EXPECTED_MAJORS of scripts/ci/check-postgres-pins.mjs`];
   for (const [name, [image]] of images) {
-    if (!IMAGE.test(image)) return [`job '${name}': image '${image}' is not 'postgres:<major>.<minor>@sha256:<digest>'`];
+    if (!IMAGE.test(image)) return [`job '${name}': image '${image}' is not exactly 'postgres:<major>.<minor>@sha256:<digest>' (no comment, no other form)`];
   }
   const own = images.get(job)[0];
   const ownMajor = Number(own.match(IMAGE)[1]);

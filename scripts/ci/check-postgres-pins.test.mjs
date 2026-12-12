@@ -18,10 +18,18 @@ const CI_PATH = join(HERE, '..', '..', '.github', 'workflows', 'ci.yml');
 const CI = readFileSync(CI_PATH, 'utf8');
 
 const JOBS = Object.keys(EXPECTED_MAJORS);
-// What each job's server reports in the real runs.
-const SERVER = { 17: { num: '170012', version: '17.12 (Debian 17.12-1.pgdg12+1)' }, 15: { num: '150020', version: '15.20 (Debian 15.20-1.pgdg12+1)' } };
 const images = imagesByJob(CI);
 const IMAGE_OF = (job) => images.get(job)[0];
+const tagOf = (image) => image.slice('postgres:'.length).split('@')[0];
+const digestOf = (image) => image.split('@')[1];
+// What each major's server reports: derived from the pins of the real
+// ci.yml, so that bumping a tag and its digest together keeps the success
+// cases green (a mutant is judged against these servers, not its own tag).
+const serverOf = (job) => {
+  const [major, minor] = tagOf(IMAGE_OF(job)).split('.').map(Number);
+  return { num: String(major * 10000 + minor), version: `${major}.${minor} (Debian ${major}.${minor}-1.pgdg12+1)`, major, minor };
+};
+const SERVER = { 17: serverOf('scenarios-pg'), 15: serverOf('scenarios-pg15') };
 
 const check = (text, job, server = SERVER[EXPECTED_MAJORS[job]]) =>
   pinProblems({ text, job, serverVersionNum: server.num, serverVersion: server.version });
@@ -41,8 +49,6 @@ const withImage = (job, image) => {
   assert.ok(done, `no image line to change in ${job}`);
   return out.join('\n');
 };
-const digestOf = (image) => image.split('@')[1];
-const tagOf = (image) => image.slice('postgres:'.length).split('@')[0];
 
 describe('the real ci.yml', () => {
   test('has the postgres jobs of the table and no other', () => {
@@ -75,18 +81,18 @@ describe('each mutation of the pins is refused', () => {
     const pin = IMAGE_OF(job);
     for (const [label, tag, want] of [
       ['to another major (16.12)', '16.12', /expects PostgreSQL 17 but its image is|use different images/],
-      ['to another minor (17.11)', '17.11', /use different images/],
-      ['to the other major (15.20)', '15.20', /expects PostgreSQL 17 but its image is|use different images/],
+      ['to another minor', `17.${SERVER[17].minor + 1}`, /use different images/],
+      ['to the other major', tagOf(IMAGE_OF('scenarios-pg15')), /expects PostgreSQL 17 but its image is|use different images/],
     ]) {
       cases.push([`${job}: tag ${label}, digest kept`, withImage(job, `postgres:${tag}@${digestOf(pin)}`), J17, want]);
     }
     cases.push([`${job}: another digest, tag kept`, withImage(job, `postgres:${tagOf(pin)}@sha256:${'0'.repeat(64)}`), J17, /use different images/]);
-    cases.push([`${job}: digest dropped`, withImage(job, `postgres:${tagOf(pin)}`), JOBS, /is not 'postgres:<major>\.<minor>@sha256:<digest>'/]);
+    cases.push([`${job}: digest dropped`, withImage(job, `postgres:${tagOf(pin)}`), JOBS, /is not exactly 'postgres:<major>\.<minor>@sha256:<digest>'/]);
   }
   const pin15 = IMAGE_OF('scenarios-pg15');
-  cases.push(['scenarios-pg15: tag to 17.12, digest kept', withImage('scenarios-pg15', `postgres:${tagOf(IMAGE_OF('scenarios-pg'))}@${digestOf(pin15)}`), ['scenarios-pg15'], /expects PostgreSQL 15 but its image is/]);
-  cases.push(['scenarios-pg15: tag to 15.19, digest kept', withImage('scenarios-pg15', `postgres:15.19@${digestOf(pin15)}`), ['scenarios-pg15'], /does not match server_version/]);
-  cases.push(['scenarios-pg15: digest dropped', withImage('scenarios-pg15', `postgres:${tagOf(pin15)}`), JOBS, /is not 'postgres:<major>\.<minor>@sha256:<digest>'/]);
+  cases.push(['scenarios-pg15: tag to the 17 tag, digest kept', withImage('scenarios-pg15', `postgres:${tagOf(IMAGE_OF('scenarios-pg'))}@${digestOf(pin15)}`), ['scenarios-pg15'], /expects PostgreSQL 15 but its image is/]);
+  cases.push(['scenarios-pg15: tag to another minor, digest kept', withImage('scenarios-pg15', `postgres:15.${SERVER[15].minor + 1}@${digestOf(pin15)}`), ['scenarios-pg15'], /does not match server_version/]);
+  cases.push(['scenarios-pg15: digest dropped', withImage('scenarios-pg15', `postgres:${tagOf(pin15)}`), JOBS, /is not exactly 'postgres:<major>\.<minor>@sha256:<digest>'/]);
 
   for (const [name, text, failing, want] of cases) {
     test(name, () => {
@@ -122,7 +128,7 @@ describe('the live server is compared with the job\'s own image', () => {
   test('a server of another minor than the tag', () => {
     for (const job of JOBS) {
       const s = SERVER[EXPECTED_MAJORS[job]];
-      const server = { num: s.num, version: `${EXPECTED_MAJORS[job]}.1 (Debian)` };
+      const server = { num: s.num, version: `${s.major}.${s.minor + 1} (Debian)` };
       assert.match(check(CI, job, server).join('\n'), /does not match server_version/, job);
     }
   });
@@ -132,7 +138,8 @@ describe('the table', () => {
   test('a postgres job missing from it, a job of it without an image, an unknown running job', () => {
     const extra = CI.replace('  scenarios-pg15:\n', '  scenarios-pg16:\n');
     assert.match(check(extra, 'scenarios-pg').join('\n'), /scenarios-pg16' has a postgres service image but is not in EXPECTED_MAJORS/);
-    const without = CI.split('\n').filter((l) => !l.includes(`image: ${IMAGE_OF('scenarios-pg15')}`)).join('\n');
+    const without = withImage('scenarios-pg15', 'registry.example/other:1').replace(/(\n {6})postgres:(\n {8}# postgres:15)/, '$1db:$2');
+    assert.notEqual(without, CI);
     assert.match(check(without, 'scenarios-pg').join('\n'), /scenarios-pg15' has no postgres service image/);
     assert.match(check(CI, 'no-such-job', SERVER[17]).join('\n'), /not in EXPECTED_MAJORS/);
   });
@@ -146,17 +153,47 @@ describe('the table', () => {
 describe('the command line', () => {
   const run = (...args) => spawnSync(process.execPath, [join(HERE, 'check-postgres-pins.mjs'), ...args], { encoding: 'utf8' });
   test('exits 0 and names the image when the pins hold', () => {
-    const r = run('--job', 'scenarios-pg15', '--server-version-num', '150020', '--server-version', '15.20 (Debian 15.20-1)');
+    const s = SERVER[15];
+    const r = run('--job', 'scenarios-pg15', '--server-version-num', s.num, '--server-version', s.version);
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /postgres pins ok: job scenarios-pg15, image postgres:15\.20@sha256:/);
+    assert.ok(r.stdout.includes(`postgres pins ok: job scenarios-pg15, image ${IMAGE_OF('scenarios-pg15')}`), r.stdout);
   });
   test('exits 1 with an ::error:: line when they do not', () => {
-    const r = run('--job', 'scenarios-pg', '--server-version-num', '150020', '--server-version', '15.20');
+    const r = run('--job', 'scenarios-pg', '--server-version-num', SERVER[15].num, '--server-version', SERVER[15].version);
     assert.equal(r.status, 1);
-    assert.match(r.stdout, /^::error::expected PostgreSQL 17, got server_version_num '150020'/);
+    assert.match(r.stdout, new RegExp(`^::error::expected PostgreSQL 17, got server_version_num '${SERVER[15].num}'`));
   });
   test('exits 2 on a usage error', () => {
     assert.equal(run('--job', 'scenarios-pg').status, 2);
     assert.equal(run('--bogus', 'x').status, 2);
+  });
+});
+
+describe('a postgres service is found whatever its image value looks like', () => {
+  // A job added after the others, as a reviewer or a copy-paste would.
+  const withExtraJob = (serviceLines) => `${CI.replace(/\n+$/, '')}\n\n  extra:\n    runs-on: ubuntu-24.04\n    services:\n${serviceLines}\n    steps:\n      - run: true\n`;
+  const cases = [
+    ['an inline comment', '      postgres:\n        image: postgres:17 # temporary', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+    ['a tag without a digest', '      postgres:\n        image: postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+    ['a quoted image', "      postgres:\n        image: 'postgres:17.12'", /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+    ['a registry prefix', '      postgres:\n        image: mirror.example/library/postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+    ['an image that does not name postgres', '      postgres:\n        image: mirror.example/db:17', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+    ['no image line at all', '      postgres:\n        env:\n          POSTGRES_USER: x', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+    ['another service name', '      db:\n        image: postgres:17.12', /job 'extra' has a postgres service image but is not in EXPECTED_MAJORS/],
+  ];
+  for (const [name, lines, want] of cases) {
+    test(`an unlisted job with ${name}`, () => {
+      const text = withExtraJob(lines);
+      for (const job of JOBS) assert.match(check(text, job).join('\n'), want, job);
+    });
+  }
+  test('a listed job whose image has an inline comment, or no image line, fails its own form check', () => {
+    const own = IMAGE_OF('scenarios-pg');
+    const commented = withImage('scenarios-pg', `${own} # pinned`);
+    assert.notEqual(commented, CI);
+    for (const job of JOBS) assert.match(check(commented, job).join('\n'), /job 'scenarios-pg': image .* is not exactly/, job);
+    const noImage = withImage('scenarios-pg', '@@drop@@').split('\n').filter((l) => !l.includes('@@drop@@')).join('\n');
+    assert.notEqual(noImage, CI);
+    for (const job of JOBS) assert.match(check(noImage, job).join('\n'), /job 'scenarios-pg': image '' is not exactly/, job);
   });
 });
