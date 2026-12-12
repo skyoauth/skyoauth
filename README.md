@@ -450,7 +450,13 @@ these variables after its start checks:
   certificate. P-521 and RSA above 4096 bits came with the move from the
   `ring` provider to `aws-lc-rs`
   ([plan](docs/proposals/aws-lc-rs-migration-plan.md), PR 1); TLS is
-  outside the signature algorithm policy.
+  outside the signature algorithm policy. The sink does not restrict the
+  kinds beyond what the provider loads, so the provider's ML-DSA-44, -65 and
+  -87 keys are also loaded and used for the client certificate's signature
+  when the sink's verifier supports them: that is an unadvertised
+  consequence of the provider, not a supported kind, with no fixture or test
+  here (the test session's follow-up if the project wants it pinned or
+  refused).
 - The endpoint's host is not an unspecified address: `0.0.0.0`, `[::]` and
   `[::ffff:0.0.0.0]` are refused. A DNS name, in the endpoint or the server
   name, is ASCII: a U-label (a name with non-ASCII characters) is refused;
@@ -481,12 +487,16 @@ these variables after its start checks:
   `write`, `drain`, `peer_silent`, `timeout`).
 - The sink's certificate must use a key the `aws-lc-rs` provider verifies
   (RSA, ECDSA on P-256, P-384 or P-521, Ed25519); a P-521 sink certificate
-  validates (the test fixtures hold no P-521 certificate yet).
+  validates (a test fixture holds one, and so does a P-521 client key).
 - The client offers the key exchange groups X25519MLKEM768 (the hybrid
   post-quantum group, preferred), X25519, P-256 and P-384, in that order,
   with key shares for X25519MLKEM768 and X25519, so a sink with X25519 but
-  without the hybrid group completes the handshake without a retry. TLS
-  1.2 uses the classical groups only.
+  without the hybrid group completes the handshake without a retry on a
+  fresh handshake. `rustls` remembers the group a server negotiated and
+  may offer only that share on a reconnect to the same name, so a
+  reconnect to another backend behind that name that supports neither the
+  remembered group may need a retry. TLS 1.2 uses the classical groups
+  only.
 - The configuration digest covers the endpoint, the effective server name
   and the SHA-256 of each CA and client certificate, not the file paths or
   the key: a rotated certificate changes it.

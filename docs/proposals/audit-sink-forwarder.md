@@ -476,8 +476,10 @@ server yet. Where it settles what the text above leaves open (each a
   the `ring` provider, before
   [the aws-lc-rs plan](aws-lc-rs-migration-plan.md)'s PR 1, RSA stopped at
   4096 bits and P-521 was refused for both; the widening is accepted (TLS
-  is outside the signature algorithm policy). The fixture set holds no
-  P-521 material yet.
+  is outside the signature algorithm policy). The fixture set holds P-521
+  material (a client key and a sink certificate), with tests. The
+  provider's loader also accepts ML-DSA-44, -65 and -87 keys; the sink does
+  not restrict beyond the provider, and that is not pinned by a test.
 - The digest's `endpoint` writes an IPv6 host in brackets
   (`[2001:db8::1]:6514`), and `server_name` writes an IP literal without
   them.
