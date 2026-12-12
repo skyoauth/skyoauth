@@ -201,8 +201,11 @@ pub(super) fn store(err: RegistryError) -> AdminHttpError {
 
 /// The transaction of a list of registry rows ([`bounded_read`]: its
 /// timeouts set first), once the caller holds an enabled `role` binding on
-/// `scope` in it: 401 for a credential that authenticates no one, 403 for a
-/// usable one without that binding, both before any row is read.
+/// `scope` in it: 401 for a peer whose credential's `trust_anchor_ref` is
+/// not one of its references (the anchored check,
+/// [`AdminPeer::check_anchor`], first, so a binding that would answer 200
+/// or 403 is never read) and for a credential that authenticates no one,
+/// 403 for a usable one without that binding, all before any row is read.
 pub(super) async fn read_as(
     state: &AdminState,
     peer: &AdminPeer,
@@ -210,6 +213,8 @@ pub(super) async fn read_as(
     role: AdminRole,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
     let mut transaction = bounded_read(state).await?;
+    // The anchor before the binding, which could answer 200 or 403.
+    peer.check_anchor(&mut transaction).await?;
     let request = OperatorRequest {
         public_identity: peer.public_identity(),
         scope,
@@ -257,6 +262,11 @@ fn failed(err: &OperationReadError) -> AdminHttpError {
     mapped
 }
 
+/// One operation, in one bounded read transaction ([`bounded_read`]): the
+/// anchored check ([`AdminPeer::check_anchor`], 401 on a mismatch) before
+/// the library's authorization and read ([`read_operation_in`]); the
+/// transaction ends before the record is built. [`list`] is the same for a
+/// page ([`list_operations_in`]).
 async fn read(
     state: &AdminState,
     peer: &AdminPeer,
@@ -264,6 +274,7 @@ async fn read(
     operation_id: &str,
 ) -> Result<Json<OperationBody>, AdminHttpError> {
     let mut transaction = bounded_read(state).await?;
+    peer.check_anchor(&mut transaction).await?;
     let fetched = read_operation_in(
         &mut transaction,
         peer.public_identity(),
@@ -286,6 +297,7 @@ async fn list(
     let query = list_query(query)?;
     let page = query.page();
     let mut transaction = bounded_read(state).await?;
+    peer.check_anchor(&mut transaction).await?;
     let fetched = list_operations_in(
         &mut transaction,
         peer.public_identity(),

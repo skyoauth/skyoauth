@@ -12,7 +12,12 @@
 //!   `/admin` path is the unit test
 //!   `the_plaintext_app_answers_404_for_every_admin_path`);
 //! - `AdminPeer` is built in `peer.rs` only, in exactly two places (the
-//!   acceptor's `from_peer_spki` and the `test-support` `with_admin_peer`);
+//!   acceptor's `from_peer_spki`, which takes the trust anchor references
+//!   the chain verified under, and the `test-support` fake acceptor's
+//!   `with_peer`, behind `with_admin_peer` and `with_admin_peer_anchored`);
+//!   its two private fields are the identity and the references, and the
+//!   unchecked peer of `with_admin_peer` (no anchored check) is compiled
+//!   only under `cfg(any(test, feature = "test-support"))`;
 //!   its one derive is `Clone`, its `impl`s are the three of `peer.rs` (no
 //!   `Default`, `From`, `FromStr` or `Deserialize`); `from_peer_spki` is
 //!   `pub(in crate::admin_http)` and carries the `expect(dead_code)` that a
@@ -25,8 +30,9 @@
 //! without features, as `ungated_writes_private.rs` does (and in its target
 //! directory, to build the workspace once): the build emits no diagnostic
 //! (so `from_peer_spki` has no caller outside tests), the public items of
-//! `admin_http` resolve, `admin_http::test_support` does not, and naming the
-//! private field (E0451), calling `from_peer_spki` (E0624) or asking for a
+//! `admin_http` resolve, `admin_http::test_support` and its two functions do
+//! not, and naming the
+//! private fields (E0451), calling `from_peer_spki` (E0624) or asking for a
 //! `Default`, a `From` or a `FromStr` (E0277) fails to compile.
 //!
 //! It needs no database, so it is not `#[ignore]`d (inferred), and runs
@@ -226,17 +232,24 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "the attributes of `AdminPeer`"
     );
     assert_eq!(
-        lines[definition + 1..definition + 3]
+        lines[definition + 1..definition + 4]
             .iter()
             .map(|line| line.trim())
             .collect::<Vec<_>>(),
-        ["public_identity: String,", "}"],
-        "one private field"
+        ["public_identity: String,", "anchors: Anchors,", "}"],
+        "two private fields: the identity and the trust anchor references"
     );
+    // The unchecked peer (no anchored check) exists only in a test build
+    // or under `test-support`: its variant, the check's arm that passes it,
+    // and the fake acceptor's `with_admin_peer`, inside the gated module.
+    let squeezed_code = squeezed(code);
+    assert_eq!(identifier_count(code, "Unchecked"), 3, "{code}");
+    assert!(squeezed_code.contains("#[cfg(any(test,feature=))]Unchecked,"));
+    assert!(squeezed_code.contains("#[cfg(any(test,feature=))]Anchors::Unchecked=>returnOk(()),"));
 
     // Exactly two values are built: `Self { .. }` in `from_peer_spki` and
-    // `AdminPeer { .. }` in `with_admin_peer`.
-    let squeezed_code = squeezed(code);
+    // `AdminPeer { .. }` in the fake acceptor's `with_peer`, which
+    // `with_admin_peer` and `with_admin_peer_anchored` call.
     assert_eq!(squeezed_code.matches("Self{").count(), 1);
     let builds: Vec<usize> = lines
         .iter()
@@ -254,6 +267,10 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         .expect("`test_support` is gated on the feature and hidden");
     let build_at = squeezed(&lines[..builds[0]].join("\n")).len();
     assert!(build_at > test_support, "the literal is in `test_support`");
+    assert!(
+        squeezed_code.rfind("Anchors::Unchecked").unwrap() > test_support,
+        "the third `Unchecked` is the fake acceptor's, in `test_support`"
+    );
     assert!(
         squeezed_code.contains(
             "#[cfg_attr(not(test),expect(dead_code,reason=))]\
@@ -470,14 +487,16 @@ fn a_dependent_crate_cannot_make_an_admin_peer() {
         &library,
         &probes,
         "admin_http_literal",
-        &format!("pub fn f() -> {peer} {{ {peer} {{ public_identity: String::new() }} }}\n"),
+        &format!(
+            "pub fn f() -> {peer} {{ {peer} {{ public_identity: String::new(), anchors: todo!() }} }}\n"
+        ),
         "E0451",
     );
     assert_refused(
         &library,
         &probes,
         "admin_http_acceptor",
-        &format!("pub fn f() {{ let _ = {peer}::from_peer_spki(&[]); }}\n"),
+        &format!("pub fn f() {{ let _ = {peer}::from_peer_spki(&[], Vec::new()); }}\n"),
         "E0624",
     );
     for (name, source) in [
@@ -511,6 +530,10 @@ fn a_dependent_crate_cannot_make_an_admin_peer() {
         (
             "admin_http_with_peer",
             "admin_http::test_support::with_admin_peer",
+        ),
+        (
+            "admin_http_with_anchored_peer",
+            "admin_http::test_support::with_admin_peer_anchored",
         ),
     ] {
         let output = compile_probe(

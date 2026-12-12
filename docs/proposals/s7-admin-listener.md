@@ -28,10 +28,12 @@ State of S6 (inferred from a search, unverified): no server TLS code on
 `main`. `ServerConfig` and `TlsAcceptor` appear only in the audit sink's
 test acceptor (`service/src/audit_sink/test_acceptor.rs`) and
 `service/tests/serve_audit_sink.rs`; `AdminPeer::from_peer_spki`
-(`service/src/admin_http/peer.rs`:55) has no caller outside tests and
-carries `expect(dead_code)`; `trust_anchor_ref` is format-checked and
+(`service/src/admin_http/peer.rs`) has no caller outside tests and
+carries `expect(dead_code)`; `trust_anchor_ref` was format-checked and
 compared nowhere ([runtime-role split](runtime-role-split.md),
-"Neighbouring note: S6 trust-anchor enforcement"). S6 folds into S7b
+"Neighbouring note: S6 trust-anchor enforcement"); since S7a-3's third
+part the HTTP edge compares it with the peer's references (item 7, done),
+and only the acceptor that supplies them is missing. S6 folds into S7b
 (**ruled (lead, 2026-12-12)**; the doc edits that needs: 2(g)7).
 
 ## 2. Scope of S7
@@ -219,6 +221,10 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   configuration names bundles, and the edge compares the stored string
   byte for byte with the configured names the chain verified under. If the
   lead reads that comparison as a resolution, it goes back to the lead.
+  The edge's side is done (S7a-3, third part): `AdminPeer` carries the
+  set of names (`from_peer_spki(spki_der, refs)`, the acceptor's
+  constructor, still uncalled); the bundles, their configuration and the
+  chain verification that yields the names are S7b's.
 - **Item 7, ruled (lead, 2026-12-12):** one anchored check per request at
   the HTTP edge: in `run_write`'s transaction before its
   `authenticate_operator`, in `read_as` and the operation reads'
@@ -231,7 +237,50 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   Invariant: `admin_credential.public_identity` is `UNIQUE`
   (`service/migrations/0005_operator.sql`:127) and `trust_anchor_ref` is
   immutable (the `admin_credential_immutable` trigger, :438-442), so one check per request binds the credential every
-  later statement of that request finds.
+  later statement of that request finds. **Done (S7a-3, third part):**
+  `AdminPeer::check_anchor` (`service/src/admin_http/peer.rs`) reads
+  `SELECT trust_anchor_ref FROM admin_credential WHERE public_identity =
+  $1` in the request's transaction and compares it byte for byte with the
+  peer's set (no case folding, trimming or prefix match; an empty set
+  refuses every credential); a mismatch is 401 `unauthenticated`, the
+  bytes of no peer; a missing row is refused the same way (review of PR
+  360: in `run_write`'s `READ COMMITTED` transaction a credential
+  committed between the check and `authenticate_operator` would otherwise
+  be authenticated with its anchor never compared), so a missing and a
+  mismatched credential answer alike, as an unknown one did before. It
+  runs in `run_write`'s transaction before its
+  `authenticate_operator`, in `read_as` before `authorize_operator`, in
+  the operation reads' transaction before `read_operation_in` and
+  `list_operations_in`, in `authenticate` (the keyset create's and the
+  approve's credential check) and at the entry of the approve's approval
+  reads (`read_approval`). `AdminPeer` has two private fields, the
+  identity and the set; the production constructor takes the set (a unit
+  test pins the signature). The tests' fake acceptor keeps
+  `with_admin_peer(request, id)`, whose peer is unchecked (an
+  `Anchors::Unchecked` variant compiled only under `cfg(any(test, feature
+  = "test-support"))`, so a build that ships cannot make one), and adds
+  `with_admin_peer_anchored(request, id, &[refs])`. Tests (unit tests of
+  `admin_http::write`, database): `a_mismatched_anchor_is_401_before_the_write`,
+  `a_mismatched_anchor_is_401_before_every_read` (the fifteen read routes,
+  401 where a binding answers 403 or 200) and
+  `a_mismatched_anchor_is_401_before_the_approval_and_the_upload` (the
+  keyset create, a refused upload included, the approve, a reject, a
+  cancel, and `authenticate` and `read_approval` each on their own),
+  each with mismatched sets (empty, one byte changed, a case change, a
+  prefix either way, several others), matching sets (alone or among
+  others) and the unchecked peer, nothing written on a refusal. The first
+  also covers an operator with two credentials under different anchors
+  (each credential is checked against its own anchor, not the operator's
+  others) and a malformed body from a mismatched peer (400). Added in the
+  review of PR 360: `the_anchored_check_refuses_a_missing_credential`
+  (`check_anchor` on its own, a missing row 401),
+  `a_credential_committed_after_the_check_is_not_authenticated` (a
+  credential under another anchor committed after the request's check
+  has run, while `ACCESS EXCLUSIVE` on `admin_identity` holds
+  `authenticate_operator`: 401, nothing written) and
+  `a_held_table_lock_bounds_the_anchored_check` (a checked peer under a
+  held lock on `admin_credential`: 503 `auth_unavailable` with
+  `Retry-After: 1` within the bound at every site).
 - **Item 6, ruled (lead, 2026-12-12):** no header, no `ConnectInfo`. A
   crate-private per-connection service holds the connection's `AdminPeer`
   and inserts a clone into each request's extensions before it calls the
@@ -319,7 +368,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    runtime-role-split.md`:1135-1138 (the lead's picks for the split);
    `docs/proposals/operator-cli-remote.md`:77-80, :106, :159, :205, :888 and
    its :270 ("TLS 1.3 and 1.2"); code comments `admin_http/mod.rs`:28 and
-   `peer.rs`:45. An `expect(dead_code)` on the listener while S7a-4 leaves
+   the docs of `AdminPeer::from_peer_spki` in `peer.rs` ("Not yet called:
+   the rustls acceptor is a later slice (S6)"). An `expect(dead_code)` on the listener while S7a-4 leaves
    it unused is accepted.
 
 ## 3. What must precede it: the TLS crate decision
@@ -526,8 +576,11 @@ section 2 and 4. Still open, each with a recommendation:
    `authenticate` (its own read transaction, committed before the handler
    goes on) and the `prepare_approval` split (the approve's reads in a
    second one, committed before the Stage A parse), so no admin route
-   reads outside a bounded transaction (2(c)). Next part: the anchored
-   check.
+   reads outside a bounded transaction (2(c)). Third part done: the
+   anchored check (2(e), item 7) at every entry of a request: `run_write`,
+   `read_as`, the operation reads, `authenticate` and the approval reads;
+   `AdminPeer` carries the peer's trust anchor references (item 12, the
+   edge's side). S7a-3 is complete.
 4. **S7a-4, the serve loop** (large: the direct `hyper` and `hyper-util`
    edges, the sealed trait, the per-connection peer service, `JoinSet`,
    caps, header timeout, lifetime, deadline and in-flight layers, drain,

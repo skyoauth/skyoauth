@@ -1,40 +1,91 @@
 //! The verified peer identity of an admin request (D5): a typed request
-//! extension that only the rustls acceptor sets, never a header.
+//! extension that only the rustls acceptor sets, never a header, and the
+//! anchored check of every admin request ([`AdminPeer::check_anchor`]).
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
+use sqlx::PgConnection;
 
 use super::AdminHttpError;
+use super::write::failed;
 use crate::identity::{IdentityError, canonical_public_identity};
+use crate::persistence::registry::RegistryError;
 
 /// The canonical public identity (`spki-sha256:<64 lowercase hex>`) of the
 /// client certificate's key that the in-process rustls acceptor verified
-/// (D5), carried as a request extension.
+/// (D5), and the trust anchor references the certificate's chain verified
+/// under, carried as a request extension.
 ///
 /// Nothing outside this crate can make one, and inside it only two
 /// constructors exist: the acceptor's, which computes the identity from the
 /// peer's DER `SubjectPublicKeyInfo` ([`canonical_public_identity`]), never
-/// from a client-supplied string, and is visible only within
-/// `crate::admin_http`, where the acceptor will live; and, under the
-/// `test-support` feature only, the `#[doc(hidden)]`
-/// `admin_http::test_support::with_admin_peer` of the integration tests'
-/// fake acceptor. The field is private, and there is no `Default`,
+/// from a client-supplied string, takes the names of the configured trust
+/// anchor references whose CA bundle the chain verified under, and is
+/// visible only within `crate::admin_http`, where the acceptor will live;
+/// and, under the `test-support` feature only, the `#[doc(hidden)]`
+/// `admin_http::test_support::with_admin_peer` (whose peer's anchor is not
+/// checked) and `with_admin_peer_anchored` of the integration tests' fake
+/// acceptor. The fields are private, and there is no `Default`,
 /// `Deserialize`, `From` or `FromStr`, so neither the router, a handler, a
 /// header nor a request body yields one.
 ///
 /// As an extractor it reads only the extension: a request without one is
 /// 401 `unauthenticated` ([`AdminHttpError::UNAUTHENTICATED`]), whatever its
 /// headers say (`X-Client-Cert`, `X-Forwarded-Client-Cert` and the like are
-/// never read). `Debug` leaves the identity out.
+/// never read). `Debug` leaves the identity and the references out.
 #[derive(Clone)]
 pub struct AdminPeer {
     public_identity: String,
+    anchors: Anchors,
 }
+
+/// The trust anchor references a peer's chain verified under, which
+/// [`AdminPeer::check_anchor`] compares with its credential's
+/// `trust_anchor_ref` (D5; the S7 note, items 7 and 12).
+#[derive(Clone)]
+enum Anchors {
+    /// The names of the configured trust anchor references (each names a CA
+    /// bundle in the listener's deployment configuration) whose bundle the
+    /// client certificate's chain verified under: the acceptor's. An empty
+    /// set holds no credential's reference, so it refuses every one.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "the rustls acceptor (a later slice) makes it through from_peer_spki"
+        )
+    )]
+    Verified(BTreeSet<String>),
+    /// No anchor check: the peer of the tests' fake acceptor
+    /// (`test_support::with_admin_peer`), whose requests answer as before
+    /// the check existed. Compiled only into a test build or under
+    /// `test-support`, so no build that ships can make or hold one.
+    #[cfg(any(test, feature = "test-support"))]
+    Unchecked,
+}
+
+/// The anchored check's one statement: the stored `trust_anchor_ref` of
+/// the credential with the peer's identity. `public_identity` is `UNIQUE`
+/// (`0005_operator.sql`), so at most one row; `trust_anchor_ref` is
+/// immutable (the `admin_credential_immutable` trigger), and a missing row
+/// is refused, so one check per request binds the credential every later
+/// statement of the request finds by the same identity, also in a `READ
+/// COMMITTED` write whose later statements see rows committed after this
+/// one. It reads every credential, a disabled or revoked
+/// one included: whether the credential is usable is
+/// [`authenticate_operator`](crate::persistence::registry::authenticate_operator)'s
+/// question, asked after this one.
+const CREDENTIAL_ANCHOR: &str =
+    "SELECT trust_anchor_ref FROM admin_credential WHERE public_identity = $1";
 
 impl AdminPeer {
     /// The peer identity of a verified client certificate's
-    /// `SubjectPublicKeyInfo` (DER): the acceptor's constructor.
+    /// `SubjectPublicKeyInfo` (DER), with `refs`, the names of the
+    /// configured trust anchor references whose CA bundle the certificate's
+    /// chain verified under: the acceptor's constructor. There is no
+    /// production constructor without them, so every peer that a build
+    /// that ships makes is checked ([`Self::check_anchor`]).
     ///
     /// Refuses, as [`canonical_public_identity`] does, every key but a valid
     /// Ed25519 or ECDSA P-256 key in its one accepted `SubjectPublicKeyInfo`
@@ -42,9 +93,9 @@ impl AdminPeer {
     /// validity"), so a key has one peer identity and a small-order key
     /// none.
     ///
-    /// Not yet called: the rustls acceptor is a later slice (S6). Before it
-    /// may call this, it must enforce the chain anchor's equality with the
-    /// credential's `trust_anchor_ref` (D5).
+    /// Not yet called: the rustls acceptor is a later slice (S6). It passes
+    /// the references of the bundles the chain verified under; the edge then
+    /// requires the credential's `trust_anchor_ref` to be one of them (D5).
     #[cfg_attr(
         not(test),
         expect(
@@ -52,9 +103,13 @@ impl AdminPeer {
             reason = "the rustls acceptor (a later slice) is its caller"
         )
     )]
-    pub(in crate::admin_http) fn from_peer_spki(spki_der: &[u8]) -> Result<Self, IdentityError> {
+    pub(in crate::admin_http) fn from_peer_spki(
+        spki_der: &[u8],
+        refs: impl IntoIterator<Item = String>,
+    ) -> Result<Self, IdentityError> {
         Ok(Self {
             public_identity: canonical_public_identity(spki_der)?,
+            anchors: Anchors::Verified(refs.into_iter().collect()),
         })
     }
 
@@ -63,10 +118,54 @@ impl AdminPeer {
     pub fn public_identity(&self) -> &str {
         &self.public_identity
     }
+
+    /// The anchored check of one admin request (D5; the S7 note, item 7),
+    /// in the request's transaction (`connection`), before the caller's
+    /// credential is authenticated or authorized: the stored
+    /// `trust_anchor_ref` of the credential with the peer's identity
+    /// ([`CREDENTIAL_ANCHOR`]) must be one of the peer's references,
+    /// compared byte for byte (no case folding, trimming or prefix match);
+    /// otherwise 401 `unauthenticated`, the bytes of no peer, so a binding
+    /// that would answer 200 or 403 is never reached. The registry stores
+    /// the reference as opaque text and never resolves it; only this edge
+    /// compares it with the listener's configured names.
+    ///
+    /// A peer with no credential row is refused too, the same 401 bytes as
+    /// a mismatched one and as a credential that authenticates no one (the
+    /// caller's own check, which would answer it so). It must be: a `READ
+    /// COMMITTED` write ([`run_write`](super::write::run_write)) takes a new
+    /// snapshot per statement, so a credential committed between this check
+    /// and the caller's `authenticate_operator` would otherwise be
+    /// authenticated without its anchor ever being compared. The fake
+    /// acceptor's unchecked peer (tests and `test-support` only) passes
+    /// without a statement. A store failure maps as [`RegistryError`]: a
+    /// wait past the transaction's bounds (`55P03`, `57014`, behind a table
+    /// lock: the statement takes no row lock) is 503 `auth_unavailable`
+    /// with `Retry-After: 1`. The caller rolls back on any `Err`.
+    pub(in crate::admin_http) async fn check_anchor(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), AdminHttpError> {
+        let refs = match &self.anchors {
+            Anchors::Verified(refs) => refs,
+            #[cfg(any(test, feature = "test-support"))]
+            Anchors::Unchecked => return Ok(()),
+        };
+        let stored: Option<String> = sqlx::query_scalar(CREDENTIAL_ANCHOR)
+            .bind(&self.public_identity)
+            .fetch_optional(connection)
+            .await
+            .map_err(|err| failed(&RegistryError::from(err)))?;
+        // A missing row is refused, not passed on (see above).
+        match stored {
+            Some(stored) if refs.contains(stored.as_str()) => Ok(()),
+            _ => Err(AdminHttpError::UNAUTHENTICATED),
+        }
+    }
 }
 
 impl fmt::Debug for AdminPeer {
-    /// Leaves out the identity.
+    /// Leaves out the identity and the references.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AdminPeer").finish_non_exhaustive()
     }
@@ -90,16 +189,40 @@ impl<S: Send + Sync> FromRequestParts<S> for AdminPeer {
 pub mod test_support {
     use axum::http::Request;
 
-    use super::AdminPeer;
+    use super::{AdminPeer, Anchors};
 
     /// `request` with the peer identity `public_identity` set as the
-    /// acceptor sets it: the only constructor of an [`AdminPeer`] besides
-    /// the acceptor's, for the tests' fake acceptor. The identity is taken
-    /// as given (the registry's test operators have plain strings as their
+    /// acceptor sets it, for the tests' fake acceptor, whose anchor is not
+    /// checked: every request answers as it did before the anchored check
+    /// (`AdminPeer::check_anchor`) existed. The identity is taken as given
+    /// (the registry's test operators have plain strings as their
     /// `public_identity`).
-    pub fn with_admin_peer<B>(mut request: Request<B>, public_identity: &str) -> Request<B> {
+    pub fn with_admin_peer<B>(request: Request<B>, public_identity: &str) -> Request<B> {
+        with_peer(request, public_identity, Anchors::Unchecked)
+    }
+
+    /// `request` with the peer identity `public_identity` whose chain
+    /// verified under the trust anchor references `refs`, as the acceptor
+    /// sets it: the anchored check runs, as for a peer of the acceptor's.
+    pub fn with_admin_peer_anchored<B>(
+        request: Request<B>,
+        public_identity: &str,
+        refs: &[&str],
+    ) -> Request<B> {
+        let refs = refs.iter().map(|name| (*name).to_owned()).collect();
+        with_peer(request, public_identity, Anchors::Verified(refs))
+    }
+
+    /// The fake acceptor's one constructor of an [`AdminPeer`] besides the
+    /// acceptor's.
+    fn with_peer<B>(
+        mut request: Request<B>,
+        public_identity: &str,
+        anchors: Anchors,
+    ) -> Request<B> {
         request.extensions_mut().insert(AdminPeer {
             public_identity: public_identity.to_owned(),
+            anchors,
         });
         request
     }
@@ -128,14 +251,14 @@ mod tests {
 
     #[test]
     fn the_acceptors_constructor_computes_the_identity() {
-        let peer = AdminPeer::from_peer_spki(&ED25519_SPKI).unwrap();
+        let peer = AdminPeer::from_peer_spki(&ED25519_SPKI, []).unwrap();
         assert_eq!(peer.public_identity(), ED25519_IDENTITY);
         assert!(matches!(
-            AdminPeer::from_peer_spki(&[]),
+            AdminPeer::from_peer_spki(&[], []),
             Err(IdentityError::Empty)
         ));
         assert!(matches!(
-            AdminPeer::from_peer_spki(ED25519_IDENTITY.as_bytes()),
+            AdminPeer::from_peer_spki(ED25519_IDENTITY.as_bytes(), []),
             Err(IdentityError::NotDer | IdentityError::NotSpki | IdentityError::Truncated)
         ));
         // The same key with NULL parameters: not the one Ed25519 form.
@@ -144,9 +267,34 @@ mod tests {
         ];
         null_parameters.extend_from_slice(&ED25519_SPKI[9..]);
         assert!(matches!(
-            AdminPeer::from_peer_spki(&null_parameters),
+            AdminPeer::from_peer_spki(&null_parameters, []),
             Err(IdentityError::UnsupportedKey)
         ));
+        assert_eq!(format!("{peer:?}"), "AdminPeer { .. }");
+    }
+
+    /// The acceptor's constructor takes the references the chain verified
+    /// under (a signature without them does not compile), and its peer is
+    /// always checked: an empty set is an empty checked set, never the
+    /// unchecked peer of the tests' fake acceptor.
+    #[test]
+    fn the_acceptors_constructor_requires_the_references() {
+        let constructor: fn(&[u8], Vec<String>) -> Result<AdminPeer, IdentityError> =
+            AdminPeer::from_peer_spki;
+        let refs = |peer: &AdminPeer| match &peer.anchors {
+            Anchors::Verified(refs) => Some(refs.iter().cloned().collect::<Vec<_>>()),
+            Anchors::Unchecked => None,
+        };
+        let peer = constructor(&ED25519_SPKI, Vec::new()).unwrap();
+        assert_eq!(refs(&peer), Some(Vec::new()));
+        let peer =
+            AdminPeer::from_peer_spki(&ED25519_SPKI, ["ca-b", "ca-a", "ca-b"].map(str::to_owned))
+                .unwrap();
+        assert_eq!(
+            refs(&peer),
+            Some(vec!["ca-a".to_owned(), "ca-b".to_owned()])
+        );
+        assert_eq!(peer.public_identity(), ED25519_IDENTITY);
         assert_eq!(format!("{peer:?}"), "AdminPeer { .. }");
     }
 
@@ -182,7 +330,7 @@ mod tests {
         let mut request = Request::new(());
         request
             .extensions_mut()
-            .insert(AdminPeer::from_peer_spki(&ED25519_SPKI).unwrap());
+            .insert(AdminPeer::from_peer_spki(&ED25519_SPKI, []).unwrap());
         let peer = extract(request).await.unwrap();
         assert_eq!(peer.public_identity(), ED25519_IDENTITY);
     }

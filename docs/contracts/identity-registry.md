@@ -325,7 +325,10 @@ T00.8–T00.17 and Gate M0):
   `trust_anchor_ref`, naming the configured trust anchor of the mTLS chain,
   has the `0005` format (1 to 2048 bytes, no space or control character;
   the one check of every enrollment; the lead, 2026-12-04: a trust anchor
-  reference is validated for format only, never resolved), and that `now`
+  reference is validated for format only, never resolved; only the admin
+  listener's edge compares the stored string, byte for byte, with the
+  names of the configured references the peer's chain verified under,
+  public-api API-157), and that `now`
   is in the audit event's years `0000` to `9999` (IR-056), before writing.
   Bootstrap is closed exactly when the `RecoveryState` row exists; no
   configuration, environment or restart is an input, so none can reopen
