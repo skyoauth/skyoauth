@@ -426,7 +426,8 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// of them, and no retry of the approve can succeed. So is a refusal of an
 /// approved write by the stored state that the approver cannot fix: a
 /// target that moved since the request, a unique value already taken, and
-/// a keyset version's overlap or the cap (the operator, keyset and trust
+/// a keyset version's overlap or the cap, and a trust source plan's keyset
+/// that is not the tenant's (the operator, keyset and trust
 /// source kinds; not the toggle's [`ApprovalError::StaleRevision`]).
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
     match err {
@@ -503,6 +504,17 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         | ApprovalError::Source(SourceWriteError::Registry(
             RegistryError::StaleRevision | RegistryError::AlreadyExists { .. },
         )) => code(ErrorCode::NotApprovable),
+        // A trust source plan's `jwks_keyset_id` that names no keyset of
+        // the tenant (`ForeignKey`): the create checked no foreign key at
+        // the request, and the approver can neither change the plan nor
+        // make another tenant's keyset the tenant's, so it can never apply
+        // (lead ruling, 2026-12-12). The egress refusals at the approve
+        // (`EgressNotAllowed`, `EgressEntryEnabled`) stay `conflict`: an
+        // instance-level entry change fixes them, as `tenant_disabled`.
+        ApprovalError::Source(SourceWriteError::Registry(RegistryError::Invariant {
+            kind: InvariantKind::ForeignKey,
+            ..
+        })) => code(ErrorCode::NotApprovable),
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
         | ApprovalError::Operator(AdminWriteError::Registry(err))
@@ -1102,7 +1114,15 @@ mod tests {
             ));
         }
         for (err, expected) in registry_rows() {
-            let expected = unfixable(&err, expected);
+            // A source plan's foreign key (a keyset that is not the
+            // tenant's) can never apply either; the keyset kind has none.
+            let expected = match &err {
+                RegistryError::Invariant {
+                    kind: InvariantKind::ForeignKey,
+                    ..
+                } => NOT_APPROVABLE,
+                _ => unfixable(&err, expected),
+            };
             rows.push((
                 ApprovalError::Source(SourceWriteError::Registry(err)),
                 expected,
@@ -1220,6 +1240,34 @@ mod tests {
         );
         assert_eq!(
             seen(from_keyset_write(&KeysetWriteError::TooManyEnabledVersions)),
+            CONFLICT
+        );
+        // A source plan's foreign key never applies: 409 `not_approvable` at
+        // the approve, `conflict` as a direct write. The egress refusals
+        // stay `conflict` at the approve, an instance-level entry change
+        // fixes them.
+        let foreign_key = || RegistryError::Invariant {
+            kind: InvariantKind::ForeignKey,
+            constraint: None,
+        };
+        assert_eq!(seen(from_approval(&source(foreign_key()))), NOT_APPROVABLE);
+        assert_eq!(
+            seen(from_source_write(
+                &SourceWriteError::Registry(foreign_key())
+            )),
+            CONFLICT
+        );
+        let entry_enabled = || RegistryError::Invariant {
+            kind: InvariantKind::EgressEntryEnabled,
+            constraint: None,
+        };
+        assert_eq!(seen(from_approval(&source(entry_enabled()))), CONFLICT);
+        assert_eq!(
+            seen(from_approval(&ApprovalError::Source(
+                SourceWriteError::EgressNotAllowed {
+                    member: "discovery_url"
+                }
+            ))),
             CONFLICT
         );
         assert_eq!(seen(from_approval(&ApprovalError::StaleRevision)), STALE);

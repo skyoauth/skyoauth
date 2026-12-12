@@ -1708,10 +1708,31 @@ async fn a_replayed_create_is_a_conflict_and_a_lost_pending_one_is_listed() {
     );
     assert_eq!(snapshot(&pool).await, before);
     // A pending create checks no foreign key: another tenant's keyset is
-    // pending, and 409 `conflict` at the approve.
+    // pending, and the approve is 409 `not_approvable` (the approver cannot
+    // fix a plan naming another tenant's keyset), the operation pending.
     let pending = post(&router, KEY_TRUST, SOURCES_A, &uploaded("keys", "ks_b")).await;
     let (operation, approve, _) =
         pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
+    let before = snapshot(&pool).await;
+    assert_error(
+        &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
+        StatusCode::CONFLICT,
+        "not_approvable",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    // The egress entry of a pending create's destination disabled since the
+    // request: an instance-level entry change fixes it, so the approve stays
+    // 409 `conflict`, the operation pending.
+    let pending = post(&router, KEY_TRUST, SOURCES_A, &oidc("egress")).await;
+    let (operation, approve, _) =
+        pending_operation(&pending, ("trust_source_create", "adm_trust", 0));
+    sqlx::query(
+        "UPDATE egress_allowlist_entry SET status = 'disabled', revision = revision + 1 \
+         WHERE id = 'egr_disc'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let before = snapshot(&pool).await;
     assert_error(
         &post(&router, KEY_SEC, &approve_uri(&operation), &approve).await,
