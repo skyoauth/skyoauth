@@ -19,8 +19,11 @@
 //! [`authorize_operator`]'s inputs, [`get_instance_security_policy`],
 //! [`lock_administrative_operation`] (in a transaction rolled back, as a
 //! read) and [`verify_audit_chain`] of the registry
-//! (`skyoauth_service::persistence::registry`). No endpoint exists: the
-//! service routes only `/healthz`, and nothing calls these functions yet.
+//! (`skyoauth_service::persistence::registry`). The scenarios of this file
+//! after the library tests drive the admin router in process
+//! (`skyoauth_service::admin_http::admin_router`, behind a fake acceptor's
+//! peer, no TLS: S7 serves it) and so the same writes over the wire; the
+//! library tests call these functions directly.
 //!
 //! The fixture is local ([`fixture`]): an instance bootstrapped through
 //! [`bootstrap_instance`] (its operator `adm_first`, instance
@@ -5184,7 +5187,11 @@ async fn sw_short_disable_of_raw_bounds(
 /// `1.7976931348623157e308`, `skew` `-1.7976931348623157e308`, compared as
 /// JSON numbers. The single `GET` of the row is 500 `server_error`, which
 /// writes nothing: its `proof_bounds` does not decode (the module docs,
-/// "The short disable"; the tasks' S4 write router note (k)).
+/// "The short disable"; the tasks' S4 write router note (k)). That `GET`
+/// answer is the documented current behaviour, to change with the reads fix
+/// (the single and list `GET` of such a row answering 200): when that
+/// lands, this assertion flips by a deliberate edit of this test, not by
+/// surprise.
 #[tokio::test]
 async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_answers_them_clamped()
  {
@@ -5212,7 +5219,9 @@ async fn a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_a
 /// bounds cannot be rendered (`rendered_bounds` is `None`,
 /// `DisabledSource::proof_bounds_rendered` false), and the disable stands.
 /// The single `GET` of the row is 500 `server_error`, which writes nothing
-/// (the module docs, "The short disable").
+/// (the module docs, "The short disable"): the documented current
+/// behaviour, to change with the reads fix (200 with `proof_bounds` per its
+/// scan and `null` rules), when this assertion flips by a deliberate edit.
 #[tokio::test]
 async fn a48_pos_a_short_disable_of_stored_bounds_too_deep_to_render_applies_and_answers_null() {
     sw_short_disable_of_raw_bounds(
