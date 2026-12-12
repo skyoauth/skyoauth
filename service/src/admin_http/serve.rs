@@ -1516,6 +1516,12 @@ pub(in crate::admin_http) mod stub {
         /// A connection to `addr` that has sent nothing.
         pub(in crate::admin_http) async fn open(addr: SocketAddr) -> Self {
             let stream = TcpStream::connect(addr).await.unwrap();
+            Self::over(stream)
+        }
+
+        /// A client over `stream`, a connection of the caller's (to a
+        /// test's own peer, say).
+        pub(in crate::admin_http) fn over(stream: TcpStream) -> Self {
             stream.set_nodelay(true).unwrap();
             Self {
                 stream,
@@ -1593,17 +1599,28 @@ pub(in crate::admin_http) mod stub {
             }
         }
 
+        /// Cancel-safe: the buffer is consumed only by [`Self::take_answer`],
+        /// once a whole answer is in it, so a read dropped at its `await`
+        /// (a caller's timeout) leaves every byte read so far for the next.
         async fn read_answer(&mut self) -> Option<Answer> {
-            let end = loop {
-                if let Some(at) = self.buffered.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break at;
+            loop {
+                if let Some(answer) = self.take_answer() {
+                    return Some(answer);
                 }
                 if !self.fill().await {
+                    let head = self.buffered.windows(4).any(|w| w == b"\r\n\r\n");
+                    assert!(!head, "the connection closed inside a body");
                     return None;
                 }
-            };
+            }
+        }
+
+        /// The first answer of the buffer, head and body (its
+        /// `Content-Length`, none meaning empty) taken together, if the
+        /// buffer holds all of it; else nothing is taken.
+        fn take_answer(&mut self) -> Option<Answer> {
+            let end = self.buffered.windows(4).position(|w| w == b"\r\n\r\n")?;
             let head = String::from_utf8(self.buffered[..end].to_vec()).unwrap();
-            self.buffered.drain(..end + 4);
             let mut lines = head.split("\r\n");
             let status = lines.next().unwrap()[9..12].parse().unwrap();
             let fields: Vec<(String, String)> = lines
@@ -1616,10 +1633,12 @@ pub(in crate::admin_http) mod stub {
                 .iter()
                 .find(|(name, _)| name == "content-length")
                 .map_or(0, |(_, value)| value.parse().unwrap());
-            while self.buffered.len() < length {
-                assert!(self.fill().await, "the connection closed inside a body");
+            let start = end + 4;
+            if self.buffered.len() < start + length {
+                return None;
             }
-            let body = String::from_utf8(self.buffered.drain(..length).collect()).unwrap();
+            let body = String::from_utf8(self.buffered[start..start + length].to_vec()).unwrap();
+            self.buffered.drain(..start + length);
             Some(Answer {
                 status,
                 fields,
@@ -3574,6 +3593,48 @@ mod tests {
             "its handler was never called"
         );
         served.shutdown().await.unwrap();
+    }
+
+    /// The test client's reader is cancel-safe, as the tests that read
+    /// under a timeout need: an answer split at any point (inside the
+    /// head, at the head's end, inside the body), whose read is cancelled
+    /// while only its first part is in, is read whole by the next call,
+    /// and the answer after it too, from a peer of the test's own.
+    #[tokio::test]
+    async fn the_clients_read_survives_a_cancel_inside_an_answer() {
+        use tokio::io::AsyncWriteExt;
+        let first: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 27\r\n\
+                             Connection: close\r\n\r\n{\"error\":\"invalid_request\"}";
+        let head_end = first.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        for (case, split) in [
+            ("inside the head", 20),
+            ("at the head's end", head_end),
+            ("inside the body", head_end + 10),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = Client::over(TcpStream::connect(addr).await.unwrap());
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(&first[..split]).await.unwrap();
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(100), client.try_answer()).await;
+            assert!(cancelled.is_err(), "{case}: no answer from a part");
+            peer.write_all(&first[split..]).await.unwrap();
+            peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            drop(peer);
+            let answer = client.try_answer().await.expect(case);
+            assert_eq!(answer.status, 400, "{case}");
+            assert_eq!(answer.field("connection"), Some("close"), "{case}");
+            assert_eq!(answer.body, "{\"error\":\"invalid_request\"}", "{case}");
+            let next = client.try_answer().await.expect(case);
+            assert_eq!((next.status, next.body.as_str()), (204, ""), "{case}");
+            assert!(
+                client.try_answer().await.is_none(),
+                "{case}: then the close"
+            );
+        }
     }
 
     /// `serve` serves the admin router of its state: an unknown path is the
