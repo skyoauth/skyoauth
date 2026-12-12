@@ -574,9 +574,22 @@ point cases of `jwk/point.rs`).
   PR, and the pair's fixtures are verify-only; ML-DSA API movement between
   versions (pin exactly); the seed form of a P-384 key; FIPS
   expectations (D7); the policy interplay (section 6).
-- **Rollback:** revert before any instance enrolls a hybrid key; after
-  that, a revert strands enrolled keys, so the rollback is a forward fix
-  (inferred; the recovery note's section 8 now says it).
+- **Rollback:** a binary-only rollback (the previous binary on the same
+  database) is possible only until the release's forward migration (the
+  `recovery_state.recovery_key_algorithm` column, the recovery note's
+  section 5) is applied, **not** until the first hybrid key is enrolled.
+  Once a tagged installation has applied it, the previous binary's
+  start check refuses the database even while its recovery key is still
+  Ed25519: `check_schema` reports an applied migration the binary does
+  not embed as `SchemaProblem::Unknown`
+  (`service/src/persistence/start_checks.rs`:141-189, :174), and the
+  server does not start. From that point the rollback is a restore of
+  the database from a backup taken before the migration, with the
+  previous binary (the old-backup residual of TM-15 then applies), or a
+  forward fix. Once a hybrid key is enrolled, a restore from such a
+  backup also brings back the retired Ed25519 key, so a forward fix is
+  the rollback (inferred; the recovery note's section 8 says the same).
+  Before the migration is applied, reverting the code is enough.
 - **Reviews:** the lead, the owner's check, the user (ADR-013 item 7,
   ruling-level format changes), the test session (fixtures, A32, A64).
   May be split into a library PR and a CLI PR (pick).

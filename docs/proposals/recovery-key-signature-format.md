@@ -610,10 +610,20 @@ Adapted to the pair:
    (T13.5; decision 4).
 5. **Until it commits** the enrolled Ed25519 key is trusted, so the move
    must happen before Ed25519 forgery is practical (TM-15).
-6. **Rollback:** before any instance enrolls a pair, a revert of the
-   code is enough; after that, a binary without the pair's code cannot
-   verify the enrolled key, so the rollback is a forward fix (the
-   migration plan, PR 3, inferred there).
+6. **Rollback** (revised 2026-12-12): a binary-only rollback, the
+   previous binary on the same database, ends when the release's forward
+   migration (section 5) is applied, not when the first pair is
+   enrolled. The previous binary's start check refuses a database with a
+   migration it does not embed (`check_schema`,
+   `service/src/persistence/start_checks.rs`:141-189, an applied version
+   unknown to the binary at :174), even while the stored key is still
+   Ed25519. After that point the rollback is a restore of the database
+   from a backup taken before the migration, with the previous binary
+   (TM-15's old-backup residual applies), or a forward fix; once a pair
+   is enrolled, a binary without the pair's code cannot verify it, and a
+   restore from such a backup brings back the retired Ed25519 key, so
+   the rollback is a forward fix (the migration plan, PR 3; inferred).
+   Before the migration is applied, reverting the code is enough.
 7. **When the Ed25519 verify-only path ends** is open (decision 10).
    The release keeps it for upgrades from a tagged alpha: the
    restoration that moves that key is signed by it.
