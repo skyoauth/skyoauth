@@ -89,9 +89,18 @@ pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// view is not read: a view is a relation, and PostgreSQL takes a relation
 /// lock on it before evaluating either `set_config`, which could wait,
 /// with both session timeouts 0, behind a conflicting catalog lock and
-/// before any timeout is in force. The function reads the session's
-/// settings and locks no relation, so this first statement waits on
-/// nothing. The statement requires `ms` (both settings' unit
+/// before any timeout is in force. The function is not a relation, so
+/// this statement takes no relation lock of the view. It is not
+/// lock-free, though: for a non-superuser the function checks the
+/// visibility of restricted settings, which can take an `AccessShareLock`
+/// on `pg_auth_members` when the role-membership cache is cold, so
+/// conflicting catalog maintenance there (`VACUUM FULL`, `REINDEX` or
+/// `LOCK TABLE` on a system catalog: operator-induced) can still hold this
+/// first statement of a non-superuser connection, before either timeout
+/// applies, when both session timeouts are 0. That wait is outside the
+/// write timeouts and is bounded by the pool's acquire and connect timeouts
+/// and, once served, the request deadline (the S7 note, 2(c)). The
+/// statement requires `ms` (both settings' unit
 /// on every supported PostgreSQL, 15 and later) rather than parse
 /// `current_setting`, which prints a value in the largest unit that
 /// divides it (`1min`). Should the unit ever differ, the statement returns
@@ -2459,10 +2468,13 @@ mod tests {
             db.drop().await;
         }
 
-        /// The setup statement reads no relation: another session holding
-        /// `ACCESS EXCLUSIVE` on the `pg_settings` view (which the statement
-        /// would queue behind, before any timeout is in force, if it read
-        /// the view) does not delay it, so the write finishes at once.
+        /// The setup statement does not read the `pg_settings` view:
+        /// another session holding `ACCESS EXCLUSIVE` on the view (which the
+        /// statement would queue behind, before any timeout is in force, if
+        /// it read the view) does not delay it, so the write finishes at
+        /// once. This pins the view lock only: for a non-superuser the
+        /// function's own visibility check can still take a catalog lock on
+        /// `pg_auth_members` (see [`SET_TIMEOUTS`]).
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn the_setup_statement_takes_no_relation_lock() {

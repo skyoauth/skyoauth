@@ -125,6 +125,21 @@ bound maps through `from_registry` to 503 `auth_unavailable`,
 (`admin_http/error.rs`:559-568) and its unit test checks `57014`
 (:866-872).
 
+**Accepted residual: the setup statement's own wait** (**ruled (lead,
+2026-12-12)**, from vicaya's review of the S7a-2 PR). The minimum
+statement reads `pg_show_all_settings()` and so takes no relation lock of
+the `pg_settings` view (a test pins that), but for a non-superuser the
+function's visibility check of restricted settings can take an
+`AccessShareLock` on `pg_auth_members` when the role-membership cache is
+cold. Catalog maintenance holding a conflicting lock there (`VACUUM FULL`,
+`REINDEX`, `LOCK TABLE` on a system catalog) is operator-induced and can
+hold that first statement before either timeout applies when both session
+timeouts are 0. It is outside the write timeouts and is accepted: the
+pool's acquire and connect timeouts and the request deadline D bound it
+for a served request. Reading only the two settings with `current_setting`
+would avoid the lookup but needs time-unit parsing; the fail-closed `ms`
+check is kept.
+
 **(d) `admin_router()` extended with `.layer()` only** (**ruled**: tasks
 §13 "S7 router hardening"; `finish`, mod.rs:1211). **Proposed** layers:
 the request deadline (2) and the in-flight cap (11); no route added;
