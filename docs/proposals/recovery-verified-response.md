@@ -455,7 +455,8 @@ alpha moves the recovery key to a hybrid ML-DSA-87 + ECDSA P-384 pair
 workstation (accepted, the owner, 2026-12-12); verification stays inside
 `restore_operator` as ruled here. An existing alpha deployment moves its
 key by an operator restoration, not by an in-place rotation (the owner,
-2026-12-12). The recovery key stays exempt from the signature algorithm
+2026-12-12), guaranteed for upgrades between tagged releases (a forward
+migration) and not for an untagged alpha database, which is recreated. The recovery key stays exempt from the signature algorithm
 policy. The format, the tests and the migration are in
 [the recovery-key signature format note](recovery-key-signature-format.md);
 this proposal's text is not otherwise changed.

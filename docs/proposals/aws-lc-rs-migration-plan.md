@@ -561,8 +561,13 @@ point cases of `jwk/point.rs`).
 - **Tests:** known answers for ML-DSA-87 (FIPS 204 vectors, which ones
   to verify) and ECDSA P-384; a hybrid with either half flipped, cut,
   swapped or zeroed refused as one `BadSignature`; wrong lengths; points
-  off the curve; the migration journey from an Ed25519 key; A32 and A64
-  (the test session's).
+  off the curve; the migration journey from an Ed25519 key (an operator
+  restoration on a database upgraded from a tagged release by a forward
+  migration: the owner, 2026-12-12, relayed by the lead, and the owner's
+  standing rule that upgrades are supported only across tagged public
+  releases; an untagged alpha database is recreated, with no guarantee;
+  the recovery note's sections 5 and 8); A32 and A64 (the test
+  session's).
 - **Risks:** randomized ML-DSA and ECDSA signing (3(a), 3(b)), accepted
   (the owner, 2026-12-12, relayed by the lead): the operator's "no random
   source" property gains its exception for the recovery signer in this
@@ -571,7 +576,7 @@ point cases of `jwk/point.rs`).
   expectations (D7); the policy interplay (section 6).
 - **Rollback:** revert before any instance enrolls a hybrid key; after
   that, a revert strands enrolled keys, so the rollback is a forward fix
-  (inferred; the recovery note's migration section must say how).
+  (inferred; the recovery note's section 8 now says it).
 - **Reviews:** the lead, the owner's check, the user (ADR-013 item 7,
   ruling-level format changes), the test session (fixtures, A32, A64).
   May be split into a library PR and a CLI PR (pick).

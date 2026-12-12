@@ -41,7 +41,13 @@ build; this note re-checked none of them.
     4): an existing alpha deployment moves its recovery key by an
     operator restoration, the break-glass transaction, which revokes the
     operator credentials and enrolls a replacement `security_admin`
-    (T13.5), not by an in-place rotation.
+    (T13.5), not by an in-place rotation. Under the owner's standing
+    rule (upgrades only across tagged public releases; pre-beta
+    migrations may be amended in place), the guarantee that the enrolled
+    key and operator state survive holds for upgrades between tagged
+    releases, which always use a forward migration; an untagged alpha
+    database may be amended in place and is recreated, with no guarantee
+    (sections 5 and 8).
   - **The recovery key stays exempt** from the signature algorithm
     policy before and after the move (already decided on 2026-12-12,
     crypto agility question 4; decision 3; unchanged).
@@ -364,16 +370,25 @@ every figure from section 2):
 
 - **`recovery_state`** gains `recovery_key_algorithm text COLLATE "C"
   NOT NULL` with a canonical-text `CHECK` (pick, the shape slice 1b gave
-  `key_algorithm`, `0005`:138-140), amended in place pre-beta
-  (`service/migrations/README.md`:30-37; slice 1b's amendment, :452-460,
-  :985-1000), and its epoch trigger (`0005`:221-241) extended: the
-  algorithm changes only with the key, so only with an epoch advance.
-  Alternative (not picked): a one-byte algorithm tag in front of
-  `recovery_public_key`; no column, but the key bytes stop being the key.
-  If the first alpha is tagged before the move, the in-place amendment
-  is no longer open under the README's rule ("Until the first tagged
-  release"), and the column comes by a forward migration with `DEFAULT
-  'ed25519'` (inferred; a question below).
+  `key_algorithm`, `0005`:138-140), and its epoch trigger
+  (`0005`:221-241) extended: the algorithm changes only with the key, so
+  only with an epoch advance. Alternative (not picked): a one-byte
+  algorithm tag in front of `recovery_public_key`; no column, but the key
+  bytes stop being the key. **How the column arrives** (revised
+  2026-12-12, the owner's standing rule, relayed by the lead: upgrades
+  are supported only across tagged public releases; pre-beta migrations
+  may be amended in place; `service/migrations/README.md`:14-37):
+  - **Across tagged releases:** an upgrade from a tagged release always
+    uses a **forward migration**, here a new file adding the column with
+    `DEFAULT 'ed25519'`, never an in-place amendment of `0005`, so the
+    SQLx checksum of every migration a tagged database applied stays
+    stable. Only this path carries the restoration guarantee of section 8
+    (the enrolled key and the operator state survive the upgrade).
+  - **Untagged (pre-release) databases:** while no tagged release
+    contains it, `0005` may be amended in place (as slice 1b did,
+    README :452-460, :985-1000), and a database created from its earlier
+    text is recreated, not migrated: no guarantee that its enrolled key
+    or operator state survive.
 - **The `key_algorithm` `CHECK`s are not touched.**
   `admin_credential_key_algorithm_check` (`0005`:138-140),
   `resource_server_checker_key_algorithm_check` (`0003`:157-159) and
@@ -529,7 +544,9 @@ presented alone; a wrong length for each algorithm; a P-384 half that is
 compressed, off the curve, with a coordinate at or above the prime, or
 the `00` point, refused at enrollment; a `recovery_public_key` that does
 not match the seed file refused by the workstation; a v1 row refused
-after the move; the migration journey (section 8: an Ed25519 key signs a
+after the move; the migration journey from a tagged alpha's database,
+brought forward by the forward migration of section 5 (section 8: an
+Ed25519 key signs a
 v2 operator restoration challenge that enrolls a pair, the operator
 credentials are revoked and a replacement `security_admin` enrolled;
 the next challenge needs the pair); weak Ed25519 keys still refused at
@@ -554,13 +571,27 @@ transaction makes (the per-use rotation T13.5 already requires; the lead
 proposal accepted with the 2026-12-11 release-gate ruling), inside that
 restoration, and by no transaction that rotates the key alone. "The
 first release" is the first
-release that is not an alpha (the owner, 2026-12-12). Adapted to the
-pair:
+release that is not an alpha (the owner, 2026-12-12).
+
+**Which deployments it covers** (revised 2026-12-12, the owner's
+standing rule, relayed by the lead: upgrades only across tagged public
+releases; pre-beta migrations may be amended in place): the restoration
+guarantee, that the enrolled Ed25519 key and the operator state survive
+the upgrade so the restoration can be signed and applied, holds only for
+an upgrade from a **tagged** release. Such an upgrade always runs a
+forward migration (section 5), never an in-place amendment, so the SQLx
+checksums stay stable. An **untagged** alpha database may have had its
+migrations amended in place; it is recreated, and the new instance
+bootstraps with a pair (step 3): no guarantee, nothing to restore from.
+
+Adapted to the pair:
 
 1. **Alpha instances** bootstrap and rotate Ed25519 keys as today
    (Ed25519 stays acceptable for the alpha, accepted by the owner).
 2. **The release binary** issues v2 challenges only (section 4). On an
-   instance whose stored key is Ed25519, the move is the next operator
+   instance upgraded from a tagged release whose stored key is Ed25519
+   (the forward migration of section 5 has set its
+   `recovery_key_algorithm` to `ed25519`), the move is the next operator
    restoration: its challenge has `recovery_key_algorithm` `ed25519`,
    `recovery_public_key` the enrolled Ed25519 key,
    `new_recovery_key_algorithm` `mldsa87+p384` and
@@ -571,8 +602,9 @@ pair:
    operator credential, enrolls the replacement `security_admin`,
    enrolls the pair and retires the Ed25519 key (OQ-TM-8). Every later
    challenge is signed by the pair.
-3. **A fresh release instance** enrolls a pair at bootstrap; it never
-   holds an Ed25519 recovery key (pick).
+3. **A fresh release instance**, a recreated untagged alpha database
+   included, enrolls a pair at bootstrap; it never holds an Ed25519
+   recovery key (pick).
 4. **Cost** (decided, the owner, 2026-12-12): the move revokes every
    operator credential and enrolls a replacement `security_admin`
    (T13.5; decision 4).
@@ -583,9 +615,8 @@ pair:
    verify the enrolled key, so the rollback is a forward fix (the
    migration plan, PR 3, inferred there).
 7. **When the Ed25519 verify-only path ends** is open (decision 10).
-   That the release keeps it at all follows from the restoration-based
-   move: the restoration that moves an alpha key is signed by that
-   Ed25519 key (inferred).
+   The release keeps it for upgrades from a tagged alpha: the
+   restoration that moves that key is signed by it.
 
 ## Randomized signing (decided 2026-12-12)
 
@@ -655,6 +686,11 @@ widens or changes a user ruling or the trust surface):
    recovery key by an operator restoration, the break-glass transaction,
    which revokes every operator credential and enrolls a replacement
    `security_admin` (T13.5), not by an in-place rotation (section 8).
+   The guarantee that the enrolled key and operator state survive to be
+   restored holds for upgrades between tagged releases, which always use
+   a forward migration; an untagged alpha database may be amended in
+   place and is recreated, with no guarantee (the owner's standing rule;
+   sections 5 and 8).
    This supersedes the option this item weighed before, a rotation-only
    signed transaction that would have avoided the revocation (a scope
    change: design §7.2 permits only restoration and the provider switch
@@ -679,14 +715,14 @@ For the lead:
    2026-11-24 rulings, so the lead's choice went for confirmation
    (inferred, "Who decided what"). **Confirmed** (the owner, 2026-12-12,
    relayed by the lead): the v2 signed-message format of section 4.
-9. `recovery_state.recovery_key_algorithm` as a column with a `CHECK`,
-   and whether the first alpha is a tagged release under
-   `service/migrations/README.md`'s rule (if so, the column is a forward
-   migration with `DEFAULT 'ed25519'`).
-10. Whether the release still accepts an Ed25519 *current* key for
-    verification only (needed by the restoration that moves an alpha
-    instance, section 8; inferred from decision 4) while enrolling only
-    the pair, and when that verify-only support ends.
+9. `recovery_state.recovery_key_algorithm` as a column with a `CHECK`.
+   How it arrives follows the owner's standing rule (section 5): a
+   forward migration with `DEFAULT 'ed25519'` once a tagged release
+   precedes the move, an in-place amendment of `0005` only for untagged
+   databases.
+10. When the release's verification-only support for an Ed25519
+    *current* key ends. The release keeps it, enrolling only the pair,
+    for the restoration that moves a tagged alpha's key (section 8).
 11. The seed file (section 5a): one seed per component in one
     `mldsa87+p384:<hex>:<hex>` line with a larger cap (recommended), or
     one master seed and a labelled KDF.
@@ -762,7 +798,8 @@ proposed any more.
   ([Randomized signing](#randomized-signing-decided-2026-12-12)).
 - **The v2 format, "the first release" and the alpha migration**:
   decided (the owner, 2026-12-12): v2 confirmed (decision 8), the first
-  non-alpha release (decision 5), restoration-based (decision 4).
+  non-alpha release (decision 5), restoration-based for upgrades between
+  tagged releases (decision 4).
 - **Crypto agility question 1**, promoting slice 4 (`blocked`) to
   release scope: decided (the owner, 2026-12-12, all default
   recommendations): promoted; the vocabulary and the `0002` `CHECK` carry

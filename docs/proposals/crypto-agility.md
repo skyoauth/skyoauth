@@ -57,8 +57,11 @@ fixes; **(inferred)** a reading of the sources that no text states;
   accepted randomized signing for the recovery pair's signer, confirmed
   its v2 signed-message format, read "the first release" of T13.11 as
   the first release that is not an alpha, and made the alpha move
-  restoration-based
-  ([format note](recovery-key-signature-format.md), "Who decided what").
+  restoration-based, a guarantee that holds for upgrades between tagged
+  releases (always by a forward migration) and not for an untagged
+  alpha database, which may be amended in place and is recreated (the
+  owner's standing rule; [format note](recovery-key-signature-format.md),
+  "Who decided what" and section 8).
   This spike's other text is unchanged but where it said these
   questions were open.
 - **Earlier rulings it keeps:** the canonical public identity accepts
@@ -182,7 +185,7 @@ operators' writes needs code today.
 
 | Option | How | Migration after the first release | Against |
 | --- | --- | --- | --- |
-| **E1** (pick) | `blocked` becomes a fourth state of `SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored like the others; moving into it is a narrowing (no acknowledgement), out of it a widening (W1) | none, if the `0002` `CHECK` admits `blocked` before the first release (amended in place, pre-beta) | the enforcement parts wait for S6 and T11.7; until they land, `blocked` acts as `refused` and the start says so |
+| **E1** (pick) | `blocked` becomes a fourth state of `SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored like the others; moving into it is a narrowing (no acknowledgement), out of it a widening (W1) | none, if the `0002` `CHECK` admits `blocked` before the first release (amended in place, pre-beta; done) | the enforcement parts wait for S6 and T11.7. Proposed (pick), once slice 4's enforcement lands: where a part of it (the S6 or T11.7 part) is still missing, `blocked` acts as `refused` there and the start says so. Not today's behaviour: see below |
 | E2 | a separate variable, `SKYOAUTH_SIGNATURE_ALGORITHMS_FLOOR`, read by the process only, never mirrored; each process enforces the stricter of the row and its floor | none, ever (no column) | departs from L3 (the row, not the process's variable); replicas differ until each restarts; no event records it (the closed action list) unless one is added |
 | E3 | a narrowing-only online write (W3's floor without the online widening) | the endpoint and a contract change | reverses U3 for the online half; needs S6 |
 
@@ -193,6 +196,17 @@ migration. Promoting slice 4 from deferred to release scope reverses its
 deferral under U2: **the user decides**. **Decided** (the owner,
 2026-12-12, relayed by the lead; question 1): promoted to release scope;
 the vocabulary step is done, the enforcement pending.
+
+**What the code does today** (`main` at `125eafd`;
+`service/src/algorithm_policy.rs`, `RESERVED_STATE`, :158-166): the
+`0002` `CHECK` admits `blocked`, but no text the service parses accepts
+it. `SKYOAUTH_SIGNATURE_ALGORITHMS` naming `blocked` refuses the start
+as an unknown state; a stored row holding `blocked` reads as no policy,
+so the start refuses too (fail closed). It is a reserved value: an
+operator who sets it learns at once what a restart will do, a refused
+start, and nothing runs with a half-enforced state. "`blocked` acts as
+`refused`" is E1's proposal for after its enforcement lands, not
+today's behaviour.
 
 ## 3. Adding a new algorithm
 

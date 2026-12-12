@@ -954,8 +954,14 @@ holder.
   deployment moves its recovery key by an operator restoration, the
   break-glass transaction, which revokes every operator credential and
   enrolls a replacement `security_admin` (T13.5), not by an in-place
-  rotation. "The first release" is the first release that is not an
-  alpha (the owner, 2026-12-12, relayed by the lead). The
+  rotation. That the enrolled key and operator state survive to be
+  restored holds for upgrades between tagged releases, which always use
+  a forward migration (never an in-place amendment, so the migration
+  checksums stay stable); an untagged alpha database may be amended in
+  place and is recreated, with no guarantee (the owner's standing rule:
+  upgrades only across tagged public releases, pre-beta migrations may
+  be amended in place). "The first release" is the first release that
+  is not an alpha (the owner, 2026-12-12, relayed by the lead). The
   enrolled key is trusted until that transaction commits, so the move must
   happen before Ed25519 forgery is practical. The versioned (v2) format
   is confirmed (the owner, 2026-12-12, relayed by the lead); the pair's
@@ -975,7 +981,7 @@ scheme and provider for the T13.11 release gate are decided (above), and
 so are, on 2026-12-12 (the owner, relayed by the lead), randomized
 signing (accepted), the v2 signed-message format (confirmed), "the first
 release" (the first non-alpha release) and the restoration-based alpha
-migration. Open: the pair's encoding (the format note).
+migration (guaranteed across tagged releases only). Open: the pair's encoding (the format note).
 
 ### TM-16 — Runtime and database compromise
 

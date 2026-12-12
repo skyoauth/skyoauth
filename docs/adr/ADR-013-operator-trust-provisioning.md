@@ -91,7 +91,9 @@ tenant preparation and instance approval (design §4.2).
    release that is not an alpha; the pair's v2 signed-message format is
    confirmed; the workstation signs the pair with randomized signing
    from the OS random source; an existing alpha deployment moves its key
-   by an operator restoration, not by an in-place rotation. The pair's
+   by an operator restoration, not by an in-place rotation, guaranteed
+   for upgrades between tagged releases (a forward migration) and not for
+   an untagged alpha database, which is recreated. The pair's
    encoding is open: docs/proposals/recovery-key-signature-format.md.
 8. **Break-glass recovery.** The restricted local service emits a
    short-lived, single-use challenge with the instance identity, the

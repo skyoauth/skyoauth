@@ -407,7 +407,12 @@ state, so a configuration naming it refuses the start (section 3). Where
 [crypto-agility](crypto-agility.md) O2), vocabulary done, enforcement
 pending. The `0002` `CHECK` now admits `blocked`, and until its
 enforcement lands the service still parses it as an unknown state, as
-above (section 7).
+above (section 7). What that does today: the variable naming `blocked`
+refuses the start, and a stored row holding it reads as no policy, so
+the start refuses too (section 3, "Fail closed on a bad value"). It is a
+reserved value, so an operator knows what a restart will do; "`blocked`
+acts as `refused`" is the crypto-agility spike's E1 proposal for after
+the enforcement lands, not today's behaviour.
 
 Defaults (the user, 2026-12-04, U1): every key `allowed`, `p256` and
 `rsa2048` included; a deployment flags `p256` or `rsa2048` by setting it
@@ -1184,7 +1189,9 @@ For the user (U), decision-shaped:
    accepted); and an existing alpha deployment moves its key by an
    operator restoration, which revokes the operator credentials and
    enrolls a replacement `security_admin` (T13.5), not by an in-place
-   rotation (that note's section 8). What remains open of the question
+   rotation, guaranteed for upgrades between tagged releases (always by
+   a forward migration) and not for an untagged alpha database, which is
+   recreated (that note's sections 5 and 8). What remains open of the question
    below, for the lead: the pair's encoding, which revisits the raw
    32-byte encoding (the note recommends a raw 97-byte P-384 point
    beside the 2592-byte ML-DSA-87 key), and the note's other lead
