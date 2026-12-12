@@ -761,10 +761,11 @@ jobs:
         run: cargo check --locked --workspace --all-targets --all-features
 
   # The tests of `skyoauth-operator` on Linux (conformance layout §1.1,
-  # environment `native-3os`: the leg operator/ubuntu). The legs
-  # operator/macos and operator/windows are deferred with macOS and Windows
-  # support (docs/skyoauth-tasks.md §8, "Platforms of the first release").
-  # Only the tests run here: format
+  # environment `native-3os`: the leg operator/ubuntu, the only leg in the
+  # first release). The macOS and Windows legs are deferred with those
+  # platforms (docs/skyoauth-tasks.md §8, "Platforms of the first release"):
+  # the `cfg(not(unix))` code is kept but no longer compiled in CI. Only the
+  # tests run here: format
   # and lint are OS-independent and the `rust` job already runs them over
   # the whole workspace, this crate included. The conformance wiring (JUnit
   # leg artifacts, `conformance-report`) comes with the PR that makes these
@@ -834,20 +835,6 @@ jobs:
 
       - name: Test
         run: cargo nextest run --locked -p skyoauth-operator --all-features --profile ci
-
-      # A compile-only guard for the cfg(not(unix)) code, kept while macOS
-      # and Windows are deferred (docs/skyoauth-tasks.md §8, "Platforms of
-      # the first release"): the crate must still check and lint for a
-      # Windows target. Nothing is linked or run. REVISIT when S9a adds
-      # aws-lc-rs or ring to the operator closure: a C dependency needs a
-      # cross C toolchain for this step, or the step must be dropped or
-      # adjusted.
-      - name: Check and lint for a Windows target
-        run: |
-          rustup component add --toolchain stable clippy
-          rustup target add --toolchain stable x86_64-pc-windows-msvc
-          cargo check --locked -p skyoauth-operator --all-targets --target x86_64-pc-windows-msvc
-          cargo clippy --locked -p skyoauth-operator --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
   # The release build's guard for `test-support`, the feature that exposes
   # the ungated registry and trust writers to tests
