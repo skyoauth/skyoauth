@@ -568,7 +568,14 @@ class a command's phases reach decides it). A deployment that raises the
 listener's bounds raises them in step. A 503 answered at the deadline is,
 for a write, a **final unknown outcome** (no `Retry-After`): the client
 never retries it automatically and reports exit 5; for a read it is
-retryable (`Retry-After: 1`).
+retryable (`Retry-After: 1`). A 503 from the listener's full in-flight
+request cap ([the S7 listener note](s7-admin-listener.md), 7.3, Q11)
+carries `Retry-After: 1` for a write too, because nothing of the request
+was started: that makes a later run by the operator safe from the
+server's side, not an automatic replay. The client cannot tell that 503
+from the others, so for a write it still sends nothing again, reports
+exit 5 and prints what to reconcile first; the operator reruns the
+command after reconciling.
 
 **Total wait, derived** (lead ruling, 2026-12-12): `--total-wait`
 defaults to 300 s, derived from the same class table for the longest
@@ -903,7 +910,9 @@ what).
   value; a 2xx write body with an unknown member exits 5, a read's exits 6;
   every catalogue code with its status exits 1; a code outside the
   catalogue and a mismatched pair exit 5 after a write and 6 after a read;
-  500 and 503 after a write exit 5, after a read 1.
+  500 and 503 after a write exit 5, after a read 1; a write 503 with
+  `Retry-After: 1` (the listener's full in-flight cap) also exits 5 and
+  is not sent again.
 - **Timeouts and phases:** a hung resolver (a test hook), a hung connect,
   a stalled handshake, a server silent after the write: each within the
   total deadline, with the table's exit code. Exactly one write per

@@ -845,7 +845,12 @@ The acceptor's flow, in order:
 - **The leaf's key** (ruled: tasks §13 "Canonical public identity", the
   user, 2026-11-27, "refused at enrollment and at the handshake"; item
   1): every key but Ed25519 and ECDSA P-256 in their one form, by
-  `canonical_public_identity` on the leaf's SPKI after the chain check.
+  `canonical_public_identity_with_algorithm` (`service/src/identity.rs`;
+  it refuses exactly what `canonical_public_identity` refuses and returns
+  the identity with its `KeyAlgorithm`, `Ed25519` or `P256`) on the
+  leaf's SPKI after the chain check. This check, not the schemes the
+  CertificateRequest advertises, enforces the leaf rule (see
+  `supported_verify_schemes()` below).
 - **The signature algorithm policy** (`SKYOAUTH_SIGNATURE_ALGORITHMS`)
   refuses less at the handshake than "the keys the policy refuses":
   `refused` means refuse **new** use only (U2), and an enrolled
@@ -861,9 +866,10 @@ The acceptor's flow, in order:
   `canonical_public_identity` (above). So S7b's wrapper refuses nothing
   on the policy's account now: it takes the process's policy as read at
   start (W1: a change applies at a restart) and leaves one place, keyed
-  by the leaf's policy key (`ed25519` or `p256`, derived from the SPKI
-  without the database), where slice 4 adds its `blocked` refusal
-  (pick: the shape of that hook). The `flagged` WARN "once per
+  by the leaf's policy key (`KeyAlgorithm::policy_key()` of the algorithm
+  `canonical_public_identity_with_algorithm` returned, `ed25519` or
+  `p256`, without the database), where slice 4 adds its `blocked`
+  refusal (pick: the shape of that hook). The `flagged` WARN "once per
   credential per process" (the policy note's pick) needs the
   credential's ID, which a database-free handshake does not have.
   **Ruled (lead, 2026-12-12, Q15):** it is logged at the request's
@@ -883,18 +889,36 @@ The acceptor's flow, in order:
 - `verify_client_cert(end_entity, intermediates, now)`: at least one
   inner verifier accepts the chain (else its error: no bundle is
   `UnknownIssuer`, alert `unknown_ca`; an expired leaf
-  `certificate_expired`); then `canonical_public_identity` on the leaf's
-  SPKI; a refusal is `CertificateError::ApplicationVerificationFailure`
-  (alert `access_denied`, read in `rustls` `error.rs`; which alert is the
+  `certificate_expired`); then `canonical_public_identity_with_algorithm`
+  on the leaf's SPKI; a refusal is
+  `CertificateError::ApplicationVerificationFailure` (alert
+  `access_denied`, read in `rustls` `error.rs`; which alert is the
   slice's choice, policy note section 5) (pick).
-- `supported_verify_schemes()`: `ED25519` and `ECDSA_NISTP256_SHA256`
-  only, the two TLS 1.3 schemes of the two accepted keys, so the
-  CertificateRequest advertises nothing else; `verify_tls13_signature`
-  refuses any other scheme before it delegates;
-  `verify_tls12_signature` refuses (unreachable with TLS 1.3 only). A
-  client whose key is P-384 or RSA then has no scheme to sign with: a
-  `rustls` client sends no certificate and the server answers
-  `certificate_required` (to verify per client; the tests pin "the
+- `supported_verify_schemes()`: the schemes of the approved families of
+  Q12 (below), not only the two of the accepted leaf keys. `rustls`
+  sends exactly this list as the CertificateRequest's
+  `signature_algorithms` and sends no `signature_algorithms_cert` (read
+  in `server/tls13.rs`, `emit_certificate_req_tls13`), so by RFC 8446
+  section 4.2.3 the one list also governs the signatures in the client's
+  certificates. Advertising only `ED25519` and `ECDSA_NISTP256_SHA256`
+  (this note's first version) could stop a client from offering an
+  allowed leaf whose issuer signs with RSA or P-384. So the list is
+  `ED25519`, `ECDSA_NISTP256_SHA256`, `ECDSA_NISTP384_SHA384`,
+  `ECDSA_NISTP521_SHA512`, `RSA_PSS_SHA256`, `RSA_PSS_SHA384`,
+  `RSA_PSS_SHA512`, `RSA_PKCS1_SHA256`, `RSA_PKCS1_SHA384` and
+  `RSA_PKCS1_SHA512` (pick, the narrowed mapping's schemes; the PKCS#1
+  ones for certificate signatures only, since `rustls` refuses them in a
+  TLS 1.3 CertificateVerify, `supported_in_tls13` in
+  `webpki/verify.rs`, `verify_tls13_signature`). The leaf rule stays
+  `canonical_public_identity_with_algorithm`'s (above); the
+  CertificateVerify is checked against the leaf's key (`webpki` matches
+  the algorithm to the SPKI), so once the leaf is Ed25519 or P-256 only
+  `ED25519` and `ECDSA_NISTP256_SHA256` can verify, and the wrapper's
+  `verify_tls13_signature` also refuses every other scheme before it
+  delegates (pick, a second check); `verify_tls12_signature` refuses
+  (unreachable with TLS 1.3 only). A client whose leaf key is P-384 or
+  RSA therefore sends its certificate and is refused in
+  `verify_client_cert` (to verify per client; the tests pin "the
   handshake fails, no HTTP byte", not the alert).
 - `root_hint_subjects()`: empty (**ruled (lead, 2026-12-12, Q14)**): the
   remote client presents its one configured certificate, so the hints
@@ -914,7 +938,7 @@ were:
 
 | | Chain signatures (`all`) | CertificateVerify (`mapping`) |
 | --- | --- | --- |
-| V1 (ruled, Q12) | the provider's, less ML-DSA | `ED25519`, `ECDSA_NISTP256_SHA256` |
+| V1 (ruled, Q12) | the approved families, listed (below) | the same families' schemes (`supported_verify_schemes()` above) |
 | V2 | ECDSA P-256 and P-384, Ed25519 only (no RSA or P-521 CA) | as V1 |
 | V3 | the provider's, ML-DSA included, pinned by a test | the provider's, narrowed only by `supported_verify_schemes` |
 
@@ -923,16 +947,31 @@ the listener refuses ML-DSA, and every key kind outside the identity set
 (Ed25519, ECDSA P-256) plus P-384 and the kinds already documented for
 the audit sink and its CAs (RSA 2048 to 8192 bits, ECDSA P-521), on its
 server key and on the client's chain; consistent with #356's follow-up
-row "refuse or pin ML-DSA client keys". For the chain that is V1: the
-provider's list less ML-DSA is exactly that set (inferred from the table
-above), so the CA's algorithm stays the deployment's choice within it
-(TLS is outside the policy). A narrowed
-`WebPkiSupportedAlgorithms` holds `&'static` slices; the algorithm
-values live in `rustls-webpki`, which `rustls` does not re-export (to
-verify), so without a new direct edge the slices are filtered once at
-start from the provider's (on `public_key_alg_id()` against the ML-DSA
-identifiers of `rustls-pki-types` 1.16.0, and on `SignatureScheme`) and
-leaked once per process (pick; to verify that it builds).
+row "refuse or pin ML-DSA client keys". The approved families are
+**selected directly**, as an allowlist (review of PR #362): Ed25519;
+ECDSA on P-256, P-384 and P-521; RSA PKCS#1 and PSS of 2048 to 8192
+bits. Never "the provider's list less ML-DSA": that would admit a family
+a later provider adds on a dependency upgrade. Today (`rustls` 0.23.46)
+the provider's list less ML-DSA happens to hold the same families (read
+in `crypto/aws_lc_rs/mod.rs`), but the selection does not rely on it; a
+leaf is further held to Ed25519 and P-256 by
+`canonical_public_identity_with_algorithm`. The CA's algorithm stays the
+deployment's choice within the allowlist (TLS is outside the policy).
+How: a narrowed `WebPkiSupportedAlgorithms` holds `&'static` slices; the
+algorithm values live in `rustls-webpki`, which `rustls` does not
+re-export (to verify), so without a new direct edge they are taken from
+the provider's table by an explicit match on each entry's
+`public_key_alg_id()` and `signature_alg_id()` against the identifiers
+of `rustls-pki-types` 1.16.0's `alg_id` (`ED25519`, `ECDSA_P256`,
+`ECDSA_P384`, `ECDSA_P521`, `RSA_ENCRYPTION` with the ECDSA, RSA PKCS#1
+and RSA PSS signature identifiers; the exact table, the RSA
+"absent parameters" forms included, to verify in the PR) and on
+`SignatureScheme` for the mapping, then leaked once per process (pick;
+to verify that it builds). A unit test asserts the selected set equals
+that list, and a second asserts every family in the provider's table is
+either selected or on a named refused list (ML-DSA today), so it fails
+when the provider's table gains a family and a reviewer decides (7.5,
+S7b-3).
 
 **ML-DSA as an unadvertised provider consequence** (after #356). #356
 records it for the audit sink's client (its tasks row "Audit sink:
@@ -979,10 +1018,19 @@ verify under two through cross-certification (an intermediate the
 client sends that chains to another bundle's root) (inferred).
 **Ruled (lead, 2026-12-12, Q13):** the set then keeps both, and the
 anchored check accepts a credential stored under either, as `AdminPeer`'s
-set already allows; the handshake is not refused for it. Cost:
-one path build per reference per handshake (at most 16), bounded by the
-handshake sub-budget and the per-source cap below; `webpki`'s own path
-budget bounds each (to verify). The alternative, one verifier over the
+set already allows; the handshake is not refused for it. The fixtures
+hold a cross-certified chain so this case is always tested (7.5).
+
+Cost: two verifier passes per handshake, each one path build per inner
+verifier. The first is `verify_client_cert` during the handshake: it
+tries the inner verifiers until one accepts, so at most N calls (all N
+when the chain verifies under the last reference or under none). The
+second is the acceptor's reference collection after the handshake
+(7.1, step 5): every inner verifier, N calls. With N at most 16
+references (the cap above), that is at most 16 + 16 = 32 verifier calls
+per handshake, plus the one CertificateVerify signature check. They are
+bounded by the handshake sub-budget and the per-source cap below, and
+`webpki`'s own path budget bounds each call (to verify). The alternative, one verifier over the
 union and the path's anchor, needs `webpki`'s `VerifiedPath`, which
 `rustls` does not return (a direct `rustls-webpki` edge), and yields one
 path, hence one reference.
@@ -1015,9 +1063,15 @@ SKYOAUTH_DATABASE_MAX_CONNECTIONS - 2)`, 8 by default). **Ruled (lead,
 2026-12-12, Q11):** no queueing, neither of the two waits proposed (before
 D or inside it): a request that finds the cap full answers at once 503
 `auth_unavailable` with `Retry-After: 1`. Nothing of the request was
-started, so the answer is safe to retry for every class, a write
-included (unlike a write past its D, item 2, whose outcome is unknown).
-This supersedes item 11's "waits at most the acquire timeout" (2(f)).
+started, so from the server's side a **later retry by the operator** is
+safe for every class, a write included (unlike a write past its D, item
+2, whose outcome is unknown). That is not an **automatic replay**: the
+remote client sends one write per invocation and never retries it
+automatically; it reports any 503 after a write as exit 5, outcome
+unknown, and prints what to reconcile first, since a 503 alone does not
+tell it which cause the server had ([remote
+client](operator-cli-remote.md), exit codes and "Reconcile first"). This
+supersedes item 11's "waits at most the acquire timeout" (2(f)).
 Where (pick): a semaphore shared by every connection, created in
 `serve_router`, taken with `try_acquire_owned` in
 `ConnectionService::respond` after its HTTP/1.1 check, the peer and the
@@ -1025,8 +1079,9 @@ route class and before the deadline starts; when none is free, the 503
 through
 `response_headers`. The permit lives as long as the router call. The
 cap adds no wait for the client: its waits (2(g)5, item 9) need to cover
-only its class's D, and a full cap costs it one fast 503 and its retry
-after `Retry-After` (inferred).
+only its class's D, and a full cap costs it one fast 503: after a read,
+exit 1 and the operator may run it again; after a write, exit 5 and the
+reconcile first (inferred from the remote client's exit table).
 
 **The drain** (S7a-4 leftover; done). Before the ruling, the drain
 waited for the `JoinSet` up to `Deadlines::longest()` (130 s by default,
@@ -1127,7 +1182,12 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    (`client_p521`, `server_localhost_p521`), an expired client leaf, a
    client leaf under `unrelated_ca` (none today), a second client CA and
    a leaf under it (a reference whose bundle holds two CAs, and a
-   mismatch case), and, for the refusals ruled by Q12, a client chain
+   mismatch case), a cross-certified chain (an intermediate certified by
+   two configured CAs, so one client chain verifies under two
+   references; required, not optional, so the Q13 test always runs),
+   client CAs with an RSA key and with a P-384 key each issuing an
+   Ed25519 and a P-256 leaf (for the positive interop test of S7b-3),
+   and, for the refusals ruled by Q12, a client chain
    with an ML-DSA CA signature and an ML-DSA server key (whether the
    generator can make ML-DSA material: to verify).
 3. **S7b-2, configuration** (code; after #356 for the key kinds).
@@ -1147,13 +1207,24 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    `rustls` client and the fixed clock (as `audit_sink/test_acceptor.rs`):
    no client certificate, a client under no configured bundle, an
    expired client, `client_p384`, `client_rsa2048` and `client_p521`
-   each fail the handshake with no HTTP byte; `supported_verify_schemes`
-   is exactly the two; no ML-DSA in the verifier's algorithms, and (with
-   the fixture) a chain with an ML-DSA signature fails; `client_ed25519`
-   and `client_p256` under their reference reach the router and carry
-   that reference; a bundle of two CAs accepts a client of each; a
-   cross-certified chain carries both references (if the fixtures hold
-   one, Q13); TLS 1.2-only, ALPN `h2`-only and no-ALPN clients fail (Q14);
+   each fail the handshake with no HTTP byte (the leaf refused in
+   `verify_client_cert` by `canonical_public_identity_with_algorithm`,
+   not by the advertised schemes); the approved families (Q12, 7.2):
+   a test that the selected verification algorithms and the
+   `supported_verify_schemes` list equal the listed set exactly, and a
+   test that every algorithm in the provider's table is either selected
+   or on the named refused list (ML-DSA), so a dependency upgrade that
+   adds a family fails it; no ML-DSA in the verifier's algorithms, and
+   (with the fixture) a chain with an ML-DSA signature fails; the
+   positive interop test: an Ed25519 and a P-256 leaf under the RSA
+   issuer chain and under the P-384 issuer chain each complete the
+   handshake and reach the router (P2-1 of the review of PR #362);
+   `client_ed25519` and `client_p256` under their reference reach the
+   router and carry that reference; a bundle of two CAs accepts a client
+   of each; the cross-certified chain carries both references, and a
+   credential stored under either one passes the anchored check (Q13;
+   always run, the fixture is required); TLS 1.2-only, ALPN `h2`-only
+   and no-ALPN clients fail (Q14);
    the CertificateRequest carries no CA names (Q14); no ticket is sent, a
    second connection is a full handshake. Database tests through the real
    acceptor: a credential stored under reference A, a client verifying
@@ -1192,8 +1263,10 @@ The instance-identity route (section 6, step 5) is independent of these.
 8. **The policy at the handshake.** **Ruled (lead, 2026-12-12):**
    confirmed: U2 stands (an enrolled credential on a `refused` key keeps
    authenticating; only `blocked` ends a handshake, slice 4 not built);
-   the leaf's key is refused by `canonical_public_identity`; the wrapper
-   refuses nothing on the policy's account now and leaves the hook (7.2).
+   the leaf's key is refused by `canonical_public_identity` (in S7b
+   through `canonical_public_identity_with_algorithm`, whose algorithm
+   keys the hook); the wrapper refuses nothing on the policy's account
+   now and leaves the hook (7.2).
 9. **The drain's bound.** **Ruled (lead, 2026-12-12): G2**, a separate
    drain grace, configurable, 10 s by default, at most the longest D;
    after it the in-flight tasks are aborted, an aborted write being an
@@ -1203,16 +1276,21 @@ The instance-identity route (section 6, step 5) is independent of these.
     once (7.3; 4(f)'s "waits" superseded).
 11. **The in-flight cap.** **Ruled (lead, 2026-12-12):** no wait and no
     queue: a full cap answers 503 `auth_unavailable` with `Retry-After:
-    1` at once, safe to retry for writes too since nothing was started;
-    the client's waits need cover only the class's D (7.3).
+    1` at once; nothing was started, so a later retry by the operator is
+    safe for writes too, while the remote client never replays a write
+    automatically (any 503 after a write is its exit 5); the client's
+    waits need cover only the class's D (7.3).
 12. **ML-DSA and the chain algorithms on the listener.** **Ruled (lead,
     2026-12-12):** refused on the server key and on the client's chain,
     with every kind outside Ed25519, ECDSA P-256 and P-384 and the kinds
     documented for the audit sink and its CAs (RSA 2048 to 8192 bits,
-    P-521), until the owner decides; V1 for the chain (7.2); consistent
-    with #356's "refuse or pin ML-DSA client keys" row.
+    P-521), until the owner decides; V1 for the chain (7.2), the
+    families selected directly as an allowlist, never the provider's
+    list less ML-DSA (review of PR #362); consistent with #356's "refuse
+    or pin ML-DSA client keys" row.
 13. **A chain that verifies under two references.** **Ruled (lead,
-    2026-12-12):** both kept in the set (7.3).
+    2026-12-12):** both kept in the set (7.3); the fixtures always hold a
+    cross-certified chain to test it (7.5).
 14. **Root hints, ALPN, "the same CA".** **Ruled (lead, 2026-12-12):** the
     picks: no root hints; a client without ALPN `http/1.1` refused; the
     same CA by subject and SPKI (7.1, 7.2, 7.3).
