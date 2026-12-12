@@ -4836,16 +4836,13 @@ async fn a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_
 /// `ten_a`'s open list is the two updates and two keyset version creates
 /// ([`ow_tenant_operations`]), still pending. Each update's approve, by
 /// [`OW_APPROVER`] and by another instance `security_admin` ([`SEC_2`]),
-/// is then 409 `stale_revision`: `apply_source_update` locks the source at
+/// is then 409 `not_approvable`: `apply_source_update` locks the source at
 /// the operation's expected revision (`lock_source`), and
 /// `admin_http::error::from_approval` maps `Source(Registry(StaleRevision))`
-/// through `from_applied_registry` to `stale_revision`, not to the
-/// `not_approvable` of the operator kinds (tasks, S4 write router open task
-/// (g), open): this assertion is the tripwire for that item, to be changed
-/// with it if the two answers are ever made one. It is the catalogue's
-/// bytes, byte for byte the stale short
-/// disable's answer, writes nothing (the whole ledger), and leaves the
-/// operation pending. The requester's cancel and another
+/// to `not_approvable`, as for the operator kinds (lead ruling, 2026-12-12;
+/// tasks, S4 write router item (g), done). The stale short disable itself,
+/// a direct write, stays `stale_revision`. The approve writes nothing (the
+/// whole ledger) and leaves the operation pending. The requester's cancel and another
 /// `security_admin`'s reject still answer 200, each the keyset version
 /// create's answer to the same revocation but for the operation's ID; the
 /// open list is then empty. The source is as the short disable left it:
@@ -4912,9 +4909,11 @@ async fn a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revoca
     open.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
     assert_eq!(sw_open(&router).await, open);
 
-    // Each update's approve: the stale short disable's 409, nothing
-    // written, still pending.
+    // Each update's approve: 409 not_approvable (the source moved since
+    // the request), nothing written, still pending; the stale short
+    // disable itself, a direct write, stays stale_revision.
     let stale = wire_error("stale_revision");
+    let not_approvable = wire_error("not_approvable");
     let before = whole(&pool).await;
     let stale_short = sw_patch(&router, &source, &sw_short(1)).await;
     assert_wire_error(&stale_short, &stale, "the short disable at 1");
@@ -4923,11 +4922,7 @@ async fn a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revoca
         for by in [OwBy::Approver, OwBy::Other] {
             let what = format!("{id}: approve by {by:?}");
             let answer = ow_act(&router, operation, by, "approve").await;
-            assert_wire_error(&answer, &stale, &what);
-            assert_eq!(
-                answer, stale_short,
-                "{what}: not the stale disable's answer"
-            );
+            assert_wire_error(&answer, &not_approvable, &what);
         }
         let read = ow_read(&router, operation).await;
         assert_eq!(read.status, StatusCode::OK, "{id}: {:?}", read.body);
