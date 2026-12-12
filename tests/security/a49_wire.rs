@@ -511,9 +511,9 @@
 //!   a trailing slash and a segment under the path, and `PUT`, `DELETE`,
 //!   `POST` (the toggle's body) and `HEAD` on it, are the router's 404 of
 //!   an unknown path for any peer (a `HEAD` with no body) and the one 401
-//!   without one, writing nothing. `axum` adds `Allow: GET,HEAD,PATCH` to
-//!   the answer of an unserved method, with a peer or without; the module
-//!   docs of `admin_http` do not name it, so it is not compared.
+//!   without one, writing nothing. The answer carries no `Allow` header, with
+//!   a peer or without (the admin router drops the one `axum` would add;
+//!   module docs of `admin_http`, API-157): it is asserted absent.
 //!
 //! # Not covered here
 //!
@@ -6425,11 +6425,11 @@ async fn a49_neg_the_policy_read_without_a_usable_peer_is_one_401() {
 /// byte; without a peer, the 401 of an operation list without a peer
 /// (module docs of `admin_http`, "Routes" and "Writes": the fallback). A
 /// `HEAD` gets that answer's status (404 with a peer, 401 without), and no
-/// body; its headers (`content-length` included) are not compared, as the
-/// docs state only the status. The
-/// `Allow` header (`GET,HEAD,PATCH`) that `axum` adds to the answer of an
-/// unserved method, with a peer or without, is no documented part of it
-/// and is not compared. Nothing is written, and the policy reads as before.
+/// body; its other headers (`content-length` included) are not compared, as
+/// the docs state only the status. No answer, `HEAD` included, carries an
+/// `Allow` header (the admin router drops the one `axum` would add;
+/// API-157), with a peer or without. Nothing is written, and the policy
+/// reads as before.
 #[tokio::test]
 async fn a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer() {
     let fixture = fixture().await;
@@ -6470,14 +6470,15 @@ async fn a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer() {
     for uri in [policy_uri(""), policy_uri("?x=1")] {
         probes.push((Method::HEAD, uri, String::new()));
     }
-    // The `Allow` header `axum` adds to the answer of a method the path
-    // does not serve is no documented part of it: it is left out of the
-    // comparison (and named in the A49 module docs). A `HEAD` is pinned to
-    // the status of the `GET` of an unknown path and no body, not to its
-    // headers (the docs state only the status).
+    // The admin router serves no `Allow` header on any answer: it is
+    // asserted absent (a stripped one would hide a regression). A `HEAD` is
+    // pinned to the status of the `GET` of an unknown path and no body, not
+    // to its other headers (the docs state only the status).
     let assert_answer = |answer: Answer, reference: &Answer, method: &Method, what: &str| {
-        let mut answer = answer;
-        answer.headers.remove(header::ALLOW);
+        assert!(
+            answer.headers.get(header::ALLOW).is_none(),
+            "{what}: an Allow header"
+        );
         if *method == Method::HEAD {
             assert_eq!(answer.status, reference.status, "{what}: the status");
             assert!(answer.body.is_empty(), "{what}: a body {:?}", answer.body);
