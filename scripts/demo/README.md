@@ -822,7 +822,7 @@ published one (its id is `M1a`, but it is invented).
   e2e test and the sample transcript's render) plus, for each golden
   milestone, twice its video length in minutes plus 2, rounded up; with no
   golden milestone it is 15; with `m1a` (M1a-3, M1a-4, M1a-5, M1a-6, M1a-8
-  and M1a-9) it is 50.
+  and M1a-9) it is 51.
   `workflows.test.mjs` computes the value from the committed golden
   directories (`expectedTimeoutMinutes`: the length of the stream as
   played with `--commit`) and fails until the workflow has it.
