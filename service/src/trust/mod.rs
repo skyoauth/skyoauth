@@ -22,7 +22,8 @@
 //!   status-only update that sets `status` `disabled` and decides on no
 //!   other member, disable-only by construction, and always applies (its
 //!   answer renders the stored `proof_bounds`, or `null` for bounds it
-//!   cannot render: [`DisabledSource`]). Each
+//!   cannot render: [`DisabledSource`]; the admin API's trust source reads
+//!   answer each source they read the same way). Each
 //!   authorizes
 //!   the operator, checks the source's egress destinations against the
 //!   egress allowlist and the algorithm names it adds against the known
@@ -66,3 +67,6 @@ pub use source::{
     TOKEN_REVIEW_ENDPOINT, submit_create_source, submit_create_source_with_flagged_event,
     submit_disable_source, submit_update_source, submit_update_source_with_flagged_event,
 };
+// Crate-private: the admin API's trust source reads answer each source as
+// the short disable does.
+pub(crate) use source::rendered_source;

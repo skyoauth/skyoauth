@@ -445,12 +445,13 @@
 //! `proof_bounds` holds, the short disable applies (lead ruling,
 //! 2026-12-11) and the stored value keeps its bytes. On a row whose
 //! bounds hold a number beyond `f64` precision or range (raw SQL only),
-//! its answer renders a number beyond precision rounded and one beyond
-//! range clamped to the largest finite `f64` of its sign; bounds it cannot
-//! render (nested to `serde_json`'s recursion limit of 128 or deeper, or
-//! otherwise undecodable) answer `"proof_bounds": null`, in this answer
-//! only. The `GET` of a row beyond range or too deep, the list `GET` of
-//! the page holding it and the full replace of it stay 500.
+//! its answer keeps an integer from `i64::MIN` to `u64::MAX` exact,
+//! renders any other number beyond precision rounded (the nearest `f64`)
+//! and one beyond range clamped to the largest finite `f64` of its sign;
+//! bounds it cannot render (nested to `serde_json`'s recursion limit of
+//! 128 or deeper, or otherwise undecodable) answer `"proof_bounds": null`.
+//! The reads answer such a row the same way (see "The reads"); the full
+//! replace of a row beyond range or too deep stays 500.
 //!
 //! The object a create, an update and the approve of either answer is the
 //! source (see "Objects"), built by one type. Before the authorization,
@@ -514,7 +515,19 @@
 //! source's `audiences`, `algorithms` and `proof_bounds` have no bound in
 //! the database). Its `next` is as the keyset versions read's: the page's
 //! last ID exactly when a source follows it, else `null`, a full page with
-//! nothing behind it included. Neither read reads the tenant's status nor
+//! nothing behind it included. Both reads read `proof_bounds` as its
+//! `jsonb` text and answer each source as the short disable does: an
+//! integer from `i64::MIN` to `u64::MAX` exact, any other number beyond
+//! `f64` precision rounded (a row holding only such numbers was always
+//! read),
+//! one beyond its range (raw SQL only) clamped to the largest finite `f64`
+//! of its sign, and bounds that cannot be rendered (nested to
+//! `serde_json`'s recursion limit of 128 or deeper, or otherwise
+//! undecodable) `"proof_bounds": null`, for that source alone. A row beyond
+//! range or too deep, which failed both reads (500, the list's for its
+//! whole page) before they read the text, never fails a read now, and a
+//! page lists its other sources as ever. A page measures each element as it writes it, so as rendered
+//! (clamped or `null`). Neither read reads the tenant's status nor
 //! skips a disabled source: a disabled tenant's sources stay readable. The
 //! revision a `PATCH`, the short disable included, echoes as
 //! `expected_revision` is the source's `revision` here.

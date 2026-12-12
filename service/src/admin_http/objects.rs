@@ -129,7 +129,8 @@ pub(super) struct SourceObject {
     review_timeout_ms: Option<i32>,
     audiences: Vec<String>,
     algorithms: Option<Vec<String>>,
-    /// Always set but in the short disable's answer of stored bounds that
+    /// Always set but where the short disable's answer or a read (the
+    /// single `GET`, an element of the list) holds stored bounds that
     /// cannot be rendered (`null`; [`DisabledSource`]): a source never
     /// stores `null` there.
     proof_bounds: Option<JsonObject>,
@@ -168,8 +169,9 @@ impl From<TrustSource> for SourceObject {
     }
 }
 
-/// The short disable's answer: the source as written, its `proof_bounds`
-/// `null` when the stored value cannot be rendered (the write stands).
+/// The short disable's answer, and a read's: the source as written or read,
+/// its `proof_bounds` `null` when the stored value cannot be rendered (the
+/// write stands; a list keeps the page's other sources).
 impl From<DisabledSource> for SourceObject {
     fn from(disabled: DisabledSource) -> Self {
         let mut object = Self::from(disabled.source);

@@ -2146,9 +2146,10 @@ const HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e400, \"nested\": [-1e400, [1e400], 
 ///
 /// The full replace is unchanged: its echo of the imprecise row is
 /// widening (422 without the acknowledgement; 409 `tenant_disabled` with it
-/// in a disabled tenant), and a row beyond range does not decode, so the
-/// `GET` of it, the list `GET` of the page holding it and every full
-/// replace of it are 500 (the tasks' note (k)).
+/// in a disabled tenant), and a row beyond range does not decode, so every
+/// full replace of it is 500 (the tasks' note (k)). The `GET` of each row
+/// and the list `GET` of the page holding them answer them as the short
+/// disable does (200).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
@@ -2175,8 +2176,8 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
     let huge_id = cases[2].1.clone();
 
     // The full replace, unchanged, in an enabled tenant: the echo of the
-    // imprecise row is widening, and the row beyond range is 500, as its
-    // `GET`.
+    // imprecise row is widening, and the row beyond range is 500 (the
+    // stored row cannot be read under the replace's lock; its `GET` is 200).
     let echoed = |object: &Value, bounds: Value| {
         with(
             with(
@@ -2212,10 +2213,29 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
         );
-        for read in [uri.as_str(), SOURCES_A] {
-            let get = send(&router, Some(KEY_TRUST), Method::GET, read, "").await;
-            assert_error(&get, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
-        }
+    }
+    // The reads answer every row as the short disable does: the imprecise
+    // one rounded, the one beyond range clamped (the tasks' note (k), its
+    // read part done).
+    let read_object = |object: &Value, answered: &Value| {
+        with(
+            with(object.clone(), "revision", json!(2)),
+            "proof_bounds",
+            answered.clone(),
+        )
+    };
+    let get = send(&router, Some(KEY_TRUST), Method::GET, SOURCES_A, "").await;
+    assert_eq!(get.status, StatusCode::OK, "{:?}", get.body);
+    let mut expected: Vec<Value> = (cases.iter())
+        .map(|(object, _, _, answered, _)| read_object(object, answered))
+        .collect();
+    expected.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    assert_eq!(get.body, json!({"sources": expected, "next": null}));
+    for (object, id, _, answered, _) in &cases {
+        let uri = source_uri("ten_a", id);
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_eq!(get.status, StatusCode::OK, "{:?}", get.body);
+        assert_eq!(get.body, read_object(object, answered));
     }
     assert_eq!(snapshot(&pool).await, before);
 
@@ -2308,9 +2328,9 @@ fn deep_bounds() -> String {
 /// included, keeps its stored text byte for byte. Its answer is the source
 /// as written but `proof_bounds`, `null`: the stored bounds cannot be
 /// rendered. Again on the disabled source, it applies the same way. The
-/// `GET` of the row, the list `GET` of the page holding it and the full
-/// replace of it stay 500 `server_error` and write nothing (the tasks'
-/// note (k)).
+/// `GET` of the row and the list `GET` of the page holding it answer it the
+/// same way (200, `proof_bounds` `null`); the full replace of it stays 500
+/// `server_error` and writes nothing (the tasks' note (k)).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null() {
@@ -2329,10 +2349,23 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
         set_tenant(&pool, "ten_a", tenant).await;
         let uri = source_uri("ten_a", id);
         let before = snapshot(&pool).await;
-        for read in [uri.as_str(), SOURCES_A] {
-            let get = send(&router, Some(KEY_TRUST), Method::GET, read, "").await;
-            assert_error(&get, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
-        }
+        // The reads answer the row as the short disable does: its bounds
+        // `null`, every other member as stored; the list holds both rows.
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_eq!(get.status, StatusCode::OK, "{tenant} {:?}", get.body);
+        let read = with(
+            with(object.clone(), "revision", json!(2)),
+            "proof_bounds",
+            Value::Null,
+        );
+        assert_eq!(get.body, read, "{tenant}");
+        let list = send(&router, Some(KEY_TRUST), Method::GET, SOURCES_A, "").await;
+        assert_eq!(list.status, StatusCode::OK, "{tenant} {:?}", list.body);
+        let listed = list.body["sources"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{tenant}");
+        assert!(listed.contains(&read), "{tenant}");
+        assert!(listed.iter().all(|source| source["proof_bounds"].is_null()));
+        assert_eq!(list.body["next"], Value::Null);
         for ack in [false, true] {
             let body = with(
                 with(
@@ -2349,6 +2382,33 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
                 "server_error",
             );
         }
+        // A client that echoes the `GET`'s answer as a full replace sends
+        // `"proof_bounds": null`, which is no object: 400, before the store
+        // is read, and nothing written.
+        let echoed = with(
+            with(read.clone(), "status", json!("disabled")),
+            "acknowledge_widening",
+            json!(true),
+        );
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &echoed).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+        // Another tenant's `trust_admin` reads such a row as a source that
+        // does not exist.
+        assert_error(
+            &send(
+                &router,
+                Some(KEY_TRUST_B),
+                Method::GET,
+                &source_uri("ten_b", id),
+                "",
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        );
         assert_eq!(snapshot(&pool).await, before, "{tenant}");
 
         let kept = kept_columns(&pool, id).await;
