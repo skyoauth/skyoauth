@@ -616,8 +616,12 @@ pub(crate) use trust::{
     read_enabled_keyset_versions, read_keyset_version, update_trust_keyset_version,
     update_trust_source,
 };
-// Crate-private: the admin API's keyset versions read lists with it.
-pub(crate) use trust::{TrustKeysetVersionSummary, list_trust_keyset_version_summaries};
+// Crate-private: the admin API's keyset versions read lists with it, and
+// its single version read reads with it.
+pub(crate) use trust::{
+    TrustKeysetVersionSummary, get_trust_keyset_version_summary,
+    list_trust_keyset_version_summaries,
+};
 // Crate-private: the admin API's trust source reads (and the short disable,
 // `TrustSourceText`) read with them.
 pub(crate) use trust::{

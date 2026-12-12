@@ -141,11 +141,11 @@ default endpoint, help only where a command or a flag is expected. Every
 command, `remote status` included, requires `--instance-id`.
 
 `remote <family> get` is available for a family only once that family's
-single-object `GET` exists: today only the operations have one
-(`remote operations get`); operators, credentials, role bindings and keyset
-versions have none, and the trust sources have one on the admin router
-but no `remote` command yet (tasks §13, "S4 write router: open tasks",
-(l)). The instance security policy, a single row with no ID, has its
+single-object `GET` exists: today only the operations have a `remote`
+command for it (`remote operations get`); the trust sources, operators,
+credentials, role bindings and keyset versions have one on the admin
+router but no `remote` command yet (tasks §13, "S4 write router: open
+tasks", (f) and (l), done). The instance security policy, a single row with no ID, has its
 `GET` on the admin router (#335) and no `remote` command yet either. `remote operations reject` calls the reject route,
 instance and tenant, which is in the contract (public-api §7.1) and on
 the admin router ([The S9b routes today](#the-s9b-routes-today)).
@@ -175,8 +175,9 @@ handshake and chain check library, is not built either:
   #330 and #333):
   `POST` and `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions`
   (create; the versions read, in pages) and
-  `PATCH .../versions/{version}` (enable or disable). No single version
-  read (no contract row names one).
+  `PATCH .../versions/{version}` (enable or disable). The single version
+  read, `GET .../versions/{version}` (tasks §13, "S4 write router: open
+  tasks", (l)), answers the object the page lists.
 - **Trust sources** (S4-2, #322): `POST /admin/v1/tenants/{tenant}/trust-sources`
   and `PATCH /admin/v1/tenants/{tenant}/trust-sources/{source}`, the
   `PATCH` also taking the disable-only body
@@ -191,17 +192,17 @@ handshake and chain check library, is not built either:
   /admin/v1/operators/{admin}/credentials` (list, add);
   `PATCH .../credentials/{credential}` (revoke); `GET` and `POST
   /admin/v1/operator-roles`; `PATCH /admin/v1/operator-roles/{binding}`
-  (enable or disable). No single-object `GET`.
+  (enable or disable). The single-object `GET`s (tasks §13, "S4 write
+  router: open tasks", (l)): `GET /admin/v1/operators/{admin}`,
+  `GET .../credentials/{credential}` and
+  `GET /admin/v1/operator-roles/{binding}`, each the object the row's
+  writes answer.
 
 **Open** (tasks §13, "S4 write router: open tasks"):
 
 - `GET /admin/v1/instance-identity`: in the contract (OQ-API-16), not on
   the router; every S9b command needs it (open question 6).
 - S7, the listener that serves the router, and S6.
-- The other single-object `GET`s: one operator, one credential, one role
-  binding, one keyset version (open task (l)). Until they exist, an
-  object is read through its family's list
-  ([Reconcile first](#reconcile-first)).
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
   keysets, bindings and grants, the egress allowlist, the resource
@@ -593,8 +594,8 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 sentence every time, since a command cannot know whether it is a retry):
 `stale_revision` adds `if an earlier attempt of this write may have
 committed, read the object and compare its revision and values before
-writing again` (the object read through the family's list until its
-single-object `GET` exists, [Reconcile first](#reconcile-first)); `conflict` after a create adds `if an earlier create may
+writing again` (the object read through its family's single-object
+`GET`, [Reconcile first](#reconcile-first)); `conflict` after a create adds `if an earlier create may
 have committed, find it by its natural key` (the family's list command);
 `not_approvable` after an approve adds `if an earlier approve of this
 operation may have committed, read the operation's outcome` (`remote
@@ -615,11 +616,11 @@ it itself; one write per invocation, never repeated:
   rule"), list the open operations as for gated writes below; an open
   operation for this update means do not repeat it (lead, 2026-12-03,
   N10). Then read the object (the toggle reads the instance security
-  policy's `GET`): until the family's single-object `GET`
-  exists (none does yet but the operations', a trust source's and the
-  instance security policy's,
-  [The S9b routes today](#the-s9b-routes-today)), read the family's list
-  and find the object by its ID on the client. Still at the expected
+  policy's `GET`), through the family's single-object `GET` (each family
+  on the router has one,
+  [The S9b routes today](#the-s9b-routes-today)), or, for a family
+  without one, through the family's list, finding the object by its ID
+  on the client. Still at the expected
   revision: not applied, the same write may be repeated. Past it with the
   values the write sent: treat as committed,
   do not repeat. Past it with other values: another write intervened; do

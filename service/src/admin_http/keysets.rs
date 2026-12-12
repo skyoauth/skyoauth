@@ -26,6 +26,11 @@
 //! body, as written, at most [`VERSIONS_PAGE_BUDGET`] bytes (1 MiB) but for
 //! a single larger version, which is listed alone. Its `next` is set
 //! exactly when a version follows.
+//!
+//! The single version read (`GET .../versions/{version}`, [`read`]) answers
+//! the version as the page lists it, with the versions read's checks in its
+//! order (the binding, the keyset, then the version on that keyset: 404),
+//! in one such transaction, and never reads the key set either.
 
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -54,7 +59,7 @@ use crate::ids::IdKind;
 use crate::operation::{Gated, Submission, from_microseconds};
 use crate::persistence::registry::{
     AdminRole, EARLIEST_MICROSECONDS, JsonObject, LATEST_MICROSECONDS, OperatorScope,
-    RegistryError, Status, TrustKeysetVersion, get_trust_keyset,
+    RegistryError, Status, TrustKeysetVersion, get_trust_keyset, get_trust_keyset_version_summary,
     list_trust_keyset_version_summaries,
 };
 use crate::trust::keyset::read_version_identity;
@@ -529,6 +534,33 @@ pub(super) async fn list(
     // Not the lists' `next`: a full page with nothing behind it ends here.
     let page = trimmed(versions, summaries.more, VERSIONS_PAGE_BUDGET).map_err(unwritable)?;
     Ok(Json(page))
+}
+
+/// `GET /admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}`:
+/// the version, as the versions read lists it and as a create, an enable, a
+/// disable and the approve of a version answer it (the bare object, never
+/// the key set: [`get_trust_keyset_version_summary`] does not select it).
+/// The checks are the versions read's, in its order: the binding (401,
+/// 403), then the keyset in the path's tenant (404), then the version on
+/// that keyset (404: a version of another keyset or tenant is the bytes of
+/// a missing one).
+pub(super) async fn read(
+    peer: AdminPeer,
+    State(state): State<AdminState>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+) -> Result<Json<KeysetVersionObject>, AdminHttpError> {
+    let Path((tenant_id, keyset_id, version_id)) = parameter(path)?;
+    no_nul([tenant_id.as_str(), keyset_id.as_str(), version_id.as_str()])?;
+    let mut transaction = trust_admin_read(&state, &peer, &tenant_id).await?;
+    get_trust_keyset(&mut *transaction, &tenant_id, &keyset_id)
+        .await
+        .map_err(store)?;
+    let ids = (tenant_id.as_str(), keyset_id.as_str(), version_id.as_str());
+    let summary = get_trust_keyset_version_summary(&mut *transaction, ids)
+        .await
+        .map_err(store)?;
+    end_read(transaction).await?;
+    Ok(Json(KeysetVersionObject::try_from(summary).map_err(store)?))
 }
 
 #[cfg(test)]

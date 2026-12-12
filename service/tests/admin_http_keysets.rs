@@ -18,7 +18,11 @@
 //! of a lost create by `fingerprint`, `effective_at` and `expires_at`
 //! (public-api API-162); 401, 403 (another role or tenant, a tenant that
 //! does not exist) and 404 (a keyset the tenant does not hold), a disabled
-//! tenant still read, and no read writing anything. A version's
+//! tenant still read, and no read writing anything. The single version
+//! read (`GET .../versions/{version}`): the object its writes answer and
+//! the versions read lists, with that read's checks in its order (401,
+//! 403, then 404 for a keyset, then for a version of another keyset or
+//! tenant), no key set read either. A version's
 //! `fingerprint` is the digest public-api states for clients, recomputed
 //! from the upload with an encoder and a projection written in the test.
 //!
@@ -2100,6 +2104,247 @@ async fn the_versions_read_is_the_tenants_trust_admins() {
 }
 
 // ---------------------------------------------------------------------------
+// The single version read
+
+/// `GET` of one version by `key`: 200 and its bare object.
+#[track_caller]
+fn one(answer: &Answer) -> Value {
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    assert_eq!(members(&answer.body), VERSION_MEMBERS);
+    answer.body.clone()
+}
+
+/// The single version read (`GET .../versions/{version}`) answers the bare
+/// version object, exactly the object the write that last changed it
+/// answered (the create's 201, the disable's and the enable's 200, the
+/// approve's 200) and exactly the element the versions read lists for it,
+/// never the key set; a query is ignored. No read writes anything.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_version_read_answers_the_object_its_writes_and_the_list_answer() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let read = |id: &str| version_uri("ks_1", id);
+
+    set_policy(&pool, false, false).await;
+    let first = post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.body);
+    let first_id = first.body["object"]["id"].as_str().unwrap().to_owned();
+    let answer = get(&router, Some(KEY_TRUST), &read(&first_id)).await;
+    assert_eq!(one(&answer), first.body["object"]);
+    let mut body = create("k2", "disabled");
+    body["public_jwks"] = json!({"keys": [p256("k2", B_X, B_Y)]});
+    body["expires_at"] = json!(micros(2 * HOUR));
+    let second = post(&router, KEY_TRUST, VERSIONS_A, &body).await;
+    assert_eq!(second.status, StatusCode::CREATED, "{:?}", second.body);
+    let second_id = second.body["object"]["id"].as_str().unwrap().to_owned();
+    let answer = get(&router, Some(KEY_TRUST), &read(&second_id)).await;
+    assert_eq!(one(&answer), second.body["object"]);
+
+    // The disable's 200 and the enable's 200 replace the create's 201.
+    let disabled = patch(
+        &router,
+        KEY_TRUST,
+        &read(&first_id),
+        &status("disabled", 1, None),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.body);
+    let answer = get(&router, Some(KEY_TRUST), &read(&first_id)).await;
+    assert_eq!(one(&answer), disabled.body["object"]);
+    let enabled = patch(
+        &router,
+        KEY_TRUST,
+        &read(&second_id),
+        &status("enabled", 1, Some(true)),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{:?}", enabled.body);
+    let answer = get(&router, Some(KEY_TRUST), &read(&second_id)).await;
+    assert_eq!(one(&answer), enabled.body["object"]);
+    assert_eq!(answer.body["status"], "enabled");
+    assert_eq!(answer.body["revision"], 2);
+
+    // A pending create is no version (404) until approved; then the
+    // approve's object.
+    set_policy(&pool, true, false).await;
+    let (operation, echo) =
+        pending_operation(&post(&router, KEY_TRUST, VERSIONS_A, &create("k1", "enabled")).await);
+    let approved = post(
+        &router,
+        KEY_SEC,
+        &format!("{OP_A}/{operation}/approve"),
+        &echo,
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    let third_id = approved.body["object"]["id"].as_str().unwrap().to_owned();
+    let answer = get(&router, Some(KEY_TRUST), &read(&third_id)).await;
+    assert_eq!(one(&answer), approved.body["object"]);
+
+    // Each element of the list is the single read's object, and the reads
+    // are the writes' last answers; no key set; a query changes nothing.
+    let before = snapshot(&pool).await;
+    let versions = listed(&router, KEY_TRUST, VERSIONS_A).await;
+    assert_eq!(versions.len(), 3);
+    let written = [
+        (&first_id, &disabled.body["object"]),
+        (&second_id, &enabled.body["object"]),
+        (&third_id, &approved.body["object"]),
+    ];
+    for version in &versions {
+        let id = version["id"].as_str().unwrap();
+        let (_, object) = written.iter().find(|(written, _)| *written == id).unwrap();
+        for query in ["", "?limit=x", "?after=a%00b&x=1"] {
+            let uri = format!("{}{query}", read(id));
+            let answer = get(&router, Some(KEY_TRUST), &uri).await;
+            assert_eq!(&one(&answer), version, "{uri}");
+            assert_eq!(&answer.body, *object, "{uri}");
+            let text = answer.body.to_string();
+            assert!(!text.contains(A_X) && !text.contains(B_X), "{text}");
+            assert!(
+                !text.contains("public_jwks") && !text.contains("\"keys\""),
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    db.drop([pool]).await;
+}
+
+/// The single version read has the versions read's checks in its order,
+/// with the same bytes: 401 for a peer that authenticates no one and 403
+/// for a usable one without the tenant's `trust_admin` (an instance
+/// `security_admin`, an `auditor`, another tenant's `trust_admin`, on
+/// another tenant's path and on a tenant that does not exist), both before
+/// any target is read, so the same on a missing version; then 404 for a
+/// keyset the tenant does not hold, then 404 for a version its keyset does
+/// not hold (another keyset's, another tenant's, a missing one), the same
+/// bytes each time. A disabled tenant's version is still read. The path
+/// with a trailing slash, or a segment more, is the router's 404, and a
+/// write method other than the `PATCH` the fallback's. A store that cannot
+/// be reached is 503. Nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_version_read_has_the_versions_reads_checks_in_its_order() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    set_policy(&pool, false, false).await;
+    let v1 = created(&router, VERSIONS_A, &create("k1", "enabled")).await;
+    let ks_2 = "/admin/v1/tenants/ten_a/keysets/ks_2/versions";
+    let v2 = created(&router, ks_2, &create("k1", "enabled")).await;
+    let ks_b = post(
+        &router,
+        KEY_TRUST_B,
+        "/admin/v1/tenants/ten_b/keysets/ks_b/versions",
+        &create("k1", "enabled"),
+    )
+    .await;
+    assert_eq!(ks_b.status, StatusCode::CREATED, "{:?}", ks_b.body);
+    let vb = ks_b.body["object"]["id"].as_str().unwrap().to_owned();
+    let uri = |tenant: &str, keyset: &str, version: &str| {
+        format!("/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}")
+    };
+    let own = uri("ten_a", "ks_1", &v1);
+    let missing = uri("ten_a", "ks_1", "kver_missing");
+    let before = snapshot(&pool).await;
+
+    for tenant_status in ["enabled", "disabled"] {
+        set_tenant(&pool, "ten_a", tenant_status).await;
+        let before = snapshot(&pool).await;
+        let object = one(&get(&router, Some(KEY_TRUST), &own).await);
+        assert_eq!(object["id"], v1.as_str());
+        assert_eq!(one(&get(&router, Some(KEY_BOTH), &own).await), object);
+        for target in [&own, &missing] {
+            // The list's denials, on an existing and on a missing version.
+            for key in [None, Some(KEY_UNKNOWN), Some(KEY_OFF)] {
+                for path in [target.as_str(), VERSIONS_A] {
+                    assert_error(
+                        &get(&router, key, path).await,
+                        StatusCode::UNAUTHORIZED,
+                        "unauthenticated",
+                    );
+                }
+            }
+            for key in [KEY_SEC, KEY_AUD, KEY_TRUST_B] {
+                for path in [target.as_str(), VERSIONS_A] {
+                    assert_error(
+                        &get(&router, Some(key), path).await,
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                    );
+                }
+            }
+        }
+        for (key, path) in [
+            // A tenant that does not exist: no binding names it.
+            (KEY_TRUST, uri("ten_x", "ks_1", &v1)),
+            // Another tenant's path, with the caller's own version and with
+            // that tenant's.
+            (KEY_TRUST, uri("ten_b", "ks_1", &v1)),
+            (KEY_TRUST, uri("ten_b", "ks_b", &vb)),
+            (KEY_TRUST_B, uri("ten_a", "ks_1", &v1)),
+            (KEY_TRUST_B, uri("ten_a", "ks_b", &vb)),
+        ] {
+            assert_error(
+                &get(&router, Some(key), &path).await,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            );
+        }
+        for (key, path) in [
+            (KEY_TRUST, missing.clone()),
+            // A keyset the tenant does not hold, with a version or not.
+            (KEY_TRUST, uri("ten_a", "ks_missing", &v1)),
+            (KEY_TRUST, uri("ten_a", "ks_b", &vb)),
+            // Another keyset's version of the tenant, on each path.
+            (KEY_TRUST, uri("ten_a", "ks_2", &v1)),
+            (KEY_TRUST, uri("ten_a", "ks_1", &v2)),
+            // Another tenant's version on the caller's own keyset.
+            (KEY_TRUST, uri("ten_a", "ks_1", &vb)),
+            (KEY_TRUST_B, uri("ten_b", "ks_b", &v1)),
+            (KEY_TRUST_B, uri("ten_b", "ks_1", &v1)),
+        ] {
+            assert_error(
+                &get(&router, Some(key), &path).await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            );
+        }
+        // The router's own answers: a trailing slash or a segment more is
+        // 404 with a peer and 401 without; a method the path does not
+        // serve is the fallback's 404.
+        for path in [format!("{own}/"), format!("{own}/x")] {
+            assert_error(
+                &get(&router, Some(KEY_TRUST), &path).await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            );
+            assert_error(
+                &get(&router, None, &path).await,
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+            );
+        }
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let answer = send(&router, Some(KEY_TRUST), method, &own, "{}").await;
+            assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+        }
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The store cannot be reached: 503 without `Retry-After`.
+    let closed = db.pool().await;
+    let unreachable = crate::router(&closed);
+    closed.close().await;
+    let answer = get(&unreachable, Some(KEY_TRUST), &own).await;
+    assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
+    assert_eq!(answer.retry_after, None);
+    db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
 // The versions read's provenance budget
 
 /// The page budget (public-api, the keyset versions row): 1 MiB of the
@@ -2755,7 +3000,8 @@ async fn numbers_beyond_64_bits_keep_each_versions_page_within_1_mib() {
 /// `SELECT` on `trust_keyset_version` narrowed to every column but
 /// `public_jwks` (so the database refuses any statement that names it, as
 /// the control shows), the read as that role answers exactly what it
-/// answers as the owner, page by page.
+/// answers as the owner, page by page, and so does the single version read
+/// of each version.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn the_versions_read_never_reads_a_key_set() {
@@ -2796,6 +3042,15 @@ async fn the_versions_read_never_reads_a_key_set() {
         assert_eq!(owner.0.len(), count, "{query}");
         assert_eq!(page(&get(&as_runtime, Some(KEY_TRUST), &uri).await), owner);
     }
+    // The single version read too, and its 404.
+    for version in listed(&router, KEY_TRUST, VERSIONS_A).await {
+        let uri = version_uri("ks_1", version["id"].as_str().unwrap());
+        let answer = get(&as_runtime, Some(KEY_TRUST), &uri).await;
+        assert_eq!(one(&answer), version);
+    }
+    let missing = version_uri("ks_1", "kver_missing");
+    let answer = get(&as_runtime, Some(KEY_TRUST), &missing).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
     db.drop([pool, runtime]).await;
 }
 

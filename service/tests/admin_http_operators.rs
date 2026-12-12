@@ -5,7 +5,9 @@
 //! enable and disable, each applied (the gate off, or `single_actor_mode`)
 //! and, for the widening ones, pending under the gate (202) and then
 //! approved, cancelled or rejected through the operation routes; the three
-//! lists; the request checks (400), the acknowledgement (422), the
+//! lists; the single-object reads of an operator, a credential and a role
+//! binding (the object the writes answer and the list lists, with the
+//! lists' checks in their order); the request checks (400), the acknowledgement (422), the
 //! credential and role checks (401, 403), a missing target (404), a replay
 //! (409), a disabled tenant (409) and the last instance `security_admin`
 //! (409), each refusal writing nothing; the approve's answers for an
@@ -1116,6 +1118,288 @@ async fn the_lists_page_and_need_an_instance_security_admin() {
             let answer = get(&router, KEY_SEC1, &format!("{uri}?{query}")).await;
             assert_error(&answer, StatusCode::BAD_REQUEST, "invalid_request");
         }
+    }
+    db.drop([pool]).await;
+}
+
+/// `GET uri` as `key`: 200 and the bare object, whatever the query (one is
+/// ignored).
+async fn read_one(router: &Router, key: &str, uri: &str) -> Value {
+    let answer = get(router, key, uri).await;
+    assert_status(&answer, StatusCode::OK);
+    for query in ["limit=x", "after=a%00b&x=1"] {
+        let again = get(router, key, &format!("{uri}?{query}")).await;
+        assert_status(&again, StatusCode::OK);
+        assert_eq!(again.body, answer.body, "{uri}?{query}");
+    }
+    answer.body
+}
+
+/// The element of the list `uri` (read in one page by `KEY_SEC1`) under
+/// `member` whose ID is `id`.
+async fn element(router: &Router, uri: &str, member: &str, id: &Value) -> Value {
+    let answer = get(router, KEY_SEC1, &format!("{uri}?limit=500")).await;
+    assert_status(&answer, StatusCode::OK);
+    let elements = answer.body[member].as_array().unwrap();
+    let found: Vec<&Value> = elements.iter().filter(|e| e["id"] == *id).collect();
+    assert_eq!(found.len(), 1, "{uri}: {id}");
+    found[0].clone()
+}
+
+/// The single-object reads answer the bare object the row's writes
+/// answered last, each time: the enrollment's operator and credential, a
+/// credential add's (applied and approved), a revocation's, a disable's,
+/// a binding create's (applied and approved), enable's and disable's. An
+/// operator and a binding are exactly the element their list lists; a
+/// credential is its add's and revocation's object, of which the list's
+/// summary is the other members. No read writes anything.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_single_reads_answer_the_object_the_writes_and_the_lists_answer() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let summary = names(&["id", "admin_id", "status", "revoked_at"]);
+    let credential_members = names(&[
+        "id",
+        "admin_id",
+        "public_identity",
+        "trust_anchor_ref",
+        "status",
+        "revoked_at",
+    ]);
+
+    // An enrollment applied at once: its two rows.
+    set_policy(&pool, false, false).await;
+    let enrolled = applied(
+        &post(&router, KEY_SEC1, OPERATORS, &key_body(1)).await,
+        StatusCode::CREATED,
+    );
+    let admin = enrolled["operator"]["id"].as_str().unwrap().to_owned();
+    let operator_uri = format!("{OPERATORS}/{admin}");
+    let credentials = format!("{operator_uri}/credentials");
+    let first = enrolled["credential"]["id"].as_str().unwrap().to_owned();
+    let before = snapshot(&pool).await;
+    let operator = read_one(&router, KEY_SEC1, &operator_uri).await;
+    assert_eq!(operator, enrolled["operator"]);
+    assert_eq!(
+        element(&router, OPERATORS, "operators", &operator["id"]).await,
+        operator
+    );
+    let credential = read_one(&router, KEY_SEC2, &format!("{credentials}/{first}")).await;
+    assert_eq!(credential, enrolled["credential"]);
+    assert_eq!(members(&credential), credential_members);
+    assert_eq!(snapshot(&pool).await, before);
+
+    // A credential add applied at once, then one approved.
+    let added = applied(
+        &post(&router, KEY_SEC1, &credentials, &key_body(2)).await,
+        StatusCode::CREATED,
+    );
+    set_policy(&pool, true, false).await;
+    let answer = post(&router, KEY_SEC1, &credentials, &key_body(3)).await;
+    let operation = pending(&answer, "operator_credential_add", &ADD_PLAN);
+    let pending_id = plan(&operation)["credential_id"].clone();
+    let pending_uri = format!("{credentials}/{}", pending_id.as_str().unwrap());
+    // Not a credential until approved.
+    let answer = get(&router, KEY_SEC1, &pending_uri).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    let approved_credential = approved(&approve(&router, KEY_SEC2, &operation).await, &operation);
+    for object in [&added, &approved_credential] {
+        let id = object["id"].as_str().unwrap();
+        let read = read_one(&router, KEY_SEC1, &format!("{credentials}/{id}")).await;
+        assert_eq!(&read, object);
+        // The list's summary: the same values, without the public identity
+        // and the trust anchor reference.
+        let listed = element(&router, &credentials, "credentials", &object["id"]).await;
+        assert_eq!(members(&listed), summary);
+        for name in &summary {
+            assert_eq!(listed[name], read[name], "{name}");
+        }
+    }
+
+    // The revocation's 200 and the disable's 200 replace the earlier ones.
+    let id = added["id"].as_str().unwrap();
+    let revoked = applied(
+        &patch(
+            &router,
+            KEY_SEC1,
+            &format!("{credentials}/{id}"),
+            &disabled(),
+        )
+        .await,
+        StatusCode::OK,
+    );
+    let read = read_one(&router, KEY_SEC1, &format!("{credentials}/{id}")).await;
+    assert_eq!(read, revoked);
+    assert_eq!(read["status"], "disabled");
+    assert_eq!(read["revoked_at"], micros(HOUR));
+    let listed = element(&router, &credentials, "credentials", &revoked["id"]).await;
+    for name in &summary {
+        assert_eq!(listed[name], read[name], "{name}");
+    }
+    let disabled_operator = applied(
+        &patch(&router, KEY_SEC1, &operator_uri, &disabled()).await,
+        StatusCode::OK,
+    );
+    let read = read_one(&router, KEY_SEC1, &operator_uri).await;
+    assert_eq!(read, disabled_operator);
+    assert_eq!(read["status"], "disabled");
+    assert_eq!(
+        element(&router, OPERATORS, "operators", &read["id"]).await,
+        read
+    );
+
+    // A binding create approved, then one applied at once; an enable and
+    // a disable.
+    let body = binding_body("adm_aud", "trust_admin", Some("ten_a"));
+    let operation = pending(
+        &post(&router, KEY_SEC1, ROLES, &body).await,
+        "operator_role_binding_create",
+        &BINDING_PLAN,
+    );
+    let binding_uri = format!(
+        "{ROLES}/{}",
+        plan(&operation)["binding_id"].as_str().unwrap()
+    );
+    let answer = get(&router, KEY_SEC1, &binding_uri).await;
+    assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    let created = approved(&approve(&router, KEY_SEC2, &operation).await, &operation);
+    let read = read_one(&router, KEY_SEC1, &binding_uri).await;
+    assert_eq!(read, created);
+    assert_eq!(
+        element(&router, ROLES, "operator_roles", &read["id"]).await,
+        read
+    );
+    set_policy(&pool, false, false).await;
+    let body = binding_body("adm_aud", "client_admin", Some("ten_b"));
+    let created = applied(
+        &post(&router, KEY_SEC1, ROLES, &body).await,
+        StatusCode::CREATED,
+    );
+    let uri = format!("{ROLES}/{}", created["id"].as_str().unwrap());
+    assert_eq!(read_one(&router, KEY_SEC2, &uri).await, created);
+    let off = format!("{ROLES}/rb_aud_off");
+    for (status, revision) in [("enabled", 1), ("disabled", 2)] {
+        let body = binding_status(status, revision, true);
+        let written = applied(&patch(&router, KEY_SEC1, &off, &body).await, StatusCode::OK);
+        let read = read_one(&router, KEY_SEC1, &off).await;
+        assert_eq!(read, written);
+        assert_eq!(read["status"], status);
+        assert_eq!(read["revision"], revision + 1);
+        assert_eq!(
+            element(&router, ROLES, "operator_roles", &read["id"]).await,
+            read
+        );
+    }
+    let before = snapshot(&pool).await;
+    for uri in [operator_uri.clone(), format!("{credentials}/{first}"), off] {
+        read_one(&router, KEY_SEC1, &uri).await;
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// The single-object reads have their lists' checks in their order, with
+/// the same bytes: 401 for a peer that authenticates no one (none, an
+/// unknown key, a disabled credential), 403 for a usable one without the
+/// instance `security_admin` role (an instance `auditor`, a tenant's
+/// `trust_admin`), each before any row is read, so the same on a missing
+/// row; then 404 for a missing operator, credential or binding, and for a
+/// credential under another operator's path, or a missing one's, the bytes
+/// of a missing one. The path with a trailing slash, or a segment more, is
+/// the router's 404, and a write method other than the `PATCH` the
+/// fallback's. A store that cannot be reached is 503. Nothing is written.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_single_reads_have_the_lists_checks_in_their_order() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let before = snapshot(&pool).await;
+    let operator = "/admin/v1/operators/adm_trust";
+    let credential = "/admin/v1/operators/adm_trust/credentials/crd_adm_trust";
+    let binding = "/admin/v1/operator-roles/rb_adm_trust";
+    let missing = [
+        "/admin/v1/operators/adm_none",
+        "/admin/v1/operators/adm_trust/credentials/crd_none",
+        "/admin/v1/operators/adm_none/credentials/crd_adm_trust",
+        "/admin/v1/operators/adm_aud/credentials/crd_adm_trust",
+        // A binding ID, not a credential's, and the other way round.
+        "/admin/v1/operators/adm_trust/credentials/rb_adm_trust",
+        "/admin/v1/operator-roles/crd_adm_trust",
+        "/admin/v1/operator-roles/rb_none",
+    ];
+    assert_eq!(
+        read_one(&router, KEY_SEC1, operator).await,
+        json!({"id": "adm_trust", "status": "enabled", "created_at": micros(0)})
+    );
+    assert_eq!(
+        read_one(&router, KEY_SEC2, credential).await,
+        json!({
+            "id": "crd_adm_trust", "admin_id": "adm_trust", "public_identity": KEY_TRUST,
+            "trust_anchor_ref": ANCHOR, "status": "enabled", "revoked_at": null,
+        })
+    );
+    assert_eq!(
+        read_one(&router, KEY_SEC1, binding).await,
+        json!({
+            "id": "rb_adm_trust", "admin_id": "adm_trust", "role": "trust_admin",
+            "tenant_id": "ten_a", "status": "enabled", "revision": 1,
+        })
+    );
+    // A disabled credential is still read.
+    let off = read_one(
+        &router,
+        KEY_SEC1,
+        "/admin/v1/operators/adm_off/credentials/crd_adm_off",
+    )
+    .await;
+    assert_eq!(off["status"], "disabled");
+    for uri in missing {
+        let answer = get(&router, KEY_SEC1, uri).await;
+        assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+    }
+    let lists = [
+        OPERATORS,
+        "/admin/v1/operators/adm_trust/credentials",
+        ROLES,
+    ];
+    for uri in [operator, credential, binding]
+        .into_iter()
+        .chain(missing)
+        .chain(lists)
+    {
+        for key in [None, Some(KEY_UNKNOWN), Some(KEY_OFF)] {
+            let answer = send(&router, key, Method::GET, uri, "").await;
+            assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+        }
+        for key in [KEY_AUD, KEY_TRUST] {
+            let answer = get(&router, key, uri).await;
+            assert_error(&answer, StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
+    for uri in [operator, credential, binding] {
+        for path in [format!("{uri}/"), format!("{uri}/x")] {
+            let answer = get(&router, KEY_SEC1, &path).await;
+            assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+            let answer = send(&router, None, Method::GET, &path, "").await;
+            assert_error(&answer, StatusCode::UNAUTHORIZED, "unauthenticated");
+        }
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let answer = send(&router, Some(KEY_SEC1), method, uri, "{}").await;
+            assert_error(&answer, StatusCode::NOT_FOUND, "not_found");
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+
+    // The store cannot be reached: 503 without `Retry-After`.
+    let closed = db.pool().await;
+    let unreachable = crate::router(&closed);
+    closed.close().await;
+    for uri in [operator, credential, binding] {
+        let answer = get(&unreachable, KEY_SEC1, uri).await;
+        assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
+        assert_eq!(answer.retry_after, None);
     }
     db.drop([pool]).await;
 }
