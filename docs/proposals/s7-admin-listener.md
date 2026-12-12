@@ -120,8 +120,11 @@ in-flight request cap (11). Done in S7a-4 (`admin_http/serve.rs`): D is
 budgeted per route class, one phase per sequential pool acquisition with
 its bounded transaction, D = phases × (acquire timeout + statement bound)
 + 10 s once (`request_deadline`, `DEADLINE_MARGIN`); the phases are read
-from the handlers, and one table keyed by route class holds every routed
-method and path once (a unit test checks it against the router):
+from the handlers, and each route is registered with its class in the one
+route table the router is built from (`registered`, `admin_http/mod.rs`),
+which the serve loop's classifier (`route_class`) reads too, so the serve
+loop keeps no second route list (review of #361; unit tests check the
+classifier against a router of the same routes):
 
 | Class | Routes | Phases | D by default | D at the maximum bounds |
 | --- | --- | --- | --- | --- |
@@ -473,7 +476,7 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
 2. The `FOR SHARE` starvation note (same bullet, (2)): stays a note.
 3. `GET /admin/v1/instance-identity` (tasks §13 "Instance identity read"):
    done, on the admin router (`service/src/admin_http/identity.rs`, its
-   own read table `IDENTITY_READ_ROUTES`, a read of the deadline table);
+   own read table `IDENTITY_READ_ROUTES`, registered in the read class);
    the remote client sends it first on every connection.
 4. Single-object `GET`s, item (l): done (#346).
 5. **Item 9, ruled:** S7 fixes the remote client's wait defaults: its idle
