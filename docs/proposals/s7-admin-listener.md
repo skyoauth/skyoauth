@@ -1264,13 +1264,19 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    always run, the fixture is required); TLS 1.2-only, ALPN `h2`-only
    and no-ALPN clients fail (Q14);
    the CertificateRequest carries no CA names (Q14) and its
-   `signature_algorithms` is exactly the advertised list of 7.2 (ruled,
-   Q12), in the issuer-chain handshakes above too: the test client's
-   certificate resolver records the `root_hint_subjects` and `sigschemes`
-   that `rustls` passes to `ResolvesClientCert::resolve` and the test
-   asserts both, since the single-certificate resolver the other tests
-   use ignores the offered list, so an interop test alone would pass
-   with a wrong list (review of PR #362, head efdee4e); no ticket is sent, a
+   `signature_algorithms` is exactly the full advertised list of 7.2, all
+   10 schemes (ruled, Q12), in the issuer-chain handshakes above too. The
+   test reads that list from the CertificateRequest itself (the server
+   config or a recorded handshake message), before the client filters it:
+   `rustls` drops the three RSA PKCS#1 schemes (TLS 1.3 does not allow them
+   for handshake signatures) before it calls the client's resolver, so the
+   resolver sees only the TLS 1.3 subset, 7 schemes. The test client's
+   certificate resolver therefore records the `root_hint_subjects` and
+   `sigschemes` passed to `ResolvesClientCert::resolve` and asserts the
+   subset of 7 and the empty CA hints there, nothing more. The
+   single-certificate resolver the other tests use ignores the offered
+   list, so an interop test alone would pass with a wrong list (review of
+   PR #362, head 889f3ad); no ticket is sent, a
    second connection is a full handshake. Database tests through the real
    acceptor: a credential stored under reference A, a client verifying
    under B only, 401 on a route that would give 200 or 403; a `flagged`
