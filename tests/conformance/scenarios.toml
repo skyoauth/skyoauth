@@ -590,6 +590,8 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_trust_source_reads_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_policy_read_is_one_403_for_every_credential_but_an_instance_security_admin",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_policy_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_the_role",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_the_identity_read_is_every_bound_operators_and_no_header_changes_it",
+  "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_each_lever_flips_the_identity_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_a_binding",
   "nextest:skyoauth-scenarios/pg/security::a22_wire::a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential_before_its_503",
 ]
 
