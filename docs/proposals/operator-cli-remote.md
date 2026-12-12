@@ -600,6 +600,18 @@ or any other value counts as without ([HTTP](#http), "Kept:
 `Retry-After`"). Neither is replayed automatically: one write per
 invocation, and a later run is the operator's.
 
+**The listener's caps, as the client meets them** ([the S7 listener
+note](s7-admin-listener.md), 7.3; S7b-1): a handshake over the listener's
+per-source cap (4 handshakes in flight from one source address) or its
+handshake sub-budget is closed at once, no byte sent (exit 6, nothing
+changed); a request over its in-flight cap gets the 503 with
+`Retry-After: 1` above (exit 1), with `Connection: close` when its body
+was over 8 KiB or chunked; a body the client does not finish sending
+within the listener's body read timeout (10 s by default) gets 400
+`invalid_request` and the connection closes. Caveat: behind SNAT or an L4
+balancer without PROXY protocol every client is one source, and the
+per-source cap acts as a global cap of 4.
+
 **Total wait, derived** (lead ruling, 2026-12-12): `--total-wait`
 defaults to 300 s, derived from the same class table for the longest
 command, an approve, whose phases are two connections (resolve, connect,

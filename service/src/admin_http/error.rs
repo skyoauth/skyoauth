@@ -148,8 +148,10 @@ impl AdminHttpError {
         Self { code, retry: false }
     }
 
-    /// A retryable 503 with `Retry-After`.
-    const fn retry(code: ErrorCode) -> Self {
+    /// A retryable 503 with `Retry-After`. Also the serve loop's answer to
+    /// a request that finds the in-flight request cap full
+    /// (`admin_http::serve`), of `auth_unavailable`.
+    pub(super) const fn retry(code: ErrorCode) -> Self {
         Self { code, retry: true }
     }
 
