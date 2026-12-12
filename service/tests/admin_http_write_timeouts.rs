@@ -3,7 +3,9 @@
 //! with `tower::ServiceExt::oneshot` through the tests' fake acceptor
 //! (`admin_http::test_support::with_admin_peer`), with a test's bounds
 //! (`AdminState::with_write_timeouts`): a `lock_timeout` of 200 ms and a
-//! `statement_timeout` of 5 s, or the two the other way round.
+//! `statement_timeout` of 5 s, or the two the other way round. Every
+//! connection of the tests' pools starts with both session timeouts set to
+//! 0 (none), a known baseline whatever the login role's own settings are.
 //!
 //! While a second session holds, uncommitted, a row a write locks (the
 //! tenant row's status `UPDATE`, the policy row, the caller's credential
@@ -65,7 +67,7 @@ use skyoauth_service::{
         registry::{ChainVerdict, verify_audit_chain},
     },
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Transaction, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
@@ -133,12 +135,35 @@ fn bounded(state: &AdminState, lock: Duration, statement: Duration) -> Router {
     admin_router(state.clone().with_write_timeouts(lock, statement))
 }
 
+/// A pool of `db`'s database whose every connection starts with no
+/// `lock_timeout` and no `statement_timeout` (0): a known baseline, so
+/// that a login role or a database with timeouts of its own cannot change
+/// the writes' bounds (the minimum rule) nor the holders' waits, and the
+/// timing assertions hold. A role's own timeouts are
+/// `admin_http_role_timeouts.rs`'s.
+async fn pool_without_timeouts(db: &TestDb) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::raw_sql("SET lock_timeout = 0; SET statement_timeout = 0")
+                    .execute(conn)
+                    .await
+                    .map(drop)
+            })
+        })
+        .connect_with(db.connect_options())
+        .await
+        .unwrap()
+}
+
 /// The seeded database (plain SQL): the policy row (revision 1, the gate
 /// off), the tenant `ten_a` with the keyset `ks_1`, the egress entry of
 /// [`DISCOVERY`], and the operators of [`KEY_TRUST`] and [`KEY_SEC`].
 async fn seeded() -> (TestDb, PgPool) {
     let db = TestDb::create().await;
-    let pool = db.pool().await;
+    let pool = pool_without_timeouts(&db).await;
     persistence::migrate(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO instance_security_policy \
@@ -514,7 +539,7 @@ async fn set_gate(pool: &PgPool, on: bool) {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_tenant_row_bounds_the_source_writes() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let state = state(&pool);
     let router = bounded(&state, LOCK, STATEMENT);
     let object = applied(
@@ -585,7 +610,7 @@ async fn a_held_tenant_row_bounds_the_source_writes() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_policy_row_bounds_the_toggle_and_the_source_writes() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let object = applied(
         &post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await,
@@ -637,7 +662,7 @@ async fn a_held_policy_row_bounds_the_toggle_and_the_source_writes() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_operator_row_bounds_the_operators_writes() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let object = applied(
         &post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await,
@@ -684,7 +709,7 @@ async fn a_held_operator_row_bounds_the_operators_writes() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_keyset_row_bounds_the_keyset_version_create() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let before = snapshot(&pool).await;
     let holder = hold(
@@ -722,7 +747,7 @@ async fn a_held_keyset_row_bounds_the_keyset_version_create() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_lock_bounds_the_approve_cancel_and_reject() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     set_gate(&pool, true).await;
     let (approved, echo) = pending(&post(&router, KEY_TRUST, SOURCES_A, &oidc("one")).await);
@@ -839,7 +864,7 @@ async fn sent_while_watching(
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_timeout_after_the_writes_own_statements_rolls_them_back() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let state = state(&pool);
     let router = bounded(&state, LOCK, STATEMENT);
     // A longer bound while the test watches the write's locks.
@@ -903,7 +928,7 @@ async fn a_timeout_after_the_writes_own_statements_rolls_them_back() {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_held_for_share_lock_blocks_no_write() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     let object = applied(
         &post(&router, KEY_TRUST, SOURCES_A, &oidc("source-1")).await,
@@ -977,7 +1002,7 @@ fn is_path_of(pattern: &str, uri: &str) -> bool {
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_timeout() {
     let (db, pool) = seeded().await;
-    let holders = db.pool().await;
+    let holders = pool_without_timeouts(&db).await;
     let router = bounded(&state(&pool), LOCK, STATEMENT);
     for (admin, key, role) in [
         ("adm_sec2", KEY_SEC2, "security_admin"),
