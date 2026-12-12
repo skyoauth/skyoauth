@@ -747,11 +747,14 @@
 //! checks makes the status itself say nothing more than the caller may
 //! know: the peer first (401), then a malformed path, query or body (400)
 //! and an unknown path or method (404), which the router answers from the
-//! request alone, then the operator's credential (401) and authorization (403),
-//! before any target is read, then the target (404, the same bytes for a
+//! request alone, then the anchored check of the peer's trust anchor
+//! references (401) and the operator's credential (401) and authorization
+//! (403), before any target is read, then the target (404, the same bytes for a
 //! missing object and for one outside the caller's scope). A 400 or the
 //! router's 404 before the authorization tells a caller nothing of the
-//! store: both depend on the request's bytes only.
+//! store: both depend on the request's bytes only. So a malformed write
+//! body from a peer whose anchor does not match is 400 `invalid_request`,
+//! not 401: the body is parsed before the store is read.
 //!
 //! **401 versus 403** (ERR-001, ERR-010, ERR-011). 401 `unauthenticated` is
 //! a request without a verified peer identity ([`AdminPeer`] absent: no
@@ -766,8 +769,10 @@
 //! verified identity that names no usable credential: none that is enabled
 //! and unrevoked, of an enabled operator
 //! ([`authenticate_operator`](crate::persistence::registry::authenticate_operator)).
-//! An identity with no credential row passes the anchored check and gets
-//! the last of these, the same bytes.
+//! A checked peer whose identity has no credential row is refused by the
+//! anchored check itself, the same bytes: in a write's `READ COMMITTED`
+//! transaction a credential committed after the check would otherwise be
+//! authenticated by the next statement with its anchor never compared.
 //! A usable credential without a binding of the needed role and scope is
 //! 403 `forbidden`, one value for every cause. The 401s are the same
 //! bytes. Telling a 401 from a 403 is no oracle: the peer proved possession
@@ -791,7 +796,6 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
-//! | (request) | a peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under (the anchored check, in the request's first transaction, before the credential and the binding are read: a binding that would answer 200 or 403 is never reached) | 401 | `unauthenticated` |
 //! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read or an operator read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
@@ -801,6 +805,7 @@
 //! | (operator credential) | a credential that is not the path operator's (after the library call authorized the caller; on its `Ok`, and on `StaleRevision` and `LastSecurityAdmin`) | 404 | `not_found` |
 //! | (keyset version) | a version that is not on the path's keyset (after the library call authorized the caller; on its `Ok`, and on the errors only a read of the version can give: `StaleRevision`, `Overlap`, `TooManyEnabledVersions`, `StoredVersion`, `StoredFingerprintMismatch`) | 404 | `not_found` |
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
+//! | (read, write) | a checked peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under, or that has no credential row (the anchored check, in the request's first transaction, after the request's bytes are checked and before the credential and the binding are read: a binding that would answer 200 or 403 is never reached; a malformed body is still 400 first) | 401 | `unauthenticated` |
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
 //! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
 //! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; `55P03`, `57014` (the write's lock or statement timeout, a deferred trigger's wait at `COMMIT` say) 503 + `Retry-After: 1`, rolled back; any other as its row | |

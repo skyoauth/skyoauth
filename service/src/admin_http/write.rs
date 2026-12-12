@@ -722,7 +722,7 @@ mod tests {
 
     use super::*;
     use crate::admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ErrorCode, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES,
         OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
@@ -3250,20 +3250,30 @@ mod tests {
         /// before any ID is generated or the call runs, and nothing is
         /// written; a set that holds it ([`MATCHING`]) writes, as the
         /// unchecked peer does. The reference compared is the credential's
-        /// own: a credential under another reference passes with that one
-        /// only. A peer with no credential row answers the 401 of an
-        /// unknown credential whatever its references, the same bytes.
+        /// own, the one the peer's identity names: a credential under
+        /// another reference passes with that one only, also when its
+        /// operator holds a second credential under the other (`adm_two`,
+        /// whose `key_two_a` is under [`ANCHOR`] and `key_two_b` under
+        /// `deployment/other-ca`). A peer with no credential row is 401
+        /// whatever its references, the same bytes. A malformed body is
+        /// 400 first, mismatched or not: the request's bytes are checked
+        /// before the store.
         #[tokio::test]
         #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
         async fn a_mismatched_anchor_is_401_before_the_write() {
             let db = Db::create().await;
             sqlx::raw_sql(
-                "INSERT INTO admin_identity (id, status, created_at) \
-                   VALUES ('adm_other', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                "INSERT INTO admin_identity (id, status, created_at) VALUES \
+                   ('adm_other', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'), \
+                   ('adm_two', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
                  INSERT INTO admin_credential \
-                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
-                   VALUES ('crd_adm_other', 'adm_other', 'key_adm_other', 'ed25519', \
-                   'deployment/other-ca', 'enabled');",
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) VALUES \
+                   ('crd_adm_other', 'adm_other', 'key_adm_other', 'ed25519', \
+                    'deployment/other-ca', 'enabled'), \
+                   ('crd_two_a', 'adm_two', 'key_two_a', 'ed25519', \
+                    'deployment/operator-ca', 'enabled'), \
+                   ('crd_two_b', 'adm_two', 'key_two_b', 'ed25519', \
+                    'deployment/other-ca', 'enabled');",
             )
             .execute(db.pool())
             .await
@@ -3292,9 +3302,25 @@ mod tests {
                 refused(KEY, refs).await;
             }
             refused("key_adm_other", &[ANCHOR]).await;
+            refused("key_two_b", &[ANCHOR]).await;
+            refused("key_two_a", &["deployment/other-ca"]).await;
             refused("key_unknown", &[ANCHOR]).await;
             refused("key_unknown", &[]).await;
             assert_eq!(rows(db.pool(), "anchored").await, 0);
+            // The body first: a malformed one is 400 from any peer.
+            for refs in [MISMATCHED[0], MISMATCHED[1], MATCHING[0]] {
+                let (status, _, answer) = send_as(
+                    &state,
+                    KEY,
+                    Some(refs),
+                    Method::POST,
+                    PROBES,
+                    r#"{"name":"anchored","expected_revision":0,"unknown":1}"#,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{refs:?}");
+                assert_eq!(answer, error("invalid_request"), "{refs:?}");
+            }
 
             let written = |identity: &'static str, refs: Option<&'static [&'static str]>| {
                 let state = state.clone();
@@ -3314,10 +3340,275 @@ mod tests {
             }
             written(KEY, None).await;
             written("key_adm_other", Some(&["deployment/other-ca"])).await;
+            written("key_two_a", Some(&[ANCHOR])).await;
+            written("key_two_b", Some(&["deployment/other-ca"])).await;
             assert_eq!(
                 rows(db.pool(), "anchored").await,
-                i64::try_from(MATCHING.len()).unwrap() + 2
+                i64::try_from(MATCHING.len()).unwrap() + 4
             );
+            db.drop().await;
+        }
+
+        /// [`AdminPeer::check_anchor`] on its own: a checked peer passes only
+        /// with its credential's own reference; a peer with no credential
+        /// row is refused, never passed on to the caller's check; the
+        /// unchecked peer passes, with no statement (it passes on a closed
+        /// connection too).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_anchored_check_refuses_a_missing_credential() {
+            let db = Db::create().await;
+            let mut connection = db.pool().acquire().await.unwrap();
+            for (identity, refs, expected) in [
+                (KEY, Some(&[ANCHOR][..]), Ok(())),
+                (
+                    KEY,
+                    Some(&["deployment/other-ca"][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (KEY, Some(&[][..]), Err(AdminHttpError::UNAUTHENTICATED)),
+                (
+                    "key_unknown",
+                    Some(&[ANCHOR][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (
+                    "key_unknown",
+                    Some(&[][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (
+                    "",
+                    Some(&[ANCHOR][..]),
+                    Err(AdminHttpError::UNAUTHENTICATED),
+                ),
+                (KEY, None, Ok(())),
+                ("key_unknown", None, Ok(())),
+            ] {
+                let peer = peer_of(identity, refs);
+                assert_eq!(
+                    peer.check_anchor(&mut connection).await,
+                    expected,
+                    "{identity} {refs:?}"
+                );
+            }
+            drop(connection);
+            db.drop().await;
+        }
+
+        /// The race a missing row would open (review of PR 360): a write's
+        /// transaction is `READ COMMITTED`, so each statement takes a new
+        /// snapshot. Another session inserts an operator and a credential
+        /// under `deployment/other-ca` and, holding `admin_identity` in
+        /// `ACCESS EXCLUSIVE` mode, keeps both uncommitted while a write
+        /// by that credential's identity, from a peer whose chain verified
+        /// under [`ANCHOR`] only, starts. The anchored check finds no row
+        /// and refuses it: 401, nothing written, also once the other session
+        /// commits. (Had the check passed the missing row on,
+        /// `authenticate_operator`, which reads `admin_identity`, would wait
+        /// for the lock, see the committed credential and authenticate it,
+        /// 201, its anchor never compared.) Then the same write is 401 by
+        /// its anchor and 201 under the credential's own reference.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_credential_committed_after_the_check_is_not_authenticated() {
+            let db = Db::create().await;
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let body = r#"{"name":"raced","expected_revision":0}"#;
+            let mut racer = db.pool().begin().await.unwrap();
+            sqlx::raw_sql(
+                "LOCK TABLE admin_identity IN ACCESS EXCLUSIVE MODE; \
+                 INSERT INTO admin_identity (id, status, created_at) \
+                   VALUES ('adm_racer', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+                   VALUES ('crd_racer', 'adm_racer', 'key_racer', 'ed25519', \
+                   'deployment/other-ca', 'enabled');",
+            )
+            .execute(&mut *racer)
+            .await
+            .unwrap();
+            let request = {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    send_as(
+                        &state,
+                        "key_racer",
+                        Some(&[ANCHOR]),
+                        Method::POST,
+                        PROBES,
+                        body,
+                    )
+                    .await
+                })
+            };
+            // Until the write ends or waits for the lock (a session of the
+            // database waiting for a lock: only the write can be).
+            let observer = db.pool().clone();
+            let waiting = async {
+                loop {
+                    let waiters: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )
+                    .fetch_one(&observer)
+                    .await
+                    .unwrap();
+                    if waiters > 0 || request.is_finished() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("the write neither ended nor waited for the lock");
+            // Let a write that waits reach its next statement's snapshot
+            // after the commit.
+            racer.commit().await.unwrap();
+            let (status, retry, answer) = tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .expect("the write hangs")
+                .unwrap();
+            assert_eq!(
+                (status, retry),
+                (StatusCode::UNAUTHORIZED, None),
+                "{answer}"
+            );
+            assert_eq!(answer, error("unauthenticated"));
+            assert_eq!(rows(db.pool(), "raced").await, 0);
+
+            let (status, _, _) = send_as(
+                &state,
+                "key_racer",
+                Some(&[ANCHOR]),
+                Method::POST,
+                PROBES,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _, answer) = send_as(
+                &state,
+                "key_racer",
+                Some(&["deployment/other-ca"]),
+                Method::POST,
+                PROBES,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(rows(db.pool(), "raced").await, 1);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The anchored check runs inside the request's bounded transaction
+        /// (the S7 note, 2(c)): with a checked peer, whose check is the
+        /// first statement to read `admin_credential`, a session holding
+        /// that table in `ACCESS EXCLUSIVE` mode holds each entry no longer
+        /// than the `lock_timeout`, 503 `auth_unavailable` with
+        /// `Retry-After: 1` within [200 ms, 2 s): a write ([`run_write`]),
+        /// every read path, a keyset version create ([`authenticate`]),
+        /// and [`authenticate`] and the approval reads called on their own.
+        /// The session's own timeouts are none ([`untimed_pool`]), so a
+        /// check run outside the bounded transaction would wait past the
+        /// test's guard. Nothing is written; once the lock is released the
+        /// same requests answer as before. The test holds `trust::keyset`'s
+        /// lock of the process-wide pools (the pending create).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_the_anchored_check() {
+            use crate::admin_http::approvals::read_approval;
+            use crate::operation::ApprovalScope;
+
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let hang = Duration::from_secs(10);
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let (approve, _) = pending_create(&state).await;
+            let operation_id = approve
+                .trim_start_matches("/admin/v1/tenants/ten_a/operations/")
+                .trim_end_matches("/approve")
+                .to_owned();
+            let state = state.with_write_timeouts(bound, Duration::from_secs(30));
+            let before = written(db.pool()).await;
+            let version = version_body();
+            let probe = r#"{"name":"locked","expected_revision":0}"#;
+            let mut requests = vec![
+                (KEY, Method::POST, PROBES.to_owned(), probe.to_owned()),
+                (
+                    KEY_TRUST,
+                    Method::POST,
+                    VERSIONS.to_owned(),
+                    version.clone(),
+                ),
+            ];
+            for path in crate::admin_http::tests::read_paths() {
+                requests.push((KEY_SEC, Method::GET, path, String::new()));
+            }
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let timed = |elapsed: Duration, case: &str| {
+                assert!(elapsed >= bound && elapsed < ceiling, "{case} {elapsed:?}");
+            };
+            for (key, method, path, body) in &requests {
+                let start = std::time::Instant::now();
+                let (status, retry, answer) = tokio::time::timeout(
+                    hang,
+                    send_as(&state, key, Some(&[ANCHOR]), method.clone(), path, body),
+                )
+                .await
+                .expect("the anchored check waits no longer than its bound");
+                assert_eq!(
+                    (status, retry.as_deref()),
+                    (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                    "{path} {answer}"
+                );
+                assert_eq!(answer, error("auth_unavailable"), "{path}");
+                timed(start.elapsed(), path);
+            }
+            let peer = peer_of(KEY_SEC, Some(&[ANCHOR]));
+            let start = std::time::Instant::now();
+            let checked = tokio::time::timeout(hang, authenticate(&state, &peer))
+                .await
+                .expect("the credential check waits no longer than its bound");
+            assert_eq!(
+                checked.map_err(|err| (err.code(), err.retry_after())),
+                Err((ErrorCode::AuthUnavailable, Some(1)))
+            );
+            timed(start.elapsed(), "authenticate");
+            let start = std::time::Instant::now();
+            let read = tokio::time::timeout(
+                hang,
+                read_approval(&state, &peer, ApprovalScope::Tenant("ten_a"), &operation_id),
+            )
+            .await
+            .expect("the approval reads wait no longer than their bound");
+            assert_eq!(
+                read.map(drop)
+                    .map_err(|err| (err.code(), err.retry_after())),
+                Err((ErrorCode::AuthUnavailable, Some(1)))
+            );
+            timed(start.elapsed(), "read_approval");
+            holder.rollback().await.unwrap();
+            assert_eq!(written(db.pool()).await, before);
+            assert_eq!(rows(db.pool(), "locked").await, 0);
+            let (status, _, answer) =
+                send_as(&state, KEY, Some(&[ANCHOR]), Method::POST, PROBES, probe).await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(authenticate(&state, &peer).await, Ok(()));
+            pool.close().await;
             db.drop().await;
         }
 

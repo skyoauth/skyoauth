@@ -68,9 +68,11 @@ enum Anchors {
 /// The anchored check's one statement: the stored `trust_anchor_ref` of
 /// the credential with the peer's identity. `public_identity` is `UNIQUE`
 /// (`0005_operator.sql`), so at most one row; `trust_anchor_ref` is
-/// immutable (the `admin_credential_immutable` trigger), so one check per
-/// request binds the credential every later statement of the request finds
-/// by the same identity. It reads every credential, a disabled or revoked
+/// immutable (the `admin_credential_immutable` trigger), and a missing row
+/// is refused, so one check per request binds the credential every later
+/// statement of the request finds by the same identity, also in a `READ
+/// COMMITTED` write whose later statements see rows committed after this
+/// one. It reads every credential, a disabled or revoked
 /// one included: whether the credential is usable is
 /// [`authenticate_operator`](crate::persistence::registry::authenticate_operator)'s
 /// question, asked after this one.
@@ -128,10 +130,14 @@ impl AdminPeer {
     /// the reference as opaque text and never resolves it; only this edge
     /// compares it with the listener's configured names.
     ///
-    /// A peer with no credential row passes: the caller's own check answers
-    /// it as before (401 for a credential that authenticates no one), so a
-    /// missing credential and a mismatched one answer the same bytes. The
-    /// fake acceptor's unchecked peer (tests and `test-support` only) passes
+    /// A peer with no credential row is refused too, the same 401 bytes as
+    /// a mismatched one and as a credential that authenticates no one (the
+    /// caller's own check, which would answer it so). It must be: a `READ
+    /// COMMITTED` write ([`run_write`](super::write::run_write)) takes a new
+    /// snapshot per statement, so a credential committed between this check
+    /// and the caller's `authenticate_operator` would otherwise be
+    /// authenticated without its anchor ever being compared. The fake
+    /// acceptor's unchecked peer (tests and `test-support` only) passes
     /// without a statement. A store failure maps as [`RegistryError`]: a
     /// wait past the transaction's bounds (`55P03`, `57014`, behind a table
     /// lock: the statement takes no row lock) is 503 `auth_unavailable`
@@ -150,9 +156,10 @@ impl AdminPeer {
             .fetch_optional(connection)
             .await
             .map_err(|err| failed(&RegistryError::from(err)))?;
+        // A missing row is refused, not passed on (see above).
         match stored {
-            Some(stored) if !refs.contains(stored.as_str()) => Err(AdminHttpError::UNAUTHENTICATED),
-            _ => Ok(()),
+            Some(stored) if refs.contains(stored.as_str()) => Ok(()),
+            _ => Err(AdminHttpError::UNAUTHENTICATED),
         }
     }
 }
