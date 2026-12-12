@@ -190,10 +190,16 @@
 //! (the library writes refuse any other level); then its `lock_timeout`
 //! and `statement_timeout`, for that transaction only (`set_config` with
 //! `is_local` true, as the registry mirror sets its own), before any other
-//! statement: [`AdminState`]'s bounds, [`DEFAULT_LOCK_TIMEOUT`] (5 s) and
-//! [`DEFAULT_STATEMENT_TIMEOUT`] (30 s), constants until the S7 listener's
-//! configuration sets them (lead decision, 2026-12-12; tasks, "S7 router
-//! hardening", admin write timeouts). So a session that holds a row the
+//! statement: each the minimum of the session's own setting (the role's or
+//! the database's, 0 meaning none) and [`AdminState`]'s bound,
+//! [`DEFAULT_LOCK_TIMEOUT`] (5 s) and [`DEFAULT_STATEMENT_TIMEOUT`] (30 s)
+//! by default ([`effective_bound`]; lead decision, 2026-12-12; tasks, "S7
+//! router hardening", admin write timeouts), so a stricter role setting is
+//! never overridden. The bounds' variables are parsed by
+//! [`AdminTimeouts::from_lookup`] and taken by
+//! [`AdminState::with_timeouts`]; no listener reads them until the S7
+//! listener's configuration does, and the request deadline it will apply
+//! is [`request_deadline`]. So a session that holds a row the
 //! write locks (an operator, the policy, a tenant, the object, an
 //! operation or the audit head) and never finishes cannot block a write,
 //! the incident path's disable of a trust source included, longer than the
@@ -894,6 +900,7 @@
 //! [`RETRY_AFTER_SECONDS`].
 
 mod approvals;
+mod config;
 mod error;
 mod keysets;
 mod objects;
@@ -916,6 +923,10 @@ use axum::{
     routing::{MethodRouter, get, patch, post},
 };
 
+pub use config::{
+    AdminConfigError, AdminTimeouts, DEADLINE_MARGIN, LOCK_TIMEOUT_VAR, STATEMENT_TIMEOUT_VAR,
+    request_deadline,
+};
 pub use error::{
     AdminHttpError, ErrorCode, RETRY_AFTER_SECONDS, from_admin_write, from_approval, from_id,
     from_identity, from_keyset_write, from_operation_read, from_registry, from_source_write,
@@ -926,7 +937,8 @@ pub use peer::AdminPeer;
 #[doc(hidden)]
 pub use peer::test_support;
 pub use write::{
-    DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT, KEYSET_UPLOAD_BODY_LIMIT, WRITE_BODY_LIMIT,
+    DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT, KEYSET_UPLOAD_BODY_LIMIT, MAX_TIMEOUT_MILLIS,
+    WRITE_BODY_LIMIT, effective_bound,
 };
 
 use crate::ids::{IdGenerator, RandomIds};
@@ -1065,8 +1077,9 @@ impl AdminState {
     /// The state of the production router: [`RandomIds`],
     /// [`DEFAULT_ALLOWED_ALGORITHMS`] as the allowed set (interim, until
     /// the deployment configures it; OQ-TP-3), and the writes' timeouts
-    /// [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] (no
-    /// configuration sets them until the S7 listener's does).
+    /// [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] (the
+    /// parser of their variables exists, [`AdminTimeouts`], but no listener
+    /// reads it until the S7 listener's configuration does).
     pub fn new(pool: PgPool, clock: Arc<dyn Clock + Send>) -> Self {
         Self {
             pool,
@@ -1088,7 +1101,9 @@ impl AdminState {
     /// The same state with `lock_timeout` and `statement_timeout` as the
     /// bounds of every write's transaction (see the module docs, "The
     /// transaction"): a test's shorter ones. Each is taken in whole
-    /// milliseconds, at least 1 (PostgreSQL reads 0 as no timeout).
+    /// milliseconds, at least 1 (PostgreSQL reads 0 as no timeout), and is
+    /// an upper bound: a stricter setting of the session wins
+    /// ([`effective_bound`]).
     #[must_use]
     pub fn with_write_timeouts(self, lock_timeout: Duration, statement_timeout: Duration) -> Self {
         Self {
@@ -1096,6 +1111,15 @@ impl AdminState {
             statement_timeout,
             ..self
         }
+    }
+
+    /// The same state with the writes' bounds of a parsed configuration
+    /// ([`AdminTimeouts::from_lookup`]): [`AdminState::with_write_timeouts`]
+    /// with its two bounds. `AdminTimeouts::default()` gives the state's own
+    /// defaults, 5 s and 30 s.
+    #[must_use]
+    pub fn with_timeouts(self, timeouts: AdminTimeouts) -> Self {
+        self.with_write_timeouts(timeouts.lock_timeout(), timeouts.statement_timeout())
     }
 }
 

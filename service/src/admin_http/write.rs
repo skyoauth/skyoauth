@@ -59,32 +59,77 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// that waits longer for a lock, a row another session holds and never
 /// releases, say, fails with `55P03` and answers 503 `auth_unavailable`
 /// with `Retry-After: 1`, having written nothing. The
-/// [`AdminState`](super::AdminState) default; no configuration sets it
-/// until the S7 listener's configuration does.
+/// [`AdminState`](super::AdminState) default and the default of
+/// `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` ([`AdminTimeouts`](super::AdminTimeouts));
+/// an upper bound only: a stricter session setting wins
+/// ([`effective_bound`]).
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `statement_timeout` of every write's transaction (as
-/// [`DEFAULT_LOCK_TIMEOUT`]): a statement that runs longer, a lock wait
-/// included, fails with `57014`, the same 503.
+/// [`DEFAULT_LOCK_TIMEOUT`], `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`): a
+/// statement that runs longer, a lock wait included, fails with `57014`,
+/// the same 503.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The write transaction's `lock_timeout`, `$1`, and `statement_timeout`,
-/// `$2`, as text such as `5000ms`, set for that transaction only (the third
-/// argument, `is_local`): neither outlives its `COMMIT` or `ROLLBACK`, so
-/// the pooled connection goes back to the pool with the role's or the
-/// database's own settings. As the registry mirror sets its own.
-const SET_TIMEOUTS: &str = "SELECT set_config('lock_timeout', $1, true), \
-     set_config('statement_timeout', $2, true)";
+/// The write transaction's `lock_timeout` and `statement_timeout`: for
+/// each, the minimum of the session's own value (the role's or the
+/// database's setting, which apply at session start) and the state's
+/// bound, `$1` and `$2` in whole milliseconds, a session value of 0 meaning
+/// "none" (the state's bound then applies): the rule of
+/// [`effective_bound`]. Set for that transaction only (the third argument,
+/// `is_local`): neither outlives its `COMMIT` or `ROLLBACK`, so the pooled
+/// connection goes back to the pool with the role's or the database's own
+/// settings. (The registry mirror sets its own timeouts and, unlike this
+/// statement, still overrides a stricter session setting.)
+///
+/// The session's values come from `pg_settings.setting`, in the unit its
+/// `unit` column names; the statement requires `ms` (both settings' unit
+/// on every supported PostgreSQL, 15 and later) rather than parse
+/// `current_setting`, which prints a value in the largest unit that
+/// divides it (`1min`). Should the unit ever differ, the statement returns
+/// no row, which `run_write` refuses as an error (500): a write never runs
+/// with a bound it could not compare.
+const SET_TIMEOUTS: &str = "SELECT \
+       pg_catalog.set_config('lock_timeout', \
+         (CASE WHEN l.setting::bigint = 0 THEN $1::bigint \
+               ELSE least(l.setting::bigint, $1::bigint) END)::text || 'ms', true), \
+       pg_catalog.set_config('statement_timeout', \
+         (CASE WHEN s.setting::bigint = 0 THEN $2::bigint \
+               ELSE least(s.setting::bigint, $2::bigint) END)::text || 'ms', true) \
+     FROM pg_catalog.pg_settings l, pg_catalog.pg_settings s \
+     WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
+       AND s.name = 'statement_timeout' AND s.unit = 'ms'";
 
 /// The largest value either timeout takes, in milliseconds: PostgreSQL's
 /// `INT_MAX`; a larger one would fail the `set_config`.
-const MAX_TIMEOUT_MILLIS: u128 = 2_147_483_647;
+pub const MAX_TIMEOUT_MILLIS: u64 = 2_147_483_647;
 
-/// `bound` as a timeout's text for [`SET_TIMEOUTS`]: whole milliseconds,
+/// The bound a write's transaction runs with, in milliseconds, given the
+/// session's value `session_ms` (the role's or the database's setting; 0
+/// is "none") and the state's bound `configured_ms`: `configured_ms` when
+/// the session sets none, else the smaller of the two, so a stricter role
+/// or database setting wins and a looser one is capped; always within 1
+/// and [`MAX_TIMEOUT_MILLIS`] (0 would turn the timeout off).
+///
+/// The reference model of the transaction's statement, which applies the
+/// same rule in SQL (`least`) to the values it reads from `pg_settings`;
+/// the tests check both against one table.
+#[must_use]
+pub fn effective_bound(session_ms: u64, configured_ms: u64) -> u64 {
+    let bound = match session_ms {
+        0 => configured_ms,
+        session => session.min(configured_ms),
+    };
+    bound.clamp(1, MAX_TIMEOUT_MILLIS)
+}
+
+/// `bound` as the state's bound for [`SET_TIMEOUTS`]: whole milliseconds,
 /// at least 1 (0 would turn the timeout off) and at most
 /// [`MAX_TIMEOUT_MILLIS`].
-fn timeout_text(bound: Duration) -> String {
-    format!("{}ms", bound.as_millis().clamp(1, MAX_TIMEOUT_MILLIS))
+fn timeout_millis(bound: Duration) -> i64 {
+    let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+    // Within `i64` once clamped.
+    i64::try_from(millis.clamp(1, MAX_TIMEOUT_MILLIS)).unwrap_or(i64::MAX)
 }
 
 /// A write request's verified peer and its body, `T`, or the request's
@@ -352,9 +397,11 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 /// handler's path, from the request's bytes alone).
 ///
 /// 1. `BEGIN ISOLATION LEVEL READ COMMITTED` on the state's pool.
-/// 2. The transaction's `lock_timeout` and `statement_timeout`, the state's
-///    bounds ([`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by
-///    default), for that transaction only ([`SET_TIMEOUTS`]), before any
+/// 2. The transaction's `lock_timeout` and `statement_timeout`, each the
+///    minimum of the session's own setting and the state's bound
+///    ([`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by
+///    default; [`effective_bound`]), for that transaction only
+///    ([`SET_TIMEOUTS`]), before any
 ///    other statement: they bound every later step, the credential check
 ///    included (it takes no row lock, but waits for a table lock such as a
 ///    migration's) and every lock the library call takes (the operator,
@@ -413,10 +460,12 @@ where
         Ok(transaction) => transaction,
         Err(err) => return Err(failed::<RegistryError>(&err.into())),
     };
+    // One row, or `RowNotFound` (a unit other than `ms`, see
+    // [`SET_TIMEOUTS`]): never a write with no bound set.
     let timeouts = sqlx::query(SET_TIMEOUTS)
-        .bind(timeout_text(state.lock_timeout))
-        .bind(timeout_text(state.statement_timeout))
-        .execute(&mut *transaction)
+        .bind(timeout_millis(state.lock_timeout))
+        .bind(timeout_millis(state.statement_timeout))
+        .fetch_one(&mut *transaction)
         .await;
     if let Err(err) = timeouts {
         rollback(transaction).await;
@@ -704,8 +753,9 @@ mod tests {
     /// raises a `40001`, `commit-<SQLSTATE>` queues a deferred trigger
     /// that raises that SQLSTATE at `COMMIT`, `isolation` reads the
     /// transaction's isolation level, `timeouts` its `lock_timeout` and
-    /// `statement_timeout`, and `sleep` runs a statement of 300 ms that
-    /// takes no lock.
+    /// `statement_timeout` (`timeout-millis` the same, as `pg_settings`
+    /// reads them, in milliseconds), and `sleep` runs a statement of
+    /// 300 ms that takes no lock.
     async fn probe(
         transaction: &mut Transaction<'static, Postgres>,
         call: WriteCall<'_, 1>,
@@ -725,6 +775,17 @@ mod tests {
                     sqlx::query_scalar(
                         "SELECT current_setting('lock_timeout') || ' ' \
                            || current_setting('statement_timeout')",
+                    )
+                    .fetch_one(&mut **transaction)
+                    .await?,
+                );
+            }
+            "timeout-millis" => {
+                timeouts = Some(
+                    sqlx::query_scalar(
+                        "SELECT l.setting || ' ' || s.setting \
+                         FROM pg_settings l, pg_settings s \
+                         WHERE l.name = 'lock_timeout' AND s.name = 'statement_timeout'",
                     )
                     .fetch_one(&mut **transaction)
                     .await?,
@@ -1711,14 +1772,27 @@ mod tests {
     }
 
     /// The timeouts are set for the transaction only, each from its own
-    /// parameter, in whole milliseconds within PostgreSQL's range; the
-    /// defaults are 5 s and 30 s, and a new state has them.
+    /// parameter and its own `pg_settings` row (the minimum, in
+    /// milliseconds), the state's bounds in whole milliseconds within
+    /// PostgreSQL's range; the defaults are 5 s and 30 s, and a new state
+    /// has them.
     #[tokio::test]
     async fn the_write_timeouts_are_transaction_local_and_bounded() {
+        let statement = SET_TIMEOUTS
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert_eq!(
-            SET_TIMEOUTS,
-            "SELECT set_config('lock_timeout', $1, true), \
-             set_config('statement_timeout', $2, true)"
+            statement,
+            "SELECT pg_catalog.set_config('lock_timeout', \
+             (CASE WHEN l.setting::bigint = 0 THEN $1::bigint \
+             ELSE least(l.setting::bigint, $1::bigint) END)::text || 'ms', true), \
+             pg_catalog.set_config('statement_timeout', \
+             (CASE WHEN s.setting::bigint = 0 THEN $2::bigint \
+             ELSE least(s.setting::bigint, $2::bigint) END)::text || 'ms', true) \
+             FROM pg_catalog.pg_settings l, pg_catalog.pg_settings s \
+             WHERE l.name = 'lock_timeout' AND l.unit = 'ms' \
+             AND s.name = 'statement_timeout' AND s.unit = 'ms'"
         );
         assert_eq!(DEFAULT_LOCK_TIMEOUT, Duration::from_secs(5));
         assert_eq!(DEFAULT_STATEMENT_TIMEOUT, Duration::from_secs(30));
@@ -1732,17 +1806,53 @@ mod tests {
             (state.lock_timeout, state.statement_timeout),
             (Duration::from_millis(7), Duration::from_secs(9))
         );
-        assert_eq!(timeout_text(DEFAULT_LOCK_TIMEOUT), "5000ms");
-        assert_eq!(timeout_text(DEFAULT_STATEMENT_TIMEOUT), "30000ms");
-        assert_eq!(timeout_text(Duration::from_micros(150_900)), "150ms");
+        assert_eq!(timeout_millis(DEFAULT_LOCK_TIMEOUT), 5_000);
+        assert_eq!(timeout_millis(DEFAULT_STATEMENT_TIMEOUT), 30_000);
+        assert_eq!(timeout_millis(Duration::from_micros(150_900)), 150);
         // Never 0, which turns a timeout off, and never past `INT_MAX`.
-        assert_eq!(timeout_text(Duration::ZERO), "1ms");
-        assert_eq!(timeout_text(Duration::from_micros(999)), "1ms");
+        assert_eq!(timeout_millis(Duration::ZERO), 1);
+        assert_eq!(timeout_millis(Duration::from_micros(999)), 1);
         assert_eq!(
-            timeout_text(Duration::from_millis(2_147_483_647)),
-            "2147483647ms"
+            timeout_millis(Duration::from_millis(2_147_483_647)),
+            2_147_483_647
         );
-        assert_eq!(timeout_text(Duration::MAX), "2147483647ms");
+        assert_eq!(
+            timeout_millis(Duration::from_millis(2_147_483_648)),
+            2_147_483_647
+        );
+        assert_eq!(timeout_millis(Duration::MAX), 2_147_483_647);
+    }
+
+    /// The minimum rule, in milliseconds: `(session, configured, bound)`.
+    /// A session value of 0 is "none" and takes the configured bound; a
+    /// smaller session value wins, a larger one loses; the bound is always
+    /// within 1 and `INT_MAX`. The database test
+    /// `the_statement_applies_the_minimum_rule` checks [`SET_TIMEOUTS`]
+    /// against the same table.
+    const BOUNDS: [(u64, u64, u64); 11] = [
+        (0, 5_000, 5_000),
+        (150, 5_000, 150),
+        (60_000, 200, 200),
+        (200, 200, 200),
+        (1, 30_000, 1),
+        (0, 0, 1),
+        (300, 0, 1),
+        (2_147_483_647, 5_000, 5_000),
+        (5_000, u64::MAX, 5_000),
+        (0, u64::MAX, 2_147_483_647),
+        (2_147_483_647, u64::MAX, 2_147_483_647),
+    ];
+
+    #[test]
+    fn effective_bound_takes_the_minimum_with_zero_as_none() {
+        for (session, configured, bound) in BOUNDS {
+            assert_eq!(
+                effective_bound(session, configured),
+                bound,
+                "{session} {configured}"
+            );
+        }
+        assert_eq!(MAX_TIMEOUT_MILLIS, 2_147_483_647);
     }
 
     /// The helper against a real PostgreSQL server: the transaction's
@@ -2324,6 +2434,97 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(session_timeouts(&pool).await, before);
             assert_eq!(rows(&pool, "timeouts").await, 2);
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// [`SET_TIMEOUTS`] against [`BOUNDS`], the table of
+        /// [`effective_bound`]: on a pool of one connection, the session's
+        /// own `lock_timeout` and `statement_timeout` (set as a role's or a
+        /// database's setting would be, for the session) and the state's
+        /// bounds give the transaction the table's bound for each, read
+        /// back from `pg_settings` inside the write; after it the session
+        /// has its own values again. The statement column takes only the
+        /// rows whose values are 0 or at least 2 s, so that no statement of
+        /// the write itself is cut, paired in the reverse order so that the
+        /// two parameters cannot be swapped unseen.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_statement_applies_the_minimum_rule() {
+            let db = Db::create().await;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_with(
+                    PgConnectOptions::from_str(&db.admin_url)
+                        .unwrap()
+                        .database(&db.name),
+                )
+                .await
+                .unwrap();
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()));
+            let statement_rows: Vec<(u64, u64, u64)> = BOUNDS
+                .into_iter()
+                .filter(|&(session, _, bound)| (session == 0 || session >= 2_000) && bound >= 2_000)
+                .rev()
+                .collect();
+            assert!(statement_rows.len() >= 4, "{statement_rows:?}");
+            let millis = |configured: u64| Duration::from_millis(configured);
+            for (index, (lock_session, lock_configured, lock_bound)) in
+                BOUNDS.into_iter().enumerate()
+            {
+                let (statement_session, statement_configured, statement_bound) =
+                    statement_rows[index % statement_rows.len()];
+                // Both numbers come from the table: digits only.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "SET lock_timeout = {lock_session}; \
+                     SET statement_timeout = {statement_session}"
+                )))
+                .execute(&pool)
+                .await
+                .unwrap();
+                let bounded = state
+                    .clone()
+                    .with_write_timeouts(millis(lock_configured), millis(statement_configured));
+                let (status, _, body) = create(&bounded, KEY, "timeout-millis").await;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                let case = format!(
+                    "lock {lock_session} {lock_configured}, \
+                     statement {statement_session} {statement_configured}"
+                );
+                assert_eq!(
+                    body["object"]["timeouts"],
+                    format!("{lock_bound} {statement_bound}"),
+                    "{case}"
+                );
+                assert_eq!(
+                    body["object"]["timeouts"],
+                    format!(
+                        "{} {}",
+                        effective_bound(lock_session, lock_configured),
+                        effective_bound(statement_session, statement_configured)
+                    ),
+                    "{case}"
+                );
+                let session: String = sqlx::query_scalar(
+                    "SELECT l.setting || ' ' || s.setting \
+                     FROM pg_settings l, pg_settings s \
+                     WHERE l.name = 'lock_timeout' AND s.name = 'statement_timeout'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    session,
+                    format!("{lock_session} {statement_session}"),
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                rows(&pool, "timeout-millis").await,
+                i64::try_from(BOUNDS.len()).unwrap()
+            );
             pool.close().await;
             db.drop().await;
         }
