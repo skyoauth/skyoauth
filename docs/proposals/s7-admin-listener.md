@@ -407,8 +407,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   carries `Retry-After: 1` only when nothing was applied (a bound, a
   serialization failure, the validation pool busy, an unreadable policy,
   the full in-flight cap of 7.3) and none when the outcome is unknown;
-  the remote client exits 1 for the first and 5 for the second (lead,
-  2026-12-12; 7.3).
+  the remote client exits 1 for exactly one `Retry-After: 1` and 5 for
+  anything else (lead, 2026-12-12; 7.3).
 - **Item 10, ruled:** API-001 applies: the admin address is for a private
   network only, enforced by the deployment (T50.1, its NetworkPolicies); a
   wildcard bind (`0.0.0.0`, `[::]`) logs a WARN at start; no default
@@ -455,10 +455,11 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    left is at least the write's class idle wait, and otherwise ends with
    exit 6, "not sent": it never sends a write it cannot wait out. A
    deployment that raises the bounds raises all of them. A 503 to a
-   write is read by its `Retry-After` (lead, 2026-12-12): with
-   `Retry-After: 1` nothing was applied, exit 1, "not applied, retry
-   later"; without it the outcome is unknown, exit 5 and reconcile first;
-   neither is replayed automatically (7.3).
+   write is read by its `Retry-After` (lead, 2026-12-12): with exactly
+   one `Retry-After: 1` nothing was applied, exit 1, "not applied, retry
+   later"; without it, or with a duplicate or another value, the outcome
+   is unknown, exit 5 and reconcile first; neither is replayed
+   automatically (7.3).
 6. `AdminState::new` keeps `DEFAULT_ALLOWED_ALGORITHMS` (OQ-TP-3).
 7. **Item 15, ruled:** the doc edits folding S6 into S7b needs (made in
    S7b, listed here): tasks §13 "D5 admin transport" (:1033, "S6 is the
@@ -1098,7 +1099,12 @@ the outcome is unknown: past the class's D (item 2), a `COMMIT` that
 failed without an answer, an unavailable store; a write aborted at the
 end of the drain gets no answer at all. The remote client exits 1, "not
 applied, retry later", for the former and 5, reconcile first, for the
-latter. That is not an **automatic replay**: it sends one write per
+latter; it takes the former only from exactly one `Retry-After` field of
+value `1`, and reads a duplicate field or any other value as the latter
+(its response grammar, [remote client](operator-cli-remote.md), "HTTP"),
+so the server sends the field once, with that value, on every such 503
+(the S7b-1 cap test asserts one field). That is not an **automatic
+replay**: it sends one write per
 invocation and never retries one itself; the later run is the
 operator's ([remote client](operator-cli-remote.md), "Timeouts", exit
 codes and "Reconcile first"). This supersedes item 11's "waits at most
@@ -1204,7 +1210,8 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    a handshake's end (success, refusal, timeout) frees its count and its
    sub-budget permit; past the sub-budget a new stream is closed; a
    request that finds the in-flight cap full answers at once 503
-   `auth_unavailable` with `Retry-After: 1`, a write too, nothing started
+   `auth_unavailable` with exactly one `Retry-After: 1` field, a write
+   too, nothing started
    (no store access, no audit event), and a request after a permit is
    freed is served. No protected path.
 2. **TEST: the fixtures** (protected: `tests/conformance/fixtures/_tls`,
@@ -1256,7 +1263,14 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    credential stored under either one passes the anchored check (Q13;
    always run, the fixture is required); TLS 1.2-only, ALPN `h2`-only
    and no-ALPN clients fail (Q14);
-   the CertificateRequest carries no CA names (Q14); no ticket is sent, a
+   the CertificateRequest carries no CA names (Q14) and its
+   `signature_algorithms` is exactly the advertised list of 7.2 (ruled,
+   Q12), in the issuer-chain handshakes above too: the test client's
+   certificate resolver records the `root_hint_subjects` and `sigschemes`
+   that `rustls` passes to `ResolvesClientCert::resolve` and the test
+   asserts both, since the single-certificate resolver the other tests
+   use ignores the offered list, so an interop test alone would pass
+   with a wrong list (review of PR #362, head efdee4e); no ticket is sent, a
    second connection is a full handshake. Database tests through the real
    acceptor: a credential stored under reference A, a client verifying
    under B only, 401 on a route that would give 200 or 403; a `flagged`
@@ -1310,7 +1324,9 @@ The instance-identity route (section 6, step 5) is independent of these.
     1` at once; nothing was started, so a later retry by the operator is
     safe for writes too. A write 503 with `Retry-After: 1` (the full cap,
     a lock or statement bound, a serialization failure or deadlock, the
-    validation pool busy, an unreadable policy) means not applied, and
+    validation pool busy, an unreadable policy; exactly one field of
+    value `1`, a duplicate or another value counting as none) means not
+    applied, and
     the remote client exits 1, "not applied, retry later"; a write 503
     without it (past D, a `COMMIT` without an answer, an unavailable
     store) is an unknown outcome, exit 5 (lead, 2026-12-12); the client
