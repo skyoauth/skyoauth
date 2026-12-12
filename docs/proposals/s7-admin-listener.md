@@ -241,7 +241,7 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    not resolved within the tenant's `secret_namespace`) is **closed for
    serving**: with no resolver, nothing resolves a reference, so nothing
    resolves one across tenants. The resolver is a T11.8 and T23.2 gate, not
-   an S7 gate. The tasks text still says "(3) open" (edit in 7 below).
+   an S7 gate. The tasks text said "(3) open"; S7a-1 made that edit.
 2. The `FOR SHARE` starvation note (same bullet, (2)): stays a note.
 3. `GET /admin/v1/instance-identity` (tasks §13 "Instance identity read")
    still has no route (a search of `service/src` after the merge of #346
@@ -258,7 +258,7 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    S7b, listed here): tasks §13 "D5 admin transport" (:1033, "S6 is the
    handshake and chain library; S7 serves the listener") and the same
    phrase in design §14 (`docs/skyoauth-design.md`:806); tasks §13 "S4 write
-   router: open tasks" (:1039, "(3) open", item 14 above);
+   router: open tasks" (:1039, "(3) open", item 14 above: done by S7a-1);
    `docs/testing/conformance-layout.md`:210 (TEST); `docs/proposals/
    runtime-role-split.md`:1135-1138 (the lead's picks for the split);
    `docs/proposals/operator-cli-remote.md`:77-80, :106, :159, :205, :888 and

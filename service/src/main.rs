@@ -96,7 +96,8 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
 
 /// Runs [`run`] on the server runtime ([`server_runtime`], which pins its
 /// blocking pool; `docs/proposals/s7-admin-listener.md`, section 2(a)). A
-/// runtime that cannot be built is logged and exits 1.
+/// runtime whose driver cannot be created is logged and exits 1; a worker
+/// thread that cannot be spawned still panics inside tokio (exit 101).
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))

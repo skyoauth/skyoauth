@@ -26,8 +26,9 @@ pub const SERVER_MAX_BLOCKING_THREADS: usize = 512;
 
 /// The server's runtime: tokio's multi-thread scheduler with every driver
 /// enabled (I/O and time), as `#[tokio::main]` builds it, and at most
-/// [`SERVER_MAX_BLOCKING_THREADS`] blocking threads. An error is the
-/// runtime's build failing (a thread that cannot be spawned, say).
+/// [`SERVER_MAX_BLOCKING_THREADS`] blocking threads. An error is a driver
+/// that cannot be created (the I/O driver's epoll or eventfd, say); a
+/// worker thread that cannot be spawned still panics inside tokio.
 pub fn server_runtime() -> io::Result<Runtime> {
     Builder::new_multi_thread()
         .enable_all()

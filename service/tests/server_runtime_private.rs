@@ -149,3 +149,26 @@ fn main_runs_on_the_server_runtime() {
     assert_eq!(identifier_count(&main, "server_runtime"), 2, "{main}");
     assert!(all.contains("runtime::server_runtime"), "{main}");
 }
+
+/// `server_runtime` applies the pinned constant: its body sets
+/// `max_blocking_threads(SERVER_MAX_BLOCKING_THREADS)` exactly once, on the
+/// multi-thread builder with every driver enabled. The unit test pins the
+/// constant; this pins that the runtime uses it.
+#[test]
+fn server_runtime_applies_the_blocking_pool_bound() {
+    let runtime = read_stripped("runtime.rs");
+    let start = runtime
+        .find("pub fn server_runtime()")
+        .expect("runtime.rs defines `server_runtime`");
+    let body = &runtime[start..start + runtime[start..].find("\n}").unwrap()];
+    let body = squeezed(body);
+    for needle in [
+        "Builder::new_multi_thread()",
+        ".enable_all()",
+        ".max_blocking_threads(SERVER_MAX_BLOCKING_THREADS)",
+        ".build()",
+    ] {
+        assert_eq!(body.matches(needle).count(), 1, "`{needle}` in {body}");
+    }
+    assert_eq!(body.matches("max_blocking_threads").count(), 1, "{body}");
+}
