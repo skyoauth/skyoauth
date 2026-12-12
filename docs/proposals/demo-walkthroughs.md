@@ -1,6 +1,6 @@
 # Proposal: demo walk-throughs of the critical user journeys, one video per milestone
 
-Status: Draft; the pipeline and the journey runner are implemented, five
+Status: Draft; the pipeline and the journey runner are implemented, six
 journeys are. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
@@ -11,12 +11,15 @@ job of `ci.yml` (in `CI passed`, with `check-milestone`), the separate
 `demo.yml` workflow that renders the sample transcript and every golden
 milestone directory into run artifacts, and the Dependabot entry for its
 one npm dependency, `playwright`; the journey runner and the redaction at
-the source (section 2, items 1 and 2, "As built" there), and five
+the source (section 2, items 1 and 2, "As built" there), and six
 journeys, M1a-9, M1a-6 (at library level and on the admin read router
 with a verified peer), M1a-8 (at library level on the replica
 harness), M1a-5 (the deployment-local socket as raw JSON lines, with
-the `skyoauth-operator` library as the workstation) and M1a-3 (at
-library level: the S3b grant writes and grant selection), with their golden
+the `skyoauth-operator` library as the workstation), M1a-3 (at
+library level: the S3b grant writes and grant selection) and M1a-4 (at
+library level: the second-approver flow of the toggle, a keyset version
+and a trust source, with the operation and policy reads on the admin
+router with a verified peer), with their golden
 transcripts in
 `tests/demo/golden/m1a/`. Not
 implemented: every other journey of section 1, and the release assets of
@@ -75,7 +78,7 @@ built or, where it is built, because the journey does not run the command yet
 | M1a-1 | Provision an empty installation with no SQL: bootstrap the first `security_admin`, then tenant, audience, principal, trust source and grant through the operator | A48 (workload chain), A32, A64 | S3a and the trust writes (merged, library); S2a egress entry (merged) or an uploaded keyset; S3b (service identity and grants; D3 ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); library level only, and with `widening_second_approver` on a widening grant write is refused, as no grant operation kind exists yet) and S3c (not merged); the S4 write router (only the S4a reads are merged; the IR-034 interim rule (lead decision, 2026-11-24) keeps `create_tenant` off every HTTP surface until the `secret_namespace` generator is ruled); S5 (nothing else can enrol a tenant `trust_admin`, and roles do not inherit); S6; S7 (the key algorithm set ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); the algorithm, form and key validity check is U6, in review as #198); S9 (the remote mTLS client) and the T13.3 workstation binary; the local-transport binding path (served by `serve()` since slice 1 of the binding slice); S10a and S10b if they are the T13.8 chain | an empty database, then each object created with a generated ID and a revision; a final read of the chain; no `psql` anywhere |
 | M1a-2 | Two tenants, the same labels, crossed references | A49, A29, A43 (the write side; the exchange side is M2) | S3a and the trust writes (library); on the wire the S4 write router, S5 and S6 | identical names in two tenants get distinct IDs; a write that names the other tenant's object is denied and reveals nothing |
 | M1a-3 | Several grants for one audience: the generated selector picks the actor, an override or the wrong tenant denies | A25, A50 (A45 is M2) | built at library level (`demo::m1a_3`): grant selection (`registry::select_grant` and `policy::match_binding`) after the S3b grant writes (`admin::create_service_grant`); served: S4 routes for those writes and S7b (S6 is folded into it), and selection itself is served by the M2 exchange | the selector the server generated, the authorized choice, and the denials |
-| M1a-4 | A widening write needs a second approver: the toggle, a gated keyset version and a gated trust source | A48, A04, A05 (not A37, which is the predicate row) | library level now (#114 to #118, #136, #161, the S4a reads); on the wire the S4 approve and cancel, S5, S6 and S7; not S8 | the first actor's write returns a pending operation and changes nothing; a distinct `security_admin` approves; one transaction applies it; the audit event |
+| M1a-4 | A widening write needs a second approver: the toggle, a gated keyset version and a gated trust source | A48, A04, A05 (not A37, which is the predicate row) | built at library level (`demo::m1a_4`): the gated requests and the approve, cancel and reject (#114 to #118, #136, #161), with the S4a operation reads and the policy read on the admin router with an already-verified peer; on the wire: the approve, cancel, reject and write routes are on the admin router (S4-1 to S4-3) but not driven yet, and no listener serves it until S7b (S6 is folded into it); not S8 | the first actor's write returns a pending operation and changes nothing; a distinct `security_admin` approves; one transaction applies it; the audit event |
 | M1a-5 | Recovery: the operator signs a challenge offline, the registry verifies, a replacement credential is enrolled, a replay is refused | A32, A64 (the Linux leg) | built (`demo::m1a_5`): the service's local transport on a private socket as raw JSON lines, the `skyoauth-operator` library as the workstation; the `skyoauth-operator` binary (its offline `verify-challenge`, `sign`, `verify-response` and its socket subcommands) is not shown yet; served: S7 (the socket itself is served by `serve()` since slice 1 of the binding slice; there is no binding subcommand) | the instance-bound challenge on one side, the signature produced on the workstation (the private key never shown), the restore, the same response refused a second time |
 | M1a-6 | Fail closed: a missing role, a token or claim in place of a registered credential, a closed bootstrap | A22, A32, A48 (partial) | library level and the admin read router now; the roles of S4 to S7 on the wire | each denial with its typed error and the same 401 or 403 for every lever; no write left behind |
 | M1a-7 | The audit trail (partial): an admin write leaves an event; the audit sink fields cannot be written online; no public key is enrolled without a sink | A48 (the M1a negative: an online write to the audit sink fields; no test is listed for it yet), A19 (the M2 negative: refusing to enrol a public key without a sink), as partial evidence; Gate M1a text, T13.3, OQ-TM-12 | the D6 forwarder (ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); not yet built) and its configuration check at startup. The admin router serves only the four operation GETs (`service/src/admin_http/mod.rs`): there is no audit read, so an event is shown only through library calls | one write and its event (library level), the refused online write to the sink fields, and a sink outage raising an alert and a local record once the forwarder exists |
@@ -123,6 +126,51 @@ an audited write), and the tenants with the bare tenant writer (the
 grant routes and the admin listener (S7b, into which S6 is folded); the
 served form of this journey needs both, and selection on the wire needs
 the M2 exchange.
+
+M1a-4 as built (`demo::m1a_4`): one instance with two `security_admin`s
+and a tenant's `trust_admin`; while `widening_second_approver` is off, two
+egress allowlist entries and the tenant keyset's first version
+(`signing-a`, day 0 to day 30) apply at once (`success_widening`). The
+toggle (A48): the first `security_admin`'s request to turn it on returns a
+pending `instance_security_policy_update` and changes no table but
+`administrative_operation`, `audit_event` and `audit_chain_head` (the
+journey compares every table's rows before and after); the second
+`security_admin` reads the operation on the admin router with a verified
+peer; the requester's own approval is `SelfApproval` and the
+`trust_admin`'s `Unauthorized`, nothing written; the second
+`security_admin`'s `prepare_approval` and `approve_operation`, echoing the
+digest and revision the read showed, apply it in the caller's
+transaction: before the commit another connection still reads the old
+policy and a pending operation, after it the policy is on at revision 2,
+the operation `applied`, and `administrative_operation.approve` (the
+approver) and `instance_security_policy.update` (the requester) are in the
+chain; a second approval is `NotApprovable(Consumed)`. Turning the setting
+off (acknowledged as widening) goes pending too and the second
+`security_admin` rejects it. A gated keyset version (A04, A05): an upload
+with a private member `d` is refused at Stage A before any transaction;
+the rotation key `signing-b` (from day 20) goes pending with no version
+written, and its plan, read on the wire by the requesting `trust_admin`,
+holds the public projection only (`crv`, `kid`, `kty`, `x`, `y`); the
+`trust_admin` cannot approve it (`Unauthorized`), the first
+`security_admin` does, and the keyset keeps its ID and first version and
+has both, whose windows overlap from day 20 to day 30 (A04's overlap as
+windows: no token is verified). A gated trust source (A05): a request
+goes pending, its egress entry is then disabled (not widening, applied at
+once), and the approval is refused with
+`ApprovalError::Source(EgressNotAllowed)` naming `discovery_url`, nothing
+written and the operation still pending, which its requester then
+cancels; a second source on a listed destination goes pending and the
+second `security_admin`'s approval writes it. Against the row: every step
+is shown at library level; the approve, cancel and reject are library
+calls, not the S4-1 routes, which exist on the admin router but no
+listener serves until S7b (S6 is folded into it). Not shown:
+`single_actor_mode` (a deployment setting mirrored at start;
+`security::a48` covers it), the operators' enrollment through the S5
+operator writes (the bare writers write them here, as every scenario
+fixture does), a keyset parent's create (no writer exists for it), and
+the egress allowlist writes under the gate (an egress create or enable is
+refused there with `SecondApproverRequired`: no operation kind of theirs
+exists yet).
 
 M1a-8 as built (`demo::m1a_8`): the order that names a winner is staged
 with one waiter (the first replica consumes in an open transaction, the
@@ -386,7 +434,7 @@ several M1a journeys run today in the scenarios, as follows (a stage marked
 | M1a-1 | pieces only: the audited workload writes (the S3b service identity and grant writes included) and the egress writer | the bootstrap, on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines; the rest of the journey is not served | S3c, S4 writes, S5, S6, S7, S9 and the workstation binary's admin commands (its online socket commands exist; `--socket` defaults to the service's path since slice 2 of the binding slice) |
 | M1a-2 | write side: A29 (implemented), A49 and A43 (partial), the `a49_wire` reads | the admin read router with an already-verified peer | S4 writes, S5, S6 |
 | M1a-3 | A25 and A50 (implemented); the S3b grant writes; built at library level (`demo::m1a_3`) | none | S4 routes for the grant writes, S7b (S6 is folded into it); the M2 exchange for selection on the wire |
-| M1a-4 | A48, A04, A05 (partial tests) | the S4a reads only | S4 approve and cancel, S5, S6, S7 |
+| M1a-4 | A48, A04, A05 (partial tests); the gated requests and their approve, cancel and reject; built at library level (`demo::m1a_4`) | the S4a operation reads and the policy read, on the admin router with an already-verified peer (in `demo::m1a_4`) | S7b for a served admin listener (S6 is folded into it); the journey driving the S4-1 to S4-3 routes, which exist on the router |
 | M1a-5 | A32 (partial tests), the operator signer, the local transport codec and library | built on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines (`demo::m1a_5`); the operator binary's online commands (`--socket` defaults to the service's path since slice 2) exist but are not shown | S7 for the served deployment; none for the binary form beyond the journey script |
 | M1a-6 (partial) | A22 (and `a22_wire`), A32 and A48 negatives | the admin read router with a verified peer | S4 to S7 |
 | M1a-7 (partial) | audit events written at library level (A29, A32); no audit read exists | no sink; the router serves only the four operation GETs | the D6 forwarder, an audit read |
@@ -407,9 +455,9 @@ milestone), then M1a-5 and M1a-3 at library level, M1a-4, M1a-2 and M1a-6, and
 each journey's served form as its slices land, then the other milestones'
 journeys as the slices of their column land. The runner and the player are
 built once, against M1a-5. Built so far: the runner, the redaction check
-and the player, and M1a-9, M1a-6, M1a-8, M1a-5 and M1a-3 (each at library
-level; M1a-6 also on the admin read router, M1a-5 on the deployment-local
-socket).
+and the player, and M1a-9, M1a-6, M1a-8, M1a-5, M1a-3 and M1a-4 (each at
+library level; M1a-6 and M1a-4 also on the admin read router, M1a-5 on the
+deployment-local socket).
 
 ## 4. Who owns what
 

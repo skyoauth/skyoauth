@@ -27,10 +27,10 @@
 //! bootstraps the instance, or adopts one the test bootstrapped, and writes
 //! the sources' egress allowlist entries through the audited egress
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
-//! and A49 wire tests and of `demo::m1a_6`: the wire error catalogue
+//! and A49 wire tests and of `demo::m1a_6` and `demo::m1a_4`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 wire tests, of
-//! the A65 tests and of `demo::m1a_6`, `demo::m1a_5` and `demo::m1a_3`: every table's rows and the audit chain head, which a
+//! the A65 tests and of `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3` and `demo::m1a_4`: every table's rows and the audit chain head, which a
 //! refusal must leave as they were. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
@@ -88,7 +88,12 @@
 //! journey, today `demo::m1a_3` (M1a-3, several grants for one audience:
 //! each grant ID the S3b grant write generated selects its own actor,
 //! target and binding; another mode, the grant's name or the wrong tenant
-//! selects nothing, with one error), `demo::m1a_5` (M1a-5, recovery: the service's local
+//! selects nothing, with one error), `demo::m1a_4` (M1a-4, a widening
+//! write needs a second approver: the toggle, a gated keyset version and a
+//! gated trust source each pending, changing nothing, until a distinct
+//! instance `security_admin` approves it in one transaction; the
+//! requester and an operator without that role refused as approvers; a
+//! reject and a cancel), `demo::m1a_5` (M1a-5, recovery: the service's local
 //! transport on a private socket as raw JSON lines, the `skyoauth-operator`
 //! library as the workstation that checks and signs the challenge, the
 //! restore and its replay refused; Linux on x86_64, aarch64 and riscv64
@@ -97,7 +102,7 @@
 //! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
 //! refused; its test recovery key is shared with `demo::m1a_3`,
-//! `demo::m1a_6` and `demo::m1a_8`, its control source with
+//! `demo::m1a_4`, `demo::m1a_6` and `demo::m1a_8`, its control source with
 //! `demo::m1a_6`). A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
@@ -202,6 +207,8 @@ mod harness {
 mod demo {
     #[path = "m1a_3.rs"]
     mod m1a_3;
+    #[path = "m1a_4.rs"]
+    mod m1a_4;
     // M1a-5 binds the service's local transport on a socket: the same
     // targets as `harness::local_client_round_trip`, above.
     #[cfg(all(
