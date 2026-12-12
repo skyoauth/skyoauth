@@ -268,6 +268,23 @@
 //!   one 403, as with the row; only the instance `security_admin` reaches
 //!   the missing row, 503 `auth_unavailable` with `Retry-After: 1`, the
 //!   very answer of its toggle. Nothing is written.
+//! - **The identity read is every bound operator's**
+//!   (`a22_neg_the_identity_read_is_every_bound_operators_and_no_header_changes_it`):
+//!   every usable credential with an enabled binding (the instance
+//!   `security_admin` and `auditor`, and each of the four tenant roles of
+//!   `ten_a` and of `ten_b`) reads exactly `{"instance_id": ...}` (200), without and with
+//!   a query, the same bytes with every header set; a usable credential
+//!   whose only binding is on a disabled tenant gets the 403 of an instance
+//!   `auditor`'s operator list; no peer, a never-registered key, a
+//!   credential created disabled and an identity with no credential get,
+//!   with every header set, the one 401. Nothing is written.
+//! - **Each lever flips the identity read**
+//!   (`a22_neg_each_lever_flips_the_identity_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_a_binding`):
+//!   the three levered instance `security_admin`s read the admin's bytes
+//!   before their levers; then a revoked credential and a disabled identity
+//!   get the 401 of a never-registered key, and a disabled binding (their
+//!   only one) the 403 of a key with no binding that counts, writing
+//!   nothing; the admin, still bound, reads the same bytes.
 //!
 //! # Not covered here
 //!
@@ -307,10 +324,10 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::{
     admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, AdminState, INSTANCE_APPROVE, INSTANCE_SECURITY_POLICY,
-        OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_READ_ROUTES, OPERATOR_ROLE,
-        OPERATOR_ROLES, OPERATORS, TRUST_SOURCE, TRUST_SOURCES, admin_router,
-        test_support::with_admin_peer,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, AdminState, INSTANCE_APPROVE, INSTANCE_IDENTITY,
+        INSTANCE_SECURITY_POLICY, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS,
+        OPERATOR_READ_ROUTES, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, TRUST_SOURCE,
+        TRUST_SOURCES, admin_router, test_support::with_admin_peer,
     },
     persistence::{
         PgPool,
@@ -3537,4 +3554,287 @@ async fn a22_neg_before_bootstrap_the_policy_read_refuses_every_other_credential
     let after = ledger(&pool).await;
     assert_unchanged("the policy reads before bootstrap", &before, &after);
     db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The instance identity read
+
+/// `adm_off_tenant`: a `trust_admin` of the disabled tenant `ten_off`, whose
+/// only binding does not count for the identity read.
+const OFF_TENANT: u8 = 0x47;
+
+/// `adm_idn_provider_a`, `adm_idn_provider_b` and `adm_idn_client_b`: the
+/// tenant roles the fixture does not seed, so that each tenant has all four.
+const IDN_PROVIDER_A: u8 = 0x48;
+const IDN_PROVIDER_B: u8 = 0x49;
+const IDN_CLIENT_B: u8 = 0x4a;
+
+/// The controls of the identity reads, added to [`fixture`] (and
+/// [`seed_targets`], which seeds `ten_a`'s `auditor`): the disabled tenant
+/// `ten_off` with `adm_off_tenant`, a `trust_admin` whose only binding is
+/// there, and the tenant roles missing from the fixture, so that `ten_a`
+/// and `ten_b` each have `trust_admin`, `auditor`, `client_admin` and
+/// `provider_admin`.
+async fn seed_identity_controls(pool: &PgPool) {
+    registry::test_support::create_tenant(
+        pool,
+        &NewTenant {
+            id: "ten_off".into(),
+            name: "Tenant ten_off".into(),
+            secret_namespace: "ns_off".into(),
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    let enabled = Some(Status::Enabled);
+    for (name, seed, role, tenant) in [
+        ("off_tenant", OFF_TENANT, AdminRole::TrustAdmin, "ten_off"),
+        (
+            "idn_provider_a",
+            IDN_PROVIDER_A,
+            AdminRole::ProviderAdmin,
+            "ten_a",
+        ),
+        (
+            "idn_provider_b",
+            IDN_PROVIDER_B,
+            AdminRole::ProviderAdmin,
+            "ten_b",
+        ),
+        (
+            "idn_client_b",
+            IDN_CLIENT_B,
+            AdminRole::ClientAdmin,
+            "ten_b",
+        ),
+    ] {
+        operator(pool, name, seed, role, Some(tenant), enabled).await;
+    }
+}
+
+fn identity_reads() -> [String; 2] {
+    [
+        INSTANCE_IDENTITY.to_owned(),
+        format!("{INSTANCE_IDENTITY}?x=1"),
+    ]
+}
+
+impl Fixture {
+    /// `answer` is the identity read: 200, JSON with the catalogue's
+    /// `Cache-Control`, exactly the `instance_id` of [`fixture`].
+    #[track_caller]
+    fn assert_reads_identity(&self, answer: &Answer, what: &str) {
+        let identity = self.assert_read_ok(answer, what);
+        assert_eq!(identity, json!({ "instance_id": INSTANCE_ID }), "{what}");
+    }
+}
+
+/// The identity read is every authenticated operator's, and no claim,
+/// token, session or header changes what it answers. Every usable
+/// credential with an enabled binding, instance or tenant (the instance
+/// `security_admin`, an instance `auditor`, and each of the four tenant
+/// roles, `trust_admin`, `auditor`, `client_admin` and `provider_admin`, of
+/// `ten_a` and of `ten_b`), reads exactly `{"instance_id": ...}` (200, no
+/// other member), without and with a query, the same bytes with every header
+/// set
+/// ([`header_sets`]). A usable credential whose only binding is on a
+/// disabled tenant gets byte for byte the 403 `forbidden` of an instance
+/// `auditor`'s operator list; no peer, a key no row names, a credential
+/// created disabled and an identity with no credential get, with every
+/// header set, the 401 `unauthenticated` of an operation list without a
+/// peer. Nothing is written.
+#[tokio::test]
+async fn a22_neg_the_identity_read_is_every_bound_operators_and_no_header_changes_it() {
+    let fixture = fixture().await;
+    seed_targets(&fixture.pool).await;
+    seed_identity_controls(&fixture.pool).await;
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let admin = key(ADMIN);
+    let sets = header_sets(&admin);
+    let reads = identity_reads();
+    let before = ledger(&fixture.pool).await;
+
+    // Every bound operator reads the same bytes, whatever the headers.
+    let plain = fixture.get(Some(&admin), &reads[0], &[]).await;
+    fixture.assert_reads_identity(&plain, &format!("GET {} as the admin", reads[0]));
+    let bound = [
+        ("the instance security_admin", ADMIN),
+        ("an instance auditor", AUD_I),
+        ("ten_a's trust_admin", TRUST_A),
+        ("ten_a's auditor", TARGET),
+        ("ten_a's client_admin", CLIENT_A),
+        ("ten_a's provider_admin", IDN_PROVIDER_A),
+        ("ten_b's trust_admin", TRUST_B),
+        ("ten_b's auditor", AUD_B),
+        ("ten_b's client_admin", IDN_CLIENT_B),
+        ("ten_b's provider_admin", IDN_PROVIDER_B),
+    ];
+    let mut read = 0;
+    for (who, seed) in bound {
+        for uri in &reads {
+            for (label, headers) in &sets {
+                let answer = fixture.get(Some(&key(seed)), uri, headers).await;
+                assert_eq!(
+                    answer, plain,
+                    "GET {uri} as {who}, {label}: not the one answer"
+                );
+                read += 1;
+            }
+        }
+    }
+    assert_eq!(read, bound.len() * reads.len() * sets.len());
+
+    // The 403: a usable credential with no binding that counts.
+    let reference_403 = fixture.get(Some(&key(AUD_I)), OPERATORS, &[]).await;
+    assert_wire_error(
+        &reference_403,
+        &forbidden,
+        &format!("an instance auditor GET {OPERATORS}"),
+    );
+    for uri in &reads {
+        for (label, headers) in &sets {
+            let answer = fixture.get(Some(&key(OFF_TENANT)), uri, headers).await;
+            assert_eq!(
+                answer, reference_403,
+                "GET {uri} as a trust_admin of a disabled tenant, {label}: not the one 403"
+            );
+        }
+    }
+
+    // The 401: no peer, an unknown key, a disabled credential, no credential.
+    let list = "/admin/v1/tenants/ten_a/operations";
+    let reference_401 = fixture.get(None, list, &[]).await;
+    assert_wire_error(
+        &reference_401,
+        &unauthenticated,
+        &format!("GET {list} without a peer"),
+    );
+    let (unknown, cred_off, unenrolled) = (key(UNKNOWN), key(CRED_OFF), key(UNENROLLED));
+    for (who, peer) in [
+        ("without a peer", None),
+        ("as a never-registered key", Some(unknown.as_str())),
+        ("as a disabled credential", Some(cred_off.as_str())),
+        (
+            "as an identity with no credential",
+            Some(unenrolled.as_str()),
+        ),
+    ] {
+        for uri in &reads {
+            for (label, headers) in &sets {
+                let answer = fixture.get(peer, uri, headers).await;
+                assert_eq!(
+                    answer, reference_401,
+                    "GET {uri} {who}, {label}: not the one 401"
+                );
+            }
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("the identity reads", &before, &after);
+    fixture.drop().await;
+}
+
+/// Each lever flips the identity read. The controls first: before its
+/// lever, each of the fixture's three levered instance `security_admin`s
+/// reads byte for byte the admin's answer, without and with a query. Then a
+/// revoked credential and a disabled identity get byte for byte the answer
+/// of a never-registered key, the 401 `unauthenticated`, and a disabled
+/// binding, the only one of its identity and whose credential is still
+/// usable, the 403 `forbidden` of a usable key with no binding that counts
+/// (a `trust_admin` of a disabled tenant). Nothing is written. The control
+/// after the levers: the admin, still bound, reads the same bytes.
+#[tokio::test]
+async fn a22_neg_each_lever_flips_the_identity_read_to_the_answer_of_a_key_that_does_not_authenticate_or_lacks_a_binding()
+ {
+    let fixture = fixture().await;
+    seed_identity_controls(&fixture.pool).await;
+    let levered = [
+        ("adm_revoked", REVOKED),
+        ("adm_id_off", ID_OFF),
+        ("adm_bind_off", BIND_OFF),
+    ];
+    let unauthenticated = wire_error("unauthenticated");
+    let forbidden = wire_error("forbidden");
+    let reads = identity_reads();
+
+    // The controls: before its lever, each reads as the admin.
+    let mut admin_answers = Vec::new();
+    for uri in &reads {
+        let reference = fixture.get(Some(&key(ADMIN)), uri, &[]).await;
+        fixture.assert_reads_identity(&reference, &format!("GET {uri} as the admin"));
+        for (name, seed) in levered {
+            let answer = fixture.get(Some(&key(seed)), uri, &[]).await;
+            assert_eq!(
+                answer, reference,
+                "GET {uri} as {name} before its lever: not the admin's answer"
+            );
+        }
+        admin_answers.push(reference);
+    }
+
+    // The levers.
+    let revoked =
+        registry::test_support::revoke_admin_credential(&fixture.pool, "crd_revoked", at(2))
+            .await
+            .unwrap();
+    assert_eq!(
+        (revoked.status, revoked.revoked_at),
+        (Status::Disabled, Some(at(2)))
+    );
+    let disabled = registry::test_support::disable_admin_identity(&fixture.pool, "adm_id_off")
+        .await
+        .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let binding = registry::test_support::update_admin_role_binding(
+        &fixture.pool,
+        "rb_bind_off",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+
+    let before = ledger(&fixture.pool).await;
+    for uri in &reads {
+        let unknown = fixture.get(Some(&key(UNKNOWN)), uri, &[]).await;
+        assert_wire_error(
+            &unknown,
+            &unauthenticated,
+            &format!("GET {uri} as a never-registered key"),
+        );
+        let no_binding = fixture.get(Some(&key(OFF_TENANT)), uri, &[]).await;
+        assert_wire_error(
+            &no_binding,
+            &forbidden,
+            &format!("GET {uri} as a trust_admin of a disabled tenant"),
+        );
+        for (lever, seed, reference) in [
+            ("a revoked credential", REVOKED, &unknown),
+            ("a disabled identity", ID_OFF, &unknown),
+            ("a disabled binding", BIND_OFF, &no_binding),
+        ] {
+            let answer = fixture.get(Some(&key(seed)), uri, &[]).await;
+            assert_eq!(
+                &answer, reference,
+                "GET {uri} as {lever}: not the same answer"
+            );
+        }
+    }
+    let after = ledger(&fixture.pool).await;
+    assert_unchanged("an identity read after a lever", &before, &after);
+
+    // The control after the levers.
+    for (uri, reference) in reads.iter().zip(&admin_answers) {
+        let answer = fixture.get(Some(&key(ADMIN)), uri, &[]).await;
+        assert_eq!(
+            &answer, reference,
+            "GET {uri} as the admin after the levers"
+        );
+    }
+    fixture.drop().await;
 }
