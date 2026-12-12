@@ -1533,7 +1533,7 @@ const NOT_CANONICAL: [&str; 7] = [
     "",
     "p256=refused",
     "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
-    "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    "ed25519=allowed,p256=warn,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,P256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed,",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n",
