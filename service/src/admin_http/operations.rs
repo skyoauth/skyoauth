@@ -3,7 +3,7 @@
 //! [`crate::admin_http`], "Routes"), and what the other lists (the operator
 //! lists of `operators`, the keyset versions read of `keysets`, the trust
 //! source reads of `sources`, the instance security policy's read of
-//! `policy`) share with
+//! `policy`, the instance-identity read of `identity`) share with
 //! them: the query, and the one read transaction, authorization and cursor
 //! of a list of registry rows.
 
@@ -27,7 +27,7 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     AdminRole, OperatorRequest, OperatorScope, Page, RegistryError, authenticate_operator,
-    authorize_operator, get_administrative_operation,
+    authorize_any_binding, authorize_operator, get_administrative_operation,
 };
 
 /// The page size of a list that names no `limit` (inferred).
@@ -165,7 +165,8 @@ pub(super) fn list_query(
 
 /// The `BEGIN` of every read's one transaction (the operation reads, the
 /// operator lists and the keyset versions read, the trust source reads,
-/// the instance security policy's read): the caller's binding, then the
+/// the instance security policy's read, the instance-identity read): the
+/// caller's binding, then the
 /// page (or the one row), so both see one snapshot. Stated in `BEGIN`
 /// itself: the timeouts' statement that follows is the transaction's first
 /// query, after which PostgreSQL refuses a `SET TRANSACTION`.
@@ -227,14 +228,45 @@ pub(super) async fn read_as(
     {
         return Ok(transaction);
     }
-    let usable = authenticate_operator(&mut *transaction, peer.public_identity())
+    Err(refusal(&mut transaction, peer).await)
+}
+
+/// The transaction of the instance-identity read (`identity`), as
+/// [`read_as`] with its one difference: the caller holds an enabled binding
+/// of any role, an instance one or one on an enabled tenant
+/// ([`authorize_any_binding`]; public-api OQ-API-16), instead of one role
+/// in one scope. The anchored check first, then 401 for a credential that
+/// authenticates no one and 403 for a usable one without such a binding,
+/// all before any row is read.
+pub(super) async fn read_as_any_binding(
+    state: &AdminState,
+    peer: &AdminPeer,
+) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
+    let mut transaction = bounded_read(state).await?;
+    // The anchor before the binding, which could answer 200 or 403.
+    peer.check_anchor(&mut transaction).await?;
+    if authorize_any_binding(&mut *transaction, peer.public_identity())
         .await
-        .map_err(store)?;
-    Err(if usable {
-        AdminHttpError::FORBIDDEN
-    } else {
-        AdminHttpError::UNAUTHENTICATED
-    })
+        .map_err(store)?
+    {
+        return Ok(transaction);
+    }
+    Err(refusal(&mut transaction, peer).await)
+}
+
+/// The answer to a caller the read's authorization refused, in the read's
+/// transaction: 403 for a usable credential, 401 for one that
+/// authenticates no one ([`authenticate_operator`]); a store failure maps
+/// as [`store`] maps it.
+async fn refusal(
+    transaction: &mut Transaction<'static, Postgres>,
+    peer: &AdminPeer,
+) -> AdminHttpError {
+    match authenticate_operator(&mut **transaction, peer.public_identity()).await {
+        Ok(true) => AdminHttpError::FORBIDDEN,
+        Ok(false) => AdminHttpError::UNAUTHENTICATED,
+        Err(err) => store(err),
+    }
 }
 
 /// Ends a list's transaction, which wrote nothing: the commit only ends the
