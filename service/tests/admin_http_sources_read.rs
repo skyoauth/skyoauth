@@ -1034,6 +1034,180 @@ async fn the_trust_source_reads_need_no_write_privilege() {
 }
 
 // ---------------------------------------------------------------------------
+// Stored bounds no answer can hold
+
+/// Inserts, with plain SQL, an enabled `uploaded_jwks` source `id` of
+/// `ten_a` on `ks_1`, named after its ID, whose `proof_bounds` is the
+/// `jsonb` of `bounds` (the service cannot write a number beyond `f64`
+/// range or bounds nested beyond `serde_json`'s recursion limit).
+async fn insert_bounds(pool: &PgPool, id: &str, bounds: &str) {
+    sqlx::query(
+        "INSERT INTO trust_source (id, tenant_id, name, kind, exact_issuer, jwks_keyset_id, \
+           audiences, algorithms, proof_bounds, assertion_profile, replay_mode, status) \
+         VALUES ($1, 'ten_a', $2, 'uploaded_jwks', 'https://issuer.example', 'ks_1', '[\"a\"]', \
+           '[\"ES256\"]', $3::jsonb, 'reusable_jwt', 'reusable', 'enabled')",
+    )
+    .bind(id)
+    .bind(&id[5..])
+    .bind(bounds)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The object a read answers for a source of [`insert_bounds`] (or of
+/// [`insert_padded`] on `ten_a`'s `ks_1`, named after its ID) at revision
+/// 1, its `proof_bounds` `bounds`.
+fn inserted_object(id: &str, bounds: Value) -> Value {
+    json!({
+        "id": id,
+        "tenant_id": "ten_a",
+        "name": &id[5..],
+        "kind": "uploaded_jwks",
+        "exact_issuer": "https://issuer.example",
+        "discovery_url": null,
+        "jwks_keyset_id": "ks_1",
+        "cluster_id": null,
+        "token_review_endpoint": null,
+        "ca_bundle_ref": null,
+        "ca_fingerprint": null,
+        "reviewer_credential_ref": null,
+        "review_timeout_ms": null,
+        "audiences": ["a"],
+        "algorithms": ["ES256"],
+        "proof_bounds": bounds,
+        "assertion_profile": "reusable_jwt",
+        "stale_revocation_acknowledged": null,
+        "replay_mode": "reusable",
+        "status": "enabled",
+        "revision": 1,
+    })
+}
+
+/// Stored bounds beyond `f64` range (PostgreSQL keeps `1e999` exactly, as
+/// a `numeric` of a thousand digits), of either sign, nested in arrays and
+/// objects, beside a string and a key that look like numbers beyond range,
+/// a number within range and one beyond `f64` precision.
+const HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e999, \"nested\": [-1e400, [1e400], \
+     {\"x\": 2.5e400}], \"s\": \"1e999\", \"1e999\": 600, \"skew\": 0.10000000000000000001}";
+
+/// The levels of [`deep_bounds`]: PostgreSQL's `jsonb` takes them,
+/// `serde_json` stops at its recursion limit of 128.
+const DEEP: usize = 200;
+
+/// Stored bounds nested [`DEEP`] levels (arrays in an object, a number
+/// beyond range at the bottom), beside a member within range.
+fn deep_bounds() -> String {
+    format!(
+        "{{\"max_ttl_s\": 600, \"deep\": {}1e400{}}}",
+        "[".repeat(DEEP),
+        "]".repeat(DEEP)
+    )
+}
+
+/// The trust source reads answer a stored `proof_bounds` as the short
+/// disable does (the tasks' S4 write router note (k), its read part): a
+/// row whose bounds hold numbers beyond `f64` range (raw SQL) is answered
+/// with each clamped to the largest finite `f64` of its sign (strings and
+/// keys as stored, a number beyond precision rounded), and a row whose
+/// bounds nest beyond `serde_json`'s recursion limit with `proof_bounds`
+/// `null`, every other member as stored, for that source alone. The list
+/// answers 200 with every source of the page, rows within range before,
+/// between and after them as ever, by ID, `next` set exactly when a source
+/// follows (each `limit` and cursor); the single read of each answers the
+/// same object. So in an enabled tenant and in a disabled one, and no read
+/// writes anything or changes the stored text.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn stored_bounds_beyond_range_or_too_deep_read_clamped_or_null() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let deep = deep_bounds();
+    let rows = [
+        ("tsrc_g1", "{\"max_ttl_s\": 600, \"skew\": 1.5}"),
+        ("tsrc_g2", HUGE_BOUNDS),
+        ("tsrc_g3", deep.as_str()),
+        ("tsrc_g4", "{\"z\": [1, \"x\"], \"a\": {}}"),
+    ];
+    for (id, bounds) in rows {
+        insert_bounds(&pool, id, bounds).await;
+    }
+    let ids: Vec<String> = rows.iter().map(|(id, _)| (*id).to_owned()).collect();
+    let max = f64::MAX;
+    let expected = [
+        inserted_object("tsrc_g1", json!({"max_ttl_s": 600, "skew": 1.5})),
+        inserted_object(
+            "tsrc_g2",
+            json!({
+                "max_ttl_s": max, "nested": [-max, [max], {"x": max}], "s": "1e999",
+                "1e999": 600, "skew": 0.1
+            }),
+        ),
+        inserted_object("tsrc_g3", Value::Null),
+        inserted_object("tsrc_g4", json!({"z": [1, "x"], "a": {}})),
+    ];
+    let stored_text = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT proof_bounds::text FROM trust_source ORDER BY id COLLATE \"C\"",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let kept = stored_text().await;
+    assert!(
+        kept[1].contains(&format!("1{}", "0".repeat(999))),
+        "{}",
+        kept[1]
+    );
+    assert!(kept[2].contains(&"[".repeat(DEEP)), "{}", kept[2]);
+
+    for tenant in ["enabled", "disabled"] {
+        set_tenant(&pool, "ten_a", tenant).await;
+        let before = snapshot(&pool).await;
+        // The whole list, one page.
+        let answer = get(&router, Some(KEY_TRUST), SOURCES_A).await;
+        let (sources, next) = page(&answer);
+        assert_eq!(sources, expected, "{tenant}");
+        assert_eq!(next, Value::Null, "{tenant}");
+        // Each page by `limit` and cursor, in ID order.
+        assert_eq!(
+            walk_ids(&router, "limit=1&").await,
+            cut(&ids, &[1, 2, 3, 4]),
+            "{tenant}"
+        );
+        assert_eq!(
+            walk_ids(&router, "limit=2&").await,
+            cut(&ids, &[2, 4]),
+            "{tenant}"
+        );
+        for (after, from) in [("tsrc_g1", 1), ("tsrc_g2", 2), ("tsrc_g3", 3)] {
+            let uri = format!("{SOURCES_A}?after={after}");
+            let (sources, next) = page(&get(&router, Some(KEY_TRUST), &uri).await);
+            assert_eq!(sources, expected[from..], "{tenant} {after}");
+            assert_eq!(next, Value::Null, "{tenant} {after}");
+        }
+        let uri = format!("{SOURCES_A}?limit=2&after=tsrc_g1");
+        let (sources, next) = page(&get(&router, Some(KEY_TRUST), &uri).await);
+        assert_eq!(sources, expected[1..3], "{tenant}");
+        assert_eq!(next, json!("tsrc_g3"), "{tenant}");
+        // The single read of each.
+        for (id, object) in ids.iter().zip(&expected) {
+            let one = read_one(&router, KEY_TRUST, &source_uri("ten_a", id)).await;
+            assert_eq!(&one, object, "{tenant} {id}");
+        }
+        // Another tenant's path still reads nothing of them.
+        assert_eq!(
+            listed(&router, KEY_TRUST_B, SOURCES_B).await,
+            Vec::<Value>::new()
+        );
+        assert_eq!(snapshot(&pool).await, before, "{tenant}");
+        assert_eq!(stored_text().await, kept, "{tenant}");
+    }
+    db.drop([pool]).await;
+}
+
+// ---------------------------------------------------------------------------
 // The page budget
 
 /// The estimate that bounds what the read fetches, for each source of
@@ -1526,6 +1700,116 @@ async fn a_page_holds_exactly_its_budget_but_always_its_first_source() {
     let one = read_one(&router, KEY_TRUST, &source_uri("ten_a", "tsrc_x1")).await;
     let pad = one["proof_bounds"]["pad"].as_str().unwrap();
     assert_eq!(pad.len(), usize::try_from(large).unwrap());
+    db.drop([pool]).await;
+}
+
+/// Bounds whose answer is longer than PostgreSQL's text of them though it
+/// clamps them: a number beyond `f64` range of each sign (a `numeric` of
+/// 401 and 1,000 digits PostgreSQL writes whole, each answered as the 23
+/// or 24 bytes of the largest finite `f64`), then 3,000 integers just
+/// beyond the 64-bit ones, each of which PostgreSQL writes as
+/// `18446744073709551616, ` (22 bytes) and the answer as
+/// `1.8446744073709552e+19,` (23 bytes).
+fn clamped_bounds() -> String {
+    format!(
+        "{{\"huge\": 1e400, \"neg\": -1e999, \"p\": [{}]}}",
+        vec!["18446744073709551616"; 3_000].join(", ")
+    )
+}
+
+/// Sets the pad of the source `id` of [`insert_padded`] to `pad` bytes, by
+/// plain SQL, the revision one more.
+async fn set_pad(pool: &PgPool, id: &str, pad: usize) {
+    sqlx::query(
+        "UPDATE trust_source SET proof_bounds = jsonb_build_object('pad', repeat('x', $2)), \
+         revision = revision + 1 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(i32::try_from(pad).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A page measures a source of clamped bounds as it writes it, clamped:
+/// two such sources ([`clamped_bounds`], each object longer than
+/// PostgreSQL's estimate of it, so the estimate fetches what the bytes
+/// cannot hold) and two padded ones (plain SQL). The first pair's body,
+/// `next` included, is exactly 1 MiB and shares a page; the second pair's,
+/// with `next` `null`, is one byte more, so its clamped source is listed
+/// alone (`next` its own ID) and the last page holds the other. Each page
+/// body, as sent, is exactly the sum of its sources' single reads, the
+/// envelope, the commas and `next`.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_page_measures_clamped_bounds_as_it_writes_them() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let ids: Vec<String> = ["tsrc_k1", "tsrc_k2", "tsrc_k3", "tsrc_k4"]
+        .map(str::to_owned)
+        .into();
+    let clamped = clamped_bounds();
+    for id in [&ids[0], &ids[2]] {
+        insert_bounds(&pool, id, &clamped).await;
+    }
+    for id in [&ids[1], &ids[3]] {
+        insert_padded(&pool, ("ten_a", "ks_1"), id, &id[5..], 0).await;
+    }
+    let lens: Vec<usize> = (objects(&router, &ids).await)
+        .into_iter()
+        .map(|(_, len)| len)
+        .collect();
+    // The padded sources at revision 2 (one byte as 1), one pad byte a
+    // byte more.
+    let first = BUDGET - ENVELOPE - 1 - 9 - lens[0];
+    let second = BUDGET + 1 - ENVELOPE - 1 - 4 - lens[2];
+    set_pad(&pool, &ids[1], first - lens[1]).await;
+    set_pad(&pool, &ids[3], second - lens[3]).await;
+
+    let answered = objects(&router, &ids).await;
+    let lens: Vec<usize> = answered.iter().map(|(_, len)| *len).collect();
+    assert_eq!(lens[1], first);
+    assert_eq!(lens[3], second);
+    assert_eq!(body_len(&ids, &lens, (0, 2)), BUDGET);
+    assert_eq!(body_len(&ids, &lens, (2, 4)), BUDGET + 1);
+    // Each clamped source is answered clamped, and longer than its
+    // estimate, so its stored text measures shorter than it writes.
+    let max = f64::MAX;
+    let estimates = measured(&pool, &ids).await;
+    for at in [0, 2] {
+        let bounds = &answered[at].0["proof_bounds"];
+        assert_eq!(
+            (&bounds["huge"], &bounds["neg"]),
+            (&json!(max), &json!(-max))
+        );
+        assert_eq!(bounds["p"].as_array().unwrap().len(), 3_000);
+        assert_eq!(bounds["p"][0].as_f64(), Some(2f64.powi(64)));
+        let over = i64::try_from(lens[at]).unwrap() - estimates[at];
+        assert!(over > 1_500, "{}: {} {}", ids[at], lens[at], estimates[at]);
+    }
+    // The estimate fetches each pair whole: only the bytes cut the second.
+    let fetch = |at: usize| usize::try_from(estimates[at] + estimates[at + 1]).unwrap();
+    assert!(fetch(0) <= BUDGET && fetch(2) <= BUDGET, "{estimates:?}");
+
+    for query in ["", "limit=2&", "limit=500&"] {
+        let pages = walk(&router, query).await;
+        let sent: Vec<usize> = pages.iter().map(|(_, len)| *len).collect();
+        assert_eq!(
+            sent,
+            [
+                BUDGET,
+                body_len(&ids, &lens, (2, 3)),
+                body_len(&ids, &lens, (3, 4))
+            ],
+            "{query}"
+        );
+        let pages: Vec<Vec<String>> = pages.into_iter().map(|(ids, _)| ids).collect();
+        assert_eq!(pages, cut(&ids, &[2, 3, 4]), "{query}");
+    }
+    let uri = format!("{SOURCES_A}?after=tsrc_k2");
+    let (sources, next) = page(&get(&router, Some(KEY_TRUST), &uri).await);
+    assert_eq!(sources, [answered[2].0.clone()]);
+    assert_eq!(next, json!("tsrc_k3"));
     db.drop([pool]).await;
 }
 
