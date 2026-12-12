@@ -1331,6 +1331,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_an_operator_operation_approved_a_microsecond_before_its_expiry_applies",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_a_disabled_source_applies_at_once_and_bumps_the_revision",
   "nextest:skyoauth-scenarios/pg/security::a48::a48_neg_a_short_disable_leaves_a_pending_source_update_stale_but_revocable",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_stored_bounds_beyond_f64_range_applies_and_answers_them_clamped",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_stored_bounds_too_deep_to_render_applies_and_answers_null",
+  "nextest:skyoauth-scenarios/pg/security::a48::a48_pos_a_short_disable_of_stored_bounds_beyond_f64_precision_applies_and_answers_them_rounded",
 ]
 
 [[scenario.stage]]
