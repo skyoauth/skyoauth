@@ -45,13 +45,25 @@ fixes; **(inferred)** a reading of the sources that no text states;
     refusing or blocking one of its component algorithms does not by
     itself refuse or block a hybrid that contains it, and refusing or
     blocking the hybrid does not by itself refuse or block its
-    components. Questions 1, 2 and 4 stay open.
+    components. Questions 1, 2 and 4 were left open then (decided on
+    2026-12-12, below).
 - **The owner's rulings of 2026-12-12** (relayed by the lead): slice 4
   is promoted to release scope (question 1, O2), a key added later
   starts `allowed` (question 2), and the recovery key stays exempt
-  from the policy (question 4). The first step, the `blocked` text in
-  the `0002` `CHECK` with no enforcement, is built; this spike's other
-  text is unchanged.
+  from the policy (question 4), before and after the recovery key's
+  move. The first step, the vocabulary (the `blocked` text in the
+  `0002` `CHECK`, with no enforcement), is done and merged; the
+  enforcement is implementation pending. The same day the owner
+  accepted randomized signing for the recovery pair's signer, confirmed
+  its v2 signed-message format, read "the first release" of T13.11 as
+  the first release that is not an alpha, and made the alpha move
+  restoration-based, a guarantee that holds for upgrades between tagged
+  releases (always by a forward migration) and not for an untagged
+  alpha database, which may be amended in place and is recreated (the
+  owner's standing rule; [format note](recovery-key-signature-format.md),
+  "Who decided what" and section 8).
+  This spike's other text is unchanged but where it said these
+  questions were open.
 - **Earlier rulings it keeps:** the canonical public identity accepts
   exactly Ed25519 and P-256 (the user, 2026-11-27; tasks §13,
   "Canonical public identity"); IR-053, deployment configuration is
@@ -77,7 +89,9 @@ acknowledgement variable (`config.rs`:51-52; `mirror.rs` `check_widening`,
 :585-660) and the `key_algorithm` columns. **Not built:** enforcement
 (slice 2: "No policy refusal anywhere: that is slice 2", the policy
 proposal, "Slice 1b implemented"), the listing (slice 3), `blocked`
-(slice 4, deferred by U2) and metrics (slice 5, U6).
+(slice 4, deferred by U2 at that commit; since promoted to release
+scope, the owner, 2026-12-12: its vocabulary done, its enforcement
+pending) and metrics (slice 5, U6).
 
 What it gives once slice 2 lands, with no recompile:
 
@@ -164,14 +178,14 @@ operators' writes needs code today.
 - **The recovery key** stays exempt (U1). After T13.11 it is the pair
   ML-DSA-87 + ECDSA P-384; blocking `p384` does not by itself block it,
   since "blocking is at combo level" (the owner, 2026-12-11; section 3,
-  "Hybrids"). Whether the pair comes under the policy at all is question
-  4, open.
+  "Hybrids"). The pair does not come under the policy at all: question
+  4, decided (the owner, 2026-12-12): exempt before and after the move.
 
 ### An emergency path at restart, with no migration
 
 | Option | How | Migration after the first release | Against |
 | --- | --- | --- | --- |
-| **E1** (pick) | `blocked` becomes a fourth state of `SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored like the others; moving into it is a narrowing (no acknowledgement), out of it a widening (W1) | none, if the `0002` `CHECK` admits `blocked` before the first release (amended in place, pre-beta) | the enforcement parts wait for S6 and T11.7; until they land, `blocked` acts as `refused` and the start says so |
+| **E1** (pick) | `blocked` becomes a fourth state of `SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored like the others; moving into it is a narrowing (no acknowledgement), out of it a widening (W1) | none, if the `0002` `CHECK` admits `blocked` before the first release (amended in place, pre-beta; done) | the enforcement parts wait for S6 and T11.7. Proposed (pick), once slice 4's enforcement lands: where a part of it (the S6 or T11.7 part) is still missing, `blocked` acts as `refused` there and the start says so. Not today's behaviour: see below |
 | E2 | a separate variable, `SKYOAUTH_SIGNATURE_ALGORITHMS_FLOOR`, read by the process only, never mirrored; each process enforces the stricter of the row and its floor | none, ever (no column) | departs from L3 (the row, not the process's variable); replicas differ until each restarts; no event records it (the closed action list) unless one is added |
 | E3 | a narrowing-only online write (W3's floor without the online widening) | the endpoint and a contract change | reverses U3 for the online half; needs S6 |
 
@@ -179,7 +193,20 @@ Recommendation (pick): **E1**, and land the state's text in the
 vocabulary and the `0002` `CHECK` before the first release even if its
 enforcement lands later, so a future emergency needs a restart, not a
 migration. Promoting slice 4 from deferred to release scope reverses its
-deferral under U2: **the user decides**.
+deferral under U2: **the user decides**. **Decided** (the owner,
+2026-12-12, relayed by the lead; question 1): promoted to release scope;
+the vocabulary step is done, the enforcement pending.
+
+**What the code does today** (`main` at `125eafd`;
+`service/src/algorithm_policy.rs`, `RESERVED_STATE`, :158-166): the
+`0002` `CHECK` admits `blocked`, but no text the service parses accepts
+it. `SKYOAUTH_SIGNATURE_ALGORITHMS` naming `blocked` refuses the start
+as an unknown state; a stored row holding `blocked` reads as no policy,
+so the start refuses too (fail closed). It is a reserved value: an
+operator who sets it learns at once what a restart will do, a refused
+start, and nothing runs with a half-enforced state. "`blocked` acts as
+`refused`" is E1's proposal for after its enforcement lands, not
+today's behaviour.
 
 ## 3. Adding a new algorithm
 
@@ -266,13 +293,15 @@ before"), but sets a new key's default, which U1 did not rule.
     [format note](recovery-key-signature-format.md) section 3). Adding it
     is a seventh key, with what section 3, "The policy text when the
     vocabulary grows", says about that, and an introduction state
-    (question 2, open). Flagging, refusing or blocking `p384` leaves the
+    (question 2, decided 2026-12-12: `allowed`). Flagging, refusing or
+    blocking `p384` leaves the
     pair's key as it is; `p384` keeps naming ordinary (non-recovery)
     P-384 keys, keyset keys today.
   - **The recovery pair stays exempt** (U1, unchanged): the policy does
     not govern the recovery key today, and the owner's rulings do not
     change that. A key for the pair in the vocabulary would only name
-    it; whether its state governs the recovery key is question 4, open.
+    it; its state does not govern the recovery key (question 4, decided
+    2026-12-12: exempt, before and after the move).
   - **The nothing-usable rule** (`check_usable`, :375-386: a policy that
     refuses every key, or both identity keys `ed25519` and `p256`,
     refuses the start). A hybrid key counts as usable exactly when its
@@ -283,12 +312,12 @@ before"), but sets a new key's default, which U1 did not rule.
     does not make a policy that refuses every identity and keyset key
     usable, and the rule's two checks keep their effect; the "every key
     refused" check reads the keys of those surfaces, not the hybrid
-    (pick). If question 4 brings the recovery key under the policy, the
-    rule gains a third check: refusing the key of the stored recovery
-    algorithm would leave no way to restore (no online path,
-    OQ-TM-15), so the start refuses it, or needs an acknowledgement
-    (pick; the [format note](recovery-key-signature-format.md),
-    decision 3).
+    (pick). Had question 4 brought the recovery key under the policy, the
+    rule would have gained a third check: refusing the key of the stored
+    recovery algorithm would leave no way to restore (no online path,
+    OQ-TM-15), so the start would refuse it, or need an acknowledgement
+    (the [format note](recovery-key-signature-format.md), decision 3).
+    Question 4 keeps it exempt (2026-12-12), so no third check is needed.
 - **The served JWKS** (M2; OQ-TP-3 open): each key's `alg` comes from the
   registry; a blocked issuer algorithm stops signing at once and leaves
   the JWKS after the longest token lifetime plus clock skew (inferred).
@@ -378,7 +407,9 @@ For the lead:
 ## Changes other documents would need (not made here)
 
 - The policy proposal (being edited in another slice): section 7's slice
-  4 row and U2's text if the user promotes slice 4; section 3's "Fail
+  4 row and U2's text if the user promotes slice 4 (done after the
+  owner's 2026-12-12 ruling: slice 4 there reads release scope,
+  vocabulary done, enforcement pending); section 3's "Fail
   closed on a bad value" if the policy text becomes forward-compatible.
   Its U7 line ("partly decided", 2026-12-11) is added with this spike's
   revision.
@@ -399,13 +430,13 @@ For the lead:
 ## Open questions
 
 Still open after the owner's rulings of 2026-12-11 and 2026-12-12
-(questions 1 to 4 are decided):
+(questions 1 to 4 are decided; so is randomized signing of the recovery
+pair, which `aws-lc-rs` does for both halves as the migration plan read
+it: accepted, the owner, 2026-12-12,
+[format note](recovery-key-signature-format.md#randomized-signing-decided-2026-12-12)):
 
 - **The exact policy key name for the hybrid**: `mldsa87+p384` is a
   working name, to define (section 3, "Hybrids").
-- **Randomized signing** of the recovery pair, which `aws-lc-rs` does
-  for both halves as the migration plan read it: the lead is putting it
-  to the owner ([format note](recovery-key-signature-format.md#open-question-randomized-signing)).
 - **The P-384 public-key encoding** of the recovery pair: the raw point
   is only recommended
   ([format note](recovery-key-signature-format.md#open-questions)).
