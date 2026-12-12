@@ -1346,6 +1346,54 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// `pem` padded with blank lines to `size` bytes: the same PEM, so a
+    /// file of [`MAX_FILE_SIZE`] bytes passes the size check and is read.
+    fn padded(pem: &str, size: u64) -> Vec<u8> {
+        let mut bytes = pem.as_bytes().to_vec();
+        bytes.resize(usize::try_from(size).unwrap(), b'\n');
+        bytes
+    }
+
+    /// The mutual TLS configuration with the file of `var` (the client
+    /// certificate or key file, at `path`) padded to 1 MiB is read whole,
+    /// and to one byte more is refused as too large, naming `var` and not
+    /// the path.
+    fn refuses_a_client_file_over_1_mib(var: &'static str, path: &str) {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let cert = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let with_size = |size: u64| {
+            let (cert, key) = match var {
+                CLIENT_CERT_FILE_VAR => (padded(&cert, size), key.clone().into_bytes()),
+                CLIENT_KEY_FILE_VAR => (cert.clone().into_bytes(), padded(&key, size)),
+                _ => unreachable!("{var} is not a client file variable"),
+            };
+            with_files(Some(ca.as_bytes()), Some(&cert), Some(&key))
+        };
+        let config = with_size(MAX_FILE_SIZE).unwrap().unwrap();
+        assert_eq!(config.client_cert_sha256.as_ref().unwrap().len(), 1);
+        let error = with_size(MAX_FILE_SIZE + 1).unwrap_err();
+        assert_eq!(error, SinkConfigError::TooLarge(var));
+        assert_eq!(error.variable(), var);
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            format!("the file named by {var} is larger than 1 MiB")
+        );
+        assert!(!message.contains(path), "{message}");
+    }
+
+    #[test]
+    fn a_client_certificate_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_CERT_FILE_VAR, CERT_PATH);
+    }
+
+    #[test]
+    fn a_client_key_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_KEY_FILE_VAR, KEY_PATH);
+    }
+
     /// Reads a configuration from `vars`, raw OS strings, with the files of
     /// `files`, keyed by the bytes of their paths.
     #[cfg(unix)]
