@@ -1314,7 +1314,7 @@ pub async fn authenticate_operator<'e>(
 /// instance-identity read alone (public-api OQ-API-16). Every miss is the
 /// same `Ok(false)`. Reads no clock, writes nothing and takes no row locks:
 /// the answer is a point in time.
-pub async fn authorize_any_binding<'e>(
+pub(crate) async fn authorize_any_binding<'e>(
     executor: impl PgExecutor<'e>,
     public_identity: &str,
 ) -> Result<bool, RegistryError> {
@@ -1637,6 +1637,51 @@ mod tests {
             "lower(",
         ] {
             assert!(!AUTHORIZE_OPERATOR.contains(absent), "{absent}");
+        }
+    }
+
+    /// The any-binding statement holds every predicate of the lookup's
+    /// credential, identity and binding, each once, and the enabled-tenant
+    /// clause of a tenant binding, and no role or scope predicate: any role
+    /// counts, an instance binding needs no tenant row, a binding on a
+    /// tenant that is not `enabled` does not count (public-api OQ-API-16).
+    #[test]
+    fn the_any_binding_statement_checks_every_status_and_the_tenant() {
+        for predicate in [
+            "SELECT EXISTS (SELECT FROM admin_credential c ",
+            "JOIN admin_identity i ON i.id = c.admin_id",
+            "JOIN admin_role_binding b ON b.admin_id = i.id",
+            "c.public_identity = $1",
+            "c.status = 'enabled'",
+            "c.revoked_at IS NULL",
+            "i.status = 'enabled'",
+            "b.status = 'enabled'",
+            "(b.tenant_id IS NULL OR EXISTS (SELECT FROM tenant t \
+             WHERE t.id = b.tenant_id AND t.status = 'enabled'))",
+        ] {
+            assert_eq!(
+                AUTHORIZE_ANY_BINDING.matches(predicate).count(),
+                1,
+                "{predicate}"
+            );
+        }
+        // Every predicate is a conjunct of the one `WHERE`: no `OR` but the
+        // tenant clause's, and no other parameter.
+        assert_eq!(AUTHORIZE_ANY_BINDING.matches(" OR ").count(), 1);
+        assert_eq!(AUTHORIZE_ANY_BINDING.matches('$').count(), 1);
+        // One statement, no role or scope, no ordering, no clock.
+        for absent in [
+            ";",
+            "b.role",
+            "$2",
+            "ORDER BY",
+            "now()",
+            "current_timestamp",
+            "LIKE",
+            "lower(",
+            "NOT ",
+        ] {
+            assert!(!AUTHORIZE_ANY_BINDING.contains(absent), "{absent}");
         }
     }
 

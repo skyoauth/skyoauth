@@ -5,8 +5,9 @@
 //! exactly `{"instance_id":"<UUIDv7>"}`, the policy row's `instance_id`, to
 //! every authenticated operator (a usable credential with an enabled
 //! binding of any role, instance or on an enabled tenant; a binding on a
-//! disabled tenant does not count), 401 before 403 before the row; the
-//! anchored check comes first; a query is ignored; only `GET` is served;
+//! disabled tenant does not count), 401 before 403 before the row; a
+//! revoked credential is 401 even set back to `enabled`; the anchored
+//! check comes first; a query is ignored; only `GET` is served;
 //! the read is bounded by the state's lock timeout (503 with
 //! `Retry-After: 1`), writes nothing and needs no write privilege; a
 //! missing row or a stored `instance_id` that is not a lowercase UUIDv7 is
@@ -67,6 +68,9 @@ const KEY_TRUST: &str = "spki-sha256:trust";
 const KEY_AUD: &str = "spki-sha256:aud";
 /// `ten_a`'s `client_admin`.
 const KEY_CLIENT: &str = "spki-sha256:client";
+/// `ten_a`'s `provider_admin`, no other role: with the four above, every
+/// role of the binding table reads.
+const KEY_PROVIDER: &str = "spki-sha256:provider";
 /// A `trust_admin` of the disabled `ten_b` and of the enabled `ten_a`: the
 /// second binding counts.
 const KEY_MIXED: &str = "spki-sha256:mixed";
@@ -90,13 +94,17 @@ const KEY_REVOKED: &str = "spki-sha256:revoked";
 /// `security_admin`.
 const KEY_IDENTITY_OFF: &str = "spki-sha256:identity_off";
 
-/// The keys whose operator holds a binding that counts: 200.
-const READERS: [&str; 7] = [
+/// The keys whose operator holds a binding that counts: 200. Every role of
+/// the binding table (`security_admin`, `trust_admin`, `client_admin`,
+/// `provider_admin` and `auditor`, instance and tenant) has a reader of its
+/// own.
+const READERS: [&str; 8] = [
     KEY_SEC,
     KEY_INSTANCE_AUD,
     KEY_TRUST,
     KEY_AUD,
     KEY_CLIENT,
+    KEY_PROVIDER,
     KEY_MIXED,
     KEY_ONE_OFF,
 ];
@@ -163,7 +171,7 @@ async fn seeded(instance_id: Option<&str>) -> (TestDb, PgPool) {
     let (on, off) = ("enabled", "disabled");
     let (a, b) = (Some("ten_a"), Some("ten_b"));
     let sec_on = ("security_admin", None, on);
-    let operators: [Operator<'_>; 14] = [
+    let operators: [Operator<'_>; 15] = [
         ("adm_sec", KEY_SEC, on, on, false, &[sec_on]),
         (
             "adm_iaud",
@@ -189,6 +197,14 @@ async fn seeded(instance_id: Option<&str>) -> (TestDb, PgPool) {
             on,
             false,
             &[("client_admin", a, on)],
+        ),
+        (
+            "adm_provider",
+            KEY_PROVIDER,
+            on,
+            on,
+            false,
+            &[("provider_admin", a, on)],
         ),
         (
             "adm_mixed",
@@ -388,7 +404,7 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
 /// The read answers exactly `{"instance_id":"<the stored UUIDv7>"}`, the
 /// same bytes to every operator with a binding that counts: an instance
 /// `security_admin`, an instance `auditor`, a tenant-only `trust_admin`,
-/// `auditor` and `client_admin`, an operator with a disabled-tenant binding
+/// `auditor`, `client_admin` and `provider_admin`, an operator with a disabled-tenant binding
 /// beside an enabled-tenant one, and one with a disabled binding beside an
 /// enabled one. A query is ignored, whatever it holds. Nothing is written.
 #[tokio::test]
@@ -519,6 +535,44 @@ async fn a_binding_that_counts_is_any_enabled_one_on_no_disabled_tenant() {
     let answer = get(&unreachable, Some(KEY_SEC), IDENTITY).await;
     assert_error(&answer, StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
     assert_eq!(answer.retry_after, None);
+    db.drop([pool]).await;
+}
+
+/// `revoked_at IS NULL` is checked on its own, not only through `status`
+/// (as the operator lookups): with `admin_credential_revoked_disabled_check`
+/// dropped (as the table owner can), the revoked credential of an instance
+/// `security_admin` set back to `enabled` still authenticates no one, 401,
+/// where the same binding on an unrevoked credential reads.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_revoked_credential_is_refused_even_without_the_status_check() {
+    let (db, pool) = seeded(Some(INSTANCE_ID)).await;
+    let router = router(&pool);
+    sqlx::raw_sql(
+        "ALTER TABLE admin_credential DROP CONSTRAINT admin_credential_revoked_disabled_check;
+         UPDATE admin_credential SET status = 'enabled' WHERE id = 'crd_adm_revoked';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, revoked): (String, bool) = sqlx::query_as(
+        "SELECT status, revoked_at IS NOT NULL FROM admin_credential WHERE id = 'crd_adm_revoked'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), revoked), ("enabled", true));
+    let unauthenticated = get(&router, Some(KEY_REVOKED), IDENTITY).await;
+    assert_error(
+        &unauthenticated,
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated",
+    );
+    let read = get(&router, Some(KEY_SEC), IDENTITY).await;
+    assert_eq!(
+        (read.status, read.text),
+        (StatusCode::OK, identity_body(INSTANCE_ID))
+    );
     db.drop([pool]).await;
 }
 

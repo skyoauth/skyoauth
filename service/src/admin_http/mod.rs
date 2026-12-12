@@ -369,9 +369,8 @@
 //! operator holds an enabled binding of any role, an instance one (a
 //! `security_admin`'s or an instance `auditor`'s) or a tenant one on a
 //! tenant whose status is `enabled`; a binding on a disabled tenant does
-//! not count (the registry's
-//! [`authorize_any_binding`](crate::persistence::registry::authorize_any_binding)),
-//! so API-002's role check still runs. It is the one instance path a
+//! not count (the registry's crate-private `authorize_any_binding`), so
+//! API-002's role check still runs. It is the one instance path a
 //! tenant role calls. The read runs as every other `GET`, in one
 //! `REPEATABLE READ`, `READ ONLY` transaction bounded as "The transaction"
 //! says (503 `auth_unavailable` with `Retry-After: 1` past a bound): the
@@ -383,8 +382,8 @@
 //! It has no 404 (one row per instance, and the path names no object): a
 //! missing row, or a stored `instance_id` that is not a lowercase
 //! hyphenated UUIDv7 (the database checks only its length), is 500
-//! `server_error`, a data-integrity state that no retry clears (inferred;
-//! the policy's read keeps the toggle's retryable 503 for a missing row,
+//! `server_error`, a data-integrity state that no retry clears (inferred,
+//! then ratified by the lead: public-api OQ-API-16; the policy's read keeps the toggle's retryable 503 for a missing row,
 //! the toggle's own variant). Neither is reachable through the service:
 //! the start writes the row with a generated UUIDv7, and bootstrap, which
 //! enrolls the first operator, refuses any other `instance_id`.

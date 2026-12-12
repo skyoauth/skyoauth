@@ -25,9 +25,9 @@
 //! presented operator credential holds a role in a scope (design section
 //! 7.2; API-002, API-120; see its module for the one-way rules, the
 //! reserved actor IDs and what the lookup does not do), and
-//! [`authenticate_operator`] whether it is usable at all, and
-//! [`authorize_any_binding`] whether it holds any binding that counts for
-//! the instance-identity read (public-api OQ-API-16).
+//! [`authenticate_operator`] whether it is usable at all, and the
+//! crate-private `authorize_any_binding` whether it holds any binding that
+//! counts for the instance-identity read (public-api OQ-API-16).
 //! [`bootstrap_instance`] bootstraps the instance once: the policy row, the
 //! closed recovery state, the first `security_admin`, whose credential
 //! identity it derives from the DER key it is given, and its audit event,
@@ -507,8 +507,9 @@ pub use bootstrap::{
 };
 // Crate-private: `crate::local_transport` (Unix only) checks a request's
 // values with the registry's own checks before it calls bootstrap and
-// recovery.
-#[cfg(unix)]
+// recovery, and `crate::admin_http` (every platform) checks the stored
+// `instance_id` of the instance-identity read with it, so the re-export is
+// not gated on Unix.
 pub(crate) use bootstrap::is_lowercase_uuid_v7;
 pub use ceilings::{CeilingRecord, LoadedCeilings, load_scope_ceilings};
 pub use error::{
@@ -573,10 +574,13 @@ pub use operator::{
     AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, MAX_TRUST_ANCHOR_REF,
     NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
     OperatorRequest, OperatorScope, RECOVERY_KEY_ACTOR_PREFIX, authenticate_operator,
-    authorize_any_binding, authorize_operator, authorize_operator_locked, get_admin_credential,
-    get_admin_identity, get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
+    authorize_operator, authorize_operator_locked, get_admin_credential, get_admin_identity,
+    get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
 };
+// Crate-private: the instance-identity read of `crate::admin_http` is its
+// one caller (public-api OQ-API-16); no test crate needs it.
+pub(crate) use operator::authorize_any_binding;
 // Private to the registry: `recovery` enrolls a restoration's replacement
 // with it, whose identity string the signed plan holds; tests reach it
 // through `test_support` (second-approver proposal, PR 10).
