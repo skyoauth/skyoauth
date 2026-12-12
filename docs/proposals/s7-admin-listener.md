@@ -303,7 +303,11 @@ Unit `the_server_runtime_pins_its_blocking_threads`:
 `SERVER_MAX_BLOCKING_THREADS >= VALIDATION_WORKERS +
 IN_TRANSACTION_WORKERS + 100 + BLOCKING_RESERVE` (100: the top of
 `SKYOAUTH_DATABASE_MAX_CONNECTIONS`, `persistence/config.rs`:54, one host
-lookup per concurrent connect, inferred; reserve 64), and a source check
+lookup per concurrent connect in steady state, inferred; reserve 64: headroom,
+not a guarantee, since sqlx can release a connection slot on a connect
+timeout while the operating system's resolver still runs on the blocking
+pool, so overlapping lookups can exceed one per slot; a hard reserve would
+have to track outstanding lookups to completion), and a source check
 that `main` builds `server_runtime()`. No saturation test (tokio's
 `num_blocking_threads` needs `tokio_unstable`,
 `runtime/metrics/runtime.rs`:249-276). Stage A sharing, a library unit

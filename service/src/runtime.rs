@@ -8,10 +8,16 @@
 //! [`crate::trust::keyset`], which the approve's `prepare_approval` shares
 //! for a keyset create's projection, plus sqlx's host lookups and file
 //! reads (that module's docs, "Cost"): at most one host lookup per
-//! concurrent connect (inferred), so at most the pool's
+//! concurrent connect (inferred), so in steady state at most the pool's
 //! `SKYOAUTH_DATABASE_MAX_CONNECTIONS`, which is at most 100. The unit
 //! test `the_server_runtime_pins_its_blocking_threads` checks that
-//! [`SERVER_MAX_BLOCKING_THREADS`] holds all of them with a reserve.
+//! [`SERVER_MAX_BLOCKING_THREADS`] holds all of them with a reserve of 64
+//! spare threads. That reserve is a steady-state estimate, not a
+//! guarantee: sqlx can release a connection slot when a connect times out
+//! while the operating system's resolver is still running on the blocking
+//! pool, so overlapping lookups can exceed one per slot. The ceiling is
+//! headroom, not a proof; a hard reserve would have to track every
+//! outstanding lookup to completion.
 //!
 //! [`VALIDATION_WORKERS`]: crate::trust::keyset::VALIDATION_WORKERS
 //! [`IN_TRANSACTION_WORKERS`]: crate::trust::keyset::IN_TRANSACTION_WORKERS
