@@ -1160,7 +1160,9 @@ requests cannot flood the log; a flood that stops inside an interval leaves
 its last count unlogged until the next refusal. The 503 is the error
 encoder's retryable one (`AdminHttpError::retry` of `auth_unavailable`,
 `admin_http/error.rs`), so the field is written in one place; past D a
-write's 503 stays without it (`past_deadline`). The 503 adds `Connection:
+read's 503 is that same encoder's (`past_deadline`, from the follow-up
+review of PR 364) and a write's stays the plain one, without the field.
+The 503 adds `Connection:
 close` when the request's body may not have been received whole (review
 of PR 364, lead, 2026-12-12): its declared length is over 8 KiB, or it is
 chunked (no length). `hyper`, answering a request whose body was not
@@ -1191,11 +1193,14 @@ extractor, under its size bound), answers 400 `invalid_request` through
 the error encoder before the handler runs; the permit is freed as the
 router call ends, and the serve loop adds `Connection: close`, so the
 connection closes. A body never polled (a `GET`'s, or one answered by the
-full cap's 503) starts no deadline. Test:
+full cap's 503) starts no deadline. Tests:
 `a_trickling_body_frees_its_permit_at_the_body_read_timeout` (cap 1, a
 300 ms bound, D 60 s: the trickle answers 400 with `Connection: close` at
 the bound, its handler never called, and another request, refused with
-the 503 meanwhile, is served right after).
+the 503 meanwhile, is served right after) and
+`a_body_arriving_faster_than_its_bound_is_cut_at_the_bound` (a byte every
+100 ms against a 300 ms bound, 2 s in all: cut with the 400 and the close
+within [300 ms, 700 ms), which a deadline restarted by each frame fails).
 
 **The drain** (S7a-4 leftover; done). Before the ruling, the drain
 waited for the `JoinSet` up to `Deadlines::longest()` (130 s by default,
@@ -1305,6 +1310,7 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    `under_a_full_cap_a_request_not_in_http_1_1_is_still_400`,
    `the_permit_is_freed_past_the_deadline`,
    `a_trickling_body_frees_its_permit_at_the_body_read_timeout`,
+   `a_body_arriving_faster_than_its_bound_is_cut_at_the_bound`,
    `a_source_is_the_peers_address_and_a_mapped_one_reads_as_ipv4`,
    `a_sources_entry_is_removed_when_its_last_handshake_ends` and the
    bounds in `the_limits_are_bounded`.

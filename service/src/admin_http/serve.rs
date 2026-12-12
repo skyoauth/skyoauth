@@ -207,9 +207,9 @@ use super::{
     AdminHttpError, AdminPeer, AdminState, ErrorCode, INSTANCE_APPROVE, INSTANCE_CANCEL,
     INSTANCE_IDENTITY, INSTANCE_OPERATION, INSTANCE_OPERATIONS, INSTANCE_REJECT,
     INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL,
-    OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, RETRY_AFTER_SECONDS,
-    TENANT_APPROVE, TENANT_CANCEL, TENANT_OPERATION, TENANT_OPERATIONS, TENANT_REJECT,
-    TRUST_SOURCE, TRUST_SOURCES, admin_router, request_deadline, response_headers,
+    OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, TENANT_APPROVE, TENANT_CANCEL,
+    TENANT_OPERATION, TENANT_OPERATIONS, TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES, admin_router,
+    request_deadline, response_headers,
 };
 
 /// The seal of [`Accepted`]: a trait no code outside this module can name,
@@ -798,20 +798,20 @@ impl Deadlines {
 }
 
 /// The answer to a request past its deadline: 503 `auth_unavailable`, with
-/// `Retry-After: 1` for a read only, through the router's response layer
+/// `Retry-After: 1` for a read only (the error encoder's retryable 503; a
+/// write's is the plain one), through the router's response layer
 /// (`Cache-Control: no-store`, no `Allow`).
 async fn past_deadline(class: Option<RouteClass>) -> Response {
     tracing::warn!(
         class = class.map_or("unrouted", RouteClass::name),
         "an admin request passed its deadline"
     );
-    let mut response = AdminHttpError::AUTH_UNAVAILABLE.into_response();
-    if class.is_some_and(RouteClass::retryable) {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECONDS));
-    }
-    response_headers(response).await
+    let refused = if class.is_some_and(RouteClass::retryable) {
+        AdminHttpError::retry(ErrorCode::AuthUnavailable)
+    } else {
+        AdminHttpError::AUTH_UNAVAILABLE
+    };
+    response_headers(refused.into_response()).await
 }
 
 /// The answer to a request that finds the in-flight request cap full: 503
@@ -2714,7 +2714,12 @@ mod tests {
                 assert_eq!(answer.status, 503, "{case}");
                 assert_eq!(answer.field("cache-control"), Some("no-store"), "{case}");
                 assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
-                assert_eq!(answer.field("retry-after"), retry, "{case}");
+                // Exactly one `Retry-After: 1` on a read, none on a write.
+                assert_eq!(
+                    retry_after(&answer),
+                    Vec::from_iter(retry),
+                    "{case}: its `Retry-After` fields"
+                );
             } else {
                 assert_eq!(
                     (answer.status, answer.body.as_str()),
@@ -2904,7 +2909,7 @@ mod tests {
             let elapsed = start.elapsed();
             assert_eq!(answer.status, 503, "{target}");
             assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
-            assert_eq!(answer.field("retry-after"), retry, "{target}");
+            assert_eq!(retry_after(&answer), Vec::from_iter(retry), "{target}");
             assert!(
                 elapsed >= ms(deadline) && elapsed < ms(next),
                 "{target} {elapsed:?}"
@@ -3506,6 +3511,68 @@ mod tests {
         let answer = probe.request("POST", OPERATORS, "{}").await;
         assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        served.shutdown().await.unwrap();
+    }
+
+    /// The body read timeout bounds the whole body, from its first read,
+    /// not the wait for each frame: a body whose bytes keep coming every
+    /// 100 ms, faster than its 300 ms bound, but would take 2 s in all, is
+    /// still answered 400 `invalid_request` with `Connection: close` at the
+    /// bound (well before the trickle ends, which a timer restarted by each
+    /// frame would wait for), and its handler is never called.
+    #[tokio::test]
+    async fn a_body_arriving_faster_than_its_bound_is_cut_at_the_bound() {
+        let bound = Duration::from_millis(300);
+        let gap = Duration::from_millis(100);
+        let frames = 20;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = {
+            let calls = Arc::clone(&calls);
+            move |write: crate::admin_http::write::AdminWrite<serde_json::Value>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { write.peer.public_identity().to_owned() }
+            }
+        };
+        let router = Router::new().route(OPERATORS, post(written));
+        let limits = limits().with_body_read_timeout(bound).unwrap();
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let mut client = Client::connect(served.addr, "alpha").await;
+        // Timed from before the head: the bound starts no earlier than
+        // the body's first read, after the head is in.
+        let start = Instant::now();
+        client
+            .raw(
+                format!(
+                    "POST {OPERATORS} HTTP/1.1\r\nHost: admin.test\r\n\
+                     Content-Type: application/json\r\nContent-Length: {frames}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+        let mut answered = None;
+        for _ in 0..frames {
+            client.raw(b" ").await;
+            if let Ok(answer) = tokio::time::timeout(gap, client.try_answer()).await {
+                answered = Some((answer, start.elapsed()));
+                break;
+            }
+        }
+        let (answer, elapsed) = answered.expect("the body is cut before its last frame");
+        let answer = answer.expect("the request is answered");
+        assert_eq!(answer.status, 400);
+        assert_eq!(answer.body, "{\"error\":\"invalid_request\"}");
+        assert_eq!(answer.field("connection"), Some("close"));
+        assert!(
+            elapsed >= bound && elapsed < Duration::from_millis(700),
+            "cut at {elapsed:?}, not at the bound counted from the first read"
+        );
+        let closed = client.until_closed(Duration::from_secs(2)).await;
+        assert!(closed.is_some(), "the connection closes");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "its handler was never called"
+        );
         served.shutdown().await.unwrap();
     }
 
