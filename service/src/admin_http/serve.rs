@@ -100,8 +100,11 @@
 //! # The request deadline D
 //!
 //! Outside the router, each request runs under the deadline of its route
-//! class ([`RouteClass`], looked up in [`DEADLINE_CLASSES`] by method and
-//! route), derived from the bounds the request's phases wait under, never
+//! class ([`RouteClass`]: each route of the admin router is registered with
+//! its class, in the one route table the router is built from, `registered`
+//! in the module root, and [`route_class`] gives a request the class of the
+//! route the router matches, so this module keeps no route list of its
+//! own), derived from the bounds the request's phases wait under, never
 //! a constant under configurable bounds (lead ruling, 2026-12-12): a
 //! *phase* is one pool acquisition and the transaction it opens, budgeted
 //! as the pool's acquire timeout (`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`)
@@ -183,7 +186,7 @@ use axum::{
     BoxError, Router,
     body::{Body, Bytes},
     extract::Request,
-    http::{HeaderValue, Method, Version, header},
+    http::{HeaderValue, Version, header},
     response::{IntoResponse, Response},
 };
 use hyper::{
@@ -204,12 +207,8 @@ use tokio::{
 };
 
 use super::{
-    AdminHttpError, AdminPeer, AdminState, ErrorCode, INSTANCE_APPROVE, INSTANCE_CANCEL,
-    INSTANCE_IDENTITY, INSTANCE_OPERATION, INSTANCE_OPERATIONS, INSTANCE_REJECT,
-    INSTANCE_SECURITY_POLICY, KEYSET_VERSION, KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL,
-    OPERATOR_CREDENTIALS, OPERATOR_ROLE, OPERATOR_ROLES, OPERATORS, TENANT_APPROVE, TENANT_CANCEL,
-    TENANT_OPERATION, TENANT_OPERATIONS, TENANT_REJECT, TRUST_SOURCE, TRUST_SOURCES, admin_router,
-    request_deadline, response_headers,
+    AdminHttpError, AdminPeer, AdminState, ErrorCode, admin_router, request_deadline,
+    response_headers, route_class,
 };
 
 /// The seal of [`Accepted`]: a trait no code outside this module can name,
@@ -611,7 +610,10 @@ impl Admission {
 }
 
 /// The route class of a request, which picks its deadline D and its answer
-/// past it (see the module docs, "The request deadline D").
+/// past it (see the module docs, "The request deadline D"). Each route is
+/// registered with its class (`registered` in the module root), and a
+/// request's class is that of the route the router matches
+/// ([`route_class`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouteClass {
     /// Every `GET`: one bounded read transaction.
@@ -659,96 +661,7 @@ impl RouteClass {
             Self::Approve => "approve",
         }
     }
-
-    /// The class of the route `target` (a request's path) with `method`
-    /// matches in [`DEADLINE_CLASSES`], as the router (`matchit`) matches
-    /// it: segment by segment, a `{parameter}` taking one segment, which
-    /// may be empty unless it is the path's last. `None` when no route
-    /// matches (the router's fallback answers it).
-    pub(crate) fn of(method: &Method, target: &str) -> Option<Self> {
-        DEADLINE_CLASSES.iter().find_map(|(class, routes)| {
-            routes
-                .iter()
-                .any(|(routed, route)| routed == method && matches_route(route, target))
-                .then_some(*class)
-        })
-    }
 }
-
-/// Whether `target` matches the route template `route`.
-fn matches_route(route: &str, target: &str) -> bool {
-    let mut templates = route.split('/');
-    let mut segments = target.split('/');
-    loop {
-        match (templates.next(), segments.next()) {
-            (None, None) => return true,
-            (Some(template), Some(segment))
-                if template.starts_with('{') && template.ends_with('}') =>
-            {
-                // `matchit` takes an empty parameter in the middle of a
-                // path, not at its end.
-                if segment.is_empty() && templates.clone().next().is_none() {
-                    return false;
-                }
-            }
-            (Some(template), Some(segment)) if template == segment => {}
-            _ => return false,
-        }
-    }
-}
-
-/// Every route of the admin router, by route class: the one table of the
-/// deadlines (a unit test pins it to the router's routes, each once).
-pub(crate) const DEADLINE_CLASSES: [(RouteClass, &[(Method, &str)]); 4] = [
-    (
-        RouteClass::Read,
-        &[
-            (Method::GET, INSTANCE_OPERATIONS),
-            (Method::GET, INSTANCE_OPERATION),
-            (Method::GET, TENANT_OPERATIONS),
-            (Method::GET, TENANT_OPERATION),
-            (Method::GET, KEYSET_VERSIONS),
-            (Method::GET, KEYSET_VERSION),
-            (Method::GET, TRUST_SOURCES),
-            (Method::GET, TRUST_SOURCE),
-            (Method::GET, INSTANCE_SECURITY_POLICY),
-            (Method::GET, INSTANCE_IDENTITY),
-            (Method::GET, OPERATORS),
-            (Method::GET, OPERATOR),
-            (Method::GET, OPERATOR_CREDENTIALS),
-            (Method::GET, OPERATOR_CREDENTIAL),
-            (Method::GET, OPERATOR_ROLES),
-            (Method::GET, OPERATOR_ROLE),
-        ],
-    ),
-    (
-        RouteClass::Write,
-        &[
-            (Method::POST, INSTANCE_CANCEL),
-            (Method::POST, INSTANCE_REJECT),
-            (Method::POST, TENANT_CANCEL),
-            (Method::POST, TENANT_REJECT),
-            (Method::PATCH, INSTANCE_SECURITY_POLICY),
-            (Method::PATCH, KEYSET_VERSION),
-            (Method::POST, TRUST_SOURCES),
-            (Method::PATCH, TRUST_SOURCE),
-            (Method::POST, OPERATORS),
-            (Method::PATCH, OPERATOR),
-            (Method::POST, OPERATOR_CREDENTIALS),
-            (Method::PATCH, OPERATOR_CREDENTIAL),
-            (Method::POST, OPERATOR_ROLES),
-            (Method::PATCH, OPERATOR_ROLE),
-        ],
-    ),
-    (RouteClass::KeysetCreate, &[(Method::POST, KEYSET_VERSIONS)]),
-    (
-        RouteClass::Approve,
-        &[
-            (Method::POST, INSTANCE_APPROVE),
-            (Method::POST, TENANT_APPROVE),
-        ],
-    ),
-];
 
 /// The request deadline D of each [`RouteClass`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1007,7 +920,7 @@ impl ConnectionService {
         });
         // Overwritten, never kept: the connection's peer is the only one.
         request.extensions_mut().insert(self.peer.clone());
-        let class = RouteClass::of(request.method(), request.uri().path());
+        let class = route_class(request.method(), request.uri().path());
         // Taken before the deadline starts, held for the router call.
         let mut response = match self.in_flight.try_acquire() {
             Some(_in_flight) => {
@@ -1664,6 +1577,7 @@ mod tests {
 
     use axum::{
         extract::Path,
+        http::Method,
         routing::{get, patch, post},
     };
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -1671,7 +1585,11 @@ mod tests {
     use super::stub::{Client, Served};
     use super::*;
     use crate::admin_http::test_support::with_admin_peer;
-    use crate::admin_http::{AdminTimeouts, DEADLINE_MARGIN, registered};
+    use crate::admin_http::{
+        AdminTimeouts, DEADLINE_MARGIN, INSTANCE_APPROVE, INSTANCE_SECURITY_POLICY,
+        KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIALS, OPERATORS, TENANT_APPROVE, TRUST_SOURCES,
+        registered,
+    };
     use crate::operation::SystemClock;
     use crate::persistence::{ACQUIRE_TIMEOUT_VAR, DATABASE_URL_VAR, DatabaseConfig, Purpose};
     use crate::trust::keyset::IN_TRANSACTION_WAIT;
@@ -1852,37 +1770,44 @@ mod tests {
         }
     }
 
-    /// The table holds every route of the router, each once, and nothing
-    /// else, so every request a route answers has a class (the pattern of
-    /// `the_read_paths_are_every_get_route`); each route's filled path
-    /// classifies as its table entry; a path no route matches has none.
+    /// The route registration the router is built from (`registered`, the
+    /// one place a route and its class are given, so a route without a
+    /// class does not compile) holds 33 routes, each method and path once,
+    /// and every class has routes: 16 reads, 14 other writes, the keyset
+    /// version create and the two approves. Each route's filled path
+    /// classifies as registered ([`route_class`], which reads the same
+    /// registration); a path no route matches, a route's `HEAD` included,
+    /// has no class; an empty middle segment is the route's (`matchit`
+    /// routes it).
     #[test]
-    fn the_deadline_table_holds_every_route_once() {
-        let mut table: Vec<(String, String)> = DEADLINE_CLASSES
-            .iter()
-            .flat_map(|(_, routes)| routes.iter())
-            .map(|(method, route)| (method.to_string(), (*route).to_owned()))
-            .collect();
-        table.sort();
-        let mut router: Vec<(String, String)> = registered()
+    fn the_registration_classes_every_route_once() {
+        let mut routes: Vec<(String, String)> = registered()
             .into_iter()
-            .map(|(method, route, _)| (method.to_string(), route.to_owned()))
+            .map(|(method, route, _, _)| (method.to_string(), route.to_owned()))
             .collect();
-        router.sort();
-        assert_eq!(table, router);
-        let mut once = table.clone();
+        routes.sort();
+        let mut once = routes.clone();
         once.dedup();
-        assert_eq!(once, table, "a route listed twice");
-        assert_eq!(table.len(), 33);
-        for (class, routes) in DEADLINE_CLASSES {
-            for (method, route) in routes {
-                assert_eq!(
-                    RouteClass::of(method, &filled(route)),
-                    Some(class),
-                    "{method} {route}"
-                );
-            }
+        assert_eq!(once, routes, "a route registered twice");
+        assert_eq!(routes.len(), 33);
+        let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
+        for (method, route, class, _) in registered() {
+            *by_class.entry(class.name()).or_default() += 1;
+            assert_eq!(
+                route_class(&method, &filled(route)),
+                Some(class),
+                "{method} {route}"
+            );
         }
+        assert_eq!(
+            by_class,
+            BTreeMap::from([
+                ("approve", 2),
+                ("keyset_create", 1),
+                ("read", 16),
+                ("write", 14)
+            ])
+        );
         for (method, target) in [
             (Method::HEAD, "/admin/v1/operators"),
             (Method::GET, "/admin/v1/operators/"),
@@ -1896,18 +1821,18 @@ mod tests {
             (Method::POST, "/admin/v1/instance-identity"),
             (Method::PATCH, "/admin/v1/instance-identity"),
         ] {
-            assert_eq!(RouteClass::of(&method, target), None, "{method} {target}");
+            assert_eq!(route_class(&method, target), None, "{method} {target}");
         }
         assert_eq!(
-            RouteClass::of(&Method::POST, "/admin/v1/tenants/t/operations/o/approve"),
+            route_class(&Method::POST, "/admin/v1/tenants/t/operations/o/approve"),
             Some(RouteClass::Approve)
         );
         assert_eq!(
-            RouteClass::of(&Method::POST, "/admin/v1/tenants/t/keysets/k/versions"),
+            route_class(&Method::POST, "/admin/v1/tenants/t/keysets/k/versions"),
             Some(RouteClass::KeysetCreate)
         );
         assert_eq!(
-            RouteClass::of(&Method::PATCH, "/admin/v1/tenants/t/keysets/k/versions/v"),
+            route_class(&Method::PATCH, "/admin/v1/tenants/t/keysets/k/versions/v"),
             Some(RouteClass::Write)
         );
         // An empty middle segment is the route's (`matchit` routes it).
@@ -1933,28 +1858,27 @@ mod tests {
                 RouteClass::KeysetCreate,
             ),
         ] {
-            assert_eq!(RouteClass::of(&method, target), Some(class), "{target}");
+            assert_eq!(route_class(&method, target), Some(class), "{target}");
         }
     }
 
-    /// Every `GET` route of the router is a read, every other route a
-    /// write, but the keyset version create and the two approves, the only
-    /// routes with phases before their write's transaction (the source
-    /// check `the_pre_transaction_phases_are_the_tabled_ones` of
+    /// Every `GET` route of the router is registered as a read, every other
+    /// route as a write, but the keyset version create and the two
+    /// approves, the only routes with phases before their write's
+    /// transaction (the source check
+    /// `the_pre_transaction_phases_are_the_tabled_ones` of
     /// `admin_http_private.rs` pins where those phases are called).
     #[test]
     fn each_route_has_the_class_of_its_phases() {
         let mut by_class: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
-        for (class, routes) in DEADLINE_CLASSES {
-            for (method, route) in routes {
-                by_class
-                    .entry(class.name())
-                    .or_default()
-                    .push((method.to_string(), (*route).to_owned()));
-            }
+        for (method, route, class, _) in registered() {
+            by_class
+                .entry(class.name())
+                .or_default()
+                .push((method.to_string(), route.to_owned()));
         }
         let mut expected: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
-        for (method, route, _) in registered() {
+        for (method, route, _, _) in registered() {
             let class = match (method.clone(), route) {
                 (Method::GET, _) => RouteClass::Read,
                 (Method::POST, KEYSET_VERSIONS) => RouteClass::KeysetCreate,
@@ -1975,8 +1899,8 @@ mod tests {
             [("POST".to_owned(), KEYSET_VERSIONS.to_owned())]
         );
         assert_eq!(expected["approve"].len(), 2);
-        for (method, route, _) in registered() {
-            let class = RouteClass::of(&method, &filled(route)).unwrap();
+        for (method, route, _, _) in registered() {
+            let class = route_class(&method, &filled(route)).unwrap();
             assert_eq!(class == RouteClass::Read, method == Method::GET, "{route}");
         }
     }
@@ -1984,26 +1908,27 @@ mod tests {
     /// The classifier matches what the router matches: for every route, its
     /// path with each parameter filled, with each one empty, with a
     /// trailing slash and with a doubled slash, under each method, a router
-    /// of the same routes answers the request exactly when
-    /// [`RouteClass::of`] names a class, and that class's route.
+    /// of the same routes answers the request exactly when [`route_class`]
+    /// names a class, and that route's registered class.
     #[tokio::test]
     async fn the_classifier_matches_as_the_router_does() {
         use axum::routing::{MethodFilter, on};
         use tower::ServiceExt as _;
 
-        let probe = registered()
-            .into_iter()
-            .fold(Router::new(), |router, (method, route, _)| {
-                let filter = MethodFilter::try_from(method.clone()).unwrap();
-                let label = format!("{method} {route}");
-                let hit = move || {
-                    let label = label.clone();
-                    async move { label }
-                };
-                router.route(route, on(filter, hit))
-            });
+        let probe =
+            registered()
+                .into_iter()
+                .fold(Router::new(), |router, (method, route, _, _)| {
+                    let filter = MethodFilter::try_from(method.clone()).unwrap();
+                    let label = format!("{method} {route}");
+                    let hit = move || {
+                        let label = label.clone();
+                        async move { label }
+                    };
+                    router.route(route, on(filter, hit))
+                });
         let mut targets = Vec::new();
-        for (_, route, _) in registered() {
+        for (_, route, _, _) in registered() {
             let segments: Vec<&str> = route.split('/').collect();
             targets.push(filled(route));
             targets.push(format!("{}/", filled(route)));
@@ -2025,7 +1950,7 @@ mod tests {
                     .body(Body::empty())
                     .unwrap();
                 let response = probe.clone().oneshot(request).await.unwrap();
-                let class = RouteClass::of(&method, target);
+                let class = route_class(&method, target);
                 if response.status().is_success() {
                     routed += 1;
                     let body = axum::body::to_bytes(response.into_body(), 1024)
@@ -2033,10 +1958,10 @@ mod tests {
                         .unwrap();
                     let body = String::from_utf8(body.to_vec()).unwrap();
                     let (_, route) = body.split_once(' ').unwrap();
-                    let expected = DEADLINE_CLASSES
-                        .iter()
-                        .find(|(_, routes)| routes.iter().any(|(m, r)| *m == method && *r == route))
-                        .map(|(class, _)| *class);
+                    let expected = registered()
+                        .into_iter()
+                        .find(|(m, r, _, _)| *m == method && *r == route)
+                        .map(|(_, _, class, _)| class);
                     assert_eq!(class, expected, "{method} {target}");
                 } else {
                     assert_eq!(class, None, "{method} {target}");

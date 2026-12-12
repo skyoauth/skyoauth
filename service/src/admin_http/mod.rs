@@ -90,8 +90,11 @@
 //! object the family's writes answer. The instance-identity read answers
 //! the one member `instance_id` of that row, which no write answers alone. Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
-//! to the other), each on the request layer
-//! of "Writes" below and with its error family's mapping below.
+//! to the other), each registered with its route class (the phases its
+//! handler waits through, which pick the serve loop's request deadline; the
+//! serve loop classifies a request from the same registration), each on
+//! the request layer of "Writes" below and with its error family's mapping
+//! below.
 //!
 //! # Routes
 //!
@@ -1007,7 +1010,10 @@ mod serve;
 mod sources;
 mod write;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -1035,6 +1041,8 @@ pub use write::{
     DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT, KEYSET_UPLOAD_BODY_LIMIT, MAX_TIMEOUT_MILLIS,
     WRITE_BODY_LIMIT, effective_bound,
 };
+
+use serve::RouteClass;
 
 use crate::ids::{IdGenerator, RandomIds};
 use crate::jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS};
@@ -1237,9 +1245,10 @@ impl AdminState {
 /// served nowhere until the rustls acceptor lands (D5). A route's `HEAD` is
 /// the fallback's, not its `GET` handler's.
 pub fn admin_router(state: AdminState) -> Router {
-    // Later slices add their write routes to `registered()`, each listed in
-    // ADMIN_WRITE_ROUTES and the module docs, its handler taking an
-    // `AdminWrite` (which extracts the peer first) and calling `run_write`.
+    // Later slices add their write routes to `registered()`, each with the
+    // route class of its handler's phases, listed in ADMIN_WRITE_ROUTES and
+    // the module docs, its handler taking an `AdminWrite` (which extracts
+    // the peer first) and calling `run_write`.
     finish(routes(), state)
 }
 
@@ -1248,18 +1257,23 @@ pub fn admin_router(state: AdminState) -> Router {
 /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`] or [`OPERATOR_READ_ROUTES`], its one method
 /// for a write of
-/// [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path that is
-/// a read and a write is two routes, whose method routers [`routes`]
-/// merges.
-type Route = (Method, &'static str, MethodRouter<AdminState>);
+/// [`ADMIN_WRITE_ROUTES`]), its path, the route class of its handler's
+/// phases (which picks the serve loop's request deadline D, see
+/// `serve`'s module docs, "The request deadline D") and its method
+/// router. A path that is a read and a write is two routes, whose method
+/// routers [`routes`] merges.
+type Route = (Method, &'static str, RouteClass, MethodRouter<AdminState>);
 
-/// Every route of [`admin_router`], the one source of [`routes`]. A unit
-/// test pins its methods and paths to [`ADMIN_ROUTES`],
+/// Every route of [`admin_router`] with its route class, the one source of
+/// [`routes`] (the router) and of [`route_class`] (the serve loop's
+/// classifier), so no route is routed without a class or classed without
+/// a route. A unit test pins its methods and paths to [`ADMIN_ROUTES`],
 /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
 /// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
 /// [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
-/// a peer) fails it.
+/// a peer) fails it. A read's class is [`RouteClass::Read`]; a write names
+/// its own.
 fn registered() -> [Route; 33] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
@@ -1272,66 +1286,151 @@ fn registered() -> [Route; 33] {
         read(TRUST_SOURCE, sources::read),
         read(INSTANCE_SECURITY_POLICY, policy::read),
         read(INSTANCE_IDENTITY, identity::read),
-        write_post(INSTANCE_APPROVE, approvals::approve_instance),
-        write_post(INSTANCE_CANCEL, approvals::cancel_instance),
-        write_post(INSTANCE_REJECT, approvals::reject_instance),
-        write_post(TENANT_APPROVE, approvals::approve_tenant),
-        write_post(TENANT_CANCEL, approvals::cancel_tenant),
-        write_post(TENANT_REJECT, approvals::reject_tenant),
-        write_patch(INSTANCE_SECURITY_POLICY, policy::toggle),
-        write_post(KEYSET_VERSIONS, keysets::create),
-        write_patch(KEYSET_VERSION, keysets::update),
-        write_post(TRUST_SOURCES, sources::create),
-        write_patch(TRUST_SOURCE, sources::update),
+        write_post(
+            INSTANCE_APPROVE,
+            RouteClass::Approve,
+            approvals::approve_instance,
+        ),
+        write_post(
+            INSTANCE_CANCEL,
+            RouteClass::Write,
+            approvals::cancel_instance,
+        ),
+        write_post(
+            INSTANCE_REJECT,
+            RouteClass::Write,
+            approvals::reject_instance,
+        ),
+        write_post(
+            TENANT_APPROVE,
+            RouteClass::Approve,
+            approvals::approve_tenant,
+        ),
+        write_post(TENANT_CANCEL, RouteClass::Write, approvals::cancel_tenant),
+        write_post(TENANT_REJECT, RouteClass::Write, approvals::reject_tenant),
+        write_patch(INSTANCE_SECURITY_POLICY, RouteClass::Write, policy::toggle),
+        write_post(KEYSET_VERSIONS, RouteClass::KeysetCreate, keysets::create),
+        write_patch(KEYSET_VERSION, RouteClass::Write, keysets::update),
+        write_post(TRUST_SOURCES, RouteClass::Write, sources::create),
+        write_patch(TRUST_SOURCE, RouteClass::Write, sources::update),
         read(OPERATORS, operators::list_operators),
         read(OPERATOR, operators::read_operator),
         read(OPERATOR_CREDENTIALS, operators::list_credentials),
         read(OPERATOR_CREDENTIAL, operators::read_credential),
         read(OPERATOR_ROLES, operators::list_roles),
         read(OPERATOR_ROLE, operators::read_binding),
-        write_post(OPERATORS, operators::enroll),
-        write_patch(OPERATOR, operators::disable),
-        write_post(OPERATOR_CREDENTIALS, operators::add_credential),
-        write_patch(OPERATOR_CREDENTIAL, operators::revoke),
-        write_post(OPERATOR_ROLES, operators::create_binding),
-        write_patch(OPERATOR_ROLE, operators::update_binding),
+        write_post(OPERATORS, RouteClass::Write, operators::enroll),
+        write_patch(OPERATOR, RouteClass::Write, operators::disable),
+        write_post(
+            OPERATOR_CREDENTIALS,
+            RouteClass::Write,
+            operators::add_credential,
+        ),
+        write_patch(OPERATOR_CREDENTIAL, RouteClass::Write, operators::revoke),
+        write_post(OPERATOR_ROLES, RouteClass::Write, operators::create_binding),
+        write_patch(OPERATOR_ROLE, RouteClass::Write, operators::update_binding),
     ]
 }
 
-/// A read: `handler` on `GET`; its `HEAD` is the fallback's.
+/// A read: `handler` on `GET`, of the read class; its `HEAD` is the
+/// fallback's.
 fn read<H, T>(path: &'static str, handler: H) -> Route
 where
     H: Handler<T, AdminState>,
     T: 'static,
 {
-    (Method::GET, path, get(handler).head(unknown))
+    (
+        Method::GET,
+        path,
+        RouteClass::Read,
+        get(handler).head(unknown),
+    )
 }
 
-/// A write: `handler` on `POST` alone.
-fn write_post<H, T>(path: &'static str, handler: H) -> Route
+/// A write of `class`: `handler` on `POST` alone.
+fn write_post<H, T>(path: &'static str, class: RouteClass, handler: H) -> Route
 where
     H: Handler<T, AdminState>,
     T: 'static,
 {
-    (Method::POST, path, post(handler))
+    (Method::POST, path, class, post(handler))
 }
 
-/// A write: `handler` on `PATCH` alone.
-fn write_patch<H, T>(path: &'static str, handler: H) -> Route
+/// A write of `class`: `handler` on `PATCH` alone.
+fn write_patch<H, T>(path: &'static str, class: RouteClass, handler: H) -> Route
 where
     H: Handler<T, AdminState>,
     T: 'static,
 {
-    (Method::PATCH, path, patch(handler))
+    (Method::PATCH, path, class, patch(handler))
 }
 
 /// The routes of [`admin_router`]: those of [`registered`], and no other.
 fn routes() -> Router<AdminState> {
     registered()
         .into_iter()
-        .fold(Router::new(), |router, (_, path, methods)| {
+        .fold(Router::new(), |router, (_, path, _, methods)| {
             router.route(path, methods)
         })
+}
+
+/// The class of the route of [`registered`] that the router matches for
+/// `method` and `target` (a request's path): the serve loop's classifier,
+/// which picks the request's deadline D. Matched as the router (`matchit`)
+/// matches, segment by segment, a `{parameter}` taking one segment, which
+/// may be empty unless it is the path's last. `None` when no route matches
+/// (the router's fallback answers it), a route's `HEAD` included (a read
+/// is registered on `GET`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the serve loop, called by nothing until S7b, is the classifier's caller"
+    )
+)]
+pub(crate) fn route_class(method: &Method, target: &str) -> Option<RouteClass> {
+    /// The method, path and class of every route of [`registered`],
+    /// without its method router: built once.
+    static CLASSES: LazyLock<Vec<(Method, &'static str, RouteClass)>> = LazyLock::new(|| {
+        registered()
+            .into_iter()
+            .map(|(method, pattern, class, _)| (method, pattern, class))
+            .collect()
+    });
+    CLASSES
+        .iter()
+        .find(|(routed, pattern, _)| routed == method && matches_pattern(pattern, target))
+        .map(|(_, _, class)| *class)
+}
+
+/// Whether `target` matches the route pattern `pattern`, as the router
+/// (`matchit`) matches it (see [`route_class`]).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the serve loop, called by nothing until S7b, is the classifier's caller"
+    )
+)]
+fn matches_pattern(pattern: &str, target: &str) -> bool {
+    let mut templates = pattern.split('/');
+    let mut segments = target.split('/');
+    loop {
+        match (templates.next(), segments.next()) {
+            (None, None) => return true,
+            (Some(template), Some(segment))
+                if template.starts_with('{') && template.ends_with('}') =>
+            {
+                // `matchit` takes an empty parameter in the middle of a
+                // path, not at its end.
+                if segment.is_empty() && templates.clone().next().is_none() {
+                    return false;
+                }
+            }
+            (Some(template), Some(segment)) if template == segment => {}
+            _ => return false,
+        }
+    }
 }
 
 /// `routes` with the fallbacks, the state and the response layer: the
@@ -1442,7 +1541,7 @@ mod tests {
         let registered = sorted(
             registered()
                 .into_iter()
-                .map(|(method, path, _)| (method, path))
+                .map(|(method, path, _, _)| (method, path))
                 .collect(),
         );
         assert_eq!(registered, listed);
@@ -1504,8 +1603,8 @@ mod tests {
     pub(super) fn registered_read_paths() -> Vec<String> {
         registered()
             .into_iter()
-            .filter(|(method, _, _)| *method == Method::GET)
-            .map(|(_, route, _)| filled(route))
+            .filter(|(method, _, _, _)| *method == Method::GET)
+            .map(|(_, route, _, _)| filled(route))
             .collect()
     }
 
@@ -1842,7 +1941,7 @@ mod tests {
     /// read's `HEAD` is not one: the fallback answers it).
     fn served() -> Vec<(String, Vec<Method>)> {
         let mut served: Vec<(String, Vec<Method>)> = Vec::new();
-        for (method, route, _) in registered() {
+        for (method, route, _, _) in registered() {
             let path = filled(route);
             match served.iter_mut().find(|(known, _)| *known == path) {
                 Some((_, methods)) => methods.push(method),
@@ -1934,7 +2033,7 @@ mod tests {
     /// write's 400 for a body without `Content-Type`, each with `no-store`.
     #[tokio::test]
     async fn a_routes_own_answers_carry_no_allow_header() {
-        for (method, route, _) in registered() {
+        for (method, route, _, _) in registered() {
             let path = filled(route);
             let response = admin_router(state())
                 .oneshot(request(&method, &path, false))
