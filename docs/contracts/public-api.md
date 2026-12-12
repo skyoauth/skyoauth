@@ -637,7 +637,10 @@ codes and their statuses are the admin wire error catalogue's,
   grace gets no answer, its connection dropped: its outcome is unknown,
   as for that 503. The admin listener serves HTTP/1.1 only: a request in
   another version (HTTP/1.0) MUST answer 400 `invalid_request` (the
-  catalogue has no 505) and close its connection. A client cannot tell
+  catalogue has no 505) and close its connection; a request head (start
+  line and header fields) over 64 KiB is answered 431 with no body, a
+  transport answer before any request exists and outside the catalogue,
+  and its connection closed. A client cannot tell
   these unknown-outcome 503s from the other 503s without `Retry-After` (an
   unavailable store before `COMMIT`), so after every 503 without
   `Retry-After` to a write, and after a write left unanswered, it reads

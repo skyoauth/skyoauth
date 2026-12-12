@@ -146,6 +146,14 @@ impl AdminPeer {
         &self,
         connection: &mut PgConnection,
     ) -> Result<(), AdminHttpError> {
+        // Without the fake acceptor the match has one arm.
+        #[cfg_attr(
+            not(any(test, feature = "test-support")),
+            expect(
+                clippy::infallible_destructuring_match,
+                reason = "the unchecked arm exists in test and test-support builds only"
+            )
+        )]
         let refs = match &self.anchors {
             Anchors::Verified(refs) => refs,
             #[cfg(any(test, feature = "test-support"))]

@@ -88,9 +88,13 @@
 //! with `Retry-After: 1` (a read writes nothing); for a write **without**
 //! `Retry-After` (lead ruling, item 2: a `COMMIT` may have been in flight,
 //! so the outcome is unknown, public-api API-162, and the client reads
-//! before it writes again). A request no table route matches (the router's
-//! fallback answers it from the request alone) takes the longest D and the
-//! write's answer.
+//! before it writes again). The class is the route the router matches
+//! (`matchit`'s rule: a `{parameter}` takes one segment, an empty one too,
+//! but not an empty last segment), so a request with an empty middle
+//! segment (`/admin/v1/tenants//trust-sources`) has its route's class. A
+//! request no route matches (the router's fallback answers it, from the
+//! peer alone, no store reached), a route's `HEAD` included, takes the
+//! longest D and the write's answer.
 //!
 //! # The drain
 //!
@@ -182,8 +186,11 @@ pub(crate) trait Accepted: sealed::Sealed + Send + 'static {
     fn into_io(self) -> Self::Io;
 }
 
-/// The read buffer of a connection, which bounds a request head (the
-/// note's "Limits": 64 KiB, set explicitly).
+/// The read buffer of a connection and the largest request head, start line
+/// included (the note's "Limits": 64 KiB, set explicitly): a larger head is
+/// answered by `hyper` itself, 431 with no body (a transport answer, before
+/// any request exists, outside the router's JSON error catalogue, as
+/// `hyper`'s 400 for an unparsable head), and the connection closes.
 pub(crate) const MAX_BUF_SIZE: usize = 64 * 1024;
 
 /// How long the loop waits after a failed `accept` (descriptors exhausted,
@@ -411,9 +418,10 @@ impl RouteClass {
     }
 
     /// The class of the route `target` (a request's path) with `method`
-    /// matches in [`DEADLINE_CLASSES`], as the router matches it: segment
-    /// by segment, a `{parameter}` taking one non-empty segment. `None`
-    /// when no route matches (the router's fallback answers it).
+    /// matches in [`DEADLINE_CLASSES`], as the router (`matchit`) matches
+    /// it: segment by segment, a `{parameter}` taking one segment, which
+    /// may be empty unless it is the path's last. `None` when no route
+    /// matches (the router's fallback answers it).
     pub(crate) fn of(method: &Method, target: &str) -> Option<Self> {
         DEADLINE_CLASSES.iter().find_map(|(class, routes)| {
             routes
@@ -434,7 +442,9 @@ fn matches_route(route: &str, target: &str) -> bool {
             (Some(template), Some(segment))
                 if template.starts_with('{') && template.ends_with('}') =>
             {
-                if segment.is_empty() {
+                // `matchit` takes an empty parameter in the middle of a
+                // path, not at its end.
+                if segment.is_empty() && templates.clone().next().is_none() {
                     return false;
                 }
             }
@@ -759,7 +769,8 @@ async fn connection<A: Accepted>(
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout)
         .keep_alive(true)
-        .max_buf_size(MAX_BUF_SIZE);
+        .max_buf_size(MAX_BUF_SIZE)
+        .max_header_size(MAX_BUF_SIZE);
     let served = builder.serve_connection(
         io,
         service_fn(move |request: Request<Incoming>| {
@@ -1208,6 +1219,17 @@ mod tests {
         peer.public_identity().to_owned()
     }
 
+    /// Never answers within a test.
+    async fn stall() -> String {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        String::new()
+    }
+
+    /// An answer of as many KiB as the path's parameter names.
+    async fn sized(Path(kib): Path<String>) -> String {
+        "x".repeat(kib.parse::<usize>().unwrap_or(0) * 1024)
+    }
+
     /// A router on real admin routes, one of each class, that answers the
     /// peer's identity, after the delay its path's numbers name.
     fn echo_router() -> Router {
@@ -1307,7 +1329,7 @@ mod tests {
             (Method::HEAD, "/admin/v1/operators"),
             (Method::GET, "/admin/v1/operators/"),
             (Method::GET, "/admin/v1/operators/x/y"),
-            (Method::GET, "/admin/v1/tenants//trust-sources"),
+            (Method::GET, "/admin/v1/tenants/t/trust-sources/"),
             (Method::PUT, "/admin/v1/operators/x"),
             (Method::POST, "/admin/v1/operations/x/approve/"),
             (Method::GET, "/admin/v1/operations/x/approve"),
@@ -1327,6 +1349,140 @@ mod tests {
             RouteClass::of(&Method::PATCH, "/admin/v1/tenants/t/keysets/k/versions/v"),
             Some(RouteClass::Write)
         );
+        // An empty middle segment is the route's (`matchit` routes it).
+        for (method, target, class) in [
+            (
+                Method::GET,
+                "/admin/v1/tenants//trust-sources",
+                RouteClass::Read,
+            ),
+            (
+                Method::GET,
+                "/admin/v1/operators//credentials",
+                RouteClass::Read,
+            ),
+            (
+                Method::POST,
+                "/admin/v1/operations//approve",
+                RouteClass::Approve,
+            ),
+            (
+                Method::POST,
+                "/admin/v1/tenants//keysets//versions",
+                RouteClass::KeysetCreate,
+            ),
+        ] {
+            assert_eq!(RouteClass::of(&method, target), Some(class), "{target}");
+        }
+    }
+
+    /// Every `GET` route of the router is a read, every other route a
+    /// write, but the keyset version create and the two approves, the only
+    /// routes with phases before their write's transaction (the source
+    /// check `the_pre_transaction_phases_are_the_tabled_ones` of
+    /// `admin_http_private.rs` pins where those phases are called).
+    #[test]
+    fn each_route_has_the_class_of_its_phases() {
+        let mut by_class: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+        for (class, routes) in DEADLINE_CLASSES {
+            for (method, route) in routes {
+                by_class
+                    .entry(class.name())
+                    .or_default()
+                    .push((method.to_string(), (*route).to_owned()));
+            }
+        }
+        let mut expected: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+        for (method, route, _) in registered() {
+            let class = match (method.clone(), route) {
+                (Method::GET, _) => RouteClass::Read,
+                (Method::POST, KEYSET_VERSIONS) => RouteClass::KeysetCreate,
+                (Method::POST, INSTANCE_APPROVE | TENANT_APPROVE) => RouteClass::Approve,
+                _ => RouteClass::Write,
+            };
+            expected
+                .entry(class.name())
+                .or_default()
+                .push((method.to_string(), route.to_owned()));
+        }
+        for routes in by_class.values_mut().chain(expected.values_mut()) {
+            routes.sort();
+        }
+        assert_eq!(by_class, expected);
+        assert_eq!(
+            expected["keyset_create"],
+            [("POST".to_owned(), KEYSET_VERSIONS.to_owned())]
+        );
+        assert_eq!(expected["approve"].len(), 2);
+        for (method, route, _) in registered() {
+            let class = RouteClass::of(&method, &filled(route)).unwrap();
+            assert_eq!(class == RouteClass::Read, method == Method::GET, "{route}");
+        }
+    }
+
+    /// The classifier matches what the router matches: for every route, its
+    /// path with each parameter filled, with each one empty, with a
+    /// trailing slash and with a doubled slash, under each method, a router
+    /// of the same routes answers the request exactly when
+    /// [`RouteClass::of`] names a class, and that class's route.
+    #[tokio::test]
+    async fn the_classifier_matches_as_the_router_does() {
+        use axum::routing::{MethodFilter, on};
+        use tower::ServiceExt as _;
+
+        let probe = registered()
+            .into_iter()
+            .fold(Router::new(), |router, (method, route, _)| {
+                let filter = MethodFilter::try_from(method.clone()).unwrap();
+                let label = format!("{method} {route}");
+                let hit = move || {
+                    let label = label.clone();
+                    async move { label }
+                };
+                router.route(route, on(filter, hit))
+            });
+        let mut targets = Vec::new();
+        for (_, route, _) in registered() {
+            let segments: Vec<&str> = route.split('/').collect();
+            targets.push(filled(route));
+            targets.push(format!("{}/", filled(route)));
+            targets.push(filled(route).replacen("/admin/", "/admin//", 1));
+            for (at, segment) in segments.iter().enumerate() {
+                if segment.starts_with('{') {
+                    let mut with_empty = segments.clone();
+                    with_empty[at] = "";
+                    targets.push(filled(&with_empty.join("/")));
+                }
+            }
+        }
+        let mut routed = 0;
+        for target in &targets {
+            for method in [Method::GET, Method::POST, Method::PATCH, Method::PUT] {
+                let request = axum::http::Request::builder()
+                    .method(method.clone())
+                    .uri(target.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                let response = probe.clone().oneshot(request).await.unwrap();
+                let class = RouteClass::of(&method, target);
+                if response.status().is_success() {
+                    routed += 1;
+                    let body = axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap();
+                    let body = String::from_utf8(body.to_vec()).unwrap();
+                    let (_, route) = body.split_once(' ').unwrap();
+                    let expected = DEADLINE_CLASSES
+                        .iter()
+                        .find(|(_, routes)| routes.iter().any(|(m, r)| *m == method && *r == route))
+                        .map(|(class, _)| *class);
+                    assert_eq!(class, expected, "{method} {target}");
+                } else {
+                    assert_eq!(class, None, "{method} {target}");
+                }
+            }
+        }
+        assert!(routed > 32, "{routed}");
     }
 
     /// The pool's acquire timeout as `DatabaseConfig` parses
@@ -1948,6 +2104,155 @@ mod tests {
             .await
             .expect("the stalled connection is closed");
         assert!(rest.len() < 64 << 20, "the answer was cut");
+        served.shutdown().await.unwrap();
+    }
+
+    /// Pipelined requests whose answers are never read cannot hold the
+    /// connection past the response write timeout either: each answer's
+    /// write phase ends once the stream takes it, and the first one the
+    /// stream cannot take ends the connection at the bound.
+    #[tokio::test]
+    async fn pipelined_answers_never_read_free_their_slot_at_the_bound() {
+        let bound = Duration::from_millis(800);
+        let limits = limits()
+            .with_max_connections(1)
+            .and_then(|limits| limits.with_response_write_timeout(bound))
+            .unwrap();
+        let router = Router::new()
+            .route(OPERATORS, get(who))
+            .route(OPERATOR, get(sized));
+        let served = Served::spawn(router, long(), limits, peers()).await;
+        let mut pipelined = Client::connect(served.addr, "alpha").await;
+        let one = "GET /admin/v1/operators/256 HTTP/1.1\r\nHost: admin.test\r\n\r\n";
+        pipelined.raw(one.repeat(400).as_bytes()).await;
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut refused = Client::connect(served.addr, "beta").await;
+        refused.send("GET", OPERATORS, "").await;
+        assert_eq!(
+            refused.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new()),
+            "the slot is the pipelining connection's"
+        );
+        let answer = first_answer(served.addr, "beta").await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-beta"));
+        assert!(start.elapsed() >= bound, "{:?}", start.elapsed());
+        served.shutdown().await.unwrap();
+    }
+
+    /// A request with an empty middle segment is served by its route, and
+    /// held to its route's D: a read past it answers 503 with
+    /// `Retry-After: 1`, and an approve with an empty operation ID at the
+    /// approve's D (here below the longest, the keyset create's) without.
+    #[tokio::test]
+    async fn an_empty_middle_segment_is_held_to_its_routes_deadline() {
+        let ms = Duration::from_millis;
+        let deadlines = Deadlines::fixed([ms(300), ms(600), ms(3_000), ms(1_000)]);
+        let router = Router::new()
+            .route(TRUST_SOURCES, get(stall))
+            .route(OPERATOR_CREDENTIALS, get(stall))
+            .route(INSTANCE_APPROVE, post(stall));
+        let served = Served::spawn(router, deadlines, limits(), peers()).await;
+        for (method, target, retry, deadline, next) in [
+            (
+                "GET",
+                "/admin/v1/tenants//trust-sources",
+                Some("1"),
+                300,
+                1_000,
+            ),
+            (
+                "GET",
+                "/admin/v1/operators//credentials",
+                Some("1"),
+                300,
+                1_000,
+            ),
+            ("POST", "/admin/v1/operations//approve", None, 1_000, 3_000),
+        ] {
+            let mut client = Client::connect(served.addr, "alpha").await;
+            let start = Instant::now();
+            let answer = client.request(method, target, "{}").await;
+            let elapsed = start.elapsed();
+            assert_eq!(answer.status, 503, "{target}");
+            assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+            assert_eq!(answer.field("retry-after"), retry, "{target}");
+            assert!(
+                elapsed >= ms(deadline) && elapsed < ms(next),
+                "{target} {elapsed:?}"
+            );
+        }
+        served.shutdown().await.unwrap();
+    }
+
+    /// A connection whose request head was partly sent before the drain
+    /// began (not idle to `hyper`, which keeps serving it) is aborted at
+    /// the grace: the rest of its head, sent 1 s later, is never answered,
+    /// the client sees the connection close with no byte, and the drain
+    /// ends at the grace.
+    #[tokio::test]
+    async fn the_drain_aborts_a_partly_read_head_at_its_grace() {
+        let grace = Duration::from_millis(500);
+        let limits = limits().with_drain_grace(grace).unwrap();
+        let served = Served::spawn(echo_router(), long(), limits, peers()).await;
+        let mut partial = Client::connect(served.addr, "alpha").await;
+        partial
+            .raw(b"GET /admin/v1/operators HTTP/1.1\r\nHost: admin.test\r\n")
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let start = Instant::now();
+        let task = served.shutdown();
+        let drained = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the drain ends")
+                .unwrap();
+            start.elapsed()
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        partial.raw(b"\r\n").await;
+        assert_eq!(
+            partial.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new()),
+            "the connection closes with no byte"
+        );
+        let elapsed = drained.await.unwrap();
+        assert!(
+            elapsed >= grace && elapsed < grace + Duration::from_millis(400),
+            "{elapsed:?}"
+        );
+    }
+
+    /// A request head over 64 KiB, start line included, is answered 431
+    /// with no body by `hyper` and the connection closes; one just under it
+    /// is served.
+    #[tokio::test]
+    async fn a_request_head_over_64_kib_answers_431_and_closes() {
+        let served = Served::spawn(echo_router(), long(), limits(), peers()).await;
+        let head = |pad: usize| {
+            format!(
+                "GET {OPERATORS} HTTP/1.1\r\nHost: admin.test\r\nX-Pad: {}\r\n\r\n",
+                "a".repeat(pad)
+            )
+        };
+        for kib in [66, 70, 200] {
+            let mut client = Client::connect(served.addr, "alpha").await;
+            client.raw(head(kib * 1024).as_bytes()).await;
+            let answer = client.try_answer().await.expect("an answer");
+            assert_eq!(
+                (answer.status, answer.body.as_str()),
+                (431, ""),
+                "{kib} KiB"
+            );
+            assert!(
+                client.until_closed(Duration::from_secs(2)).await.is_some(),
+                "{kib} KiB: the connection closes"
+            );
+        }
+        let mut client = Client::connect(served.addr, "alpha").await;
+        client.raw(head(60 * 1024).as_bytes()).await;
+        let answer = client.answer().await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-alpha"));
         served.shutdown().await.unwrap();
     }
 

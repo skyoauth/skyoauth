@@ -94,13 +94,16 @@ The keyset create's and the approve's Stage A wait (a keyset create
 plan's parse) has no bound of its own; it runs between the phases, so the
 class's D bounds it and the 10 s covers the in-transaction wait (2 s).
 `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` does not move D: a lock wait is part of a
-statement, so the statement bound covers it. A request without a route
-(a 404 or 405) takes the longest D. Constants (proposed): handshake
+statement, so the statement bound covers it. The class is that of the
+route the router matches, an empty middle segment included
+(`/admin/v1/tenants//trust-sources` is the trust sources read); a request
+without a route (a 404 or 405, a route's `HEAD` included) takes the
+longest D. Constants (proposed): handshake
 timeout 10 s;
 `hyper`'s `header_read_timeout` 10 s (3); connection lifetime 300 s,
 closing only between requests (3); drain grace 10 s (ruled (lead,
-2026-12-12, G2): a limit of its own, 100 ms to 60 s and at most the
-longest D, done in S7a-4; the local
+2026-12-12, G2): a limit of its own, 100 ms to 60 s; the drain waits
+min(grace, longest D); done in S7a-4; the local
 transport's `SHUTDOWN_GRACE`, `local_transport/mod.rs`:731; that transport
 has idle 10 s, deadline 30 s and transaction timeout 60 s, `Settings`,
 :590-620, and no connection lifetime). A partial configuration refuses the
@@ -204,7 +207,13 @@ check is kept.
 §13 "S7 router hardening"; `finish`, mod.rs:1211). **Proposed** layers:
 the request deadline (2) and the in-flight cap (11); no route added;
 `HEAD`, the `Allow` removal and `Cache-Control: no-store` unchanged. The
-peer is not a layer: see (e).
+peer is not a layer: see (e). As built in S7a-4, the request deadline is
+not a router layer either: the serve loop's per-connection service runs
+the router under the deadline of the request's route class, outside the
+router (`admin_http/serve.rs`; a layer cannot see the class before the
+router matches, and the answer past D goes through the router's own
+response layer), so `admin_router()` is unchanged; the in-flight cap
+(11) is S7b's.
 
 **(e) The rustls acceptor and the peer** (**ruled**: D5; tasks §13
 "Canonical public identity": Ed25519 and P-256 only, every other key
@@ -322,7 +331,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   `graceful_shutdown`, so it closes only between requests.
 - **Item 4, ruled:** connection tasks live in an S7-owned `JoinSet`. On
   stop: stop accepting, `graceful_shutdown` every connection, wait the
-  grace, `abort_all` (a commit in flight is an unknown outcome the client
+  drain grace (G2: 10 s by default; the wait is min(grace, longest D)),
+  `abort_all` (a commit in flight is an unknown outcome the client
   reconciles, API-162), join, then `pool.close()`, as the [socket's
   shutdown](local-socket-binding.md#shutdown). Done in S7a-4 (lead ruling
   G2, 2026-12-12): the grace is its own limit (`ServeLimits`' drain
@@ -350,6 +360,13 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   version but HTTP/1.1, before the peer or the router sees it, with 400
   `invalid_request` (the closed catalogue has no 505), `no-store` and
   `Connection: close`, and the connection closes. Done in S7a-4.
+- **Request heads, ruled (lead, 2026-12-12):** a request head, start line
+  included, is at most 64 KiB (`max_header_size`, besides the 64 KiB read
+  buffer, which alone let heads of a few KiB more through): a larger one
+  is answered by `hyper` itself, 431 with no body, and the connection
+  closes. That answer comes before any request exists, from the transport,
+  like `hyper`'s 400 for an unparsable head: it carries no `{"error"}`
+  body, so the router's error catalogue stays closed. Done in S7a-4.
 - **Item 11, ruled:** per-source cap on in-flight handshakes (proposed 4)
   and a handshake sub-budget (proposed a quarter of the connection limit);
   the accept task spawns each handshake under its timeout, so a slow
@@ -511,9 +528,10 @@ ends, the same requests answer as before; a read's transaction is
 `transaction_read_only` inside it).
 
 **(d) Layers.** `a_wrong_method_answers_no_allow_header` and
-`a_routes_own_answers_carry_no_allow_header` against the router with S7's
-layers; a write held past D answers 503 **without** `Retry-After`, a read
-503 with `Retry-After: 1`, both `Cache-Control: no-store`, no `Allow`.
+`a_routes_own_answers_carry_no_allow_header` against the router; through
+the serve loop (its deadline is outside the router), a write held past D
+answers 503 **without** `Retry-After`, a read 503 with `Retry-After: 1`,
+both `Cache-Control: no-store`, no `Allow`.
 
 **Peer identity only from the acceptor.** S7a, plain TCP, stub acceptor: a
 connection without a peer answers 401 `unauthenticated` on every path and
@@ -555,13 +573,19 @@ answered and one held past it is aborted at the grace (its connection
 dropped unanswered, the drain ended within the grace plus the abort); a
 client that never reads a large answer holds its connection only for the
 response write timeout, past the lifetime too, and the slot is then free;
-an HTTP/1.0 request answers 400 `invalid_request` and closes its
-connection. S7b, the binary:
+pipelined requests whose answers are never read free the slot at the
+same bound; a connection whose request head was partly sent before the
+drain is aborted at the grace, closing with no byte; a request with an
+empty middle segment is held to its route's D (a read's 503 with
+`Retry-After: 1`); a head over 64 KiB answers 431 and closes, one under
+it is served; an HTTP/1.0 request answers 400 `invalid_request` and
+closes its connection. S7b, the binary:
 `SKYOAUTH_ADMIN_ADDR` in use exits 1 before the mirror writes; a partial
 configuration exits 1 naming the variable only; unset logs one INFO line;
 a wildcard address logs the WARN; on SIGTERM an in-flight request is
-answered within the grace, one held past it is aborted (its task gone from
-the `JoinSet`), the pool closes, exit 0; captured logs
+answered within the drain grace (G2: 10 s by default, the wait min(grace,
+longest D)), one held past it is aborted (its task gone from the
+`JoinSet`), the pool closes, exit 0; captured logs
 (`service/tests/log_capture`) hold no certificate, key, file content or
 identity.
 
@@ -645,7 +669,8 @@ section 2 and 4. Still open, each with a recommendation:
    edge's side). S7a-3 is complete.
 4. **S7a-4, the serve loop** (large: the direct `hyper` and `hyper-util`
    edges, the sealed trait, the per-connection peer service, `JoinSet`,
-   caps, header timeout, lifetime, deadline and in-flight layers, drain,
+   caps, header timeout, lifetime, the deadline (outside the router, 2(d))
+   and the in-flight cap, drain,
    the stub acceptor; source checks amended by TEST; `expect(dead_code)`
    on the unused listener). The approve now takes three sequential pool
    acquisitions (`authenticate`, the approval reads, the write) plus the
@@ -659,8 +684,9 @@ section 2 and 4. Still open, each with a recommendation:
    `header_read_timeout` 10 s (also the idle keep-alive bound), the
    requests-per-connection cap and the lifetime (both closing only between
    requests, `Connection: close` on the last answer), HTTP/1 only; D per
-   route class (2(b), D); the response write timeout and HTTP/1.1 only
-   (2(f)); the drain (stop accepting, idle connections closed at once,
+   route class (2(b), D; classified as the router matches, an empty
+   middle segment included); the response write timeout, the 64 KiB head
+   bound and HTTP/1.1 only (2(f)); the drain (stop accepting, idle connections closed at once,
    in-flight requests answered within the drain grace, then the
    `JoinSet` aborted; tested both ways, a request within the grace
    answered and one held past it aborted at the grace). The direct

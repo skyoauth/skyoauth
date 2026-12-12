@@ -562,8 +562,9 @@ deadline per class ([the S7 listener note](s7-admin-listener.md), 2(b)):
 a read 50 s, a write that authenticates inside its own transaction 50 s,
 a keyset version create 90 s, an approve 130 s, at the default bounds. So
 `--idle-wait` is derived per command class from that table plus a 10 s
-margin: reads 60 s, keyset create 100 s, approve 140 s (the longest class
-a command's phases reach decides it). A deployment that raises the
+margin: reads and the other writes (cancel, reject, updates, the other
+creates) 60 s, keyset version create 100 s, approve 140 s (the longest
+class a command's phases reach decides it). A deployment that raises the
 listener's bounds raises them in step. A 503 answered at the deadline is,
 for a write, a **final unknown outcome** (no `Retry-After`): the client
 never retries it automatically and reports exit 5; for a read it is
