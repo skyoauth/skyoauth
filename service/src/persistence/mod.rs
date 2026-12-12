@@ -96,6 +96,9 @@ pub use config::{
     signature_algorithms_from_env, signature_algorithms_from_lookup, single_actor_mode_from_env,
     single_actor_mode_from_lookup,
 };
+// The server runtime's sizing test (`crate::runtime`).
+#[cfg(test)]
+pub(crate) use config::MAX_CONNECTIONS;
 pub use runtime_privileges::{
     GrantsStepError, RuntimeRoleError, apply_runtime_privileges, check_runtime_role,
 };
