@@ -550,9 +550,12 @@ usable, so neither is a nothing-usable policy.
   Pre-beta, `0002` is amended in place, as the first S8 PR did.
 - **Fail closed on a bad value** (pick): a `CHECK` constraint on the
   column admits only the canonical form (the six keys in order, each
-  with one of the three states `allowed`, `flagged` and `refused`), and a reader that still cannot parse the
-  row's value (a constraint dropped by hand, say) treats it as no policy
-  at all: the start refuses, and a request that reads it is refused as a
+  with one of four stored states: `allowed`, `flagged`, `refused` and
+  `blocked`). Storage accepts four, but the running service interprets
+  three: `blocked` is reserved and not yet enforced, so a stored `blocked`
+  is a value the reader cannot parse, and a reader that still cannot parse
+  the row's value (a `blocked` row, or a constraint dropped by hand, say)
+  treats it as no policy at all: the start refuses, and a request that reads it is refused as a
   missing row is (`PolicyUnavailable`), never read as all `allowed`.
 - **Migration and inserts:** in the served path the row always carries
   the configured value: the mirror inserts a missing row with it
