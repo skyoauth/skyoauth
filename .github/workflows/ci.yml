@@ -413,9 +413,21 @@ jobs:
             echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
             exit 1
           fi
+          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
+          for major in $majors; do
+            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
+              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
+              exit 1
+            fi
+            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
+            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
+              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+              exit 1
+            fi
+          done
           pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
           if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::The postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
             exit 1
           fi
           tag="${pin#postgres:}"
@@ -577,9 +589,21 @@ jobs:
             echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
             exit 1
           fi
+          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
+          for major in $majors; do
+            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
+              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
+              exit 1
+            fi
+            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
+            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
+              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+              exit 1
+            fi
+          done
           pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
           if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::The postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
             exit 1
           fi
           tag="${pin#postgres:}"
@@ -972,9 +996,21 @@ jobs:
             echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
             exit 1
           fi
+          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
+          for major in $majors; do
+            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
+              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
+              exit 1
+            fi
+            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
+            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
+              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+              exit 1
+            fi
+          done
           pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
           if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::The postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
             exit 1
           fi
           tag="${pin#postgres:}"
@@ -1184,9 +1220,21 @@ jobs:
             echo "::error::Each of the $services postgres services in $workflow needs an image 'postgres:<tag>@sha256:<digest>'; $pinned of $count postgres image lines have that form"
             exit 1
           fi
+          majors="$(printf '%s\n' "$images" | sed 's/^postgres:\([0-9]*\)\..*/\1/' | sort -u)"
+          for major in $majors; do
+            if [ "$major" != 15 ] && [ "$major" != 17 ]; then
+              echo "::error::A postgres image in $workflow has major version '$major'; only 15 and 17 are used (a new major is a design decision, see layout section 4)"
+              exit 1
+            fi
+            majorpins="$(printf '%s\n' "$images" | grep "^postgres:$major\\." | sort -u || true)"
+            if [ "$(printf '%s\n' "$majorpins" | grep -c '.')" != 1 ]; then
+              echo "::error::The postgres $major pins in $workflow are not exactly one ($(printf '%s\n' "$majorpins" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+              exit 1
+            fi
+          done
           pin="$(printf '%s\n' "$images" | grep "^postgres:$expected_major\\." | sort -u || true)"
           if [ "$(printf '%s\n' "$pin" | grep -c '.')" != 1 ]; then
-            echo "::error::The postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -)); every job of a major must use the same tag and digest, bump them together"
+            echo "::error::This job expects PostgreSQL $expected_major, but the postgres $expected_major pins in $workflow are not exactly one ($(printf '%s\n' "$pin" | paste -sd ' ' -))"
             exit 1
           fi
           tag="${pin#postgres:}"
