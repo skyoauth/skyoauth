@@ -190,7 +190,9 @@ Two outputs fit, and the plan proposes both, one per kind of write
   serializes all audited writes, so a dry-run holds up every other write
   for its own duration, as a real write does. The wrapper therefore sets a
   short `lock_timeout` and `statement_timeout` in its transaction (inferred:
-  the same as the writes', once those are set) and rolls back the moment
+  the same as the writes', which the admin writes now set: 5 s and 30 s,
+  for the transaction only, in `run_write`; tasks, "S7 router hardening:
+  admin write timeouts") and rolls back the moment
   the diff is computed. A lock or statement timeout (`55P03`, `57014`)
   stays `RegistryError::Other` in the registry (only `40001` and `40P01`
   are its `Retry`), and the admin HTTP mapping answers it as it answers a
@@ -233,7 +235,11 @@ write with a flag.
    `"generated": true`, `changed: true` for a secret namespace) are
    inferred; a contract may want a different rendering.
 5. **Timeouts.** The `lock_timeout` and `statement_timeout` values, shared
-   with the writes, are not set anywhere yet. Their refusal already maps to
-   a retryable 503 (section 4).
+   with the writes, are now set on every admin write's transaction (5 s and
+   30 s, `AdminState` defaults until the S7 listener's configuration; tasks,
+   "S7 router hardening: admin write timeouts"); a dry-run wrapper would
+   take the same. The reads (`read_as`) and the lock-free reads before a
+   write's transaction (`authenticate`, `prepare_approval`) still set
+   none. Their refusal maps to a retryable 503 (section 4).
 6. **Contract text.** None of this is in `docs/contracts/`; the response
    shapes need contract wording before a client relies on them.

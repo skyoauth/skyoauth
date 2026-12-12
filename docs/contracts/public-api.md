@@ -587,7 +587,12 @@ codes and their statuses are the admin wire error catalogue's,
 - **API-162** A serialization failure or deadlock of the write's
   transaction (SQLSTATE `40001`, `40P01`), before or at `COMMIT`, MUST
   answer 503 `auth_unavailable` with `Retry-After: 1` (ERR-047): nothing
-  was written, and the server does not retry it itself. A `COMMIT` that
+  was written, and the server does not retry it itself. So MUST a lock
+  or statement timeout (SQLSTATE `55P03`, `57014`): every write's
+  transaction runs with a `lock_timeout` of 5 s and a `statement_timeout`
+  of 30 s, set for that transaction only before its first read, and a
+  write that waits longer for a row another session holds is rolled back
+  and writes nothing. A `COMMIT` that
   fails with a SQLSTATE other than class `08` (connection exception) or
   `57P0x` (operator intervention: a shutdown) was answered by the server,
   which rolled the transaction back: it answers as the same error before

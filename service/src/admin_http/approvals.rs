@@ -5,8 +5,14 @@
 //! The approve is exactly: the peer and the request's bytes
 //! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], on the
 //! pool), [`prepare_approval`] outside any transaction, then [`run_write`]:
-//! `BEGIN ISOLATION LEVEL READ COMMITTED`, the credential again, three IDs,
-//! [`approve_operation`] and nothing else, `COMMIT`. No prepared approval is
+//! `BEGIN ISOLATION LEVEL READ COMMITTED`, the transaction's `lock_timeout`
+//! and `statement_timeout` (the state's bounds, for that transaction
+//! only), the credential again, four IDs (the approve's operation, its
+//! event, the applied write's event and the signature algorithm policy's
+//! flagged-use event, written only for a flagged key),
+//! [`approve_operation_with_flagged_event`] and nothing else, `COMMIT`.
+//! [`authenticate`] and [`prepare_approval`] are lock-free reads outside
+//! the transaction, which those timeouts do not bound. No prepared approval is
 //! kept or reused across requests; `approve_operation` rechecks everything
 //! under its locks and is the authority (the policy proposal's hook H2).
 
