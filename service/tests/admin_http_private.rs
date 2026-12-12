@@ -24,7 +24,11 @@
 //!   build without `cfg(test)` turns into a warning once anything calls it;
 //!   `with_admin_peer` sits in the `cfg(feature = "test-support")` module;
 //!   and no file of `admin_http` reads a request header or uses `#[path]`
-//!   or `include!`.
+//!   or `include!`;
+//! - the phases a request runs before its write's transaction
+//!   (`authenticate`, `read_approval`) are called only from the keyset
+//!   version create and the approve, the routes the serve loop's deadline
+//!   table gives more than one phase.
 //!
 //! The compile probes check the library as a dependent crate sees it,
 //! without features, as `ungated_writes_private.rs` does (and in its target
@@ -111,6 +115,65 @@ fn the_admin_router_is_wired_nowhere() {
     assert_eq!(identifier_count(body, "route"), 1, "{body}");
 }
 
+/// The name of the function whose body holds `code`'s end: the identifier
+/// after the last `fn `.
+fn enclosing_function(code: &str) -> String {
+    let at = code.rfind("fn ").expect("inside a function") + 3;
+    code[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
+/// The pre-transaction phases of a request (`authenticate`, the credential
+/// check in a read transaction of its own, and `read_approval`, the
+/// approve's reads) are called, outside unit tests, only by
+/// `keysets::create` and `approvals::approve`: the deadline table of
+/// `admin_http::serve` (`DEADLINE_CLASSES`, `RouteClass::phases`) gives
+/// exactly those routes more than one phase, so a new caller, which adds a
+/// phase to another route, fails here until the table is reviewed.
+#[test]
+fn the_pre_transaction_phases_are_the_tabled_ones() {
+    let mut callers = Vec::new();
+    for (name, code) in library_sources() {
+        if !name.starts_with("service/src/admin_http/") {
+            continue;
+        }
+        for phase in ["authenticate", "read_approval"] {
+            for (at, _) in code.match_indices(&format!("{phase}(")) {
+                let head = &code[..at];
+                let joined = head
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                // Part of a longer identifier, or the definition.
+                if joined || head.trim_end().ends_with("fn") {
+                    continue;
+                }
+                let file = name.trim_start_matches("service/src/admin_http/");
+                callers.push((file.to_owned(), enclosing_function(head), phase));
+            }
+        }
+    }
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            (
+                "approvals.rs".to_owned(),
+                "approve".to_owned(),
+                "authenticate"
+            ),
+            (
+                "approvals.rs".to_owned(),
+                "approve".to_owned(),
+                "read_approval"
+            ),
+            ("keysets.rs".to_owned(), "create".to_owned(), "authenticate"),
+        ]
+    );
+}
+
 /// Whether a stripped line starts an `impl` block or the struct's
 /// definition rather than building a value.
 fn is_item_header(line: &str) -> bool {
@@ -124,7 +187,9 @@ fn is_item_header(line: &str) -> bool {
 fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let sources = library_sources();
     for (name, code) in &sources {
-        let squeezed = squeezed(code);
+        // A function that returns a peer (`-> AdminPeer {`, as the serve
+        // loop's `Accepted::peer` does) builds none.
+        let squeezed = squeezed(code).replace("->AdminPeer{", "");
         if name == "service/src/admin_http/peer.rs" {
             continue;
         }
@@ -193,6 +258,26 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let write = squeezed(write);
     assert!(write.contains("parts.headers.get_all(header::CONTENT_TYPE)"));
     assert!(write.contains("parts.uri.query().is_some()"));
+    // The serve loop (`serve.rs`, up to its test stub) reads the request's
+    // method and path once, to pick the request deadline, and no header;
+    // it writes the connection's peer into every request's extensions.
+    let serve = read_stripped("admin_http/serve.rs");
+    let serve = &serve[..serve.find("mod stub").expect("serve.rs has its test stub")];
+    for (word, count) in [
+        ("headers", 0),
+        ("uri", 1),
+        ("Uri", 0),
+        ("OriginalUri", 0),
+        ("Host", 0),
+        ("extensions_mut", 1),
+    ] {
+        assert_eq!(
+            identifier_count(serve, word),
+            count,
+            "serve.rs names `{word}`"
+        );
+    }
+    assert!(squeezed(serve).contains("request.extensions_mut().insert(self.peer.clone());"));
 
     let peer = read_stripped("admin_http/peer.rs");
     // The unit tests at the end build peers through `from_peer_spki` only;

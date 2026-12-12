@@ -5,7 +5,7 @@
 //! the request deadline D derived from them ([`request_deadline`]).
 //!
 //! A library only: nothing reads the process environment here, and no
-//! listener reads these yet (the S7 serve loop will, S7a-4 and S7b). The
+//! listener reads these yet (the S7a-4 serve loop does, and S7b runs it). The
 //! other admin listener variables of the note (the address, the TLS files,
 //! the trust anchors, the connection limit) belong to later slices.
 
@@ -56,8 +56,9 @@ pub const DEADLINE_MARGIN: Duration = Duration::from_secs(10);
 ///
 /// On a write the deadline answers 503 without `Retry-After` (the outcome
 /// is unknown, API-162; lead ruling, 2026-12-12), never a promise of a
-/// rollback. Nothing reads it yet: the S7a-4 serve loop's deadline layer
-/// will.
+/// rollback. The serve loop (S7a-4) derives each route class's deadline
+/// with it, both bounds times the class's sequential pool acquisitions;
+/// nothing runs that loop until S7b.
 #[must_use]
 pub fn request_deadline(acquire_timeout: Duration, statement_bound: Duration) -> Duration {
     acquire_timeout

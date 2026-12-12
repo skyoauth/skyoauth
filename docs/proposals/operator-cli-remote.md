@@ -549,10 +549,54 @@ listener's own deadlines are not defined yet; S7 fixes them.
 must exceed the server's request deadline; the numbers are proposed in
 [the S7 listener note](s7-admin-listener.md), not yet decided): the
 listener's deadline is the pool's acquire timeout plus the statement
-bound plus 10 s, 50 s with the defaults, at most 610 s; so `--idle-wait`
-defaults to 60 (a write's response may come only after the deadline) and
-`--total-wait` to 180 (two handshakes, three reads and one write near the
-deadline). A deployment that raises the listener's bounds raises both.
+bound plus 10 s, 50 s with the defaults, at most 610 s, for a read; S7a-4
+made it a deadline per route class, so the defaults are now the class
+idle waits and the derived total wait below (the single 60 s idle wait
+and 180 s total wait first proposed here are superseded). A deployment
+that raises the listener's bounds raises both.
+
+**Idle wait per command class** (lead, 2026-12-12; supersedes the single
+60 s above): the remote client must never use an idle wait below the
+request deadline of the command's class. The server documents the
+deadline per class ([the S7 listener note](s7-admin-listener.md), 2(b)):
+a read 50 s, a write that authenticates inside its own transaction 50 s,
+a keyset version create 90 s, an approve 130 s, at the default bounds. So
+`--idle-wait` is derived per command class from that table plus a 10 s
+margin: reads and the other writes (cancel, reject, updates, the other
+creates) 60 s, keyset version create 100 s, approve 140 s (the longest
+class a command's phases reach decides it). A deployment that raises the
+listener's bounds raises them in step. A 503 answered at the deadline is,
+for a write, a **final unknown outcome** (no `Retry-After`): the client
+never retries it automatically and reports exit 5; for a read it is
+retryable (`Retry-After: 1`).
+
+**Total wait, derived** (lead ruling, 2026-12-12): `--total-wait`
+defaults to 300 s, derived from the same class table for the longest
+command, an approve, whose phases are two connections (resolve, connect,
+handshake each), the instance read and the operation read on the first,
+the instance read and then the approve on the second:
+
+| Part of the approve command | Budget | From |
+| --- | --- | --- |
+| the preliminary reads and handshakes (instance read, operation read, instance read; the two handshakes) | 60 s | the read class's idle wait (D 50 s + 10 s) |
+| the approve | 140 s | the approve class's idle wait (D 130 s + 10 s) |
+| margin for the two connections' resolution, connects and handshakes (the listener's handshake timeout is 10 s each) and slow preliminary reads | 100 s | |
+| total | 300 s | |
+
+So every other command, whose write's class is shorter (a write 60 s, a
+keyset version create 100 s), fits the same default. A deployment that
+raises the listener's bounds raises the total wait with the class waits.
+
+**No write the client cannot wait out** (lead ruling, 2026-12-12): before
+it hands the first byte of any write to the socket, the client checks
+that the time left of `--total-wait` is at least the idle wait of the
+write's class (a write 60 s, a keyset version create 100 s, an approve
+140 s, at the default bounds); if it is not, the command ends with exit 6
+and the message that the write was **not sent**: it never sends a write
+whose answer it might not wait for, since that answer could be the
+write's only outcome. The preliminary reads may therefore take at most
+the total wait minus the write's class idle wait (160 s for an approve
+at the defaults).
 
 - `--total-wait` is a **total deadline for the whole command**, from
   before the name is resolved to the last byte read, across both
@@ -863,7 +907,9 @@ what).
 - **Timeouts and phases:** a hung resolver (a test hook), a hung connect,
   a stalled handshake, a server silent after the write: each within the
   total deadline, with the table's exit code. Exactly one write per
-  invocation, whatever the outcome.
+  invocation, whatever the outcome. Preliminary reads slow enough that the
+  time left is below the write's class idle wait: exit 6, "not sent", and
+  the server receives no write.
 - **Gated writes:** the pending line and `"result":"pending"`; no
   "granted", "enrolled", "created" or "applied" in a pending output;
   `--acknowledge-widening` sent only when given; an approve whose

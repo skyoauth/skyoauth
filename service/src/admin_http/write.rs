@@ -3817,5 +3817,254 @@ mod tests {
             assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
             db.drop().await;
         }
+
+        /// The admin router of `state` served by the serve loop
+        /// (`admin_http::serve`) with `deadlines`, its stub acceptor
+        /// naming the peers `peers`.
+        async fn served(
+            state: &AdminState,
+            deadlines: crate::admin_http::serve::Deadlines,
+            peers: &[(&str, AdminPeer)],
+        ) -> crate::admin_http::serve::stub::Served {
+            crate::admin_http::serve::stub::Served::spawn(
+                admin_router(state.clone()),
+                deadlines,
+                crate::admin_http::serve::ServeLimits::default(),
+                peers
+                    .iter()
+                    .map(|(name, peer)| ((*name).to_owned(), peer.clone()))
+                    .collect(),
+            )
+            .await
+        }
+
+        /// Through the serve loop, over real sockets: two keep-alive
+        /// connections with different peers, requests interleaved, each
+        /// answer as their own connection's peer (the policy read 200 for
+        /// an instance `security_admin`, 403 for a tenant `trust_admin`,
+        /// whatever a header claims); a peer whose references do not hold
+        /// its credential's `trust_anchor_ref` is 401 where its binding
+        /// gives 200, and one whose references hold it 200.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_serve_loop_answers_each_connection_as_its_peer() {
+            use crate::admin_http::serve::{Deadlines, stub::Client};
+
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let state = state_of(&db);
+            let served = served(
+                &state,
+                Deadlines::of_state(&state),
+                &[
+                    ("sec", peer_of(KEY_SEC, None)),
+                    ("trust", peer_of(KEY_TRUST, None)),
+                    (
+                        "mismatched",
+                        peer_of(KEY_SEC, Some(&["deployment/other-ca"])),
+                    ),
+                    (
+                        "anchored",
+                        peer_of(KEY_SEC, Some(&["deployment/other-ca", ANCHOR])),
+                    ),
+                ],
+            )
+            .await;
+            let policy = "/admin/v1/instance-security-policy";
+            let mut sec = Client::connect(served.addr, "sec").await;
+            let mut trust = Client::connect(served.addr, "trust").await;
+            for _ in 0..3 {
+                for (client, status, code, claimed) in [
+                    (&mut sec, 200, None, KEY_TRUST),
+                    (&mut trust, 403, Some("forbidden"), KEY_SEC),
+                ] {
+                    client
+                        .send_with("GET", policy, &[&format!("X-Client-Cert: {claimed}")], "")
+                        .await;
+                    let answer = client.answer().await;
+                    assert_eq!(answer.status, status, "{}", answer.body);
+                    let body: serde_json::Value = serde_json::from_str(&answer.body).unwrap();
+                    match code {
+                        Some(code) => assert_eq!(body, error(code)),
+                        None => assert_eq!(body["revision"], 1, "{body}"),
+                    }
+                    assert_eq!(answer.field("cache-control"), Some("no-store"));
+                }
+            }
+            let mut mismatched = Client::connect(served.addr, "mismatched").await;
+            let answer = mismatched.request("GET", policy, "").await;
+            assert_eq!(
+                (answer.status, answer.body.as_str()),
+                (401, "{\"error\":\"unauthenticated\"}")
+            );
+            let mut anchored = Client::connect(served.addr, "anchored").await;
+            assert_eq!(anchored.request("GET", policy, "").await.status, 200);
+            served.shutdown().await.unwrap();
+            db.drop().await;
+        }
+
+        /// `a_held_table_lock_bounds_every_read` through the serve loop,
+        /// with the deadlines of the state (far past the bounds): while a
+        /// session holds `admin_credential` in `ACCESS EXCLUSIVE` mode,
+        /// every read route answers 503 `auth_unavailable` with
+        /// `Retry-After: 1` by the read's own bound, within [200 ms, 2 s),
+        /// on one keep-alive connection; once the lock is released, 403.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_held_table_lock_bounds_every_read_through_the_serve_loop() {
+            use crate::admin_http::serve::{Deadlines, stub::Client};
+
+            let db = Db::create().await;
+            let bound = Duration::from_millis(200);
+            let ceiling = Duration::from_secs(2);
+            let long = Duration::from_secs(30);
+            let paths = crate::admin_http::tests::read_paths();
+            assert_eq!(paths.len(), 15, "a read route added: {paths:?}");
+            let pool = untimed_pool(&db, 2).await;
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            for (lock, statement) in [(bound, long), (long, bound)] {
+                let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                    .with_ids(Arc::new(SequentialIds::new()))
+                    .with_write_timeouts(lock, statement);
+                let deadlines = Deadlines::of_state(&state);
+                let served = served(&state, deadlines, &[("probe", peer_of(KEY, None))]).await;
+                let mut client = Client::connect(served.addr, "probe").await;
+                for path in &paths {
+                    let start = std::time::Instant::now();
+                    let answer = client.request("GET", path, "").await;
+                    let elapsed = start.elapsed();
+                    assert_eq!(
+                        (answer.status, answer.field("retry-after")),
+                        (503, Some("1")),
+                        "{path} {lock:?} {statement:?}"
+                    );
+                    assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+                    assert!(
+                        elapsed >= bound && elapsed < ceiling,
+                        "{path} {lock:?} {statement:?} {elapsed:?}"
+                    );
+                }
+                served.shutdown().await.unwrap();
+            }
+            holder.rollback().await.unwrap();
+            let state =
+                AdminState::new(pool.clone(), Arc::new(Fixed)).with_write_timeouts(bound, bound);
+            let served = served(
+                &state,
+                Deadlines::of_state(&state),
+                &[("probe", peer_of(KEY, None))],
+            )
+            .await;
+            let mut client = Client::connect(served.addr, "probe").await;
+            for path in &paths {
+                let answer = client.request("GET", path, "").await;
+                assert_eq!(
+                    (answer.status, answer.body.as_str()),
+                    (403, "{\"error\":\"forbidden\"}"),
+                    "{path}"
+                );
+            }
+            served.shutdown().await.unwrap();
+            pool.close().await;
+            db.drop().await;
+        }
+
+        /// The deadline D through the serve loop, with a held table lock
+        /// that the requests' bounds (30 s) do not cut: past its class's D
+        /// (a test's, shorter than the bounds), the policy read answers 503
+        /// `auth_unavailable` with `Retry-After: 1`; the policy toggle (a
+        /// write), a keyset version create and an approve answer it without
+        /// `Retry-After` (their outcome unknown); each at its own D, with
+        /// `no-store`. Nothing is written; once the lock is released, the
+        /// read answers 200.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn past_its_deadline_a_held_request_answers_by_its_class() {
+            use crate::admin_http::serve::{Deadlines, stub::Client};
+
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let ms = Duration::from_millis;
+            let long = Duration::from_secs(30);
+            let pool = untimed_pool(&db, 4).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()))
+                .with_write_timeouts(long, long);
+            let deadlines = Deadlines::fixed([ms(400), ms(600), ms(800), ms(1_000)]);
+            let served = served(
+                &state,
+                deadlines,
+                &[
+                    ("sec", peer_of(KEY_SEC, None)),
+                    ("trust", peer_of(KEY_TRUST, None)),
+                ],
+            )
+            .await;
+            let before = written(db.pool()).await;
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let version = version_body();
+            let echo = format!(
+                r#"{{"request_digest":"{}","expected_revision":1}}"#,
+                "A".repeat(43)
+            );
+            for (name, method, path, body, deadline, retry) in [
+                (
+                    "sec",
+                    "GET",
+                    "/admin/v1/instance-security-policy",
+                    "",
+                    ms(400),
+                    Some("1"),
+                ),
+                (
+                    "sec",
+                    "PATCH",
+                    "/admin/v1/instance-security-policy",
+                    r#"{"widening_second_approver":true,"expected_revision":1}"#,
+                    ms(600),
+                    None,
+                ),
+                ("trust", "POST", VERSIONS, version.as_str(), ms(800), None),
+                (
+                    "sec",
+                    "POST",
+                    "/admin/v1/tenants/ten_a/operations/op_1/approve",
+                    echo.as_str(),
+                    ms(1_000),
+                    None,
+                ),
+            ] {
+                let mut client = Client::connect(served.addr, name).await;
+                let start = std::time::Instant::now();
+                let answer = client.request(method, path, body).await;
+                let elapsed = start.elapsed();
+                assert_eq!(answer.status, 503, "{method} {path} {}", answer.body);
+                assert_eq!(answer.body, "{\"error\":\"auth_unavailable\"}");
+                assert_eq!(answer.field("retry-after"), retry, "{method} {path}");
+                assert_eq!(answer.field("cache-control"), Some("no-store"));
+                assert!(
+                    elapsed >= deadline && elapsed < deadline + ms(1_500),
+                    "{method} {path} {elapsed:?}"
+                );
+            }
+            holder.rollback().await.unwrap();
+            assert_eq!(written(db.pool()).await, before);
+            let mut client = Client::connect(served.addr, "sec").await;
+            let answer = client
+                .request("GET", "/admin/v1/instance-security-policy", "")
+                .await;
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            served.shutdown().await.unwrap();
+            pool.close().await;
+            db.drop().await;
+        }
     }
 }

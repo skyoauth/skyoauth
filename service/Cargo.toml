@@ -9,6 +9,15 @@ publish = false
 
 [dependencies]
 axum = "0.8.9"
+# The admin listener's serve loop (`admin_http::serve`, S7a-4 of
+# `docs/proposals/s7-admin-listener.md`; direct edges approved by the lead,
+# 2026-12-12, items 3 and 5): `hyper`'s HTTP/1.1 server connection, for its
+# `header_read_timeout` and `graceful_shutdown`, and `hyper-util`'s tokio
+# I/O adapter, timer and tower service adapter. No HTTP/2, no
+# `server-auto`. Both are locked already through `axum`, whose own features
+# enable these, so the lockfile gains edges only.
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # The registry's jsonb list columns (`persistence::registry`).
 # `float_roundtrip`: a float parses back to the same `f64` it was printed
