@@ -561,7 +561,11 @@ codes and their statuses are the admin wire error catalogue's,
   request's bytes (path, query and body)
   after the peer identity and before it reads the store: a request without
   a verified peer is 401 `unauthenticated` whatever its path, query or
-  body, a malformed path segment included.
+  body, a malformed path segment included. A path or method that no admin
+  route serves is that 401 without a verified peer and 404 `not_found`
+  with one, and no admin response carries an `Allow` header, so a wrong
+  method answers as an unknown path and names no method the path serves
+  (lead, 2026-12-12).
 - **API-158** An applied write MUST answer 201 for a create and 200 for an
   update or a delete, with the body
   `{"result":"applied","object":{...}}`, the object carrying its ID and its

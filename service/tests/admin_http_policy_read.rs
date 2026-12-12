@@ -257,6 +257,11 @@ async fn send(router: &Router, key: Option<&str>, method: Method, uri: &str, bod
         "application/json",
         "{uri}"
     );
+    // No answer names the methods of its path, a 200 or 202 included.
+    assert!(
+        response.headers().get(header::ALLOW).is_none(),
+        "{method} {uri}: an Allow header"
+    );
     let status = response.status();
     let retry_after = (response.headers().get(header::RETRY_AFTER))
         .map(|value| value.to_str().unwrap().to_owned());
