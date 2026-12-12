@@ -366,9 +366,9 @@ Ed25519 is accepted for the first alpha release; the recovery key must
 eventually move to ML-DSA or a hybrid scheme (tasks T13.11). Since
 2026-12-11 the scheme is a hybrid ML-DSA-87 + ECDSA P-384, due before the
 first release (the owner's ruling; U7, now partly decided). The
-exemption stays: the owner's rulings do not change it, and whether the
-recovery key comes under the policy after the move is still open (U7;
-question 4 of [the crypto-agility spike](crypto-agility.md#questions)).
+exemption stays, and is settled: the recovery key is exempt from the
+policy before and after the move (the user, 2026-12-12; question 4 of
+[the crypto-agility spike](crypto-agility.md#questions)).
 `p384` names ordinary P-384 keys (keysets) only, not the P-384 half of
 the recovery pair; under the owner's "blocking is at combo level", a
 policy key for the pair would be the pair's own
@@ -828,8 +828,9 @@ to branch on it.
 
 ### `blocked` on established connections
 
-Slice 4: deferred (blocked state not adopted); this subsection is kept
-for the case that the user asks again. `blocked` "stops at once" only
+Slice 4 is in release scope (the owner, 2026-12-12): the stored
+vocabulary and the `0002` `CHECK` carry `blocked`, and the enforcement
+described here is implementation pending. `blocked` "stops at once" only
 for new handshakes unless requests are checked too: the remote client
 reads and writes on one authenticated connection (operator-cli-remote
 :301-308). Proposed for slice 4 (pick):
