@@ -175,13 +175,13 @@ requires revision 1 on insert and exactly +1 on every update. The
   `instance_security_policy` gains `signature_algorithm_policy text
   COLLATE "C" NOT NULL`, the policy `SKYOAUTH_SIGNATURE_ALGORITHMS`
   configures, as canonical text: every key once, byte-wise sorted, each
-  `allowed`, `flagged` or `refused`
+  `allowed`, `flagged`, `refused` or `blocked` (below)
   (`ed25519=…,p256=…,p384=…,p521=…,rsa=…,rsa2048=…`). Its `DEFAULT` is
   every key `allowed`, so a row inserted without it (bootstrap's) holds
   the default; its unnamed `CHECK`
   (`instance_security_policy_signature_algorithm_policy_check`, a regular
-  expression anchored at both ends) refuses any other text, `blocked`, a
-  missing or repeated key, another order or case, white space and a
+  expression anchored at both ends) refuses any other text, another state,
+  a missing or repeated key, another order or case, white space and a
   trailing newline included (`23514`). The column is mirrored: it is the
   fourth argument of `skyoauth_check_policy_revision(…)`, so the
   startup mirror writes it at the same revision and an `UPDATE` of it
@@ -189,6 +189,23 @@ requires revision 1 on insert and exactly +1 on every update. The
   it (`runtime_privileges.sql`). The amendment changes the checksum of
   `0002` again: a database created from the earlier text is recreated,
   not migrated.
+
+- **`blocked` state** (amended in place on 2026-12-12 under the pre-beta
+  exception, "Conventions"; slice 4 of
+  `docs/proposals/signature-algorithm-policy.md`, promoted to release
+  scope by the owner, 2026-12-12; option E1 of
+  `docs/proposals/crypto-agility.md`). The `CHECK` above admits `blocked`
+  as a fourth state of every key, so enforcing it later needs a restart,
+  not a migration. Only the `CHECK`'s state alternatives change; the
+  `DEFAULT` (every key `allowed`, also the state of a key added later),
+  the constraint's name and the mirror trigger are unchanged. Nothing
+  enforces `blocked` yet and no service text parses it
+  (`AlgorithmState::from_name` in `service/src/algorithm_policy.rs`): the
+  variable naming it still refuses the start, and a row holding it (raw
+  SQL only) reads as no policy, so the start and every write that needs
+  the policy fail closed. The amendment changes the checksum of `0002`
+  again: a database created from the earlier text is recreated, not
+  migrated.
 
 - **Instance event index** (amended in place on 2026-12-10 under the
   pre-beta exception, "Conventions"; W1 of

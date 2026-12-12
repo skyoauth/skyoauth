@@ -46,6 +46,12 @@ fixes; **(inferred)** a reading of the sources that no text states;
     itself refuse or block a hybrid that contains it, and refusing or
     blocking the hybrid does not by itself refuse or block its
     components. Questions 1, 2 and 4 stay open.
+- **The owner's rulings of 2026-12-12** (relayed by the lead): slice 4
+  is promoted to release scope (question 1, O2), a key added later
+  starts `allowed` (question 2), and the recovery key stays exempt
+  from the policy (question 4). The first step, the `blocked` text in
+  the `0002` `CHECK` with no enforcement, is built; this spike's other
+  text is unchanged.
 - **Earlier rulings it keeps:** the canonical public identity accepts
   exactly Ed25519 and P-256 (the user, 2026-11-27; tasks §13,
   "Canonical public identity"); IR-053, deployment configuration is
@@ -336,10 +342,15 @@ For the user (through the lead):
 
 1. **Promote slice 4** (`blocked`, refuse existing) from deferred to
    release scope (O2), reversing U2's deferral? Or O3, the state's text
-   only?
+   only? **Decided** (the owner, 2026-12-12, relayed by the lead): O2,
+   release scope. Its first step adds only the `blocked` text to the
+   `0002` `CHECK` (`service/migrations/README.md`, "`blocked` state");
+   until its enforcement lands the service parses it as an unknown
+   state.
 2. **The introduction state of a key added after the first release:**
    `allowed` (as U1's defaults) or `refused` until a W1-acknowledged
-   widening?
+   widening? **Decided** (the owner, 2026-12-12, relayed by the lead):
+   `allowed`.
 3. **Hybrids. Decided** (the owner, 2026-12-11, relayed by the lead):
    "blocking is at combo level". Read as in section 3, "Hybrids": a
    hybrid is one policy unit with its own key; refusing or blocking a
@@ -349,7 +360,8 @@ For the user (through the lead):
    refuse it too?
 4. **The recovery key** after T13.11: stay exempt, or gain a policy key
    (which, under question 3's ruling, would be the pair's own key, not
-   `p384`)? Open. (Also [format note](recovery-key-signature-format.md),
+   `p384`)? **Decided** (the owner, 2026-12-12, relayed by the lead): it
+   stays exempt. (Also [format note](recovery-key-signature-format.md),
    decision 3.)
 
 For the lead:
@@ -386,14 +398,9 @@ For the lead:
 
 ## Open questions
 
-Still open after the owner's rulings of 2026-12-11 (question 3 is
-decided):
+Still open after the owner's rulings of 2026-12-11 and 2026-12-12
+(questions 1 to 4 are decided):
 
-- **Question 1**, promoting slice 4 (`blocked`) to release scope (O2),
-  or O3: the user's.
-- **Question 2**, the introduction state of a key added after the first
-  release, which the pair's key would be: the user's.
-- **Question 4**, the recovery key under the policy: the user's.
 - **The exact policy key name for the hybrid**: `mldsa87+p384` is a
   working name, to define (section 3, "Hybrids").
 - **Randomized signing** of the recovery pair, which `aws-lc-rs` does

@@ -379,10 +379,9 @@ every figure from section 2):
   does not govern the P-384 half of the recovery pair, which is exempt,
   and which, if it ever came under the policy, would be governed by the
   pair's own key under the owner's "blocking is at combo level"
-  ([crypto agility](crypto-agility.md), section 3). Whether the recovery
-  key comes under the policy at all is still open (crypto agility
-  question 4; decision 3 below; the user's, since U1's exemption was for
-  the first alpha release).
+  ([crypto agility](crypto-agility.md), section 3). The recovery key does
+  not come under the policy: ruled (the user, 2026-12-12; crypto agility
+  question 4; decision 3 below), before and after the move.
 
 ## 5a. The seed file for the pair (added 2026-12-11)
 
@@ -573,13 +572,14 @@ user ruling or the trust surface):
 2. **The crate. Decided** (the owner, 2026-12-11, relayed by the lead):
    "option A: one crypto provider, aws-lc-rs". The dependency PRs still
    need the lead's approval and the owner's check (the migration plan).
-3. **The recovery key under the policy** after the move (open; also
-   [crypto agility](crypto-agility.md) question 4): keep it exempt (U1's
-   exemption was for the first alpha release), or give the recovery
-   algorithm a policy key, which under the owner's "blocking is at combo
-   level" would be the pair's own key, not `p384`. Refusing the algorithm
-   of the *current* recovery key would leave no way to restore (no online
-   path, OQ-TM-15), so such a key would need a nothing-usable rule.
+3. **The recovery key under the policy** after the move. **Decided**
+   (the user, 2026-12-12; also [crypto agility](crypto-agility.md)
+   question 4): it stays exempt, before and after the move. The
+   alternative, giving the recovery algorithm a policy key (under the
+   owner's "blocking is at combo level" the pair's own key, not `p384`),
+   is not taken: refusing the algorithm of the *current* recovery key would
+   leave no way to restore (no online path, OQ-TM-15), and such a key would
+   need a nothing-usable rule.
 4. **The migration's cost.** In M1a the only break-glass transaction is
    an operator restoration, so moving an enrolled key also revokes every
    operator credential and enrolls a replacement `security_admin`
@@ -683,11 +683,16 @@ proposed any more.
   [the open question](#open-question-randomized-signing) (the lead is
   putting it to the owner).
 - **Crypto agility question 1**, promoting slice 4 (`blocked`) to
-  release scope: open ([crypto agility](crypto-agility.md#questions)).
+  release scope: decided (the owner, 2026-12-12, all default
+  recommendations): promoted; the vocabulary and the `0002` `CHECK` carry
+  `blocked`, enforcement is not built
+  ([crypto agility](crypto-agility.md#questions)).
 - **Crypto agility question 2**, the introduction state of a key added
-  after the first release (which the pair's key would be): open.
+  after the first release (which the pair's key would be): decided (the
+  owner, 2026-12-12): a new key starts `allowed`.
 - **Crypto agility question 4**, the recovery key under the policy:
-  open (decision 3 above).
+  decided (the owner, 2026-12-12): the recovery key is exempt from the
+  policy (decision 3 above).
 - **The P-384 public-key encoding**: the raw 97-byte point is only
   recommended (section 3); the lead confirms it (decision 7).
 - **The exact policy key name for the pair**: `mldsa87+p384` is a

@@ -581,7 +581,9 @@ slice 1a)
   (`SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored as `signature_algorithm_policy`;
   `docs/proposals/signature-algorithm-policy.md`) are instance deployment
   configuration, read-only online; an online operator
-  write MUST NOT change them. Each start logs one WARN per flagged key of
+  write MUST NOT change them. The signature algorithm policy does not
+  govern the recovery key, which stays exempt (the owner, 2026-12-12,
+  relayed by the lead). Each start logs one WARN per flagged key of
   the signature algorithm policy with the counts of enabled keyset
   versions, operator credentials and checkers on it, the last two read
   from their stored `key_algorithm` (§5.2, §7.3); a count that fails is a

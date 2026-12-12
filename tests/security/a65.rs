@@ -1533,11 +1533,17 @@ const NOT_CANONICAL: [&str; 7] = [
     "",
     "p256=refused",
     "p256=refused,ed25519=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
-    "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
+    "ed25519=allowed,p256=warn,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,P256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed,",
     "ed25519=allowed,p256=refused,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed\n",
 ];
+
+/// A stored text the column's `CHECK` admits (`blocked` is a stored state)
+/// that the service does not read as a policy: it is neither the default nor a
+/// setting, so it is unreadable like a text the `CHECK` would refuse.
+const STORED_BLOCKED: &str =
+    "ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed";
 
 /// Whether `result` is the column `CHECK`'s refusal: SQLSTATE `23514`
 /// naming [`POLICY_CHECK`].
@@ -1636,6 +1642,38 @@ async fn a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothin
         }
         assert_eq!(stored(&pool).await, text);
     }
+    db.drop([pool]).await;
+}
+
+/// A stored `blocked` row, with the column's `CHECK` in place (it admits the
+/// text, so no DDL is needed to store it), is unreadable like any other
+/// unreadable policy: every start is refused with `UnreadableAlgorithmPolicy`
+/// and writes nothing, and the stored text stays.
+#[tokio::test]
+async fn a65_neg_a_stored_blocked_policy_refuses_the_start_and_writes_nothing() {
+    let (mut db, pool, _) = started(None).await;
+    // The CHECK admits the text: this update must succeed.
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(STORED_BLOCKED)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = ledger(&pool).await;
+    let starts = [
+        (None, None),
+        (Some("p256=refused"), None),
+        (Some("ed25519=refused"), None),
+        (None, Some(ack(INITIAL_EVENT, NO_P256, ALL_ALLOWED))),
+    ];
+    for (seed, (algorithms, acknowledge)) in (2..).zip(starts) {
+        let refused = start(&mut db, algorithms, acknowledge.as_deref(), seed, at(seed)).await;
+        match refused {
+            Started::Mirror(MirrorError::UnreadableAlgorithmPolicy) => {}
+            other => panic!("{algorithms:?}: expected unreadable, got {other:?}"),
+        }
+        assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
+    }
+    assert_eq!(stored(&pool).await, STORED_BLOCKED);
     db.drop([pool]).await;
 }
 
@@ -5413,6 +5451,64 @@ async fn a65_neg_a_gated_trust_source_approval_after_a_narrowing_is_not_approvab
         Ok(Applied::Source(source)) => assert_eq!(source.algorithms, Some(strings(&["EdDSA"]))),
         other => panic!("expected the plain create applied, got {other:?}"),
     }
+    db.drop([pool]).await;
+}
+
+/// A stored `blocked` row, with the column's `CHECK` in place, is no policy
+/// for the writes either: a keyset version create and a trust source create
+/// are refused with `PolicyUnavailable` (503 `auth_unavailable`), and so is
+/// the approval of an operation requested before, which stays pending; the
+/// ledger is unchanged.
+#[tokio::test]
+async fn a65_neg_a_stored_blocked_policy_refuses_the_policy_dependent_writes() {
+    use skyoauth_service::admin_http::{from_approval, from_keyset_write, from_source_write};
+    use skyoauth_service::operation::{ApprovalError, ApprovalScope};
+    use skyoauth_service::trust::SourceWriteError;
+    let scope = ApprovalScope::Tenant(TENANT);
+    let (db, pool) = ks_gated(None).await;
+    let key_a = upload(vec![ks_p256("a", false, true)]).await.unwrap();
+    let pending = ks_pending_op(
+        ks_create(
+            &pool,
+            "op_create",
+            "kv_new",
+            &key_a,
+            Status::Enabled,
+            at(20),
+        )
+        .await,
+    );
+    // The CHECK admits the text: this update must succeed.
+    sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+        .bind(STORED_BLOCKED)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = ledger(&pool).await;
+    let err = ks_create(&pool, "op_k1", "kv_k1", &key_a, Status::Enabled, at(40))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, KeysetWriteError::PolicyUnavailable),
+        "{err:?}"
+    );
+    assert_eq!(ks_http(from_keyset_write(&err)), ks_auth_unavailable());
+    let err = ts_create(&pool, "op_s1", &ts_source("src_s1", &["EdDSA"]), at(40))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SourceWriteError::PolicyUnavailable),
+        "{err:?}"
+    );
+    assert_eq!(ks_http(from_source_write(&err)), ks_auth_unavailable());
+    let err = ks_approve(&pool, scope, &pending.id, &ks_echo(&pending), at(40))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApprovalError::PolicyUnavailable), "{err:?}");
+    assert_eq!(ks_http(from_approval(&err)), ks_auth_unavailable());
+    assert!(ks_still_pending(&pool, &pending.id).await);
+    assert_unchanged("a stored blocked policy", &before, &ledger(&pool).await);
+    assert_eq!(stored(&pool).await, STORED_BLOCKED);
     db.drop([pool]).await;
 }
 

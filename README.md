@@ -330,11 +330,14 @@ The policy row mirrors them, and a change takes effect at the next start:
   or request is refused by it yet. A key that is `flagged` gets one WARN
   `signature_algorithm.flagged` at each start, with the number of
   enabled keyset versions that hold a key of it. `ed25519` not `allowed`
-  logs a WARN that the recovery key is exempt; it stays Ed25519.
+  logs a WARN that the recovery key is exempt; it stays Ed25519. The
+  recovery key stays outside the policy: no key names it.
 - `SKYOAUTH_SIGNATURE_ALGORITHMS` with an unknown key or state, a key
   named twice, white space or any other syntax stops the start: exit 1,
   an error naming the variable, never its value. So does a policy that
-  refuses both `ed25519` and `p256`, or every key.
+  refuses both `ed25519` and `p256`, or every key. `blocked` is a
+  reserved fourth state: the database admits it, but nothing enforces it
+  yet, so naming it stops the start as an unknown state does.
 - A start that widens the policy against the row (a key `refused` there
   and flagged, allowed or not named in the variable) stops with exit 1 and
   writes nothing, unless `SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING`

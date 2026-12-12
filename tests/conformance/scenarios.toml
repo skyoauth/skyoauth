@@ -1847,6 +1847,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_without_the_column_grant_the_mirror_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_the_column_check_admits_only_a_canonical_text",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_stored_policy_refuses_the_start_and_writes_nothing",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_stored_blocked_policy_refuses_the_start_and_writes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_the_default_policy_changes_nothing",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_key_algorithm_column_admits_only_ed25519_or_p256_and_has_no_default",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_challenge_algorithm_is_canonical_and_only_on_a_restoration",
@@ -1872,6 +1873,7 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a65::a65_pos_a_flagged_key_writes_one_use_event_only_when_the_write_applies",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_no_flagged_use_event_on_a_pending_a_refused_or_a_bootstrap_write",
   "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_an_unreadable_policy_refuses_every_key_entry_with_policy_unavailable",
+  "nextest:skyoauth-scenarios/pg/security::a65::a65_neg_a_stored_blocked_policy_refuses_the_policy_dependent_writes",
 ]
 
 [[scenario]]
