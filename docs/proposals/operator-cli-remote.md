@@ -554,6 +554,20 @@ defaults to 60 (a write's response may come only after the deadline) and
 `--total-wait` to 180 (two handshakes, three reads and one write near the
 deadline). A deployment that raises the listener's bounds raises both.
 
+**Idle wait per command class** (lead, 2026-12-12; supersedes the single
+60 s above): the remote client must never use an idle wait below the
+request deadline of the command's class. The server documents the
+deadline per class ([the S7 listener note](s7-admin-listener.md), 2(b)):
+a read 50 s, a write that authenticates inside its own transaction 50 s,
+a keyset version create 90 s, an approve 130 s, at the default bounds. So
+`--idle-wait` is derived per command class from that table plus a 10 s
+margin: reads 60 s, keyset create 100 s, approve 140 s (the longest class
+a command's phases reach decides it), and `--total-wait` is at least the
+idle wait. A deployment that raises the listener's bounds raises them in
+step. A 503 answered at the deadline is, for a write, a **final unknown
+outcome** (no `Retry-After`): the client never retries it automatically
+and reports exit 5; for a read it is retryable (`Retry-After: 1`).
+
 - `--total-wait` is a **total deadline for the whole command**, from
   before the name is resolved to the last byte read, across both
   connections of an `approve`, `cancel` or `reject`; unlike D2's

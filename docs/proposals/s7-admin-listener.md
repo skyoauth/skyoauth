@@ -622,7 +622,10 @@ section 2 and 4. Still open, each with a recommendation:
    the `JoinSet` aborted). The direct `hyper` (`http1`, `server`) and
    `hyper-util` (`service`, `tokio`) edges change only `Cargo.lock`'s
    edges. Not in S7a-4: the per-source handshake cap and the in-flight
-   request cap (item 11).
+   request cap (item 11), and the test that a request held past the
+   drain's grace is aborted: all three are S7b work (or a named task row
+   when S7b is cut), not dropped. The Stage A wait has no bound of its
+   own: only the class's deadline limits it (accepted, lead, 2026-12-12).
 5. **Instance-identity route** (small).
 6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
 7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only
