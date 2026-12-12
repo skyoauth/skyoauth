@@ -594,8 +594,10 @@ codes and their statuses are the admin wire error catalogue's,
   for that transaction only before its first read, which are 5 s and 30 s
   by default (configurable, the lock bound at most the statement bound),
   and each the smaller of that configured bound and the database
-  session's own setting for it (the login role's or the database's), 0
-  meaning none on either side: a stricter role or database setting
+  session's own setting for it (the login role's or the database's): the
+  configured bounds are positive (a configuration of 0 is refused, and a
+  programmatic 0 is taken as 1 ms), and only a session setting of 0 (none)
+  leaves the configured bound in effect. A stricter role or database setting
   therefore gives a valid 503 sooner than the default, and a looser one
   is capped. A write that waits longer for a row another session holds is
   rolled back and writes nothing. A `COMMIT` that
