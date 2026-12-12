@@ -214,8 +214,9 @@
 //! (S7 note, 2(c)): `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`
 //! (stated in `BEGIN`: PostgreSQL refuses a `SET TRANSACTION` after the
 //! first query), then the same timeouts' statement with the same bounds,
-//! before the caller's binding is read; the operation reads run in that
-//! transaction too. A read takes no row lock, so only a table lock that
+//! then the anchored check (see "401 versus 403"), before the caller's
+//! binding is read; the operation reads run in that transaction too, the
+//! anchored check before the library's authorization. A read takes no row lock, so only a table lock that
 //! conflicts with it (an `ACCESS EXCLUSIVE` one, a migration's or a `LOCK
 //! TABLE`) holds it, and then no longer than the bound: the same 503
 //! `auth_unavailable` with `Retry-After: 1` (a read writes nothing, so a
@@ -228,9 +229,10 @@
 //! wait past a bound there is the same 503 with `Retry-After: 1`, before
 //! anything is written. Then, in the write's transaction (after those
 //! bounded pre-reads have ended, and after its own timeouts' statement),
+//! the anchored check (D5; see "401 versus 403") and
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
-//! again, a credential that is not usable being 401, the
-//! bytes of no peer; then the write's new IDs from [`AdminState`]'s
+//! again, a credential outside the peer's trust anchor references or not
+//! usable being 401, the bytes of no peer; then the write's new IDs from [`AdminState`]'s
 //! generator ([`RandomIds`] in production; a failure is 500, D1); then the
 //! one library call, with the state's allowed algorithm set (interim:
 //! [`DEFAULT_ALLOWED_ALGORITHMS`], OQ-TP-3). `COMMIT` on `Ok`, `ROLLBACK` on
@@ -273,16 +275,17 @@
 //! "expected_revision":<integer>}`, both required and nothing else: the
 //! digest and the revision the operation reads return, echoed (a digest
 //! that is not canonical unpadded base64url of exactly 32 bytes is 400). It
-//! authenticates the peer's credential (401) in a bounded read transaction
-//! of its own, runs the reads of
-//! [`prepare_approval`](crate::operation::prepare_approval) in another,
+//! authenticates the peer's credential (401; the anchored check first, see
+//! "401 versus 403") in a bounded read transaction of its own, runs the
+//! reads of [`prepare_approval`](crate::operation::prepare_approval) in
+//! another (the anchored check again at their entry),
 //! ended before the plan is parsed (a keyset create's projection is parsed
 //! in full, on the Stage A pool, with no transaction open and no lock
 //! held; see "The transaction"),
 //! and then runs the write: `BEGIN ISOLATION LEVEL READ COMMITTED`, the
 //! transaction's `lock_timeout` and `statement_timeout` (see "The
-//! transaction"), the credential again, four IDs (the approve's operation,
-//! its event, the applied write's event and the signature algorithm
+//! transaction"), the anchor and the credential again, four IDs (the
+//! approve's operation, its event, the applied write's event and the signature algorithm
 //! policy's flagged-use event, written only when the approved write uses a
 //! flagged key), `approve_operation_with_flagged_event` with the state's
 //! clock, and `COMMIT`. Nothing prepared is kept between requests. The answer is 200,
@@ -752,12 +755,21 @@
 //!
 //! **401 versus 403** (ERR-001, ERR-010, ERR-011). 401 `unauthenticated` is
 //! a request without a verified peer identity ([`AdminPeer`] absent: no
-//! client certificate the acceptor verified), and a verified identity that
-//! names no usable credential: none that is enabled and unrevoked, of an
-//! enabled operator
+//! client certificate the acceptor verified), a verified identity whose
+//! credential's `trust_anchor_ref` is not one of the trust anchor
+//! references the client chain verified under (the anchored check, D5: the
+//! stored reference compared byte for byte with the names the acceptor
+//! passes, before the credential's state or any binding is read, at every
+//! entry of a request: `run_write`'s transaction, `read_as` and the
+//! operation reads' transaction, the approve's and a keyset version
+//! create's credential check, and the approve's approval reads), and a
+//! verified identity that names no usable credential: none that is enabled
+//! and unrevoked, of an enabled operator
 //! ([`authenticate_operator`](crate::persistence::registry::authenticate_operator)).
+//! An identity with no credential row passes the anchored check and gets
+//! the last of these, the same bytes.
 //! A usable credential without a binding of the needed role and scope is
-//! 403 `forbidden`, one value for every cause. The two 401s are the same
+//! 403 `forbidden`, one value for every cause. The 401s are the same
 //! bytes. Telling a 401 from a 403 is no oracle: the peer proved possession
 //! of the key in the TLS handshake, so it learns the state of its own
 //! credential only. The operation reads split the two
@@ -779,6 +791,7 @@
 //! | Family | Variant | Status | Code |
 //! | ------ | ------- | ------ | ---- |
 //! | (request) | no [`AdminPeer`] | 401 | `unauthenticated` |
+//! | (request) | a peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under (the anchored check, in the request's first transaction, before the credential and the binding are read: a binding that would answer 200 or 403 is never reached) | 401 | `unauthenticated` |
 //! | (request) | malformed path, query or cursor; a path segment with a NUL on a write, a keyset version read, a trust sources read or an operator read (an operation read answers it after authorization as an ID no row holds) | 400 | `invalid_request` |
 //! | (request) | a write with a query, or whose `Content-Type` is not exactly `application/json` | 400 | `invalid_request` |
 //! | (request) | a write body over its bound, not one JSON object, with a NUL, an unknown, read-only or repeated member, a missing member (a nullable one included) or a wrong type | 400 | `invalid_request` |
@@ -1463,12 +1476,15 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         if peer {
-            let peer = AdminPeer::from_peer_spki(&[
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51, 0xf4,
-                0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb, 0x53, 0x90,
-                0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51, 0x8d, 0x91, 0x63,
-                0xf0, 0xe4,
-            ])
+            let peer = AdminPeer::from_peer_spki(
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51,
+                    0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb,
+                    0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51,
+                    0x8d, 0x91, 0x63, 0xf0, 0xe4,
+                ],
+                [],
+            )
             .unwrap();
             request.extensions_mut().insert(peer);
         }

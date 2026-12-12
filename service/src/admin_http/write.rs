@@ -464,9 +464,12 @@ pub(super) type CallFuture<'t, R> = Pin<Box<dyn Future<Output = R> + Send + 't>>
 ///    either bound fails with `55P03` or `57014`, which maps to 503
 ///    `auth_unavailable` with `Retry-After: 1`, and the transaction is
 ///    rolled back: nothing is written, whichever statement it stopped.
-/// 3. [`authenticate_operator`] in that transaction: a peer that names no
-///    usable credential is 401 `unauthenticated`, the same bytes as no
-///    peer. The library write's own `Unauthorized` is then a 403 only.
+/// 3. The anchored check ([`AdminPeer::check_anchor`]) and then
+///    [`authenticate_operator`], in that transaction: a peer whose
+///    credential's `trust_anchor_ref` is not one of the trust anchor
+///    references its chain verified under, and a peer that names no usable
+///    credential, are 401 `unauthenticated`, the same bytes as no peer. The
+///    library write's own `Unauthorized` is then a 403 only.
 /// 4. One new ID of each of `kinds` from the state's generator: a failure is
 ///    500 `server_error` (D1: nothing written).
 /// 5. `call`, with the transaction and a [`WriteCall`].
@@ -518,6 +521,11 @@ where
         Ok(transaction) => transaction,
         Err(err) => return Err(failed::<RegistryError>(&err)),
     };
+    // Step 3: the anchor first, then the credential.
+    if let Err(err) = peer.check_anchor(&mut transaction).await {
+        rollback(transaction).await;
+        return Err(err);
+    }
     match authenticate_operator(&mut *transaction, peer.public_identity()).await {
         Ok(true) => {}
         Ok(false) => {
@@ -561,8 +569,11 @@ where
 /// transaction, in a read transaction of its own
 /// ([`bounded_read`](super::operations::bounded_read): `REPEATABLE READ`,
 /// `READ ONLY`, the state's timeouts set first, as every `GET`'s), ended
-/// before this returns: 401 `unauthenticated` for a peer that names no
-/// usable credential, the bytes of no peer; a store failure maps as
+/// before this returns: the anchored check ([`AdminPeer::check_anchor`])
+/// first, then the credential, 401 `unauthenticated` for a peer whose
+/// credential's `trust_anchor_ref` is not one of its references and for a
+/// peer that names no usable credential, the bytes of no peer; a store
+/// failure maps as
 /// [`RegistryError`], a wait past either bound (`55P03`, `57014`, behind a
 /// table lock: the check takes no row lock) being 503 `auth_unavailable`
 /// with `Retry-After: 1`, as nothing was written (the S7 note, 2(c)). For a
@@ -577,6 +588,10 @@ pub(super) async fn authenticate(
     peer: &AdminPeer,
 ) -> Result<(), AdminHttpError> {
     let mut transaction = bounded_read(state).await?;
+    if let Err(err) = peer.check_anchor(&mut transaction).await {
+        rollback(transaction).await;
+        return Err(err);
+    }
     match authenticate_operator(&mut *transaction, peer.public_identity()).await {
         Ok(usable) => {
             end_read(transaction).await?;
@@ -720,7 +735,7 @@ mod tests {
     ];
 
     fn peer() -> AdminPeer {
-        AdminPeer::from_peer_spki(&ED25519_SPKI).unwrap()
+        AdminPeer::from_peer_spki(&ED25519_SPKI, []).unwrap()
     }
 
     /// The test write routes: a create, an update and a delete on one path
@@ -1934,7 +1949,7 @@ mod tests {
 
         use super::*;
         use crate::admin_http::operations::{bounded_read, end_read};
-        use crate::admin_http::test_support::with_admin_peer;
+        use crate::admin_http::test_support::{with_admin_peer, with_admin_peer_anchored};
         use crate::ids::test_support::SequentialIds;
         use crate::persistence::{self, DatabaseConfig};
 
@@ -2099,7 +2114,8 @@ mod tests {
             .unwrap();
         }
 
-        /// The response of `body` sent by `identity` to `method path`.
+        /// The response of `body` sent by `identity` to `method path`, from
+        /// the fake acceptor's unchecked peer (`with_admin_peer`).
         async fn send(
             state: &AdminState,
             identity: &str,
@@ -2107,16 +2123,31 @@ mod tests {
             path: &str,
             body: &str,
         ) -> (StatusCode, Option<String>, serde_json::Value) {
-            let request = with_admin_peer(
-                request(
-                    &method,
-                    path,
-                    Some("application/json"),
-                    body.to_owned(),
-                    None,
-                ),
-                identity,
+            send_as(state, identity, None, method, path, body).await
+        }
+
+        /// [`send`] from a peer whose chain verified under the trust anchor
+        /// references `refs` (`with_admin_peer_anchored`), or, for `None`,
+        /// from the unchecked peer.
+        async fn send_as(
+            state: &AdminState,
+            identity: &str,
+            refs: Option<&[&str]>,
+            method: Method,
+            path: &str,
+            body: &str,
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
+            let request = request(
+                &method,
+                path,
+                Some("application/json"),
+                body.to_owned(),
+                None,
             );
+            let request = match refs {
+                None => with_admin_peer(request, identity),
+                Some(refs) => with_admin_peer_anchored(request, identity, refs),
+            };
             let response = test_router(state.clone()).oneshot(request).await.unwrap();
             let status = response.status();
             let retry_after = response
@@ -3165,6 +3196,334 @@ mod tests {
             assert_eq!(answer["result"], "applied");
             assert_eq!(session_timeouts(&pool).await, "0 0");
             pool.close().await;
+            db.drop().await;
+        }
+
+        /// The `trust_anchor_ref` of every credential [`seed`] and
+        /// [`seed_approval`] enroll.
+        const ANCHOR: &str = "deployment/operator-ca";
+
+        /// Reference sets that do not hold [`ANCHOR`]: none at all; the
+        /// reference with one byte changed (a letter's case, the last
+        /// letter, a trailing or leading space, a NUL); a prefix of it and a
+        /// reference it prefixes; several, none of them it.
+        const MISMATCHED: [&[&str]; 10] = [
+            &[],
+            &["deployment/operator-CA"],
+            &["Deployment/operator-ca"],
+            &["deployment/operator-cb"],
+            &["deployment/operator-ca "],
+            &[" deployment/operator-ca"],
+            &["deployment/operator-c\0"],
+            &["deployment/operator-c"],
+            &["deployment/operator-ca/next"],
+            &["deployment/other-ca", "deployment/operator-c", "deployment"],
+        ];
+
+        /// Reference sets that hold [`ANCHOR`], alone or among others.
+        const MATCHING: [&[&str]; 3] = [
+            &[ANCHOR],
+            &["deployment/other-ca", ANCHOR],
+            &[ANCHOR, "deployment/operator-CA", "deployment/operator-c"],
+        ];
+
+        /// The peer `identity` whose chain verified under `refs`, or, for
+        /// `None`, the fake acceptor's unchecked peer.
+        fn peer_of(identity: &str, refs: Option<&[&str]>) -> AdminPeer {
+            let request = Request::new(Body::empty());
+            let request = match refs {
+                None => with_admin_peer(request, identity),
+                Some(refs) => with_admin_peer_anchored(request, identity, refs),
+            };
+            request
+                .extensions()
+                .get::<AdminPeer>()
+                .cloned()
+                .expect("the fake acceptor sets the peer")
+        }
+
+        /// The anchored check of a write ([`run_write`], in the write's
+        /// transaction, before its credential check; the S7 note, item 7):
+        /// a peer whose credential's `trust_anchor_ref` is not byte for
+        /// byte one of the references its chain verified under
+        /// ([`MISMATCHED`]) is 401 `unauthenticated`, the bytes of no peer,
+        /// before any ID is generated or the call runs, and nothing is
+        /// written; a set that holds it ([`MATCHING`]) writes, as the
+        /// unchecked peer does. The reference compared is the credential's
+        /// own: a credential under another reference passes with that one
+        /// only. A peer with no credential row answers the 401 of an
+        /// unknown credential whatever its references, the same bytes.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_the_write() {
+            let db = Db::create().await;
+            sqlx::raw_sql(
+                "INSERT INTO admin_identity (id, status, created_at) \
+                   VALUES ('adm_other', 'enabled', timestamptz 'epoch' + interval '1790000000 seconds'); \
+                 INSERT INTO admin_credential \
+                   (id, admin_id, public_identity, key_algorithm, trust_anchor_ref, status) \
+                   VALUES ('crd_adm_other', 'adm_other', 'key_adm_other', 'ed25519', \
+                   'deployment/other-ca', 'enabled');",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let state = state_of(&db);
+            // The check comes before any ID: a generator that fails at once
+            // changes nothing.
+            let failing = state_of(&db).with_ids(Arc::new(Failing::after(0)));
+            let body = r#"{"name":"anchored","expected_revision":0}"#;
+            let refused = |identity: &'static str, refs: &'static [&'static str]| {
+                let (state, failing) = (state.clone(), failing.clone());
+                async move {
+                    for state in [&state, &failing] {
+                        let (status, retry, answer) =
+                            send_as(state, identity, Some(refs), Method::POST, PROBES, body).await;
+                        assert_eq!(
+                            (status, retry),
+                            (StatusCode::UNAUTHORIZED, None),
+                            "{identity} {refs:?}"
+                        );
+                        assert_eq!(answer, error("unauthenticated"), "{identity} {refs:?}");
+                    }
+                }
+            };
+            for refs in MISMATCHED {
+                refused(KEY, refs).await;
+            }
+            refused("key_adm_other", &[ANCHOR]).await;
+            refused("key_unknown", &[ANCHOR]).await;
+            refused("key_unknown", &[]).await;
+            assert_eq!(rows(db.pool(), "anchored").await, 0);
+
+            let written = |identity: &'static str, refs: Option<&'static [&'static str]>| {
+                let state = state.clone();
+                async move {
+                    let (status, retry, answer) =
+                        send_as(&state, identity, refs, Method::POST, PROBES, body).await;
+                    assert_eq!(
+                        (status, retry),
+                        (StatusCode::CREATED, None),
+                        "{identity} {refs:?} {answer}"
+                    );
+                    assert_eq!(answer["object"]["by"], identity);
+                }
+            };
+            for refs in MATCHING {
+                written(KEY, Some(refs)).await;
+            }
+            written(KEY, None).await;
+            written("key_adm_other", Some(&["deployment/other-ca"])).await;
+            assert_eq!(
+                rows(db.pool(), "anchored").await,
+                i64::try_from(MATCHING.len()).unwrap() + 2
+            );
+            db.drop().await;
+        }
+
+        /// The anchored check of every read (in its bounded read
+        /// transaction, before the binding: [`read_as`] for the operator,
+        /// keyset version, trust source and policy reads, and the operation
+        /// reads before the library's authorization): on every path of the
+        /// five read tables (`crate::admin_http::tests::read_paths`), a
+        /// [`MISMATCHED`] peer is 401 `unauthenticated` where the probe
+        /// operator's missing binding answers 403 to a [`MATCHING`] or an
+        /// unchecked one; and where a binding answers 200 (or the target
+        /// 404), a mismatched peer is that 401 all the same, the anchor
+        /// first.
+        ///
+        /// [`read_as`]: crate::admin_http::operations::read_as
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_every_read() {
+            // The pending create validates its upload on Stage A.
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let state = state_of(&db);
+            let (approve, _) = pending_create(&state).await;
+            let operation = approve.trim_end_matches("/approve").to_owned();
+            let paths = crate::admin_http::tests::read_paths();
+            assert_eq!(paths.len(), 15, "a read route added: {paths:?}");
+            let checked = |key: &'static str, path: String, expected: StatusCode| {
+                let state = state.clone();
+                async move {
+                    for refs in MISMATCHED {
+                        let (status, retry, answer) =
+                            send_as(&state, key, Some(refs), Method::GET, &path, "").await;
+                        assert_eq!(
+                            (status, retry),
+                            (StatusCode::UNAUTHORIZED, None),
+                            "{key} {path} {refs:?}"
+                        );
+                        assert_eq!(answer, error("unauthenticated"), "{key} {path} {refs:?}");
+                    }
+                    for refs in MATCHING.map(Some).into_iter().chain([None]) {
+                        let (status, _, answer) =
+                            send_as(&state, key, refs, Method::GET, &path, "").await;
+                        assert_eq!(status, expected, "{key} {path} {refs:?} {answer}");
+                    }
+                }
+            };
+            for path in paths {
+                checked(KEY, path, StatusCode::FORBIDDEN).await;
+            }
+            for (key, path, expected) in [
+                (
+                    KEY_SEC,
+                    "/admin/v1/instance-security-policy".to_owned(),
+                    StatusCode::OK,
+                ),
+                (KEY_SEC, "/admin/v1/operators".to_owned(), StatusCode::OK),
+                (KEY_SEC, "/admin/v1/operations".to_owned(), StatusCode::OK),
+                (
+                    KEY_SEC,
+                    "/admin/v1/operations/op_1".to_owned(),
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    KEY_SEC,
+                    "/admin/v1/tenants/ten_a/operations".to_owned(),
+                    StatusCode::OK,
+                ),
+                (KEY_SEC, operation.clone(), StatusCode::OK),
+                (KEY_TRUST, operation.clone(), StatusCode::OK),
+                (KEY_TRUST, VERSIONS.to_owned(), StatusCode::OK),
+                (
+                    KEY_TRUST,
+                    "/admin/v1/tenants/ten_a/trust-sources".to_owned(),
+                    StatusCode::OK,
+                ),
+            ] {
+                checked(key, path, expected).await;
+            }
+            db.drop().await;
+        }
+
+        /// The rows a refused request must not write: keyset versions,
+        /// operations and audit events.
+        async fn written(pool: &PgPool) -> (i64, i64, i64) {
+            sqlx::query_as(
+                "SELECT (SELECT count(*) FROM trust_keyset_version), \
+                   (SELECT count(*) FROM administrative_operation), \
+                   (SELECT count(*) FROM audit_event)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        /// The anchored check before a write's own transaction (the S7
+        /// note, item 7): [`authenticate`], the credential check of the
+        /// approve and of a keyset version create, and the approve's
+        /// approval reads (`approvals::read_approval`, at
+        /// `prepare_approval`'s entry), each called on its own, since the
+        /// approve runs both and either would refuse alone; and through the
+        /// router, the keyset version create (401 before its upload is
+        /// validated: a refused upload is 401 too, and the upload's 400 only
+        /// once the check passes), the approve, a reject and a cancel
+        /// (through [`run_write`]). A [`MISMATCHED`] peer is 401
+        /// `unauthenticated` everywhere, with no version, operation or audit
+        /// event written and the operation still pending; a [`MATCHING`] or
+        /// an unchecked one passes; the approve then applies, and a create
+        /// is pending again. The test holds `trust::keyset`'s lock of the
+        /// process-wide pools (its `STATICS` hazard).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_the_approval_and_the_upload() {
+            use crate::admin_http::approvals::read_approval;
+            use crate::operation::ApprovalScope;
+
+            let (_statics, _) = crate::trust::keyset::stage_a_pool().await;
+            let db = Db::create().await;
+            seed_approval(db.pool()).await;
+            let state = state_of(&db);
+            let (approve, echo) = pending_create(&state).await;
+            let operation_id = approve
+                .trim_start_matches("/admin/v1/tenants/ten_a/operations/")
+                .trim_end_matches("/approve")
+                .to_owned();
+            let reject = approve.replace("/approve", "/reject");
+            let cancel = approve.replace("/approve", "/cancel");
+            let version = version_body();
+            let mut no_keys: serde_json::Value = serde_json::from_str(&version).unwrap();
+            no_keys["public_jwks"] = serde_json::json!({"keys": []});
+            let no_keys = no_keys.to_string();
+            let scope = ApprovalScope::Tenant("ten_a");
+            let before = written(db.pool()).await;
+
+            for refs in MISMATCHED {
+                let requests = [
+                    (KEY_TRUST, VERSIONS, version.as_str()),
+                    (KEY_TRUST, VERSIONS, no_keys.as_str()),
+                    (KEY_SEC, approve.as_str(), echo.as_str()),
+                    (KEY_SEC, reject.as_str(), "{}"),
+                    (KEY_TRUST, cancel.as_str(), "{}"),
+                ];
+                for (key, path, body) in requests {
+                    let (status, retry, answer) =
+                        send_as(&state, key, Some(refs), Method::POST, path, body).await;
+                    assert_eq!(
+                        (status, retry),
+                        (StatusCode::UNAUTHORIZED, None),
+                        "{path} {refs:?} {answer}"
+                    );
+                    assert_eq!(answer, error("unauthenticated"), "{path} {refs:?}");
+                }
+                for key in [KEY_SEC, KEY_TRUST] {
+                    let peer = peer_of(key, Some(refs));
+                    assert_eq!(
+                        authenticate(&state, &peer).await,
+                        Err(AdminHttpError::UNAUTHENTICATED),
+                        "{key} {refs:?}"
+                    );
+                }
+                let peer = peer_of(KEY_SEC, Some(refs));
+                let read = read_approval(&state, &peer, scope, &operation_id).await;
+                assert_eq!(
+                    read.err(),
+                    Some(AdminHttpError::UNAUTHENTICATED),
+                    "{refs:?}"
+                );
+            }
+            assert_eq!(written(db.pool()).await, before);
+
+            for refs in MATCHING.map(Some).into_iter().chain([None]) {
+                for key in [KEY_SEC, KEY_TRUST] {
+                    let peer = peer_of(key, refs);
+                    assert_eq!(authenticate(&state, &peer).await, Ok(()), "{refs:?}");
+                }
+                let peer = peer_of(KEY_SEC, refs);
+                let read = read_approval(&state, &peer, scope, &operation_id).await;
+                assert_eq!(read.err(), None, "{refs:?}");
+                let (status, _, answer) =
+                    send_as(&state, KEY_TRUST, refs, Method::POST, VERSIONS, &no_keys).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{refs:?} {answer}");
+                assert_eq!(answer, error("invalid_request"));
+            }
+            assert_eq!(written(db.pool()).await, before);
+
+            let (status, _, answer) = send_as(
+                &state,
+                KEY_SEC,
+                Some(MATCHING[1]),
+                Method::POST,
+                &approve,
+                &echo,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["result"], "applied");
+            let (status, _, answer) = send_as(
+                &state,
+                KEY_TRUST,
+                Some(MATCHING[2]),
+                Method::POST,
+                VERSIONS,
+                &version,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
             db.drop().await;
         }
     }

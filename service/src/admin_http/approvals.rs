@@ -4,16 +4,17 @@
 //!
 //! The approve is exactly: the peer and the request's bytes
 //! ([`AdminWrite`], [`parameter`]), the credential ([`authenticate`], in a
-//! bounded read transaction of its own), the approval's reads
-//! ([`read_approval`]: `prepare_approval`'s reads, in another bounded read
-//! transaction, ended before the plan is parsed), the parse
+//! bounded read transaction of its own, the anchored check first), the
+//! approval's reads ([`read_approval`]: `prepare_approval`'s reads, in
+//! another bounded read transaction, the anchored check at their entry,
+//! ended before the plan is parsed), the parse
 //! ([`ApprovalRead::prepare`], a keyset create's projection on the Stage A
 //! pool, with no transaction open), then [`run_write`]:
 //! `BEGIN ISOLATION LEVEL READ COMMITTED`, the transaction's `lock_timeout`
 //! and `statement_timeout` (the state's bounds, for that transaction
-//! only), the credential again, four IDs (the approve's operation, its
-//! event, the applied write's event and the signature algorithm policy's
-//! flagged-use event, written only for a flagged key),
+//! only), the anchor and the credential again, four IDs (the approve's
+//! operation, its event, the applied write's event and the signature
+//! algorithm policy's flagged-use event, written only for a flagged key),
 //! [`approve_operation_with_flagged_event`] and nothing else, `COMMIT`.
 //! The two read transactions before it take no row lock and run with the
 //! same bounds (the S7 note, 2(c)): a wait past either, behind a table
@@ -120,16 +121,21 @@ fn scope_of(tenant_id: Option<&str>) -> ApprovalScope<'_> {
 /// with its errors) in one bounded read transaction ([`bounded_read`]:
 /// `REPEATABLE READ`, `READ ONLY`, the state's timeouts set first), ended
 /// before this returns, so the caller parses the plan with no transaction
-/// open (the S7 note, 2(c)). A wait past either bound, behind a table lock
-/// (the reads take no row lock), is 503 `auth_unavailable` with
-/// `Retry-After: 1`: nothing was written.
-async fn read_approval(
+/// open (the S7 note, 2(c)). At their entry, the anchored check
+/// ([`AdminPeer::check_anchor`]): a peer whose credential's
+/// `trust_anchor_ref` is not one of its references is 401
+/// `unauthenticated` before the approver's lookup. A wait past either
+/// bound, behind a table lock (the reads take no row lock), is 503
+/// `auth_unavailable` with `Retry-After: 1`: nothing was written.
+pub(super) async fn read_approval(
     state: &AdminState,
     peer: &AdminPeer,
     scope: ApprovalScope<'_>,
     operation_id: &str,
 ) -> Result<ApprovalRead, AdminHttpError> {
     let mut transaction = bounded_read(state).await?;
+    // `prepare_approval`'s entry: the anchor before the approver's lookup.
+    peer.check_anchor(&mut transaction).await?;
     let read = read_approval_in(
         &mut transaction,
         peer.public_identity(),
@@ -355,12 +361,15 @@ mod tests {
             .body(Body::from(body.to_owned()))
             .unwrap();
         request.extensions_mut().insert(
-            AdminPeer::from_peer_spki(&[
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51, 0xf4,
-                0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb, 0x53, 0x90,
-                0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51, 0x8d, 0x91, 0x63,
-                0xf0, 0xe4,
-            ])
+            AdminPeer::from_peer_spki(
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51,
+                    0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb,
+                    0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51,
+                    0x8d, 0x91, 0x63, 0xf0, 0xe4,
+                ],
+                [],
+            )
             .unwrap(),
         );
         Ok(AdminWrite::<T>::from_request(request, &()).await?.body)
