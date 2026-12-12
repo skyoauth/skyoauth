@@ -51,7 +51,9 @@
 //! and the answer is the state at one instant in which the caller was
 //! authorized. The transaction takes no row lock and writes nothing; on
 //! the primary, a `READ ONLY` transaction at this level cannot fail with
-//! `40001`.
+//! `40001`. [`read_operation_in`] and [`list_operations_in`] run the same
+//! read in the caller's transaction, which the caller begins at this level
+//! and ends (the admin router's, which sets its timeouts first).
 //!
 //! # What is found
 //!
@@ -356,21 +358,36 @@ pub async fn read_operation(
     operation_id: &str,
 ) -> Result<OperationRecord, OperationReadError> {
     let mut transaction = begin_read(pool).await?;
-    let reader = authorize_reader(&mut transaction, public_identity, scope).await?;
+    let record = read_operation_in(&mut transaction, public_identity, scope, operation_id).await?;
+    transaction.commit().await.map_err(RegistryError::from)?;
+    Ok(record)
+}
+
+/// [`read_operation`] in the caller's transaction (`connection`), which it
+/// neither begins nor ends: for a caller that runs statements of its own
+/// in the read's snapshot first (the admin router's, which sets the
+/// transaction's timeouts). The caller begins it `REPEATABLE READ` and
+/// `READ ONLY` (see the module docs, "One snapshot") and ends it.
+pub async fn read_operation_in(
+    connection: &mut PgConnection,
+    public_identity: &str,
+    scope: ApprovalScope<'_>,
+    operation_id: &str,
+) -> Result<OperationRecord, OperationReadError> {
+    let reader = authorize_reader(&mut *connection, public_identity, scope).await?;
     let tenant_id = tenant_of(scope);
     if !storable(operation_id) || !tenant_id.is_none_or(storable) {
         return Err(OperationReadError::NotFound);
     }
     let kinds = kinds_of(scope);
     let row = get_administrative_operation(
-        &mut *transaction,
+        &mut *connection,
         tenant_id,
         operation_id,
         &kinds,
         reader.actor(),
     )
     .await?;
-    transaction.commit().await.map_err(RegistryError::from)?;
     record(row, scope, &reader)
 }
 
@@ -390,14 +407,28 @@ pub async fn list_operations(
     page: Page<'_>,
 ) -> Result<Vec<OperationRecord>, OperationReadError> {
     let mut transaction = begin_read(pool).await?;
-    let reader = authorize_reader(&mut transaction, public_identity, scope).await?;
+    let records = list_operations_in(&mut transaction, public_identity, scope, now, page).await?;
+    transaction.commit().await.map_err(RegistryError::from)?;
+    Ok(records)
+}
+
+/// [`list_operations`] in the caller's transaction (`connection`), which
+/// it neither begins nor ends, as [`read_operation_in`].
+pub async fn list_operations_in(
+    connection: &mut PgConnection,
+    public_identity: &str,
+    scope: ApprovalScope<'_>,
+    now: SystemTime,
+    page: Page<'_>,
+) -> Result<Vec<OperationRecord>, OperationReadError> {
+    let reader = authorize_reader(&mut *connection, public_identity, scope).await?;
     let tenant_id = tenant_of(scope);
     if !tenant_id.is_none_or(storable) {
         return Ok(Vec::new());
     }
     let kinds = kinds_of(scope);
     let rows = list_open_administrative_operations(
-        &mut *transaction,
+        &mut *connection,
         tenant_id,
         &kinds,
         reader.actor(),
@@ -406,7 +437,6 @@ pub async fn list_operations(
     )
     .await
     .map_err(OperationReadError::Registry)?;
-    transaction.commit().await.map_err(RegistryError::from)?;
     rows.into_iter()
         .map(|row| record(row, scope, &reader))
         .collect()

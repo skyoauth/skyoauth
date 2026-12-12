@@ -108,8 +108,8 @@ code: (1) `authenticate` (write.rs:472-483), autocommit on the pool, in the
 approve (`admin_http/approvals.rs`:118) and the keyset version create
 (`admin_http/keysets.rs`:299); (2) `prepare_approval(&state.pool, ...)`
 (approvals.rs:119; approval.rs:352); (3) every `GET`: `read_as`
-(`admin_http/operations.rs`:183, which today runs `pool.begin()` then `SET
-TRANSACTION`) and `begin_read` (`service/src/operation/read.rs`:337) under
+(`admin_http/operations.rs`:183, which ran `pool.begin()` then `SET
+TRANSACTION` before S7a-3) and `begin_read` (`service/src/operation/read.rs`:337) under
 `read_operation` and `list_operations`. A read opens `BEGIN ISOLATION
 LEVEL REPEATABLE READ, READ ONLY` and only then runs the minimum statement
 (never `SET TRANSACTION` after a query, which PostgreSQL refuses) (**ruled
@@ -473,6 +473,11 @@ section 2 and 4. Still open, each with a recommendation:
    READ ONLY` in `read_as`, the operation reads on the caller's
    transaction, bounded `authenticate`, the `prepare_approval` split, the
    check in `run_write`, `read_as`, the operation reads and the approve).
+   First part done: every `GET` reads in a bounded transaction (`BEGIN
+   ... READ ONLY`, then `run_write`'s minimum statement, shared as
+   `begin_bounded`), the operation reads in it through
+   `read_operation_in` and `list_operations_in`. Next part: the bounded
+   `authenticate`, the `prepare_approval` split and the anchored check.
 4. **S7a-4, the serve loop** (large: the direct `hyper` and `hyper-util`
    edges, the sealed trait, the per-connection peer service, `JoinSet`,
    caps, header timeout, lifetime, deadline and in-flight layers, drain,
@@ -491,7 +496,7 @@ section 2 and 4. Still open, each with a recommendation:
   (`hyper`'s timer rule and timer start, `graceful_shutdown`,
   `ParsedCertificate`, `TowerToHyperService`, the tokio metrics gate) was
   read in the registry cache only.
-- `pg_settings` units; `set_config` inside a `READ ONLY` transaction
-  (believed allowed); the per-test role's grants through the existing
-  harness.
+- `pg_settings` units; the per-test role's grants through the existing
+  harness. (`set_config` inside a `READ ONLY` transaction is allowed:
+  verified by S7a-3's read tests, the runtime role's included.)
 - That no S6 work is in flight elsewhere; the owners marked unverified.

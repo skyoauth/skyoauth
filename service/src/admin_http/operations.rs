@@ -17,11 +17,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
 
-use super::{AdminHttpError, AdminPeer, AdminState, error::from_operation_read};
+use super::{
+    AdminHttpError, AdminPeer, AdminState, error::from_operation_read, write::begin_bounded,
+};
 use crate::jwk::base64url;
 use crate::operation::{
     ApprovalScope, OperationReadError, OperationRecord, PendingOperation, canonical_plan,
-    list_operations, microseconds_since_epoch, read_operation,
+    list_operations_in, microseconds_since_epoch, read_operation_in,
 };
 use crate::persistence::registry::{
     AdminRole, OperatorRequest, OperatorScope, Page, RegistryError, authenticate_operator,
@@ -161,36 +163,53 @@ pub(super) fn list_query(
     Ok(query)
 }
 
-/// The one transaction of a list of registry rows (the operator lists and
-/// the keyset versions read, the trust source reads, the instance security
-/// policy's read): the caller's binding, then the page (or the one row),
-/// so both see one snapshot.
-const READ_TRANSACTION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+/// The `BEGIN` of every read's one transaction (the operation reads, the
+/// operator lists and the keyset versions read, the trust source reads,
+/// the instance security policy's read): the caller's binding, then the
+/// page (or the one row), so both see one snapshot. Stated in `BEGIN`
+/// itself: the timeouts' statement that follows is the transaction's first
+/// query, after which PostgreSQL refuses a `SET TRANSACTION`.
+const BEGIN_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+/// Begins a read's transaction ([`BEGIN_READ`]) with the state's
+/// `lock_timeout` and `statement_timeout` set as its first statement, each
+/// the minimum of the session's own setting and the state's bound, as a
+/// write's ([`begin_bounded`]; see the module docs of
+/// [`crate::admin_http`], "The transaction"): a read waits for no row lock,
+/// but it waits behind a table lock that conflicts with it (an `ACCESS
+/// EXCLUSIVE` one, a migration's or a `LOCK TABLE`), and then no longer
+/// than the bound: `55P03` or `57014`, 503 `auth_unavailable` with
+/// `Retry-After: 1` (a read writes nothing, so a retry is safe). Neither
+/// setting outlives the transaction. A failure to begin, or of the
+/// statement, maps as [`store`] maps it.
+pub(super) async fn bounded_read(
+    state: &AdminState,
+) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
+    begin_bounded(state, BEGIN_READ).await.map_err(store)
+}
 
 /// A list's store failure, mapped as [`RegistryError`]: a
 /// [`RegistryError::Retry`] the retryable 503 with `Retry-After`, any other
 /// a 404, 500 or 503 as its family says. A `Retry` is unreachable in
 /// practice here (a `READ ONLY`, `REPEATABLE READ` transaction that takes
-/// no row lock); it is mapped as on every other route all the same.
+/// no row lock); it is mapped as on every other route all the same. A
+/// wait past a read's timeouts ([`bounded_read`]: `55P03`, `57014`) is
+/// that retryable 503 too.
 pub(super) fn store(err: RegistryError) -> AdminHttpError {
     super::write::failed(&err)
 }
 
-/// The transaction of a list of registry rows, once the caller holds an
-/// enabled `role` binding on `scope` in it: 401 for a credential that
-/// authenticates no one, 403 for a usable one without that binding, both
-/// before any row is read.
+/// The transaction of a list of registry rows ([`bounded_read`]: its
+/// timeouts set first), once the caller holds an enabled `role` binding on
+/// `scope` in it: 401 for a credential that authenticates no one, 403 for a
+/// usable one without that binding, both before any row is read.
 pub(super) async fn read_as(
     state: &AdminState,
     peer: &AdminPeer,
     scope: OperatorScope<'_>,
     role: AdminRole,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    let mut transaction = state.pool.begin().await.map_err(|err| store(err.into()))?;
-    sqlx::query(READ_TRANSACTION)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|err| store(err.into()))?;
+    let mut transaction = bounded_read(state).await?;
     let request = OperatorRequest {
         public_identity: peer.public_identity(),
         scope,
@@ -244,9 +263,16 @@ async fn read(
     scope: ApprovalScope<'_>,
     operation_id: &str,
 ) -> Result<Json<OperationBody>, AdminHttpError> {
-    let record = read_operation(&state.pool, peer.public_identity(), scope, operation_id)
-        .await
-        .map_err(|err| failed(&err))?;
+    let mut transaction = bounded_read(state).await?;
+    let record = read_operation_in(
+        &mut transaction,
+        peer.public_identity(),
+        scope,
+        operation_id,
+    )
+    .await
+    .map_err(|err| failed(&err))?;
+    end_read(transaction).await?;
     Ok(Json(OperationBody::from(record)))
 }
 
@@ -258,8 +284,9 @@ async fn list(
 ) -> Result<Json<PageBody>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
-    let records = list_operations(
-        &state.pool,
+    let mut transaction = bounded_read(state).await?;
+    let records = list_operations_in(
+        &mut transaction,
         peer.public_identity(),
         scope,
         state.clock.now(),
@@ -267,6 +294,7 @@ async fn list(
     )
     .await
     .map_err(|err| failed(&err))?;
+    end_read(transaction).await?;
     let full = records.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
     let next = records.last().filter(|_| full).map(|last| last.id.clone());
     Ok(Json(PageBody {

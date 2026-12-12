@@ -344,7 +344,10 @@ pub use digest::{
     DIGEST_PREFIX, DigestEnvelope, DigestLengthError, NotCanonical, RequestDigest, canonical_plan,
 };
 pub(crate) use digest::{from_microseconds, microseconds_since_epoch};
-pub use read::{OperationReadError, OperationRecord, list_operations, read_operation};
+pub use read::{
+    OperationReadError, OperationRecord, list_operations, list_operations_in, read_operation,
+    read_operation_in,
+};
 pub use toggle::submit_widening_toggle;
 pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
 

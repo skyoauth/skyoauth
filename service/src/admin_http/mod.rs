@@ -90,9 +90,10 @@
 //!
 //! # Routes
 //!
-//! The reads are [`crate::operation::read_operation`] and
-//! [`crate::operation::list_operations`]; see their module docs for who may
-//! read what. The single read returns an operation in any state; the list
+//! The reads are [`crate::operation::read_operation_in`] and
+//! [`crate::operation::list_operations_in`], in the router's bounded read
+//! transaction (see "The transaction" under "Writes"); see their module
+//! docs for who may read what. The single read returns an operation in any state; the list
 //! returns the open ones (unconsumed, unrevoked, unexpired at the server's
 //! clock) by ID byte-wise. A response body is one operation:
 //!
@@ -210,7 +211,16 @@
 //! statement it stopped, so nothing is written. The approve's
 //! `prepare_approval` and the credential checks some handlers run before
 //! the transaction are lock-free reads outside it, not bounded by these
-//! timeouts. Then
+//! timeouts. Every `GET` reads in one transaction bounded the same way
+//! (S7 note, 2(c)): `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`
+//! (stated in `BEGIN`: PostgreSQL refuses a `SET TRANSACTION` after the
+//! first query), then the same timeouts' statement with the same bounds,
+//! before the caller's binding is read; the operation reads run in that
+//! transaction too. A read takes no row lock, so only a table lock that
+//! conflicts with it (an `ACCESS EXCLUSIVE` one, a migration's or a `LOCK
+//! TABLE`) holds it, and then no longer than the bound: the same 503
+//! `auth_unavailable` with `Retry-After: 1` (a read writes nothing, so a
+//! retry is safe). Then
 //! [`authenticate_operator`](crate::persistence::registry::authenticate_operator)
 //! in that transaction, a credential that is not usable being 401, the
 //! bytes of no peer; then the write's new IDs from [`AdminState`]'s
@@ -782,7 +792,7 @@
 //! | | `UnreadableTimestamp` | 500 | `server_error` |
 //! | | `Retry` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: `Io`, `Tls`, `PoolTimedOut`, `PoolClosed`; SQLSTATE class `08`, `53`, prefix `57P0` (`57P01` to `57P05`) | 503 | `auth_unavailable` |
-//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's `lock_timeout` or `statement_timeout`, each the effective bound of "The transaction", [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by default and smaller under a stricter session setting; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | `Other`: `55P03`, `57014` (lock or statement timeout: a write's or a read's `lock_timeout` or `statement_timeout`, each the effective bound of "The transaction", [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] by default and smaller under a stricter session setting; nothing written) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `Other`: anything else (a decode failure, an unknown SQLSTATE, a constraint not in [`KNOWN_CONSTRAINTS`](crate::persistence::registry::KNOWN_CONSTRAINTS)) | 500 | `server_error` |
 //! | | `ReservedActorId`, `RequiredPredicate` | 400 | `invalid_request` |
 //! | [`AdminWriteError`](crate::admin::AdminWriteError) | `Unauthorized`, `PrincipalKindNotAllowed` | 403 | `forbidden` |
@@ -1064,7 +1074,8 @@ pub const ADMIN_WRITE_ROUTES: [(Method, &str); 17] = [
 /// What the admin handlers share: the pool, the clock (a list's "open at
 /// now", a write's time), the ID generator of the writes, the allowed
 /// algorithm set of the keyset writes and approvals, and the
-/// `lock_timeout` and `statement_timeout` of every write's transaction.
+/// `lock_timeout` and `statement_timeout` of every write's transaction and
+/// every read's.
 #[derive(Clone)]
 pub struct AdminState {
     pool: PgPool,
@@ -1078,8 +1089,8 @@ pub struct AdminState {
 impl AdminState {
     /// The state of the production router: [`RandomIds`],
     /// [`DEFAULT_ALLOWED_ALGORITHMS`] as the allowed set (interim, until
-    /// the deployment configures it; OQ-TP-3), and the writes' timeouts
-    /// [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] (the
+    /// the deployment configures it; OQ-TP-3), and the timeouts of the
+    /// writes and the reads [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] (the
     /// parser of their variables exists, [`AdminTimeouts`], but no listener
     /// reads it until the S7 listener's configuration does).
     pub fn new(pool: PgPool, clock: Arc<dyn Clock + Send>) -> Self {
@@ -1101,8 +1112,9 @@ impl AdminState {
     }
 
     /// The same state with `lock_timeout` and `statement_timeout` as the
-    /// bounds of every write's transaction (see the module docs, "The
-    /// transaction"): a test's shorter ones. Each is taken in whole
+    /// bounds of every write's transaction and every read's (see the module
+    /// docs, "The transaction"; the name predates the reads' bounds): a
+    /// test's shorter ones. Each is taken in whole
     /// milliseconds, at least 1 (PostgreSQL reads 0 as no timeout), and is
     /// an upper bound: a stricter setting of the session wins
     /// ([`effective_bound`]).
@@ -1115,7 +1127,7 @@ impl AdminState {
         }
     }
 
-    /// The same state with the writes' bounds of a parsed configuration
+    /// The same state with the bounds of a parsed configuration
     /// ([`AdminTimeouts::from_lookup`]): [`AdminState::with_write_timeouts`]
     /// with its two bounds. `AdminTimeouts::default()` gives the state's own
     /// defaults, 5 s and 30 s.
