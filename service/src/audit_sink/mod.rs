@@ -65,7 +65,7 @@ pub use config::{
 // (`admin_http/config/listener.rs`, `docs/proposals/s7-admin-listener.md`
 // 2(b): "PEM read as `audit_sink/config.rs` reads it").
 pub(crate) use config::{
-    CERTIFICATE_LABELS, KEY_LABELS, MAX_FILE_SIZE, only_labels, read_regular_file,
+    MAX_FILE_SIZE, PemCertificatesError, pem_certificates, pem_private_key, read_regular_file,
 };
 pub use forward::{Cycle, Forwarder, ForwarderInitError, SinkStatus};
 pub use frame::FrameError;

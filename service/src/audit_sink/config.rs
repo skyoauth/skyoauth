@@ -49,10 +49,10 @@ const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
 pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// The labels a certificate file's PEM sections may carry.
-pub(crate) const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
+const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
 /// The labels the key file's one PEM section may carry: PKCS#8, SEC 1 and
 /// PKCS#1.
-pub(crate) const KEY_LABELS: &[&str] = &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"];
+const KEY_LABELS: &[&str] = &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"];
 
 /// A host or server name, in the form the digest writes it. No `Debug`:
 /// it would print the name.
@@ -538,7 +538,7 @@ pub(crate) fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
 /// a section whose label it does not know (`ENCRYPTED PRIVATE KEY`,
 /// `TRUSTED CERTIFICATE`), so this is what refuses one, and a `-----BEGIN`
 /// the parser would not see as a section start (after white space) too.
-pub(crate) fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
+fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
     const BEGIN: &[u8] = b"-----BEGIN";
     pem.split(|byte| matches!(byte, b'\n' | b'\r')).all(|line| {
         !line.windows(BEGIN.len()).any(|window| window == BEGIN)
@@ -548,44 +548,68 @@ pub(crate) fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
     })
 }
 
+/// Why [`pem_certificates`] refused a PEM file; each caller names its own
+/// variable or reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PemCertificatesError {
+    /// Not valid PEM, or a section that is not `CERTIFICATE`.
+    InvalidPem,
+    /// No section at all.
+    NoCertificate,
+}
+
 /// The certificates of a PEM file that holds only `CERTIFICATE` sections,
-/// at least one.
-fn certificates(
-    var: &'static str,
+/// at least one. Shared by the audit sink's CA and client certificate
+/// files and by the admin listener's certificate and trust anchor bundle
+/// files (`admin_http/config/listener.rs`).
+pub(crate) fn pem_certificates(
     pem: &[u8],
-) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+) -> Result<Vec<CertificateDer<'static>>, PemCertificatesError> {
     if !only_labels(pem, CERTIFICATE_LABELS) {
-        return Err(SinkConfigError::InvalidPem(var));
+        return Err(PemCertificatesError::InvalidPem);
     }
     let mut certificates = Vec::new();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
         match section {
             Ok((SectionKind::Certificate, der)) => certificates.push(CertificateDer::from(der)),
-            _ => return Err(SinkConfigError::InvalidPem(var)),
+            _ => return Err(PemCertificatesError::InvalidPem),
         }
     }
     match certificates.is_empty() {
-        true => Err(SinkConfigError::NoCertificate(var)),
+        true => Err(PemCertificatesError::NoCertificate),
         false => Ok(certificates),
     }
 }
 
 /// The private key of a PEM file that holds exactly one section, a
-/// PKCS#8, SEC 1 or PKCS#1 private key.
-fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
-    let invalid = SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR);
+/// PKCS#8, SEC 1 or PKCS#1 private key; `None` for anything else. Shared
+/// by the audit sink's client key file and the admin listener's key file.
+pub(crate) fn pem_private_key(pem: &[u8]) -> Option<PrivateKeyDer<'static>> {
     if !only_labels(pem, KEY_LABELS) {
-        return Err(invalid);
+        return None;
     }
     let mut sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(pem);
-    let (kind, der) = match sections.next() {
-        Some(Ok(section)) => section,
-        _ => return Err(invalid),
-    };
+    let (kind, der) = sections.next()?.ok()?;
     if sections.next().is_some() {
-        return Err(invalid);
+        return None;
     }
-    PrivateKeyDer::from_pem(kind, der).ok_or(invalid)
+    PrivateKeyDer::from_pem(kind, der)
+}
+
+/// [`pem_certificates`] with the errors naming `var`.
+fn certificates(
+    var: &'static str,
+    pem: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+    pem_certificates(pem).map_err(|error| match error {
+        PemCertificatesError::InvalidPem => SinkConfigError::InvalidPem(var),
+        PemCertificatesError::NoCertificate => SinkConfigError::NoCertificate(var),
+    })
+}
+
+/// [`pem_private_key`] with its refusal naming [`CLIENT_KEY_FILE_VAR`].
+fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
+    pem_private_key(pem).ok_or(SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR))
 }
 
 /// The lowercase hex SHA-256 of `der`.

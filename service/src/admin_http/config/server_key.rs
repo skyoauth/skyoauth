@@ -80,6 +80,10 @@ fn pkcs8(der: &[u8]) -> Option<ServerKeyKind> {
     }
     let (algorithm, body) = take(body, SEQUENCE)?;
     let (private_key, mut rest) = take(body, OCTET_STRING)?;
+    // RFC 5958's `[1] IMPLICIT BIT STRING` only (0x81, as `ring` writes
+    // PKCS#8 v2). The constructed `[1]` (0xa1) of older Ed25519 encoders is
+    // refused: fail-closed by design, since a key the parse cannot read
+    // whole is never taken.
     for tag in [CONTEXT_0, CONTEXT_1_PRIMITIVE] {
         if let Some((found, _, after)) = element(rest)
             && found == tag
@@ -264,6 +268,18 @@ mod tests {
     /// A PKCS#8 key: version 0, `algorithm` (an OID's contents and the
     /// parameters' DER) and `private_key` (the inner DER).
     fn pkcs8_key(oid: &[u8], parameters: &[u8], private_key: &[u8]) -> Vec<u8> {
+        pkcs8_with(&[0], oid, parameters, private_key, &[])
+    }
+
+    /// A PKCS#8 key of `version` (an `INTEGER`'s contents) with `trailing`
+    /// (DER) after the private key.
+    fn pkcs8_with(
+        version: &[u8],
+        oid: &[u8],
+        parameters: &[u8],
+        private_key: &[u8],
+        trailing: &[u8],
+    ) -> Vec<u8> {
         let algorithm = tlv(
             SEQUENCE,
             &concat(&[&tlv(OBJECT_IDENTIFIER, oid), parameters]),
@@ -271,24 +287,50 @@ mod tests {
         tlv(
             SEQUENCE,
             &concat(&[
-                &tlv(INTEGER, &[0]),
+                &tlv(INTEGER, version),
                 &algorithm,
                 &tlv(OCTET_STRING, private_key),
+                trailing,
             ]),
         )
     }
 
+    /// The SEC 1 `[1]` public key element (a stand-in point).
+    fn sec1_public_key() -> Vec<u8> {
+        tlv(CONTEXT_1, &tlv(0x03, &[0, 4, 1, 2]))
+    }
+
     /// A SEC 1 key of `scalar_octets`, with the curve `curve` when given.
     fn sec1_key(scalar_octets: usize, curve: Option<&[u8]>) -> Vec<u8> {
+        let curve = curve.map(|curve| tlv(CONTEXT_0, &tlv(OBJECT_IDENTIFIER, curve)));
+        sec1_with(&[1], scalar_octets, curve.as_deref(), &sec1_public_key())
+    }
+
+    /// A SEC 1 key of `version` with the `[0]` element `curve` (DER) when
+    /// given, then `trailing` (DER).
+    fn sec1_with(
+        version: &[u8],
+        scalar_octets: usize,
+        curve: Option<&[u8]>,
+        trailing: &[u8],
+    ) -> Vec<u8> {
         let mut body = concat(&[
-            &tlv(INTEGER, &[1]),
+            &tlv(INTEGER, version),
             &tlv(OCTET_STRING, &vec![0x11; scalar_octets]),
         ]);
         if let Some(curve) = curve {
-            body.extend(tlv(CONTEXT_0, &tlv(OBJECT_IDENTIFIER, curve)));
+            body.extend(curve);
         }
-        body.extend(tlv(CONTEXT_1, &tlv(0x03, &[0, 4, 1, 2])));
+        body.extend(trailing);
         tlv(SEQUENCE, &body)
+    }
+
+    fn kind_of_sec1(der: Vec<u8>) -> Option<ServerKeyKind> {
+        server_key_kind(&PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)))
+    }
+
+    fn kind_of_pkcs1(der: Vec<u8>) -> Option<ServerKeyKind> {
+        server_key_kind(&PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)))
     }
 
     /// A PKCS#1 key whose modulus has `bits` bits (a positive `INTEGER`,
@@ -414,8 +456,6 @@ mod tests {
             ("RSA 2047", rsa_pkcs8(2047)),
             ("RSA 8193", rsa_pkcs8(8193)),
             ("RSA 1024", rsa_pkcs8(1024)),
-            ("PKCS#1 RSA 2047", pkcs1_key(2047)),
-            ("PKCS#1 RSA 8193", pkcs1_key(8193)),
             // Ed448 and X25519, RFC 8410.
             (
                 "Ed448",
@@ -470,15 +510,173 @@ mod tests {
                 "RSA without NULL",
                 pkcs8_key(RSA_ENCRYPTION, &[], &pkcs1_key(2048)),
             ),
+            (
+                "RSA with a NULL that has contents",
+                pkcs8_key(RSA_ENCRYPTION, &tlv(NULL, &[0]), &pkcs1_key(2048)),
+            ),
+            (
+                "RSA with NULL and more",
+                pkcs8_key(RSA_ENCRYPTION, &concat(&[&null, &null]), &pkcs1_key(2048)),
+            ),
             ("empty", Vec::new()),
             ("trailing byte", [rsa_pkcs8(2048), vec![0]].concat()),
         ];
         for (name, der) in cases {
             assert_eq!(kind_of_pkcs8(der), None, "{name}");
         }
+        // PKCS#1 outside the bounds, read as PKCS#1.
+        for bits in [1024, 2047, 8193] {
+            assert_eq!(kind_of_pkcs1(pkcs1_key(bits)), None, "{bits}");
+        }
         // Bare SEC 1 without its curve cannot be read.
-        let key = PrivateSec1KeyDer::from(sec1_key(32, None));
-        assert_eq!(server_key_kind(&PrivateKeyDer::Sec1(key)), None);
+        assert_eq!(kind_of_sec1(sec1_key(32, None)), None);
+    }
+
+    /// Each form is read whole: the versions, the optional fields in their
+    /// order, nothing after them, the RSA exponent, the curve parameters
+    /// alone and the Ed25519 key's exact length.
+    #[test]
+    fn each_form_is_read_whole() {
+        let ed25519 = tlv(OCTET_STRING, &[7; 32]);
+        let public_key = tlv(CONTEXT_1_PRIMITIVE, &[0, 9, 9]);
+        let attributes = tlv(CONTEXT_0, &tlv(SEQUENCE, &[]));
+        let p256 = tlv(OBJECT_IDENTIFIER, SECP256R1);
+        let ec = sec1_key(32, None);
+        // PKCS#8 v2 (`ring` writes it): version 1 and `[1] publicKey`,
+        // after `[0] attributes` or alone; v1 with attributes.
+        for (version, trailing) in [
+            (&[1][..], public_key.clone()),
+            (&[1], concat(&[&attributes, &public_key])),
+            (&[0], attributes.clone()),
+            (&[1], Vec::new()),
+        ] {
+            assert_eq!(
+                kind_of_pkcs8(pkcs8_with(version, ID_ED25519, &[], &ed25519, &trailing)),
+                Some(ServerKeyKind::Ed25519),
+                "{version:?} {trailing:02x?}"
+            );
+            assert_eq!(
+                kind_of_pkcs8(pkcs8_with(version, ID_EC_PUBLIC_KEY, &p256, &ec, &trailing)),
+                Some(ServerKeyKind::EcdsaP256),
+                "{version:?} {trailing:02x?}"
+            );
+        }
+        for (name, version, trailing) in [
+            ("version 2", &[2][..], Vec::new()),
+            ("version 0, non-minimal", &[0, 0], Vec::new()),
+            ("an empty version", &[], Vec::new()),
+            ("[1] before [0]", &[1], concat(&[&public_key, &attributes])),
+            ("[1] twice", &[1], concat(&[&public_key, &public_key])),
+            // The constructed [1] of older Ed25519 encoders (fail-closed).
+            ("constructed [1]", &[1], tlv(CONTEXT_1, &[0x03, 0x01, 0x00])),
+            ("another element", &[0], tlv(OCTET_STRING, &[1])),
+            ("a NULL", &[0], tlv(NULL, &[])),
+        ] {
+            assert_eq!(
+                kind_of_pkcs8(pkcs8_with(version, ID_ED25519, &[], &ed25519, &trailing)),
+                None,
+                "{name}"
+            );
+        }
+        // Ed25519's inner key: one OCTET STRING of exactly 32 octets.
+        for (name, inner) in [
+            ("33 octets", tlv(OCTET_STRING, &[7; 33])),
+            ("no OCTET STRING", tlv(INTEGER, &[7; 32])),
+            ("trailing", concat(&[&ed25519, &tlv(NULL, &[])])),
+        ] {
+            assert_eq!(
+                kind_of_pkcs8(pkcs8_key(ID_ED25519, &[], &inner)),
+                None,
+                "{name}"
+            );
+        }
+        // The EC algorithm's parameters: one named curve OID, nothing else.
+        for (name, parameters) in [
+            ("a NULL after the curve", concat(&[&p256, &tlv(NULL, &[])])),
+            ("no parameters", Vec::new()),
+            ("explicit parameters", tlv(SEQUENCE, &[])),
+        ] {
+            assert_eq!(
+                kind_of_pkcs8(pkcs8_key(ID_EC_PUBLIC_KEY, &parameters, &ec)),
+                None,
+                "{name}"
+            );
+        }
+        // SEC 1: version 1, the curve `[0]` holding one OID, then at most
+        // the constructed `[1]` public key.
+        let curve = tlv(CONTEXT_0, &p256);
+        assert_eq!(
+            kind_of_sec1(sec1_with(&[1], 32, Some(&curve), &[])),
+            Some(ServerKeyKind::EcdsaP256)
+        );
+        assert_eq!(
+            kind_of_sec1(sec1_with(&[1], 32, Some(&curve), &sec1_public_key())),
+            Some(ServerKeyKind::EcdsaP256)
+        );
+        for (name, version, curve, trailing) in [
+            ("version 0", &[0][..], curve.clone(), sec1_public_key()),
+            ("version 2", &[2], curve.clone(), sec1_public_key()),
+            (
+                "trailing after [1]",
+                &[1],
+                curve.clone(),
+                concat(&[&sec1_public_key(), &tlv(NULL, &[])]),
+            ),
+            (
+                "primitive [1]",
+                &[1],
+                curve.clone(),
+                tlv(CONTEXT_1_PRIMITIVE, &[0, 4]),
+            ),
+            (
+                "two OIDs in [0]",
+                &[1],
+                tlv(CONTEXT_0, &concat(&[&p256, &p256])),
+                sec1_public_key(),
+            ),
+            (
+                "an unlisted curve in [0]",
+                &[1],
+                tlv(
+                    CONTEXT_0,
+                    &tlv(OBJECT_IDENTIFIER, &[0x2b, 0x81, 0x04, 0x00, 0x0a]),
+                ),
+                sec1_public_key(),
+            ),
+        ] {
+            assert_eq!(
+                kind_of_sec1(sec1_with(version, 32, Some(&curve), &trailing)),
+                None,
+                "{name}"
+            );
+        }
+        // PKCS#1: version 0, the modulus, then the public exponent.
+        let modulus = {
+            let mut magnitude = vec![0x00, 0x80];
+            magnitude.extend([0xa5; 255]);
+            tlv(INTEGER, &magnitude)
+        };
+        let exponent = tlv(INTEGER, &[1, 0, 1]);
+        assert_eq!(
+            kind_of_pkcs1(tlv(
+                SEQUENCE,
+                &concat(&[&tlv(INTEGER, &[0]), &modulus, &exponent])
+            )),
+            Some(ServerKeyKind::Rsa(2048))
+        );
+        for (name, body) in [
+            (
+                "version 1",
+                concat(&[&tlv(INTEGER, &[1]), &modulus, &exponent]),
+            ),
+            ("no exponent", concat(&[&tlv(INTEGER, &[0]), &modulus])),
+            (
+                "an exponent that is no INTEGER",
+                concat(&[&tlv(INTEGER, &[0]), &modulus, &tlv(OCTET_STRING, &[3])]),
+            ),
+        ] {
+            assert_eq!(kind_of_pkcs1(tlv(SEQUENCE, &body)), None, "{name}");
+        }
     }
 
     /// The DER reader takes only definite, minimal lengths, and a
@@ -492,10 +690,19 @@ mod tests {
         let long = tlv(OCTET_STRING, &[0; 200]);
         assert_eq!(&long[..3], &[0x04, 0x81, 200]);
         assert!(element(&long).is_some());
+        let longer = tlv(OCTET_STRING, &[0; 256]);
+        assert_eq!(&longer[..4], &[0x04, 0x82, 0x01, 0x00]);
+        assert_eq!(
+            element(&longer).map(|(_, contents, _)| contents.len()),
+            Some(256)
+        );
+        // Two length octets for 128 contents octets: whole, but not
+        // minimal (a leading zero).
+        let padded = concat(&[&[0x04, 0x82, 0x00, 0x80], &[0; 128]]);
         for bad in [
             &[0x04, 0x80][..],
             &[0x04, 0x81, 0x05, 1, 2, 3, 4, 5],
-            &[0x04, 0x82, 0x00, 0x80],
+            &padded,
             &[0x04, 0x85, 1, 0, 0, 0, 0],
             &[0x04, 0x02, 0xff],
             &[0x1f, 0x01, 0x00],

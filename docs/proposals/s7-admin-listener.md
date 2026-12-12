@@ -92,12 +92,20 @@ table is silent (the safest, to confirm): with `SKYOAUTH_ADMIN_ADDR`
 unset, any other variable of this table but the two timeouts refuses the
 start naming `SKYOAUTH_ADMIN_ADDR` (as the audit sink refuses a partial
 configuration), so a connection limit or a file set alone is never
-ignored silently; "not `SKYOAUTH_ADDR`'s address" is any resolved admin
+ignored silently, while the two timeouts set alone stay silently ignored
+(**ruled (lead, 2026-12-12, review of PR 365)**: they bound the admin router's
+transactions, not the listener, and `AdminTimeouts` reads them on its
+own); "not `SKYOAUTH_ADDR`'s address" is any resolved admin
 address on the same port (not 0) as one of the HTTP listener's resolved
 addresses (the caller passes them) whose address is the same (an
 IPv4-mapped IPv6 address read as IPv4) or either a wildcard of any
-family; the wildcard is a notice (`ListenerNotice`) the caller logs as
-the WARN; the address is resolved with the system resolver, which
+family (**ruled (lead, 2026-12-12)**: this strict reading stays; it
+refuses some setups Linux would bind, such as HTTP on `0.0.0.0:8080` and
+admin on `[::1]:8080`, because whether a wildcard of one family also takes
+the other depends on `IPV6_V6ONLY` and the `bindv6only` sysctl, so a
+conservative refusal is right for a security listener; an operator picks
+distinct ports); the wildcard is a notice (`ListenerNotice`) the caller
+logs as the WARN; the address is resolved with the system resolver, which
 blocks. The trust anchors file's values are bundle file paths, taken as
 given as the variables' paths are; a reference given twice in the JSON
 object (even escaped differently) is refused, since a JSON map would keep
@@ -1059,8 +1067,14 @@ it (ruled), exit 1, naming the variable and the two references (names,
 not secrets; pick). "The same CA" (**ruled (lead, 2026-12-12, Q14)**):
 the same subject and SPKI, which is what a `webpki` trust anchor is made
 of, not the same DER, so a re-issued root with the old name and key
-counts as the same CA. A
-certificate twice in one bundle is deduplicated, not refused (pick).
+counts as the same CA. Inside one bundle the whole trust anchor counts
+(review of PR 365): the same DER twice, or the same subject, SPKI and name
+constraints twice, is deduplicated, not refused (pick); the same subject
+and SPKI with different name constraints (or with and without them)
+refuses the start naming the reference, never a certificate's content,
+whatever the PEM order, since keeping either would drop or widen a
+constraint silently. Across references the key stays subject and SPKI
+(Q14).
 Bundles are read once; a change is a restart (pick).
 
 **From a verified chain to the set of references** (pick): one inner
@@ -1354,16 +1368,19 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    served. Unit tests: each variable's table (unset, partial, bounds,
    naming the variable and never the value); a duplicate CA across two
    references refused, by subject and SPKI as well as by DER; a
-   duplicate inside one bundle accepted; an invalid reference; an empty
+   duplicate inside one bundle accepted (the same name constraints; with
+   others refused, 7.3); an invalid reference; an empty
    bundle; a non-certificate PEM section; more than 16 references; the
    server key kinds of 7.2 (each listed kind loads; ML-DSA and any other
    kind refuse the start, naming the variable).
    Done in S7b-2 (2(b) records the readings taken), still called by
    nothing (`expect(dead_code)` on the two modules outside tests): the
    bundles are sorted by reference, each a `RootCertStore` of its CAs,
-   each CA once; "the same CA" is the same `webpki` trust anchor subject
-   and SPKI (Q14), so the same DER and a re-issued root are both refused
-   across two references, naming both. The server key's kind is read from
+   each trust anchor once; "the same CA" is the same `webpki` trust anchor
+   subject and SPKI (Q14), so the same DER and a re-issued root are both
+   refused across two references, naming both; inside one bundle the same
+   CA with other name constraints is refused naming the reference (7.3,
+   review of PR 365). The server key's kind is read from
    its own DER, an allowlist (Ed25519, ECDSA P-256, P-384 and P-521, RSA
    `rsaEncryption` of 2048 to 8192 bits, in PKCS#8, SEC 1 with its curve,
    or PKCS#1; an RSA-PSS-only key is refused), with no provider: the
@@ -1373,8 +1390,19 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    (`with_single_cert`), and the tests of a real P-521 and a real ML-DSA
    key, which need the fixtures of item 2 (today the P-521 and ML-DSA keys
    of the unit tests are DER built in the test, read by the kind check
-   only). The PEM reading is the audit sink's (`read_regular_file`,
-   `only_labels` and its labels, now shared crate-wide). Unit tests:
+   only). `ring` 0.17 refuses more of the list than P-521 (read in its
+   0.17.14 source): an RSA signing key of more than 4096 bits (its
+   `PRIVATE_KEY_PUBLIC_MODULUS_MAX_BITS`; the list goes to 8192), an RSA
+   key whose public exponent is below 65537 (e = 3 among them), and an EC
+   key without its public key (`ring` requires the `[1] publicKey` the RFC
+   makes optional, and `rustls` turns SEC 1 into PKCS#8 for it). So the
+   S7b-3 test that each listed kind loads needs a real RSA key above 4096
+   bits (8192, the bound), loaded with the listener's provider
+   (`aws-lc-rs` after #356), not `ring`'s. The PEM reading is the audit
+   sink's: `read_regular_file` and one shared decoder,
+   `audit_sink::pem_certificates` and `pem_private_key` (`only_labels`
+   with the sink's labels), each caller mapping the errors to its own
+   variables (review of PR 365). Unit tests:
    `admin_http::config::listener::tests` (`an_unset_address_is_not_served`,
    `a_full_configuration_is_read`,
    `a_partial_configuration_names_the_missing_variable`,
@@ -1384,10 +1412,12 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    `the_server_key_kinds_of_the_note`, `the_trust_anchors_file_is_checked`,
    `at_most_16_references`, `each_bundle_is_checked_naming_its_reference`,
    `a_ca_in_two_bundles_is_refused`, `a_ca_twice_in_one_bundle_counts_once`,
+   `name_constraints_are_part_of_the_trust_anchor`,
+   `the_shared_pem_rules_hold`,
    `the_files_are_read_from_the_file_system`) and
    `admin_http::config::server_key::tests`
    (`each_fixture_key_is_of_its_kind`, `each_listed_kind_is_taken`,
-   `ml_dsa_and_every_other_kind_are_refused`,
+   `ml_dsa_and_every_other_kind_are_refused`, `each_form_is_read_whole`,
    `the_der_reader_is_strict`).
 4. **S7b-3, the verifier and the acceptor** (code; after #356 and the
    fixtures). `admin_http/serve/tls.rs`: the narrowed provider, the inner
@@ -1439,7 +1469,16 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    `from_peer_spki` called only from `serve/tls.rs`.
 5. **S7b-4, wiring and the S6 fold** (code and docs). `serve()` reads the
    configuration, binds, serves; the dead-code guards go; the doc and
-   comment edits of 7.4 that are not TEST's. Binary tests (section 4(f)):
+   comment edits of 7.4 that are not TEST's. The wiring binds exactly
+   `AdminListenerConfig::addrs()` (no address resolved again) and passes
+   the HTTP listener's bound `local_addr`, not its configured address, to
+   the overlap check of 2(b), so an HTTP port 0 is checked as bound (review
+   of PR 365). Before binding all of them it checks the admin address list
+   against itself: a name that resolves to several addresses, a wildcard
+   among them (`wildcard.internal:9443` resolving to `10.0.0.5:9443` and
+   `[::]:9443` in the unit tests), would otherwise fail at the second bind
+   or overlap across families (a task row of `docs/skyoauth-tasks.md`).
+   Binary tests (section 4(f)):
    the address in use exits 1 before the mirror writes; a partial
    configuration exits 1 naming the variable; unset logs one INFO line; a
    wildcard address logs the WARN; the SIGTERM drain at the grace of 7.3

@@ -28,17 +28,14 @@ use serde::{
 };
 use tokio_rustls::rustls::{
     RootCertStore,
-    pki_types::{
-        CertificateDer, PrivateKeyDer,
-        pem::{PemObject as _, SectionKind},
-    },
+    pki_types::{CertificateDer, PrivateKeyDer},
     server::ParsedCertificate,
 };
 
 use super::super::serve::ServeLimits;
 use super::server_key::{ServerKeyKind, server_key_kind};
 use crate::audit_sink::{
-    CERTIFICATE_LABELS, KEY_LABELS, MAX_FILE_SIZE, only_labels, read_regular_file,
+    MAX_FILE_SIZE, PemCertificatesError, pem_certificates, pem_private_key, read_regular_file,
 };
 use crate::persistence::registry::is_valid_trust_anchor_ref;
 
@@ -65,7 +62,9 @@ pub(crate) const TLS_KEY_FILE_VAR: &str = "SKYOAUTH_ADMIN_TLS_KEY_FILE";
 /// `is_valid_trust_anchor_ref`) to the path of its CA bundle file, a PEM
 /// file of `CERTIFICATE` sections only, at least one. From 1 to
 /// [`MAX_TRUST_ANCHOR_REFERENCES`] references; no CA (subject and public
-/// key) in two references' bundles; a CA twice in one bundle counts once.
+/// key) in two references' bundles; the same trust anchor (name constraints
+/// included) twice in one bundle counts once, and the same CA twice in one
+/// bundle with different name constraints is refused.
 pub(crate) const TRUST_ANCHORS_FILE_VAR: &str = "SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE";
 /// Environment variable holding the admin listener's connection limit, TCP
 /// connections at once, handshakes included: 1 to 1024; unset or empty is
@@ -159,6 +158,9 @@ pub(crate) enum ListenerConfigError {
     /// The same CA (subject and public key) is in the bundles of the two
     /// named references.
     SameCa(String, String),
+    /// The bundle of the named reference holds the same CA (subject and
+    /// public key) twice with different name constraints.
+    ConflictingNameConstraints(String),
 }
 
 impl fmt::Display for ListenerConfigError {
@@ -231,6 +233,12 @@ impl fmt::Display for ListenerConfigError {
                  file named by {ANCHORS}) hold the same CA (subject and public key); a \
                  CA may be in one reference's bundle only"
             ),
+            Self::ConflictingNameConstraints(reference) => write!(
+                f,
+                "the CA bundle file of trust anchor reference {reference} (in the file \
+                 named by {ANCHORS}) holds the same CA (subject and public key) twice \
+                 with different name constraints"
+            ),
         }
     }
 }
@@ -252,7 +260,8 @@ impl ListenerConfigError {
             | Self::TooManyReferences
             | Self::InvalidReference
             | Self::Bundle(..)
-            | Self::SameCa(..) => TRUST_ANCHORS_FILE_VAR,
+            | Self::SameCa(..)
+            | Self::ConflictingNameConstraints(_) => TRUST_ANCHORS_FILE_VAR,
         }
     }
 }
@@ -428,7 +437,7 @@ impl AdminListenerConfig {
             })?;
         }
         let server_key = read_file(Path::new(&key_file))
-            .and_then(|pem| private_key(&pem).ok_or(FileProblem::InvalidPem))
+            .and_then(|pem| pem_private_key(&pem).ok_or(FileProblem::InvalidPem))
             .map_err(in_file(TLS_KEY_FILE_VAR))?;
         let server_key_kind =
             server_key_kind(&server_key).ok_or(ListenerConfigError::UnsupportedServerKey)?;
@@ -518,36 +527,12 @@ fn connection_limit(value: &OsString) -> Result<ServeLimits, ListenerConfigError
 }
 
 /// The certificates of a PEM file that holds only `CERTIFICATE` sections,
-/// at least one, as the audit sink reads its CA file.
+/// at least one, read by the audit sink's decoder.
 fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, FileProblem> {
-    if !only_labels(pem, CERTIFICATE_LABELS) {
-        return Err(FileProblem::InvalidPem);
-    }
-    let mut certificates = Vec::new();
-    for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
-        match section {
-            Ok((SectionKind::Certificate, der)) => certificates.push(CertificateDer::from(der)),
-            _ => return Err(FileProblem::InvalidPem),
-        }
-    }
-    match certificates.is_empty() {
-        true => Err(FileProblem::NoCertificate),
-        false => Ok(certificates),
-    }
-}
-
-/// The private key of a PEM file that holds exactly one section, a PKCS#8,
-/// SEC 1 or PKCS#1 private key, as the audit sink reads its client key.
-fn private_key(pem: &[u8]) -> Option<PrivateKeyDer<'static>> {
-    if !only_labels(pem, KEY_LABELS) {
-        return None;
-    }
-    let mut sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(pem);
-    let (kind, der) = sections.next()?.ok()?;
-    if sections.next().is_some() {
-        return None;
-    }
-    PrivateKeyDer::from_pem(kind, der)
+    pem_certificates(pem).map_err(|error| match error {
+        PemCertificatesError::InvalidPem => FileProblem::InvalidPem,
+        PemCertificatesError::NoCertificate => FileProblem::NoCertificate,
+    })
 }
 
 /// The entries of the trust anchors file, in file order, a reference given
@@ -606,9 +591,12 @@ fn trust_bundles(
         return Err(ListenerConfigError::DuplicateReference);
     }
 
-    // Each CA, as a trust anchor is made (subject and public key), to the
-    // index of the bundle that holds it.
-    let mut owners: HashMap<(Vec<u8>, Vec<u8>), usize> = HashMap::new();
+    // Each CA (its subject and public key: "the same CA" of Q14, across
+    // references) to the index of the bundle that holds it and the name
+    // constraints it came with there.
+    type Ca = (Vec<u8>, Vec<u8>);
+    type Owner = (usize, Option<Vec<u8>>);
+    let mut owners: HashMap<Ca, Owner> = HashMap::new();
     let mut bundles: Vec<TrustBundle> = Vec::with_capacity(entries.len());
     for (index, (reference, file)) in entries.into_iter().enumerate() {
         let in_bundle = |problem| ListenerConfigError::Bundle(reference.clone(), problem);
@@ -623,16 +611,28 @@ fn trust_bundles(
                 anchor.subject.as_ref().to_vec(),
                 anchor.subject_public_key_info.as_ref().to_vec(),
             );
+            let constraints = anchor
+                .name_constraints
+                .as_ref()
+                .map(|constraints| constraints.as_ref().to_vec());
             match owners.entry(ca) {
                 Entry::Vacant(vacant) => {
-                    vacant.insert(index);
+                    vacant.insert((index, constraints));
                     roots.roots.push(anchor);
                 }
-                // Twice in one bundle: counted once.
-                Entry::Occupied(owner) if *owner.get() == index => {}
+                // Twice in one bundle: the same whole trust anchor (subject,
+                // public key and name constraints) counts once. The same CA
+                // with other name constraints is refused: keeping either
+                // would depend on the file's order, and dropping one would
+                // drop its constraints silently.
+                Entry::Occupied(owner) if owner.get().0 == index => {
+                    if owner.get().1 != constraints {
+                        return Err(ListenerConfigError::ConflictingNameConstraints(reference));
+                    }
+                }
                 Entry::Occupied(owner) => {
                     return Err(ListenerConfigError::SameCa(
-                        bundles[*owner.get()].reference.clone(),
+                        bundles[owner.get().0].reference.clone(),
                         reference,
                     ));
                 }
@@ -645,7 +645,7 @@ fn trust_bundles(
 
 #[cfg(test)]
 mod tests {
-    use tokio_rustls::rustls::pki_types::TrustAnchor;
+    use tokio_rustls::rustls::pki_types::{TrustAnchor, pem::PemObject as _};
 
     use super::*;
     use crate::audit_sink::test_acceptor::Fixture;
@@ -1037,6 +1037,22 @@ mod tests {
                 .refused(),
             HttpListenerAddress
         );
+        // One of several HTTP listener addresses is enough too, and an
+        // IPv4-mapped one is read as IPv4 on the HTTP side as well.
+        for http in [
+            &["[::1]:8080", "127.0.0.1:8080"][..],
+            &["127.0.0.1:8080", "[::1]:8080"],
+            &["[::ffff:127.0.0.1]:8080"],
+        ] {
+            assert_eq!(
+                Setup::full()
+                    .set(ADDR_VAR, "127.0.0.1:8080")
+                    .http(http)
+                    .refused(),
+                HttpListenerAddress,
+                "{http:?}"
+            );
+        }
         // Another port, another address, or the ephemeral port.
         for (addr, http) in [
             ("127.0.0.1:8081", "127.0.0.1:8080"),
@@ -1532,6 +1548,233 @@ mod tests {
         }
     }
 
+    /// A DER element: its tag and contents.
+    fn tlv(tag: u8, contents: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if contents.len() < 0x80 {
+            out.push(u8::try_from(contents.len()).unwrap());
+        } else {
+            let octets: Vec<u8> = contents
+                .len()
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|octet| *octet == 0)
+                .collect();
+            out.push(0x80 | u8::try_from(octets.len()).unwrap());
+            out.extend(octets);
+        }
+        out.extend_from_slice(contents);
+        out
+    }
+
+    /// The DER elements of `input`, each as its tag and contents.
+    fn elements(mut input: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !input.is_empty() {
+            let (length, header) = match input[1] {
+                short @ 0..=0x7f => (usize::from(short), 2),
+                long => {
+                    let count = usize::from(long & 0x7f);
+                    let length = input[2..2 + count]
+                        .iter()
+                        .fold(0, |length, octet| length * 256 + usize::from(*octet));
+                    (length, 2 + count)
+                }
+            };
+            out.push((input[0], input[header..header + length].to_vec()));
+            input = &input[header + length..];
+        }
+        out
+    }
+
+    fn encode(elements: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        elements
+            .iter()
+            .flat_map(|(tag, contents)| tlv(*tag, contents))
+            .collect()
+    }
+
+    /// The certificate `der` with a critical nameConstraints extension
+    /// (2.5.29.30) appended, permitting the DNS subtree `dns`: the same
+    /// subject and public key, other name constraints (the signature is not
+    /// checked on a trust anchor).
+    fn with_name_constraints(der: &[u8], dns: &str) -> Vec<u8> {
+        let outer = elements(der);
+        assert_eq!(outer.len(), 1);
+        let mut parts = elements(&outer[0].1);
+        let mut tbs = elements(&parts[0].1);
+        let subtree = tlv(0x30, &tlv(0x82, dns.as_bytes()));
+        let value = tlv(0x30, &tlv(0xa0, &subtree));
+        let extension = tlv(
+            0x30,
+            &[
+                tlv(0x06, &[0x55, 0x1d, 0x1e]),
+                tlv(0x01, &[0xff]),
+                tlv(0x04, &value),
+            ]
+            .concat(),
+        );
+        match tbs.last_mut() {
+            Some((0xa3, extensions)) => {
+                let mut list = elements(extensions);
+                assert_eq!(list.len(), 1);
+                list[0].1.extend(extension);
+                *extensions = encode(&list);
+            }
+            _ => tbs.push((0xa3, tlv(0x30, &extension))),
+        }
+        parts[0].1 = encode(&tbs);
+        tlv(0x30, &encode(&parts))
+    }
+
+    /// Within one bundle the whole trust anchor is compared: the same
+    /// anchor with the same name constraints counts once, in either order,
+    /// and keeps its constraints; the same CA (subject and public key) with
+    /// other name constraints, or with and without, is refused in either
+    /// order, naming the reference and no constraint. Across references
+    /// the CA alone is compared (Q14).
+    #[test]
+    fn name_constraints_are_part_of_the_trust_anchor() {
+        let fixture = Fixture::load();
+        let plain_der = der(&fixture.certificate("client_ca"));
+        let ca = anchor(&plain_der);
+        let a_der = with_name_constraints(&plain_der, "a-constraint.example");
+        let b_der = with_name_constraints(&plain_der, "b-constraint.example");
+        for constrained in [&a_der, &b_der] {
+            let constrained = anchor(constrained);
+            assert_eq!(constrained.subject, ca.subject);
+            assert_eq!(
+                constrained.subject_public_key_info,
+                ca.subject_public_key_info
+            );
+            assert!(constrained.name_constraints.is_some());
+        }
+        assert_ne!(
+            anchor(&a_der).name_constraints,
+            anchor(&b_der).name_constraints
+        );
+        assert!(ca.name_constraints.is_none());
+        let [plain, a, b] = [&plain_der, &a_der, &b_der].map(|der| pem("CERTIFICATE", der));
+
+        let reissued_a = {
+            let mut der = a_der.clone();
+            *der.last_mut().unwrap() ^= 1;
+            pem("CERTIFICATE", &der)
+        };
+        for bundle in [
+            a.clone() + &a,
+            a.clone() + &reissued_a,
+            reissued_a.clone() + &a,
+        ] {
+            let config = Setup::full().file(BUNDLE_A, bundle).config();
+            let roots = &config.trust_anchors()[0].roots().roots;
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0], anchor(&a_der));
+        }
+        for bundle in [
+            plain.clone() + &plain,
+            plain.clone() + &pem("CERTIFICATE", &plain_der),
+        ] {
+            let config = Setup::full().file(BUNDLE_A, bundle).config();
+            assert_eq!(
+                config.trust_anchors()[0].roots().roots,
+                std::slice::from_ref(&ca)
+            );
+        }
+        for (index, bundle) in [
+            plain.clone() + &a,
+            a.clone() + &plain,
+            a.clone() + &b,
+            b.clone() + &a,
+            a.clone() + &fixture.certificate("server_ca") + &b,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let error = Setup::full().file(BUNDLE_A, bundle).refused();
+            assert_eq!(
+                error,
+                ListenerConfigError::ConflictingNameConstraints("ops-a".to_owned()),
+                "case {index}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("ops-a"), "{message}");
+            assert!(!message.contains("constraint.example"), "{message}");
+        }
+        // Across references: the same CA whatever its constraints.
+        for (bundle_a, bundle_b) in [(&plain, &a), (&a, &plain), (&a, &b), (&a, &a)] {
+            assert_eq!(
+                Setup::full()
+                    .file(BUNDLE_A, bundle_a.clone())
+                    .file(BUNDLE_B, bundle_b.clone())
+                    .refused(),
+                ListenerConfigError::SameCa("ops-a".to_owned(), "ops-b".to_owned())
+            );
+        }
+    }
+
+    /// The shared PEM decoder's rules, through the listener's files: the
+    /// 1 MiB bound (a file of exactly 1 MiB is read), a section left open
+    /// after a good certificate, bad base64, and a key file with an `EC
+    /// PARAMETERS` section before its key.
+    #[test]
+    fn the_shared_pem_rules_hold() {
+        let fixture = Fixture::load();
+        let cert = fixture.certificate("server_localhost");
+        let limit = usize::try_from(MAX_FILE_SIZE).unwrap();
+        let padded = |size: usize| {
+            let mut bytes = cert.clone().into_bytes();
+            bytes.resize(size, b'\n');
+            bytes
+        };
+        let config = Setup::full().file(CERT_FILE, padded(limit)).config();
+        assert_eq!(config.server_chain().len(), 1);
+        let bundle = |size: usize| {
+            let mut bytes = fixture.certificate("client_ca").into_bytes();
+            bytes.resize(size, b'\n');
+            bytes
+        };
+        let config = Setup::full().file(BUNDLE_A, bundle(limit)).config();
+        assert_eq!(config.trust_anchors()[0].roots().len(), 1);
+        assert_eq!(
+            Setup::full().file(CERT_FILE, padded(limit + 1)).refused(),
+            ListenerConfigError::File(TLS_CERT_FILE_VAR, FileProblem::TooLarge)
+        );
+        assert_eq!(
+            Setup::full().file(BUNDLE_A, bundle(limit + 1)).refused(),
+            ListenerConfigError::Bundle("ops-a".to_owned(), FileProblem::TooLarge)
+        );
+        let unterminated = format!("{cert}-----BEGIN CERTIFICATE-----\nAAAA\n");
+        let bad_base64 =
+            format!("{cert}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n");
+        for text in [unterminated, bad_base64] {
+            assert_eq!(
+                Setup::full().file(CERT_FILE, text.clone()).refused(),
+                ListenerConfigError::File(TLS_CERT_FILE_VAR, FileProblem::InvalidPem)
+            );
+            assert_eq!(
+                Setup::full().file(BUNDLE_A, text).refused(),
+                ListenerConfigError::Bundle("ops-a".to_owned(), FileProblem::InvalidPem)
+            );
+        }
+        let sec1 = fixture.private_key("client_p256_sec1");
+        assert_eq!(
+            Setup::full()
+                .file(KEY_FILE, sec1.clone())
+                .config()
+                .server_key_kind(),
+            ServerKeyKind::EcdsaP256
+        );
+        let parameters =
+            "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+        for text in [format!("{parameters}{sec1}"), format!("{sec1}{parameters}")] {
+            assert_eq!(
+                Setup::full().file(KEY_FILE, text).refused(),
+                ListenerConfigError::File(TLS_KEY_FILE_VAR, FileProblem::InvalidPem)
+            );
+        }
+    }
+
     /// The production reader and resolver: real files in a fresh
     /// directory, and an address literal.
     #[test]
@@ -1556,7 +1799,7 @@ mod tests {
             &serde_json::json!({ "ops-a": bundle.to_str().unwrap() }).to_string(),
         );
         let vars = [
-            (ADDR_VAR, OsString::from("127.0.0.1:0")),
+            (ADDR_VAR, OsString::from("127.0.0.1:9443")),
             (TLS_CERT_FILE_VAR, cert),
             (TLS_KEY_FILE_VAR, key),
             (TRUST_ANCHORS_FILE_VAR, anchors),
@@ -1573,13 +1816,29 @@ mod tests {
             .unwrap();
         assert_eq!(
             config.addrs(),
-            ["127.0.0.1:0".parse::<SocketAddr>().unwrap()]
+            ["127.0.0.1:9443".parse::<SocketAddr>().unwrap()]
         );
         assert_eq!(config.server_key_kind(), ServerKeyKind::Ed25519);
         assert_eq!(config.trust_anchors().len(), 1);
         assert_eq!(
             config.limits(),
             ServeLimits::default().with_max_connections(8).unwrap()
+        );
+        // The production resolver's addresses go through the overlap check
+        // (a non-zero port, so the check is not skipped).
+        let same = ["127.0.0.1:9443".parse().unwrap()];
+        assert_eq!(
+            AdminListenerConfig::from_lookup(lookup, &same).unwrap_err(),
+            ListenerConfigError::HttpListenerAddress
+        );
+        // A value the system resolver does not take.
+        let unresolvable = |var: &str| match var {
+            ADDR_VAR => Some(OsString::from("127.0.0.1")),
+            _ => lookup(var),
+        };
+        assert_eq!(
+            AdminListenerConfig::from_lookup(unresolvable, &http).unwrap_err(),
+            ListenerConfigError::UnresolvableAddress
         );
         // A directory is not a regular file.
         let directory_vars = [
