@@ -79,7 +79,12 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   reading, 2026-12-03, now in tasks §13 D5, design §14 and the
   `admin_http` module docs). Until S7 the router is served nowhere, as the
   scenario tests `tests/security/a22_wire.rs` and
-  `tests/security/a49_wire.rs` also say.
+  `tests/security/a49_wire.rs` also say. S6 is since folded into S7b
+  (ruled by the lead, 2026-12-12; [the S7 note](s7-admin-listener.md),
+  2(g)7): S7a built the serve loop, S7a-3 the anchored check at the HTTP
+  edge, and S7b is the rustls acceptor, its chain check and the wiring,
+  the acceptor and the wiring planned, not built. The admin listener it
+  builds is TLS 1.3 only (ruled, the S7 note's item 13).
 - T13.10: test remote mTLS configuration, offline challenge signing,
   instance binding and redaction; the operator key stays outside the pod.
 - `operator/` must not depend on `skyoauth-service`, and (lead) not on
@@ -103,7 +108,7 @@ A `remote` command family in the existing binary, built on a library
    user approved the `rustls` edge for it (2026-12-04, relayed by the
    lead).
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
-   (S6 and S7 then put them on the wire), each a thin command over one
+   (S7, with S6 folded into S7b, then puts them on the wire), each a thin command over one
    route. **Blocked** (lead, 2026-12-03) on: the
    instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
@@ -156,8 +161,8 @@ What exists on the current `main` (2026-12-11, through #333, with the
 instance security policy's `GET` of #335; each entry names the PRs that
 introduced it) for S9b's commands to call. **Built** on the admin router (`admin_router`,
 `service/src/admin_http/mod.rs`, its `registered()` table and module
-docs), which is **served nowhere until S7** (tasks §13 D5); S6, the
-handshake and chain check library, is not built either:
+docs), which is **served nowhere until S7** (tasks §13 D5); the rustls
+acceptor and its chain check (S6, folded into S7b) are not built either:
 
 - **Operations** (D4 reads, S4a, #162; approve, cancel and reject, S4-1,
   #283): `GET /admin/v1/operations` and `GET /admin/v1/operations/{operation}`
@@ -205,7 +210,8 @@ handshake and chain check library, is not built either:
 
 **Open** (tasks §13, "S4 write router: open tasks"):
 
-- S7, the listener that serves the router, and S6.
+- S7, the listener that serves the router: S7b, its rustls acceptor and
+  chain check (S6 folded in) and the wiring.
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
   keysets, bindings and grants, the egress allowlist, the resource
@@ -270,7 +276,11 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 
 (lead, 2026-12-03, item 4)
 
-- The `ring` provider and TLS 1.3 and 1.2 only, as the service.
+- The `ring` provider and TLS 1.3 and 1.2 only, as the service. Since
+  ruled: the admin listener S7b builds is TLS 1.3 only (lead, 2026-12-12;
+  [the S7 note](s7-admin-listener.md), 2(e) item 13), so a handshake with
+  it will be TLS 1.3; the provider follows the
+  [aws-lc-rs plan](aws-lc-rs-migration-plan.md), not changed here.
 - **Trust:** only the CA file the operator names (`--ca`): no system roots,
   no `webpki-roots`, no `rustls-pemfile` (PEM through
   `rustls::pki_types::pem`). `--server-name` defaults to the endpoint
@@ -991,7 +1001,7 @@ what).
 
 ## Not in S9
 
-- The listener (S7), its handshake and chain check (S6), the routes (S4,
+- The listener (S7), its handshake and chain check (S7b, S6 folded in), the routes (S4,
   S5), the D6 forwarder.
 - Generating keys, CSRs or certificates; enrolling a credential.
 - Automatic retry and automatic reconcile; HTTP/2; a proxy.

@@ -1113,8 +1113,20 @@ Not part of the role split; recorded here at the lead's request. The
 requirement comes from the test session; which of its two forms S6 takes
 is not picked here.
 
+**Since then** (a pointer, not a rewrite): S6 is folded into S7b (ruled by
+the lead, 2026-12-12; [the S7 note](s7-admin-listener.md), 2(g)7 and 7.4).
+The anchor duty below is done at the HTTP edge by S7a-3's third part:
+`AdminPeer` carries the trust anchor references the client's chain
+verified under, and `AdminPeer::check_anchor` requires the credential's
+`trust_anchor_ref` to be one of them before the operator is authenticated
+or authorized (the S7 note, 2(e), items 7 and 12). The chain verification
+against the configured CA bundles and the check of the presented key at
+the handshake (item 1) are S7b's, planned and not built (S7b-3):
+`from_peer_spki` still has no caller outside the tests. The text below
+describes `main` at `1c467e9`, the code references included.
+
 D5 rules that "the certificate chain anchor must equal the credential's
-`trust_anchor_ref`" (tasks :1021). Nothing enforces it yet:
+`trust_anchor_ref`" (tasks §13, "D5 admin transport"). Nothing enforces it yet:
 
 - `AdminPeer` (`service/src/admin_http/peer.rs:31-33`) holds only
   `public_identity`; its one production constructor,
@@ -1135,7 +1147,10 @@ an anchor field that the lookups compare with `c.trust_anchor_ref`.
 - **Lead picks for the split:** S5 owns enrolment and the credential state
   (`public_identity`, `trust_anchor_ref`, status); S6 owns the handshake and
   the chain verification against the trust anchor; S7 owns the
-  canonicalization of the presented key (tasks :1024).
+  canonicalization of the presented key (tasks §13, "Canonical public
+  identity"). Folded since (see above): S7a-3 did the anchor comparison at
+  the edge; the chain verification and the canonicalization at the
+  handshake are S7b's (the S7 note, 2(e) item 1), planned.
 
 ## Risks and open items
 

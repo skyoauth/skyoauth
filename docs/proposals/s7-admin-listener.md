@@ -1398,7 +1398,14 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    makes optional, and `rustls` turns SEC 1 into PKCS#8 for it). So the
    S7b-3 test that each listed kind loads needs a real RSA key above 4096
    bits (8192, the bound), loaded with the listener's provider
-   (`aws-lc-rs` after #356), not `ring`'s. The PEM reading is the audit
+   (`aws-lc-rs` after #356), not `ring`'s. Also in S7b-3 (vicaya's
+   finding; a row of tasks §13, "Admin listener: what S7b-2 left to
+   S7b-3"): the kind check takes a PKCS#8 key of version 0 or 1 and then
+   an optional `[0] attributes` and an optional primitive `[1] publicKey`
+   whatever the version, so a version 0 envelope (RFC 5958's v1) with an
+   outer `publicKey` is taken; RFC 5958 section 2 allows `publicKey` only
+   in a v2 `OneAsymmetricKey` (version 1), so S7b-3 refuses it, with a
+   negative test. The PEM reading is the audit
    sink's: `read_regular_file` and one shared decoder,
    `audit_sink::pem_certificates` and `pem_private_key` (`only_labels`
    with the sink's labels), each caller mapping the errors to its own
