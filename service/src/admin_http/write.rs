@@ -722,8 +722,9 @@ mod tests {
 
     use super::*;
     use crate::admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ErrorCode, INSTANCE_OPERATIONS, KEYSET_READ_ROUTES,
-        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, finish, routes,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ErrorCode, IDENTITY_READ_ROUTES, INSTANCE_OPERATIONS,
+        KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES,
+        admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1512,8 +1513,9 @@ mod tests {
     /// What a route answers with a peer, by method: its own handler for a
     /// write method that `writes` lists for it (`Some(true)`) and for the
     /// `GET` of a read of [`ADMIN_ROUTES`], [`OPERATOR_READ_ROUTES`],
-    /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`] or
-    /// [`POLICY_READ_ROUTES`] (`Some(false)`), the fallback (404) for any
+    /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
+    /// [`POLICY_READ_ROUTES`] or [`IDENTITY_READ_ROUTES`] (`Some(false)`),
+    /// the fallback (404) for any
     /// other method (`None`). Built from the tables, so a path that is a
     /// read and a write (an operator list and its create, the keyset
     /// versions read and their create, a trust source read and its write,
@@ -1523,7 +1525,8 @@ mod tests {
             || OPERATOR_READ_ROUTES.contains(&route)
             || KEYSET_READ_ROUTES.contains(&route)
             || SOURCE_READ_ROUTES.contains(&route)
-            || POLICY_READ_ROUTES.contains(&route);
+            || POLICY_READ_ROUTES.contains(&route)
+            || IDENTITY_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
@@ -2631,8 +2634,8 @@ mod tests {
         /// Every `GET` reads in a bounded transaction: a session that holds
         /// a lock the read's credential lookup waits for (an `ACCESS
         /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
-        /// every path of the five read tables
-        /// (`crate::admin_http::tests::read_paths`, the fifteen read
+        /// every path of the six read tables
+        /// (`crate::admin_http::tests::read_paths`, the sixteen read
         /// routes, checked to be exactly the router's `GET` routes) by the
         /// `lock_timeout`, or by the `statement_timeout` when that is the
         /// shorter, within [200 ms, 2 s) (the S7 note, 2(c)), 503
@@ -2661,7 +2664,7 @@ mod tests {
             let mut routed = crate::admin_http::tests::registered_read_paths();
             routed.sort();
             assert_eq!(covered, routed, "a GET route this test does not read");
-            assert_eq!(paths.len(), 15, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 16, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let state_with = |lock, statement| {
                 AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -3614,9 +3617,10 @@ mod tests {
 
         /// The anchored check of every read (in its bounded read
         /// transaction, before the binding: [`read_as`] for the operator,
-        /// keyset version, trust source and policy reads, and the operation
-        /// reads before the library's authorization): on every path of the
-        /// five read tables (`crate::admin_http::tests::read_paths`), a
+        /// keyset version, trust source and policy reads,
+        /// `read_as_any_binding` for the instance-identity read, and the
+        /// operation reads before the library's authorization): on every
+        /// path of the six read tables (`crate::admin_http::tests::read_paths`), a
         /// [`MISMATCHED`] peer is 401 `unauthenticated` where the probe
         /// operator's missing binding answers 403 to a [`MATCHING`] or an
         /// unchecked one; and where a binding answers 200 (or the target
@@ -3635,7 +3639,7 @@ mod tests {
             let (approve, _) = pending_create(&state).await;
             let operation = approve.trim_end_matches("/approve").to_owned();
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 15, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 16, "a read route added: {paths:?}");
             let checked = |key: &'static str, path: String, expected: StatusCode| {
                 let state = state.clone();
                 async move {
@@ -3663,6 +3667,16 @@ mod tests {
                 (
                     KEY_SEC,
                     "/admin/v1/instance-security-policy".to_owned(),
+                    StatusCode::OK,
+                ),
+                (
+                    KEY_SEC,
+                    "/admin/v1/instance-identity".to_owned(),
+                    StatusCode::OK,
+                ),
+                (
+                    KEY_TRUST,
+                    "/admin/v1/instance-identity".to_owned(),
                     StatusCode::OK,
                 ),
                 (KEY_SEC, "/admin/v1/operators".to_owned(), StatusCode::OK),
@@ -3919,7 +3933,7 @@ mod tests {
             let ceiling = Duration::from_secs(2);
             let long = Duration::from_secs(30);
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 15, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 16, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")

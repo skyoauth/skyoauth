@@ -105,7 +105,7 @@ A `remote` command family in the existing binary, built on a library
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
    (S6 and S7 then put them on the wire), each a thin command over one
    route. **Blocked** (lead, 2026-12-03) on: the
-   instance-identity route being served (S4, now in the contract); the
+   instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
    and S7, the listener being served. Which of its routes exist today
    and which are open: [The S9b routes today](#the-s9b-routes-today).
@@ -197,11 +197,14 @@ handshake and chain check library, is not built either:
   `GET .../credentials/{credential}` and
   `GET /admin/v1/operator-roles/{binding}`, each the object the row's
   writes answer.
+- **Instance identity** (OQ-API-16; tasks §13, "Instance identity
+  read"): `GET /admin/v1/instance-identity`, exactly
+  `{"instance_id":"<UUIDv7>"}`, for every authenticated operator (any
+  enabled role binding, instance or on an enabled tenant); every S9b
+  command needs it (open question 6).
 
 **Open** (tasks §13, "S4 write router: open tasks"):
 
-- `GET /admin/v1/instance-identity`: in the contract (OQ-API-16), not on
-  the router; every S9b command needs it (open question 6).
 - S7, the listener that serves the router, and S6.
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
@@ -526,8 +529,9 @@ integers in their shortest form. It is pinned by golden fixtures shared
 with the service, in a new `tests/conformance/fixtures/_wire/` catalogue
 **(pick: `admin_http.v1.json`)**, read by the `operator` target and by a
 harness module of the `pg` target, as `_wire/local_transport.v1.json` is.
-**Order** (lead, 2026-12-03, N6): the router does not serve the
-instance-identity route yet, so S9a pins hand-made bodies (the
+**Order** (lead, 2026-12-03, N6): the router did not serve the
+instance-identity route when this was decided (it does now, S4), so S9a
+pins hand-made bodies (the
 instance-identity body, the catalogue's refusal bodies) and their request
 bytes, and S4's harness must then make the real router's bytes match the
 committed fixture; nothing in S9a is captured from a router. (The fixture
@@ -993,12 +997,13 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 5. **A hand-written HTTP client versus a crate** (the lead's call; a crate
    is a new dependency and goes to the user).
 6. **Contract and S4 to S7 gaps S9b needs:**
-   - the instance-identity route served (S4). Serving it breaks
+   - **done** (S4): the instance-identity route served, in a read table
+     of its own (`IDENTITY_READ_ROUTES`), not in `ADMIN_ROUTES`, so
      `tests/security/a22_wire.rs`'s `targets()`, which asserts three
      targets per path from `ADMIN_ROUTES` (a list and two single reads),
-     and it needs an "any enabled role binding" authorization (a binding
-     on a disabled tenant not counting) that the registry's role checks do
-     not offer yet (N5);
+     is unchanged; its "any enabled role binding" authorization (a
+     binding on a disabled tenant not counting) is the registry's
+     `authorize_any_binding` (N5);
    - **decided** (S4-0, public-api API-158 to API-160): the shape of a
      gated write's pending response, 202 with
      `{"result":"pending","operation":{...}}` (API-159), beside the

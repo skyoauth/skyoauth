@@ -287,7 +287,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   = "test-support"))`, so a build that ships cannot make one), and adds
   `with_admin_peer_anchored(request, id, &[refs])`. Tests (unit tests of
   `admin_http::write`, database): `a_mismatched_anchor_is_401_before_the_write`,
-  `a_mismatched_anchor_is_401_before_every_read` (the fifteen read routes,
+  `a_mismatched_anchor_is_401_before_every_read` (every read route, sixteen
+  since the instance-identity read,
   401 where a binding answers 403 or 200) and
   `a_mismatched_anchor_is_401_before_the_approval_and_the_upload` (the
   keyset create, a refused upload included, the approve, a reject, a
@@ -416,9 +417,10 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
    resolves one across tenants. The resolver is a T11.8 and T23.2 gate, not
    an S7 gate. The tasks text said "(3) open"; S7a-1 made that edit.
 2. The `FOR SHARE` starvation note (same bullet, (2)): stays a note.
-3. `GET /admin/v1/instance-identity` (tasks §13 "Instance identity read")
-   still has no route (a search of `service/src` after the merge of #346
-   finds none); the remote client sends it first on every connection.
+3. `GET /admin/v1/instance-identity` (tasks §13 "Instance identity read"):
+   done, on the admin router (`service/src/admin_http/identity.rs`, its
+   own read table `IDENTITY_READ_ROUTES`, a read of the deadline table);
+   the remote client sends it first on every connection.
 4. Single-object `GET`s, item (l): done (#346).
 5. **Item 9, ruled:** S7 fixes the remote client's wait defaults: its idle
    and total waits must exceed D. Proposed numbers, written into [the
@@ -525,9 +527,10 @@ privileges, then `ALTER ROLE ... SET`; item 16), a fresh pool on it:
   role's values.
 
 **(c) Reads.** A second session holds `LOCK TABLE admin_credential IN
-ACCESS EXCLUSIVE MODE`, state lock 200 ms: every path of the five read
+ACCESS EXCLUSIVE MODE`, state lock 200 ms: every path of the read
 tables (`ADMIN_ROUTES`, `KEYSET_READ_ROUTES`, `SOURCE_READ_ROUTES`,
-`POLICY_READ_ROUTES`, `OPERATOR_READ_ROUTES`) answers 503
+`POLICY_READ_ROUTES`, `OPERATOR_READ_ROUTES`, and since the
+instance-identity route `IDENTITY_READ_ROUTES`) answers 503
 `auth_unavailable`, `Retry-After: 1`, within [200 ms, 2 s); the approve
 and the keyset version create the same, writing nothing; after the holder
 ends, the same requests answer as before; a read's transaction is
@@ -641,7 +644,7 @@ section 2 and 4. Still open, each with a recommendation:
    `persistence/registry/mirror.rs`:223, the audit sink cursor).
    Recommended: out of S7, a follow-up note.
 4. **The instance-identity route** (2(g)3). Recommended: its own small
-   S4-family PR before S7b.
+   S4-family PR before S7b. Done (2(g)3).
 5. **The plaintext app has no header timeout or connection cap either**
    (`axum::serve`). Recommended: a follow-up, not S7.
 6. **A read's deadline answer:** 503 with `Retry-After: 1` (proposed in
@@ -708,7 +711,7 @@ section 2 and 4. Still open, each with a recommendation:
    work (or a named task row when S7b is cut), not dropped. The Stage A
    wait has no bound of its own: only the class's deadline limits it
    (accepted, lead, 2026-12-12).
-5. **Instance-identity route** (small).
+5. **Instance-identity route** (small). Done (2(g)3).
 6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
 7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only
    `ServerConfig`, the verifier wrapper, bundles, configuration in

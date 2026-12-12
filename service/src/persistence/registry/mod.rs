@@ -25,7 +25,9 @@
 //! presented operator credential holds a role in a scope (design section
 //! 7.2; API-002, API-120; see its module for the one-way rules, the
 //! reserved actor IDs and what the lookup does not do), and
-//! [`authenticate_operator`] whether it is usable at all.
+//! [`authenticate_operator`] whether it is usable at all, and
+//! [`authorize_any_binding`] whether it holds any binding that counts for
+//! the instance-identity read (public-api OQ-API-16).
 //! [`bootstrap_instance`] bootstraps the instance once: the policy row, the
 //! closed recovery state, the first `security_admin`, whose credential
 //! identity it derives from the DER key it is given, and its audit event,
@@ -571,8 +573,8 @@ pub use operator::{
     AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, MAX_TRUST_ANCHOR_REF,
     NewAdminCredential, NewAdminCredentialKey, NewAdminIdentity, NewAdminRoleBinding,
     OperatorRequest, OperatorScope, RECOVERY_KEY_ACTOR_PREFIX, authenticate_operator,
-    authorize_operator, authorize_operator_locked, get_admin_credential, get_admin_identity,
-    get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
+    authorize_any_binding, authorize_operator, authorize_operator_locked, get_admin_credential,
+    get_admin_identity, get_admin_role_binding, is_reserved_actor_id, is_valid_trust_anchor_ref,
     list_admin_credentials, list_admin_identities, list_admin_role_bindings, recovery_key_actor,
 };
 // Private to the registry: `recovery` enrolls a restoration's replacement

@@ -8,7 +8,9 @@
 //! (S4-2) and their reads (S4 write router open task (f), precondition
 //! (1)), the operator and role binding writes and lists (S5d), the
 //! single-object reads of an operator, a credential, a role binding and a
-//! keyset version (S4 write router open task (l)), and the
+//! keyset version (S4 write router open task (l)), the instance-identity
+//! read (public-api OQ-API-16; tasks section 13, "Instance identity
+//! read"), and the
 //! mapping
 //! of every admin error family to a status and a stable body (tasks
 //! section 13, "M1a lead decisions"; design section 14).
@@ -34,7 +36,8 @@
 //! would be 401. Its routes are the operation reads ([`ADMIN_ROUTES`]), the
 //! keyset version reads ([`KEYSET_READ_ROUTES`]), the trust source reads
 //! ([`SOURCE_READ_ROUTES`]), the instance security policy's read
-//! ([`POLICY_READ_ROUTES`]), the operator reads
+//! ([`POLICY_READ_ROUTES`]), the instance-identity read
+//! ([`IDENTITY_READ_ROUTES`]), the operator reads
 //! ([`OPERATOR_READ_ROUTES`]) and the writes of S4-1, S4-2, S4-3 and S5d
 //! ([`ADMIN_WRITE_ROUTES`]):
 //!
@@ -52,6 +55,7 @@
 //! | `POST` | `/admin/v1/tenants/{tenant}/operations/{operation}/reject` | instance `security_admin`, not the requester | 200 |
 //! | `GET` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 |
 //! | `PATCH` | `/admin/v1/instance-security-policy` | instance `security_admin` | 200 applied, 202 pending |
+//! | `GET` | `/admin/v1/instance-identity` | every authenticated operator: any enabled role binding, instance or on an enabled tenant | 200 |
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 200 |
 //! | `POST` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions` | the tenant's `trust_admin` | 201 applied, 202 pending |
 //! | `GET` | `/admin/v1/tenants/{tenant}/keysets/{keyset}/versions/{version}` | the tenant's `trust_admin` | 200 |
@@ -83,7 +87,8 @@
 //! `GET`s served are an operation's, a trust source's, a keyset version's,
 //! an operator's, a credential's, a role binding's and the instance
 //! security policy's, the one row of its table; each answers the bare
-//! object the family's writes answer. Later slices add their routes in [`admin_router`]
+//! object the family's writes answer. The instance-identity read answers
+//! the one member `instance_id` of that row, which no write answers alone. Later slices add their routes in [`admin_router`]
 //! (it says where) and in [`ADMIN_WRITE_ROUTES`] (a unit test pins the one
 //! to the other), each on the request layer
 //! of "Writes" below and with its error family's mapping below.
@@ -349,6 +354,40 @@
 //! toggle's `PolicyUnavailable`, mapped as the toggle maps it (503
 //! `auth_unavailable` with `Retry-After: 1`; see "Errors"), and
 //! effectively unreachable for the same reason.
+//!
+//! # The instance identity
+//!
+//! In `identity` (public-api OQ-API-16, decided by the lead, 2026-12-03;
+//! tasks section 13, "Instance identity read"): `GET
+//! /admin/v1/instance-identity` ([`IDENTITY_READ_ROUTES`]) answers 200 with
+//! exactly `{"instance_id":"<UUIDv7>"}`, the `instance_id` of the instance
+//! security policy row (identity-registry IR-057), and no other member. The
+//! workstation client reads it first on every connection and compares it
+//! with the operator's bootstrap records before it sends a write (T13.10).
+//!
+//! Its caller is every authenticated operator: a usable credential whose
+//! operator holds an enabled binding of any role, an instance one (a
+//! `security_admin`'s or an instance `auditor`'s) or a tenant one on a
+//! tenant whose status is `enabled`; a binding on a disabled tenant does
+//! not count (the registry's
+//! [`authorize_any_binding`](crate::persistence::registry::authorize_any_binding)),
+//! so API-002's role check still runs. It is the one instance path a
+//! tenant role calls. The read runs as every other `GET`, in one
+//! `REPEATABLE READ`, `READ ONLY` transaction bounded as "The transaction"
+//! says (503 `auth_unavailable` with `Retry-After: 1` past a bound): the
+//! anchored check (401), then the binding (401 for a credential that
+//! authenticates no one, a disabled or revoked one included, 403 for a
+//! usable one without a binding that counts), then the row. It writes
+//! nothing, and takes no query: one is ignored, as on the policy's read.
+//!
+//! It has no 404 (one row per instance, and the path names no object): a
+//! missing row, or a stored `instance_id` that is not a lowercase
+//! hyphenated UUIDv7 (the database checks only its length), is 500
+//! `server_error`, a data-integrity state that no retry clears (inferred;
+//! the policy's read keeps the toggle's retryable 503 for a missing row,
+//! the toggle's own variant). Neither is reachable through the service:
+//! the start writes the row with a generated UUIDv7, and bootstrap, which
+//! enrolls the first operator, refuses any other `instance_id`.
 //!
 //! # Keyset versions
 //!
@@ -763,7 +802,8 @@
 //! references the client chain verified under (the anchored check, D5: the
 //! stored reference compared byte for byte with the names the acceptor
 //! passes, before the credential's state or any binding is read, at every
-//! entry of a request: `run_write`'s transaction, `read_as` and the
+//! entry of a request: `run_write`'s transaction, `read_as`,
+//! `read_as_any_binding` and the
 //! operation reads' transaction, the approve's and a keyset version
 //! create's credential check, and the approve's approval reads), and a
 //! verified identity that names no usable credential: none that is enabled
@@ -773,7 +813,8 @@
 //! anchored check itself, the same bytes: in a write's `READ COMMITTED`
 //! transaction a credential committed after the check would otherwise be
 //! authenticated by the next statement with its anchor never compared.
-//! A usable credential without a binding of the needed role and scope is
+//! A usable credential without a binding of the needed role and scope (for
+//! the instance-identity read, without any binding that counts) is
 //! 403 `forbidden`, one value for every cause. The 401s are the same
 //! bytes. Telling a 401 from a 403 is no oracle: the peer proved possession
 //! of the key in the TLS handshake, so it learns the state of its own
@@ -807,6 +848,9 @@
 //! | (request) | unknown path or method, `HEAD` included | 404 | `not_found` |
 //! | (read, write) | a checked peer whose credential's `trust_anchor_ref` is not, byte for byte, one of the trust anchor references its chain verified under, or that has no credential row (the anchored check, in the request's first transaction, after the request's bytes are checked and before the credential and the binding are read: a binding that would answer 200 or 403 is never reached; a malformed body is still 400 first) | 401 | `unauthenticated` |
 //! | (write) | a peer that names no usable credential (the approve checks it before `prepare_approval` too, and a keyset version create before `validate_upload`) | 401 | `unauthenticated` |
+//! | (read) | the instance-identity read: a peer that names no usable credential (after the anchored check) | 401 | `unauthenticated` |
+//! | (read) | the instance-identity read: a usable credential whose operator holds no enabled binding of any role, instance or on an enabled tenant (a binding on a disabled tenant does not count) | 403 | `forbidden` |
+//! | (read) | the instance-identity read: no instance security policy row, or a stored `instance_id` that is not a lowercase hyphenated UUIDv7 (after the authorization; never a 404) | 500 | `server_error` |
 //! | (write) | `COMMIT` failed with no SQLSTATE (outcome unknown, answered by the write layer) | 503 | `auth_unavailable` |
 //! | (write) | `COMMIT` failed with a SQLSTATE | as [`RegistryError`](crate::persistence::registry::RegistryError) (through [`from_registry`]): class `08`, `57P0x` 503 (outcome unknown); `40001`, `40P01` 503 + `Retry-After: 1`; `55P03`, `57014` (the write's lock or statement timeout, a deferred trigger's wait at `COMMIT` say) 503 + `Retry-After: 1`, rolled back; any other as its row | |
 //! | [`IdError`](crate::ids::IdError) | `SourceFailed`, `Exhausted` | 500 | `server_error` (D1: writes nothing) |
@@ -942,6 +986,7 @@
 mod approvals;
 mod config;
 mod error;
+mod identity;
 mod keysets;
 mod objects;
 mod operations;
@@ -1060,6 +1105,17 @@ pub const SOURCE_READ_ROUTES: [&str; 2] = [TRUST_SOURCES, TRUST_SOURCE];
 /// operation reads'.
 pub const POLICY_READ_ROUTES: [&str; 1] = [INSTANCE_SECURITY_POLICY];
 
+/// `GET`: the installation's `instance_id`, for every authenticated
+/// operator (public-api OQ-API-16).
+pub const INSTANCE_IDENTITY: &str = "/admin/v1/instance-identity";
+
+/// The instance-identity read of [`admin_router`], `GET` (see the module
+/// docs, "The instance identity"): the one route of the router whose
+/// caller is any operator with a binding that counts, a tenant role's
+/// included. A table of its own, beside [`POLICY_READ_ROUTES`]; not in
+/// [`ADMIN_ROUTES`], which stays the operation reads'.
+pub const IDENTITY_READ_ROUTES: [&str; 1] = [INSTANCE_IDENTITY];
+
 /// `GET`: one page of operators; `POST`: enroll one.
 pub const OPERATORS: &str = "/admin/v1/operators";
 /// `PATCH`: disable the operator `{admin}`; `GET`: read it.
@@ -1176,8 +1232,9 @@ impl AdminState {
     }
 }
 
-/// The admin router (see the module docs): the operation reads of D4 and
-/// the writes of [`ADMIN_WRITE_ROUTES`]. Never merged into [`crate::app`];
+/// The admin router (see the module docs): the operation reads of D4, the
+/// other reads (the instance-identity read among them) and the writes of
+/// [`ADMIN_WRITE_ROUTES`]. Never merged into [`crate::app`];
 /// served nowhere until the rustls acceptor lands (D5). A route's `HEAD` is
 /// the fallback's, not its `GET` handler's.
 pub fn admin_router(state: AdminState) -> Router {
@@ -1189,8 +1246,9 @@ pub fn admin_router(state: AdminState) -> Router {
 
 /// One route of [`registered`]: the method it is listed with (`GET` for a
 /// read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
-/// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`] or
-/// [`OPERATOR_READ_ROUTES`], its one method for a write of
+/// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
+/// [`IDENTITY_READ_ROUTES`] or [`OPERATOR_READ_ROUTES`], its one method
+/// for a write of
 /// [`ADMIN_WRITE_ROUTES`]), its path and its method router. A path that is
 /// a read and a write is two routes, whose method routers [`routes`]
 /// merges.
@@ -1199,10 +1257,11 @@ type Route = (Method, &'static str, MethodRouter<AdminState>);
 /// Every route of [`admin_router`], the one source of [`routes`]. A unit
 /// test pins its methods and paths to [`ADMIN_ROUTES`],
 /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
-/// [`OPERATOR_READ_ROUTES`] and [`ADMIN_WRITE_ROUTES`], so a route missing
+/// [`IDENTITY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`] and
+/// [`ADMIN_WRITE_ROUTES`], so a route missing
 /// from the tables (which drive the tests that every route is 401 without
 /// a peer) fails it.
-fn registered() -> [Route; 32] {
+fn registered() -> [Route; 33] {
     [
         read(INSTANCE_OPERATIONS, operations::list_instance),
         read(INSTANCE_OPERATION, operations::read_instance),
@@ -1213,6 +1272,7 @@ fn registered() -> [Route; 32] {
         read(TRUST_SOURCES, sources::list),
         read(TRUST_SOURCE, sources::read),
         read(INSTANCE_SECURITY_POLICY, policy::read),
+        read(INSTANCE_IDENTITY, identity::read),
         write_post(INSTANCE_APPROVE, approvals::approve_instance),
         write_post(INSTANCE_CANCEL, approvals::cancel_instance),
         write_post(INSTANCE_REJECT, approvals::reject_instance),
@@ -1358,21 +1418,23 @@ mod tests {
         routes
     }
 
-    /// The router registers exactly the routes of the six tables, each
+    /// The router registers exactly the routes of the seven tables, each
     /// once: every read of [`ADMIN_ROUTES`], [`KEYSET_READ_ROUTES`],
-    /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`] and
-    /// [`OPERATOR_READ_ROUTES`] on `GET` and every write of
+    /// [`SOURCE_READ_ROUTES`], [`POLICY_READ_ROUTES`],
+    /// [`IDENTITY_READ_ROUTES`] and [`OPERATOR_READ_ROUTES`] on `GET` and
+    /// every write of
     /// [`ADMIN_WRITE_ROUTES`] on its one method, and nothing else. The
     /// table-driven tests (`write::tests`) prove every listed route 401
     /// without a peer; this one leaves no route outside them.
     #[test]
-    fn the_router_registers_exactly_the_six_tables() {
+    fn the_router_registers_exactly_the_seven_tables() {
         let listed = sorted(
             ADMIN_ROUTES
                 .into_iter()
                 .chain(KEYSET_READ_ROUTES)
                 .chain(SOURCE_READ_ROUTES)
                 .chain(POLICY_READ_ROUTES)
+                .chain(IDENTITY_READ_ROUTES)
                 .chain(OPERATOR_READ_ROUTES)
                 .map(|path| (Method::GET, path))
                 .chain(ADMIN_WRITE_ROUTES)
@@ -1410,6 +1472,7 @@ mod tests {
                 "/admin/v1/tenants/ten_a/operations/op_1/cancel",
                 "/admin/v1/resource-servers",
                 "/admin/v1/instance-security-policy",
+                "/admin/v1/instance-identity/x",
                 "/admin/v1/operators/adm_1/credentials/acr_1/x",
                 "/admin/v1/operator-roles/rb_1/x",
                 "/admin/v1/tenants/ten_a/trust-sources/tsrc_1/x",
@@ -1419,9 +1482,10 @@ mod tests {
         paths
     }
 
-    /// Every read route, of the five read tables ([`ADMIN_ROUTES`],
+    /// Every read route, of the six read tables ([`ADMIN_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
-    /// [`POLICY_READ_ROUTES`], [`OPERATOR_READ_ROUTES`]), with its
+    /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`],
+    /// [`OPERATOR_READ_ROUTES`]), with its
     /// parameters filled in ([`filled`]); for the read tests of
     /// `write::tests` too.
     pub(super) fn read_paths() -> Vec<String> {
@@ -1430,6 +1494,7 @@ mod tests {
             .chain(KEYSET_READ_ROUTES)
             .chain(SOURCE_READ_ROUTES)
             .chain(POLICY_READ_ROUTES)
+            .chain(IDENTITY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .map(filled)
             .collect()
@@ -1445,9 +1510,9 @@ mod tests {
             .collect()
     }
 
-    /// [`read_paths`], the five read tables, is exactly the router's `GET`
+    /// [`read_paths`], the six read tables, is exactly the router's `GET`
     /// routes, each once: a read route added to the router but to no table
-    /// read here (a sixth read table, say) fails this, so the tests driven
+    /// read here (a seventh read table, say) fails this, so the tests driven
     /// by [`read_paths`] (the held table lock of `write::tests` among them)
     /// cannot miss it.
     #[test]
@@ -1570,6 +1635,18 @@ mod tests {
             (Method::DELETE, "/admin/v1/instance-security-policy"),
             (Method::GET, "/admin/v1/instance-security-policy/x"),
             (Method::GET, "/admin/v1/instance-security-policy/"),
+            // The instance identity is read only, and nothing is under it.
+            (Method::POST, "/admin/v1/instance-identity"),
+            (Method::PATCH, "/admin/v1/instance-identity"),
+            (Method::PUT, "/admin/v1/instance-identity"),
+            (Method::DELETE, "/admin/v1/instance-identity"),
+            (Method::GET, "/admin/v1/instance-identity/"),
+            (Method::GET, "/admin/v1/instance-identity/x"),
+            (Method::GET, "/admin/v1/instance-identities"),
+            (
+                Method::GET,
+                "/admin/v1/instance-identity/019a9f3c-5b2e-7c41-9d8e-0123456789ab",
+            ),
             (Method::POST, "/admin/v1/operations/op_1/revoke"),
             (Method::POST, "/admin/v1/operations"),
             (Method::DELETE, "/admin/v1/tenants/ten_a/operations/op_1"),
@@ -1661,6 +1738,7 @@ mod tests {
             .chain(KEYSET_READ_ROUTES)
             .chain(SOURCE_READ_ROUTES)
             .chain(POLICY_READ_ROUTES)
+            .chain(IDENTITY_READ_ROUTES)
             .chain(OPERATOR_READ_ROUTES)
             .chain(ADMIN_WRITE_ROUTES.map(|(_, route)| route))
             .map(|route| (Method::HEAD, filled(route)));
@@ -1827,13 +1905,14 @@ mod tests {
                 }
             }
         }
-        // The paths probed are exactly those of the six route tables
+        // The paths probed are exactly those of the seven route tables
         // (which `registered` is tested against), not a prefix of them.
         let tables: std::collections::BTreeSet<String> = ADMIN_ROUTES
             .iter()
             .chain(&KEYSET_READ_ROUTES)
             .chain(&SOURCE_READ_ROUTES)
             .chain(&POLICY_READ_ROUTES)
+            .chain(&IDENTITY_READ_ROUTES)
             .chain(&OPERATOR_READ_ROUTES)
             .copied()
             .chain(ADMIN_WRITE_ROUTES.iter().map(|(_, route)| *route))
