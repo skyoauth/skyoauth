@@ -1,0 +1,475 @@
+# Proposal: S7, serving the admin router on a listener
+
+## 1. Status and what this note is
+
+Status: design note for the lead, 2026-12-12, written before any listener
+code; revised the same day with the lead's rulings on its first version.
+Docs only: no code, manifest, lock file, test, CI or contract change.
+Labels: **ruled (lead, 2026-12-12)** is a ruling on this note; **ruled**
+with another citation is a decision recorded elsewhere; **proposed** is a
+choice of this note, still open; **(inferred)** is a reading no text
+states; **(unverified)** is a claim not checked by running anything. Crate
+facts were read in the local Cargo registry cache at the locked versions
+(`axum` 0.8.9, `hyper` 1.12.0, `hyper-util` 0.1.21, `rustls` 0.23.46,
+`tokio` 1.54.1), not compiled.
+
+What S7 is (**ruled**, tasks §13 "D5 admin transport"; design §14):
+in-process rustls only; the peer identity is a typed request extension set
+only by the rustls acceptor; the admin router is never merged into the
+plaintext app (`127.0.0.1:8080`, API-001) and is served nowhere between S4
+and S7; the chain anchor must equal the credential's `trust_anchor_ref`.
+Today `admin_router()` (`service/src/admin_http/mod.rs`:1106) is named by
+no binary: `main` serves only `app()` on `SKYOAUTH_ADDR` (`listen`,
+`service/src/main.rs`:726-734), as `service/tests/admin_http_private.rs`
+pins. The structure and the S7a/S7b split below are **ruled (lead,
+2026-12-12)**.
+
+State of S6 (inferred from a search, unverified): no server TLS code on
+`main`. `ServerConfig` and `TlsAcceptor` appear only in the audit sink's
+test acceptor (`service/src/audit_sink/test_acceptor.rs`) and
+`service/tests/serve_audit_sink.rs`; `AdminPeer::from_peer_spki`
+(`service/src/admin_http/peer.rs`:55) has no caller outside tests and
+carries `expect(dead_code)`; `trust_anchor_ref` is format-checked and
+compared nowhere ([runtime-role split](runtime-role-split.md),
+"Neighbouring note: S6 trust-anchor enforcement"). S6 folds into S7b
+(**ruled (lead, 2026-12-12)**; the doc edits that needs: 2(g)7).
+
+## 2. Scope of S7
+
+**(a) Runtime sizing test** (**ruled** owner: tasks §13 "S4 write router:
+open tasks", item (d)). `main` uses `#[tokio::main]` (main.rs:96), so
+`max_blocking_threads` is tokio's default, 512. The blocking pool carries
+Stage A (`VALIDATION_WORKERS`, 2) and the in-transaction parses
+(`IN_TRANSACTION_WORKERS`, 2) of `service/src/trust/keyset.rs`:486-500,
+plus sqlx's host lookups and file reads (keyset.rs module docs, "Cost").
+The approve's `prepare_approval` parses a keyset create's projection on
+the Stage A pool (`service/src/operation/approval.rs`:346-351, :404), so
+approvals and uploads share Stage A's two permits. The unit test
+`both_pools_fit_far_inside_the_blocking_pool` (keyset.rs:2232) leaves the
+pin to the endpoint-wiring PR. **Proposed:** a library function
+`server_runtime()` (explicit multi-thread `Builder`,
+`max_blocking_threads(SERVER_MAX_BLOCKING_THREADS)`, 512 kept) that `main`
+calls.
+
+**(b) Configuration surface and the timeout bounds** (**ruled** need:
+tasks §13 "S7 router hardening: admin write timeouts": `AdminState`
+fields with defaults 5 s and 30 s, `service/src/admin_http/write.rs`
+:64-69, configured from S7's listener configuration). The same bullet
+records the defect: `set_config(..., true)` (write.rs:76-77) **replaces**
+a stricter role or database setting "unless S7 takes the minimum".
+**Proposed** variables (names follow `SKYOAUTH_ADDR`,
+`SKYOAUTH_LOCAL_SOCKET`, `SKYOAUTH_AUDIT_SINK_*`):
+
+| Variable | Meaning (proposed) | Default | Bounds (proposed) |
+| --- | --- | --- | --- |
+| `SKYOAUTH_ADMIN_ADDR` | bind address; unset: not served (one INFO line) | none (**ruled (lead, 2026-12-12)**) | resolves; not `SKYOAUTH_ADDR`'s address; WARN on a wildcard (10) |
+| `SKYOAUTH_ADMIN_TLS_CERT_FILE`, `..._KEY_FILE` | server chain and key, PEM | required with the address | PEM read as `audit_sink/config.rs` reads it |
+| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` | JSON object: each `trust_anchor_ref` to one CA bundle file (12) | required with the address | refs pass `is_valid_trust_anchor_ref`; no CA in two refs' bundles |
+| `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` | `lock_timeout` of writes and reads | 5000 | 1..=60000, at most the statement bound |
+| `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of writes and reads | 30000 | 1..=300000 |
+| `SKYOAUTH_ADMIN_MAX_CONNECTIONS` | TCP connections at once, handshakes included | 64 | 1..=1024 (`local_transport/mod.rs`:645) |
+
+Derived, not variables: the request deadline **D** = the pool's acquire
+timeout (`SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS`, default 10 s,
+`persistence/config.rs`:447) + the statement bound + 10 s, so D is 50 s
+by default and at most 610 s, never below a configurable bound (**ruled
+(lead, 2026-12-12)**: derived, no constant under configurable bounds); the
+in-flight request cap (11). Constants (proposed): handshake timeout 10 s;
+`hyper`'s `header_read_timeout` 10 s (3); connection lifetime 300 s,
+closing only between requests (3); drain grace 10 s (the local
+transport's `SHUTDOWN_GRACE`, `local_transport/mod.rs`:731; that transport
+has idle 10 s, deadline 30 s and transaction timeout 60 s, `Settings`,
+:590-620, and no connection lifetime). A partial configuration refuses the
+start, exit 1, naming the variable, never the value, before the server
+connects, as `listen_addr` does (main.rs:705-723); the audit sink's "never
+stops the server" (IR-053) is the sink's alone.
+
+The minimum (proposed): one statement reads the session's values (role
+and database defaults apply at session start) and sets the smaller, 0
+meaning "none", still `is_local`:
+
+```sql
+SELECT set_config('lock_timeout',
+         (CASE WHEN l.setting::bigint = 0 THEN $1
+               ELSE least(l.setting::bigint, $1) END)::text || 'ms', true),
+       set_config('statement_timeout',
+         (CASE WHEN s.setting::bigint = 0 THEN $2
+               ELSE least(s.setting::bigint, $2) END)::text || 'ms', true)
+FROM pg_settings l, pg_settings s
+WHERE l.name = 'lock_timeout' AND s.name = 'statement_timeout'
+```
+
+(unverified: `pg_settings.setting` in milliseconds for both on PostgreSQL
+15, tasks §13 "Runtime database role".)
+
+**(c) Bounding the reads outside a write's transaction** (**ruled** task:
+the same bullet, "Not bounded, for S7 to bound the same way"). Read in
+code: (1) `authenticate` (write.rs:472-483), autocommit on the pool, in the
+approve (`admin_http/approvals.rs`:118) and the keyset version create
+(`admin_http/keysets.rs`:299); (2) `prepare_approval(&state.pool, ...)`
+(approvals.rs:119; approval.rs:352); (3) every `GET`: `read_as`
+(`admin_http/operations.rs`:183, which today runs `pool.begin()` then `SET
+TRANSACTION`) and `begin_read` (`service/src/operation/read.rs`:337) under
+`read_operation` and `list_operations`. A read opens `BEGIN ISOLATION
+LEVEL REPEATABLE READ, READ ONLY` and only then runs the minimum statement
+(never `SET TRANSACTION` after a query, which PostgreSQL refuses) (**ruled
+(lead, 2026-12-12)**); the bounded pre-transaction reads use one bounded
+transaction each. `prepare_approval` is split so its reads end **before**
+the Stage A parse (proposed). The operation reads take the caller's
+transaction (proposed: `read_operation` and `list_operations` variants that
+take one), so the edge's anchored check (e) runs in it; the library's
+`authorize_reader` and `authorize_operator` are unchanged. A wait past a
+bound maps through `from_registry` to 503 `auth_unavailable`,
+`Retry-After: 1` (mod.rs:777), the operation reads included: verified,
+`from_operation_read` passes `Registry` to `from_registry`
+(`admin_http/error.rs`:559-568) and its unit test checks `57014`
+(:866-872).
+
+**(d) `admin_router()` extended with `.layer()` only** (**ruled**: tasks
+§13 "S7 router hardening"; `finish`, mod.rs:1211). **Proposed** layers:
+the request deadline (2) and the in-flight cap (11); no route added;
+`HEAD`, the `Allow` removal and `Cache-Control: no-store` unchanged. The
+peer is not a layer: see (e).
+
+**(e) The rustls acceptor and the peer** (**ruled**: D5; tasks §13
+"Canonical public identity": Ed25519 and P-256 only, every other key
+refused "at enrollment and at the handshake (the user, 2026-11-27, relayed
+by the lead)"; `docs/contracts/identity-registry.md`:876-881).
+
+- **Item 13, ruled (lead, 2026-12-12):** TLS 1.3 only on the admin
+  listener (both ends are ours); the `tls12` feature stays for the audit
+  sink's client. Client authentication mandatory; ALPN `http/1.1` only; no
+  tickets, no stateful resumption, no early data; the provider's default
+  suites. Owner-informational, not decided here: after PR 1 the
+  `aws-lc-rs` defaults offer X25519MLKEM768 last ([aws-lc-rs
+  plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes"); the
+  listener could prefer it, since TLS is outside the algorithm policy (U4,
+  `docs/proposals/signature-algorithm-policy.md`). These meet "What S7
+  must guarantee" in [the remote client proposal](operator-cli-remote.md).
+- **Item 1, ruled (lead, 2026-12-12):** a refused key fails the handshake.
+  S7 wraps `WebPkiClientVerifier`: after its chain check, the wrapper runs
+  `canonical_public_identity` on the leaf's SPKI
+  (`rustls::server::ParsedCertificate::subject_public_key_info()`, rustls
+  `webpki/verify.rs`:129-133), synchronous and database-free; a refusal
+  (P-384, RSA-2048, any other form) is a handshake error, so no HTTP byte
+  is exchanged. After the handshake the acceptor builds the `AdminPeer` by
+  `from_peer_spki` with the refs whose bundle the chain verifies under.
+- **Item 12, ruled (lead, 2026-12-12):** a `trust_anchor_ref` names a CA
+  **bundle** (for a rotation, old and new CA), so a rotation is not a flag
+  day; no CA may sit in two refs' bundles. Reconciled with "a trust anchor
+  reference is validated for format only, never resolved" (the lead,
+  2026-12-04; identity-registry.md:325-328): the registry still stores the
+  string as opaque and never resolves it; only the listener's deployment
+  configuration names bundles, and the edge compares the stored string
+  byte for byte with the configured names the chain verified under. If the
+  lead reads that comparison as a resolution, it goes back to the lead.
+- **Item 7, ruled (lead, 2026-12-12):** one anchored check per request at
+  the HTTP edge: in `run_write`'s transaction before its
+  `authenticate_operator`, in `read_as` and the operation reads'
+  transaction before they authorize, and at `prepare_approval`'s entry
+  (and the keyset create's `authenticate`). The check reads the
+  credential's `trust_anchor_ref` by `public_identity` and requires it to
+  be one of the peer's refs; a mismatch is 401 `unauthenticated`, which is
+  why `read_as` checks it **before** `authorize_operator` (which could
+  answer 200 or 403). The library's `authorize_operator` is unchanged.
+  Invariant: `admin_credential.public_identity` is `UNIQUE`
+  (`service/migrations/0005_operator.sql`:127) and `trust_anchor_ref` is
+  immutable (the `admin_credential_immutable` trigger, :438-442), so one check per request binds the credential every
+  later statement of that request finds.
+- **Item 6, ruled (lead, 2026-12-12):** no header, no `ConnectInfo`. A
+  crate-private per-connection service holds the connection's `AdminPeer`
+  and inserts a clone into each request's extensions before it calls the
+  router. The `admin_http_private.rs` pin that no `admin_http` file names
+  `remote_addr` or `ConnectInfo` (:283) stays unchanged; the per-source cap
+  (11) keeps the source address inside the accept loop under another name
+  and never in a request.
+
+**(f) Lifecycle, limits, logging:**
+
+- **Item 5, ruled (lead, 2026-12-12):** S7's own serve loop uses `hyper`'s
+  `server::conn::http1::Builder` directly (HTTP/1.1 only at the build
+  level), the router through `hyper_util::service::TowerToHyperService`,
+  with `hyper_util::rt::TokioTimer`. **Item 3, ruled:** direct `hyper` and
+  `hyper-util` edges are approved (both already locked, no new package, not
+  trust-widening); no per-read idle timer: `hyper`'s own
+  `header_read_timeout` bounds a slow head (it needs a timer,
+  `common/time.rs`:73-86, which `axum::serve` never sets, `serve/mod.rs`
+  :391; its timer starts when `hyper` polls for a request head,
+  `proto/h1/conn.rs`:216-235, so it bounds an idle keep-alive as well,
+  inferred and pinned by a test). The lifetime calls the connection's
+  `graceful_shutdown`, so it closes only between requests.
+- **Item 4, ruled:** connection tasks live in an S7-owned `JoinSet`. On
+  stop: stop accepting, `graceful_shutdown` every connection, wait the
+  grace, `abort_all` (a commit in flight is an unknown outcome the client
+  reconciles, API-162), join, then `pool.close()`, as the [socket's
+  shutdown](local-socket-binding.md#shutdown).
+- **Item 11, ruled:** per-source cap on in-flight handshakes (proposed 4)
+  and a handshake sub-budget (proposed a quarter of the connection limit);
+  the accept task spawns each handshake under its timeout, so a slow
+  handshake never blocks the accept. The in-flight request cap is below
+  the pool size: `max(1, SKYOAUTH_DATABASE_MAX_CONNECTIONS - 2)` (proposed;
+  8 by default), so the local socket, the mirror and the sink keep
+  connections; a request over it waits at most the acquire timeout, then
+  503 `auth_unavailable` with `Retry-After: 1` (nothing started).
+- **Item 2, ruled:** the deadline D on a write answers 503
+  `auth_unavailable` **without** `Retry-After` (outcome unknown, API-162):
+  it promises no rollback. On a read it answers 503 with `Retry-After: 1`
+  (proposed). D can still fire inside a write of many statements each under
+  the bound, or in the approve's unbounded Stage A wait; the unknown-outcome
+  answer is then the right one.
+- **Item 10, ruled:** API-001 applies: the admin address is for a private
+  network only, enforced by the deployment (T50.1, its NetworkPolicies); a
+  wildcard bind (`0.0.0.0`, `[::]`) logs a WARN at start; no default
+  address.
+- **Order** (proposed): bind after the HTTP listener, before the policy
+  mirror; serve after the mirror and the sink task's start, as the socket's
+  decided order ([binding slice](local-socket-binding.md), "Order in
+  `serve()`"); an early end stops the server as the HTTP listener's does
+  (`Ended`, main.rs:464-472).
+- **Limits** (proposed): `max_buf_size` set explicitly (64 KiB) to bound a
+  request head; bodies are bounded on raw bytes after the peer check
+  (write.rs:42-49).
+- **Logging** (proposed): an INFO line with the bound address; handshake
+  failures at DEBUG, a reason class only; never a certificate, key, file
+  content, SNI or peer identity (as `AdminPeer`'s `Debug`).
+
+**(g) Other S7-labelled items:**
+
+1. **Item 14, ruled (lead, 2026-12-12):** precondition (3) of
+   "Preconditions of S7 serving the admin router" (tasks §13 "S4 write
+   router: open tasks", (f): `ca_bundle_ref` and `reviewer_credential_ref`
+   not resolved within the tenant's `secret_namespace`) is **closed for
+   serving**: with no resolver, nothing resolves a reference, so nothing
+   resolves one across tenants. The resolver is a T11.8 and T23.2 gate, not
+   an S7 gate. The tasks text still says "(3) open" (edit in 7 below).
+2. The `FOR SHARE` starvation note (same bullet, (2)): stays a note.
+3. `GET /admin/v1/instance-identity` (tasks §13 "Instance identity read")
+   still has no route (a search of `service/src` after the merge of #346
+   finds none); the remote client sends it first on every connection.
+4. Single-object `GET`s, item (l): done (#346).
+5. **Item 9, ruled:** S7 fixes the remote client's wait defaults: its idle
+   and total waits must exceed D. Proposed numbers, written into [the
+   remote client proposal](operator-cli-remote.md), "Timeouts":
+   `--idle-wait` 60 s (above D's 50 s default) and `--total-wait` 180 s
+   (two handshakes, three reads and one write near D); a deployment that
+   raises the bounds raises both.
+6. `AdminState::new` keeps `DEFAULT_ALLOWED_ALGORITHMS` (OQ-TP-3).
+7. **Item 15, ruled:** the doc edits folding S6 into S7b needs (made in
+   S7b, listed here): tasks §13 "D5 admin transport" (:1033, "S6 is the
+   handshake and chain library; S7 serves the listener") and the same
+   phrase in design §14 (`docs/skyoauth-design.md`:806); tasks §13 "S4 write
+   router: open tasks" (:1039, "(3) open", item 14 above);
+   `docs/testing/conformance-layout.md`:210 (TEST); `docs/proposals/
+   runtime-role-split.md`:1135-1138 (the lead's picks for the split);
+   `docs/proposals/operator-cli-remote.md`:77-80, :106, :159, :205, :888 and
+   its :270 ("TLS 1.3 and 1.2"); code comments `admin_http/mod.rs`:28 and
+   `peer.rs`:45. An `expect(dead_code)` on the listener while S7a-4 leaves
+   it unused is accepted.
+
+## 3. What must precede it: the TLS crate decision
+
+**Ruled:** "Option A, one crypto provider" ([aws-lc-rs
+plan](aws-lc-rs-migration-plan.md), ruling 1); its PR 1 switches every TLS
+line at once and is shown to the user before merge (plan D1). PR 1 is
+**parked** until the user has seen it; today the service builds `ring`
+(tasks §13 "TLS dependency"; `service/Cargo.toml`:34).
+
+| S7 part | Depends on the TLS stack? |
+| --- | --- |
+| (a) runtime builder, sizing test | no |
+| (b) parsing, bounds, the minimum rule, D | no (PEM into rustls types is the only TLS part) |
+| (c) bounded reads, `BEGIN ... READ ONLY`, the anchored check's SQL | no |
+| (d) layers; (f) serve loop on `hyper`, `JoinSet`, caps, drain, logging | no |
+| listener over a sealed accepted-stream trait, stub acceptor in tests | no |
+| (e) `ServerConfig`, the verifier wrapper, bundles, ALPN, TLS 1.3 only | **yes** (provider defaults change in PR 1) |
+| tests with a real TLS client and the `_tls` fixtures | **yes** |
+
+**Split (ruled (lead, 2026-12-12)).** S7a is TLS-independent: everything
+marked "no", with a typed-peer stub acceptor under `test-support` only;
+`main` gets the runtime builder but serves **no** admin listener. S7b is
+the rustls acceptor on `aws-lc-rs` after PR 1, S6 folded in, the
+configuration read in `serve()`, and the real-TLS tests. Reasons: S7a's
+risk is reviewable now without provider churn; nothing is served before
+S7b.
+
+## 4. Test plan
+
+Database tests need `SKYOAUTH_IT_DATABASE_URL`, as
+`service/tests/admin_http_write_timeouts.rs`; no name matches the scenario
+pattern. Names are proposed.
+
+**(a) Runtime sizing (item 16, ruled: arithmetic and a source check).**
+Unit `the_server_runtime_pins_its_blocking_threads`:
+`SERVER_MAX_BLOCKING_THREADS >= VALIDATION_WORKERS +
+IN_TRANSACTION_WORKERS + 100 + BLOCKING_RESERVE` (100: the top of
+`SKYOAUTH_DATABASE_MAX_CONNECTIONS`, `persistence/config.rs`:54, one host
+lookup per concurrent connect, inferred; reserve 64), and a source check
+that `main` builds `server_runtime()`. No saturation test (tokio's
+`num_blocking_threads` needs `tokio_unstable`,
+`runtime/metrics/runtime.rs`:249-276). Stage A sharing, a library unit
+test in `operation::approval` (no database): with Stage A's two permits
+held (a `cfg(test)` hook in `trust::keyset`), the approval's keyset parse
+does not finish; once one is released it does, and an upload waits the
+same way. Pass: each bound holds; a hang past `HANG` fails.
+
+**(b) Configuration and timeouts.** Unit: an `effective_bound` table
+(session 0 takes the configured; smaller session wins; larger loses;
+clamp to 1..=`MAX_TIMEOUT_MILLIS`); D from the acquire and statement
+bounds (50 s by default, never below either); the parser (unset gives 5000
+and 30000; ends accepted; below, above, not a number, not UTF-8, lock above
+statement refused, naming the variable, not the value). Database, each
+test with **its own role** (created per test, granted the runtime
+privileges, then `ALTER ROLE ... SET`; item 16), a fresh pool on it:
+
+- `a_stricter_role_lock_timeout_wins`: role `lock_timeout` 150 ms, state
+  5 s, a second session holds the tenant row `FOR UPDATE`: the short
+  disable answers 503, `{"error":"auth_unavailable"}`, `Retry-After: 1`,
+  after at least 150 ms and under 2 s; the source's `revision` and the
+  audit event count unchanged.
+- `a_looser_role_lock_timeout_is_capped` (role 60 s, state 200 ms) and
+  `a_role_without_lock_timeout_takes_the_configured_one` (role 0, state
+  200 ms): the same 503, at least 200 ms, under 5 s.
+- The three for `statement_timeout` with a probe running `pg_sleep(1)`:
+  role 300 ms beats state 30 s; role 60 s capped by state 300 ms; role 0
+  takes state.
+- `the_session_settings_survive_the_write`: pool of one connection; after
+  a write `SHOW lock_timeout` and `SHOW statement_timeout` answer the
+  role's values.
+
+**(c) Reads.** A second session holds `LOCK TABLE admin_credential IN
+ACCESS EXCLUSIVE MODE`, state lock 200 ms: every path of the five read
+tables (`ADMIN_ROUTES`, `KEYSET_READ_ROUTES`, `SOURCE_READ_ROUTES`,
+`POLICY_READ_ROUTES`, `OPERATOR_READ_ROUTES`) answers 503
+`auth_unavailable`, `Retry-After: 1`, within [200 ms, 2 s); the approve
+and the keyset version create the same, writing nothing; after the holder
+ends, the same requests answer as before; a read's transaction is
+`REPEATABLE READ` and `READ ONLY` (`SHOW transaction_isolation` and
+`transaction_read_only` inside it).
+
+**(d) Layers.** `a_wrong_method_answers_no_allow_header` and
+`a_routes_own_answers_carry_no_allow_header` against the router with S7's
+layers; a write held past D answers 503 **without** `Retry-After`, a read
+503 with `Retry-After: 1`, both `Cache-Control: no-store`, no `Allow`.
+
+**Peer identity only from the acceptor.** S7a, plain TCP, stub acceptor: a
+connection without a peer answers 401 `unauthenticated` on every path and
+method of the route tables, also with `X-Client-Cert`,
+`X-Forwarded-Client-Cert`, `Authorization: Bearer <a JWT>`, a cookie, a
+query and a body naming an enrolled identity; two keep-alive connections
+with different peers, requests interleaved, each answered as its own
+connection's peer (the policy `GET` 200 for an instance `security_admin`,
+403 for a tenant `trust_admin`); a peer whose refs do not hold its
+credential's `trust_anchor_ref` is 401 on a route where its binding would
+otherwise give 200 or 403 (the anchor first). Source checks: `AdminPeer`
+built only by `from_peer_spki` (called only from the acceptor module) and
+`test-support`; the trait sealed (a dependent crate implementing it fails
+to compile); `app()` merges nothing; the `remote_addr` and `ConnectInfo`
+pin unchanged. S7b, a rustls client, the `_tls` fixtures, the clock fixed
+as `audit_sink/test_acceptor.rs` does: no client certificate, a client
+under a CA in no configured bundle, an expired client, `client_p384` and
+`client_rsa2048` each fail the handshake with no HTTP byte (item 1);
+`client_ed25519` and `client_p256` under the matching ref answer 200; a ref
+whose bundle holds two CAs accepts a client of each; a CA in two refs'
+bundles refuses the start; a TLS 1.2-only client and ALPN `h2` alone fail;
+a second connection is a full handshake and no ticket is sent; every
+response has `Content-Length`, no chunked `Transfer-Encoding`, no
+`Content-Encoding`, and the connection stays open after a request without
+`Connection: close`.
+
+**(f) Lifecycle and limits.** S7a, stub: with limit N the (N+1)th
+connection is not served until one closes; past the per-source cap a
+source's next handshake waits while another source's proceeds; a stalled
+handshake closes at its bound and returns its permit; a head not finished
+within `header_read_timeout` closes the connection, and so does an idle
+keep-alive past it (pins the inferred timer start); **a handler slower than
+that bound still answers** (item 3); at the lifetime an in-flight request
+is answered and the connection closes after it; requests over the in-flight
+cap wait, then 503 with `Retry-After: 1`. S7b, the binary:
+`SKYOAUTH_ADMIN_ADDR` in use exits 1 before the mirror writes; a partial
+configuration exits 1 naming the variable only; unset logs one INFO line;
+a wildcard address logs the WARN; on SIGTERM an in-flight request is
+answered within the grace, one held past it is aborted (its task gone from
+the `JoinSet`), the pool closes, exit 0; captured logs
+(`service/tests/log_capture`) hold no certificate, key, file content or
+identity.
+
+**Files TEST would own** (listed, not edited; owner unverified where no
+text names it):
+
+- `service/tests/admin_http_private.rs`: "`main.rs` names neither" and
+  `from_peer_spki`'s `expect(dead_code)` change with S7b; the "two places"
+  check changes with S7a's stub; the `remote_addr` and `ConnectInfo` pin
+  does not change (owner unverified).
+- `service/tests/ungated_writes_private.rs`: the `tokio-rustls` pin, named
+  protected in [the aws-lc-rs plan](aws-lc-rs-migration-plan.md), section
+  7, and a pin of the new `hyper` and `hyper-util` lines (proposed).
+- `service/tests/common/mod.rs`, `service/tests/runtime_server/mod.rs`
+  (`spawn_until_listening` waits for a "listening" line a second listener
+  would also print), `service/tests/shutdown.rs`,
+  `service/tests/serve_start.rs` (owner unverified).
+- `tests/security/a22_wire.rs`, `tests/security/a49_wire.rs`,
+  `tests/conformance/scenarios.toml`, `docs/testing/conformance-layout.md`.
+- `tests/conformance/fixtures/_tls/tls.test-key.json` and
+  `scripts/ci/gen-tls-fixtures.mjs`: to add an expired client certificate,
+  a client certificate under `unrelated_ca` (none exists: the fixture has
+  only `server_unrelated_ca` under it) and a second client CA for the
+  bundle and mismatch cases.
+
+## 5. Questions for the lead, and the rulings
+
+Resolved by the lead's rulings (2026-12-12), recorded above: the split
+(section 3); S6 folded into S7b (2(g)7); Q5, the header timeout, by item 3
+(direct `hyper` and `hyper-util` edges, the lead's call; not the aws-lc-rs
+plan's ruling 3, which governs that plan's provider PRs); Q10, a refused
+key, by item 1 (the handshake fails; no 401 per request); Q12, the
+deadline, by item 2 (no rollback promised); items 4-16 as marked in
+section 2 and 4. Still open, each with a recommendation:
+
+1. **Unset `SKYOAUTH_ADMIN_ADDR`: not served, or refuse?** Recommended:
+   not served, one INFO line (the socket stays the bootstrap and recovery
+   path); a partial configuration refuses.
+2. **Separate read bounds?** Recommended: no, the same two values.
+3. **The same override elsewhere** (`local_transport/ops.rs`:47,
+   `persistence/registry/mirror.rs`:223, the audit sink cursor).
+   Recommended: out of S7, a follow-up note.
+4. **The instance-identity route** (2(g)3). Recommended: its own small
+   S4-family PR before S7b.
+5. **The plaintext app has no header timeout or connection cap either**
+   (`axum::serve`). Recommended: a follow-up, not S7.
+6. **A read's deadline answer:** 503 with `Retry-After: 1` (proposed in
+   2(f)), or the write's unknown-outcome answer for every route?
+   Recommended: `Retry-After: 1` for reads, since a read writes nothing.
+7. **Prefer X25519MLKEM768 on the admin listener after PR 1?** For the
+   owner, informational (item 13); recommended: decide with PR 1.
+
+## 6. Rollout: order of PRs and size
+
+1. **S7a-1, runtime builder and sizing tests** (small).
+2. **S7a-2, the minimum statement in `run_write`, the parser and D**
+   (medium; not yet read by `serve()`).
+3. **S7a-3, bounded reads and the anchored check** (large: `BEGIN ...
+   READ ONLY` in `read_as`, the operation reads on the caller's
+   transaction, bounded `authenticate`, the `prepare_approval` split, the
+   check in `run_write`, `read_as`, the operation reads and the approve).
+4. **S7a-4, the serve loop** (large: the direct `hyper` and `hyper-util`
+   edges, the sealed trait, the per-connection peer service, `JoinSet`,
+   caps, header timeout, lifetime, deadline and in-flight layers, drain,
+   the stub acceptor; source checks amended by TEST; `expect(dead_code)`
+   on the unused listener).
+5. **Instance-identity route** (small).
+6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
+7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only
+   `ServerConfig`, the verifier wrapper, bundles, configuration in
+   `serve()`, the doc edits of 2(g)7, real-TLS tests, the fixtures TEST
+   adds). The resolver (T11.8, T23.2) is not on this path (item 14).
+
+## Not verified
+
+- Nothing was built or run but the docs checks; crate behaviour
+  (`hyper`'s timer rule and timer start, `graceful_shutdown`,
+  `ParsedCertificate`, `TowerToHyperService`, the tokio metrics gate) was
+  read in the registry cache only.
+- `pg_settings` units; `set_config` inside a `READ ONLY` transaction
+  (believed allowed); the per-test role's grants through the existing
+  harness.
+- That no S6 work is in flight elsewhere; the owners marked unverified.

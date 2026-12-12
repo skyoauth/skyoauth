@@ -545,6 +545,14 @@ have committed; the client cannot say what), after a read exit 6.
 defaults 100 and 10. **The defaults are placeholders until S7** (lead,
 2026-12-03, N12): D2's defaults fit the local transport's limits, and the
 listener's own deadlines are not defined yet; S7 fixes them.
+**S7's numbers** (ruled (lead, 2026-12-12): S7 fixes them, and both waits
+must exceed the server's request deadline; the numbers are proposed in
+[the S7 listener note](s7-admin-listener.md), not yet decided): the
+listener's deadline is the pool's acquire timeout plus the statement
+bound plus 10 s, 50 s with the defaults, at most 610 s; so `--idle-wait`
+defaults to 60 (a write's response may come only after the deadline) and
+`--total-wait` to 180 (two handshakes, three reads and one write near the
+deadline). A deployment that raises the listener's bounds raises both.
 
 - `--total-wait` is a **total deadline for the whole command**, from
   before the name is resolved to the last byte read, across both
