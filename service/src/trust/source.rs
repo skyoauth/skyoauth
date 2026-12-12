@@ -543,7 +543,11 @@
 //!   `jwks` entry, the degraded health signal and the fetches themselves
 //!   (IR-152; T11.2, T11.8).
 //! - `ca_bundle_ref` and `reviewer_credential_ref` resolution within the
-//!   tenant's secret namespace (IR-034), and the other source rules of
+//!   tenant's secret namespace (IR-034; the resolver's contract, no code
+//!   yet, is in the tasks' S4 write router open task (f)(3): the one entry
+//!   is `resolve(tenant.secret_namespace, reference)`, the namespace read
+//!   from the tenant row at resolve time, no namespace in a reference, no
+//!   instance-wide fallback, fail closed), and the other source rules of
 //!   T11.1 and T11.8. The tenant's status is read by the gated writes and
 //!   their approval only (see "The gate"); the ungated `create_source` and
 //!   `update_source`, test-only, read none.
