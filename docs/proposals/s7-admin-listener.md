@@ -1494,7 +1494,9 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    step: the `main.rs names neither` pin
    (`service/tests/admin_http_private.rs`), the "listening" wait of
    `service/tests/runtime_server/mod.rs` (owners unverified).
-6. **TEST: scenario evidence** (protected): `tests/security/a22_wire.rs`
+6. **TEST: scenario evidence** (protected; the `conformance-layout.md`
+   :210 wording edit of the S6 fold rides in this PR, which follows
+   S7b-4, not S7b-4 itself): `tests/security/a22_wire.rs`
    and `a49_wire.rs` (their S6 comments, and stages over a real TLS
    connection if TEST adds them), `tests/conformance/scenarios.toml`,
    `docs/testing/conformance-layout.md` :210; the `hyper` and

@@ -637,7 +637,13 @@ point cases of `jwk/point.rs`).
   must still be amended with the edge, as the proposal said for `ring`.
 - **TLS configuration:** `rustls::crypto::aws_lc_rs::default_provider()`
   in place of the `ring` one; TLS 1.3 and 1.2, the `--ca` trust only,
-  `Resumption::disabled()`, no early data, ALPN `http/1.1`: unchanged.
+  `Resumption::disabled()`, no early data, ALPN `http/1.1`: unchanged
+  for the other clients of this plan. **The remote operator client's step
+  is TLS 1.3 only** (ruled, lead, 2026-12-12: it talks only to the admin
+  listener, which is TLS 1.3 only; [the client note](operator-cli-remote.md),
+  "TLS configuration"; its S9a acceptance test refuses a TLS 1.2-only
+  server), so its provider step sets the protocol versions to TLS 1.3
+  alone.
   The client now also offers X25519MLKEM768 (last) and verifies P-521
   server signatures (section 4); the S7 listener's choices decide what is
   used.
