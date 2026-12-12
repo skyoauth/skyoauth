@@ -31,7 +31,10 @@ amendment moved their lines; the citations into
 [operator-cli-remote](operator-cli-remote.md) follow this PR's edit of
 it. The citations into `service/src/local_transport/mod.rs` were read
 again and re-pinned at `main` `452b20c`, after the restore issue took the
-replacement key's DER (#287) and moved their lines.
+replacement key's DER (#287) and moved their lines. The citation into
+`service/src/admin_http/peer.rs` was read again and re-pinned at `main`
+`6e54ddb`, after the anchored check at the admin edge (#360) gave
+`from_peer_spki` the trust anchor references and moved its lines.
 
 ## Who decided what
 
@@ -140,8 +143,9 @@ kinds take theirs from elsewhere:
    Not served: the admin router exposes no write
    (`service/src/admin_http/mod.rs`:32-39).
 3. **The admin handshake:** `AdminPeer::from_peer_spki`
-   (`service/src/admin_http/peer.rs`:39-58) derives the peer identity the
-   same way; not yet called (no rustls acceptor until S6, :45-47).
+   (`service/src/admin_http/peer.rs`:83-114) derives the peer identity the
+   same way; not yet called (no rustls acceptor until S7b, into which S6
+   is folded; the docs at :96-98 still name S6).
 4. **Online operator credential writers:** take the DER key and derive the
    identity (identity-registry §7.3 "Checkers", :790-794); not served.
 5. **Recovery key** (bootstrap, the restore plan's new key at issue and

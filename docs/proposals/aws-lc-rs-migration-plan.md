@@ -636,8 +636,18 @@ point cases of `jwk/point.rs`).
   `cargo tree -e features`), so the manifest comment's "Without `alloc`"
   must still be amended with the edge, as the proposal said for `ring`.
 - **TLS configuration:** `rustls::crypto::aws_lc_rs::default_provider()`
-  in place of the `ring` one; TLS 1.3 and 1.2, the `--ca` trust only,
-  `Resumption::disabled()`, no early data, ALPN `http/1.1`: unchanged.
+  in place of the `ring` one; the protocol versions stay TLS 1.3 and 1.2
+  for the clients that have them. **The remote operator client's step
+  is TLS 1.3 only** (ruled, lead, 2026-12-12: it talks only to the admin
+  listener, which is TLS 1.3 only; [the client note](operator-cli-remote.md),
+  "TLS configuration"; its S9a acceptance test refuses a TLS 1.2-only
+  server), so its provider step sets the protocol versions to TLS 1.3
+  alone. This plan compares the clients on the protocol versions only:
+  every client keeps its other existing connection settings (trust roots,
+  resumption, early data, ALPN: the syslog sink's defaults, PostgreSQL's
+  `webpki-roots`), and the remote operator client's own (the `--ca` trust
+  only, `Resumption::disabled()`, no early data, ALPN `http/1.1`) are
+  S9a's, in the client note.
   The client now also offers X25519MLKEM768 (last) and verifies P-521
   server signatures (section 4); the S7 listener's choices decide what is
   used.
