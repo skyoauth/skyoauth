@@ -225,7 +225,8 @@ the router under the deadline of the request's route class, outside the
 router (`admin_http/serve.rs`; a layer cannot see the class before the
 router matches, and the answer past D goes through the router's own
 response layer), so `admin_router()` is unchanged; the in-flight cap
-(11) is S7b's.
+(11), done in S7b-1, is not a layer either: the same per-connection
+service takes its permit before the deadline starts (7.3).
 
 **(e) The rustls acceptor and the peer** (**ruled**: D5; tasks §13
 "Canonical public identity": Ed25519 and P-256 only, every other key
@@ -396,7 +397,10 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   connections; a request over it waits at most the acquire timeout, then
   503 `auth_unavailable` with `Retry-After: 1` (nothing started).
   Superseded by the lead's ruling Q11 (7.3): no wait, the 503 at once;
-  and over the per-source cap the stream is closed at once (Q10).
+  and over the per-source cap the stream is closed at once (Q10). Done in
+  S7b-1 (`admin_http/serve.rs`, as 7.3 describes it): both handshake caps
+  and the in-flight request cap, `ServeLimits` fields of 4 and 8 by
+  default; the sub-budget derived from the connection limit.
 - **Item 2, ruled:** the deadline D on a write answers 503
   `auth_unavailable` **without** `Retry-After` (outcome unknown, API-162):
   it promises no rollback. On a read it answers 503 with `Retry-After: 1`
@@ -738,7 +742,8 @@ Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
    `hyper` (`http1`, `server`) and `hyper-util` (`service`, `tokio`)
    edges change only `Cargo.lock`'s edges. Not in S7a-4: the per-source
    handshake cap and the in-flight request cap (item 11): both are S7b
-   work (or a named task row when S7b is cut), not dropped. The Stage A
+   work (or a named task row when S7b is cut), not dropped; done in S7b-1
+   (7.3, 7.5). The Stage A
    wait has no bound of its own: only the class's deadline limits it
    (accepted, lead, 2026-12-12).
 5. **Instance-identity route** (small). Done (2(g)3).
@@ -1083,6 +1088,16 @@ accept arm after the connection slot (pick):
 - Both are `ServeLimits` fields with bounds and `with_*` setters like
   the others, not variables (pick).
 
+Done in S7b-1 (`admin_http/serve.rs`, as above): the per-source cap is a
+`ServeLimits` field, `with_handshakes_per_source`, 4 by default, 1 to 64;
+the sub-budget is derived from the connection limit
+(`ServeLimits::handshake_budget`, `max(1, max_connections / 4)`, 16 by
+default), not a field of its own (pick), so it follows the connection
+limit and never exceeds it. A stream takes its slot, then its source's
+count, then a sub-budget permit; the count and the permit are dropped
+together when the handshake ends. One consequence: under a connection
+limit below 8 the sub-budget is 1, so handshakes run one at a time.
+
 **In-flight request cap** (item 11, proposed `max(1,
 SKYOAUTH_DATABASE_MAX_CONNECTIONS - 2)`, 8 by default). **Ruled (lead,
 2026-12-12, Q11):** no queueing: neither of the two waits proposed
@@ -1121,6 +1136,14 @@ cap adds no wait for the client: its waits (2(g)5, item 9) need to cover
 only its class's D, and a full cap costs it one fast 503 with
 `Retry-After: 1`: exit 1, after a read or a write, and the operator may
 run the command again (ruled, above).
+
+Done in S7b-1, where above: the cap is a `ServeLimits` field,
+`with_requests_in_flight`, 8 by default, 1 to 1024; it is not derived
+from `SKYOAUTH_DATABASE_MAX_CONNECTIONS` in this PR (the default is that
+formula's value at the pool's default size), and the wiring of S7b-4 sets
+it from the configuration if it should follow the pool. The 503 is
+answered by the serve loop itself (`in_flight_cap_full`), before the
+router: the field is set with `insert`, so exactly once.
 
 **The drain** (S7a-4 leftover; done). Before the ruling, the drain
 waited for the `JoinSet` up to `Deadlines::longest()` (130 s by default,
@@ -1200,7 +1223,8 @@ tests green.
 The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
 7.3); no S7b PR carries a drain part.
 
-1. **S7b-1, the caps** (code; TLS-independent, may precede #356). The
+1. **S7b-1, the caps** (code; TLS-independent, may precede #356; done,
+   as 7.3 records). The
    per-source handshake cap (over it, the stream closed at once, Q10)
    with the handshake sub-budget of item 11, which sits at the same place
    in the accept arm (pick: in this PR), and the in-flight request cap
@@ -1215,7 +1239,18 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    `auth_unavailable` with exactly one `Retry-After: 1` field, a write
    too, nothing started
    (no store access, no audit event), and a request after a permit is
-   freed is served. No protected path.
+   freed is served. No protected path. As built, in `serve.rs`'s unit
+   tests: `a_source_past_its_cap_is_closed_at_once_while_another_proceeds`
+   (where `127.0.0.2` cannot be bound, its second-source part is skipped
+   with a message rather than failed; it binds on Linux, where all of
+   `127.0.0.0/8` is loopback),
+   `a_handshakes_end_frees_its_count_and_its_budget`,
+   `past_the_handshake_sub_budget_a_new_stream_is_closed_at_once`,
+   `a_full_in_flight_cap_answers_503_at_once_and_starts_nothing` (its
+   handlers count their calls: none while the cap is full),
+   `a_source_is_the_peers_address_and_a_mapped_one_reads_as_ipv4`,
+   `a_sources_entry_is_removed_when_its_last_handshake_ends` and the
+   bounds in `the_limits_are_bounded`.
 2. **TEST: the fixtures** (protected: `tests/conformance/fixtures/_tls`,
    `docs/testing/conformance-layout.md`; with
    `scripts/ci/gen-tls-fixtures.mjs`): after #356's own additions

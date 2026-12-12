@@ -633,6 +633,13 @@ codes and their statuses are the admin wire error catalogue's,
   before its write: a keyset version create and an approve) MUST answer
   503 `auth_unavailable`: a write without `Retry-After`, as its outcome is
   unknown, and a read with `Retry-After: 1`, as a read writes nothing.
+  A request that finds the admin listener's in-flight request cap full
+  (the requests it runs at once across all its connections, 8 by
+  default) MUST answer at once 503 `auth_unavailable` with exactly one
+  `Retry-After` field, of value `1`, whatever its route, a write
+  included: nothing of the request was started (no store access, no audit
+  event), so a later retry is safe for every route; it never waits for
+  room under the cap.
   A write still in flight when the listener stops at the end of its drain
   grace gets no answer, its connection dropped: its outcome is unknown,
   as for that 503. The admin listener serves HTTP/1.1 only: a request in
