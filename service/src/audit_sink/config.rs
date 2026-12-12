@@ -46,13 +46,13 @@ pub const CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE";
 const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
 
 /// The largest file the audit sink variables may name, 1 MiB.
-const MAX_FILE_SIZE: u64 = 1024 * 1024;
+pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// The labels a certificate file's PEM sections may carry.
-const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
+pub(crate) const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
 /// The labels the key file's one PEM section may carry: PKCS#8, SEC 1 and
 /// PKCS#1.
-const KEY_LABELS: &[&str] = &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"];
+pub(crate) const KEY_LABELS: &[&str] = &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"];
 
 /// A host or server name, in the form the digest writes it. No `Debug`:
 /// it would print the name.
@@ -519,7 +519,7 @@ fn parse_name(name: &str) -> Option<Name> {
 /// read or is not a regular file (opening a FIFO blocks until a writer
 /// comes, and a device need not end). A symbolic link to a regular file is
 /// read.
-fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -538,7 +538,7 @@ fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
 /// a section whose label it does not know (`ENCRYPTED PRIVATE KEY`,
 /// `TRUSTED CERTIFICATE`), so this is what refuses one, and a `-----BEGIN`
 /// the parser would not see as a section start (after white space) too.
-fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
+pub(crate) fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
     const BEGIN: &[u8] = b"-----BEGIN";
     pem.split(|byte| matches!(byte, b'\n' | b'\r')).all(|line| {
         !line.windows(BEGIN.len()).any(|window| window == BEGIN)
