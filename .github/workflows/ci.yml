@@ -203,7 +203,7 @@ jobs:
           fi
           node --test "${tests[@]}"
 
-      # The golden transcripts under tests/demo (today four, m1a/m1a-5.jsonl,
+      # The golden transcripts under tests/demo (today five, m1a/m1a-3.jsonl, m1a/m1a-5.jsonl,
       # m1a/m1a-6.jsonl, m1a/m1a-8.jsonl and m1a/m1a-9.jsonl)
       # and the sample, against the values of every
       # committed test key (--secret-file: the recovery seeds, the TLS keys'
