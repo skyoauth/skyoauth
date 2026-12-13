@@ -1,5 +1,5 @@
-//! A `tracing` capture for the audit sink's unit tests that holds under
-//! parallel test threads.
+//! A `tracing` capture for the audit sink's unit tests (and the admin serve
+//! loop's) that holds under parallel test threads.
 //!
 //! A scoped subscriber (`tracing::subscriber::set_default`) is not enough:
 //! `tracing` caches each callsite's interest process-wide, and a callsite
@@ -34,7 +34,7 @@ thread_local! {
 
 /// Captures, until dropped, every line this crate logs on the current
 /// thread.
-pub(super) struct Capture {
+pub(crate) struct Capture {
     /// A capture belongs to its thread.
     _thread: std::marker::PhantomData<*const ()>,
 }
@@ -42,7 +42,7 @@ pub(super) struct Capture {
 impl Capture {
     /// Captures this crate's lines only (a test's own `sqlx` statements
     /// stay out).
-    pub(super) fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self::begin(false)
     }
 
@@ -62,7 +62,7 @@ impl Capture {
     }
 
     /// The lines captured so far.
-    pub(super) fn logs(&self) -> String {
+    pub(crate) fn logs(&self) -> String {
         let bytes = BUFFER.with(|buffer| buffer.borrow().clone().unwrap_or_default());
         String::from_utf8(bytes).expect("the log lines are UTF-8")
     }

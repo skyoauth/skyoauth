@@ -75,4 +75,4 @@ pub use validate::{StepKind, ValidateError, validate};
 #[cfg(test)]
 pub(crate) mod test_acceptor;
 #[cfg(test)]
-mod test_logs;
+pub(crate) mod test_logs;

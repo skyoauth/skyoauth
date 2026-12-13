@@ -9,7 +9,11 @@
 //! the whole module carries an `expect(dead_code)` outside `cfg(test)`
 //! (`mod serve` in the module root), as `AdminPeer::from_peer_spki` does.
 //! The unit tests run it over real sockets with a stub acceptor (`stub`,
-//! `cfg(test)` only).
+//! `cfg(test)` only). The loop takes its streams through a private seam,
+//! `AcceptSource` (the bound [`TcpListener`] in production; in the tests
+//! also a listener that fails on cue), and a test build counts the tasks
+//! its `JoinSet` holds (`Held`, a gauge that is nothing outside a test
+//! build); [`serve`] keeps its [`TcpListener`].
 //!
 //! # The loop
 //!
@@ -25,7 +29,14 @@
 //! head and an idle keep-alive alike; a read buffer of [`MAX_BUF_SIZE`]). The bodies keep the router's
 //! own bounds (`WRITE_BODY_LIMIT`, `KEYSET_UPLOAD_BODY_LIMIT`), and their
 //! read is bounded in time (the body read timeout, below). The slot is
-//! freed when the task ends.
+//! freed when the task ends, and the loop reaps the ended task from its
+//! `JoinSet` as it runs (a task that panicked is logged at WARN), so the
+//! set holds only live connections.
+//!
+//! **A failed accept** (descriptors exhausted, say) is retried after
+//! `ACCEPT_BACKOFF` (50 ms), so a persistent error does not spin. The
+//! backoff yields to the shutdown future: one that resolves during it ends
+//! the loop at once, and the drain starts without waiting the backoff out.
 //!
 //! **The handshake caps** (S7b-1, the note's 7.3). After its slot, the
 //! stream's handshake takes a count of its source (the per-source handshake
@@ -144,13 +155,14 @@
 //!
 //! # The drain
 //!
-//! When the shutdown future resolves, the loop stops accepting (the
-//! listener is dropped) and every connection's `graceful_shutdown` runs:
-//! idle keep-alive connections, those that have sent no HTTP byte and
-//! handshakes close at once, a request in
-//! flight may be answered (with `Connection: close`). The loop waits for
-//! the `JoinSet` to empty for at most the drain grace (a [`ServeLimits`]
-//! limit, 10 s by default, below a typical pod termination grace, and at
+//! When the shutdown future resolves (during an accept's backoff too), the
+//! loop stops accepting (the listener is dropped) and every connection's
+//! `graceful_shutdown` runs: idle keep-alive connections, those that have
+//! sent no HTTP byte and handshakes close at once, a request in flight may
+//! be answered (with `Connection: close`). The loop waits for the `JoinSet`
+//! to empty (reaping each task) for at most the drain grace (a
+//! [`ServeLimits`] limit, 10 s by default, below a typical pod termination
+//! grace, and at
 //! most the longest D), then aborts the tasks left and joins them, so the
 //! drain ends within the grace plus the abort. An aborted request's
 //! connection is dropped unanswered: for a write that is an unknown
@@ -242,8 +254,75 @@ pub(crate) trait Accepted: sealed::Sealed + Send + 'static {
 pub(crate) const MAX_BUF_SIZE: usize = 64 * 1024;
 
 /// How long the loop waits after a failed `accept` (descriptors exhausted,
-/// say) before it accepts again, so a persistent error does not spin.
+/// say) before it accepts again, so a persistent error does not spin. The
+/// wait yields to the shutdown future: one that resolves during it ends the
+/// loop at once, without waiting the backoff out.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Where the loop takes its streams from: the bound [`TcpListener`] in
+/// production, and in a test build also a test double that fails on cue.
+/// Private: the loop that is generic over it, `serve_loop`, is too, and
+/// [`serve`] and `serve_router` take a [`TcpListener`].
+trait AcceptSource {
+    /// The next stream and its peer's address, or the error of a failed
+    /// accept.
+    fn accept(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl AcceptSource for TcpListener {
+    fn accept(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send {
+        Self::accept(self)
+    }
+}
+
+/// The test build's gauge of the tasks the loop's [`JoinSet`] holds: up by
+/// one at each spawn, down by one at each task reaped (by the loop's
+/// reaping arm or by the drain), observed by the unit tests through their
+/// entry to `serve_loop`. `None` (what `serve_router` passes) counts
+/// nothing.
+#[cfg(test)]
+struct Held(Option<Arc<std::sync::atomic::AtomicUsize>>);
+
+#[cfg(test)]
+impl Held {
+    /// The gauge that counts nothing.
+    fn none() -> Self {
+        Self(None)
+    }
+
+    /// A task was spawned into the set.
+    fn spawned(&self) {
+        if let Some(count) = &self.0 {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A task was reaped from the set.
+    fn reaped(&self) {
+        if let Some(count) = &self.0 {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Outside a test build the gauge is nothing: no field, and its hooks do
+/// nothing.
+#[cfg(not(test))]
+struct Held;
+
+#[cfg(not(test))]
+impl Held {
+    /// The gauge, which is nothing outside a test build.
+    fn none() -> Self {
+        Self
+    }
+
+    /// Nothing outside a test build.
+    fn spawned(&self) {}
+
+    /// Nothing outside a test build.
+    fn reaped(&self) {}
+}
 
 /// The bounds of [`ServeLimits::with_max_connections`]
 /// (`local_transport`'s, the note's `SKYOAUTH_ADMIN_MAX_CONNECTIONS`).
@@ -1187,7 +1266,8 @@ pub(crate) async fn serve<A, H, F>(
     .await;
 }
 
-/// [`serve`] of any router with `deadlines`: the loop itself.
+/// [`serve`] of any router with `deadlines`: the loop (`serve_loop`) on
+/// `listener`.
 pub(in crate::admin_http) async fn serve_router<A, H, F>(
     listener: TcpListener,
     handshake: H,
@@ -1196,6 +1276,34 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
     limits: ServeLimits,
     shutdown: impl Future<Output = ()>,
 ) where
+    A: Accepted,
+    H: Fn(TcpStream) -> F,
+    F: Future<Output = Option<A>> + Send + 'static,
+{
+    serve_loop(
+        listener,
+        handshake,
+        router,
+        deadlines,
+        limits,
+        shutdown,
+        Held::none(),
+    )
+    .await;
+}
+
+/// The loop itself, on any [`AcceptSource`]; `held` is the test build's
+/// gauge of the tasks the `JoinSet` holds (nothing outside a test build).
+async fn serve_loop<L, A, H, F>(
+    listener: L,
+    handshake: H,
+    router: Router,
+    deadlines: Deadlines,
+    limits: ServeLimits,
+    shutdown: impl Future<Output = ()>,
+    held: Held,
+) where
+    L: AcceptSource,
     A: Accepted,
     H: Fn(TcpStream) -> F,
     F: Future<Output = Option<A>> + Send + 'static,
@@ -1210,6 +1318,7 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
             biased;
             () = &mut shutdown => break,
             Some(ended) = connections.join_next() => {
+                held.reaped();
                 if ended.is_err_and(|err| err.is_panic()) {
                     tracing::warn!("an admin connection task panicked");
                 }
@@ -1229,13 +1338,20 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
                             limits,
                             stopped.clone(),
                         ));
+                        held.spawned();
                     }
                     // Closed at once, holding nothing.
                     None => drop(stream),
                 },
                 Err(_) => {
                     tracing::debug!("the admin listener failed to accept");
-                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    // The backoff yields to the shutdown: one that resolves
+                    // during it ends the loop at once.
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break,
+                        () = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                    }
                 }
             },
         }
@@ -1243,13 +1359,17 @@ pub(in crate::admin_http) async fn serve_router<A, H, F>(
     drop(listener);
     stop.send_replace(true);
     let drained = tokio::time::timeout(limits.drain_grace(&deadlines), async {
-        while connections.join_next().await.is_some() {}
+        while connections.join_next().await.is_some() {
+            held.reaped();
+        }
     })
     .await;
     if drained.is_err() {
         tracing::warn!("admin connections still open after the drain's grace were aborted");
         connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        while connections.join_next().await.is_some() {
+            held.reaped();
+        }
     }
 }
 
@@ -3585,5 +3705,310 @@ mod tests {
         assert_eq!(answer.body, "{\"error\":\"not_found\"}");
         assert_eq!(answer.field("cache-control"), Some("no-store"));
         served.shutdown().await.unwrap();
+    }
+
+    /// The (virtual, in a paused test) times of a [`Scripted`] listener's
+    /// accept calls.
+    type Calls = Arc<Mutex<Vec<tokio::time::Instant>>>;
+
+    /// The number of accept calls past which a [`Scripted`] listener never
+    /// returns: a loop that spins without its backoff stops there, so its
+    /// test fails on the count instead of the loop starving the test.
+    const SPIN_GUARD: usize = 1_000;
+
+    /// A listener whose accepts fail on cue: the first `failures` calls fail
+    /// (`usize::MAX`: every call), the later ones accept on the real
+    /// listener. Each call's time is recorded when it is first polled.
+    struct Scripted {
+        listener: TcpListener,
+        failures: std::sync::atomic::AtomicUsize,
+        calls: Calls,
+    }
+
+    impl Scripted {
+        /// A listener on `127.0.0.1:0` whose first `failures` accepts
+        /// fail, its address and its record of calls.
+        async fn bind(failures: usize) -> (Self, SocketAddr, Calls) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let calls = Calls::default();
+            let scripted = Self {
+                listener,
+                failures: failures.into(),
+                calls: Arc::clone(&calls),
+            };
+            (scripted, addr, calls)
+        }
+    }
+
+    impl AcceptSource for Scripted {
+        async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            let made = {
+                let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+                calls.push(tokio::time::Instant::now());
+                calls.len()
+            };
+            if made > SPIN_GUARD {
+                std::future::pending::<()>().await;
+            }
+            let failing = self
+                .failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if failing {
+                return Err(io::Error::other("a scripted accept failure"));
+            }
+            self.listener.accept().await
+        }
+    }
+
+    /// The times of the accept calls so far.
+    fn calls_of(calls: &Calls) -> Vec<tokio::time::Instant> {
+        calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The test-only entry to the loop: `serve_loop` over `source` (whose
+    /// address is `addr`) with `handshake`, [`echo_router`], [`long`]
+    /// deadlines and `limits`, run by a task, counting the tasks its
+    /// `JoinSet` holds in `gauge`.
+    fn spawn_loop<L, H>(
+        source: L,
+        addr: SocketAddr,
+        handshake: H,
+        limits: ServeLimits,
+        gauge: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Served
+    where
+        L: AcceptSource + Send + Sync + 'static,
+        H: Fn(TcpStream) -> stub::Handshaking + Send + 'static,
+    {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve_loop(
+            source,
+            handshake,
+            echo_router(),
+            long(),
+            limits,
+            async move {
+                let _ = stopped.await;
+            },
+            Held(Some(Arc::clone(gauge))),
+        ));
+        Served::of(addr, stop, task)
+    }
+
+    /// Waits, for at most 5 s of real time, until `gauge` reads `count`;
+    /// panics if it does not.
+    async fn until_held(gauge: &std::sync::atomic::AtomicUsize, count: usize) {
+        let start = Instant::now();
+        loop {
+            let held = gauge.load(Ordering::SeqCst);
+            if held == count {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the loop holds {held} tasks, not {count}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A failed accept is retried after the backoff and no sooner: over a
+    /// window of twenty backoffs of virtual time, a listener whose every
+    /// accept fails is called once at the start and once per backoff (20
+    /// or 21 calls, the window's end and the last backoff's tying), never
+    /// more, each call at least `ACCEPT_BACKOFF` after the one before.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_is_retried_after_the_backoff_and_never_spins() {
+        let (source, addr, calls) = Scripted::bind(usize::MAX).await;
+        let gauge = Arc::default();
+        let served = spawn_loop(source, addr, stub::handshake(peers()), limits(), &gauge);
+        let window = ACCEPT_BACKOFF * 20;
+        tokio::time::sleep(window).await;
+        let made = calls_of(&calls);
+        assert!(
+            (20..=21).contains(&made.len()),
+            "{} accept calls in {window:?}",
+            made.len()
+        );
+        for pair in made.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap >= ACCEPT_BACKOFF, "an accept {gap:?} after the last");
+        }
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+    }
+
+    /// After three failed accepts, each a backoff after the last, the
+    /// loop accepts a connection (queued before it ran) and serves it.
+    #[tokio::test(start_paused = true)]
+    async fn after_failed_accepts_the_loop_serves_the_next_connection() {
+        const FAILURES: u32 = 3;
+        let (source, addr, calls) = Scripted::bind(FAILURES as usize).await;
+        let mut client = Client::connect(addr, "alpha").await;
+        client.send("GET", OPERATORS, "").await;
+        let start = tokio::time::Instant::now();
+        let gauge = Arc::default();
+        let served = spawn_loop(source, addr, stub::handshake(peers()), limits(), &gauge);
+        let answer = client.answer().await;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "key-alpha"));
+        let answered = start.elapsed();
+        assert!(answered >= ACCEPT_BACKOFF * FAILURES, "{answered:?}");
+        let made = calls_of(&calls);
+        assert!(
+            made.len() > FAILURES as usize,
+            "{} accept calls",
+            made.len()
+        );
+        for (index, at) in (0..=FAILURES).zip(&made) {
+            let after = *at - start;
+            assert!(
+                after >= ACCEPT_BACKOFF * index,
+                "accept call {index} at {after:?}"
+            );
+        }
+        for pair in made[..=FAILURES as usize].windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= ACCEPT_BACKOFF,
+                "an accept {gap:?} after a failed one"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+    }
+
+    /// A shutdown that resolves while the loop waits out an accept's
+    /// backoff ends the loop at once, in less virtual time than the
+    /// backoff, the listener still failing, and no accept follows it.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_during_the_backoff_ends_the_loop_at_once() {
+        let (source, addr, calls) = Scripted::bind(usize::MAX).await;
+        let gauge = Arc::default();
+        let served = spawn_loop(source, addr, stub::handshake(peers()), limits(), &gauge);
+        // No virtual time passes while this task stays runnable: the loop
+        // makes its first call and enters the backoff.
+        for _ in 0..100 {
+            if !calls_of(&calls).is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls_of(&calls).len(), 1, "the loop is in its backoff");
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < ACCEPT_BACKOFF, "the loop ended {elapsed:?} after");
+        assert_eq!(calls_of(&calls).len(), 1, "no accept after the shutdown");
+    }
+
+    /// With no shutdown, the loop reaps each ended connection task as it
+    /// runs: one connection held open counts one task, twelve opened and
+    /// closed one after the other (six times the limit of two, so each
+    /// freed its slot) leave that one, and once it closes the gauge reads
+    /// zero, the loop still serving the next connection.
+    #[tokio::test]
+    async fn the_loop_reaps_ended_connections_while_it_runs() {
+        let limits = limits().with_max_connections(2).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gauge = Arc::default();
+        let served = spawn_loop(listener, addr, stub::handshake(peers()), limits, &gauge);
+        let mut open = Client::connect(addr, "beta").await;
+        assert_eq!(open.request("GET", OPERATORS, "").await.body, "key-beta");
+        until_held(&gauge, 1).await;
+        for _ in 0..12 {
+            assert_eq!(first_answer(addr, "alpha").await.body, "key-alpha");
+        }
+        until_held(&gauge, 1).await;
+        drop(open);
+        until_held(&gauge, 0).await;
+        assert_eq!(first_answer(addr, "alpha").await.body, "key-alpha");
+        until_held(&gauge, 0).await;
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+    }
+
+    /// A connection task that panics (here in its handshake, on a first
+    /// byte `!`) is reaped like any other, its panic logged at WARN, and
+    /// the loop serves the next connection.
+    #[tokio::test]
+    async fn a_panicking_connection_task_is_reaped_and_the_loop_serves_on() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inner = stub::handshake(peers());
+        let handshake = move |stream: TcpStream| -> stub::Handshaking {
+            let inner = inner.clone();
+            Box::pin(async move {
+                let mut first = [0_u8; 1];
+                let _ = stream.peek(&mut first).await;
+                if first == *b"!" {
+                    panic!("a scripted panic of an admin connection task");
+                }
+                inner(stream).await
+            })
+        };
+        let gauge = Arc::default();
+        let served = spawn_loop(listener, addr, handshake, limits(), &gauge);
+        let mut panicking = Client::open(addr).await;
+        panicking.raw(b"!\n").await;
+        assert_eq!(
+            panicking.until_closed(Duration::from_secs(5)).await,
+            Some(Vec::new()),
+            "the panicking task's connection closes, unanswered"
+        );
+        until_held(&gauge, 0).await;
+        let logs = capture.logs();
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("an admin connection task panicked"), "{logs}");
+        assert_eq!(first_answer(addr, "alpha").await.body, "key-alpha");
+        until_held(&gauge, 0).await;
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+    }
+
+    /// The drain reaps every task: an idle connection, closed at once, and
+    /// a request held past the drain's grace, aborted; the gauge reads zero
+    /// once the loop has ended.
+    #[tokio::test]
+    async fn the_drain_reaps_every_task() {
+        let limits = limits()
+            .with_drain_grace(Duration::from_millis(300))
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gauge = Arc::default();
+        let served = spawn_loop(listener, addr, stub::handshake(peers()), limits, &gauge);
+        let mut idle = Client::connect(addr, "alpha").await;
+        assert_eq!(idle.request("GET", OPERATORS, "").await.status, 200);
+        let mut held = Client::connect(addr, "beta").await;
+        held.send("GET", "/admin/v1/operators/5000", "").await;
+        until_held(&gauge, 2).await;
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the drain ends at its grace")
+            .unwrap();
+        assert_eq!(gauge.load(Ordering::SeqCst), 0, "every task reaped");
+        assert_eq!(
+            held.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new()),
+            "the held request's connection is dropped, unanswered"
+        );
+        assert!(idle.until_closed(Duration::from_secs(2)).await.is_some());
     }
 }
