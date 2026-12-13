@@ -17,7 +17,8 @@
 //! `security::selection_fixture`), `security::selection_fixture` one of the
 //! A02, A25 and A50 tests, `security::source_rows` (the expected row of a
 //! trust-source write and a stored source's unchanged mutable columns) one
-//! of the A54 tests and of `demo::m1a_4`, `demo::m1a_8` and `demo::m1a_9`,
+//! of the A54 tests and of `demo::m1a_1`, `demo::m1a_4`, `demo::m1a_8` and
+//! `demo::m1a_9`,
 //! `security::consume_fixture` (the
 //! `single_use` source, the consumed proofs, their stored rows and the
 //! winners of a race) one of the A24 tests and of `demo::m1a_8`, and
@@ -32,7 +33,7 @@
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 wire tests, of
 //! the A65 tests and of `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3`,
-//! `demo::m1a_4` and `demo::m1a_2`: every table's rows and the audit chain
+//! `demo::m1a_4`, `demo::m1a_2` and `demo::m1a_1`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
@@ -87,7 +88,13 @@
 //! its `SKYOAUTH_DEMO_BLESS=1` rewrite), `demo::redaction`, the redaction
 //! check every transcript passes before it is written (the rules of
 //! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
-//! journey, today `demo::m1a_2` (M1a-2, two tenants, the same labels,
+//! journey, today `demo::m1a_1` (M1a-1, provision an empty installation
+//! with no SQL: the bootstrap, then an egress entry, a tenant, its
+//! `trust_admin`, an audience, a workload, a service, a trust source and a
+//! grant, each with a generated ID and its revision, read back with the
+//! `get_*` readers and the audit chain verified, at library level only; a
+//! source write by an operator without a `trust_admin` binding refused),
+//! `demo::m1a_2` (M1a-2, two tenants, the same labels,
 //! crossed references: the same names get distinct generated IDs, and each
 //! write by one tenant naming the other tenant's object is refused with the
 //! error the same write naming an ID never written gives; tenant B can
@@ -108,12 +115,15 @@
 //! token or claim in place of a registered credential, a closed bootstrap),
 //! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
-//! refused; its test recovery key is shared with `demo::m1a_2`,
-//! `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_6` and `demo::m1a_8`, its
-//! control source with `demo::m1a_6` and `demo::m1a_2`). `demo::helpers`
+//! refused; its test recovery key is shared with `demo::m1a_1`,
+//! `demo::m1a_2`, `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_6` and
+//! `demo::m1a_8`, its control source with `demo::m1a_1`, `demo::m1a_6` and
+//! `demo::m1a_2`). `demo::helpers`
 //! holds what several journeys each had a copy of (a sequential ID, string lists and JSON objects, the
 //! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
-//! "nothing written" line after a refusal and the bare-writer operator);
+//! "nothing written" line after a refusal, the bare-writer operator, an
+//! admin write's request, a committed transaction probed usable first, and
+//! a grant's and a binding's input);
 //! it is a helper module, with no tests of its own. A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
@@ -218,6 +228,8 @@ mod harness {
 mod demo {
     #[path = "helpers.rs"]
     mod helpers;
+    #[path = "m1a_1.rs"]
+    mod m1a_1;
     #[path = "m1a_2.rs"]
     mod m1a_2;
     #[path = "m1a_3.rs"]

@@ -84,7 +84,7 @@ use std::time::SystemTime;
 use serde_json::json;
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::admin::{
-    self, AdminRequest, AdminWriteError, AssignmentCreate, Audited, EgressEntryCreate, GrantCreate,
+    self, AdminWriteError, AssignmentCreate, Audited, EgressEntryCreate, GrantCreate,
     PrincipalCreate, ResourceServerCreate, ServiceCreate,
 };
 use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
@@ -92,8 +92,8 @@ use skyoauth_service::operation::{Gated, Submission};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, ActivationState, AdminRole, AssertionProfile, BindingProfile, BootstrapRequest,
-        EgressPurpose, GrantMode, InvariantKind, JsonObject, NewAdminCredential, NewAdminIdentity,
+        self, AdminRole, AssertionProfile, BindingProfile, BootstrapRequest, EgressPurpose,
+        GrantMode, InvariantKind, JsonObject, NewAdminCredential, NewAdminIdentity,
         NewAdminRoleBinding, NewPrincipalBinding, NewTenant, NewTrustSource, PrincipalBinding,
         Profile, RegistryError, ReplayMode, Selection, SelectionError, ServiceGrant, Status,
         TrustSource, TrustSourceKind, bootstrap_instance, select_grant,
@@ -102,7 +102,9 @@ use skyoauth_service::persistence::{
 use skyoauth_service::policy::{EligibleBinding, Evidence, match_binding};
 use skyoauth_service::trust::submit_create_source;
 
-use super::helpers::{TRUST_ANCHOR, at, new_id, strings, unchanged_line};
+use super::helpers::{
+    PIPELINE_SUB, TRUST_ANCHOR, at, grant_input, new_id, request, strings, unchanged_line,
+};
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
@@ -123,8 +125,8 @@ const CI_DISCOVERY: &str = "https://ci.partner.example/.well-known/openid-config
 const AUDIENCE: &str = "https://api.example";
 /// The audience the sources accept for their proofs.
 const PROOF_AUDIENCE: &str = "https://skyoauth.example";
-/// The `sub` and repository every binding names.
-const PIPELINE_SUB: &str = "pipeline:example/release";
+/// The repository every binding names, besides the pipeline's `sub`
+/// ([`PIPELINE_SUB`]).
 const REPOSITORY_ID: &str = "987654";
 /// The operators' canonical public identities, as the acceptor computes
 /// them from a key (`identity::canonical_public_identity` of its SPKI, by
@@ -273,32 +275,6 @@ fn binding(
     }
 }
 
-/// A grant input of the one audience `audience`, scope `read`.
-fn grant_input(
-    name: &str,
-    mode: GrantMode,
-    actor: &str,
-    target: Option<&str>,
-    bindings: &[&str],
-    audience: &str,
-) -> GrantCreate {
-    GrantCreate {
-        name: name.into(),
-        actor_principal_id: actor.into(),
-        target_service_id: target.map(str::to_owned),
-        mode,
-        scopes: strings(&["read"]),
-        default_scopes: Some(strings(&["read"])),
-        resource_constraints: JsonObject::new(),
-        max_ttl: 300,
-        valid_until: None,
-        status: Status::Enabled,
-        activation_state: ActivationState::NotRequired,
-        allowed_binding_ids: strings(bindings),
-        resource_server_ids: vec![audience.into()],
-    }
-}
-
 /// An audit event as a transcript shows it.
 fn event_line<T>(audited: &Audited<T>) -> String {
     format!(
@@ -393,15 +369,6 @@ fn expect_selected(
         "{what}: other eligible bindings"
     );
     selection
-}
-
-/// An admin write's request by `key`, at `now`.
-fn request<'a>(key: &'a str, ids: &'a SequentialIds, now: SystemTime) -> AdminRequest<'a> {
-    AdminRequest {
-        public_identity: key,
-        ids,
-        now,
-    }
 }
 
 /// Creates the grant `new` in `tenant` through the S3b grant write,

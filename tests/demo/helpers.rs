@@ -3,21 +3,27 @@
 //! `a\d\d_`, no stage lists it). It holds only what several journeys each
 //! had a copy of: a sequential ID, string lists and JSON objects, the fixed
 //! clock in microseconds of `demo::m1a_3` and `demo::m1a_9`, unpadded
-//! base64url, the "nothing written" line after a refusal, and an operator
-//! written with the bare registry writers. What one journey alone uses, or
-//! shows in text of its own, stays in that journey.
+//! base64url, the "nothing written" line after a refusal, an operator
+//! written with the bare registry writers, an admin write's request, a
+//! committed transaction checked usable first, the grant input of
+//! `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_3`, and the binding input of
+//! `demo::m1a_1` and `demo::m1a_2`. What one journey alone uses, or shows
+//! in text of its own, stays in that journey.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use skyoauth_service::admin::{AdminRequest, GrantCreate};
 use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, AdminRole, JsonObject, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
-        Status,
+        self, ActivationState, AdminRole, BindingProfile, GrantMode, JsonObject,
+        NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewPrincipalBinding, Status,
     },
 };
+use sqlx::{Postgres, Transaction};
 
 use super::runner::count;
 use crate::security::ledger::{Ledger, assert_unchanged, ledger};
@@ -25,6 +31,9 @@ use crate::security::wire_fixture;
 
 /// The trust anchor every operator credential of the journeys names.
 pub(super) const TRUST_ANCHOR: &str = "deployment/operator-ca";
+
+/// The `sub` the journeys' bindings name.
+pub(super) const PIPELINE_SUB: &str = "pipeline:example/release";
 
 /// The fixed clock: `micros` after an origin in microseconds from the
 /// Unix epoch. Never shown. (`demo::m1a_4` and `demo::m1a_6` use the wire
@@ -88,6 +97,105 @@ fn unchanged(what: &str, before: &Ledger, after: &Ledger) -> String {
 pub(super) async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -> String {
     let after = ledger(pool).await;
     unchanged(what, before, &after)
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+
+/// An admin write's request by `key`, at `now`.
+pub(super) fn request<'a>(
+    key: &'a str,
+    ids: &'a SequentialIds,
+    now: SystemTime,
+) -> AdminRequest<'a> {
+    AdminRequest {
+        public_identity: key,
+        ids,
+        now,
+    }
+}
+
+/// Runs `steps` in a transaction of its own and commits it, also after an
+/// error, so a refusal shows that the write's savepoint left nothing.
+///
+/// Before the commit, [`usable`] runs a statement on the same transaction
+/// and fails the journey if the transaction is aborted. This pins the
+/// savepoint guarantee of `skyoauth_service::admin` ("Errors and
+/// rollback": an `Err` leaves the caller's transaction usable), which
+/// `trust::submit_create_source` gives the same way. Without it, a write
+/// that failed with no savepoint would abort the transaction, PostgreSQL
+/// would answer the `COMMIT` with a rollback, and the ledger would show
+/// nothing changed while a caller lost its earlier work.
+pub(super) async fn committed<T, E>(
+    pool: &PgPool,
+    steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut transaction = pool.begin().await.unwrap();
+    let result = steps(&mut transaction).await;
+    usable(&mut transaction)
+        .await
+        .unwrap_or_else(|err| panic!("the transaction is not usable after the write: {err}"));
+    transaction.commit().await.unwrap();
+    result
+}
+
+/// Runs `SELECT 1` on `transaction`: an `Err` (SQLSTATE `25P02`) when an
+/// earlier statement failed outside a savepoint and aborted it
+/// (`demo::m1a_2::the_probe_finds_an_aborted_transaction`).
+pub(super) async fn usable(transaction: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1")
+        .execute(&mut **transaction)
+        .await
+        .map(drop)
+}
+
+/// A grant input of `actor` in `mode`, to `target` (`None` for a direct
+/// grant), listing `bindings`, of the one audience `audience`, scope
+/// `read`.
+pub(super) fn grant_input(
+    name: &str,
+    mode: GrantMode,
+    actor: &str,
+    target: Option<&str>,
+    bindings: &[&str],
+    audience: &str,
+) -> GrantCreate {
+    GrantCreate {
+        name: name.into(),
+        actor_principal_id: actor.into(),
+        target_service_id: target.map(str::to_owned),
+        mode,
+        scopes: strings(&["read"]),
+        default_scopes: Some(strings(&["read"])),
+        resource_constraints: JsonObject::new(),
+        max_ttl: 300,
+        valid_until: None,
+        status: Status::Enabled,
+        activation_state: ActivationState::NotRequired,
+        allowed_binding_ids: strings(bindings),
+        resource_server_ids: vec![audience.into()],
+    }
+}
+
+/// The binding `name` of `workload` on `source` in `tenant`:
+/// `generic_production`, the pipeline's `sub` ([`PIPELINE_SUB`]).
+pub(super) fn binding_input(
+    tenant: &str,
+    id: String,
+    name: &str,
+    source: &str,
+    workload: &str,
+) -> NewPrincipalBinding {
+    NewPrincipalBinding {
+        id,
+        tenant_id: tenant.into(),
+        name: name.into(),
+        trust_source_id: source.into(),
+        profile: BindingProfile::GenericProduction,
+        claim_match_policy: BTreeMap::from([("sub".to_string(), PIPELINE_SUB.to_string())]),
+        workload_principal_id: workload.into(),
+        status: Status::Enabled,
+    }
 }
 
 // ---------------------------------------------------------------------------

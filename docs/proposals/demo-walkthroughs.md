@@ -1,6 +1,6 @@
 # Proposal: demo walk-throughs of the critical user journeys, one video per milestone
 
-Status: Draft; the pipeline and the journey runner are implemented, seven
+Status: Draft; the pipeline and the journey runner are implemented, eight
 journeys are. Implemented
 (`scripts/demo/`, see its README): the static player, the Playwright and
 `ffmpeg` renderer with its WebVTT sidecar, the transcript format and its
@@ -11,7 +11,7 @@ job of `ci.yml` (in `CI passed`, with `check-milestone`), the separate
 `demo.yml` workflow that renders the sample transcript and every golden
 milestone directory into run artifacts, and the Dependabot entry for its
 one npm dependency, `playwright`; the journey runner and the redaction at
-the source (section 2, items 1 and 2, "As built" there), and seven
+the source (section 2, items 1 and 2, "As built" there), and eight
 journeys, M1a-9, M1a-6 (at library level and on the admin read router
 with a verified peer), M1a-8 (at library level on the replica
 harness), M1a-5 (the deployment-local socket as raw JSON lines, with
@@ -19,9 +19,11 @@ the `skyoauth-operator` library as the workstation), M1a-3 (at
 library level: the S3b grant writes and grant selection), M1a-4 (at
 library level: the second-approver flow of the toggle, a keyset version
 and a trust source, with the operation and policy reads on the admin
-router with a verified peer) and M1a-2 (at library level: the audited
+router with a verified peer), M1a-2 (at library level: the audited
 workload and grant writes and the bare binding writer, two tenants with
-the same names and their crossed references), with their golden
+the same names and their crossed references) and M1a-1 (at library
+level: an empty installation provisioned with no SQL, from the bootstrap
+to a grant, each object read back and the chain verified), with their golden
 transcripts in
 `tests/demo/golden/m1a/`. Not
 implemented: every other journey of section 1, and the release assets of
@@ -77,7 +79,7 @@ built or, where it is built, because the journey does not run the command yet
 
 | # | Journey | Maps to | Needs | The viewer sees |
 | --- | --- | --- | --- | --- |
-| M1a-1 | Provision an empty installation with no SQL: bootstrap the first `security_admin`, then tenant, audience, principal, trust source and grant through the operator | A48 (workload chain), A32, A64 | S3a and the trust writes (merged, library); S2a egress entry (merged) or an uploaded keyset; S3b (service identity and grants; D3 ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); library level only, and with `widening_second_approver` on a widening grant write is refused, as no grant operation kind exists yet) and S3c (not merged); the S4 write router (only the S4a reads are merged; the IR-034 interim rule (lead decision, 2026-11-24) keeps `create_tenant` off every HTTP surface until the `secret_namespace` generator is ruled); S5 (nothing else can enrol a tenant `trust_admin`, and roles do not inherit); S6; S7 (the key algorithm set ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); the algorithm, form and key validity check is U6, in review as #198); S9 (the remote mTLS client) and the T13.3 workstation binary; the local-transport binding path (served by `serve()` since slice 1 of the binding slice); S10a and S10b if they are the T13.8 chain | an empty database, then each object created with a generated ID and a revision; a final read of the chain; no `psql` anywhere |
+| M1a-1 | Provision an empty installation with no SQL: bootstrap the first `security_admin`, then tenant, audience, principal, trust source and grant through the operator | A48 (workload chain), A32, A64 | built at library level (`demo::m1a_1`): the bootstrap's library call (`registry::bootstrap_instance`), the S2a egress write, the audited S3a and S3b writes (`admin::*`; D3 ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); with `widening_second_approver` on a widening grant write is refused, as no grant operation kind exists yet, so the journey runs with it off), the source create (`trust::submit_create_source`), and the bare tenant writer (the IR-034 interim rule (lead decision, 2026-11-24) keeps `create_tenant` off every HTTP surface until the `secret_namespace` generator is ruled), operator writers (the audited S5 enrollment and role binding writes and their routes exist, but the journey's `trust_admin` comes from the bare writers; roles do not inherit) and binding writer (no audited binding write exists); served: the routes of its tenant, principal, service, binding, grant, resource server, assignment and egress writes (S4; the source, keyset and operator write handlers exist), S7b (S6 is folded into it) and S3c (not merged); S7 (the key algorithm set ruled by the user, 2026-11-27, relayed by the lead; recorded in tasks §13 (#195); the algorithm, form and key validity check is U6, in review as #198); S9 (the remote mTLS client) and the T13.3 workstation binary; the local-transport binding path (served by `serve()` since slice 1 of the binding slice); S10a and S10b if they are the T13.8 chain | an empty database, then each object created with a generated ID and a revision; a final read of the chain; no `psql` anywhere |
 | M1a-2 | Two tenants, the same labels, crossed references | A49, A29, A43 (the write side; the exchange side is M2) | built at library level (`demo::m1a_2`): the audited workload, service and grant writes (`admin::*`), the gated source create and the bare binding writer; served: the routes of its tenant, principal, binding, grant, resource server, assignment and egress writes (S4; the source, keyset and operator write handlers exist) and S7b (S6 is folded into it) | identical names in two tenants get distinct IDs; a write that names the other tenant's object is denied and reveals nothing |
 | M1a-3 | Several grants for one audience: the generated selector picks the actor, an override or the wrong tenant denies | A25, A50 (A45 is M2) | built at library level (`demo::m1a_3`): grant selection (`registry::select_grant` and `policy::match_binding`) after the S3b grant writes (`admin::create_service_grant`); served: S4 routes for those writes and S7b (S6 is folded into it), and selection itself is served by the M2 exchange | the selector the server generated, the authorized choice, and the denials |
 | M1a-4 | A widening write needs a second approver: the toggle, a gated keyset version and a gated trust source | A48, A04, A05 (not A37, which is the predicate row) | built at library level (`demo::m1a_4`): the gated requests and the approve, cancel and reject (#114 to #118, #136, #161), with the S4a operation reads and the policy read on the admin router with an already-verified peer; on the wire: the approve, cancel, reject and write routes are on the admin router (S4-1 to S4-3) but not driven yet, and no listener serves it until S7b (S6 is folded into it); not S8 | the first actor's write returns a pending operation and changes nothing; a distinct `security_admin` approves; one transaction applies it; the audit event |
@@ -87,6 +89,51 @@ built or, where it is built, because the journey does not run the command yet
 | M1a-8 | Optional: the replay primitive: one single-use proof, two replicas, one committed consumption | A24 | the replica harness (merged, library) | two replicas, one winner, the loser refused |
 | M1a-9 | Optional: `single_use` refused (A54, partial) | A54 (the M1a stage `single_use rejection`; the renewal with a reused then a rotated token is the M2 stage, T21.6, T23.1, T23.5 and T23.6, and there is no workload library in M1a) | the registry writes (library) | a reusable TokenReview source accepted, a `single_use` enrollment or import refused |
 | M1a-10 | Optional: the local socket refuses another UID | T13.4 (the root-only local transport tests, #178) | the local transport (merged, library); it needs root and a second local user, so it runs in the root step of `service-nextest` (profile `ci-root`), not in `scenarios-pg` | a second UID refused at the socket; the service UID served |
+
+M1a-1 as built (`demo::m1a_1`): a fresh test database with no recovery
+state, an empty audit chain and rows only in the four tables the
+migrations fill; the bootstrap's library call writes the first
+`security_admin` (identity, credential, role binding) and the committed
+TEST-ONLY recovery key's public key; the `security_admin` adds the egress
+allowlist entry of the source's discovery document
+(`admin::create_egress_entry`, applied at once with
+`widening_second_approver` off); a tenant comes from the bare tenant
+writer (IR-034) and its `trust_admin` from the bare operator writers; the
+`security_admin` creates a resource server and assigns it to the tenant,
+and the `trust_admin` a workload principal, a service principal with its
+identity on that audience, the trust source (`trust::submit_create_source`),
+a binding through the bare binding writer and a delegation grant through
+the S3b grant write (`admin::create_service_grant`). Each object shows its
+generated ID (from the request's generator for the audited writes, from
+the journey's calls of the same `SequentialIds` for the bare writers, the
+bootstrap and the source) and its revision, and each audited write its
+event. Every object is then read back with its `get_*` reader and equals
+the row its write returned and the values written, and the audit chain is
+verified intact through the shared ledger helper
+(`registry::verify_audit_chain`), with one event per audited write (nine)
+and none for the bare writers. One missing role (A48's "missing roles
+deny"): the `security_admin`, which holds no `trust_admin` binding in the
+tenant, writing the source is `SourceWriteError::Unauthorized`, with every
+table and the chain unchanged (M1a-6 shows the full set of refusals).
+Against the row: "no `psql` anywhere" holds (every row comes from a
+service library writer), but "through the operator" does not yet: the
+calls are library calls, the bootstrap is not shown on the
+deployment-local socket, and "a final read of the chain" is a library
+check, not a served or listed audit read (none exists; the served audit
+read blocks M1a-7), so the journey reads each object back with its `get_*`
+reader, not from an audit event list. Of A32 and A64 only the stored
+recovery key is shown (the signed recovery is M1a-5's). Not shown: a
+keyset (the trust source alone is shown), an audited tenant write
+(IR-034), an audited binding write (none exists) and the audited operator
+enrollment (`admin::enroll_operator`, which A48 drives). Not served: the
+admin router registers write handlers for trust sources (create and
+update), keyset versions and operators (enrollment, disable, credentials
+and role bindings), but no route yet for the tenant, workload principal,
+service principal, binding, grant, resource server, audience assignment or
+egress entry writes the journey makes, and no listener serves the router
+until S7b (into which S6 is folded); the served form of this journey needs
+those remaining S4 write routes, S7b, the remote mTLS client (S9) and the
+workstation binary's admin commands (T13.3).
 
 M1a-2 as built (`demo::m1a_2`): two tenants, and two resource servers
 both named `api`, each assigned to one tenant only (an audience is unique
@@ -486,7 +533,7 @@ several M1a journeys run today in the scenarios, as follows (a stage marked
 
 | Journey | Library level today | Served or on the wire | Unblocked by |
 | --- | --- | --- | --- |
-| M1a-1 | pieces only: the audited workload writes (the S3b service identity and grant writes included) and the egress writer | the bootstrap, on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines; the rest of the journey is not served | S3c, S4 writes, S5, S6, S7, S9 and the workstation binary's admin commands (its online socket commands exist; `--socket` defaults to the service's path since slice 2 of the binding slice) |
+| M1a-1 | built at library level (`demo::m1a_1`): the bootstrap's library call, the egress writer, the audited workload writes (the S3b service identity and grant writes included) and the source create, each object read back with its `get_*` reader, the chain verified at library level; the tenant, its `trust_admin` and the binding through the bare writers | the bootstrap, on the deployment-local socket (served by `serve()` since slice 1 of the binding slice) as raw JSON lines (not driven by `demo::m1a_1`); the rest of the journey is not served | the remaining S4 write routes (tenant, principal, binding, grant, resource server, assignment, egress; the source, keyset and operator write handlers exist), S7b (S6 is folded into it), S3c, S7, S9 and the workstation binary's admin commands (its online socket commands exist; `--socket` defaults to the service's path since slice 2 of the binding slice) |
 | M1a-2 | write side: A29 (implemented), A49 and A43 (partial), the `a49_wire` reads; built at library level (`demo::m1a_2`) | the admin read router with an already-verified peer (not driven by `demo::m1a_2`) | the remaining S4 write routes (tenant, principal, binding, grant, resource server, assignment, egress; the source, keyset and operator write handlers exist), S7b (S6 is folded into it) |
 | M1a-3 | A25 and A50 (implemented); the S3b grant writes; built at library level (`demo::m1a_3`) | none | S4 routes for the grant writes, S7b (S6 is folded into it); the M2 exchange for selection on the wire |
 | M1a-4 | A48, A04, A05 (partial tests); the gated requests and their approve, cancel and reject; built at library level (`demo::m1a_4`) | the S4a operation reads and the policy read, on the admin router with an already-verified peer (in `demo::m1a_4`) | S7b for a served admin listener (S6 is folded into it); the journey driving the S4-1 to S4-3 routes, which exist on the router |
@@ -510,8 +557,8 @@ milestone), then M1a-5 and M1a-3 at library level, M1a-4, M1a-2 and M1a-6, and
 each journey's served form as its slices land, then the other milestones'
 journeys as the slices of their column land. The runner and the player are
 built once, against M1a-5. Built so far: the runner, the redaction check
-and the player, and M1a-9, M1a-6, M1a-8, M1a-5, M1a-3, M1a-4 and M1a-2
-(each at library level; M1a-6 and M1a-4 also on the admin read router,
+and the player, and M1a-9, M1a-6, M1a-8, M1a-5, M1a-3, M1a-4, M1a-2 and
+M1a-1 (each at library level; M1a-6 and M1a-4 also on the admin read router,
 M1a-5 on the deployment-local socket).
 
 ## 4. Who owns what

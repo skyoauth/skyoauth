@@ -72,7 +72,7 @@
 //! changed. Every transaction is committed whatever the call returned, so a
 //! savepoint's leftovers would show, and is first checked to be usable, not
 //! aborted, so a write that failed outside its savepoint fails the journey
-//! (`committed`).
+//! (`demo::helpers::committed`).
 //!
 //! The journey asserts every outcome as it goes, so it fails, whatever its
 //! golden says, if two objects share an ID or an ID is a name, if an ID is
@@ -100,7 +100,7 @@
 //! operator write handlers exist) and the admin listener (S7b, into which
 //! S6 is folded).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::{Debug, Display};
 use std::time::SystemTime;
 
@@ -114,16 +114,18 @@ use skyoauth_service::operation::{Gated, Submission};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, ActivationState, AdminRole, AssertionProfile, BindingProfile, BootstrapRequest,
-        EgressPurpose, GrantMode, InvariantKind, JsonObject, NewPrincipalBinding, NewTenant,
-        PrincipalPatch, Profile, RegistryError, ResourceServerChanges, Status, TrustSourceKind,
-        bootstrap_instance,
+        self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose, GrantMode,
+        InvariantKind, JsonObject, NewTenant, PrincipalPatch, Profile, RegistryError,
+        ResourceServerChanges, Status, TrustSourceKind, bootstrap_instance,
     },
 };
 use skyoauth_service::trust::submit_create_source;
-use sqlx::{Acquire, Postgres, Transaction};
+use sqlx::Acquire;
 
-use super::helpers::{TRUST_ANCHOR, at, new_id, operator, strings, unchanged_line};
+use super::helpers::{
+    TRUST_ANCHOR, at, binding_input, committed, grant_input, new_id, operator, request, strings,
+    unchanged_line, usable,
+};
 use super::m1a_9::{on_demand_source, test_recovery_public_key};
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
@@ -151,9 +153,6 @@ const BINDING: &str = "release-deploy";
 const GRANT: &str = "release-to-deploy";
 /// The name both resource servers share.
 const SERVER_NAME: &str = "api";
-/// The `sub` every binding names (the one predicate `generic_production`
-/// requires).
-const PIPELINE_SUB: &str = "pipeline:example/release";
 /// An audience no resource server has.
 const UNREGISTERED_AUDIENCE: &str = "https://c.api.example";
 
@@ -177,46 +176,8 @@ struct Side {
 impl Side {
     /// An admin write's request by this tenant's `trust_admin`, at `now`.
     fn request<'a>(&'a self, ids: &'a SequentialIds, now: SystemTime) -> AdminRequest<'a> {
-        AdminRequest {
-            public_identity: &self.key,
-            ids,
-            now,
-        }
+        request(&self.key, ids, now)
     }
-}
-
-/// Runs `steps` in a transaction of its own and commits it, also after an
-/// error, so a refusal shows that the write's savepoint left nothing.
-///
-/// Before the commit, [`usable`] runs a statement on the same transaction
-/// and fails the journey if the transaction is aborted. This pins the
-/// savepoint guarantee of `skyoauth_service::admin` ("Errors and
-/// rollback": an `Err` leaves the caller's transaction usable), which
-/// `trust::submit_create_source` gives the same way. Without it, a write
-/// that failed with no savepoint would abort the transaction, PostgreSQL
-/// would answer the `COMMIT` with a rollback, and the ledger would show
-/// nothing changed while a caller lost its earlier work.
-async fn committed<T, E>(
-    pool: &PgPool,
-    steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, E>,
-) -> Result<T, E> {
-    let mut transaction = pool.begin().await.unwrap();
-    let result = steps(&mut transaction).await;
-    usable(&mut transaction)
-        .await
-        .unwrap_or_else(|err| panic!("the transaction is not usable after the write: {err}"));
-    transaction.commit().await.unwrap();
-    result
-}
-
-/// Runs `SELECT 1` on `transaction`: an `Err` (SQLSTATE `25P02`) when an
-/// earlier statement failed outside a savepoint and aborted it
-/// ([`the_probe_finds_an_aborted_transaction`]).
-async fn usable(transaction: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1")
-        .execute(&mut **transaction)
-        .await
-        .map(drop)
 }
 
 /// A refusal as the transcript shows it, with its `Debug` and `Display`,
@@ -310,57 +271,6 @@ fn denial_lines(
         format!("names {twin}"),
         format!("  {}, the same error", twin_denied.shown),
     ]
-}
-
-/// A grant input: `actor`'s grant listing `binding`, of `audience`, scope
-/// `read`; a delegation to `target`, or a direct grant without one.
-fn grant_input(
-    name: &str,
-    actor: &str,
-    target: Option<&str>,
-    binding: &str,
-    audience: &str,
-) -> GrantCreate {
-    GrantCreate {
-        name: name.into(),
-        actor_principal_id: actor.into(),
-        target_service_id: target.map(str::to_owned),
-        mode: if target.is_some() {
-            GrantMode::Delegation
-        } else {
-            GrantMode::Direct
-        },
-        scopes: strings(&["read"]),
-        default_scopes: Some(strings(&["read"])),
-        resource_constraints: JsonObject::new(),
-        max_ttl: 300,
-        valid_until: None,
-        status: Status::Enabled,
-        activation_state: ActivationState::NotRequired,
-        allowed_binding_ids: vec![binding.into()],
-        resource_server_ids: vec![audience.into()],
-    }
-}
-
-/// The binding `name` of `workload` on `source` in `tenant`:
-/// `generic_production`, the pipeline's `sub`.
-fn binding_input(
-    tenant: &str,
-    id: String,
-    name: &str,
-    source: &str,
-    workload: &str,
-) -> NewPrincipalBinding {
-    NewPrincipalBinding {
-        id,
-        tenant_id: tenant.into(),
-        name: name.into(),
-        trust_source_id: source.into(),
-        profile: BindingProfile::GenericProduction,
-        claim_match_policy: BTreeMap::from([("sub".to_string(), PIPELINE_SUB.to_string())]),
-        workload_principal_id: workload.into(),
-        status: Status::Enabled,
-    }
 }
 
 /// The grant write of `new` by `side`'s `trust_admin` in `tenant`,
@@ -577,11 +487,7 @@ async fn journey(pool: &PgPool) -> Transcript {
             count(audit_head(pool).await)
         ),
     ]);
-    let first_request = |now| AdminRequest {
-        public_identity: &first_key,
-        ids: &ids,
-        now,
-    };
+    let first_request = |now| request(&first_key, &ids, now);
 
     // Both tenants' sources are the shared builder's: its discovery document
     // is the egress entry's destination.
@@ -795,9 +701,10 @@ async fn journey(pool: &PgPool) -> Transcript {
     for side in &mut sides {
         let new = grant_input(
             GRANT,
+            GrantMode::Delegation,
             &side.workload,
             Some(&side.service),
-            &side.binding,
+            &[&side.binding],
             &side.audience,
         );
         let grant = grant_write(pool, &ids, side, &side.id, &new, at(7))
@@ -950,16 +857,18 @@ async fn journey(pool: &PgPool) -> Transcript {
             &never_workload,
             grant_input(
                 "crossed",
+                GrantMode::Delegation,
                 &a.workload,
                 Some(&b.service),
-                &b.binding,
+                &[&b.binding],
                 &b.audience,
             ),
             grant_input(
                 "crossed",
+                GrantMode::Delegation,
                 &never_workload,
                 Some(&b.service),
-                &b.binding,
+                &[&b.binding],
                 &b.audience,
             ),
             "service_grant_actor_principal_id_fkey",
@@ -971,16 +880,18 @@ async fn journey(pool: &PgPool) -> Transcript {
             &never_service,
             grant_input(
                 "crossed",
+                GrantMode::Delegation,
                 &b.workload,
                 Some(&a.service),
-                &b.binding,
+                &[&b.binding],
                 &b.audience,
             ),
             grant_input(
                 "crossed",
+                GrantMode::Delegation,
                 &b.workload,
                 Some(&never_service),
-                &b.binding,
+                &[&b.binding],
                 &b.audience,
             ),
             "service_grant_target_service_id_fkey",
@@ -992,16 +903,18 @@ async fn journey(pool: &PgPool) -> Transcript {
             &never_binding,
             grant_input(
                 "crossed",
+                GrantMode::Delegation,
                 &b.workload,
                 Some(&b.service),
-                &a.binding,
+                &[&a.binding],
                 &b.audience,
             ),
             grant_input(
                 "crossed",
+                GrantMode::Delegation,
                 &b.workload,
                 Some(&b.service),
-                &never_binding,
+                &[&never_binding],
                 &b.audience,
             ),
             "service_grant_binding_binding_id_fkey",
@@ -1291,7 +1204,14 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.command("admin::create_service_grant(tenant B, \"crossed\", direct, audience: A's api), then never written");
     let mut denials = Vec::new();
     for server in [&a.audience, &never_server] {
-        let new = grant_input("crossed", &b.workload, None, &b.binding, server);
+        let new = grant_input(
+            "crossed",
+            GrantMode::Direct,
+            &b.workload,
+            None,
+            &[&b.binding],
+            server,
+        );
         denials.push(Refused::admin(
             "B's grant of A's audience",
             grant_write(pool, &ids, b, &b.id, &new, at(42)).await,
@@ -1363,7 +1283,14 @@ async fn journey(pool: &PgPool) -> Transcript {
         ),
     ]);
     t.command("admin::create_service_grant(tenant A, \"release-direct\", direct, audience: A's api) by A's trust_admin");
-    let new = grant_input("release-direct", &a.workload, None, &a.binding, &a.audience);
+    let new = grant_input(
+        "release-direct",
+        GrantMode::Direct,
+        &a.workload,
+        None,
+        &[&a.binding],
+        &a.audience,
+    );
     let grant = grant_write(pool, &ids, a, &a.id, &new, at(46))
         .await
         .unwrap_or_else(|err| panic!("A's grant of its audience: {err:?}"));
