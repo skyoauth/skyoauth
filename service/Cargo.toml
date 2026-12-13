@@ -114,6 +114,9 @@ test-support = []
 # `cargo run` leave it off.
 skyoauth-service = { path = ".", features = ["test-support"] }
 http-body-util = "0.1.5"
-# `time` for timeouts that turn a hung database test into a failure.
-tokio = { version = "1.54.1", features = ["time"] }
+# `time` for timeouts that turn a hung database test into a failure;
+# `test-util` for the paused clock of the admin serve loop's backoff tests
+# (`tokio::time::pause`). A dev-dependency's features reach test builds
+# only, so the library and the binary keep a real clock.
+tokio = { version = "1.54.1", features = ["test-util", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
