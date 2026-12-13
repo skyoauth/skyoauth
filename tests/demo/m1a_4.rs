@@ -1053,6 +1053,7 @@ async fn journey(pool: &PgPool) -> Transcript {
     let plan: Value = serde_json::from_str(body["plan"].as_str().expect("a plan")).unwrap();
     assert!(
         plan["widening_second_approver"] == true
+            && plan["requester_credential_id"] == first_credential.as_str()
             && plan.as_object().map(|plan| plan.len()) == Some(2),
         "the toggle's plan: {plan}"
     );
