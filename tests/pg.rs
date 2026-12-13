@@ -17,7 +17,8 @@
 //! `security::selection_fixture`), `security::selection_fixture` one of the
 //! A02, A25 and A50 tests, `security::source_rows` (the expected row of a
 //! trust-source write and a stored source's unchanged mutable columns) one
-//! of the A54 tests and of `demo::m1a_9`, `security::consume_fixture` (the
+//! of the A54 tests and of `demo::m1a_4`, `demo::m1a_8` and `demo::m1a_9`,
+//! `security::consume_fixture` (the
 //! `single_use` source, the consumed proofs, their stored rows and the
 //! winners of a race) one of the A24 tests and of `demo::m1a_8`, and
 //! `security::egress_fixture`

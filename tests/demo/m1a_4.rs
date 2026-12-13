@@ -131,6 +131,7 @@ use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
 use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::source_rows;
 use crate::security::wire_fixture::{FixedClock, at, get_with, key};
 
 /// The journey's ids and title (§6.1, §6.2).
@@ -1630,6 +1631,12 @@ async fn journey(pool: &PgPool) -> Transcript {
         .await
         .unwrap();
     assert!(applied == Applied::Source(stored.clone()));
+    // Every column, the policy's included (audiences, algorithms, proof
+    // bounds, assertion profile, replay mode): the request as stored.
+    assert!(
+        stored == source_rows::stored(&release_new, 1),
+        "the stored source is not the request's row"
+    );
     assert!(
         (
             stored.name.as_str(),
@@ -1697,7 +1704,7 @@ async fn journey(pool: &PgPool) -> Transcript {
          (S4), which no listener serves yet (S7b)",
     );
     t.caption(
-        "Each widening write waited, changed nothing, and applied only on another's approval",
+        "Gated requests left their targets unchanged until a distinct approver approved them",
     );
     t
 }

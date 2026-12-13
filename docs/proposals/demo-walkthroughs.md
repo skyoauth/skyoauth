@@ -161,7 +161,8 @@ once), and the approval is refused with
 `ApprovalError::Source(EgressNotAllowed)` naming `discovery_url`, nothing
 written and the operation still pending, which its requester then
 cancels; a second source on a listed destination goes pending and the
-second `security_admin`'s approval writes it, its operation then
+second `security_admin`'s approval writes it, the stored row equal to the
+request's in every column (its policy included), its operation then
 `applied`. Against the row: every step
 is shown at library level; the approve, cancel and reject are library
 calls, not the S4-1 routes, which exist on the admin router but no
