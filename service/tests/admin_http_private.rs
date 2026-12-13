@@ -29,6 +29,10 @@
 //!   (`authenticate`, `read_approval`) are called only from the keyset
 //!   version create and the approve, the routes whose registered deadline
 //!   class has more than one phase;
+//! - every admin transaction begins with the anchored check: the state's
+//!   pool begins a transaction only in `begin_bounded`, which only
+//!   `bounded_read` (every read path's) and `run_write` call, and those two
+//!   are the only callers of `check_anchor`;
 //! - the admin router is built from its route registration alone (the
 //!   fold of `routes` over `registered` in `mod.rs`, where each route is
 //!   given its deadline class, read without its binding names): no other
@@ -178,6 +182,106 @@ fn the_pre_transaction_phases_are_the_tabled_ones() {
             ("keysets.rs".to_owned(), "create".to_owned(), "authenticate"),
         ]
     );
+}
+
+/// Every admin transaction runs the anchored check (`check_anchor`, D5)
+/// before its caller reads anything, by construction: outside unit tests,
+/// the library's `admin_http` code uses the state's pool only to begin a
+/// transaction in `begin_bounded` (and to read the pool's acquire timeout
+/// in `serve.rs`), `begin_bounded` is called only by `bounded_read`, the
+/// one transaction of every read path (the reads, the approval reads,
+/// `authenticate`), and by `run_write`, a write's, and those two are the
+/// only callers of `check_anchor`; in each, the check comes after the
+/// begin (and in `run_write` before `authenticate_operator`). It is a pin
+/// on the source text: a read path that calls `check_anchor` or
+/// `begin_bounded` itself, or begins a transaction on `state.pool`, fails
+/// here, and the database tests of `write.rs` (`a_mismatched_anchor_is_401_*`)
+/// check the 401s themselves. Not seen here: a fully qualified call
+/// (`AdminPeer::check_anchor(..)`) and a second pool reached otherwise.
+#[test]
+fn every_admin_transaction_begins_with_the_anchored_check() {
+    let is_identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut sites = Vec::new();
+    for (name, code) in library_sources() {
+        let Some(file) = name.strip_prefix("service/src/admin_http/") else {
+            continue;
+        };
+        for word in ["check_anchor", "begin_bounded", "pool"] {
+            for (at, _) in code.match_indices(word) {
+                let head = &code[..at];
+                let tail = &code[at + word.len()..];
+                // Part of a longer identifier, or the definition.
+                if head.chars().next_back().is_some_and(is_identifier)
+                    || tail.chars().next().is_some_and(is_identifier)
+                    || head.trim_end().ends_with("fn")
+                {
+                    continue;
+                }
+                let site = if word == "pool" {
+                    // The pool as a field (`state.pool`) and what is done
+                    // with it; a binding or a type of that name is not it.
+                    if !head.ends_with('.') {
+                        continue;
+                    }
+                    let tail = squeezed(tail);
+                    let method: String = tail
+                        .strip_prefix('.')
+                        .unwrap_or_default()
+                        .chars()
+                        .take_while(|c| is_identifier(*c))
+                        .collect();
+                    format!("pool.{method}")
+                } else {
+                    if !squeezed(tail).starts_with('(') {
+                        continue;
+                    }
+                    word.to_owned()
+                };
+                sites.push((file.to_owned(), enclosing_function(head), site));
+            }
+        }
+    }
+    sites.sort();
+    let expected = [
+        ("operations.rs", "bounded_read", "begin_bounded"),
+        ("operations.rs", "bounded_read", "check_anchor"),
+        ("serve.rs", "of_state", "pool.options"),
+        ("write.rs", "begin_bounded", "pool.begin_with"),
+        ("write.rs", "run_write", "begin_bounded"),
+        ("write.rs", "run_write", "check_anchor"),
+    ]
+    .map(|(file, function, site)| (file.to_owned(), function.to_owned(), site.to_owned()));
+    assert_eq!(sites, expected);
+    // In `bounded_read`, the bounded transaction is begun before the
+    // anchor is checked in it, and the check's refusal is returned (`?`).
+    let body = function_body("admin_http/operations.rs", "bounded_read");
+    let begin = body.find("begin_bounded(").expect("`bounded_read` begins");
+    let check = body.find(".check_anchor(").expect("`bounded_read` checks");
+    assert!(begin < check, "{body}");
+    let statement = &body[check..check + body[check..].find(';').expect("a statement")];
+    assert!(statement.ends_with(".await?"), "{body}");
+    // In `run_write`, the anchor is checked after the begin and before the
+    // credential (`a_mismatched_anchor_is_401_before_the_write_reads_the_credential`
+    // in `write.rs` is the same order seen from the store).
+    let body = function_body("admin_http/write.rs", "run_write");
+    let begin = body.find("begin_bounded(").expect("`run_write` begins");
+    let check = body.find(".check_anchor(").expect("`run_write` checks");
+    let credential = body
+        .find("authenticate_operator(")
+        .expect("`run_write` authenticates");
+    assert!(begin < check && check < credential, "{body}");
+}
+
+/// The squeezed body of the function `name` in the stripped service source
+/// `file`, between its braces.
+fn function_body(file: &str, name: &str) -> String {
+    let code = squeezed(&read_stripped(file));
+    let start = code
+        .find(&format!("fn{name}"))
+        .unwrap_or_else(|| panic!("{file} defines `{name}`"));
+    let body = &code[start..];
+    let body = &body[body.find('{').expect("a body")..];
+    body[1..closing(body)].to_owned()
 }
 
 /// The index of the bracket that closes the one opening `text` (`(` or

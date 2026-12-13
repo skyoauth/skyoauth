@@ -122,7 +122,7 @@ fn scope_of(tenant_id: Option<&str>) -> ApprovalScope<'_> {
 /// `REPEATABLE READ`, `READ ONLY`, the state's timeouts set first), ended
 /// before this returns, so the caller parses the plan with no transaction
 /// open (the S7 note, 2(c)). At their entry, the anchored check
-/// ([`AdminPeer::check_anchor`]): a peer whose credential's
+/// ([`AdminPeer::check_anchor`], run by [`bounded_read`]): a peer whose credential's
 /// `trust_anchor_ref` is not one of its references is 401
 /// `unauthenticated` before the approver's lookup. A wait past either
 /// bound, behind a table lock (the reads take no row lock), is 503
@@ -133,9 +133,9 @@ pub(super) async fn read_approval(
     scope: ApprovalScope<'_>,
     operation_id: &str,
 ) -> Result<ApprovalRead, AdminHttpError> {
-    let mut transaction = bounded_read(state).await?;
-    // `prepare_approval`'s entry: the anchor before the approver's lookup.
-    peer.check_anchor(&mut transaction).await?;
+    // `prepare_approval`'s entry: the anchor (in `bounded_read`) before the
+    // approver's lookup.
+    let mut transaction = bounded_read(state, peer).await?;
     let read = read_approval_in(
         &mut transaction,
         peer.public_identity(),

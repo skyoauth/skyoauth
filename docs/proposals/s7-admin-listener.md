@@ -323,7 +323,20 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   the operation reads' transaction before `read_operation_in` and
   `list_operations_in`, in `authenticate` (the keyset create's and the
   approve's credential check) and at the entry of the approve's approval
-  reads (`read_approval`). `AdminPeer` has two private fields, the
+  reads (`read_approval`). Since the follow-up of the review of #360, every
+  read path gets it from one place: `bounded_read(state, peer)`
+  (`service/src/admin_http/operations.rs`) begins the bounded read
+  transaction, runs the check in it and only then hands the transaction to
+  its caller, so no read path calls `check_anchor` itself; `run_write`
+  keeps its own call (its transaction is the write's, not a read's), and
+  the source test
+  `every_admin_transaction_begins_with_the_anchored_check`
+  (`service/tests/admin_http_private.rs`) pins that these two are the only
+  callers of `check_anchor` and the only callers of `begin_bounded`, the
+  check after the begin in both (and in `run_write` before
+  `authenticate_operator`, which
+  `a_mismatched_anchor_is_401_before_the_write_reads_the_credential`
+  checks from the store too). `AdminPeer` has two private fields, the
   identity and the set; the production constructor takes the set (a unit
   test pins the signature). The tests' fake acceptor keeps
   `with_admin_peer(request, id)`, whose peer is unchecked (an
@@ -331,8 +344,8 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   = "test-support"))`, so a build that ships cannot make one), and adds
   `with_admin_peer_anchored(request, id, &[refs])`. Tests (unit tests of
   `admin_http::write`, database): `a_mismatched_anchor_is_401_before_the_write`,
-  `a_mismatched_anchor_is_401_before_every_read` (every read route, sixteen
-  since the instance-identity read,
+  `a_mismatched_anchor_is_401_before_every_read` (every `GET` route of the
+  router, taken from the route registration, sixteen today,
   401 where a binding answers 403 or 200) and
   `a_mismatched_anchor_is_401_before_the_approval_and_the_upload` (the
   keyset create, a refused upload included, the approve, a reject, a
