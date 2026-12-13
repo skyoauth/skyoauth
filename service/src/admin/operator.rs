@@ -405,8 +405,9 @@ async fn append_operator_event(
 /// 8): an instance operation (R9; no `tenant_id`, a tenant binding's
 /// included, whose tenant is in the plan), with its ID and its
 /// `administrative_operation.create` event's from the generator, in that
-/// order, after the IDs the plan holds.
-async fn request_pending(
+/// order, after the IDs the plan holds. The egress create and enable
+/// ([`super::egress`]) call it too: their operations are instance ones.
+pub(super) async fn request_pending(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     requester: &Requester,

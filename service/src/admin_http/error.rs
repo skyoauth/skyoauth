@@ -320,10 +320,10 @@ pub fn from_admin_write(err: &AdminWriteError) -> AdminHttpError {
         // An enable's stored destination: a refusal by the stored state.
         AdminWriteError::InvalidStoredDestination => code(ErrorCode::Conflict),
         AdminWriteError::WideningNotAcknowledged => code(ErrorCode::WideningNotAcknowledged),
-        // The gate is on and no egress or grant operation kind exists
-        // (the operator writes go pending since S5c), so
-        // the write cannot proceed in this state (a conflict with the
-        // instance policy).
+        // The gate is on and no grant operation kind exists (the operator
+        // writes go pending since S5c, the egress create and enable since
+        // their kinds), so a grant write cannot proceed in this state (a
+        // conflict with the instance policy).
         AdminWriteError::SecondApproverRequired => code(ErrorCode::Conflict),
         // A missing row is effectively unreachable after the
         // authorization: bootstrap writes the policy row in the transaction
@@ -430,7 +430,7 @@ fn from_applied_registry(err: &RegistryError) -> AdminHttpError {
 /// approved write by the stored state that the approver cannot fix: a
 /// target that moved since the request, a unique value already taken, and
 /// a keyset version's overlap or the cap, and a trust source plan's keyset
-/// that is not the tenant's (the operator, keyset and trust
+/// that is not the tenant's (the operator, egress, keyset and trust
 /// source kinds; not the toggle's [`ApprovalError::StaleRevision`]).
 pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
     match err {
@@ -487,6 +487,24 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
                 | RegistryError::AlreadyExists { .. },
             ),
         ) => code(ErrorCode::NotApprovable),
+        // The egress kinds, as the operator kinds
+        // (`docs/proposals/egress-gated-operation-kinds.md`, section 6): an
+        // entry that moved since the request (`StaleRevision`), a pair or an
+        // ID already taken (`AlreadyExists`, at the request already, which a
+        // create does not refuse, or since) and an entry gone (`NotFound`).
+        // So is a destination the rule refuses (inferred): a create plan's,
+        // which a plan written outside the service holds, and so does a plan
+        // requested before a stricter rule shipped, or an enable's stored
+        // one, which is immutable; the approver can fix neither.
+        ApprovalError::Egress(
+            AdminWriteError::InvalidDestination
+            | AdminWriteError::InvalidStoredDestination
+            | AdminWriteError::Registry(
+                RegistryError::NotFound
+                | RegistryError::StaleRevision
+                | RegistryError::AlreadyExists { .. },
+            ),
+        ) => code(ErrorCode::NotApprovable),
         // The keyset and trust source kinds, for the same reason (lead
         // ruling, 2026-12-12): a version or source that moved since the
         // request (`StaleRevision`), a name, a cluster or an ID already
@@ -521,6 +539,7 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         ApprovalError::Keyset(KeysetWriteError::Registry(err))
         | ApprovalError::Source(SourceWriteError::Registry(err))
         | ApprovalError::Operator(AdminWriteError::Registry(err))
+        | ApprovalError::Egress(AdminWriteError::Registry(err))
         | ApprovalError::Registry(err) => from_applied_registry(err),
         ApprovalError::Operator(
             err @ (AdminWriteError::Unauthorized
@@ -536,6 +555,20 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
             | AdminWriteError::Id(_)),
         ) => from_admin_write(err),
         // Every other variant, named so that a new one fails the build.
+        ApprovalError::Egress(
+            err @ (AdminWriteError::Unauthorized
+            | AdminWriteError::UnsupportedIsolation
+            | AdminWriteError::PrincipalKindNotAllowed
+            | AdminWriteError::TenantDisabled
+            | AdminWriteError::LastSecurityAdmin
+            | AdminWriteError::InvalidTrustAnchorRef
+            | AdminWriteError::AlgorithmRefused
+            | AdminWriteError::WideningNotAcknowledged
+            | AdminWriteError::PolicyUnavailable
+            | AdminWriteError::SecondApproverRequired
+            | AdminWriteError::PublicKey(_)
+            | AdminWriteError::Id(_)),
+        ) => from_admin_write(err),
         ApprovalError::Keyset(
             err @ (KeysetWriteError::Unauthorized
             | KeysetWriteError::StoredVersion { .. }
@@ -1160,7 +1193,43 @@ mod tests {
                 expected,
             ));
         }
-        check(from_approval, rows, 15);
+        // An egress write's (`docs/proposals/egress-gated-operation-kinds.md`,
+        // section 6): a destination the rule refuses, an entry gone or
+        // moved, a pair or an ID taken are 409 `not_approvable`; every
+        // other maps as the direct write's, a `Retry` the retryable 503.
+        rows.extend(admin_write_rows().into_iter().map(|(err, expected)| {
+            let expected = match &err {
+                AdminWriteError::InvalidDestination | AdminWriteError::InvalidStoredDestination => {
+                    NOT_APPROVABLE
+                }
+                _ => expected,
+            };
+            (ApprovalError::Egress(err), expected)
+        }));
+        for (err, expected) in registry_rows() {
+            let expected = match &err {
+                RegistryError::NotFound
+                | RegistryError::StaleRevision
+                | RegistryError::AlreadyExists { .. } => NOT_APPROVABLE,
+                _ => stored(&err, expected),
+            };
+            rows.push((
+                ApprovalError::Egress(AdminWriteError::Registry(err)),
+                expected,
+            ));
+        }
+        check(from_approval, rows, 16);
+        let egress = |err| ApprovalError::Egress(AdminWriteError::Registry(err));
+        for constraint in [
+            "egress_allowlist_entry_pkey",
+            "egress_allowlist_entry_purpose_exact_destination_key",
+        ] {
+            let taken = RegistryError::AlreadyExists { constraint };
+            assert_eq!(seen(from_approval(&egress(taken))), NOT_APPROVABLE);
+        }
+        for code in ["40001", "40P01"] {
+            assert_eq!(seen(from_approval(&egress(database(code, None)))), RETRY);
+        }
         // The approval refusals that no approver can fix, against the same
         // errors elsewhere: the direct writes keep `stale_revision` and
         // `conflict`, the toggle's approval `stale_revision`, and a deadlock

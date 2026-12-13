@@ -876,7 +876,7 @@
 //! | | `InvalidStoredDestination` (an enable's stored destination) | 409 | `conflict` |
 //! | | `LastSecurityAdmin` (a narrowing operator write that would leave no active instance `security_admin`) | 409 | `conflict` |
 //! | | `WideningNotAcknowledged` | 422 | `widening_not_acknowledged` |
-//! | | `SecondApproverRequired` (gate on, no egress or grant operation kind yet) | 409 | `conflict` |
+//! | | `SecondApproverRequired` (a grant write with the gate on: no grant operation kind yet; an egress create or enable goes pending instead) | 409 | `conflict` |
 //! | | `PolicyUnavailable` (a missing row is effectively unreachable; an unreadable signature algorithm policy: see below) | 503 + `Retry-After: 1` | `auth_unavailable` |
 //! | | `UnsupportedIsolation` | 500 | `server_error` |
 //! | | `PublicKey(_)`, `Id(_)`, `Registry(_)` | as [`IdentityError`](crate::identity::IdentityError), [`IdError`](crate::ids::IdError), [`RegistryError`](crate::persistence::registry::RegistryError) | |
@@ -893,8 +893,9 @@
 //! | | `Operator(PublicKey(_))`, `Operator(InvalidTrustAnchorRef)`, `Operator(AlgorithmRefused)`, `Operator(Registry(NotFound))` (an operator kind's plan: its key, or an operator or binding that does not exist) | 409 | `not_approvable` |
 //! | | `Operator(Registry(StaleRevision))`, `Operator(Registry(AlreadyExists))` (a binding moved since the request, or a key or binding already taken, at the request or since: not the approver's own conflict; the operation can only be cancelled or rejected) | 409 | `not_approvable` |
 //! | | `Keyset(Registry(StaleRevision))`, `Source(Registry(StaleRevision))`, `Keyset(Registry(AlreadyExists))`, `Source(Registry(AlreadyExists))`, `Keyset(Overlap(_))`, `Keyset(TooManyEnabledVersions)` (a version or source moved since the request; a name, cluster or ID already taken; a version that would now overlap an enabled one or pass the cap: the approver cannot fix it; lead ruling, 2026-12-12; the direct writes keep `stale_revision` and `conflict`) | 409 | `not_approvable` |
-//! | | `Operator(Registry(Retry))`, `Keyset(Registry(Retry))`, `Source(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
-//! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Registry(_)` | as their family | |
+//! | | `Egress(Registry(StaleRevision))`, `Egress(Registry(AlreadyExists))`, `Egress(Registry(NotFound))`, `Egress(InvalidDestination)`, `Egress(InvalidStoredDestination)` (an egress kind's entry moved since the request, a pair or ID already taken, at the request or since, an entry gone, a destination the rule refuses: the approver cannot fix it; `docs/proposals/egress-gated-operation-kinds.md`) | 409 | `not_approvable` |
+//! | | `Operator(Registry(Retry))`, `Egress(Registry(Retry))`, `Keyset(Registry(Retry))`, `Source(Registry(Retry))` (`40001`, `40P01`) | 503 + `Retry-After: 1` | `auth_unavailable` |
+//! | | any other `Keyset(_)`, `Source(_)`, `Operator(_)`, `Egress(_)`, `Registry(_)` | as their family | |
 //! | [`KeysetWriteError`](crate::trust::KeysetWriteError) | `Unauthorized` | 403 | `forbidden` |
 //! | | `Upload(_)`, `PrivateMemberInProvenance` | 400 | `invalid_request` |
 //! | | `Overlap(_)`, `TooManyEnabledVersions` (at the approve, 409 `not_approvable`) | 409 | `conflict` |

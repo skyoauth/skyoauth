@@ -1183,8 +1183,8 @@ fn writer_ids() -> SequentialIds {
 
 /// Creates the egress allowlist entry of `purpose` for `destination` with
 /// `status` through the writer, acknowledged as widening, with the toggle
-/// off (see "Egress allowlist entries" in the module docs); it fails on a
-/// duplicate or with the toggle on.
+/// off (see "Egress allowlist entries" in the module docs); it panics on a
+/// duplicate or with the toggle on (a pending result).
 async fn seed_entry(pool: &PgPool, purpose: &str, destination: &str, status: Status) {
     let ids = writer_ids();
     let new = EgressEntryCreate {
@@ -1193,9 +1193,10 @@ async fn seed_entry(pool: &PgPool, purpose: &str, destination: &str, status: Sta
         status,
     };
     let mut transaction = pool.begin().await.unwrap();
-    admin::create_egress_entry(&mut transaction, &writer_request(&ids), &new, true)
-        .await
-        .unwrap_or_else(|err| panic!("{status:?} {purpose} entry: {err:?}"));
+    match admin::create_egress_entry(&mut transaction, &writer_request(&ids), &new, true).await {
+        Ok(Gated::Applied(_)) => {}
+        other => panic!("{status:?} {purpose} entry: {other:?}"),
+    }
     transaction.commit().await.unwrap();
 }
 

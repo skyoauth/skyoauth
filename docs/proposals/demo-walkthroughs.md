@@ -171,9 +171,11 @@ listener serves until S7b (S6 is folded into it). Not shown:
 `security::a48` covers it), the operators' enrollment through the S5
 operator writes (the bare writers write them here, as every scenario
 fixture does), a keyset parent's create (no writer exists for it), and
-the egress allowlist writes under the gate (an egress create or enable is
-refused there with `SecondApproverRequired`: no operation kind of theirs
-exists yet).
+the egress allowlist writes under the gate (an egress create or enable
+goes pending there as the operation kinds `egress_allowlist_entry_create`
+and `egress_allowlist_entry_enable`,
+[egress-gated-operation-kinds](egress-gated-operation-kinds.md); the
+journey adds its entries with the gate off).
 
 M1a-8 as built (`demo::m1a_8`): the order that names a winner is staged
 with one waiter (the first replica consumes in an open transaction, the

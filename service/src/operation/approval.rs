@@ -16,12 +16,16 @@ use super::{
     OperationKind, PLAN_REQUESTER_CREDENTIAL_ID, RequestDigest, Requester, RevokeIds,
     UnstampedEvent,
     digest::{from_microseconds, microseconds_since_epoch},
+    egress_plan::EgressEntryPlan,
     keyset_plan::{CreatePlan, EnablePlan},
     operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan},
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
     toggle::{TogglePlan, apply_policy_toggle, lock_policy_at},
 };
 use crate::admin::AdminWriteError;
+use crate::admin::egress::{
+    apply_entry_create, apply_entry_status, is_valid_destination, lock_egress_entry,
+};
 use crate::admin::operator::{
     apply_binding_create, apply_binding_enable, apply_credential_add, apply_enroll,
     check_binding_create, check_binding_tenant, check_credential_add, check_policy,
@@ -31,11 +35,11 @@ use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED}
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
-    AuthorizedOperator, JsonObject, NewAdministrativeOperation, NewAuditEvent, OperatorRequest,
-    OperatorScope, RegistryError, append_audit_event, authorize_approval_locked,
-    authorize_operator, authorize_operator_locked, consume_administrative_operation,
-    floor_to_microsecond, insert_administrative_operation, lock_administrative_operation,
-    revoke_administrative_operation,
+    AuthorizedOperator, JsonObject, NewAdministrativeOperation, NewAuditEvent,
+    NewEgressAllowlistEntry, OperatorRequest, OperatorScope, RegistryError, Status,
+    append_audit_event, authorize_approval_locked, authorize_operator, authorize_operator_locked,
+    consume_administrative_operation, floor_to_microsecond, insert_administrative_operation,
+    lock_administrative_operation, revoke_administrative_operation,
 };
 use crate::trust::{
     NewKeysetVersion,
@@ -91,6 +95,8 @@ enum Payload {
     OperatorCredentialAdd(CredentialAddPlan),
     OperatorRoleBindingCreate(BindingPlan),
     OperatorRoleBindingEnable(BindingPlan),
+    EgressAllowlistEntryCreate(EgressEntryPlan),
+    EgressAllowlistEntryEnable(EgressEntryPlan),
 }
 
 impl Payload {
@@ -122,6 +128,12 @@ impl Payload {
             OperationKind::OperatorRoleBindingEnable => {
                 BindingPlan::from_plan(plan).map(Self::OperatorRoleBindingEnable)
             }
+            OperationKind::EgressAllowlistEntryCreate => {
+                EgressEntryPlan::from_plan(plan).map(Self::EgressAllowlistEntryCreate)
+            }
+            OperationKind::EgressAllowlistEntryEnable => {
+                EgressEntryPlan::from_plan(plan).map(Self::EgressAllowlistEntryEnable)
+            }
         }
     }
 
@@ -136,6 +148,8 @@ impl Payload {
             Self::OperatorCredentialAdd(_) => OperationKind::OperatorCredentialAdd,
             Self::OperatorRoleBindingCreate(_) => OperationKind::OperatorRoleBindingCreate,
             Self::OperatorRoleBindingEnable(_) => OperationKind::OperatorRoleBindingEnable,
+            Self::EgressAllowlistEntryCreate(_) => OperationKind::EgressAllowlistEntryCreate,
+            Self::EgressAllowlistEntryEnable(_) => OperationKind::EgressAllowlistEntryEnable,
         }
     }
 }
@@ -467,7 +481,9 @@ impl ApprovalRead {
             | Payload::OperatorEnroll(_)
             | Payload::OperatorCredentialAdd(_)
             | Payload::OperatorRoleBindingCreate(_)
-            | Payload::OperatorRoleBindingEnable(_) => None,
+            | Payload::OperatorRoleBindingEnable(_)
+            | Payload::EgressAllowlistEntryCreate(_)
+            | Payload::EgressAllowlistEntryEnable(_) => None,
         };
         Ok(PreparedApproval {
             operation_id: self.operation_id,
@@ -731,6 +747,15 @@ async fn approve_steps(
             let stored = binding.ok_or(ApprovalError::PlanIntegrity)?;
             let (applied, event) =
                 apply_operator_enable(transaction, &locked, &requester, &plan, stored).await?;
+            (applied, event, None)
+        }
+        Payload::EgressAllowlistEntryCreate(plan) => {
+            let (applied, event) = apply_egress_create(transaction, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::EgressAllowlistEntryEnable(plan) => {
+            let (applied, event) =
+                apply_egress_enable(transaction, &locked, &requester, &plan).await?;
             (applied, event, None)
         }
     };
@@ -1064,6 +1089,81 @@ async fn apply_operator_enable(
     )
     .await?;
     Ok((Applied::OperatorRoleBinding(row), event))
+}
+
+/// Step 5 of an `egress_allowlist_entry_create`'s approve
+/// (`docs/proposals/egress-gated-operation-kinds.md`, section 6): no tenant
+/// row and no policy row; the destination rule again (a plan written
+/// outside the service fails it, and so does one requested before a
+/// stricter rule shipped), then the insert of the plan's entry,
+/// where a pair or an ID already taken is `AlreadyExists`. A refusal is the
+/// direct write's error in [`ApprovalError::Egress`].
+async fn apply_egress_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    plan: &EgressEntryPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    if !is_valid_destination(&plan.entry.exact_destination) {
+        return Err(ApprovalError::Egress(AdminWriteError::InvalidDestination));
+    }
+    let new = NewEgressAllowlistEntry {
+        id: plan.entry_id.clone(),
+        purpose: plan.entry.purpose,
+        exact_destination: plan.entry.exact_destination.clone(),
+        status: plan.entry.status,
+    };
+    let (row, event) = apply_entry_create(transaction, requester, &new)
+        .await
+        .map_err(ApprovalError::Egress)?;
+    Ok((Applied::EgressAllowlistEntry(row), event))
+}
+
+/// Step 5 of an `egress_allowlist_entry_enable`'s approve: the entry row
+/// `FOR NO KEY UPDATE`, after the operation row; a missing entry is
+/// [`RegistryError::NotFound`] and another revision than the operation's
+/// `expected_revision` [`RegistryError::StaleRevision`] (the stale-plan
+/// refusals, in [`ApprovalError::Egress`]); then its `purpose`,
+/// `exact_destination` and `status` must be the plan's (inferred: the first
+/// two are immutable and the revision pins the third, so another value is
+/// [`ApprovalError::PlanIntegrity`]); then the locked row's destination
+/// against the rule ([`AdminWriteError::InvalidStoredDestination`]), before
+/// any write; then the enable's steps, the compare-and-set to `enabled`
+/// (D26), whose own destination check then finds the same row.
+async fn apply_egress_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &EgressEntryPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let stored = lock_egress_entry(transaction, &plan.entry_id)
+        .await
+        .map_err(ApprovalError::Egress)?
+        .ok_or(ApprovalError::Egress(AdminWriteError::Registry(
+            RegistryError::NotFound,
+        )))?;
+    if stored.revision != locked.expected_revision {
+        return Err(ApprovalError::Egress(AdminWriteError::Registry(
+            RegistryError::StaleRevision,
+        )));
+    }
+    if stored.purpose != plan.entry.purpose
+        || stored.exact_destination != plan.entry.exact_destination
+        || stored.status != plan.entry.status
+    {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    // The locked row's destination, before the compare-and-set, so no error
+    // of the update can stand in for this refusal (section 6's order).
+    if !is_valid_destination(&stored.exact_destination) {
+        return Err(ApprovalError::Egress(
+            AdminWriteError::InvalidStoredDestination,
+        ));
+    }
+    let target = (plan.entry_id.as_str(), locked.expected_revision);
+    let (row, event) = apply_entry_status(transaction, requester, target, Status::Enabled)
+        .await
+        .map_err(ApprovalError::Egress)?;
+    Ok((Applied::EgressAllowlistEntry(row), event))
 }
 
 /// A cancel or a reject.

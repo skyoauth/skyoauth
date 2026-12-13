@@ -92,8 +92,8 @@
 //! this journey calls the library), an audited operator write and a keyset
 //! parent's create (no writer exists for the parent; operators come from
 //! the bare writers here), and the egress allowlist writes' own gate (with
-//! the gate on, a create or an enable is refused: no operation kind of
-//! theirs exists yet).
+//! the gate on, a create or an enable goes pending as an egress operation
+//! kind; the journey adds its entries with the gate off).
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -746,10 +746,13 @@ async fn egress_entry(
         },
         true,
     )
-    .await
-    .unwrap_or_else(|err| panic!("the egress entry {destination}: {err:?}"));
+    .await;
     transaction.commit().await.unwrap();
-    entry
+    // The setup runs before the gate goes on: the create applies at once.
+    match entry {
+        Ok(Gated::Applied(entry)) => entry,
+        other => panic!("the egress entry {destination}: {other:?}"),
+    }
 }
 
 /// The one-key set of `kid` on the P-256 point `(x, y)`.

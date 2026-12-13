@@ -24,8 +24,9 @@
 //!    operation is [`OperationReadError::NotFound`], like a missing one, as
 //!    for a cancel on a tenant path (inferred: the requester of every tenant
 //!    kind of the flow is its tenant's `trust_admin`, and the requester of
-//!    every instance kind, the toggle and the four operator kinds of S5c,
-//!    is an instance `security_admin`, already step 1).
+//!    every instance kind, the toggle, the four operator kinds of S5c and
+//!    the two egress kinds, is an instance `security_admin`, already step
+//!    1).
 //!
 //! Any other caller is refused before any operation is read, so it learns
 //! nothing about one, in one of two ways (errors-retry ERR-001, ERR-010,
@@ -68,7 +69,9 @@
 //! requester's scope is the path's: a toggle or an operator kind
 //! (`operator_enroll`, `operator_credential_add`,
 //! `operator_role_binding_create`, `operator_role_binding_enable`, a tenant
-//! binding's included) on the instance path, a trust keyset or source kind
+//! binding's included) or an egress kind (`egress_allowlist_entry_create`,
+//! `egress_allowlist_entry_enable`) on the instance path, a trust keyset or
+//! source kind
 //! on its tenant's path. An operation of another
 //! tenant, of the other scope, of another kind (an `approve`, `cancel` or
 //! `reject` row, a recovery challenge), another `trust_admin`'s for a
@@ -506,6 +509,8 @@ mod tests {
                 "operator_credential_add",
                 "operator_role_binding_create",
                 "operator_role_binding_enable",
+                "egress_allowlist_entry_create",
+                "egress_allowlist_entry_enable",
             ]
         );
         assert_eq!(

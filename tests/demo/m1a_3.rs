@@ -688,7 +688,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         "admin::create_egress_entry(oidc_discovery, {CI_DISCOVERY})"
     ));
     let mut transaction = pool.begin().await.unwrap();
-    let entry = admin::create_egress_entry(
+    let outcome = admin::create_egress_entry(
         &mut transaction,
         &request(&first_key(), &ids, at(1)),
         &EgressEntryCreate {
@@ -698,9 +698,13 @@ async fn journey(pool: &PgPool) -> Transcript {
         },
         true,
     )
-    .await
-    .unwrap_or_else(|err| panic!("the egress entry: {err:?}"));
+    .await;
     transaction.commit().await.unwrap();
+    // The gate is off: the create applies at once.
+    let entry = match outcome {
+        Ok(Gated::Applied(entry)) => entry,
+        other => panic!("the egress entry: {other:?}"),
+    };
     t.output(&[
         format!("egress entry: {}", entry.row.id),
         event_line(&entry),

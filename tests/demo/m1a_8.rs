@@ -122,6 +122,7 @@ use skyoauth_scenarios::{
 };
 use skyoauth_service::admin::{self, AdminRequest, EgressEntryCreate};
 use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
+use skyoauth_service::operation::Gated;
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
@@ -431,7 +432,7 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
     let discovery = source.discovery_url.clone().expect("a discovery URL");
     t.command("admin::create_egress_entry(purpose: oidc_discovery, destination: the source's discovery URL)");
     let mut transaction = pool.begin().await.unwrap();
-    let entry = admin::create_egress_entry(
+    let outcome = admin::create_egress_entry(
         &mut transaction,
         &AdminRequest {
             public_identity: FIRST_KEY,
@@ -445,9 +446,13 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
         },
         true,
     )
-    .await
-    .unwrap_or_else(|err| panic!("the egress entry: {err:?}"));
+    .await;
     transaction.commit().await.unwrap();
+    // The gate is off: the create applies at once.
+    let entry = match outcome {
+        Ok(Gated::Applied(entry)) => entry,
+        other => panic!("the egress entry: {other:?}"),
+    };
     t.output(&[
         format!("egress entry: {}", entry.row.id),
         format!("destination: {discovery}"),
