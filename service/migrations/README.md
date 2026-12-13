@@ -3611,7 +3611,17 @@ registered or a binding that already exists is refused only at the
 approval, by the unique constraints `admin_credential_public_identity_key`
 and `admin_role_binding_admin_id_role_tenant_id_key`, and the operation
 stays pending until it is cancelled, rejected or expires.
-`service/tests/operator_approval.rs` tests them.
+`service/tests/operator_approval.rs` tests them. The egress kinds
+(`egress_allowlist_entry_create`, `egress_allowlist_entry_enable`; the
+pending forms of the widening writes of `crate::admin::egress`,
+`docs/proposals/egress-gated-operation-kinds.md`) needed no migration
+either, for the same reasons: they are instance operations, and their
+approval locks an enable's entry `FOR NO KEY UPDATE` after the operation
+row (`egress_allowlist_entry` is a `0002` table, after
+`administrative_operation`), locks no tenant or policy row, and refuses a
+moved entry (`StaleRevision`) or a pair or ID already taken
+(`AlreadyExists`) with the operation left pending;
+`service/tests/egress_approval.rs` tests them.
 
 Bootstrap (T13.4, T13.6; design §7.2; ADR-013 item 5; identity-registry
 §5.2): `bootstrap_instance(transaction, request)` runs in the caller's

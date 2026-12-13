@@ -35,7 +35,8 @@
 //!    row and rely on that compare-and-set alone, and so do
 //!    [`egress::enable_egress_entry`] and [`egress::disable_egress_entry`],
 //!    which change only `status` and need no stored column before it (an
-//!    enable checks the destination of the row it returns, see "Egress
+//!    enable applied at once checks the destination of the row it returns;
+//!    a pending one reads the stored row for its plan, see "Egress
 //!    allowlist");
 //! 4. for a create, takes the new object's ID from the [`IdGenerator`]
 //!    the request carries (IR-020, IR-022; T10.2), never from the caller,
@@ -355,7 +356,7 @@
 //! sources that already use the entry are not changed: IR-152 makes them
 //! degraded, a derived signal of the fetcher, which does not exist yet.
 //!
-//! **Widening writes fail closed.** A create, enabled or disabled, and an
+//! **Widening writes are gated.** A create, enabled or disabled, and an
 //! enable or re-enable are widening-class: IR-052 lists "adding or
 //! re-enabling an `EgressAllowlistEntry`" with the gated trust writes, and
 //! IR-152 and OQ-IR-12 repeat it; a disabled create is widening as a
@@ -375,16 +376,38 @@
 //!   outcome `success_widening` (D23); on, under `single_actor_mode`,
 //!   with `success_single_actor`, since the requester always holds instance
 //!   `security_admin` (Q4; IR-052: "or one actor when `single_actor_mode`
-//!   is on"); otherwise the write would be a pending operation, and an
-//!   egress write has no operation kind yet, so it is
-//!   [`AdminWriteError::SecondApproverRequired`]: nothing written, no ID
-//!   taken, until an `egress_allowlist_entry_*` kind adds the pending path.
+//!   is on"); otherwise the write goes pending
+//!   (`docs/proposals/egress-gated-operation-kinds.md`): an instance
+//!   operation of kind `egress_allowlist_entry_create` or
+//!   `egress_allowlist_entry_enable` ([`Gated::Pending`]), which a distinct
+//!   instance `security_admin` approves (IR-054), and nothing else written.
+//!
+//! A pending create checks the destination rule first, as the direct write
+//! does, then takes the entry's ID, the operation's and its event's from
+//! the generator, in that order, and stores the plan
+//! ([`crate::operation::egress_plan`]): the entry's ID, `purpose`,
+//! `exact_destination` and `status`. It reads no unique key: a
+//! `(purpose, exact_destination)` pair that exists already, or is created
+//! before the approval, is the approval's `AlreadyExists`, and the
+//! operation stays pending. A pending enable reads the stored entry without
+//! a lock and runs every check the direct write runs: a missing entry is
+//! [`RegistryError::NotFound`], another revision
+//! [`RegistryError::StaleRevision`], a stored destination that fails the
+//! rule [`AdminWriteError::InvalidStoredDestination`]; its plan is the
+//! stored entry's, at the request's expected revision. The request writes
+//! no `egress_allowlist_entry` row and locks none (and no `trust_source`
+//! row): the operator rows `FOR SHARE`, the policy row `FOR SHARE`, then
+//! the audit head. The approval
+//! ([`crate::operation::approve_operation`]) runs the same post-authorization
+//! steps as the direct write applied at once (the crate-private
+//! `apply_entry_create` and `apply_entry_status`), from the plan, and
+//! returns a refusal in [`crate::operation::ApprovalError::Egress`].
 //!
 //! The expected revision IR-052 asks for is the entry's, which an enable
 //! carries; a create has none, and neither carries the policy row's
 //! revision, as no gated trust write does (inferred). A disable is not
 //! widening (IR-152) and passes no gate step: no acknowledgement, no policy
-//! row, outcome `success`.
+//! row, outcome `success`, never pending.
 //!
 //! # Order and locks
 //!
@@ -407,6 +430,7 @@
 //! rows, the policy row `FOR SHARE` (a create or an enable, "Egress
 //! allowlist"), then only its own: the insert's unique index entry, or the
 //! entry row `FOR NO KEY UPDATE` by its compare-and-set, then the audit
+//! head; a pending create or enable takes none of its own, only the audit
 //! head. A widening grant write takes the policy row `FOR SHARE` after the
 //! operator rows and the stored row and before the tenant row; a grant
 //! delete locks the grant `FOR UPDATE` at the expected revision and then
@@ -564,6 +588,7 @@
 //!
 //! [`authorize_operator_locked`]: crate::persistence::registry::authorize_operator_locked
 //! [`AUDIT_ACTIONS`]: crate::persistence::registry::AUDIT_ACTIONS
+//! [`Gated::Pending`]: crate::operation::Gated::Pending
 //! [`RegistryError::AlreadyExists`]: crate::persistence::registry::RegistryError::AlreadyExists
 //! [`RegistryError::NotFound`]: crate::persistence::registry::RegistryError::NotFound
 //! [`RegistryError::Retry`]: crate::persistence::registry::RegistryError::Retry
@@ -724,12 +749,13 @@ pub enum AdminWriteError {
     /// row (before bootstrap; D18), as a gated trust write's
     /// `PolicyUnavailable`.
     PolicyUnavailable,
-    /// A widening egress or grant write while `widening_second_approver` is
-    /// on and the write is not single-actor: IR-052 and D3 say it must not
-    /// take effect until an approval applies it, and neither write has a
-    /// pending operation yet, so it is refused, writing nothing (fails
-    /// closed; see the module docs, "Egress allowlist" and "D3 and the grant
-    /// writes").
+    /// A widening grant write while `widening_second_approver` is on and the
+    /// write is not single-actor: IR-052 and D3 say it must not take effect
+    /// until an approval applies it, and a grant write has no pending
+    /// operation yet, so it is refused, writing nothing (fails closed; see
+    /// the module docs, "D3 and the grant writes"). Grant writes only: an
+    /// egress create or enable goes pending instead (its operation kinds,
+    /// "Egress allowlist").
     SecondApproverRequired,
     /// The generator gave no ID, for the new object or for the audit
     /// event: a server error, not retried with another source (see
@@ -861,8 +887,8 @@ pub(crate) async fn check_identity_algorithm(
 }
 
 /// The gate's request steps 3 and 4 for a widening write of this module
-/// (an egress entry create or enable, a grant create, enable, widening
-/// update or delete), after the authorization: without
+/// that has no operation kind (a grant create, enable, widening update or
+/// delete), after the authorization: without
 /// `acknowledge_widening`, [`AdminWriteError::WideningNotAcknowledged`];
 /// then the `instance_security_policy` row `FOR SHARE` (D10), whose absence
 /// is [`AdminWriteError::PolicyUnavailable`] (D18), and the mode of the
@@ -886,7 +912,8 @@ async fn widening_outcome(
 }
 
 /// The same steps 3 and 4 for a gated write that has an operation kind
-/// (the four gated operator writes, S5c): the acknowledgement, the policy
+/// (the four gated operator writes, S5c, and the egress create and enable):
+/// the acknowledgement, the policy
 /// row `FOR SHARE` and the mode, [`Mode::Pending`] included, which the
 /// caller turns into a pending operation.
 async fn widening_mode(

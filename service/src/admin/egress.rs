@@ -14,26 +14,37 @@
 //! A create, enabled or disabled, and an enable are widening (IR-052,
 //! IR-152) and take the gate's request steps 3 and 4 as a gated trust write
 //! does: `acknowledge_widening`, then the policy row `FOR SHARE` and the
-//! mode. A disable is not widening and skips both.
+//! mode. A disable is not widening and skips both. With
+//! `widening_second_approver` on and not single-actor, a create or an
+//! enable goes pending ([`Gated::Pending`]): an instance operation of kind
+//! `egress_allowlist_entry_create` or `egress_allowlist_entry_enable`
+//! (`docs/proposals/egress-gated-operation-kinds.md`), whose plan
+//! ([`crate::operation::egress_plan`]) a distinct instance `security_admin`
+//! approves; the approval runs [`apply_entry_create`] or
+//! [`apply_entry_status`], the same post-authorization steps the write
+//! applied at once runs, from the plan.
 //!
 //! The destination rule ([`is_valid_destination`]) is checked at a create,
 //! and again at an enable on the stored destination, so an entry written
 //! another way (SQL) that fails it cannot be enabled; a disable checks
-//! nothing.
+//! nothing. A pending request runs the same checks, and so does its
+//! approval.
 
 use sqlx::{Postgres, Transaction};
 use url::Url;
 
+use super::operator::request_pending;
 use super::workload::security_admin;
-use super::{AdminRequest, AdminWriteError, Audited, widening_outcome};
+use super::{AdminRequest, AdminWriteError, Audited, widening_mode};
 use crate::ids::IdKind;
-use crate::operation::{OUTCOME_SUCCESS, Requester};
+use crate::operation::egress_plan::EgressEntryPlan;
+use crate::operation::{Gated, OUTCOME_SUCCESS, OperationKind, Requester, UnstampedEvent};
 use crate::persistence::registry::{
-    self, AuditActor, AuditEvent, EgressAllowlistEntry, EgressPurpose, NewAuditEvent,
-    NewEgressAllowlistEntry, Status, append_audit_event,
+    self, AuditActor, AuditEvent, EgressAllowlistEntry, EgressPurpose, NewEgressAllowlistEntry,
+    RegistryError, Status, append_audit_event,
 };
 use crate::trust::source::is_canonical_destination;
-use crate::trust::write::in_savepoint;
+use crate::trust::write::{Mode, in_savepoint};
 
 /// The audit action of a create (identity-registry IR-059; the names of
 /// [`AUDIT_ACTIONS`](crate::persistence::registry::AUDIT_ACTIONS)).
@@ -42,6 +53,13 @@ const CREATE: &str = "egress_allowlist_entry.create";
 const ENABLE: &str = "egress_allowlist_entry.enable";
 /// The audit action of [`disable_egress_entry`].
 const DISABLE: &str = "egress_allowlist_entry.disable";
+
+/// An entry by ID, `FOR NO KEY UPDATE`: the lock the approve of an
+/// `egress_allowlist_entry_enable` takes after the operation row
+/// (`egress_allowlist_entry` is a `0002` table, which the `0005` order puts
+/// after `administrative_operation`).
+const LOCK_ENTRY: &str = "SELECT id, purpose, exact_destination, status, revision \
+     FROM egress_allowlist_entry WHERE id = $1 FOR NO KEY UPDATE";
 
 /// The longest `exact_destination`, in bytes: the `0002` column check
 /// (lead decision), checked here first so that a longer one is
@@ -84,97 +102,173 @@ fn host_has_star(destination: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// Step 6: the write's event, last, with a generated ID: an instance event
-/// (no tenant) with the entry as its object and `outcome`.
+/// The write's event, last, with a generated ID, at the request's `now`,
+/// with `outcome` (`success`, or for a widening write the gate's outcome).
 async fn append_egress_event(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
+    event: UnstampedEvent,
+    outcome: &str,
+) -> Result<AuditEvent, AdminWriteError> {
+    let id = request.ids.new_id(IdKind::AuditEvent)?;
+    Ok(append_audit_event(transaction, &event.stamp(&id, request.now, outcome)).await?)
+}
+
+/// The event of a write of `row`, without its ID, time and outcome: an
+/// instance event (no tenant) with the requester as actor and the entry as
+/// its object, at the row's revision.
+fn egress_event(
     requester: &Requester,
-    (action, outcome): (&'static str, &'static str),
+    action: &'static str,
     previous_revision: Option<i64>,
     row: &EgressAllowlistEntry,
-) -> Result<AuditEvent, AdminWriteError> {
-    let event = NewAuditEvent {
-        id: request.ids.new_id(IdKind::AuditEvent)?,
+) -> UnstampedEvent {
+    UnstampedEvent {
         tenant_id: None,
-        timestamp: request.now,
         actor: AuditActor::Operator(requester.admin_id.clone()),
-        action: action.into(),
+        action,
         object_id: row.id.clone(),
         previous_revision,
         new_revision: Some(row.revision),
-        outcome: outcome.into(),
-    };
-    Ok(append_audit_event(transaction, &event).await?)
+    }
 }
 
-/// Creates an egress allowlist entry with a generated ID
-/// ([`IdKind::EgressEntry`]), enabled or disabled as `new.status` says, and
-/// appends `egress_allowlist_entry.create`. A widening write, enabled or
-/// disabled (IR-052, IR-152): after the authorization,
-/// `acknowledge_widening` and the policy row and mode, so it applies only
-/// with `widening_second_approver` off (outcome `success_widening`) or
-/// single-actor (`success_single_actor`), and is
-/// [`AdminWriteError::SecondApproverRequired`] otherwise. Then a destination
-/// that is not valid ([`is_valid_destination`]) is
-/// [`AdminWriteError::InvalidDestination`], before any ID is generated; a
-/// `(purpose, exact_destination)` pair another entry has, enabled or
+/// The registry write of a create, after its checks and with its ID chosen
+/// (D26): the insert of `new`, where the `0002` checks and the unique keys
+/// run (a `(purpose, exact_destination)` pair another entry has, enabled or
 /// disabled, is [`RegistryError::AlreadyExists`] naming
-/// `egress_allowlist_entry_purpose_exact_destination_key`.
-///
-/// [`RegistryError::AlreadyExists`]: crate::persistence::registry::RegistryError::AlreadyExists
-pub async fn create_egress_entry(
+/// `egress_allowlist_entry_purpose_exact_destination_key`, a taken ID
+/// `AlreadyExists` too). No authorization, gate, check or event of its own:
+/// [`create_egress_entry`] and the approve of an
+/// `egress_allowlist_entry_create` run those. Returns the row and its
+/// `egress_allowlist_entry.create` event, unstamped.
+pub(crate) async fn apply_entry_create(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &AdminRequest<'_>,
-    new: &EgressEntryCreate,
-    acknowledge_widening: bool,
-) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
-    in_savepoint(transaction, async |transaction| {
-        let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
-        if !is_valid_destination(&new.exact_destination) {
-            return Err(AdminWriteError::InvalidDestination);
-        }
-        let new = NewEgressAllowlistEntry {
-            id: request.ids.new_id(IdKind::EgressEntry)?,
-            purpose: new.purpose,
-            exact_destination: new.exact_destination.clone(),
-            status: new.status,
-        };
-        let row = registry::create_egress_allowlist_entry(&mut **transaction, &new).await?;
-        let action = (CREATE, outcome);
-        let event =
-            append_egress_event(transaction, request, &requester, action, None, &row).await?;
-        Ok(Audited { row, event })
-    })
-    .await
+    requester: &Requester,
+    new: &NewEgressAllowlistEntry,
+) -> Result<(EgressAllowlistEntry, UnstampedEvent), AdminWriteError> {
+    let row = registry::create_egress_allowlist_entry(&mut **transaction, new).await?;
+    let event = egress_event(requester, CREATE, None, &row);
+    Ok((row, event))
 }
 
-/// Steps 3 to 6 of a status write: sets the status of the entry `id` at
-/// `expected_revision` with the registry's compare-and-set, which is the
-/// revision check (a missing entry is `NotFound`, another revision
-/// `StaleRevision`), and appends `action` with its outcome. An enable
-/// (`status` enabled) then checks the stored destination of the row it
-/// wrote: one that fails [`is_valid_destination`] is
-/// [`AdminWriteError::InvalidStoredDestination`] before the event's ID, and the
-/// caller's savepoint takes the update back. A disable checks nothing.
-async fn write_egress_status(
+/// The registry write of a status write, after its authorization and gate:
+/// sets the status of the entry `id` at `expected_revision` with the
+/// registry's compare-and-set, which is the revision check (a missing entry
+/// is `NotFound`, another revision `StaleRevision`). An enable (`status`
+/// enabled) then checks the stored destination of the row it wrote: one
+/// that fails [`is_valid_destination`] is
+/// [`AdminWriteError::InvalidStoredDestination`], and the caller's
+/// savepoint takes the update back. A disable checks nothing. Returns the
+/// row and its `egress_allowlist_entry.enable` or `.disable` event,
+/// unstamped. The direct enable and disable and the approve of an
+/// `egress_allowlist_entry_enable` call it.
+pub(crate) async fn apply_entry_status(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &AdminRequest<'_>,
     requester: &Requester,
     (id, expected_revision): (&str, i64),
     status: Status,
-    action: (&'static str, &'static str),
-) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
+) -> Result<(EgressAllowlistEntry, UnstampedEvent), AdminWriteError> {
     let row =
         registry::update_egress_allowlist_entry(&mut **transaction, id, expected_revision, status)
             .await?;
     if status == Status::Enabled && !is_valid_destination(&row.exact_destination) {
         return Err(AdminWriteError::InvalidStoredDestination);
     }
-    let previous = Some(expected_revision);
-    let event =
-        append_egress_event(transaction, request, requester, action, previous, &row).await?;
+    let action = match status {
+        Status::Enabled => ENABLE,
+        Status::Disabled => DISABLE,
+    };
+    let event = egress_event(requester, action, Some(expected_revision), &row);
+    Ok((row, event))
+}
+
+/// The entry `id` `FOR NO KEY UPDATE`, or `None`: the approve of an
+/// `egress_allowlist_entry_enable` locks the entry it updates after the
+/// operation row, and checks what it found before the compare-and-set.
+pub(crate) async fn lock_egress_entry(
+    transaction: &mut Transaction<'_, Postgres>,
+    id: &str,
+) -> Result<Option<EgressAllowlistEntry>, AdminWriteError> {
+    Ok(sqlx::query_as(LOCK_ENTRY)
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await?)
+}
+
+/// Creates an egress allowlist entry with a generated ID
+/// ([`IdKind::EgressEntry`]), enabled or disabled as `new.status` says, and
+/// appends `egress_allowlist_entry.create`. A widening write, enabled or
+/// disabled (IR-052, IR-152): after the authorization,
+/// `acknowledge_widening` and the policy row and mode, so it applies at
+/// once only with `widening_second_approver` off (outcome
+/// `success_widening`) or single-actor (`success_single_actor`). Then a
+/// destination that is not valid ([`is_valid_destination`]) is
+/// [`AdminWriteError::InvalidDestination`], before any ID is generated,
+/// applied or pending; applied, a `(purpose, exact_destination)` pair
+/// another entry has, enabled or disabled, is
+/// [`RegistryError::AlreadyExists`] naming
+/// `egress_allowlist_entry_purpose_exact_destination_key`.
+///
+/// Otherwise the create goes pending: the entry's ID, then the operation's
+/// and its event's, in that order, and an `egress_allowlist_entry_create`
+/// operation whose plan holds the entry's ID, `purpose`,
+/// `exact_destination` and `status`. The request reads no unique key, so a
+/// pair that exists already is the approval's `AlreadyExists`, not the
+/// request's (`docs/proposals/egress-gated-operation-kinds.md`, E4).
+pub async fn create_egress_entry(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    new: &EgressEntryCreate,
+    acknowledge_widening: bool,
+) -> Result<Gated<Audited<EgressAllowlistEntry>>, AdminWriteError> {
+    in_savepoint(transaction, async |transaction| {
+        let requester = security_admin(transaction, request).await?;
+        let mode = widening_mode(transaction, acknowledge_widening, true).await?;
+        if !is_valid_destination(&new.exact_destination) {
+            return Err(AdminWriteError::InvalidDestination);
+        }
+        let id = request.ids.new_id(IdKind::EgressEntry)?;
+        let outcome = match mode {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let plan = EgressEntryPlan {
+                    requester_credential_id: requester.credential_id.clone(),
+                    entry_id: id,
+                    entry: new.clone(),
+                };
+                let kind = OperationKind::EgressAllowlistEntryCreate;
+                let plan = plan.to_plan();
+                let pending =
+                    request_pending(transaction, request, &requester, kind, 0, plan).await?;
+                return Ok(Gated::Pending(pending));
+            }
+        };
+        let new = NewEgressAllowlistEntry {
+            id,
+            purpose: new.purpose,
+            exact_destination: new.exact_destination.clone(),
+            status: new.status,
+        };
+        let (row, event) = apply_entry_create(transaction, &requester, &new).await?;
+        let event = append_egress_event(transaction, request, event, outcome).await?;
+        Ok(Gated::Applied(Audited { row, event }))
+    })
+    .await
+}
+
+/// A status write applied at once: [`apply_entry_status`], then its event
+/// with `outcome`.
+async fn write_egress_status(
+    transaction: &mut Transaction<'_, Postgres>,
+    request: &AdminRequest<'_>,
+    requester: &Requester,
+    target: (&str, i64),
+    status: Status,
+    outcome: &'static str,
+) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
+    let (row, event) = apply_entry_status(transaction, requester, target, status).await?;
+    let event = append_egress_event(transaction, request, event, outcome).await?;
     Ok(Audited { row, event })
 }
 
@@ -184,32 +278,75 @@ async fn write_egress_status(
 ///
 /// A widening write (IR-052, IR-152), gated as [`create_egress_entry`] is:
 /// `acknowledge_widening`, then the policy row and the mode, before the
-/// entry row is locked. Then the stored destination is checked again
-/// ([`is_valid_destination`]), on the row the revision-checked update
-/// returns (its destination is immutable): one that fails the rule, which
-/// only an entry written another way can have (SQL, a fixture), is
-/// [`AdminWriteError::InvalidStoredDestination`], with nothing written, no event
-/// and no ID taken; such an entry can still be disabled.
+/// entry row is read or locked. Applied at once, the stored destination is
+/// checked again ([`is_valid_destination`]), on the row the
+/// revision-checked update returns (its destination is immutable): one
+/// that fails the rule, which only an entry written another way can have
+/// (SQL, a fixture), is [`AdminWriteError::InvalidStoredDestination`], with
+/// nothing written, no event and no ID taken; such an entry can still be
+/// disabled.
+///
+/// Pending, the stored entry is read without a lock and checked as the
+/// direct write checks it: a missing entry is [`RegistryError::NotFound`],
+/// another revision than `expected_revision`
+/// [`RegistryError::StaleRevision`], a stored destination that fails the
+/// rule [`AdminWriteError::InvalidStoredDestination`]; then an
+/// `egress_allowlist_entry_enable` operation at `expected_revision` whose
+/// plan holds the entry's ID and its stored `purpose`,
+/// `exact_destination` and `status`.
 pub async fn enable_egress_entry(
     transaction: &mut Transaction<'_, Postgres>,
     request: &AdminRequest<'_>,
     id: &str,
     expected_revision: i64,
     acknowledge_widening: bool,
-) -> Result<Audited<EgressAllowlistEntry>, AdminWriteError> {
+) -> Result<Gated<Audited<EgressAllowlistEntry>>, AdminWriteError> {
     in_savepoint(transaction, async |transaction| {
         let requester = security_admin(transaction, request).await?;
-        let outcome = widening_outcome(transaction, acknowledge_widening, true).await?;
+        let outcome = match widening_mode(transaction, acknowledge_widening, true).await? {
+            Mode::Apply(outcome) => outcome,
+            Mode::Pending => {
+                let stored = registry::get_egress_allowlist_entry(&mut **transaction, id).await?;
+                if stored.revision != expected_revision {
+                    return Err(RegistryError::StaleRevision.into());
+                }
+                if !is_valid_destination(&stored.exact_destination) {
+                    return Err(AdminWriteError::InvalidStoredDestination);
+                }
+                let plan = EgressEntryPlan {
+                    requester_credential_id: requester.credential_id.clone(),
+                    entry_id: stored.id,
+                    entry: EgressEntryCreate {
+                        purpose: stored.purpose,
+                        exact_destination: stored.exact_destination,
+                        status: stored.status,
+                    },
+                };
+                let kind = OperationKind::EgressAllowlistEntryEnable;
+                let plan = plan.to_plan();
+                let pending = request_pending(
+                    transaction,
+                    request,
+                    &requester,
+                    kind,
+                    expected_revision,
+                    plan,
+                )
+                .await?;
+                return Ok(Gated::Pending(pending));
+            }
+        };
         let target = (id, expected_revision);
-        write_egress_status(
+        let applied = write_egress_status(
             transaction,
             request,
             &requester,
             target,
             Status::Enabled,
-            (ENABLE, outcome),
+            outcome,
         )
-        .await
+        .await?;
+        Ok(Gated::Applied(applied))
     })
     .await
 }
@@ -236,7 +373,7 @@ pub async fn disable_egress_entry(
             &requester,
             target,
             Status::Disabled,
-            (DISABLE, OUTCOME_SUCCESS),
+            OUTCOME_SUCCESS,
         )
         .await
     })
