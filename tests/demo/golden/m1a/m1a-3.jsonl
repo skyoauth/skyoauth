@@ -1,0 +1,87 @@
+{"step":0,"type":"chapter","text":"M1a-3: Several grants for one audience: the generated selector picks the actor"}
+{"step":1,"type":"caption","text":"Several grants for one audience: the grant ID the write generated selects the actor"}
+{"step":2,"type":"note","text":"Captioned library calls: no route serves a grant write yet (S4), and only the M2 exchange will select a grant"}
+{"step":3,"type":"caption","text":"Setup: two tenants, the bootstrapped instance, its egress allowlist, a trust_admin each"}
+{"step":4,"type":"command","text":"registry::test_support::create_tenant(name: \"example-a\"), (name: \"example-b\")"}
+{"step":5,"type":"output","text":"tenant A: ten_00000000000000000000000001\ntenant B: ten_00000000000000000000000002"}
+{"step":6,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
+{"step":7,"type":"output","text":"security_admin: adm_00000000000000000000000001\nrecovery key: the public key of recovery.test-key.json (its seed is never shown)\naudit chain intact, last sequence 1"}
+{"step":8,"type":"command","text":"admin::create_egress_entry(oidc_discovery, https://ci.partner.example/.well-known/openid-configuration)"}
+{"step":9,"type":"output","text":"egress entry: egr_00000000000000000000000001\naudit event: evt_00000000000000000000000002, egress_allowlist_entry.create, sequence 2, outcome success_widening"}
+{"step":10,"type":"command","text":"registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of A, of B)"}
+{"step":11,"type":"output","text":"trust_admin of tenant A: adm_00000000000000000000000002\ntrust_admin of tenant B: adm_00000000000000000000000003\nwidening_second_approver: off (a widening grant write applies at once)"}
+{"step":12,"type":"caption","text":"One audience: a resource server, assigned to both tenants by the instance security_admin"}
+{"step":13,"type":"command","text":"admin::create_resource_server(audience: https://api.example, profiles: wif, scopes: read)"}
+{"step":14,"type":"output","text":"resource server: rsrv_00000000000000000000000001, audience https://api.example\naudit event: evt_00000000000000000000000003, resource_server.create, sequence 3, outcome success"}
+{"step":15,"type":"command","text":"admin::create_audience_tenant_assignment(the resource server, tenant A), (..., tenant B)"}
+{"step":16,"type":"output","text":"tenant A: assignment asgn_00000000000000000000000001\naudit event: evt_00000000000000000000000004, audience_tenant_assignment.create, sequence 4, outcome success\ntenant B: assignment asgn_00000000000000000000000002\naudit event: evt_00000000000000000000000005, audience_tenant_assignment.create, sequence 5, outcome success"}
+{"step":17,"type":"caption","text":"Tenant A: two workloads, two services and a source, written by its trust_admin"}
+{"step":18,"type":"command","text":"admin::create_workload_principal(tenant A, \"release-pipeline\"), (tenant A, \"audit-pipeline\")"}
+{"step":19,"type":"output","text":"workload: wld_00000000000000000000000001 (release-pipeline)\nworkload: wld_00000000000000000000000002 (audit-pipeline)"}
+{"step":20,"type":"command","text":"admin::create_service_principal(tenant A, \"deploy-api\"), (tenant A, \"audit-api\"), each with the audience"}
+{"step":21,"type":"output","text":"service: svc_00000000000000000000000001 (deploy-api), audience rsrv_00000000000000000000000001\nservice: svc_00000000000000000000000002 (audit-api), audience rsrv_00000000000000000000000001"}
+{"step":22,"type":"command","text":"trust::submit_create_source(tenant A, oidc_discovery, reusable_jwt, issuer: https://ci.partner.example)"}
+{"step":23,"type":"output","text":"applied: source tsrc_00000000000000000000000001 (partner-ci)"}
+{"step":24,"type":"caption","text":"Tenant A's bindings: audit-pipeline's repository-wide one first, so its ID sorts lowest"}
+{"step":25,"type":"note","text":"The bare binding writer: no audited binding write exists yet"}
+{"step":26,"type":"command","text":"registry::test_support::create_principal_binding(audit-repo, audit-pipeline), (release-deploy, release-pipeline)"}
+{"step":27,"type":"output","text":"binding bind_00000000000000000000000001 (audit-repo): actor audit-pipeline, generic_production\n  repository_id=987654, sub=pipeline:example/release\nbinding bind_00000000000000000000000002 (release-deploy): actor release-pipeline, generic_production\n  environment=production, repository_id=987654, sub=pipeline:example/release"}
+{"step":28,"type":"caption","text":"Four grants of that one audience, through the S3b grant write: each ID is generated"}
+{"step":29,"type":"command","text":"admin::create_service_grant(tenant A, ...) for \"a-direct\", \"a-to-deploy\", \"a-to-audit\", \"b-to-deploy\""}
+{"step":30,"type":"output","text":"every grant: audience rsrv_00000000000000000000000001, scope read, generated ID\ngrnt_00000000000000000000000001 (a-direct): direct, actor release-pipeline, target none\n  binding bind_00000000000000000000000002; service_grant.create, sequence 13, outcome success_widening\ngrnt_00000000000000000000000002 (a-to-deploy): delegation, actor release-pipeline, target deploy-api\n  binding bind_00000000000000000000000002; service_grant.create, sequence 14, outcome success_widening\ngrnt_00000000000000000000000003 (a-to-audit): delegation, actor release-pipeline, target audit-api\n  binding bind_00000000000000000000000002; service_grant.create, sequence 15, outcome success_widening\ngrnt_00000000000000000000000004 (b-to-deploy): delegation, actor audit-pipeline, target deploy-api\n  binding bind_00000000000000000000000001; service_grant.create, sequence 16, outcome success_widening"}
+{"step":31,"type":"caption","text":"Tenant B: the same audience and names, its own workload, source, binding and direct grant"}
+{"step":32,"type":"command","text":"admin::create_workload_principal(tenant B, \"release-pipeline\")"}
+{"step":33,"type":"output","text":"workload: wld_00000000000000000000000003 (release-pipeline)"}
+{"step":34,"type":"command","text":"trust::submit_create_source(tenant B, oidc_discovery, reusable_jwt, the same issuer)"}
+{"step":35,"type":"output","text":"applied: source tsrc_00000000000000000000000002 (partner-ci)"}
+{"step":36,"type":"command","text":"registry::test_support::create_principal_binding(tenant B, release-deploy, release-pipeline)"}
+{"step":37,"type":"output","text":"binding bind_00000000000000000000000003 (release-deploy): actor release-pipeline of tenant B"}
+{"step":38,"type":"command","text":"admin::create_service_grant(tenant B, \"a-direct\", direct, actor: release-pipeline)"}
+{"step":39,"type":"output","text":"grnt_00000000000000000000000005 (a-direct): direct, actor release-pipeline, target none\n  binding bind_00000000000000000000000003; service_grant.create, sequence 19, outcome success_widening"}
+{"step":40,"type":"caption","text":"The evidence: a production deployment of repository 987654 fits both actors' bindings"}
+{"step":41,"type":"note","text":"Simulated: the claims a verifier would hand over after checking a proof (M2); selection verifies none"}
+{"step":42,"type":"command","text":"policy::match_binding(tenant A's two bindings, with no grant, the deployment evidence)"}
+{"step":43,"type":"output","text":"fits: bind_00000000000000000000000001, bind_00000000000000000000000002\npicked with no grant: bind_00000000000000000000000001, audit-pipeline's (the lowest ID)"}
+{"step":44,"type":"caption","text":"The generated selector picks the actor: each grant ID selects its own grant, actor and target"}
+{"step":45,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000001, partner-ci, direct)"}
+{"step":46,"type":"output","text":"selected: grant grnt_00000000000000000000000001 (a-direct), mode direct\nactor: wld_00000000000000000000000001 (release-pipeline)\ntarget: none (a direct grant)\naudience: rsrv_00000000000000000000000001\nsource: tsrc_00000000000000000000000001 (partner-ci), eligible bindings: bind_00000000000000000000000002"}
+{"step":47,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000002, partner-ci, delegation)"}
+{"step":48,"type":"output","text":"selected: grant grnt_00000000000000000000000002 (a-to-deploy), mode delegation\nactor: wld_00000000000000000000000001 (release-pipeline)\ntarget: svc_00000000000000000000000001 (deploy-api)\naudience: rsrv_00000000000000000000000001\nsource: tsrc_00000000000000000000000001 (partner-ci), eligible bindings: bind_00000000000000000000000002"}
+{"step":49,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000003, partner-ci, delegation)"}
+{"step":50,"type":"output","text":"selected: grant grnt_00000000000000000000000003 (a-to-audit), mode delegation\nactor: wld_00000000000000000000000001 (release-pipeline)\ntarget: svc_00000000000000000000000002 (audit-api)\naudience: rsrv_00000000000000000000000001\nsource: tsrc_00000000000000000000000001 (partner-ci), eligible bindings: bind_00000000000000000000000002"}
+{"step":51,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000004, partner-ci, delegation)"}
+{"step":52,"type":"output","text":"selected: grant grnt_00000000000000000000000004 (b-to-deploy), mode delegation\nactor: wld_00000000000000000000000002 (audit-pipeline)\ntarget: svc_00000000000000000000000001 (deploy-api)\naudience: rsrv_00000000000000000000000001\nsource: tsrc_00000000000000000000000001 (partner-ci), eligible bindings: bind_00000000000000000000000001"}
+{"step":53,"type":"caption","text":"The evidence then picks one binding per selection: always its own grant's actor's"}
+{"step":54,"type":"command","text":"policy::match_binding(each selection's eligible bindings, the deployment evidence)"}
+{"step":55,"type":"output","text":"grnt_00000000000000000000000001 (a-direct): binding bind_00000000000000000000000002, of its actor release-pipeline\ngrnt_00000000000000000000000002 (a-to-deploy): binding bind_00000000000000000000000002, of its actor release-pipeline\ngrnt_00000000000000000000000003 (a-to-audit): binding bind_00000000000000000000000002, of its actor release-pipeline\ngrnt_00000000000000000000000004 (b-to-deploy): binding bind_00000000000000000000000001, of its actor audit-pipeline"}
+{"step":56,"type":"caption","text":"No fallback: evidence that fits only audit-pipeline's binding gives a-direct no binding"}
+{"step":57,"type":"command","text":"policy::match_binding(a-direct's selected eligible bindings, the repository-wide evidence)"}
+{"step":58,"type":"output","text":"matched: none (bind_00000000000000000000000001 of audit-pipeline fits, but a-direct never loads it)"}
+{"step":59,"type":"caption","text":"Overriding the selector selects nothing: another mode, or the grant's name for its ID"}
+{"step":60,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000002, partner-ci, direct)"}
+{"step":61,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\""}
+{"step":62,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000001, partner-ci, delegation)"}
+{"step":63,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\""}
+{"step":64,"type":"command","text":"registry::select_grant(tenant A, \"a-to-deploy\", partner-ci, delegation)"}
+{"step":65,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\"\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
+{"step":66,"type":"caption","text":"The wrong tenant selects nothing, with the very error a grant ID never written gives"}
+{"step":67,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000005, partner-ci of tenant A, direct)"}
+{"step":68,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\""}
+{"step":69,"type":"command","text":"registry::select_grant(tenant B, grnt_00000000000000000000000001, partner-ci of tenant B, direct)"}
+{"step":70,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\""}
+{"step":71,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000001, partner-ci of tenant B, direct)"}
+{"step":72,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\""}
+{"step":73,"type":"command","text":"registry::select_grant(tenant A, grnt_00000000000000000000000006, partner-ci of tenant A, direct)"}
+{"step":74,"type":"output","text":"denied: SelectionError::NotSelectable, \"no grant can be selected\"\none value, one text, no source error for every miss: nothing tells the causes apart\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
+{"step":75,"type":"caption","text":"Control: tenant B's grant under tenant B selects tenant B's own actor"}
+{"step":76,"type":"command","text":"registry::select_grant(tenant B, grnt_00000000000000000000000005, partner-ci of tenant B, direct)"}
+{"step":77,"type":"output","text":"selected: grant grnt_00000000000000000000000005 (a-direct), mode direct\nactor: wld_00000000000000000000000003 (release-pipeline)\ntarget: none (a direct grant)\naudience: rsrv_00000000000000000000000001\nsource: tsrc_00000000000000000000000002 (partner-ci), eligible bindings: bind_00000000000000000000000003"}
+{"step":78,"type":"command","text":"policy::match_binding(the selection's eligible bindings, the deployment evidence)"}
+{"step":79,"type":"output","text":"matched: binding bind_00000000000000000000000003, of tenant B's release-pipeline (not tenant A's: another ID)"}
+{"step":80,"type":"caption","text":"The pairing selection relies on: a grant may list only its own actor's bindings"}
+{"step":81,"type":"command","text":"admin::create_service_grant(tenant A, \"a-borrowed\", direct, actor: release-pipeline, listing audit-repo)"}
+{"step":82,"type":"output","text":"refused: invariant foreign_key service_grant_binding_binding_id_fkey\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
+{"step":83,"type":"command","text":"admin::create_service_grant(tenant A, \"a-crossed\", direct, actor: release-pipeline, listing tenant B's release-deploy)"}
+{"step":84,"type":"output","text":"refused: invariant foreign_key service_grant_binding_binding_id_fkey\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 19)"}
+{"step":85,"type":"note","text":"Not shown: proof verification at the source, a subject or target override and the wire invalid_grant (M2)\nNot served yet: the grant routes (S4) and the admin listener (S7b)"}
+{"step":86,"type":"caption","text":"Each generated grant ID selects its own actor; another mode, a name or the wrong tenant selects nothing"}

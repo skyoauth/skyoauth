@@ -30,7 +30,7 @@
 //! and A49 wire tests and of `demo::m1a_6`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 wire tests, of
-//! the A65 tests and of `demo::m1a_6` and `demo::m1a_5`: every table's rows and the audit chain head, which a
+//! the A65 tests and of `demo::m1a_6`, `demo::m1a_5` and `demo::m1a_3`: every table's rows and the audit chain head, which a
 //! refusal must leave as they were. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
@@ -85,7 +85,10 @@
 //! its `SKYOAUTH_DEMO_BLESS=1` rewrite), `demo::redaction`, the redaction
 //! check every transcript passes before it is written (the rules of
 //! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
-//! journey, today `demo::m1a_5` (M1a-5, recovery: the service's local
+//! journey, today `demo::m1a_3` (M1a-3, several grants for one audience:
+//! each grant ID the S3b grant write generated selects its own actor,
+//! target and binding; another mode, the grant's name or the wrong tenant
+//! selects nothing, with one error), `demo::m1a_5` (M1a-5, recovery: the service's local
 //! transport on a private socket as raw JSON lines, the `skyoauth-operator`
 //! library as the workstation that checks and signs the challenge, the
 //! restore and its replay refused; Linux on x86_64, aarch64 and riscv64
@@ -93,8 +96,9 @@
 //! token or claim in place of a registered credential, a closed bootstrap),
 //! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
-//! refused; its test recovery key is shared with `demo::m1a_6` and
-//! `demo::m1a_8`, its control source with `demo::m1a_6`). A journey's
+//! refused; its test recovery key is shared with `demo::m1a_3`,
+//! `demo::m1a_6` and `demo::m1a_8`, its control source with
+//! `demo::m1a_6`). A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
 //! matches `a\d\d_`, and the registry does not list them.
@@ -196,6 +200,8 @@ mod harness {
 }
 
 mod demo {
+    #[path = "m1a_3.rs"]
+    mod m1a_3;
     // M1a-5 binds the service's local transport on a socket: the same
     // targets as `harness::local_client_round_trip`, above.
     #[cfg(all(

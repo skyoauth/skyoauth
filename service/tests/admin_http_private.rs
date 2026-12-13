@@ -35,9 +35,9 @@
 //!   are the only callers of `check_anchor`;
 //! - the admin router is built from its route registration alone (the
 //!   fold of `routes` over `registered` in `mod.rs`, where each route is
-//!   given its deadline class): no other `route`, `route_service`,
-//!   `route_layer`, `nest`, `nest_service` or `merge` call in
-//!   `admin_http`.
+//!   given its deadline class, read without its binding names): no other
+//!   `route`, `route_service`, `nest`, `nest_service` or `merge` call in
+//!   `admin_http` (a `route_layer` adds no route).
 //!
 //! The compile probes check the library as a dependent crate sees it,
 //! without features, as `ungated_writes_private.rs` does (and in its target
@@ -276,14 +276,81 @@ fn every_admin_transaction_begins_with_the_anchored_check() {
     assert!(statement.ends_with(".await?"), "{body}");
 }
 
+/// The index of the bracket that closes the one opening `text` (`(` or
+/// `{`), counting both kinds.
+fn closing(text: &str) -> usize {
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '{' => depth += 1,
+            ')' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced brackets: {text}");
+}
+
+/// Whether `name` is a binding a pattern names: an identifier, not `_`.
+fn is_binding(name: &str) -> bool {
+    name != "_"
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The route-adding calls in squeezed code, by method name: a call is
+/// counted with or without explicit generic arguments (`.merge(` and
+/// `.merge::<_>(`), and `.route_layer(` is not a route-adding call.
+fn route_adding_calls(code: &str) -> Vec<&'static str> {
+    let mut calls = Vec::new();
+    for (call, generic) in [
+        (".route(", ".route::<"),
+        (".route_service(", ".route_service::<"),
+        (".nest(", ".nest::<"),
+        (".nest_service(", ".nest_service::<"),
+        (".merge(", ".merge::<"),
+    ] {
+        for _ in code.matches(call).chain(code.matches(generic)) {
+            calls.push(call);
+        }
+    }
+    calls
+}
+
+#[test]
+fn the_route_scan_counts_generic_argument_calls_and_not_route_layer() {
+    for code in [
+        "r.route(\"/a\",m)",
+        "r.merge(o)",
+        "r.merge::<_>(o)",
+        "r.nest::<S>(\"/a\",o)",
+        "r.route_service::<S>(\"/a\",o)",
+        "r.nest_service(\"/a\",o)",
+    ] {
+        assert_eq!(route_adding_calls(code).len(), 1, "{code}");
+    }
+    for code in ["r.route_layer(l)", "r.route_layer::<_>(l)", "r.layer(l)"] {
+        assert!(route_adding_calls(code).is_empty(), "{code}");
+    }
+}
+
 /// The admin router is built from its route registration alone: the one
-/// `.route(` call of the library's `admin_http` code is the fold of
-/// `routes` over `registered` in `mod.rs`, which gives every route its
-/// deadline class and which the serve loop's classifier (`route_class`)
-/// reads, and nothing routes a service or a layer, nests or merges another
-/// router into it. A route added to the router outside the registration,
-/// so without a class, fails here; one added to the registration without
-/// a class does not compile.
+/// route-adding call (`.route(`, `.route_service(`, `.nest(`,
+/// `.nest_service(` or `.merge(`) of the library's `admin_http` code is
+/// the `.route(` of the fold of `routes` over `registered` in `mod.rs`,
+/// which gives every route its deadline class and which the serve loop's
+/// classifier (`route_class`) reads. A route added to the router outside
+/// the registration, so without a class, fails here; one added to the
+/// registration without a class does not compile. A `.route_layer(` adds
+/// no route (it layers the routes already added), so it is not counted,
+/// and the fold is read without its binding names: its closure routes, on
+/// the router it is given, the path and the method router of each route
+/// `registered` lists, starting from an empty router.
 #[test]
 fn the_admin_router_is_built_from_its_registration_only() {
     let mut calls = Vec::new();
@@ -292,27 +359,53 @@ fn the_admin_router_is_built_from_its_registration_only() {
             continue;
         };
         let code = squeezed(&code);
-        for call in [
-            ".route(",
-            ".route_service(",
-            ".route_layer(",
-            ".nest(",
-            ".nest_service(",
-            ".merge(",
-        ] {
-            for _ in code.matches(call) {
-                calls.push((file.to_owned(), call));
-            }
+        for call in route_adding_calls(&code) {
+            calls.push((file.to_owned(), call));
         }
     }
     assert_eq!(calls, [("mod.rs".to_owned(), ".route(")]);
+
+    // The body of `routes`, which holds that one `.route(` call.
     let module = squeezed(&read_stripped("admin_http/mod.rs"));
+    let header = "fnroutes()->Router<AdminState>";
+    let start = module.find(header).expect("mod.rs defines `routes`") + header.len();
+    let body = &module[start..];
+    let body = &body[1..closing(body)];
+    // `registered()`, folded from an empty router; whatever follows the
+    // fold adds no route (the count above).
+    let fold = "registered().into_iter().fold(";
     assert!(
-        module.contains(
-            "fnroutes()->Router<AdminState>{registered().into_iter()\
-             .fold(Router::new(),|router,(_,path,_,methods)|{router.route(path,methods)})}"
-        ),
-        "`routes` folds `registered` alone"
+        body.starts_with(fold),
+        "`routes` folds `registered`: {body}"
+    );
+    let arguments = &body[fold.len() - 1..];
+    let arguments = &arguments[1..closing(arguments)];
+    let closure = arguments
+        .strip_prefix("Router::new(),|")
+        .unwrap_or_else(|| panic!("the fold starts from an empty router: {body}"));
+    // `|router, (_, path, _, methods)|`, under any names.
+    let (parameters, call) = closure.split_once('|').expect("the fold's closure");
+    let (router, route) = parameters.split_once(',').expect("two parameters");
+    let fields: Vec<&str> = route
+        .strip_prefix('(')
+        .and_then(|route| route.strip_suffix(')'))
+        .expect("a route is a tuple")
+        .split(',')
+        .collect();
+    let [_, path, _, methods] = fields[..] else {
+        panic!("a route is a method, a path, a class and a method router: {route}");
+    };
+    for binding in [router, path, methods] {
+        assert!(is_binding(binding), "`{binding}` in {body}");
+    }
+    let call = call
+        .strip_prefix('{')
+        .and_then(|call| call.strip_suffix('}'))
+        .unwrap_or(call);
+    assert_eq!(
+        call,
+        format!("{router}.route({path},{methods})"),
+        "the fold routes each registered path to its method router"
     );
 }
 

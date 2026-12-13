@@ -1326,24 +1326,72 @@ mod tests {
         let fixture = Fixture::load();
         let directory = scratch_directory("size");
         let ca = fixture.certificate("server_ca");
-        // The CA padded with blank lines to `size` bytes.
-        let padded = |size: u64| {
-            let mut pem = ca.clone().into_bytes();
-            pem.resize(usize::try_from(size).unwrap(), b'\n');
-            pem
-        };
         let at_limit = directory.join("at-limit.pem");
-        std::fs::write(&at_limit, padded(MAX_FILE_SIZE)).unwrap();
+        std::fs::write(&at_limit, padded(&ca, ONE_MIB)).unwrap();
         let config = from_file_system(&at_limit).unwrap().unwrap();
         assert_eq!(config.ca_sha256.len(), 1);
         let over = directory.join("over.pem");
-        std::fs::write(&over, padded(MAX_FILE_SIZE + 1)).unwrap();
+        std::fs::write(&over, padded(&ca, ONE_MIB + 1)).unwrap();
         let error = from_file_system(&over).unwrap_err();
         assert_eq!(error, SinkConfigError::TooLarge(CA_FILE_VAR));
         let message = error.to_string();
         assert!(message.starts_with("the file named by SKYOAUTH_AUDIT_SINK_CA_FILE"));
         assert!(!message.contains(directory.to_str().unwrap()), "{message}");
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The documented bound of a file the sink reads, 1 MiB, written out
+    /// here and not taken from [`MAX_FILE_SIZE`], so that a change of that
+    /// constant fails the boundary tests (the contract is
+    /// `docs/proposals/audit-sink-forwarder.md`).
+    const ONE_MIB: u64 = 1_048_576;
+
+    /// `pem` padded with blank lines to `size` bytes: the same PEM, so a
+    /// file of [`ONE_MIB`] bytes passes the size check and is read.
+    fn padded(pem: &str, size: u64) -> Vec<u8> {
+        let mut bytes = pem.as_bytes().to_vec();
+        bytes.resize(usize::try_from(size).unwrap(), b'\n');
+        bytes
+    }
+
+    /// The mutual TLS configuration with the file of `var` (the client
+    /// certificate or key file, at `path`) padded to 1 MiB is read whole,
+    /// and to one byte more is refused as too large, naming `var` and not
+    /// the path.
+    fn refuses_a_client_file_over_1_mib(var: &'static str, path: &str) {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let cert = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let with_size = |size: u64| {
+            let (cert, key) = match var {
+                CLIENT_CERT_FILE_VAR => (padded(&cert, size), key.clone().into_bytes()),
+                CLIENT_KEY_FILE_VAR => (cert.clone().into_bytes(), padded(&key, size)),
+                _ => unreachable!("{var} is not a client file variable"),
+            };
+            with_files(Some(ca.as_bytes()), Some(&cert), Some(&key))
+        };
+        let config = with_size(ONE_MIB).unwrap().unwrap();
+        assert_eq!(config.client_cert_sha256.as_ref().unwrap().len(), 1);
+        let error = with_size(ONE_MIB + 1).unwrap_err();
+        assert_eq!(error, SinkConfigError::TooLarge(var));
+        assert_eq!(error.variable(), var);
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            format!("the file named by {var} is larger than 1 MiB")
+        );
+        assert!(!message.contains(path), "{message}");
+    }
+
+    #[test]
+    fn a_client_certificate_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_CERT_FILE_VAR, CERT_PATH);
+    }
+
+    #[test]
+    fn a_client_key_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_KEY_FILE_VAR, KEY_PATH);
     }
 
     /// Reads a configuration from `vars`, raw OS strings, with the files of
