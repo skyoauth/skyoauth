@@ -96,9 +96,10 @@ pub(super) async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -
 /// One operator: an enabled identity `admin_id`, its enabled credential of
 /// `wire_fixture::key(seed)` under [`TRUST_ANCHOR`], and its enabled
 /// binding `binding_id` of `role` in `tenant` (`None`: the instance),
-/// created at the wire fixture's bootstrap time. Written with the bare
-/// registry writers, as every scenario fixture does (no operator write is
-/// served or audited yet, S5). Returns `(admin_id, binding_id)`.
+/// created at the wire fixture's bootstrap time. These are direct registry
+/// writes, setup that omits audit events (audited enrolment and role writes
+/// exist in `admin`, but this fixture does not use them), so the ledger
+/// holds no event for them. Returns `(admin_id, binding_id)`.
 pub(super) async fn operator(
     pool: &PgPool,
     ids: &SequentialIds,

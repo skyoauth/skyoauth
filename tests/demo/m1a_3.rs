@@ -102,7 +102,7 @@ use skyoauth_service::persistence::{
 use skyoauth_service::policy::{EligibleBinding, Evidence, match_binding};
 use skyoauth_service::trust::submit_create_source;
 
-use super::helpers::{at, new_id, strings, unchanged_line};
+use super::helpers::{TRUST_ANCHOR, at, new_id, strings, unchanged_line};
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
@@ -546,7 +546,7 @@ async fn create_trust_admin(pool: &PgPool, ids: &SequentialIds, tenant: &Tenant)
             id: credential,
             admin_id: admin_id.clone(),
             public_identity: tenant.key.clone(),
-            trust_anchor_ref: "deployment/operator-ca".into(),
+            trust_anchor_ref: TRUST_ANCHOR.into(),
             status: Status::Enabled,
         },
     )
@@ -641,7 +641,7 @@ async fn journey(pool: &PgPool) -> Transcript {
             admin_id: &first,
             credential_id: &first_credential,
             public_identity: &first_key(),
-            trust_anchor_ref: "deployment/operator-ca",
+            trust_anchor_ref: TRUST_ANCHOR,
             binding_id: &first_binding,
             recovery_public_key: &recovery_public_key,
             audit_event_id: &bootstrap_event,

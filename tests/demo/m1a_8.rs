@@ -133,7 +133,7 @@ use skyoauth_service::persistence::{
 use sqlx::Connection;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::helpers::new_id;
+use super::helpers::{TRUST_ANCHOR, new_id};
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
@@ -410,7 +410,7 @@ async fn journey(db: &TestDb, pool: &PgPool) -> (Transcript, Vec<PgPool>) {
             admin_id: &first_admin,
             credential_id: &first_credential,
             public_identity: FIRST_KEY,
-            trust_anchor_ref: "deployment/operator-ca",
+            trust_anchor_ref: TRUST_ANCHOR,
             binding_id: &first_binding,
             recovery_public_key: &recovery_public_key,
             audit_event_id: &bootstrap_event,

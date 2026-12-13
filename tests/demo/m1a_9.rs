@@ -52,17 +52,18 @@ use skyoauth_service::operation::{Gated, Submission};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, AdminRole, AssertionProfile, BootstrapRequest, ChainVerdict, EgressPurpose,
+        self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose,
         InvariantKind, MAX_PAGE_SIZE, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
         NewTenant, NewTrustSource, Page, RegistryError, ReplayMode, Status, TrustSource,
-        TrustSourceChanges, TrustSourceKind, bootstrap_instance, verify_audit_chain,
+        TrustSourceChanges, TrustSourceKind, bootstrap_instance,
     },
 };
 use skyoauth_service::trust::{SourceWriteError, submit_create_source, submit_update_source};
 
-use super::helpers::{at, new_id, object};
+use super::helpers::{TRUST_ANCHOR, at, new_id, object};
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
+use crate::security::ledger::audit_head;
 use crate::security::source_rows::{changes, stored};
 
 /// The journey's ids and title (§6.1, §6.2).
@@ -270,15 +271,6 @@ fn expect_applied(
     }
 }
 
-/// The last sequence of the intact audit chain.
-async fn audit_head(pool: &PgPool) -> i64 {
-    let mut connection = pool.acquire().await.unwrap();
-    match verify_audit_chain(&mut connection).await.unwrap() {
-        ChainVerdict::Intact { last_sequence } => last_sequence,
-        broken => panic!("the audit chain is broken: {broken:?}"),
-    }
-}
-
 async fn sources(pool: &PgPool, tenant: &str) -> Vec<TrustSource> {
     registry::list_trust_sources(pool, tenant, Page::first(MAX_PAGE_SIZE))
         .await
@@ -361,7 +353,7 @@ async fn journey(pool: &PgPool) -> Transcript {
             admin_id: &first,
             credential_id: &first_credential,
             public_identity: FIRST_KEY,
-            trust_anchor_ref: "deployment/operator-ca",
+            trust_anchor_ref: TRUST_ANCHOR,
             binding_id: &first_binding,
             recovery_public_key: &recovery_public_key,
             audit_event_id: &bootstrap_event,
@@ -445,7 +437,7 @@ async fn journey(pool: &PgPool) -> Transcript {
             id: trust_credential.clone(),
             admin_id: trust_admin.clone(),
             public_identity: TRUST_KEY.into(),
-            trust_anchor_ref: "deployment/operator-ca".into(),
+            trust_anchor_ref: TRUST_ANCHOR.into(),
             status: Status::Enabled,
         },
     )
