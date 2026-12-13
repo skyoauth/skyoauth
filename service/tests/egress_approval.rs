@@ -1596,6 +1596,37 @@ async fn a_source_request_reads_the_committed_entry_not_a_pending_create() {
     db.drop([pool]).await;
 }
 
+/// A FRESH source request for a disabled entry's destination, while an
+/// enable of that entry is pending, is refused (`EgressNotAllowed`) and
+/// writes nothing: only the committed entry counts. This is the new
+/// submission, distinct from retrying the approval of a source request
+/// that already exists (proposal section 7). After the enable commits, a
+/// fresh submission is accepted and pending under the gate.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_fresh_source_request_is_refused_while_an_enable_is_pending_then_accepted() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(16);
+    let enable = pending(&pool, &ids, Write::Enable("egr_off")).await;
+
+    let before = snapshot(&pool).await;
+    refused(
+        request_source(&pool, "op_src_fresh_before", DISCOVERY_OFF).await,
+        "EgressNotAllowed { member: \"discovery_url\" }",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    assert_pending(&pool, &enable.id).await;
+
+    let row = applied_entry(prepare_and_approve(&pool, KEY_SEC2, &enable).await);
+    assert_eq!(
+        (row.exact_destination.as_str(), row.status),
+        (DISCOVERY_OFF, Status::Enabled)
+    );
+    pending_source(&pool, "op_src_fresh_after", DISCOVERY_OFF).await;
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
 /// An enable's approval checks the locked row's destination before its
 /// compare-and-set, so nothing the update would do can stand in for
 /// `InvalidStoredDestination`: with a trigger that refuses every update of
