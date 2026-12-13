@@ -14,9 +14,13 @@
 //! are not scenario tests, no name in them matches `a\d\d_` and no stage
 //! lists them; A29's, A43's and A49's own tests stay the proof.
 //!
-//! Library level, with captioned library calls as `command` records (no
-//! route serves these writes yet, S4), against a fresh test database, with
-//! `widening_second_approver` off:
+//! Library level, with captioned library calls as `command` records,
+//! against a fresh test database, with `widening_second_approver` off. The
+//! admin router (`skyoauth_service::admin_http`) registers write handlers
+//! for trust sources, keyset versions and operators, but no route yet for
+//! the tenant, workload principal, service principal, binding, grant,
+//! resource server, audience assignment or egress entry writes this
+//! journey makes, and no listener serves the router until S7b:
 //!
 //! 1. the setup: two tenants (A and B) through the bare tenant writer (the
 //!    `secret_namespace` generator awaits a ruling, IR-034), the instance
@@ -66,7 +70,9 @@
 //! audit chain back against the ledger taken before it
 //! ([`crate::security::ledger`]) and fails the journey if anything
 //! changed. Every transaction is committed whatever the call returned, so a
-//! savepoint's leftovers would show.
+//! savepoint's leftovers would show, and is first checked to be usable, not
+//! aborted, so a write that failed outside its savepoint fails the journey
+//! (`committed`).
 //!
 //! The journey asserts every outcome as it goes, so it fails, whatever its
 //! golden says, if two objects share an ID or an ID is a name, if an ID is
@@ -89,8 +95,10 @@
 //! revocation naming another tenant's operation), which only the
 //! registry's test-support operation insert reaches, the second-approver
 //! flow refusing another tenant's operation as not found first; and the
-//! served form: the S4 write routes, the operator writes of S5 and the
-//! admin listener (S7b, into which S6 is folded).
+//! served form, which needs the remaining S4 write routes (those of the
+//! writes above other than the source create; the source, keyset and
+//! operator write handlers exist) and the admin listener (S7b, into which
+//! S6 is folded).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Display};
@@ -113,7 +121,7 @@ use skyoauth_service::persistence::{
     },
 };
 use skyoauth_service::trust::submit_create_source;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 
 use super::helpers::{TRUST_ANCHOR, at, new_id, operator, strings, unchanged_line};
 use super::m1a_9::{on_demand_source, test_recovery_public_key};
@@ -179,14 +187,36 @@ impl Side {
 
 /// Runs `steps` in a transaction of its own and commits it, also after an
 /// error, so a refusal shows that the write's savepoint left nothing.
+///
+/// Before the commit, [`usable`] runs a statement on the same transaction
+/// and fails the journey if the transaction is aborted. This pins the
+/// savepoint guarantee of `skyoauth_service::admin` ("Errors and
+/// rollback": an `Err` leaves the caller's transaction usable), which
+/// `trust::submit_create_source` gives the same way. Without it, a write
+/// that failed with no savepoint would abort the transaction, PostgreSQL
+/// would answer the `COMMIT` with a rollback, and the ledger would show
+/// nothing changed while a caller lost its earlier work.
 async fn committed<T, E>(
     pool: &PgPool,
     steps: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, E>,
 ) -> Result<T, E> {
     let mut transaction = pool.begin().await.unwrap();
     let result = steps(&mut transaction).await;
+    usable(&mut transaction)
+        .await
+        .unwrap_or_else(|err| panic!("the transaction is not usable after the write: {err}"));
     transaction.commit().await.unwrap();
     result
+}
+
+/// Runs `SELECT 1` on `transaction`: an `Err` (SQLSTATE `25P02`) when an
+/// earlier statement failed outside a savepoint and aborted it
+/// ([`the_probe_finds_an_aborted_transaction`]).
+async fn usable(transaction: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1")
+        .execute(&mut **transaction)
+        .await
+        .map(drop)
 }
 
 /// A refusal as the transcript shows it, with its `Debug` and `Display`,
@@ -475,8 +505,10 @@ async fn journey(pool: &PgPool) -> Transcript {
     let mut t = Transcript::new(&JOURNEY);
     t.caption("Two tenants, the same labels: each object its own generated ID, each crossed reference refused");
     t.note(
-        "Captioned library calls: no route serves these writes yet (S4); this is the library \
-         level, not the wire",
+        "Captioned library calls, not the wire: the admin router has trust source, keyset and \
+         operator write handlers,\nbut no route yet for the tenant, principal, binding, grant, \
+         resource server, assignment or egress writes made here,\nand no listener serves the \
+         router until S7b",
     );
 
     // 1. The setup.
@@ -693,7 +725,6 @@ async fn journey(pool: &PgPool) -> Transcript {
         "trust::submit_create_source(tenant A, \"ci\", oidc_discovery, on_demand_jwt), (tenant B, the same)",
     );
     let mut lines = Vec::new();
-    let mut source_name = String::new();
     for side in &mut sides {
         let new = on_demand_source(&side.id, new_id(&ids, IdKind::TrustSource));
         // The command above names these fields: they are asserted, not taken
@@ -724,13 +755,11 @@ async fn journey(pool: &PgPool) -> Transcript {
             Ok(Gated::Applied(row)) => row,
             other => panic!("tenant {}'s source: {other:?}", side.label),
         };
-        assert!(source.tenant_id == side.id);
+        assert!(source.tenant_id == side.id && source.name == "ci");
         lines.push(format!("tenant {}: {}", side.label, source.id));
-        source_name = source.name;
         side.source = source.id;
     }
     t.output(&lines);
-    assert!(source_name == "ci");
 
     t.note("The bare binding writer: no audited binding write exists yet");
     t.command(format!(
@@ -748,6 +777,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         let row = registry::test_support::create_principal_binding(pool, &new)
             .await
             .unwrap_or_else(|err| panic!("tenant {}'s binding: {err:?}", side.label));
+        assert!(row.name == BINDING && row.tenant_id == side.id);
         lines.push(format!(
             "tenant {}: {}, {}",
             side.label,
@@ -1352,8 +1382,8 @@ async fn journey(pool: &PgPool) -> Transcript {
 
     t.note(
         "Not shown: the exchange side (M2), export and reapply (not built), and the operation \
-         guards of A29\nNot served yet: the write routes (S4), the operator writes (S5) and the \
-         admin listener (S7b)",
+         guards of A29\nNot served yet: the remaining write routes (S4) and the admin listener \
+         (S7b)",
     );
     t.caption("The same names, distinct IDs; a crossed reference is refused as if the object were never written");
     t
@@ -1377,6 +1407,46 @@ async fn run() -> (Transcript, Secrets) {
 async fn the_transcript_matches_its_golden() {
     let (transcript, secrets) = run().await;
     runner::finish(&transcript, &secrets);
+}
+
+/// The probe of [`committed`] can fail: after a statement that fails inside
+/// a savepoint rolled back, [`usable`] succeeds; after one that fails
+/// outside a savepoint, it fails with SQLSTATE `25P02`
+/// (`in_failed_sql_transaction`), the aborted transaction whose `COMMIT`
+/// would roll back.
+#[tokio::test]
+async fn the_probe_finds_an_aborted_transaction() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    let failing = "SELECT 1 / 0";
+
+    let mut transaction = pool.begin().await.unwrap();
+    let mut savepoint = transaction.begin().await.unwrap();
+    assert!(sqlx::query(failing).execute(&mut *savepoint).await.is_err());
+    savepoint.rollback().await.unwrap();
+    usable(&mut transaction)
+        .await
+        .expect("a failure inside a rolled-back savepoint leaves the transaction usable");
+    transaction.rollback().await.unwrap();
+
+    let mut transaction = pool.begin().await.unwrap();
+    assert!(
+        sqlx::query(failing)
+            .execute(&mut *transaction)
+            .await
+            .is_err()
+    );
+    let err = usable(&mut transaction)
+        .await
+        .expect_err("a failure outside a savepoint aborts the transaction");
+    let code = err
+        .as_database_error()
+        .and_then(|database| database.code())
+        .map(|code| code.into_owned());
+    assert_eq!(code.as_deref(), Some("25P02"), "{err}");
+    transaction.rollback().await.unwrap();
+
+    db.drop([pool]).await;
 }
 
 /// Two runs on two fresh databases give byte-identical transcripts (§6.6).

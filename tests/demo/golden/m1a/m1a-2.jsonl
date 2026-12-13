@@ -1,6 +1,6 @@
 {"step":0,"type":"chapter","text":"M1a-2: Two tenants, the same labels, crossed references"}
 {"step":1,"type":"caption","text":"Two tenants, the same labels: each object its own generated ID, each crossed reference refused"}
-{"step":2,"type":"note","text":"Captioned library calls: no route serves these writes yet (S4); this is the library level, not the wire"}
+{"step":2,"type":"note","text":"Captioned library calls, not the wire: the admin router has trust source, keyset and operator write handlers,\nbut no route yet for the tenant, principal, binding, grant, resource server, assignment or egress writes made here,\nand no listener serves the router until S7b"}
 {"step":3,"type":"caption","text":"Setup: two tenants, the bootstrapped instance, its egress allowlist, a trust_admin each"}
 {"step":4,"type":"command","text":"registry::test_support::create_tenant(name: \"example-a\"), (name: \"example-b\")"}
 {"step":5,"type":"output","text":"tenant A: ten_00000000000000000000000001\ntenant B: ten_00000000000000000000000002"}
@@ -73,5 +73,5 @@
 {"step":72,"type":"output","text":"applied: svc_00000000000000000000000007, audience rsrv_00000000000000000000000001\n  service_identity.create, outcome success"}
 {"step":73,"type":"command","text":"admin::create_service_grant(tenant A, \"release-direct\", direct, audience: A's api) by A's trust_admin"}
 {"step":74,"type":"output","text":"applied: grnt_0000000000000000000000000d, audience rsrv_00000000000000000000000001\n  service_grant.create, outcome success_widening"}
-{"step":75,"type":"note","text":"Not shown: the exchange side (M2), export and reapply (not built), and the operation guards of A29\nNot served yet: the write routes (S4), the operator writes (S5) and the admin listener (S7b)"}
+{"step":75,"type":"note","text":"Not shown: the exchange side (M2), export and reapply (not built), and the operation guards of A29\nNot served yet: the remaining write routes (S4) and the admin listener (S7b)"}
 {"step":76,"type":"caption","text":"The same names, distinct IDs; a crossed reference is refused as if the object were never written"}
