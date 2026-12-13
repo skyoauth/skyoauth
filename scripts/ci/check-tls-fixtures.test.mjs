@@ -96,13 +96,13 @@ describe('the committed fixtures', () => {
   test('the CLI exits 0 on them', () => {
     const r = spawnSync(process.execPath, [SCRIPT, '--root', ROOT], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /16 certificates and 6 key files hold their documented properties/);
+    assert.match(r.stdout, /18 certificates and 6 key files hold their documented properties/);
   });
 
   test('the documented set is the one the proposals ask for', () => {
     assert.deepEqual(
       EXPECTED_CERTIFICATES.map((c) => c.name),
-      ['server_ca', 'client_ca', 'unrelated_ca', 'server_localhost', 'server_localhost_ed25519', 'server_sentinel', 'server_wrong_name', 'server_unrelated_ca', 'server_cn_only', 'server_expired', 'server_not_yet_valid', 'client_ed25519', 'client_p256', 'client_p384', 'client_rsa2048', 'client_ed25519_mismatched_key'],
+      ['server_ca', 'client_ca', 'unrelated_ca', 'server_localhost', 'server_localhost_ed25519', 'server_sentinel', 'server_wrong_name', 'server_unrelated_ca', 'server_cn_only', 'server_expired', 'server_not_yet_valid', 'server_localhost_p521', 'client_ed25519', 'client_p256', 'client_p384', 'client_rsa2048', 'client_p521', 'client_ed25519_mismatched_key'],
     );
     assert.deepEqual(
       EXPECTED_KEY_FILES.map((k) => k.name),

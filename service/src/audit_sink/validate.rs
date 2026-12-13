@@ -591,7 +591,31 @@ mod tests {
         result.unwrap();
         let report = acceptor.report().await;
         assert_eq!(report.version, Some(rustls::ProtocolVersion::TLSv1_2));
+        // TLS 1.2 has no hybrid post-quantum group: the first classical one.
+        assert_eq!(report.kx_group, Some(rustls::NamedGroup::X25519));
         assert!(report.client_close_notify);
+    }
+
+    /// The client offers X25519MLKEM768 first and the sink (`rustls`'s
+    /// `aws-lc-rs` defaults, which offer it last) follows the client's
+    /// order, so a TLS 1.3 handshake uses the hybrid group.
+    #[tokio::test]
+    async fn a_tls_1_3_sink_negotiates_the_hybrid_post_quantum_group() {
+        let (result, acceptor) = against("server_localhost", Behaviour::Clean, None).await;
+        result.unwrap();
+        let report = acceptor.report().await;
+        assert_eq!(report.version, Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(report.kx_group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert!(report.client_close_notify);
+    }
+
+    /// A sink certificate with a P-521 key validates under the `aws-lc-rs`
+    /// provider (the `ring` provider offered no P-521 signature scheme).
+    #[tokio::test]
+    async fn a_p521_sink_certificate_validates() {
+        let (result, acceptor) = against("server_localhost_p521", Behaviour::Clean, None).await;
+        result.unwrap();
+        assert!(acceptor.report().await.client_close_notify);
     }
 
     #[tokio::test]

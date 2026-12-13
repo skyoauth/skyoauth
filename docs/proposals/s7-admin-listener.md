@@ -532,11 +532,12 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
 
 **Ruled:** "Option A, one crypto provider" ([aws-lc-rs
 plan](aws-lc-rs-migration-plan.md), ruling 1); its PR 1 switches every TLS
-line at once and is shown to the user before merge (plan D1). PR 1 is
-open as PR #356 and not yet approved by the owner (the lead, 2026-12-12);
-until it merges the service builds `ring` (tasks §13 "TLS dependency";
-`service/Cargo.toml`), and every S7b text that names the `aws-lc-rs`
-provider is marked **after #356** (section 7).
+line at once and is shown to the owner before merge (plan D1). PR 1 is
+open as PR #356 and approved to merge (the owner, 2026-12-12 to start,
+2026-12-13 to merge, relayed by the lead); until it merges the service
+builds `ring` (tasks §13 "TLS dependency"; `service/Cargo.toml`), and
+every S7b text that names the `aws-lc-rs` provider is marked **after
+#356** (section 7).
 
 | S7 part | Depends on the TLS stack? |
 | --- | --- |

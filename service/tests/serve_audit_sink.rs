@@ -108,7 +108,7 @@ struct Sink {
 
 impl Sink {
     async fn start(fixture: &Fixture) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let certificate =
             CertificateDer::from_pem_slice(fixture.certificate("server_localhost").as_bytes())
                 .unwrap();

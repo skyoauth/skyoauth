@@ -148,10 +148,12 @@ export const EXPECTED_CERTIFICATES = [
     window: NOT_YET_VALID,
     verify: [{ ca: 'server_ca', purpose: 'sslserver', result: 'not_yet_valid' }],
   }),
+  server('server_localhost_p521', { subject: 'CN=skyoauth TEST-ONLY server localhost P-521', key_algorithm: 'P-521', serial: '2009', verify: serverOk }),
   client('client_ed25519', { subject: 'CN=skyoauth TEST-ONLY operator client Ed25519', key_algorithm: 'Ed25519', serial: '3001' }),
   client('client_p256', { subject: 'CN=skyoauth TEST-ONLY operator client P-256', key_algorithm: 'P-256', serial: '3002' }),
   client('client_p384', { subject: 'CN=skyoauth TEST-ONLY operator client P-384', key_algorithm: 'P-384', serial: '3003' }),
   client('client_rsa2048', { subject: 'CN=skyoauth TEST-ONLY operator client RSA', key_algorithm: 'RSA-2048', serial: '3004' }),
+  client('client_p521', { subject: 'CN=skyoauth TEST-ONLY operator client P-521', key_algorithm: 'P-521', serial: '3005' }),
   client('client_ed25519_mismatched_key', {
     subject: 'CN=skyoauth TEST-ONLY operator client Ed25519',
     key_algorithm: 'Ed25519',

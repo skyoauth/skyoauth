@@ -99,7 +99,7 @@ Put one directory per scenario at `tests/conformance/fixtures/a61/`, with one JS
   | --- | --- |
   | `server_ca`, `client_ca`, `unrelated_ca` | P-256 CAs (critical `CA:TRUE`, `pathlen:0`, key usage certificate and CRL signing, no EKU). `server_ca` issues every server leaf but one, `client_ca` every client leaf, `unrelated_ca` only `server_unrelated_ca`. |
   | `server_localhost` | The good server leaf: P-256, SAN `DNS:localhost`, `IP:127.0.0.1`, `IP:::1`, EKU `serverAuth`. |
-  | `server_localhost_ed25519` | The same names with an Ed25519 key. |
+  | `server_localhost_ed25519`, `server_localhost_p521` | The same names with an Ed25519 key and with a P-521 key. |
   | `server_sentinel` | The redaction case: its only name (SAN and CN) is the sentinel `redaction-sentinel-5f0c2e9a.skyoauth.invalid` (a reserved `.invalid` name, RFC 6761), so a client that connects with another server name fails on the name and the test asserts the sentinel is in no output. |
   | `server_wrong_name` | Chains to `server_ca`, SAN `DNS:wrong-name.skyoauth.invalid` only. |
   | `server_unrelated_ca` | The names of `server_localhost`, issued by `unrelated_ca`. |
@@ -107,6 +107,7 @@ Put one directory per scenario at `tests/conformance/fixtures/a61/`, with one JS
   | `server_expired`, `server_not_yet_valid` | The names of `server_localhost`, chained to `server_ca`, with the two windows above. |
   | `client_ed25519`, `client_p256` | Good client leaves (EKU `clientAuth`, no SAN): the two key forms the operator client accepts. |
   | `client_p384`, `client_rsa2048` | Client leaves with their matching P-384 and RSA 2048 keys: refused by the operator client's algorithm check alone. |
+  | `client_p521` | A client leaf with its matching P-521 key (the audit sink's client certificate under the `aws-lc-rs` provider). |
   | `client_ed25519_mismatched_key` | `client_ed25519`'s certificate with another Ed25519 key: refused by `keys_match` alone. |
   | `client_p256_sec1`, `client_rsa2048_pkcs1`, `client_ed25519_encrypted` (key files) | A key as an `EC PRIVATE KEY`, an `RSA PRIVATE KEY` and an `ENCRYPTED PRIVATE KEY` section. |
   | `client_ed25519_two_sections`, `client_ed25519_text_before`, `client_ed25519_text_after` (key files) | The good Ed25519 key twice, and after and before one line of text. |

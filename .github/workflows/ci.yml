@@ -15,6 +15,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # aws-lc-sys builds the AWS-LC it vendors, never a system install it
+  # would otherwise detect (docs/proposals/aws-lc-rs-migration-plan.md).
+  AWS_LC_SYS_USE_SYSTEM: "0"
 
 jobs:
   # Decides whether this change needs the build and test jobs. When every
@@ -286,6 +289,31 @@ jobs:
 
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      # `ring` stays out of the build graph: every TLS surface uses
+      # aws-lc-rs (docs/proposals/aws-lc-rs-migration-plan.md, PR 1 and
+      # PR 4). Cargo.lock still lists `ring` (rustls-webpki's weak
+      # `ring?/alloc` feature), so this reads the resolved graph over every
+      # target and edge kind, never the lock's text. The aws-lc-rs query
+      # first proves the command prints for a package in the graph.
+      - name: Check that ring is not in the build graph
+        run: |
+          graph() {
+            cargo tree --locked --workspace --all-features --target all -e normal,build,dev -i "$1"
+          }
+          provider="$(graph aws-lc-rs)"
+          if [ -z "$provider" ]; then
+            echo "::error::cargo tree printed nothing for aws-lc-rs, the TLS provider: the check cannot be trusted"
+            exit 1
+          fi
+          if grep -qx 'name = "ring"' Cargo.lock; then
+            ring="$(graph ring)"
+            if [ -n "$ring" ]; then
+              echo "::error::ring is in the build graph:"
+              printf '%s\n' "$ring"
+              exit 1
+            fi
+          fi
 
       # The conformance scenario package is linted and documented above
       # and below but not tested here: its targets need their environment
