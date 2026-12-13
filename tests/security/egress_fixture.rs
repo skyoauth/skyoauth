@@ -26,8 +26,8 @@
 //! A create is widening (IR-052, IR-152), so it is acknowledged
 //! (`acknowledge_widening`) and applies only while
 //! `widening_second_approver` is off (outcome `success_widening`) or under
-//! `single_actor_mode` (`success_single_actor`); otherwise it is
-//! `SecondApproverRequired` and the fixture panics. A scenario that turns
+//! `single_actor_mode` (`success_single_actor`); otherwise it goes pending (an
+//! `egress_allowlist_entry_create` operation) and the fixture panics. A scenario that turns
 //! the gate on allows its destinations first (A54). Each create appends one instance audit event
 //! (`egress_allowlist_entry.create`), after the bootstrap's
 //! `recovery_state.create`; a scenario that compares the audit chain reads
@@ -45,6 +45,7 @@ use std::{
 
 use skyoauth_service::admin::{self, AdminRequest, EgressEntryCreate};
 use skyoauth_service::ids::test_support::SequentialIds;
+use skyoauth_service::operation::Gated;
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
@@ -120,8 +121,8 @@ impl Egress {
     ///
     /// # Panics
     ///
-    /// When the write fails (the gate on without `single_actor_mode`, an
-    /// operator that is not an instance `security_admin`, an invalid
+    /// When the write fails (a pending result: the gate on without
+    /// `single_actor_mode`, an operator that is not an instance `security_admin`, an invalid
     /// destination), or when the entry exists and is disabled: this
     /// fixture does not enable entries.
     pub(super) async fn allow_destinations(&self, pool: &PgPool, source: &NewTrustSource) {
@@ -158,11 +159,10 @@ impl Egress {
                 exact_destination: destination.into(),
                 status: Status::Enabled,
             };
-            admin::create_egress_entry(&mut transaction, &request, &new, true)
-                .await
-                .unwrap_or_else(|err| {
-                    panic!("egress entry for a {purpose:?} destination: {err:?}")
-                });
+            match admin::create_egress_entry(&mut transaction, &request, &new, true).await {
+                Ok(Gated::Applied(_)) => {}
+                other => panic!("egress entry for a {purpose:?} destination: {other:?}"),
+            }
             transaction.commit().await.unwrap();
         }
     }

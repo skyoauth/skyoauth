@@ -302,8 +302,12 @@ const FIXED_SQL: [&str; 1] = ["DISABLE_SOURCE"];
 /// `toggle_steps` and `insert_pending`, the pending branch of every gated
 /// `submit_*`; `crate::admin`'s `append_event` and the `write_*` helpers of
 /// its updates, whose public writes authorize first, and
-/// `crate::admin::egress`'s `append_egress_event` and `write_egress_status`,
-/// and `crate::admin::operator`'s `append_operator_event`, likewise, and its `apply_*` steps, the registry writes of the gated operator writes that both the public writes and the approval of their pending operations (S5c) call after their checks, and `request_pending`, the pending branch of those writes), and
+/// `crate::admin::egress`'s `append_egress_event` and `write_egress_status`
+/// and its `apply_entry_create` and `apply_entry_status`, the registry writes
+/// of the egress entry's create and status update that the public writes and
+/// the approval of their pending operations (`apply_egress_create` and
+/// `apply_egress_enable` of `approve_steps`) call after their checks, and
+/// `crate::admin::operator`'s `append_operator_event`, likewise, and its `apply_*` steps, the registry writes of the gated operator writes that both the public writes and the approval of their pending operations (S5c) call after their checks, and `request_pending`, the pending branch of those writes), and
 /// `crate::admin`'s
 /// `disable_status`, which names no writer but runs one of four fixed status
 /// updates itself, with no authorization or event of its own, for the
@@ -312,9 +316,13 @@ const FIXED_SQL: [&str; 1] = ["DISABLE_SOURCE"];
 /// ungated write as surely as a forwarder of the writer: the source check
 /// counts where each is named too, and the probes require each to be
 /// unreachable from outside the crate.
-const CALLERS: [(&str, &str, &str); 39] = [
+const CALLERS: [(&str, &str, &str); 43] = [
     ("admin::egress", "admin", "append_egress_event"),
     ("admin::egress", "admin", "write_egress_status"),
+    ("admin::egress", "admin", "apply_entry_create"),
+    ("admin::egress", "admin", "apply_entry_status"),
+    ("operation::approval", "operation", "apply_egress_create"),
+    ("operation::approval", "operation", "apply_egress_enable"),
     ("admin::operator", "admin", "append_operator_event"),
     ("admin::operator", "admin", "request_pending"),
     ("admin::operator", "admin", "apply_enroll"),
@@ -602,11 +610,14 @@ const MIRROR_PUBLIC: [&str; 1] = ["mirror::sync_with_algorithms"];
 /// `crate::admin`'s own re-export of them is listed too (`create_tenant` is
 /// also named by the same `seed`, through `test_support`). The egress allowlist
 /// writers are defined and re-exported `pub(crate)`, named by their wrapper,
-/// and called only by `crate::admin::egress`: the create by the public
-/// `create_egress_entry`, the status update by the private
-/// `write_egress_status`, which the public `enable_egress_entry` and
-/// `disable_egress_entry` call, each appending its event through the private
-/// `append_egress_event`. The writers of [`REGISTRY_DEAD`] are named only by
+/// and called only by `crate::admin::egress`: the create by
+/// `apply_entry_create` (called from the public `create_egress_entry` and
+/// from the approval's `apply_egress_create`), the status update by
+/// `apply_entry_status` (called from the private `write_egress_status`,
+/// which the public `enable_egress_entry` and `disable_egress_entry` call,
+/// and from the approval's `apply_egress_enable`), each appending its event
+/// through the private `append_egress_event`; `request_pending` is
+/// `pub(super)` and is also called by the egress writes. The writers of [`REGISTRY_DEAD`] are named only by
 /// their definition and their wrapper, but `create_trust_keyset`, which the same `seed` also names through
 /// `test_support`. The last rows list where each caller of [`CALLERS`] is
 /// named: its definition, the `use`s and the crate-private re-export of
@@ -884,10 +895,17 @@ admin/workload.rs | use crate::persistence::registry::{ | append_audit_event | 1
 admin/egress.rs | async fn append_egress_event( | append_audit_event | 1
 admin/egress.rs | async fn append_egress_event( | append_egress_event | 1
 admin/egress.rs | async fn write_egress_status( | append_egress_event | 1
-admin/egress.rs | async fn write_egress_status( | update_egress_allowlist_entry | 1
+admin/egress.rs | async fn write_egress_status( | apply_entry_status | 1
 admin/egress.rs | async fn write_egress_status( | write_egress_status | 1
+admin/egress.rs | pub(crate) async fn apply_entry_create( | apply_entry_create | 1
+admin/egress.rs | pub(crate) async fn apply_entry_create( | create_egress_allowlist_entry | 1
+admin/egress.rs | pub(crate) async fn apply_entry_status( | apply_entry_status | 1
+admin/egress.rs | pub(crate) async fn apply_entry_status( | update_egress_allowlist_entry | 1
 admin/egress.rs | pub async fn create_egress_entry( | append_egress_event | 1
-admin/egress.rs | pub async fn create_egress_entry( | create_egress_allowlist_entry | 1
+admin/egress.rs | pub async fn create_egress_entry( | apply_entry_create | 1
+admin/egress.rs | pub async fn create_egress_entry( | request_pending | 1
+admin/egress.rs | pub async fn enable_egress_entry( | request_pending | 1
+admin/egress.rs | use super::operator::request_pending; | request_pending | 1
 admin/egress.rs | pub async fn disable_egress_entry( | write_egress_status | 1
 admin/egress.rs | pub async fn enable_egress_entry( | write_egress_status | 1
 admin/egress.rs | use crate::persistence::registry::{ | append_audit_event | 1
@@ -895,7 +913,7 @@ admin/operator.rs | use crate::persistence::registry::{ | append_audit_event | 1
 admin/operator.rs | async fn append_operator_event( | append_audit_event | 1
 admin/operator.rs | async fn append_operator_event( | append_operator_event | 1
 admin/operator.rs | use crate::operation::{ | insert_pending | 1
-admin/operator.rs | async fn request_pending( | insert_pending | 1
+admin/operator.rs | pub(super) async fn request_pending( | insert_pending | 1
 admin/operator.rs | pub(crate) async fn apply_enroll( | create_admin_identity | 1
 admin/operator.rs | pub(crate) async fn apply_enroll( | create_admin_credential | 1
 admin/operator.rs | pub(crate) async fn apply_credential_add( | create_admin_credential | 1
@@ -976,11 +994,19 @@ operation/approval.rs | async fn approve_steps( | apply_source_create | 1
 operation/approval.rs | async fn approve_steps( | apply_source_update | 1
 operation/approval.rs | async fn approve_steps( | apply_operator_enroll | 1
 operation/approval.rs | async fn approve_steps( | apply_operator_enable | 1
+operation/approval.rs | async fn approve_steps( | apply_egress_create | 1
+operation/approval.rs | async fn approve_steps( | apply_egress_enable | 1
+operation/approval.rs | async fn apply_egress_create( | apply_egress_create | 1
+operation/approval.rs | async fn apply_egress_create( | apply_entry_create | 1
+operation/approval.rs | async fn apply_egress_enable( | apply_egress_enable | 1
+operation/approval.rs | async fn apply_egress_enable( | apply_entry_status | 1
+operation/approval.rs | use crate::admin::egress::{ | apply_entry_create | 1
+operation/approval.rs | use crate::admin::egress::{ | apply_entry_status | 1
 operation/approval.rs | async fn approve_steps( | approve_steps | 1
 operation/approval.rs | async fn revoke_steps( | revoke_steps | 1
 operation/approval.rs | pub async fn approve_operation( | approve_steps | 1
 operation/approval.rs | pub async fn approve_operation_with_flagged_event( | approve_steps | 1
-admin/operator.rs | async fn request_pending( | request_pending | 1
+admin/operator.rs | pub(super) async fn request_pending( | request_pending | 1
 admin/operator.rs | pub(crate) async fn apply_enroll( | apply_enroll | 1
 admin/operator.rs | pub(crate) async fn apply_credential_add( | apply_credential_add | 1
 admin/operator.rs | pub(crate) async fn apply_binding_create( | apply_binding_create | 1
