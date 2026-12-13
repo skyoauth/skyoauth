@@ -192,7 +192,7 @@ export function generate() {
       writeFileSync(join(dir, 'ca.cnf'), CONFIG);
     };
     // Issues a certificate with `openssl ca`; `ca` undefined self-signs.
-    const issue = ({ name, cn, serial, window, kind, san, pathlen, keyPath, ca }) => {
+    const issue = ({ name, cn, serial, window, kind, san, pathlen, keyPath, ca, selfAlg }) => {
       const dir = join(tmp, ca ? ca : name);
       writeFileSync(join(dir, 'serial'), `${serial}\n`);
       writeFileSync(join(dir, `${name}.ext`), extensions(kind, san, pathlen));
@@ -200,7 +200,11 @@ export function generate() {
       run(['req', '-new', '-config', join(dir, 'ca.cnf'), '-key', keyPath, '-subj', `/CN=${cn}`, '-utf8', '-out', csr]);
       const out = join(tmp, `${name}.crt`);
       const signer = ca ? ['-cert', cas.get(ca).certPath, '-keyfile', cas.get(ca).keyPath] : ['-selfsign', '-keyfile', keyPath];
-      run(['ca', '-batch', '-config', join(dir, 'ca.cnf'), ...signer, '-in', csr, '-extfile', join(dir, `${name}.ext`), '-extensions', 'ext', '-startdate', asn1Time(window[0]), '-enddate', asn1Time(window[1]), '-notext', '-utf8', '-out', out], { cwd: dir });
+      // A P-384 signing key signs with SHA-384 (ecdsa-with-SHA384, the pairing
+      // of S7b's ECDSA_NISTP384_SHA384); every other key keeps the config's
+      // sha256 (Ed25519 ignores it).
+      const md = (ca ? cas.get(ca).alg : selfAlg) === 'P-384' ? ['-md', 'sha384'] : [];
+      run(['ca', '-batch', '-config', join(dir, 'ca.cnf'), ...signer, ...md, '-in', csr, '-extfile', join(dir, `${name}.ext`), '-extensions', 'ext', '-startdate', asn1Time(window[0]), '-enddate', asn1Time(window[1]), '-notext', '-utf8', '-out', out], { cwd: dir });
       return readFileSync(out, 'utf8');
     };
     const certificates = [];
@@ -210,8 +214,8 @@ export function generate() {
       // A reused key is the named CA's own file: the same key, not a copy.
       const keyPath = c.key ? cas.get(c.key).keyPath : newKey(c.name, alg);
       caDir(c.name);
-      const certificate = issue({ ...c, window: GOOD, kind: 'ca', pathlen: c.pathlen ?? 0, keyPath, ca: c.issuer });
-      cas.set(c.name, { keyPath, certPath: join(tmp, `${c.name}.crt`) });
+      const certificate = issue({ ...c, window: GOOD, kind: 'ca', pathlen: c.pathlen ?? 0, keyPath, ca: c.issuer, selfAlg: alg });
+      cas.set(c.name, { alg, keyPath, certPath: join(tmp, `${c.name}.crt`) });
       // A self-signed CA verifies against itself, a certified one against
       // its issuer (and, as `alsoVerify` says, not against another root).
       const verify = [{ ca: issuer, purpose: 'any', result: 'ok' }, ...(c.alsoVerify ?? [])];

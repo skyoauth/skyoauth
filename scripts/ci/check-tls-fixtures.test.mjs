@@ -558,6 +558,23 @@ describe('mutants of the PEM the envelope holds', () => {
   });
 });
 
+describe('the signature algorithm of a P-384 issuer', () => {
+  test('a leaf of the P-384 CA signed with SHA-256 is reported', () => {
+    const { dir, run } = opensslIn('sha256-p384-');
+    run('ecparam', '-name', 'secp384r1', '-genkey', '-noout', '-out', 'k.pem');
+    run('req', '-x509', '-sha256', '-key', 'k.pem', '-subj', '/CN=x', '-days', '2', '-out', 'c.pem');
+    const sha256Cert = readFileSync(join(dir, 'c.pem'), 'utf8');
+    assertReports(mutant(['client_p384_ca_p256'], (e) => (cert(e, 'client_p384_ca_p256').certificate = sha256Cert)), /client_p384_ca_p256: issued by the P-384 key client_ca_p384, signed with ecdsa-with-SHA256, documented ecdsa-with-SHA384/);
+  });
+  test('the committed P-384 CA and its leaves are signed with SHA-384', () => {
+    for (const name of ['client_ca_p384', 'client_p384_ca_ed25519', 'client_p384_ca_p256']) {
+      const { dir, run } = opensslIn('sig-');
+      writeFileSync(join(dir, 'c.pem'), cert(COMMITTED, name).certificate);
+      assert.match(run('x509', '-in', 'c.pem', '-noout', '-text'), /Signature Algorithm: ecdsa-with-SHA384/, name);
+    }
+  });
+});
+
 describe('mutants of the documented set', () => {
   // A copy of the documented set with one reference broken; the check of
   // the set must name it.
@@ -591,6 +608,10 @@ describe('mutants of the documented set', () => {
       }),
       /in that order/,
     );
+  });
+  test('a verify row missing purpose or result', () => {
+    assertReports(docMutant((m) => delete leaf(m).verify[0].purpose), /must have the members ca, via, purpose, result/);
+    assertReports(docMutant((m) => delete leaf(m).verify[0].result), /must have the members ca, via, purpose, result/);
   });
   test('an issuer that is not a CA entry', () => {
     assertReports(docMutant((m) => (m.get('client_cross_leaf').issuer = 'client_ed25519')), /client_cross_leaf: issuer client_ed25519 is not a CA entry/);

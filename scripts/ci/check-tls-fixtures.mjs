@@ -374,7 +374,7 @@ export function checkDocumentedSet(expected = EXPECTED_CERTIFICATES, pairs = CRO
     if (e.role === 'ca' && e.issuer !== e.name && !e.verify.some((v) => v.ca === e.issuer && !v.via && v.result === 'ok')) err(`${e.name}: a CA certified by ${e.issuer} must verify ok against it`);
     for (const v of e.verify) {
       const row = JSON.stringify(v);
-      if (Object.keys(v).some((k) => !VERIFY_ROW_KEYS.includes(k)) || Object.keys(v).join() !== VERIFY_ROW_KEYS.filter((k) => k in v).join()) err(`${e.name}: verify row ${row} must have the members ${VERIFY_ROW_KEYS.join(', ')} (via optional), in that order`);
+      if (!same(Object.keys(v), VERIFY_ROW_KEYS.filter((k) => k !== 'via' || 'via' in v))) err(`${e.name}: verify row ${row} must have the members ${VERIFY_ROW_KEYS.join(', ')} (via optional), in that order`);
       if (!isCa(v.ca)) err(`${e.name}: verify row ${row} names ${v.ca}, which is not a CA entry`);
       if ('via' in v) {
         const via = byName.get(v.via);
@@ -535,6 +535,12 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
   if (!/^\s*Version: 3 \(0x2\)/m.test(text)) err(`${at}: not an X.509 version 3 certificate`);
   const alg = keyAlgorithmOf(text);
   if (alg !== exp.key_algorithm) err(`${at}: openssl reads key algorithm ${alg}, documented ${exp.key_algorithm}`);
+  // A P-384 issuer signs with SHA-384 (ecdsa-with-SHA384, the pairing of
+  // S7b's ECDSA_NISTP384_SHA384), so a regeneration keeps that coverage.
+  if (EXPECTED_CERTIFICATES.find((e) => e.name === exp.issuer).key_algorithm === 'P-384') {
+    const sig = /Signature Algorithm: (\S+)/.exec(text)?.[1];
+    if (sig !== 'ecdsa-with-SHA384') err(`${at}: issued by the P-384 key ${exp.issuer}, signed with ${sig}, documented ecdsa-with-SHA384`);
+  }
 
   const extOut = openssl(['x509', '-in', certFile, '-noout', '-ext', 'subjectAltName,extendedKeyUsage,basicConstraints,keyUsage']).out;
   const exts = extensionsOf(extOut);
