@@ -31,8 +31,9 @@
 //! and A49 wire tests and of `demo::m1a_6` and `demo::m1a_4`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 wire tests, of
-//! the A65 tests and of `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3` and `demo::m1a_4`: every table's rows and the audit chain head, which a
-//! refusal must leave as they were. None of them is a
+//! the A65 tests and of `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3`,
+//! `demo::m1a_4` and `demo::m1a_2`: every table's rows and the audit chain
+//! head, which a refusal must leave as they were. None of them is a
 //! scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
@@ -86,7 +87,12 @@
 //! its `SKYOAUTH_DEMO_BLESS=1` rewrite), `demo::redaction`, the redaction
 //! check every transcript passes before it is written (the rules of
 //! `scripts/demo/transcript.mjs`, mirrored and pinned), and one module per
-//! journey, today `demo::m1a_3` (M1a-3, several grants for one audience:
+//! journey, today `demo::m1a_2` (M1a-2, two tenants, the same labels,
+//! crossed references: the same names get distinct generated IDs, and each
+//! write by one tenant naming the other tenant's object is refused with the
+//! error the same write naming an ID never written gives; tenant B can
+//! neither write on nor grant tenant A's audience), `demo::m1a_3` (M1a-3,
+//! several grants for one audience:
 //! each grant ID the S3b grant write generated selects its own actor,
 //! target and binding; another mode, the grant's name or the wrong tenant
 //! selects nothing, with one error), `demo::m1a_4` (M1a-4, a widening
@@ -102,10 +108,10 @@
 //! token or claim in place of a registered credential, a closed bootstrap),
 //! `demo::m1a_8` (M1a-8, the replay primitive: one single-use proof, two
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
-//! refused; its test recovery key is shared with `demo::m1a_3`,
-//! `demo::m1a_4`, `demo::m1a_6` and `demo::m1a_8`, its control source with
-//! `demo::m1a_6`). `demo::helpers` holds what several journeys each had a
-//! copy of (a sequential ID, string lists and JSON objects, the
+//! refused; its test recovery key is shared with `demo::m1a_2`,
+//! `demo::m1a_3`, `demo::m1a_4`, `demo::m1a_6` and `demo::m1a_8`, its
+//! control source with `demo::m1a_6` and `demo::m1a_2`). `demo::helpers`
+//! holds what several journeys each had a copy of (a sequential ID, string lists and JSON objects, the
 //! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
 //! "nothing written" line after a refusal and the bare-writer operator);
 //! it is a helper module, with no tests of its own. A journey's
@@ -212,6 +218,8 @@ mod harness {
 mod demo {
     #[path = "helpers.rs"]
     mod helpers;
+    #[path = "m1a_2.rs"]
+    mod m1a_2;
     #[path = "m1a_3.rs"]
     mod m1a_3;
     #[path = "m1a_4.rs"]
