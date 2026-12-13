@@ -225,8 +225,11 @@ operation row `FOR NO KEY UPDATE` (consumed, revoked, the echo, the
 recomputed digest, the plan equal to the prepared one); then step 5, the
 kind's own; the one clock sample and expiry (D28); the approve event, the
 `approve` operation, the domain event (the requester as actor, outcome
-`success`) and the consume. Nothing is parsed before the transaction: an
-egress plan has no payload to prepare.
+`success`) and the consume. The approval reuses the existing plan parsing
+(`approval.rs:450-472`) and the locked comparison of the stored plan with
+the parsed one (`approval.rs:662-667`); an egress plan has no key material
+or payload, so the kinds skip the key-material preparation that the keyset
+kinds do, and there is nothing to prepare outside the transaction.
 
 Step 5 of the egress kinds (E5):
 
@@ -279,18 +282,25 @@ reads the entry.
 **A05 (trust sources).** A source's request and its approval both require
 an enabled entry under `FOR SHARE`; an egress approval writes the entry
 under `FOR NO KEY UPDATE`; an ungated disable applies at once. So the
-approvals must come in dependency order:
+approvals must come in dependency order. Every outcome below follows the
+COMMITTED state of the entry for the destination pair, never a pending
+request: a pending create or enable changes nothing a source reads until it
+is approved.
 
-| Case                                                                                                                         | What happens                                                                                                                                                                                                                                                                       |
-| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| An entry create is pending; a `trust_admin` requests a source on its destination                                             | The source request is refused at once, `EgressNotAllowed` (no entry row exists); nothing goes pending. The entry's approval comes first, then the source is requested.                                                                                                             |
-| An entry is disabled and its enable is pending; a source is requested on it                                                  | The same: refused at the request until the enable is approved.                                                                                                                                                                                                                     |
-| A source is pending (its entry was enabled at the request); the entry is then disabled (ungated) and its re-enable requested | The source's approval is refused, `ApprovalError::Source(EgressNotAllowed)`, and stays pending (the M1a-4 case); once the enable is approved, the same source operation can be approved, if it has not expired (24 hours from its own request) and its target has not moved.          |
-| Both are pending and the approver approves the source first                                                                  | Refused as above, nothing written; approving the enable and then the source applies both. One approver may approve both if it is neither requester; each approval is a separate review.                                                                                          |
-| An entry disable runs while an enable's approval holds the entry                                                             | They serialize on the entry row. Disable first: the approval is `StaleRevision` and can never apply (cancel or let it expire). Approval first: the disable's own `expected_revision` is stale and its caller reads the entry again.                                                 |
-| A source approval holds the entry `FOR SHARE` while an enable's approval wants it                                            | The enable waits for the source approval's commit; neither locks a row the other holds next, and an egress write locks no `trust_source` row, so there is no cycle.                                                                                                                 |
-| Two pending enables of one entry                                                                                             | The first approved wins; the second is `StaleRevision`.                                                                                                                                                                                                                            |
-| A source is already applied when its entry is disabled                                                                       | Unchanged: the source is not rewritten; it is degraded at fetch (IR-152). Re-enabling it, now gated, clears that.                                                                                                                                                                  |
+| Case                                                                                                                         | Committed entry state                                  | What happens                                                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| An entry create is pending; a `trust_admin` requests a source on its destination                                             | no entry for the pair                                  | The source request is refused at once, `EgressNotAllowed`; nothing goes pending. The entry's approval comes first, then the source is requested.                                                                                                                                   |
+| The same, but a create for a pair that already has a committed entry is pending (a duplicate request, E4)                    | an enabled entry for the pair                          | The pending create changes nothing for sources: the committed enabled entry governs, so the source request is accepted. The duplicate's approval is `AlreadyExists` (open question 3) and it stays pending.                                                                       |
+| The same duplicate create is pending                                                                                         | a disabled entry for the pair                          | The source request is refused, `EgressNotAllowed`: the committed entry is disabled, and the pending create cannot enable it (its approval is `AlreadyExists`). Only an enable of that entry makes the destination available.                                                        |
+| A create of a disabled entry is approved                                                                                     | no entry for the pair before the approval              | The entry exists after the approval but is disabled, so the destination stays unavailable to sources; sources are refused until an enable is approved. Only an enabled create or an approved enable opens the destination.                                                        |
+| An entry is disabled and its enable is pending; a source is requested on it                                                  | the entry, disabled                                    | The same: refused at the request until the enable is approved.                                                                                                                                                                                                                     |
+| A source is pending (its entry was enabled at the request); the entry is then disabled (ungated) and its re-enable requested | the entry, disabled (the enable is pending)            | The source's approval is refused, `ApprovalError::Source(EgressNotAllowed)`, and stays pending (the M1a-4 case); once the enable is approved, the same source operation can be approved, if it has not expired (24 hours from its own request) and its target has not moved.          |
+| A source update that leaves both destinations unchanged, whatever any entry request is pending                               | any (no entry is read)                                 | Not refused for a missing or disabled entry, as IR-152 keeps: only a write that changes `discovery_url` or `token_review_endpoint` needs an enabled entry. Pending egress operations do not change this.                                                                          |
+| Both are pending and the approver approves the source first                                                                  | the entry, disabled                                    | Refused as above, nothing written; approving the enable and then the source applies both. One approver may approve both if it is neither requester; each approval is a separate review.                                                                                          |
+| An entry disable runs while an enable's approval holds the entry                                                             | the entry, enabled or disabled, at the request         | They serialize on the entry row. Disable first: the approval is `StaleRevision` and can never apply (cancel or let it expire). Approval first: the disable's own `expected_revision` is stale and its caller reads the entry again.                                                 |
+| A source approval holds the entry `FOR SHARE` while an enable's approval wants it                                            | the entry, enabled                                     | The enable waits for the source approval's commit; neither locks a row the other holds next, and an egress write locks no `trust_source` row, so there is no cycle.                                                                                                                 |
+| Two pending enables of one entry                                                                                             | the entry, disabled                                    | The first approved wins; the second is `StaleRevision`.                                                                                                                                                                                                                            |
+| A source is already applied when its entry is disabled                                                                       | the entry, disabled                                    | Unchanged: the source is not rewritten; it is degraded at fetch (IR-152). Re-enabling it, now gated, clears that.                                                                                                                                                                  |
 
 A source plan holds its destinations as text, not an entry ID, so an egress
 approval changes no source plan, and a source approval never reads an
@@ -365,9 +375,18 @@ proposal adds none (E7).
 - `service/src/admin_http/error.rs`: the `Egress` mapping (section 6).
 - `service/migrations/README.md`: one sentence beside the operator kinds'
   (no migration).
+- `service/src/admin_http/objects.rs` and `approvals.rs`: the approval
+  response. `Applied::EgressAllowlistEntry` makes the exhaustive conversion
+  of `Applied` into a response (`objects.rs:396-414`) fail to compile, and
+  the instance approve handler (`approvals.rs:210`) already uses it, so the
+  same PR adds the egress entry's response object (the entry as the
+  tenant-free instance view shows it), the conversion arm, and a successful
+  HTTP approval test (a distinct instance `security_admin` approves a pending
+  egress create and enable over the admin read router's approve route and
+  receives the entry). The request routes stay later.
 
-The `/admin/v1/egress-allowlist` routes stay unserved by that PR (open
-question 1).
+The `/admin/v1/egress-allowlist` request routes stay unserved by that PR
+(open question 1); the approve route and its response are part of it.
 
 ### 11. The contract edit (this PR)
 
@@ -400,7 +419,8 @@ IR-052 and IR-054 already require the approval and need no edit; design
 | `service/tests/egress_approval.rs`            | a plan altered in the row is `PlanIntegrity`; an expired operation `NotApprovable(Expired)`; cancel and reject                                                     | A48      |
 | `service/tests/egress_approval.rs`            | two connections: an enable's approval and a disable serialize on the entry row; a source approval and an enable's approval do not deadlock                         | A05      |
 | `tests/security` (A05)                        | a pending source whose entry was disabled is refused, its entry's re-enable goes pending, and after that approval the same source operation is approved             | A05      |
-| `tests/security` (A05)                        | a source requested while its entry's create or enable is pending is refused at the request                                                                         | A05      |
+| `tests/security` (A05)                        | a source requested while its entry's create or enable is pending is refused at the request only when the committed entry is absent or disabled; with a committed enabled entry and a pending duplicate create it is accepted, and the duplicate's approval is `AlreadyExists`; an approved disabled create leaves the destination unavailable; a source update that leaves both destinations unchanged is not refused | A05 |
+| `service/src/admin_http/*` tests              | a successful HTTP approval of a pending egress create and of an enable returns the entry (the response object and conversion of section 10)                        | A22      |
 | `tests/security/egress_fixture.rs`            | the fixture's gate-on panic moves from `SecondApproverRequired` to a pending result (it still allows destinations before the gate goes on)                          | A54      |
 | `service/src/admin_http/error.rs` unit        | `ApprovalError::Egress` maps as section 6                                                                                                                         | A22      |
 | the wire error catalogue fixture              | the `not_approvable` text names the egress kinds beside the operator kinds, when the routes are served                                                            | A22      |
