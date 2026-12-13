@@ -30,6 +30,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod raw_operation;
 
 use std::{
     fmt::Debug,
@@ -62,11 +63,9 @@ use skyoauth_service::{
         registry::{
             self, AdminRole, AdministrativeOperation, AssertionProfile, AuditActor,
             BootstrapRequest, ChainVerdict, EgressAllowlistEntry, EgressPurpose, JsonObject,
-            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAdministrativeOperation,
-            NewAuditEvent, NewEgressAllowlistEntry, NewTenant, NewTrustSource, ReplayMode, Status,
-            TrustSource, TrustSourceKind, bootstrap_instance, lock_administrative_operation,
-            test_support::{append_audit_event, insert_administrative_operation},
-            verify_audit_chain,
+            NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewEgressAllowlistEntry,
+            NewTenant, NewTrustSource, ReplayMode, Status, TrustSource, TrustSourceKind,
+            bootstrap_instance, lock_administrative_operation, verify_audit_chain,
         },
     },
     trust::{SourceWriteError, submit_create_source},
@@ -74,6 +73,8 @@ use skyoauth_service::{
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction, types::Json};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
+
+use raw_operation::RawOperation;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const T0: u64 = 1_790_000_000_123_456;
@@ -643,7 +644,8 @@ async fn rewrite_plan(pool: &PgPool, id: &str, plan: JsonObject) {
 
 /// Inserts a pending `kind` operation `id` of `adm_sec` at
 /// `expected_revision` with `plan` and its own digest, requested at
-/// `at(5)`, with its create event; returns the echo an approver of it
+/// `at(5)`, expiring at `stored(5 + DAY)`, with its create event
+/// ([`raw_operation::insert_pending`]); returns the echo an approver of it
 /// sends.
 async fn insert_raw(
     pool: &PgPool,
@@ -652,55 +654,15 @@ async fn insert_raw(
     expected_revision: i64,
     plan: JsonObject,
 ) -> ApprovalEcho {
-    let digest = DigestEnvelope {
+    let operation = RawOperation {
         id,
-        tenant_id: None,
-        actor_id: "adm_sec",
         kind,
+        actor_id: "adm_sec",
         expected_revision,
-        expires_at_us: micros(5 + DAY),
-        plan: &plan,
-    }
-    .digest()
-    .unwrap();
-    let new = NewAdministrativeOperation {
-        id: id.into(),
-        tenant_id: None,
-        actor_id: "adm_sec".into(),
-        kind: kind.into(),
-        request_digest: digest.as_bytes().to_vec(),
-        expected_revision,
-        immutable_plan: plan,
-        expires_at: Some(stored(5 + DAY)),
-        approves_operation_id: None,
-        outcome: "pending".into(),
-        audit_id: format!("evt_{id}"),
+        requested_at: at(5),
+        expires_at: stored(5 + DAY),
     };
-    let mut transaction = pool.begin().await.unwrap();
-    append_audit_event(
-        &mut transaction,
-        &NewAuditEvent {
-            id: new.audit_id.clone(),
-            tenant_id: None,
-            timestamp: at(5),
-            actor: AuditActor::Operator("adm_sec".into()),
-            action: "administrative_operation.create".into(),
-            object_id: id.into(),
-            previous_revision: None,
-            new_revision: Some(1),
-            outcome: "success".into(),
-        },
-    )
-    .await
-    .unwrap();
-    insert_administrative_operation(&mut transaction, &new)
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-    ApprovalEcho {
-        request_digest: digest,
-        expected_revision,
-    }
+    raw_operation::insert_pending(pool, &operation, plan).await
 }
 
 /// The wire status and code of an error.

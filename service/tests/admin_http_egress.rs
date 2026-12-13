@@ -26,6 +26,7 @@
 //! `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, so `scenarios-pg` never selects them.
 
 mod common;
+mod raw_operation;
 
 use std::{
     collections::BTreeSet,
@@ -43,17 +44,15 @@ use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{AdminState, admin_router, test_support::with_admin_peer},
     ids::test_support::SequentialIds,
-    operation::{Clock, DigestEnvelope},
+    operation::Clock,
     persistence::{
         self, PgPool,
-        registry::{
-            AuditActor, ChainVerdict, JsonObject, NewAdministrativeOperation, NewAuditEvent,
-            test_support::{append_audit_event, insert_administrative_operation},
-            verify_audit_chain,
-        },
+        registry::{ChainVerdict, JsonObject, verify_audit_chain},
     },
 };
 use tower::ServiceExt;
+
+use raw_operation::RawOperation;
 
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0123456789ab";
 const T0: u64 = 1_790_000_000_123_456;
@@ -662,7 +661,9 @@ async fn a_create_is_pending_then_approved_or_applied_at_once() {
 /// at the entry's revision, the entry unchanged) and approved by another
 /// instance `security_admin` (200, the entry enabled); a disable is never
 /// gated (200 with the gate on, with or without `acknowledge_widening`,
-/// also of a disabled entry); with the gate off, or under
+/// also of a disabled entry); the enable of an enabled entry is gated as
+/// any enable (422 unacknowledged, 202 under the gate, 200 with it off);
+/// with the gate off, or under
 /// `single_actor_mode`, an enable applies at once (200). A stale
 /// `expected_revision` is 409 `stale_revision` (pending or applied), a
 /// pending enable whose entry moved since is `not_approvable`, and a
@@ -690,6 +691,47 @@ async fn an_enable_is_gated_and_a_disable_is_not() {
     let enabled = entry("egr_off", "jwks", OFF_JWKS, "enabled", 2);
     assert_eq!(object, enabled);
     assert_eq!(read_one(&router, KEY_SEC1, &off).await, enabled);
+
+    // The enable of an entry enabled already (the seeded `egr_disc`, at
+    // revision 1) is still the widening enable: unacknowledged 422, gate on
+    // or off; acknowledged, pending under the gate (the entry unchanged),
+    // applied with the gate off (a new revision, still enabled), after
+    // which the pending one's entry has moved (`not_approvable`).
+    let disc = entry_uri("egr_disc");
+    let seeded = entry("egr_disc", "oidc_discovery", DISCOVERY, "enabled", 1);
+    let before = snapshot(&pool).await;
+    for gate in [true, false] {
+        set_policy(&pool, gate, false).await;
+        for body in [
+            status_body("enabled", 1, false),
+            without(status_body("enabled", 1, false), "acknowledge_widening"),
+        ] {
+            let answer = patch(&router, KEY_SEC1, &disc, &body).await;
+            let code = "widening_not_acknowledged";
+            assert_error(&answer, StatusCode::UNPROCESSABLE_ENTITY, code);
+        }
+    }
+    assert_eq!(snapshot(&pool).await, before);
+    set_policy(&pool, true, false).await;
+    let answer = patch(&router, KEY_SEC1, &disc, &status_body("enabled", 1, true)).await;
+    let again = pending(&answer, ENABLE);
+    assert_eq!(again["expected_revision"], 1);
+    assert_eq!(plan(&again)["entry_id"], "egr_disc");
+    assert_eq!(plan(&again)["status"], "enabled");
+    assert_eq!(read_one(&router, KEY_SEC1, &disc).await, seeded);
+    set_policy(&pool, false, false).await;
+    let body = status_body("enabled", 1, true);
+    let object = applied(
+        &patch(&router, KEY_SEC1, &disc, &body).await,
+        StatusCode::OK,
+    );
+    let reenabled = entry("egr_disc", "oidc_discovery", DISCOVERY, "enabled", 2);
+    assert_eq!(object, reenabled);
+    assert_eq!(read_one(&router, KEY_SEC1, &disc).await, reenabled);
+    set_policy(&pool, true, false).await;
+    let answer = approve(&router, KEY_SEC2, &again).await;
+    assert_error(&answer, StatusCode::CONFLICT, "not_approvable");
+    assert_eq!(outcome(&router, &again).await, "pending");
 
     // The disable, the gate on: applied, acknowledged or not, also when
     // the entry is disabled already.
@@ -910,10 +952,21 @@ async fn every_refusal_writes_nothing() {
     }
     set_policy(&pool, true, false).await;
 
-    // The credential and the role, on every write.
+    // The credential and the role, on every write; unacknowledged too: the
+    // role's 403 comes before the acknowledgement's 422.
     let writes = [
         (Method::POST, ENTRIES.to_owned(), create.clone()),
+        (
+            Method::POST,
+            ENTRIES.to_owned(),
+            without(create.clone(), "acknowledge_widening"),
+        ),
         (Method::PATCH, off.clone(), status_body("enabled", 1, true)),
+        (
+            Method::PATCH,
+            off.clone(),
+            without(status_body("enabled", 1, true), "acknowledge_widening"),
+        ),
         (
             Method::PATCH,
             entry_uri("egr_disc"),
@@ -974,52 +1027,15 @@ async fn every_refusal_writes_nothing() {
 /// event, as `egress_approval.rs` does (no request writes such a plan: the
 /// request checks the destination first).
 async fn insert_raw(pool: &PgPool, id: &str, kind: &str, expected_revision: i64, plan: JsonObject) {
-    let expires_at_us = i64::try_from(T0 + 5 + DAY).unwrap();
-    let digest = DigestEnvelope {
+    let operation = RawOperation {
         id,
-        tenant_id: None,
-        actor_id: "adm_sec1",
         kind,
+        actor_id: "adm_sec1",
         expected_revision,
-        expires_at_us,
-        plan: &plan,
-    }
-    .digest()
-    .unwrap();
-    let new = NewAdministrativeOperation {
-        id: id.into(),
-        tenant_id: None,
-        actor_id: "adm_sec1".into(),
-        kind: kind.into(),
-        request_digest: digest.as_bytes().to_vec(),
-        expected_revision,
-        immutable_plan: plan,
-        expires_at: Some(at(5 + DAY)),
-        approves_operation_id: None,
-        outcome: "pending".into(),
-        audit_id: format!("evt_{id}"),
+        requested_at: at(5),
+        expires_at: at(5 + DAY),
     };
-    let mut transaction = pool.begin().await.unwrap();
-    append_audit_event(
-        &mut transaction,
-        &NewAuditEvent {
-            id: new.audit_id.clone(),
-            tenant_id: None,
-            timestamp: at(5),
-            actor: AuditActor::Operator("adm_sec1".into()),
-            action: "administrative_operation.create".into(),
-            object_id: id.into(),
-            previous_revision: None,
-            new_revision: Some(1),
-            outcome: "success".into(),
-        },
-    )
-    .await
-    .unwrap();
-    insert_administrative_operation(&mut transaction, &new)
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
+    raw_operation::insert_pending(pool, &operation, plan).await;
 }
 
 /// A pending create whose destination fails the rule (which no request

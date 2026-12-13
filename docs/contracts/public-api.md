@@ -710,6 +710,28 @@ codes and their statuses are the admin wire error catalogue's,
   beyond this reconciliation. Its use is OQ-IR-6, which is open, and the
   canonical form is a provisional pick, not a frozen one.
 
+  The same holds for the egress allowlist writes. A pending `POST` (kind
+  `egress_allowlist_entry_create`) or enable `PATCH` (kind
+  `egress_allowlist_entry_enable`) writes no entry and changes no revision,
+  so a client that read only the allowlist cannot tell a lost 202 from a
+  write that never happened, and a retry leaves a second pending operation
+  (the approval of the second is 409 `not_approvable`). After every 503
+  without `Retry-After` to such a write, and after one left unanswered, the
+  requester reads before it writes again: it pages through the open
+  instance operations, `GET /admin/v1/operations`, which lists the open
+  operations of the instance path (unconsumed, unrevoked, unexpired) by ID
+  with the query of the operation lists (`limit` and `after`) and no filter
+  by kind, requester or plan, and matches on each element's `actor_id`,
+  `kind` and `plan` text: for a create the `purpose`, `exact_destination`
+  and `status` of its plan, for an enable the entry ID and the
+  `expected_revision`. A match means it does not send the write again. With
+  no match it reads the entry (`GET /admin/v1/egress-allowlist/{entry}` for
+  an enable, the list for a create, which finds the entry by its `purpose`
+  and `exact_destination`): the write may have applied at once (the gate
+  off, or `single_actor_mode`), or an approval may have completed during the
+  lookup. A disable is never gated and is reconciled by reading the entry
+  (inferred: the operation reads as served; no row names this use).
+
 ### 7.2 Approval boundaries
 
 Each row is a normative requirement: the named role is the only one that may
@@ -918,7 +940,8 @@ All other items are not resolved by this contract.
 - **OQ-API-13 — Instance security policy and egress allowlist endpoints.**
   **Decided** (lead decision, 2026-11-20): `/admin/v1/instance-security-policy`
   (GET, PATCH; a PATCH naming a read-only or unknown field is rejected, not
-  ignored) and `/admin/v1/egress-allowlist` (GET, POST, PATCH; no DELETE;
+  ignored) and `/admin/v1/egress-allowlist` (GET, POST, and, on
+  `/admin/v1/egress-allowlist/{entry}`, GET and PATCH; no DELETE;
   `purpose` and `exact_destination` are immutable and PATCH changes only
   `status`). Tenant `trust_admin` and `auditor` read the entries through the
   read-only `GET /admin/v1/tenants/{tenant}/egress-allowlist` (`id`,
