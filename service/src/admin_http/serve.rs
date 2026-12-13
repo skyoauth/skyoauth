@@ -170,7 +170,10 @@
 //! had already committed; the client reconciles, public-api API-162). A
 //! connection whose first request head was partly read when the drain
 //! began is not idle to `hyper`, which keeps serving it; the abort at the
-//! grace ends it too.
+//! grace ends it too. The drain joins its tasks as the loop does (one
+//! helper for both): a task that panicked, during the drain or before it
+//! and not yet joined, is logged at WARN; a task aborted at the grace is
+//! not, the abort having its own WARN line.
 //!
 //! Logging: a connection's end, a refused or failed handshake, a stream
 //! closed over a cap or a body not read within its bound at DEBUG, a
@@ -214,7 +217,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
-    task::JoinSet,
+    task::{JoinError, JoinSet},
     time::Sleep,
 };
 
@@ -1317,12 +1320,7 @@ async fn serve_loop<L, A, H, F>(
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            Some(ended) = connections.join_next() => {
-                held.reaped();
-                if ended.is_err_and(|err| err.is_panic()) {
-                    tracing::warn!("an admin connection task panicked");
-                }
-            }
+            Some(ended) = connections.join_next() => joined(ended, &held),
             accepted = listener.accept() => match accepted {
                 // The peer's address goes to the admission only: a ticket
                 // keeps its source to give the count back, and no request
@@ -1359,17 +1357,28 @@ async fn serve_loop<L, A, H, F>(
     drop(listener);
     stop.send_replace(true);
     let drained = tokio::time::timeout(limits.drain_grace(&deadlines), async {
-        while connections.join_next().await.is_some() {
-            held.reaped();
+        while let Some(ended) = connections.join_next().await {
+            joined(ended, &held);
         }
     })
     .await;
     if drained.is_err() {
         tracing::warn!("admin connections still open after the drain's grace were aborted");
         connections.abort_all();
-        while connections.join_next().await.is_some() {
-            held.reaped();
+        while let Some(ended) = connections.join_next().await {
+            joined(ended, &held);
         }
+    }
+}
+
+/// One connection task joined from the loop's `JoinSet`, by the loop's
+/// reaping arm or by the drain alike: the test build's gauge counts it out,
+/// and a task that panicked is logged at WARN. A task aborted at the
+/// drain's grace (cancelled) is not: the abort has its own line.
+fn joined(ended: Result<(), JoinError>, held: &Held) {
+    held.reaped();
+    if ended.is_err_and(|err| err.is_panic()) {
+        tracing::warn!("an admin connection task panicked");
     }
 }
 
@@ -3949,26 +3958,91 @@ mod tests {
         }
     }
 
-    /// Accepting is not throttled: three connections queued before the
-    /// loop runs are accepted back to back with no virtual time passing,
-    /// the third refused at its admission (the handshake sub-budget of a
-    /// limit of 8 connections is 2, both held by the first two, whose
-    /// tasks have not run yet), and the accept after that refusal is made
-    /// at once too. The first two are then served, the third closed
-    /// unanswered.
+    /// A source of streams accepted beforehand: each accept hands out the
+    /// next, in order, and once none is left it opens `drained` and never
+    /// returns. Each call's time is recorded when it is first polled.
+    struct Queued {
+        streams: Mutex<std::collections::VecDeque<(TcpStream, SocketAddr)>>,
+        calls: Calls,
+        drained: watch::Sender<bool>,
+    }
+
+    impl AcceptSource for Queued {
+        async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(tokio::time::Instant::now());
+            let next = self
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            match next {
+                Some(accepted) => Ok(accepted),
+                None => {
+                    self.drained.send_replace(true);
+                    std::future::pending().await
+                }
+            }
+        }
+    }
+
+    /// Accepting is not throttled: three streams accepted beforehand are
+    /// taken back to back with no virtual time passing, the third refused
+    /// at its admission (the handshake sub-budget of a limit of 8
+    /// connections is 2, held by the first two, whose handshakes wait until
+    /// the source has run dry), and the accept after that refusal is made
+    /// at once too. Then, in real time, the first two are served and the
+    /// third is closed unanswered. Every wait is bounded: a handshake that
+    /// is never let through refuses its connection, which fails the test.
     #[tokio::test(start_paused = true)]
     async fn queued_connections_are_accepted_without_a_backoff() {
-        let (source, addr, calls) = Scripted::bind(0).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let mut clients = Vec::new();
+        let mut streams = std::collections::VecDeque::new();
         for _ in 0..3 {
             let mut client = Client::connect(addr, "alpha").await;
             client.send("GET", OPERATORS, "").await;
             clients.push(client);
+            streams.push_back(listener.accept().await.unwrap());
         }
+        let calls = Calls::default();
+        let (drained, mut dry) = watch::channel(false);
+        let source = Queued {
+            streams: Mutex::new(streams),
+            calls: Arc::clone(&calls),
+            drained,
+        };
+        // Each handshake waits until the source has run dry, so no
+        // handshake ends, and no sub-budget permit is freed, before the
+        // third stream's admission.
+        let inner = stub::handshake(peers());
+        let gate = dry.clone();
+        let handshake = move |stream: TcpStream| -> stub::Handshaking {
+            let inner = inner.clone();
+            let mut gate = gate.clone();
+            Box::pin(async move {
+                let open = tokio::time::timeout(Duration::from_secs(5), gate.wait_for(|dry| *dry));
+                open.await.ok()?.ok()?;
+                inner(stream).await
+            })
+        };
         let limits = limits().with_max_connections(8).unwrap();
         let start = tokio::time::Instant::now();
         let gauge = Arc::default();
-        let served = spawn_loop(source, addr, stub::handshake(peers()), limits, &gauge);
+        let served = spawn_loop(source, addr, handshake, limits, &gauge);
+        tokio::time::timeout(Duration::from_secs(5), dry.wait_for(|dry| *dry))
+            .await
+            .expect("the source runs dry")
+            .unwrap();
+        let made = calls_of(&calls);
+        assert_eq!(made.len(), 4, "three streams and the call that ran dry");
+        for (index, at) in made.iter().enumerate() {
+            assert_eq!(*at, start, "accept call {index} after {:?}", *at - start);
+        }
+        tokio::time::resume();
         let [first, second, third] = &mut clients[..] else {
             unreachable!("three clients");
         };
@@ -3979,11 +4053,6 @@ mod tests {
             Some(Vec::new()),
             "the third is refused at its admission, unanswered"
         );
-        let made = calls_of(&calls);
-        assert!(made.len() >= 4, "{} accept calls", made.len());
-        for (index, at) in made[..4].iter().enumerate() {
-            assert_eq!(*at, start, "accept call {index} after {:?}", *at - start);
-        }
         tokio::time::timeout(Duration::from_secs(5), served.shutdown())
             .await
             .expect("the loop ends at its shutdown")
@@ -4065,6 +4134,7 @@ mod tests {
     /// grace, aborted at it; the gauge reads zero once the loop has ended.
     #[tokio::test]
     async fn the_drain_reaps_every_task() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
         let grace = Duration::from_millis(300);
         let limits = limits().with_drain_grace(grace).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4093,11 +4163,85 @@ mod tests {
             "the held request was aborted at {elapsed:?}"
         );
         assert_eq!(gauge.load(Ordering::SeqCst), 0, "every task reaped");
+        let logs = capture.logs();
+        assert!(logs.contains("were aborted"), "{logs}");
+        assert!(
+            !logs.contains("panicked"),
+            "a task aborted at the grace is not a panic: {logs}"
+        );
         assert_eq!(
             held.until_closed(Duration::from_secs(2)).await,
             Some(Vec::new()),
             "the held request's connection is dropped, unanswered"
         );
         assert!(idle.until_closed(Duration::from_secs(2)).await.is_some());
+    }
+
+    /// Lets the test know the request has entered, waits until released,
+    /// then panics: the connection task's panic, at a time of the test's
+    /// choosing.
+    async fn panics_when_released(
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> String {
+        entered.notify_one();
+        release.notified().await;
+        panic!("a scripted panic of an admin request during the drain");
+    }
+
+    /// A connection task that panics during the drain is joined by the
+    /// drain, which logs its panic at WARN exactly once, and the gauge
+    /// reads zero. The request is in its handler when the shutdown is sent
+    /// and panics only once released after it, so the loop has left its
+    /// reaping arm (its shutdown arm is polled first) and the drain, not
+    /// the loop, joins the task.
+    #[tokio::test]
+    async fn a_task_that_panics_in_the_drain_is_logged_once() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler = {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            move |_: AdminPeer| -> Answering {
+                Box::pin(panics_when_released(
+                    Arc::clone(&entered),
+                    Arc::clone(&release),
+                ))
+            }
+        };
+        let router = Router::new().route(OPERATOR, get(handler));
+        let gauge = Arc::default();
+        let handshake = stub::handshake(peers());
+        let served = spawn_loop_with(router, listener, addr, handshake, limits(), &gauge);
+        let mut client = Client::connect(addr, "alpha").await;
+        client.send("GET", "/admin/v1/operators/x_1", "").await;
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the request enters its handler within 5 s");
+        until_held(&gauge, 1).await;
+        let task = served.shutdown();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the drain ends once the task has panicked")
+            .unwrap();
+        assert_eq!(gauge.load(Ordering::SeqCst), 0, "the task is joined");
+        let logs = capture.logs();
+        assert_eq!(
+            logs.matches("an admin connection task panicked").count(),
+            1,
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("were aborted"),
+            "joined before the grace: {logs}"
+        );
+        assert_eq!(
+            client.until_closed(Duration::from_secs(2)).await,
+            Some(Vec::new()),
+            "the panicked request's connection is dropped, unanswered"
+        );
     }
 }
