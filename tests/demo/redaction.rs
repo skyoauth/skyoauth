@@ -2777,11 +2777,11 @@ fn the_committed_test_keys_are_refused() {
         .map(|(label, _)| label.as_str())
         .collect();
     assert!(labels.contains(&"recovery.test-key.json keys[0].seed"));
-    assert!(labels.contains(&"tls.test-key.json certificates[3].private_key"));
+    assert!(labels.contains(&"tls.test-key.json certificates[10].private_key"));
     let (_, tls) = secrets
         .entries
         .iter()
-        .find(|(label, _)| label == "tls.test-key.json certificates[3].private_key")
+        .find(|(label, _)| label == "tls.test-key.json certificates[10].private_key")
         .unwrap();
     let body_line = tls
         .iter()
@@ -2800,7 +2800,7 @@ fn the_committed_test_keys_are_refused() {
         assert!(
             problems
                 .iter()
-                .any(|p| p.contains("tls.test-key.json certificates[3].private_key")),
+                .any(|p| p.contains("tls.test-key.json certificates[10].private_key")),
             "{problems:?}"
         );
     }
