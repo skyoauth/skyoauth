@@ -2418,11 +2418,12 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
                 "tenant_disabled",
             );
         }
-        // A client that echoes the `GET`'s answer as a full replace sends
+        // A client that echoes the `GET`'s mutable members as a full replace
+        // (`echo`: no response-only member, `expected_revision`) sends
         // `"proof_bounds": null`, which is no object: 400, before the store
-        // is read, and nothing written.
+        // is read, and nothing written; `null` is the only invalid member.
         let echoed = with(
-            with(read.clone(), "status", json!("disabled")),
+            with(echo(&read), "status", json!("disabled")),
             "acknowledge_widening",
             json!(true),
         );
