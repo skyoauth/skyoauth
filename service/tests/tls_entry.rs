@@ -12,6 +12,10 @@
 //! No database is needed. The fake server listens on `127.0.0.1`; the URL
 //! reaches it as `0.0.0.0`, which counts as a remote host (it is not
 //! loopback) but connects to the local machine on Linux and macOS.
+//!
+//! One fake server answers the `SSLRequest` with "TLS" instead and reads
+//! only the client's TLS ClientHello, to see the key exchange groups the
+//! database client offers.
 
 use std::{
     io::{Read, Write},
@@ -24,6 +28,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use tokio_rustls::rustls::{NamedGroup, server::Acceptor};
 
 /// How long one `migrate` run may take before it is killed. Each run fails
 /// within the 1-second acquire timeout; the margin is for slow CI machines.
@@ -42,16 +48,23 @@ struct Connection {
     startup_after_refusal: bool,
 }
 
-/// A fake PostgreSQL server that refuses TLS and records client behavior.
-struct FakeServer {
+/// A fake PostgreSQL server that records what `handle` observes of each
+/// client connection; [`FakeServer::start`]'s refuses TLS.
+struct FakeServer<T = Connection> {
     port: u16,
     stop: Arc<AtomicBool>,
-    seen: Arc<Mutex<Vec<Connection>>>,
+    seen: Arc<Mutex<Vec<T>>>,
     handle: thread::JoinHandle<()>,
 }
 
 impl FakeServer {
     fn start() -> Self {
+        Self::start_with(serve)
+    }
+}
+
+impl<T: Clone + Send + 'static> FakeServer<T> {
+    fn start_with(handle_connection: fn(TcpStream) -> T) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -63,7 +76,7 @@ impl FakeServer {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let outcome = serve(stream);
+                            let outcome = handle_connection(stream);
                             seen.lock().unwrap().push(outcome);
                         }
                         Err(_) => thread::sleep(Duration::from_millis(10)),
@@ -79,7 +92,7 @@ impl FakeServer {
         }
     }
 
-    fn finish(self) -> Vec<Connection> {
+    fn finish(self) -> Vec<T> {
         self.stop.store(true, Ordering::Relaxed);
         self.handle.join().unwrap();
         self.seen.lock().unwrap().clone()
@@ -111,6 +124,31 @@ fn serve(mut stream: TcpStream) -> Connection {
     }
 }
 
+/// Answers the `SSLRequest` with "TLS" and reads the client's TLS
+/// ClientHello, then closes the connection without a handshake. Returns the
+/// key exchange groups the ClientHello offers, in its order; `None` when
+/// no `SSLRequest` or no ClientHello arrived.
+fn read_client_hello_groups(mut stream: TcpStream) -> Option<Vec<NamedGroup>> {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut first = [0u8; 8];
+    if stream.read_exact(&mut first).is_err() || first != SSL_REQUEST {
+        return None;
+    }
+    stream.write_all(b"S").unwrap();
+    let mut acceptor = Acceptor::default();
+    loop {
+        if acceptor.read_tls(&mut stream).ok()? == 0 {
+            return None;
+        }
+        if let Some(accepted) = acceptor.accept().ok()? {
+            return Some(accepted.client_hello().named_groups()?.to_vec());
+        }
+    }
+}
+
 /// Runs `skyoauth-service migrate` against `url`, with `pgsslmode` set on
 /// the child only, and returns the fake server's observations and the output.
 fn migrate_against_fake_server(
@@ -127,10 +165,17 @@ fn migrate_with_env(
     pghostaddr: Option<&str>,
 ) -> (Vec<Connection>, Output) {
     let server = FakeServer::start();
+    let output = run_migrate(&url_for(server.port), pgsslmode, pghostaddr);
+    (server.finish(), output)
+}
+
+/// Runs `skyoauth-service migrate` with `url`, and `pgsslmode` and
+/// `pghostaddr` set on the child only, and returns its output.
+fn run_migrate(url: &str, pgsslmode: Option<&str>, pghostaddr: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
     command
         .arg("migrate")
-        .env("SKYOAUTH_DATABASE_URL", url_for(server.port))
+        .env("SKYOAUTH_DATABASE_URL", url)
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "info")
@@ -142,8 +187,7 @@ fn migrate_with_env(
     if let Some(address) = pghostaddr {
         command.env("PGHOSTADDR", address);
     }
-    let output = output_within(&mut command, DEADLINE);
-    (server.finish(), output)
+    output_within(&mut command, DEADLINE)
 }
 
 /// Runs `command` to completion and collects its output, killing it if it
@@ -353,4 +397,32 @@ fn an_encoded_sslmode_key_is_honored_on_a_loopback_host() {
         assert!(connection.ssl_request, "{connection:?}");
         assert!(!connection.startup_after_refusal, "{connection:?}");
     }
+}
+
+/// The database client's TLS ClientHello offers the hybrid post-quantum
+/// group X25519MLKEM768 first, then X25519. sqlx builds that client itself
+/// from the `aws-lc-rs` default provider, whose order comes from `rustls`'s
+/// `prefer-post-quantum` feature (`service/Cargo.toml`); this reads the
+/// order off the wire of the built binary, so it also fails if sqlx used
+/// another provider or order.
+#[test]
+fn the_database_client_hello_offers_the_hybrid_group_first() {
+    let server = FakeServer::start_with(read_client_hello_groups);
+    let url = format!(
+        "postgres://skyoauth:{SECRET}@127.0.0.1:{}/skyoauth?sslmode=require",
+        server.port
+    );
+    let output = run_migrate(&url, None, None);
+    let seen = server.finish();
+    assert_eq!(output.status.code(), Some(1), "{}", all_output(&output));
+    assert!(!seen.is_empty(), "no connection was made");
+    for groups in &seen {
+        let groups = groups.as_deref().expect("a ClientHello with its groups");
+        assert_eq!(
+            groups.get(..2),
+            Some(&[NamedGroup::X25519MLKEM768, NamedGroup::X25519][..]),
+            "{groups:?}"
+        );
+    }
+    assert!(!all_output(&output).contains(SECRET));
 }
