@@ -20,15 +20,19 @@
 //! `rsa2048` (an `RSA` key whose modulus is exactly 2048 bits) and `rsa`
 //! (an `RSA` key with any other accepted modulus, 2049 to 8192 bits). The
 //! policy only narrows each surface's built-in set. The recovery key is
-//! exempt (U1): `ed25519` set to `flagged` or `refused` applies to keysets
-//! and identities only, and the server says so in a WARN at start
-//! ([`AlgorithmPolicy::recovery_key_exempt`]).
+//! exempt (U1; it stays exempt, the owner, 2026-12-12): no key names it, and
+//! `ed25519` set to `flagged` or `refused` applies to keysets and identities
+//! only, and the server says so in a WARN at start
+//! ([`AlgorithmPolicy::recovery_key_exempt`]). A key added later starts
+//! `allowed` (the owner, 2026-12-12), as a key the setting does not name.
 //!
 //! # States
 //!
-//! `allowed`, `flagged` and `refused` only (U2: refuse new only).
-//! `blocked` is not a state: it is an unknown state, refused like any
-//! other.
+//! `allowed`, `flagged` and `refused` (U2: refuse new only), and
+//! [`RESERVED_STATE`], `blocked`: slice 4, promoted to release scope by the
+//! owner (2026-12-12), whose text the row's `CHECK` admits ahead of its
+//! enforcement. Nothing enforces it yet, so neither text parses it: it is
+//! an unknown state, refused like any other.
 //!
 //! # The two texts
 //!
@@ -153,6 +157,14 @@ pub const ALGORITHM_STATES: [AlgorithmState; 3] = [
     AlgorithmState::Refused,
 ];
 
+/// The fourth state's name, `blocked` (`refused`, and existing objects on
+/// it stop verifying; `docs/proposals/crypto-agility.md`, E1): the row's
+/// `CHECK` (`0002`) admits it beside [`ALGORITHM_STATES`], so enforcing it
+/// needs no migration. Not an [`AlgorithmState`] until its enforcement
+/// lands: the setting naming it is [`PolicyTextError::UnknownState`], and a
+/// row holding it reads as no policy (fail closed).
+pub const RESERVED_STATE: &str = "blocked";
+
 impl AlgorithmState {
     /// The state's name in both texts.
     pub const fn name(self) -> &'static str {
@@ -163,7 +175,7 @@ impl AlgorithmState {
         }
     }
 
-    /// The state named `name`, byte for byte. `blocked` is none.
+    /// The state named `name`, byte for byte. [`RESERVED_STATE`] is none.
     pub fn from_name(name: &str) -> Option<Self> {
         ALGORITHM_STATES
             .into_iter()
@@ -213,8 +225,8 @@ pub enum PolicyTextError {
     Syntax,
     /// A key that is not one of [`POLICY_KEYS`].
     UnknownKey,
-    /// A state that is not one of [`ALGORITHM_STATES`] (`blocked`
-    /// included).
+    /// A state that is not one of [`ALGORITHM_STATES`]
+    /// ([`RESERVED_STATE`] included).
     UnknownState,
     /// A key named twice.
     RepeatedKey,
@@ -335,8 +347,9 @@ impl AlgorithmPolicy {
     }
 
     /// Parses the canonical text, byte for byte: every key once, in
-    /// canonical order (the row's `CHECK` admits nothing else; a reader that
-    /// still finds another text treats the row as no policy at all).
+    /// canonical order (the row's `CHECK` admits nothing else but
+    /// [`RESERVED_STATE`]; a reader that finds another text, or that state,
+    /// treats the row as no policy at all).
     ///
     /// # Errors
     ///
@@ -455,9 +468,52 @@ mod tests {
         for name in ["", "P256", "p-256", "ed448", "rsa4096", "ES256", "rsa2048 "] {
             assert_eq!(PolicyKey::from_name(name), None, "{name:?}");
         }
-        // `blocked` is not a state (U2).
-        for name in ["blocked", "Allowed", "allow", "refuse", "warn", ""] {
+        // `blocked` is reserved, not yet a state (slice 4's enforcement).
+        assert_eq!(RESERVED_STATE, "blocked");
+        for name in [RESERVED_STATE, "Allowed", "allow", "refuse", "warn", ""] {
             assert_eq!(AlgorithmState::from_name(name), None, "{name:?}");
+        }
+    }
+
+    /// A key no text names starts `allowed`, whatever the others' states:
+    /// the state a key added later takes (the owner, 2026-12-12).
+    #[test]
+    fn a_key_not_named_starts_allowed() {
+        for key in POLICY_KEYS {
+            for state in [Flagged, Refused] {
+                let others: Vec<String> = POLICY_KEYS
+                    .into_iter()
+                    .filter(|&other| other != key)
+                    .map(|other| format!("{other}={state}"))
+                    .collect();
+                let policy = AlgorithmPolicy::parse_setting(&others.join(",")).unwrap();
+                assert_eq!(policy.state(key), Allowed, "{key} {state}");
+                assert_eq!(policy.keys_in(Allowed), [key]);
+            }
+        }
+    }
+
+    /// The row's `CHECK` admits [`RESERVED_STATE`], but no text parses it
+    /// yet: the setting is refused and the row reads as no policy.
+    #[test]
+    fn the_reserved_state_is_parsed_by_neither_text() {
+        for key in POLICY_KEYS {
+            let setting = format!("{key}={RESERVED_STATE}");
+            assert_eq!(
+                AlgorithmPolicy::parse_setting(&setting),
+                Err(PolicyTextError::UnknownState),
+                "{setting}"
+            );
+            let row = DEFAULT_CANONICAL.replace(
+                &format!("{key}=allowed"),
+                &format!("{key}={RESERVED_STATE}"),
+            );
+            assert_ne!(row, DEFAULT_CANONICAL);
+            assert_eq!(
+                AlgorithmPolicy::parse_canonical(&row),
+                Err(PolicyTextError::UnknownState),
+                "{row}"
+            );
         }
     }
 

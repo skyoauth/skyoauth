@@ -47,9 +47,12 @@
 //!
 //! [`OperationKind`] has the toggle, the two keyset kinds
 //! (`trust_keyset_version_create`, `_enable`), the two trust source
-//! kinds (`trust_source_create`, `_update`) and the four operator kinds
+//! kinds (`trust_source_create`, `_update`), the four operator kinds
 //! (`operator_enroll`, `operator_credential_add`,
-//! `operator_role_binding_create`, `operator_role_binding_enable`); any
+//! `operator_role_binding_create`, `operator_role_binding_enable`) and the
+//! two egress kinds (`egress_allowlist_entry_create`,
+//! `egress_allowlist_entry_enable`;
+//! `docs/proposals/egress-gated-operation-kinds.md`); any
 //! other stored kind is [`NotApprovableReason::WrongKind`] (inferred).
 //! `0005` stores the kind as an open, bounded name, so a kind needs no
 //! migration (`service/migrations/README.md`).
@@ -84,7 +87,11 @@
 //! binding's ID, operator, role and tenant; a binding enable's the binding
 //! and its stored operator, role and tenant ([`crate::admin::operator`],
 //! "Pending operations"). Every operator kind is an instance operation,
-//! a tenant binding's included. No plan
+//! a tenant binding's included. An egress kind's plan holds the entry's
+//! ID, `purpose`, `exact_destination` and `status`: a create's the new
+//! entry's, its ID generated at the request, an enable's the stored
+//! entry's, read at the request ([`crate::admin::egress`]); both are
+//! instance operations. No plan
 //! holds a secret: a source names its CA bundle and reviewer credential by
 //! reference only.
 //!
@@ -102,7 +109,13 @@
 //! it then parses the plan's projection in full on the Stage A pool, against
 //! the plan's algorithms that the caller's `allowed` holds too (D25; a
 //! refusal is [`ApprovalError::Keyset`]), and checks its fingerprint
-//! ([`ApprovalError::PlanIntegrity`]).
+//! ([`ApprovalError::PlanIntegrity`]). Its reads and its parse are two
+//! steps, the crate-private `read_approval_in` and `ApprovalRead::prepare`:
+//! [`prepare_approval`] runs the reads on one pooled connection and
+//! releases it before the parse; the admin router's approve runs them in
+//! its bounded read transaction instead and ends that before the parse, so
+//! no connection, snapshot or lock is held while a keyset create's parse
+//! waits for a Stage A worker (the S7 note, 2(c)).
 //!
 //! [`approve_operation`] runs in a savepoint of the caller's transaction,
 //! only under `READ COMMITTED` (section 3, approve steps 2 to 7):
@@ -189,7 +202,21 @@
 //!    already exists, whether at the request already or only since: the
 //!    request reads no unique key, so such an operation goes pending and
 //!    stays pending until it is cancelled, rejected or expires. None of the four
-//!    narrows, so no last-`security_admin` check runs. Each
+//!    narrows, so no last-`security_admin` check runs. An egress kind reads
+//!    no tenant row and no policy row. A create: the destination rule again
+//!    ([`AdminWriteError::InvalidDestination`]), then the insert of the
+//!    plan's entry, where a `(purpose, exact_destination)` pair or an ID
+//!    already taken, at the request already or only since, is
+//!    `AlreadyExists`. An enable: the entry row `FOR NO KEY UPDATE`, after
+//!    the operation row (`egress_allowlist_entry` is a `0002` table), a
+//!    missing entry being `NotFound` and another revision than
+//!    `expected_revision` `StaleRevision`; then its `purpose`,
+//!    `exact_destination` and `status` must be the plan's
+//!    ([`ApprovalError::PlanIntegrity`] otherwise, inferred), the stored
+//!    destination passes the rule again
+//!    ([`AdminWriteError::InvalidStoredDestination`]), and the
+//!    compare-and-set to `enabled`. Its refusal is the direct write's error
+//!    in [`ApprovalError::Egress`], and the operation stays pending. Each
 //!    returns the row and its domain event, unstamped (an enrollment two
 //!    rows and two events);
 //! 6. **the clock** (D28): the injected [`Clock`] is sampled once, after
@@ -231,7 +258,8 @@
 //!   through any enabled, unrevoked credential of that identity (section
 //!   3). The role is looked up from the path before the operation is read
 //!   (inferred: every kind of the flow on the instance path is an instance
-//!   `security_admin` write, the toggle and the operator kinds, and on a
+//!   `security_admin` write, the toggle, the operator and the egress kinds,
+//!   and on a
 //!   tenant path a tenant
 //!   `trust_admin` write, section 6), so a caller without it learns
 //!   nothing about the operation. Another operator's operation is
@@ -283,7 +311,9 @@
 //! As the proposal declares ("Lock order"): the operator rows `FOR SHARE`
 //! in the `0005` order; a role binding enable's binding
 //! `FOR NO KEY UPDATE` (its approve); the pending operation row `FOR NO KEY UPDATE`
-//! (approve, cancel, reject); the policy row `FOR NO KEY UPDATE` (the
+//! (approve, cancel, reject); an egress enable's entry row
+//! `FOR NO KEY UPDATE` (its approve, after the operation row and before the
+//! registry write); the policy row `FOR NO KEY UPDATE` (the
 //! toggle, request and approve) or `FOR SHARE` (a keyset or source
 //! request; and, read again for the signature algorithm policy, the
 //! approve of a keyset create or enable, a source create or update, an
@@ -326,6 +356,7 @@
 
 mod approval;
 mod digest;
+pub(crate) mod egress_plan;
 pub(crate) mod keyset_plan;
 pub(crate) mod operator_plan;
 mod read;
@@ -337,6 +368,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub(crate) use approval::{ApprovalRead, read_approval_in};
 pub use approval::{
     PreparedApproval, approve_operation, approve_operation_with_flagged_event, cancel_operation,
     prepare_approval, reject_operation,
@@ -352,7 +384,7 @@ pub(crate) use toggle::{PendingRequest, encode_error, insert_pending};
 
 use crate::admin::AdminWriteError;
 use crate::persistence::registry::{
-    AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AuditActor,
+    AdminCredential, AdminIdentity, AdminRole, AdminRoleBinding, AuditActor, EgressAllowlistEntry,
     InstanceSecurityPolicy, NewAuditEvent, OperatorScope, RegistryError, TrustKeysetVersion,
     TrustSource,
 };
@@ -419,6 +451,12 @@ pub enum OperationKind {
     /// A role binding enable, a re-enable and an enable of an enabled
     /// binding included ([`crate::admin::enable_role_binding`]).
     OperatorRoleBindingEnable,
+    /// An egress allowlist entry create, enabled or disabled
+    /// ([`crate::admin::create_egress_entry`]).
+    EgressAllowlistEntryCreate,
+    /// An egress allowlist entry enable, a re-enable and an enable of an
+    /// enabled entry included ([`crate::admin::enable_egress_entry`]).
+    EgressAllowlistEntryEnable,
 }
 
 impl OperationKind {
@@ -433,6 +471,8 @@ impl OperationKind {
         Self::OperatorCredentialAdd,
         Self::OperatorRoleBindingCreate,
         Self::OperatorRoleBindingEnable,
+        Self::EgressAllowlistEntryCreate,
+        Self::EgressAllowlistEntryEnable,
     ];
 
     /// The `kind` column's value.
@@ -447,6 +487,8 @@ impl OperationKind {
             Self::OperatorCredentialAdd => "operator_credential_add",
             Self::OperatorRoleBindingCreate => "operator_role_binding_create",
             Self::OperatorRoleBindingEnable => "operator_role_binding_enable",
+            Self::EgressAllowlistEntryCreate => "egress_allowlist_entry_create",
+            Self::EgressAllowlistEntryEnable => "egress_allowlist_entry_enable",
         }
     }
 
@@ -457,11 +499,12 @@ impl OperationKind {
 
     /// The scope and role the requester of an operation of this kind in
     /// `tenant_id` holds (section 6), or `None` when the kind does not
-    /// belong to that scope (a toggle or an operator write names no tenant,
-    /// a trust write always names one). An operator write is an instance
-    /// operation of instance `security_admin`, a tenant role binding's
-    /// included (R9: the operator tables are instance authority; the
-    /// binding's tenant is in its plan).
+    /// belong to that scope (a toggle, an operator or an egress write names
+    /// no tenant, a trust write always names one). An operator write is an
+    /// instance operation of instance `security_admin`, a tenant role
+    /// binding's included (R9: the operator tables are instance authority;
+    /// the binding's tenant is in its plan), and so is an egress write (the
+    /// allowlist is instance-global, IR-152).
     fn requester_role(self, tenant_id: Option<&str>) -> Option<(OperatorScope<'_>, AdminRole)> {
         match (self, tenant_id) {
             (
@@ -469,7 +512,9 @@ impl OperationKind {
                 | Self::OperatorEnroll
                 | Self::OperatorCredentialAdd
                 | Self::OperatorRoleBindingCreate
-                | Self::OperatorRoleBindingEnable,
+                | Self::OperatorRoleBindingEnable
+                | Self::EgressAllowlistEntryCreate
+                | Self::EgressAllowlistEntryEnable,
                 None,
             ) => Some((OperatorScope::Instance, AdminRole::SecurityAdmin)),
             (
@@ -484,7 +529,9 @@ impl OperationKind {
                 | Self::OperatorEnroll
                 | Self::OperatorCredentialAdd
                 | Self::OperatorRoleBindingCreate
-                | Self::OperatorRoleBindingEnable,
+                | Self::OperatorRoleBindingEnable
+                | Self::EgressAllowlistEntryCreate
+                | Self::EgressAllowlistEntryEnable,
                 Some(_),
             )
             | (
@@ -663,6 +710,8 @@ pub enum Applied {
     OperatorCredential(AdminCredential),
     /// A role binding created or enabled.
     OperatorRoleBinding(AdminRoleBinding),
+    /// An egress allowlist entry created or enabled.
+    EgressAllowlistEntry(EgressAllowlistEntry),
 }
 
 /// Why an operation cannot be approved, cancelled or rejected.
@@ -746,6 +795,18 @@ pub enum ApprovalError {
     /// ([`AdminWriteError::TenantDisabled`]; lead ruling, 2026-12-11). The
     /// operation stays pending (D14).
     Operator(AdminWriteError),
+    /// The egress write of an approved egress kind refused it, as it refuses
+    /// the direct write ([`crate::admin::egress`]): a `(purpose,
+    /// exact_destination)` pair or an entry ID already taken
+    /// ([`RegistryError::AlreadyExists`] inside), a missing entry
+    /// ([`RegistryError::NotFound`]), a moved entry
+    /// ([`RegistryError::StaleRevision`]), a destination the rule refuses
+    /// ([`AdminWriteError::InvalidDestination`],
+    /// [`AdminWriteError::InvalidStoredDestination`]). Its own variant, not
+    /// [`ApprovalError::Operator`], whose text says "operator write"
+    /// (`docs/proposals/egress-gated-operation-kinds.md`, E6). The operation
+    /// stays pending (D14).
+    Egress(AdminWriteError),
     /// A registry error: a store failure, [`RegistryError::Retry`] (retry
     /// the whole transaction), or a database refusal.
     Registry(RegistryError),
@@ -798,6 +859,16 @@ impl fmt::Display for ApprovalError {
             Self::Keyset(err) => write!(f, "the approved keyset write was refused: {err}"),
             Self::Source(err) => write!(f, "the approved trust source write was refused: {err}"),
             Self::Operator(err) => write!(f, "the approved operator write was refused: {err}"),
+            // The admin error's own text of a registry error names the
+            // operator writes; an egress refusal names its own.
+            Self::Egress(AdminWriteError::Registry(err)) => write!(
+                f,
+                "the approved egress allowlist write was refused: \
+                 egress allowlist write failed: {err}"
+            ),
+            Self::Egress(err) => {
+                write!(f, "the approved egress allowlist write was refused: {err}")
+            }
             Self::Registry(err) => write!(f, "operation write failed: {err}"),
         }
     }
@@ -820,6 +891,7 @@ impl fmt::Debug for ApprovalError {
             Self::Keyset(err) => f.debug_tuple("Keyset").field(err).finish(),
             Self::Source(err) => f.debug_tuple("Source").field(err).finish(),
             Self::Operator(err) => f.debug_tuple("Operator").field(err).finish(),
+            Self::Egress(err) => f.debug_tuple("Egress").field(err).finish(),
             Self::Registry(err) => f.debug_tuple("Registry").field(err).finish(),
         }
     }
@@ -833,7 +905,8 @@ impl std::error::Error for ApprovalError {
             Self::Source(err) => err.source(),
             // The registry error only, as the doc says, not an
             // `IdentityError`.
-            Self::Operator(AdminWriteError::Registry(err)) => Some(err),
+            Self::Operator(AdminWriteError::Registry(err))
+            | Self::Egress(AdminWriteError::Registry(err)) => Some(err),
             _ => None,
         }
     }
@@ -944,8 +1017,18 @@ mod tests {
                 OperationKind::OperatorRoleBindingEnable,
                 "operator_role_binding_enable",
             ),
+            // The egress kinds: instance operations too (IR-152).
+            (
+                OperationKind::EgressAllowlistEntryCreate,
+                "egress_allowlist_entry_create",
+            ),
+            (
+                OperationKind::EgressAllowlistEntryEnable,
+                "egress_allowlist_entry_enable",
+            ),
         ] {
             assert_eq!(kind.as_str(), name);
+            assert_eq!(OperationKind::from_name(name), Some(kind));
             // An instance operation, a tenant binding's included (R9).
             assert_eq!(
                 kind.requester_role(None),
@@ -953,13 +1036,16 @@ mod tests {
             );
             assert_eq!(kind.requester_role(Some("ten_a")), None);
         }
-        assert_eq!(OperationKind::ALL.len(), 9);
+        assert_eq!(OperationKind::ALL.len(), 11);
         for name in [
             "trust_keyset_version_disable",
             "trust_keyset_version_update",
             "trust_source_disable",
             "trust_source_enable",
             "trust_source_update ",
+            "egress_allowlist_create",
+            "egress_allowlist_entry_disable",
+            "Egress_allowlist_entry_create",
         ] {
             assert_eq!(OperationKind::from_name(name), None, "{name}");
         }
@@ -1135,6 +1221,33 @@ mod tests {
             err.to_string()
                 .starts_with("the approved operator write was refused: operator write failed: ")
         );
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// A refused egress write prints its own prefix with the admin error's
+    /// fixed text, never "operator", and its source is the registry error
+    /// inside it only.
+    #[test]
+    fn a_refused_egress_write_prints_the_egress_error() {
+        let err = ApprovalError::Egress(AdminWriteError::InvalidStoredDestination);
+        assert_eq!(format!("{err:?}"), "Egress(InvalidStoredDestination)");
+        assert!(
+            err.to_string()
+                .starts_with("the approved egress allowlist write was refused: "),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_none());
+        let err = ApprovalError::Egress(AdminWriteError::Registry(RegistryError::AlreadyExists {
+            constraint: "egress_allowlist_entry_purpose_exact_destination_key",
+        }));
+        assert!(format!("{err:?}").starts_with("Egress(Registry(AlreadyExists"));
+        assert!(
+            err.to_string().starts_with(
+                "the approved egress allowlist write was refused: egress allowlist write failed: "
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("operator"), "{err}");
         assert!(std::error::Error::source(&err).is_some());
     }
 

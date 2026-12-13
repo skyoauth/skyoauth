@@ -325,7 +325,10 @@ T00.8–T00.17 and Gate M0):
   `trust_anchor_ref`, naming the configured trust anchor of the mTLS chain,
   has the `0005` format (1 to 2048 bytes, no space or control character;
   the one check of every enrollment; the lead, 2026-12-04: a trust anchor
-  reference is validated for format only, never resolved), and that `now`
+  reference is validated for format only, never resolved; only the admin
+  listener's edge compares the stored string, byte for byte, with the
+  names of the configured references the peer's chain verified under,
+  public-api API-157), and that `now`
   is in the audit event's years `0000` to `9999` (IR-056), before writing.
   Bootstrap is closed exactly when the `RecoveryState` row exists; no
   configuration, environment or restart is an input, so none can reopen
@@ -581,7 +584,9 @@ slice 1a)
   (`SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored as `signature_algorithm_policy`;
   `docs/proposals/signature-algorithm-policy.md`) are instance deployment
   configuration, read-only online; an online operator
-  write MUST NOT change them. Each start logs one WARN per flagged key of
+  write MUST NOT change them. The signature algorithm policy does not
+  govern the recovery key, which stays exempt (the owner, 2026-12-12,
+  relayed by the lead). Each start logs one WARN per flagged key of
   the signature algorithm policy with the counts of enabled keyset
   versions, operator credentials and checkers on it, the last two read
   from their stored `key_algorithm` (§5.2, §7.3); a count that fails is a
@@ -1084,6 +1089,23 @@ Other allowlists in the registry, each with the rule its source states:
   - Adding or re-enabling an entry is widening-class and needs an IR-054
     approval when `widening_second_approver` is on; disabling is not
     widening.
+  - *Gated operation kinds* (lead ruling on the owner's recommendations,
+    2026-12-13): while the setting is on, an entry create (enabled or
+    disabled) and an enable (a re-enable and an enable of an enabled entry
+    included) that are not single-actor are pending as the instance
+    operations (`tenant_id` null) `egress_allowlist_entry_create` and
+    `egress_allowlist_entry_enable`, requested by an instance
+    `security_admin` and applied only when a distinct instance
+    `security_admin` approves them (IR-054). A create's plan holds the
+    entry's ID, generated at the request, its `purpose`,
+    `exact_destination` and `status`; an enable's plan holds the entry's ID
+    and its stored `purpose`, `exact_destination` and `status` at the
+    expected revision; no plan holds a secret. The approval writes the plan
+    through the direct write's checks, reads no tenant, and refuses an
+    entry whose revision moved or a pair that exists at the approval (taken
+    since the request, or already present at the request, which a create
+    does not refuse), leaving the operation pending. A disable is never gated, and entries
+    have no delete. (`docs/proposals/egress-gated-operation-kinds.md`)
 
   (design §5.4, §7.2; tasks §3 "Egress and secret namespaces", T11.2, T11.8,
   T23.2; ADR-008 item 12; lead decision, OQ-TM-13; Decided (lead decision,

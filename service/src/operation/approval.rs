@@ -6,8 +6,8 @@ use std::{fmt, time::SystemTime};
 
 use serde_json::Value;
 use sqlx::{
-    PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow, postgres::types::PgInterval,
-    types::Json,
+    PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow,
+    postgres::types::PgInterval, types::Json,
 };
 
 use super::{
@@ -16,12 +16,16 @@ use super::{
     OperationKind, PLAN_REQUESTER_CREDENTIAL_ID, RequestDigest, Requester, RevokeIds,
     UnstampedEvent,
     digest::{from_microseconds, microseconds_since_epoch},
+    egress_plan::EgressEntryPlan,
     keyset_plan::{CreatePlan, EnablePlan},
     operator_plan::{BindingPlan, CredentialAddPlan, EnrollPlan},
     source_plan::{CreateSourcePlan, UpdateSourcePlan, changed_members},
     toggle::{TogglePlan, apply_policy_toggle, lock_policy_at},
 };
 use crate::admin::AdminWriteError;
+use crate::admin::egress::{
+    apply_entry_create, apply_entry_status, is_valid_destination, lock_egress_entry,
+};
 use crate::admin::operator::{
     apply_binding_create, apply_binding_enable, apply_credential_add, apply_enroll,
     check_binding_create, check_binding_tenant, check_credential_add, check_policy,
@@ -31,11 +35,11 @@ use crate::algorithm_enforcement::{KEYSET_VERSION_FLAGGED, TRUST_SOURCE_FLAGGED}
 use crate::jwk::{Algorithm, ValidatedKeyset};
 use crate::persistence::registry::{
     AdminRole, AdminRoleBinding, AdministrativeOperation, ApprovalAuthority, AuditActor,
-    AuthorizedOperator, JsonObject, NewAdministrativeOperation, NewAuditEvent, OperatorRequest,
-    OperatorScope, RegistryError, append_audit_event, authorize_approval_locked,
-    authorize_operator, authorize_operator_locked, consume_administrative_operation,
-    floor_to_microsecond, insert_administrative_operation, lock_administrative_operation,
-    revoke_administrative_operation,
+    AuthorizedOperator, JsonObject, NewAdministrativeOperation, NewAuditEvent,
+    NewEgressAllowlistEntry, OperatorRequest, OperatorScope, RegistryError, Status,
+    append_audit_event, authorize_approval_locked, authorize_operator, authorize_operator_locked,
+    consume_administrative_operation, floor_to_microsecond, insert_administrative_operation,
+    lock_administrative_operation, revoke_administrative_operation,
 };
 use crate::trust::{
     NewKeysetVersion,
@@ -91,6 +95,8 @@ enum Payload {
     OperatorCredentialAdd(CredentialAddPlan),
     OperatorRoleBindingCreate(BindingPlan),
     OperatorRoleBindingEnable(BindingPlan),
+    EgressAllowlistEntryCreate(EgressEntryPlan),
+    EgressAllowlistEntryEnable(EgressEntryPlan),
 }
 
 impl Payload {
@@ -122,6 +128,12 @@ impl Payload {
             OperationKind::OperatorRoleBindingEnable => {
                 BindingPlan::from_plan(plan).map(Self::OperatorRoleBindingEnable)
             }
+            OperationKind::EgressAllowlistEntryCreate => {
+                EgressEntryPlan::from_plan(plan).map(Self::EgressAllowlistEntryCreate)
+            }
+            OperationKind::EgressAllowlistEntryEnable => {
+                EgressEntryPlan::from_plan(plan).map(Self::EgressAllowlistEntryEnable)
+            }
         }
     }
 
@@ -136,6 +148,8 @@ impl Payload {
             Self::OperatorCredentialAdd(_) => OperationKind::OperatorCredentialAdd,
             Self::OperatorRoleBindingCreate(_) => OperationKind::OperatorRoleBindingCreate,
             Self::OperatorRoleBindingEnable(_) => OperationKind::OperatorRoleBindingEnable,
+            Self::EgressAllowlistEntryCreate(_) => OperationKind::EgressAllowlistEntryCreate,
+            Self::EgressAllowlistEntryEnable(_) => OperationKind::EgressAllowlistEntryEnable,
         }
     }
 }
@@ -349,6 +363,14 @@ fn check_open(locked: &AdministrativeOperation) -> Result<(), ApprovalError> {
 /// fingerprint with the plan's ([`ApprovalError::PlanIntegrity`]); whether
 /// the projection is byte for byte the plan's is the approve's check, under
 /// the lock (D24). Takes no lock and writes nothing.
+///
+/// The reads (the crate-private `read_approval_in`) run on one connection
+/// of `pool`, each statement on its own (autocommit), and the connection
+/// goes back to the pool before the plan is parsed
+/// (`ApprovalRead::prepare`), so it is not held while the parse waits for a
+/// Stage A worker. The admin router runs the same two steps itself, the
+/// reads in a bounded read transaction that it ends before the parse (the
+/// S7 note, 2(c)).
 pub async fn prepare_approval(
     pool: &PgPool,
     approver_public_identity: &str,
@@ -357,13 +379,64 @@ pub async fn prepare_approval(
     allowed: &[Algorithm],
     now: SystemTime,
 ) -> Result<PreparedApproval, ApprovalError> {
-    let approver = authorize_operator(pool, &approver_request(approver_public_identity))
-        .await?
-        .ok_or(ApprovalError::Unauthorized)?;
+    let mut connection = pool.acquire().await?;
+    let read = read_approval_in(
+        &mut connection,
+        approver_public_identity,
+        scope,
+        operation_id,
+        now,
+    )
+    .await?;
+    drop(connection);
+    read.prepare(allowed).await
+}
+
+/// What [`read_approval_in`] read of an operation the approver may
+/// approve: its ID, kind, stored digest and plan, not yet checked or
+/// parsed. `Debug` prints the kind only.
+#[must_use = "an approval's reads are used only once the plan is prepared"]
+pub(crate) struct ApprovalRead {
+    operation_id: String,
+    kind: OperationKind,
+    request_digest: Vec<u8>,
+    plan: JsonObject,
+}
+
+impl fmt::Debug for ApprovalRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRead")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reads of [`prepare_approval`], in its order and with its errors, on
+/// `connection`, which it neither begins nor ends a transaction on: the
+/// approver's lookup, the operation's state at `now` and its checks, then
+/// the digest and the plan. Takes no lock and writes nothing. The caller
+/// releases the connection, or ends its transaction, before
+/// [`ApprovalRead::prepare`], which reads nothing (the admin router's
+/// approve: a bounded `REPEATABLE READ`, `READ ONLY` transaction, ended
+/// before the parse, so no connection, snapshot or lock is held while the
+/// parse waits for a Stage A worker).
+pub(crate) async fn read_approval_in(
+    connection: &mut PgConnection,
+    approver_public_identity: &str,
+    scope: ApprovalScope<'_>,
+    operation_id: &str,
+    now: SystemTime,
+) -> Result<ApprovalRead, ApprovalError> {
+    let approver = authorize_operator(
+        &mut *connection,
+        &approver_request(approver_public_identity),
+    )
+    .await?
+    .ok_or(ApprovalError::Unauthorized)?;
     let row = sqlx::query(READ_STATE)
         .bind(operation_id)
         .bind(since_epoch(now)?)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *connection)
         .await?
         .ok_or(ApprovalError::NotFound)?;
     let header = Header::from_row(&row)?;
@@ -379,26 +452,46 @@ pub async fn prepare_approval(
     if !row.try_get::<bool, _>("open")? {
         return Err(ApprovalError::NotApprovable(NotApprovableReason::Expired));
     }
-    let (request_digest, plan) = read_plan(pool, operation_id).await?;
-    let request_digest = stored_digest(&request_digest)?;
-    let payload = Payload::parse(kind, &plan).ok_or(ApprovalError::PlanIntegrity)?;
-    let keys = match &payload {
-        Payload::TrustKeysetVersionCreate(plan) => Some(prepare_keys(plan, allowed).await?),
-        Payload::TrustKeysetVersionEnable(_)
-        | Payload::TrustSourceCreate(_)
-        | Payload::TrustSourceUpdate(_)
-        | Payload::InstanceSecurityPolicyUpdate(_)
-        | Payload::OperatorEnroll(_)
-        | Payload::OperatorCredentialAdd(_)
-        | Payload::OperatorRoleBindingCreate(_)
-        | Payload::OperatorRoleBindingEnable(_) => None,
-    };
-    Ok(PreparedApproval {
+    let (request_digest, plan) = read_plan(&mut *connection, operation_id).await?;
+    Ok(ApprovalRead {
         operation_id: operation_id.into(),
+        kind,
         request_digest,
-        payload,
-        keys,
+        plan,
     })
+}
+
+impl ApprovalRead {
+    /// The rest of [`prepare_approval`], after its reads, with no
+    /// connection: the stored digest and the plan checked and parsed and,
+    /// for a keyset create, its projection parsed on the Stage A pool
+    /// against `allowed`, the caller's current set.
+    pub(crate) async fn prepare(
+        self,
+        allowed: &[Algorithm],
+    ) -> Result<PreparedApproval, ApprovalError> {
+        let request_digest = stored_digest(&self.request_digest)?;
+        let payload = Payload::parse(self.kind, &self.plan).ok_or(ApprovalError::PlanIntegrity)?;
+        let keys = match &payload {
+            Payload::TrustKeysetVersionCreate(plan) => Some(prepare_keys(plan, allowed).await?),
+            Payload::TrustKeysetVersionEnable(_)
+            | Payload::TrustSourceCreate(_)
+            | Payload::TrustSourceUpdate(_)
+            | Payload::InstanceSecurityPolicyUpdate(_)
+            | Payload::OperatorEnroll(_)
+            | Payload::OperatorCredentialAdd(_)
+            | Payload::OperatorRoleBindingCreate(_)
+            | Payload::OperatorRoleBindingEnable(_)
+            | Payload::EgressAllowlistEntryCreate(_)
+            | Payload::EgressAllowlistEntryEnable(_) => None,
+        };
+        Ok(PreparedApproval {
+            operation_id: self.operation_id,
+            request_digest,
+            payload,
+            keys,
+        })
+    }
 }
 
 /// A keyset create's projection parsed in full on the Stage A pool, against
@@ -654,6 +747,15 @@ async fn approve_steps(
             let stored = binding.ok_or(ApprovalError::PlanIntegrity)?;
             let (applied, event) =
                 apply_operator_enable(transaction, &locked, &requester, &plan, stored).await?;
+            (applied, event, None)
+        }
+        Payload::EgressAllowlistEntryCreate(plan) => {
+            let (applied, event) = apply_egress_create(transaction, &requester, &plan).await?;
+            (applied, event, None)
+        }
+        Payload::EgressAllowlistEntryEnable(plan) => {
+            let (applied, event) =
+                apply_egress_enable(transaction, &locked, &requester, &plan).await?;
             (applied, event, None)
         }
     };
@@ -987,6 +1089,81 @@ async fn apply_operator_enable(
     )
     .await?;
     Ok((Applied::OperatorRoleBinding(row), event))
+}
+
+/// Step 5 of an `egress_allowlist_entry_create`'s approve
+/// (`docs/proposals/egress-gated-operation-kinds.md`, section 6): no tenant
+/// row and no policy row; the destination rule again (a plan written
+/// outside the service fails it, and so does one requested before a
+/// stricter rule shipped), then the insert of the plan's entry,
+/// where a pair or an ID already taken is `AlreadyExists`. A refusal is the
+/// direct write's error in [`ApprovalError::Egress`].
+async fn apply_egress_create(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester: &Requester,
+    plan: &EgressEntryPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    if !is_valid_destination(&plan.entry.exact_destination) {
+        return Err(ApprovalError::Egress(AdminWriteError::InvalidDestination));
+    }
+    let new = NewEgressAllowlistEntry {
+        id: plan.entry_id.clone(),
+        purpose: plan.entry.purpose,
+        exact_destination: plan.entry.exact_destination.clone(),
+        status: plan.entry.status,
+    };
+    let (row, event) = apply_entry_create(transaction, requester, &new)
+        .await
+        .map_err(ApprovalError::Egress)?;
+    Ok((Applied::EgressAllowlistEntry(row), event))
+}
+
+/// Step 5 of an `egress_allowlist_entry_enable`'s approve: the entry row
+/// `FOR NO KEY UPDATE`, after the operation row; a missing entry is
+/// [`RegistryError::NotFound`] and another revision than the operation's
+/// `expected_revision` [`RegistryError::StaleRevision`] (the stale-plan
+/// refusals, in [`ApprovalError::Egress`]); then its `purpose`,
+/// `exact_destination` and `status` must be the plan's (inferred: the first
+/// two are immutable and the revision pins the third, so another value is
+/// [`ApprovalError::PlanIntegrity`]); then the locked row's destination
+/// against the rule ([`AdminWriteError::InvalidStoredDestination`]), before
+/// any write; then the enable's steps, the compare-and-set to `enabled`
+/// (D26), whose own destination check then finds the same row.
+async fn apply_egress_enable(
+    transaction: &mut Transaction<'_, Postgres>,
+    locked: &AdministrativeOperation,
+    requester: &Requester,
+    plan: &EgressEntryPlan,
+) -> Result<(Applied, UnstampedEvent), ApprovalError> {
+    let stored = lock_egress_entry(transaction, &plan.entry_id)
+        .await
+        .map_err(ApprovalError::Egress)?
+        .ok_or(ApprovalError::Egress(AdminWriteError::Registry(
+            RegistryError::NotFound,
+        )))?;
+    if stored.revision != locked.expected_revision {
+        return Err(ApprovalError::Egress(AdminWriteError::Registry(
+            RegistryError::StaleRevision,
+        )));
+    }
+    if stored.purpose != plan.entry.purpose
+        || stored.exact_destination != plan.entry.exact_destination
+        || stored.status != plan.entry.status
+    {
+        return Err(ApprovalError::PlanIntegrity);
+    }
+    // The locked row's destination, before the compare-and-set, so no error
+    // of the update can stand in for this refusal (section 6's order).
+    if !is_valid_destination(&stored.exact_destination) {
+        return Err(ApprovalError::Egress(
+            AdminWriteError::InvalidStoredDestination,
+        ));
+    }
+    let target = (plan.entry_id.as_str(), locked.expected_revision);
+    let (row, event) = apply_entry_status(transaction, requester, target, Status::Enabled)
+        .await
+        .map_err(ApprovalError::Egress)?;
+    Ok((Applied::EgressAllowlistEntry(row), event))
 }
 
 /// A cancel or a reject.

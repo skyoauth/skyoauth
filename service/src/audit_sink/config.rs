@@ -47,7 +47,7 @@ pub const CLIENT_KEY_FILE_VAR: &str = "SKYOAUTH_AUDIT_SINK_CLIENT_KEY_FILE";
 const DIGEST_DOMAIN: &[u8] = b"skyoauth.audit-sink.v1";
 
 /// The largest file the audit sink variables may name, 1 MiB.
-const MAX_FILE_SIZE: u64 = 1024 * 1024;
+pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// The labels a certificate file's PEM sections may carry.
 const CERTIFICATE_LABELS: &[&str] = &["CERTIFICATE"];
@@ -520,7 +520,7 @@ fn parse_name(name: &str) -> Option<Name> {
 /// read or is not a regular file (opening a FIFO blocks until a writer
 /// comes, and a device need not end). A symbolic link to a regular file is
 /// read.
-fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -549,44 +549,68 @@ fn only_labels(pem: &[u8], labels: &[&str]) -> bool {
     })
 }
 
+/// Why [`pem_certificates`] refused a PEM file; each caller names its own
+/// variable or reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PemCertificatesError {
+    /// Not valid PEM, or a section that is not `CERTIFICATE`.
+    InvalidPem,
+    /// No section at all.
+    NoCertificate,
+}
+
 /// The certificates of a PEM file that holds only `CERTIFICATE` sections,
-/// at least one.
-fn certificates(
-    var: &'static str,
+/// at least one. Shared by the audit sink's CA and client certificate
+/// files and by the admin listener's certificate and trust anchor bundle
+/// files (`admin_http/config/listener.rs`).
+pub(crate) fn pem_certificates(
     pem: &[u8],
-) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+) -> Result<Vec<CertificateDer<'static>>, PemCertificatesError> {
     if !only_labels(pem, CERTIFICATE_LABELS) {
-        return Err(SinkConfigError::InvalidPem(var));
+        return Err(PemCertificatesError::InvalidPem);
     }
     let mut certificates = Vec::new();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
         match section {
             Ok((SectionKind::Certificate, der)) => certificates.push(CertificateDer::from(der)),
-            _ => return Err(SinkConfigError::InvalidPem(var)),
+            _ => return Err(PemCertificatesError::InvalidPem),
         }
     }
     match certificates.is_empty() {
-        true => Err(SinkConfigError::NoCertificate(var)),
+        true => Err(PemCertificatesError::NoCertificate),
         false => Ok(certificates),
     }
 }
 
 /// The private key of a PEM file that holds exactly one section, a
-/// PKCS#8, SEC 1 or PKCS#1 private key.
-fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
-    let invalid = SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR);
+/// PKCS#8, SEC 1 or PKCS#1 private key; `None` for anything else. Shared
+/// by the audit sink's client key file and the admin listener's key file.
+pub(crate) fn pem_private_key(pem: &[u8]) -> Option<PrivateKeyDer<'static>> {
     if !only_labels(pem, KEY_LABELS) {
-        return Err(invalid);
+        return None;
     }
     let mut sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(pem);
-    let (kind, der) = match sections.next() {
-        Some(Ok(section)) => section,
-        _ => return Err(invalid),
-    };
+    let (kind, der) = sections.next()?.ok()?;
     if sections.next().is_some() {
-        return Err(invalid);
+        return None;
     }
-    PrivateKeyDer::from_pem(kind, der).ok_or(invalid)
+    PrivateKeyDer::from_pem(kind, der)
+}
+
+/// [`pem_certificates`] with the errors naming `var`.
+fn certificates(
+    var: &'static str,
+    pem: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, SinkConfigError> {
+    pem_certificates(pem).map_err(|error| match error {
+        PemCertificatesError::InvalidPem => SinkConfigError::InvalidPem(var),
+        PemCertificatesError::NoCertificate => SinkConfigError::NoCertificate(var),
+    })
+}
+
+/// [`pem_private_key`] with its refusal naming [`CLIENT_KEY_FILE_VAR`].
+fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
+    pem_private_key(pem).ok_or(SinkConfigError::InvalidPem(CLIENT_KEY_FILE_VAR))
 }
 
 /// The audit sink client's TLS provider: `rustls`'s `aws-lc-rs` provider
@@ -1349,24 +1373,72 @@ mod tests {
         let fixture = Fixture::load();
         let directory = scratch_directory("size");
         let ca = fixture.certificate("server_ca");
-        // The CA padded with blank lines to `size` bytes.
-        let padded = |size: u64| {
-            let mut pem = ca.clone().into_bytes();
-            pem.resize(usize::try_from(size).unwrap(), b'\n');
-            pem
-        };
         let at_limit = directory.join("at-limit.pem");
-        std::fs::write(&at_limit, padded(MAX_FILE_SIZE)).unwrap();
+        std::fs::write(&at_limit, padded(&ca, ONE_MIB)).unwrap();
         let config = from_file_system(&at_limit).unwrap().unwrap();
         assert_eq!(config.ca_sha256.len(), 1);
         let over = directory.join("over.pem");
-        std::fs::write(&over, padded(MAX_FILE_SIZE + 1)).unwrap();
+        std::fs::write(&over, padded(&ca, ONE_MIB + 1)).unwrap();
         let error = from_file_system(&over).unwrap_err();
         assert_eq!(error, SinkConfigError::TooLarge(CA_FILE_VAR));
         let message = error.to_string();
         assert!(message.starts_with("the file named by SKYOAUTH_AUDIT_SINK_CA_FILE"));
         assert!(!message.contains(directory.to_str().unwrap()), "{message}");
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The documented bound of a file the sink reads, 1 MiB, written out
+    /// here and not taken from [`MAX_FILE_SIZE`], so that a change of that
+    /// constant fails the boundary tests (the contract is
+    /// `docs/proposals/audit-sink-forwarder.md`).
+    const ONE_MIB: u64 = 1_048_576;
+
+    /// `pem` padded with blank lines to `size` bytes: the same PEM, so a
+    /// file of [`ONE_MIB`] bytes passes the size check and is read.
+    fn padded(pem: &str, size: u64) -> Vec<u8> {
+        let mut bytes = pem.as_bytes().to_vec();
+        bytes.resize(usize::try_from(size).unwrap(), b'\n');
+        bytes
+    }
+
+    /// The mutual TLS configuration with the file of `var` (the client
+    /// certificate or key file, at `path`) padded to 1 MiB is read whole,
+    /// and to one byte more is refused as too large, naming `var` and not
+    /// the path.
+    fn refuses_a_client_file_over_1_mib(var: &'static str, path: &str) {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        let cert = fixture.certificate("client_p256");
+        let key = fixture.private_key("client_p256");
+        let with_size = |size: u64| {
+            let (cert, key) = match var {
+                CLIENT_CERT_FILE_VAR => (padded(&cert, size), key.clone().into_bytes()),
+                CLIENT_KEY_FILE_VAR => (cert.clone().into_bytes(), padded(&key, size)),
+                _ => unreachable!("{var} is not a client file variable"),
+            };
+            with_files(Some(ca.as_bytes()), Some(&cert), Some(&key))
+        };
+        let config = with_size(ONE_MIB).unwrap().unwrap();
+        assert_eq!(config.client_cert_sha256.as_ref().unwrap().len(), 1);
+        let error = with_size(ONE_MIB + 1).unwrap_err();
+        assert_eq!(error, SinkConfigError::TooLarge(var));
+        assert_eq!(error.variable(), var);
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            format!("the file named by {var} is larger than 1 MiB")
+        );
+        assert!(!message.contains(path), "{message}");
+    }
+
+    #[test]
+    fn a_client_certificate_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_CERT_FILE_VAR, CERT_PATH);
+    }
+
+    #[test]
+    fn a_client_key_file_larger_than_1_mib_is_refused() {
+        refuses_a_client_file_over_1_mib(CLIENT_KEY_FILE_VAR, KEY_PATH);
     }
 
     /// Reads a configuration from `vars`, raw OS strings, with the files of

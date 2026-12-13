@@ -280,6 +280,22 @@
 //! authenticates no one (401) from an operator that lacks the role
 //! (403; errors-retry ERR-001, ERR-010, ERR-011). It grants nothing.
 //!
+//! # Any-binding lookup
+//!
+//! [`authorize_any_binding`] answers the one question of the
+//! instance-identity read (public-api OQ-API-16; lead decision,
+//! 2026-12-03): does the enabled, unrevoked credential with exactly this
+//! `public_identity`, of an enabled operator, hold an enabled binding of
+//! any role, in the instance scope or in a tenant whose status is
+//! `enabled`? It is [`authorize_operator`]'s statement without the role and
+//! scope predicates, plus the tenant's status: a binding on a disabled
+//! tenant does not count (unlike the two lookups above, which read no
+//! tenant status). One row of `EXISTS`, byte-wise, unlocked and
+//! clock-free, with the same handling of inputs and store failures; every
+//! miss is the same `Ok(false)`. It is the role check of API-002 for that
+//! one route, which reads no other row of the caller's: no other route
+//! takes it as an authorization.
+//!
 //! # Locked lookup
 //!
 //! [`authorize_operator_locked`] runs in the caller's transaction (it takes
@@ -798,6 +814,22 @@ const AUTHENTICATE_OPERATOR: &str = "SELECT EXISTS (SELECT FROM admin_credential
        AND c.revoked_at IS NULL \
        AND i.status = 'enabled')";
 
+/// The statement of [`authorize_any_binding`]: the credential and identity
+/// predicates of [`AUTHORIZE_OPERATOR`], an enabled binding of any role,
+/// and, for a tenant binding, an enabled tenant. `$1` is the
+/// `public_identity`. The tenant is read by its key (the binding's foreign
+/// key), so an instance binding (no tenant) needs no tenant row.
+const AUTHORIZE_ANY_BINDING: &str = "SELECT EXISTS (SELECT FROM admin_credential c \
+     JOIN admin_identity i ON i.id = c.admin_id \
+     JOIN admin_role_binding b ON b.admin_id = i.id \
+     WHERE c.public_identity = $1 \
+       AND c.status = 'enabled' \
+       AND c.revoked_at IS NULL \
+       AND i.status = 'enabled' \
+       AND b.status = 'enabled' \
+       AND (b.tenant_id IS NULL OR EXISTS (SELECT FROM tenant t \
+         WHERE t.id = b.tenant_id AND t.status = 'enabled')))";
+
 /// The same lookup by the credential's ID (`$1`) and its operator's ID
 /// (`$4`), for an operator known by its IDs rather than by a presented key:
 /// the requester of an approval
@@ -1275,6 +1307,23 @@ pub async fn authenticate_operator<'e>(
         .await?)
 }
 
+/// Whether `public_identity` names a usable credential (as
+/// [`authenticate_operator`]) whose operator holds an enabled binding of
+/// any role, an instance one or one on an enabled tenant (see the module
+/// documentation, "Any-binding lookup"): the role check of the
+/// instance-identity read alone (public-api OQ-API-16). Every miss is the
+/// same `Ok(false)`. Reads no clock, writes nothing and takes no row locks:
+/// the answer is a point in time.
+pub(crate) async fn authorize_any_binding<'e>(
+    executor: impl PgExecutor<'e>,
+    public_identity: &str,
+) -> Result<bool, RegistryError> {
+    Ok(sqlx::query_scalar(AUTHORIZE_ANY_BINDING)
+        .bind(public_identity)
+        .fetch_one(executor)
+        .await?)
+}
+
 /// [`authorize_operator`] for the credential `credential_id` of the operator
 /// `admin_id`, by their IDs instead of a presented `public_identity`: the
 /// same statuses, role and scope, every miss the same `Ok(None)`, no lock
@@ -1588,6 +1637,51 @@ mod tests {
             "lower(",
         ] {
             assert!(!AUTHORIZE_OPERATOR.contains(absent), "{absent}");
+        }
+    }
+
+    /// The any-binding statement holds every predicate of the lookup's
+    /// credential, identity and binding, each once, and the enabled-tenant
+    /// clause of a tenant binding, and no role or scope predicate: any role
+    /// counts, an instance binding needs no tenant row, a binding on a
+    /// tenant that is not `enabled` does not count (public-api OQ-API-16).
+    #[test]
+    fn the_any_binding_statement_checks_every_status_and_the_tenant() {
+        for predicate in [
+            "SELECT EXISTS (SELECT FROM admin_credential c ",
+            "JOIN admin_identity i ON i.id = c.admin_id",
+            "JOIN admin_role_binding b ON b.admin_id = i.id",
+            "c.public_identity = $1",
+            "c.status = 'enabled'",
+            "c.revoked_at IS NULL",
+            "i.status = 'enabled'",
+            "b.status = 'enabled'",
+            "(b.tenant_id IS NULL OR EXISTS (SELECT FROM tenant t \
+             WHERE t.id = b.tenant_id AND t.status = 'enabled'))",
+        ] {
+            assert_eq!(
+                AUTHORIZE_ANY_BINDING.matches(predicate).count(),
+                1,
+                "{predicate}"
+            );
+        }
+        // Every predicate is a conjunct of the one `WHERE`: no `OR` but the
+        // tenant clause's, and no other parameter.
+        assert_eq!(AUTHORIZE_ANY_BINDING.matches(" OR ").count(), 1);
+        assert_eq!(AUTHORIZE_ANY_BINDING.matches('$').count(), 1);
+        // One statement, no role or scope, no ordering, no clock.
+        for absent in [
+            ";",
+            "b.role",
+            "$2",
+            "ORDER BY",
+            "now()",
+            "current_timestamp",
+            "LIKE",
+            "lower(",
+            "NOT ",
+        ] {
+            assert!(!AUTHORIZE_ANY_BINDING.contains(absent), "{absent}");
         }
     }
 

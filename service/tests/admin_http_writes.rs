@@ -39,8 +39,9 @@ use common::TestDb;
 use serde_json::{Value, json};
 use skyoauth_service::{
     admin_http::{
-        ADMIN_WRITE_ROUTES, AdminState, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES,
-        POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router, test_support::with_admin_peer,
+        ADMIN_WRITE_ROUTES, AdminState, EGRESS_READ_ROUTES, KEYSET_READ_ROUTES,
+        OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES, admin_router,
+        test_support::with_admin_peer,
     },
     ids::test_support::SequentialIds,
     jwk::{Algorithm, DEFAULT_ALLOWED_ALGORITHMS},
@@ -1086,8 +1087,9 @@ async fn the_toggle_needs_the_acknowledgement_after_the_authorization() {
 
 /// Every write route: no peer, and a credential that authenticates no one,
 /// is 401 with any body; every other method of a route is 404 with a usable
-/// credential (401 without), but the `GET` of an operator list and of the
-/// instance security policy on the same path (200) and the `GET` of the
+/// credential (401 without), but the `GET` of an operator list, of the
+/// instance security policy and of the egress allowlist on the same path
+/// (200) and the `GET` of the
 /// keyset versions read and of the trust
 /// source reads (403 for an instance `security_admin` without the tenant's
 /// `trust_admin`); nothing is written.
@@ -1107,7 +1109,8 @@ async fn every_write_route_needs_a_usable_credential() {
             .replace("{source}", "tsrc_1")
             .replace("{admin}", "adm_sec2")
             .replace("{credential}", "crd_adm_sec2")
-            .replace("{binding}", "rb_adm_sec2");
+            .replace("{binding}", "rb_adm_sec2")
+            .replace("{entry}", "egr_disc");
         let operator_key = json!({
             "public_key_der": "MCowBQYDK2VwAyEAA6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
             "trust_anchor_ref": "deployment/operator-ca",
@@ -1159,6 +1162,14 @@ async fn every_write_route_needs_a_usable_credential() {
                 source["expected_revision"] = json!(1);
             }
             source.to_string()
+        } else if route.ends_with("/egress-allowlist") {
+            json!({
+                "purpose": "jwks", "exact_destination": "https://issuer.example/jwks",
+                "status": "enabled", "acknowledge_widening": true,
+            })
+            .to_string()
+        } else if route.ends_with("/egress-allowlist/{entry}") {
+            r#"{"status":"disabled","expected_revision":1}"#.to_owned()
         } else {
             r#"{"widening_second_approver":true,"expected_revision":1}"#.to_owned()
         };
@@ -1181,10 +1192,12 @@ async fn every_write_route_needs_a_usable_credential() {
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{other} {uri}");
             let answer = send(&router, Some(KEY_SEC1), other.clone(), &uri, &body).await;
             let expected = if other == Method::GET
-                && (OPERATOR_READ_ROUTES.contains(&route) || POLICY_READ_ROUTES.contains(&route))
+                && (OPERATOR_READ_ROUTES.contains(&route)
+                    || POLICY_READ_ROUTES.contains(&route)
+                    || EGRESS_READ_ROUTES.contains(&route))
             {
-                // The operator lists and the policy's read are an instance
-                // `security_admin`'s.
+                // The operator lists, the policy's read and the egress
+                // allowlist reads are an instance `security_admin`'s.
                 StatusCode::OK
             } else if other == Method::GET
                 && (KEYSET_READ_ROUTES.contains(&route) || SOURCE_READ_ROUTES.contains(&route))

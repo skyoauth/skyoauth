@@ -79,7 +79,12 @@ offline rules of [operator-cli-artifacts.md](operator-cli-artifacts.md)
   reading, 2026-12-03, now in tasks §13 D5, design §14 and the
   `admin_http` module docs). Until S7 the router is served nowhere, as the
   scenario tests `tests/security/a22_wire.rs` and
-  `tests/security/a49_wire.rs` also say.
+  `tests/security/a49_wire.rs` also say. S6 is since folded into S7b
+  (ruled by the lead, 2026-12-12; [the S7 note](s7-admin-listener.md),
+  2(g)7): S7a built the serve loop, S7a-3 the anchored check at the HTTP
+  edge, and S7b is the rustls acceptor, its chain check and the wiring,
+  the acceptor and the wiring planned, not built. The admin listener it
+  builds is TLS 1.3 only (ruled, the S7 note's item 13).
 - T13.10: test remote mTLS configuration, offline challenge signing,
   instance binding and redaction; the operator key stays outside the pod.
 - `operator/` must not depend on `skyoauth-service`, and (lead) not on
@@ -103,9 +108,9 @@ A `remote` command family in the existing binary, built on a library
    user approved the `rustls` edge for it (2026-12-04, relayed by the
    lead).
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
-   (S6 and S7 then put them on the wire), each a thin command over one
+   (S7, with S6 folded into S7b, then puts them on the wire), each a thin command over one
    route. **Blocked** (lead, 2026-12-03) on: the
-   instance-identity route being served (S4, now in the contract); the
+   instance-identity route being served (S4: done, on the router); the
    contract gaps listed under [Open questions](#open-questions) (item 6);
    and S7, the listener being served. Which of its routes exist today
    and which are open: [The S9b routes today](#the-s9b-routes-today).
@@ -156,8 +161,8 @@ What exists on the current `main` (2026-12-11, through #333, with the
 instance security policy's `GET` of #335; each entry names the PRs that
 introduced it) for S9b's commands to call. **Built** on the admin router (`admin_router`,
 `service/src/admin_http/mod.rs`, its `registered()` table and module
-docs), which is **served nowhere until S7** (tasks §13 D5); S6, the
-handshake and chain check library, is not built either:
+docs), which is **served nowhere until S7** (tasks §13 D5); the rustls
+acceptor and its chain check (S6, folded into S7b) are not built either:
 
 - **Operations** (D4 reads, S4a, #162; approve, cancel and reject, S4-1,
   #283): `GET /admin/v1/operations` and `GET /admin/v1/operations/{operation}`
@@ -197,16 +202,22 @@ handshake and chain check library, is not built either:
   `GET .../credentials/{credential}` and
   `GET /admin/v1/operator-roles/{binding}`, each the object the row's
   writes answer.
+- **Instance identity** (OQ-API-16; tasks §13, "Instance identity
+  read"): `GET /admin/v1/instance-identity`, exactly
+  `{"instance_id":"<UUIDv7>"}`, for every authenticated operator (any
+  enabled role binding, instance or on an enabled tenant); every S9b
+  command needs it (open question 6).
 
 **Open** (tasks §13, "S4 write router: open tasks"):
 
-- `GET /admin/v1/instance-identity`: in the contract (OQ-API-16), not on
-  the router; every S9b command needs it (open question 6).
-- S7, the listener that serves the router, and S6.
+- S7, the listener that serves the router: S7b, its rustls acceptor and
+  chain check (S6 folded in) and the wiring.
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
-  keysets, bindings and grants, the egress allowlist, the resource
-  servers): no change on `main` puts them on the router yet.
+  keysets, bindings and grants, the tenant-scope read of the egress
+  allowlist, the resource servers): no change on `main` puts them on the
+  router yet. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
+  and its `{entry}`) are served.
 
 ## Design
 
@@ -286,12 +297,21 @@ never ships `ring`. Still without `logging` and without
 (lead, 2026-12-03, item 4)
 
 - The `aws-lc-rs` provider (`rustls::crypto::aws_lc_rs::default_provider()`)
-  and TLS 1.3 and 1.2 only, as the service. Against the `ring` provider
-  the client also offers the hybrid post-quantum group X25519MLKEM768 and
-  verifies P-521 server signatures; S7's listener decides what is used.
-  Whether the operator offers X25519MLKEM768 first, as the audit sink's
-  client does since the plan's PR 1, or last (the provider's own order),
-  is S9a's to settle.
+  and TLS 1.3 only, as the service's admin listener. Against the `ring`
+  provider the client also offers the hybrid post-quantum group
+  X25519MLKEM768 and verifies P-521 server signatures; S7's listener
+  decides what is used. Whether the operator offers X25519MLKEM768 first,
+  as the audit sink's client does since the plan's PR 1, or last (the
+  provider's own order), is S9a's to settle. Since ruled: the admin
+  listener S7b builds is TLS 1.3 only (lead, 2026-12-12; [the S7
+  note](s7-admin-listener.md), 2(e) item 13), so a handshake with it will
+  be TLS 1.3; the provider follows the [aws-lc-rs
+  plan](aws-lc-rs-migration-plan.md).
+  **Ruled (lead, 2026-12-12):** the remote operator client is TLS 1.3 only
+  as well, since it talks only to our listener, which is TLS 1.3 only: its
+  `rustls` client configuration sets the protocol versions to TLS 1.3
+  alone (no TLS 1.2, no downgrade). The S9a client PR enforces it and
+  tests that a TLS 1.2-only server is refused.
 - **Trust:** only the CA file the operator names (`--ca`): no system roots,
   no `webpki-roots`, no `rustls-pemfile` (PEM through
   `rustls::pki_types::pem`). `--server-name` defaults to the endpoint
@@ -524,7 +544,20 @@ malformed: exit 5 after a write was sent, exit 6 after a read.
   read of a write command, and the instance read and the operation read
   on the first connection of `approve`, `cancel` and `reject` (a request meant to
   follow on the same connection could not: exit 6, and the write is never
-  sent). Other fields are ignored.
+  sent).
+- **Kept: `Retry-After`** (lead, 2026-12-12; review of PR #362). Every
+  `Retry-After` field is kept, its name compared case-insensitively, its
+  value as the field grammar above gives it (the OWS around it removed,
+  nothing else). It decides one case only, a complete write response
+  503 `{"error":"auth_unavailable"}`: exactly one `Retry-After` field
+  whose value is exactly the one byte `1` is "not applied, retry later",
+  exit 1; a missing field, two or more fields (even both `1`), or any
+  other value (`0`, `2`, `01`, `1.0`, `+1`, `1 1`, `1,1`, an HTTP-date,
+  an empty value, any non-digit) is an unknown outcome, exit 5 and
+  [Reconcile first](#reconcile-first). On every other response it does
+  not change the exit code: a read's 503 is exit 1 whatever its
+  `Retry-After` (every catalogue error after a read is 1), and a write's
+  500 is exit 5 with or without one. Other fields are ignored.
 - **Body:** exactly `Content-Length` bytes. After a response that is not
   the connection's last, no further plaintext may be buffered before the
   next request is sent. After the last response's body (lead, 2026-12-03,
@@ -553,8 +586,9 @@ integers in their shortest form. It is pinned by golden fixtures shared
 with the service, in a new `tests/conformance/fixtures/_wire/` catalogue
 **(pick: `admin_http.v1.json`)**, read by the `operator` target and by a
 harness module of the `pg` target, as `_wire/local_transport.v1.json` is.
-**Order** (lead, 2026-12-03, N6): the router does not serve the
-instance-identity route yet, so S9a pins hand-made bodies (the
+**Order** (lead, 2026-12-03, N6): the router did not serve the
+instance-identity route when this was decided (it does now, S4), so S9a
+pins hand-made bodies (the
 instance-identity body, the catalogue's refusal bodies) and their request
 bytes, and S4's harness must then make the real router's bytes match the
 committed fixture; nothing in S9a is captured from a router. (The fixture
@@ -576,10 +610,79 @@ listener's own deadlines are not defined yet; S7 fixes them.
 must exceed the server's request deadline; the numbers are proposed in
 [the S7 listener note](s7-admin-listener.md), not yet decided): the
 listener's deadline is the pool's acquire timeout plus the statement
-bound plus 10 s, 50 s with the defaults, at most 610 s; so `--idle-wait`
-defaults to 60 (a write's response may come only after the deadline) and
-`--total-wait` to 180 (two handshakes, three reads and one write near the
-deadline). A deployment that raises the listener's bounds raises both.
+bound plus 10 s, 50 s with the defaults, at most 610 s, for a read; S7a-4
+made it a deadline per route class, so the defaults are now the class
+idle waits and the derived total wait below (the single 60 s idle wait
+and 180 s total wait first proposed here are superseded). A deployment
+that raises the listener's bounds raises both.
+
+**Idle wait per command class** (lead, 2026-12-12; supersedes the single
+60 s above): the remote client must never use an idle wait below the
+request deadline of the command's class. The server documents the
+deadline per class ([the S7 listener note](s7-admin-listener.md), 2(b)):
+a read 50 s, a write that authenticates inside its own transaction 50 s,
+a keyset version create 90 s, an approve 130 s, at the default bounds. So
+`--idle-wait` is derived per command class from that table plus a 10 s
+margin: reads and the other writes (cancel, reject, updates, the other
+creates) 60 s, keyset version create 100 s, approve 140 s (the longest
+class a command's phases reach decides it). A deployment that raises the
+listener's bounds raises them in step. A 503 answered at the deadline is,
+for a write, a **final unknown outcome** (no `Retry-After`): the client
+never retries it automatically and reports exit 5; for a read it is
+retryable (`Retry-After: 1`). The server tells the two kinds of write
+503 apart (API-162; [the S7 listener note](s7-admin-listener.md), 7.3):
+a write 503 **with** `Retry-After: 1` means nothing was applied (a
+serialization failure or deadlock, a lock or statement bound, the
+validation pool busy, an unreadable signature algorithm policy, the
+listener's full in-flight cap: each rolled back or never started); a
+write 503 **without** `Retry-After` is an unknown outcome (past the
+class's deadline, a `COMMIT` that failed without an answer, an
+unavailable store). **Ruled (lead, 2026-12-12):** the former exits 1,
+"not applied, retry later"; the latter exits 5 and reconcile first.
+"With" means exactly one `Retry-After` field of value `1`; a duplicate
+or any other value counts as without ([HTTP](#http), "Kept:
+`Retry-After`"). Neither is replayed automatically: one write per
+invocation, and a later run is the operator's.
+
+**The listener's caps, as the client meets them** ([the S7 listener
+note](s7-admin-listener.md), 7.3; S7b-1): a handshake over the listener's
+per-source cap (4 handshakes in flight from one source address) or its
+handshake sub-budget is closed at once, no byte sent (exit 6, nothing
+changed); a request over its in-flight cap gets the 503 with
+`Retry-After: 1` above (exit 1), with `Connection: close` when its body
+was over 8 KiB or chunked; a body the client does not finish sending
+within the listener's body read timeout (10 s by default) gets 400
+`invalid_request` and the connection closes. Caveat: behind SNAT or an L4
+balancer without PROXY protocol every client is one source, and the
+per-source cap acts as a global cap of 4.
+
+**Total wait, derived** (lead ruling, 2026-12-12): `--total-wait`
+defaults to 300 s, derived from the same class table for the longest
+command, an approve, whose phases are two connections (resolve, connect,
+handshake each), the instance read and the operation read on the first,
+the instance read and then the approve on the second:
+
+| Part of the approve command | Budget | From |
+| --- | --- | --- |
+| the preliminary reads and handshakes (instance read, operation read, instance read; the two handshakes) | 60 s | the read class's idle wait (D 50 s + 10 s) |
+| the approve | 140 s | the approve class's idle wait (D 130 s + 10 s) |
+| margin for the two connections' resolution, connects and handshakes (the listener's handshake timeout is 10 s each) and slow preliminary reads | 100 s | |
+| total | 300 s | |
+
+So every other command, whose write's class is shorter (a write 60 s, a
+keyset version create 100 s), fits the same default. A deployment that
+raises the listener's bounds raises the total wait with the class waits.
+
+**No write the client cannot wait out** (lead ruling, 2026-12-12): before
+it hands the first byte of any write to the socket, the client checks
+that the time left of `--total-wait` is at least the idle wait of the
+write's class (a write 60 s, a keyset version create 100 s, an approve
+140 s, at the default bounds); if it is not, the command ends with exit 6
+and the message that the write was **not sent**: it never sends a write
+whose answer it might not wait for, since that answer could be the
+write's only outcome. The preliminary reads may therefore take at most
+the total wait minus the write's class idle wait (160 s for an approve
+at the defaults).
 
 - `--total-wait` is a **total deadline for the whole command**, from
   before the name is resolved to the last byte read, across both
@@ -598,7 +701,9 @@ status or code outside the catalogue or a mismatched pair, or its wait
 runs out. An answer of the closed catalogue is not a failure of the phase:
 after any read (the instance read and the operation read included) every
 catalogue error, `server_error` 500 and `auth_unavailable` 503 included,
-is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
+is exit 1, as D2; after a write a catalogue 4xx is 1, a 503 with exactly
+one `Retry-After: 1` is 1 (nothing applied, lead 2026-12-12), and a 500
+or any other 503 (no `Retry-After`, a duplicate, another value) is 5
 ([Exit codes](#exit-codes)).
 
 | Phase | Exit when it fails |
@@ -618,11 +723,11 @@ is exit 1, as D2; after a write a catalogue 4xx is 1 and 500 or 503 is 5
 | Code | Meaning |
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
-| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`. An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
+| 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match. An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, and a key source not supported in M1a, before any file is read, as D2's Q7. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
-| 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 or `auth_unavailable` 503 (conservative, lead 2026-12-03, though the catalogue says nothing was written); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
+| 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
 | 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or a read before the write failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). Not a catalogue error after a read: that, 500 and 503 included, is 1. The same command may be run again. |
 
 **Hints** (D2 style; each refusal that can hide an earlier success adds its
@@ -886,11 +991,21 @@ what).
   value; a 2xx write body with an unknown member exits 5, a read's exits 6;
   every catalogue code with its status exits 1; a code outside the
   catalogue and a mismatched pair exit 5 after a write and 6 after a read;
-  500 and 503 after a write exit 5, after a read 1.
+  after a read 500 and 503 exit 1, whatever their `Retry-After` (none,
+  `1`, a duplicate, `2`); after a write 500 exits 5 with or without
+  `Retry-After`; a write 503 `auth_unavailable` exits 1 with "not
+  applied, retry later" for exactly one `Retry-After: 1` (the name in
+  any case, OWS around the value), and exits 5 with the reconcile hint
+  for each of: no `Retry-After`, two `Retry-After: 1` fields, `0`, `2`,
+  `01`, `1.0`, `+1`, `1 1`, `1,1`, an HTTP-date, an empty value, a
+  non-numeric value (lead, 2026-12-12; review of PR #362); in each case
+  the write is not sent again.
 - **Timeouts and phases:** a hung resolver (a test hook), a hung connect,
   a stalled handshake, a server silent after the write: each within the
   total deadline, with the table's exit code. Exactly one write per
-  invocation, whatever the outcome.
+  invocation, whatever the outcome. Preliminary reads slow enough that the
+  time left is below the write's class idle wait: exit 6, "not sent", and
+  the server receives no write.
 - **Gated writes:** the pending line and `"result":"pending"`; no
   "granted", "enrolled", "created" or "applied" in a pending output;
   `--acknowledge-widening` sent only when given; an approve whose
@@ -920,7 +1035,7 @@ what).
 
 ## Not in S9
 
-- The listener (S7), its handshake and chain check (S6), the routes (S4,
+- The listener (S7), its handshake and chain check (S7b, S6 folded in), the routes (S4,
   S5), the D6 forwarder.
 - Generating keys, CSRs or certificates; enrolling a credential.
 - Automatic retry and automatic reconcile; HTTP/2; a proxy.
@@ -974,12 +1089,13 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
 5. **A hand-written HTTP client versus a crate** (the lead's call; a crate
    is a new dependency and goes to the user).
 6. **Contract and S4 to S7 gaps S9b needs:**
-   - the instance-identity route served (S4). Serving it breaks
+   - **done** (S4): the instance-identity route served, in a read table
+     of its own (`IDENTITY_READ_ROUTES`), not in `ADMIN_ROUTES`, so
      `tests/security/a22_wire.rs`'s `targets()`, which asserts three
      targets per path from `ADMIN_ROUTES` (a list and two single reads),
-     and it needs an "any enabled role binding" authorization (a binding
-     on a disabled tenant not counting) that the registry's role checks do
-     not offer yet (N5);
+     is unchanged; its "any enabled role binding" authorization (a
+     binding on a disabled tenant not counting) is the registry's
+     `authorize_any_binding` (N5);
    - **decided** (S4-0, public-api API-158 to API-160): the shape of a
      gated write's pending response, 202 with
      `{"result":"pending","operation":{...}}` (API-159), beside the

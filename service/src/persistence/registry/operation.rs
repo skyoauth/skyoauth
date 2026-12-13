@@ -572,7 +572,8 @@ pub async fn lock_instance_security_policy_shared(
 /// variable). A write that already holds the row `FOR SHARE` reads it in a
 /// second statement under that lock, so the value is the one of its first
 /// read. [`RegistryError::NotFound`] before bootstrap (D18); a stored text
-/// that is not canonical (only with its `CHECK` dropped) is a decode error,
+/// that is not canonical (only with its `CHECK` dropped) or holds the
+/// reserved `blocked` state, which no text parses yet, is a decode error,
 /// never read as the default. The administrative writes read it with
 /// `share_available_signature_algorithm_policy` instead, which answers
 /// both cases as no policy.
@@ -586,7 +587,8 @@ pub async fn share_signature_algorithm_policy(
 /// which treat a value they cannot read as no policy at all (that
 /// proposal's section 2, "Fail closed on a bad value"): `None` without the
 /// row (D18) and when its stored text is not canonical (only with its
-/// `CHECK` dropped), never read as the default. The caller refuses with
+/// `CHECK` dropped) or holds the reserved `blocked` state, never read as
+/// the default. The caller refuses with
 /// `PolicyUnavailable` where it needs the policy.
 pub(crate) async fn share_available_signature_algorithm_policy(
     transaction: &mut Transaction<'_, Postgres>,

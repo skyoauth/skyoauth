@@ -1,7 +1,7 @@
 //! The wire bodies of the objects a write applies (S4-1; the later write
 //! slices reuse them): a keyset version, a trust source, the instance
 //! security policy and, since S5d, an operator identity, its credential and
-//! a role binding, as an approval returns them ([`AppliedObject`]) and as a
+//! a role binding, and an egress allowlist entry, as an approval returns them ([`AppliedObject`]) and as a
 //! direct write does; a keyset's versions read lists each version as the
 //! same [`KeysetVersionObject`], and each single-object read answers its
 //! row as the same type its writes answer. The registry models derive no `Serialize`, so each
@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use crate::operation::{Applied, microseconds_since_epoch};
 use crate::persistence::registry::{
-    AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
+    AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding, EgressAllowlistEntry,
     InstanceSecurityPolicy, JsonObject, RegistryError, TrustKeysetVersion,
     TrustKeysetVersionSummary, TrustSource,
 };
@@ -378,6 +378,30 @@ impl From<AdminRoleBinding> for RoleBindingObject {
     }
 }
 
+/// An egress allowlist entry (IR-152): the instance view's members, its
+/// `purpose`, its `exact_destination`, its `status` and its `revision`,
+/// with no tenant (an entry is instance-global).
+#[derive(Debug, Serialize)]
+pub(super) struct EgressEntryObject {
+    id: String,
+    purpose: &'static str,
+    exact_destination: String,
+    status: &'static str,
+    revision: i64,
+}
+
+impl From<EgressAllowlistEntry> for EgressEntryObject {
+    fn from(entry: EgressAllowlistEntry) -> Self {
+        Self {
+            id: entry.id,
+            purpose: entry.purpose.as_str(),
+            exact_destination: entry.exact_destination,
+            status: entry.status.as_str(),
+            revision: entry.revision,
+        }
+    }
+}
+
 /// The object an approval applied, serialized as the object itself.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -391,6 +415,8 @@ pub(super) enum AppliedObject {
     OperatorCredential(CredentialObject),
     /// An `operator_role_binding_create`'s or `_enable`'s binding.
     OperatorRoleBinding(RoleBindingObject),
+    /// An `egress_allowlist_entry_create`'s or `_enable`'s entry.
+    EgressAllowlistEntry(EgressEntryObject),
 }
 
 impl TryFrom<Applied> for AppliedObject {
@@ -411,6 +437,7 @@ impl TryFrom<Applied> for AppliedObject {
                 Self::OperatorCredential(credential.try_into()?)
             }
             Applied::OperatorRoleBinding(binding) => Self::OperatorRoleBinding(binding.into()),
+            Applied::EgressAllowlistEntry(entry) => Self::EgressAllowlistEntry(entry.into()),
         })
     }
 }
@@ -741,6 +768,30 @@ mod tests {
         assert_eq!(
             body(&CredentialSummaryObject::try_from(summary).unwrap()),
             json!({"id": "crd_1", "admin_id": "adm_1", "status": "enabled", "revoked_at": null})
+        );
+    }
+
+    /// An egress entry approved: exactly the instance view's members and
+    /// its revision, `purpose` and `status` by their stored names, no
+    /// tenant.
+    #[test]
+    fn an_egress_entry_body() {
+        use crate::persistence::registry::{EgressAllowlistEntry, EgressPurpose};
+        let entry = EgressAllowlistEntry {
+            id: "egr_1".into(),
+            purpose: EgressPurpose::TokenReview,
+            exact_destination: "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews"
+                .into(),
+            status: Status::Enabled,
+            revision: 2,
+        };
+        assert_eq!(
+            body(&AppliedObject::try_from(Applied::EgressAllowlistEntry(entry)).unwrap()),
+            json!({
+                "id": "egr_1", "purpose": "token_review",
+                "exact_destination": "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
+                "status": "enabled", "revision": 2,
+            })
         );
     }
 

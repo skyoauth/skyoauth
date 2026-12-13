@@ -12,21 +12,40 @@
 //!   `/admin` path is the unit test
 //!   `the_plaintext_app_answers_404_for_every_admin_path`);
 //! - `AdminPeer` is built in `peer.rs` only, in exactly two places (the
-//!   acceptor's `from_peer_spki` and the `test-support` `with_admin_peer`);
+//!   acceptor's `from_peer_spki`, which takes the trust anchor references
+//!   the chain verified under, and the `test-support` fake acceptor's
+//!   `with_peer`, behind `with_admin_peer` and `with_admin_peer_anchored`);
+//!   its two private fields are the identity and the references, and the
+//!   unchecked peer of `with_admin_peer` (no anchored check) is compiled
+//!   only under `cfg(any(test, feature = "test-support"))`;
 //!   its one derive is `Clone`, its `impl`s are the three of `peer.rs` (no
 //!   `Default`, `From`, `FromStr` or `Deserialize`); `from_peer_spki` is
 //!   `pub(in crate::admin_http)` and carries the `expect(dead_code)` that a
 //!   build without `cfg(test)` turns into a warning once anything calls it;
 //!   `with_admin_peer` sits in the `cfg(feature = "test-support")` module;
 //!   and no file of `admin_http` reads a request header or uses `#[path]`
-//!   or `include!`.
+//!   or `include!`;
+//! - the phases a request runs before its write's transaction
+//!   (`authenticate`, `read_approval`) are called only from the keyset
+//!   version create and the approve, the routes whose registered deadline
+//!   class has more than one phase;
+//! - every admin transaction begins with the anchored check: the state's
+//!   pool begins a transaction only in `begin_bounded`, which only
+//!   `bounded_read` (every read path's) and `run_write` call, and those two
+//!   are the only callers of `check_anchor`;
+//! - the admin router is built from its route registration alone (the
+//!   fold of `routes` over `registered` in `mod.rs`, where each route is
+//!   given its deadline class, read without its binding names): no other
+//!   `route`, `route_service`, `nest`, `nest_service` or `merge` call in
+//!   `admin_http` (a `route_layer` adds no route).
 //!
 //! The compile probes check the library as a dependent crate sees it,
 //! without features, as `ungated_writes_private.rs` does (and in its target
 //! directory, to build the workspace once): the build emits no diagnostic
 //! (so `from_peer_spki` has no caller outside tests), the public items of
-//! `admin_http` resolve, `admin_http::test_support` does not, and naming the
-//! private field (E0451), calling `from_peer_spki` (E0624) or asking for a
+//! `admin_http` resolve, `admin_http::test_support` and its two functions do
+//! not, and naming the
+//! private fields (E0451), calling `from_peer_spki` (E0624) or asking for a
 //! `Default`, a `From` or a `FromStr` (E0277) fails to compile.
 //!
 //! It needs no database, so it is not `#[ignore]`d (inferred), and runs
@@ -105,6 +124,299 @@ fn the_admin_router_is_wired_nowhere() {
     assert_eq!(identifier_count(body, "route"), 1, "{body}");
 }
 
+/// The name of the function whose body holds `code`'s end: the identifier
+/// after the last `fn `.
+fn enclosing_function(code: &str) -> String {
+    let at = code.rfind("fn ").expect("inside a function") + 3;
+    code[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
+/// The pre-transaction phases of a request (`authenticate`, the credential
+/// check in a read transaction of its own, and `read_approval`, the
+/// approve's reads) are called, outside unit tests, only by
+/// `keysets::create` and `approvals::approve`: the route registration of
+/// `admin_http` (`registered`, each route's class) and
+/// `admin_http::serve` (`RouteClass::phases`) give exactly those routes
+/// more than one phase, so a new caller, which adds a phase to another
+/// route, fails here until the classes are reviewed.
+#[test]
+fn the_pre_transaction_phases_are_the_tabled_ones() {
+    let mut callers = Vec::new();
+    for (name, code) in library_sources() {
+        if !name.starts_with("service/src/admin_http/") {
+            continue;
+        }
+        for phase in ["authenticate", "read_approval"] {
+            for (at, _) in code.match_indices(&format!("{phase}(")) {
+                let head = &code[..at];
+                let joined = head
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                // Part of a longer identifier, or the definition.
+                if joined || head.trim_end().ends_with("fn") {
+                    continue;
+                }
+                let file = name.trim_start_matches("service/src/admin_http/");
+                callers.push((file.to_owned(), enclosing_function(head), phase));
+            }
+        }
+    }
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            (
+                "approvals.rs".to_owned(),
+                "approve".to_owned(),
+                "authenticate"
+            ),
+            (
+                "approvals.rs".to_owned(),
+                "approve".to_owned(),
+                "read_approval"
+            ),
+            ("keysets.rs".to_owned(), "create".to_owned(), "authenticate"),
+        ]
+    );
+}
+
+/// Every admin transaction runs the anchored check (`check_anchor`, D5)
+/// before its caller reads anything, by construction: outside unit tests,
+/// the library's `admin_http` code uses the state's pool only to begin a
+/// transaction in `begin_bounded` (and to read the pool's acquire timeout
+/// in `serve.rs`), `begin_bounded` is called only by `bounded_read`, the
+/// one transaction of every read path (the reads, the approval reads,
+/// `authenticate`), and by `run_write`, a write's, and those two are the
+/// only callers of `check_anchor`; in each, the check comes after the
+/// begin (and in `run_write` before `authenticate_operator`). It is a pin
+/// on the source text: a read path that calls `check_anchor` or
+/// `begin_bounded` itself, or begins a transaction on `state.pool`, fails
+/// here, and the database tests of `write.rs` (`a_mismatched_anchor_is_401_*`)
+/// check the 401s themselves. Not seen here: a fully qualified call
+/// (`AdminPeer::check_anchor(..)`) and a second pool reached otherwise.
+#[test]
+fn every_admin_transaction_begins_with_the_anchored_check() {
+    let is_identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut sites = Vec::new();
+    for (name, code) in library_sources() {
+        let Some(file) = name.strip_prefix("service/src/admin_http/") else {
+            continue;
+        };
+        for word in ["check_anchor", "begin_bounded", "pool"] {
+            for (at, _) in code.match_indices(word) {
+                let head = &code[..at];
+                let tail = &code[at + word.len()..];
+                // Part of a longer identifier, or the definition.
+                if head.chars().next_back().is_some_and(is_identifier)
+                    || tail.chars().next().is_some_and(is_identifier)
+                    || head.trim_end().ends_with("fn")
+                {
+                    continue;
+                }
+                let site = if word == "pool" {
+                    // The pool as a field (`state.pool`) and what is done
+                    // with it; a binding or a type of that name is not it.
+                    if !head.ends_with('.') {
+                        continue;
+                    }
+                    let tail = squeezed(tail);
+                    let method: String = tail
+                        .strip_prefix('.')
+                        .unwrap_or_default()
+                        .chars()
+                        .take_while(|c| is_identifier(*c))
+                        .collect();
+                    format!("pool.{method}")
+                } else {
+                    if !squeezed(tail).starts_with('(') {
+                        continue;
+                    }
+                    word.to_owned()
+                };
+                sites.push((file.to_owned(), enclosing_function(head), site));
+            }
+        }
+    }
+    sites.sort();
+    let expected = [
+        ("operations.rs", "bounded_read", "begin_bounded"),
+        ("operations.rs", "bounded_read", "check_anchor"),
+        ("serve.rs", "of_state", "pool.options"),
+        ("write.rs", "begin_bounded", "pool.begin_with"),
+        ("write.rs", "run_write", "begin_bounded"),
+        ("write.rs", "run_write", "check_anchor"),
+    ]
+    .map(|(file, function, site)| (file.to_owned(), function.to_owned(), site.to_owned()));
+    assert_eq!(sites, expected);
+    // In `bounded_read`, the bounded transaction is begun before the
+    // anchor is checked in it, and the check's refusal is returned (`?`).
+    let body = function_body("admin_http/operations.rs", "bounded_read");
+    let begin = body.find("begin_bounded(").expect("`bounded_read` begins");
+    let check = body.find(".check_anchor(").expect("`bounded_read` checks");
+    assert!(begin < check, "{body}");
+    let statement = &body[check..check + body[check..].find(';').expect("a statement")];
+    assert!(statement.ends_with(".await?"), "{body}");
+    // In `run_write`, the anchor is checked after the begin and before the
+    // credential (`a_mismatched_anchor_is_401_before_the_write_reads_the_credential`
+    // in `write.rs` is the same order seen from the store).
+    let body = function_body("admin_http/write.rs", "run_write");
+    let begin = body.find("begin_bounded(").expect("`run_write` begins");
+    let check = body.find(".check_anchor(").expect("`run_write` checks");
+    let credential = body
+        .find("authenticate_operator(")
+        .expect("`run_write` authenticates");
+    assert!(begin < check && check < credential, "{body}");
+}
+
+/// The squeezed body of the function `name` in the stripped service source
+/// `file`, between its braces.
+fn function_body(file: &str, name: &str) -> String {
+    let code = squeezed(&read_stripped(file));
+    let start = code
+        .find(&format!("fn{name}"))
+        .unwrap_or_else(|| panic!("{file} defines `{name}`"));
+    let body = &code[start..];
+    let body = &body[body.find('{').expect("a body")..];
+    body[1..closing(body)].to_owned()
+}
+
+/// The index of the bracket that closes the one opening `text` (`(` or
+/// `{`), counting both kinds.
+fn closing(text: &str) -> usize {
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '{' => depth += 1,
+            ')' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced brackets: {text}");
+}
+
+/// Whether `name` is a binding a pattern names: an identifier, not `_`.
+fn is_binding(name: &str) -> bool {
+    name != "_"
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The route-adding calls in squeezed code, by method name: a call is
+/// counted with or without explicit generic arguments (`.merge(` and
+/// `.merge::<_>(`), and `.route_layer(` is not a route-adding call.
+fn route_adding_calls(code: &str) -> Vec<&'static str> {
+    let mut calls = Vec::new();
+    for (call, generic) in [
+        (".route(", ".route::<"),
+        (".route_service(", ".route_service::<"),
+        (".nest(", ".nest::<"),
+        (".nest_service(", ".nest_service::<"),
+        (".merge(", ".merge::<"),
+    ] {
+        for _ in code.matches(call).chain(code.matches(generic)) {
+            calls.push(call);
+        }
+    }
+    calls
+}
+
+#[test]
+fn the_route_scan_counts_generic_argument_calls_and_not_route_layer() {
+    for code in [
+        "r.route(\"/a\",m)",
+        "r.merge(o)",
+        "r.merge::<_>(o)",
+        "r.nest::<S>(\"/a\",o)",
+        "r.route_service::<S>(\"/a\",o)",
+        "r.nest_service(\"/a\",o)",
+    ] {
+        assert_eq!(route_adding_calls(code).len(), 1, "{code}");
+    }
+    for code in ["r.route_layer(l)", "r.route_layer::<_>(l)", "r.layer(l)"] {
+        assert!(route_adding_calls(code).is_empty(), "{code}");
+    }
+}
+
+/// The admin router is built from its route registration alone: the one
+/// route-adding call (`.route(`, `.route_service(`, `.nest(`,
+/// `.nest_service(` or `.merge(`) of the library's `admin_http` code is
+/// the `.route(` of the fold of `routes` over `registered` in `mod.rs`,
+/// which gives every route its deadline class and which the serve loop's
+/// classifier (`route_class`) reads. A route added to the router outside
+/// the registration, so without a class, fails here; one added to the
+/// registration without a class does not compile. A `.route_layer(` adds
+/// no route (it layers the routes already added), so it is not counted,
+/// and the fold is read without its binding names: its closure routes, on
+/// the router it is given, the path and the method router of each route
+/// `registered` lists, starting from an empty router.
+#[test]
+fn the_admin_router_is_built_from_its_registration_only() {
+    let mut calls = Vec::new();
+    for (name, code) in library_sources() {
+        let Some(file) = name.strip_prefix("service/src/admin_http/") else {
+            continue;
+        };
+        let code = squeezed(&code);
+        for call in route_adding_calls(&code) {
+            calls.push((file.to_owned(), call));
+        }
+    }
+    assert_eq!(calls, [("mod.rs".to_owned(), ".route(")]);
+
+    // The body of `routes`, which holds that one `.route(` call.
+    let module = squeezed(&read_stripped("admin_http/mod.rs"));
+    let header = "fnroutes()->Router<AdminState>";
+    let start = module.find(header).expect("mod.rs defines `routes`") + header.len();
+    let body = &module[start..];
+    let body = &body[1..closing(body)];
+    // `registered()`, folded from an empty router; whatever follows the
+    // fold adds no route (the count above).
+    let fold = "registered().into_iter().fold(";
+    assert!(
+        body.starts_with(fold),
+        "`routes` folds `registered`: {body}"
+    );
+    let arguments = &body[fold.len() - 1..];
+    let arguments = &arguments[1..closing(arguments)];
+    let closure = arguments
+        .strip_prefix("Router::new(),|")
+        .unwrap_or_else(|| panic!("the fold starts from an empty router: {body}"));
+    // `|router, (_, path, _, methods)|`, under any names.
+    let (parameters, call) = closure.split_once('|').expect("the fold's closure");
+    let (router, route) = parameters.split_once(',').expect("two parameters");
+    let fields: Vec<&str> = route
+        .strip_prefix('(')
+        .and_then(|route| route.strip_suffix(')'))
+        .expect("a route is a tuple")
+        .split(',')
+        .collect();
+    let [_, path, _, methods] = fields[..] else {
+        panic!("a route is a method, a path, a class and a method router: {route}");
+    };
+    for binding in [router, path, methods] {
+        assert!(is_binding(binding), "`{binding}` in {body}");
+    }
+    let call = call
+        .strip_prefix('{')
+        .and_then(|call| call.strip_suffix('}'))
+        .unwrap_or(call);
+    assert_eq!(
+        call,
+        format!("{router}.route({path},{methods})"),
+        "the fold routes each registered path to its method router"
+    );
+}
+
 /// Whether a stripped line starts an `impl` block or the struct's
 /// definition rather than building a value.
 fn is_item_header(line: &str) -> bool {
@@ -118,7 +430,9 @@ fn is_item_header(line: &str) -> bool {
 fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let sources = library_sources();
     for (name, code) in &sources {
-        let squeezed = squeezed(code);
+        // A function that returns a peer (`-> AdminPeer {`, as the serve
+        // loop's `Accepted::peer` does) builds none.
+        let squeezed = squeezed(code).replace("->AdminPeer{", "");
         if name == "service/src/admin_http/peer.rs" {
             continue;
         }
@@ -158,8 +472,10 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "operations.rs",
         "approvals.rs",
         "policy.rs",
+        "identity.rs",
         "keysets.rs",
         "sources.rs",
+        "egress.rs",
         "objects.rs",
         "mod.rs",
     ] {
@@ -187,6 +503,26 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let write = squeezed(write);
     assert!(write.contains("parts.headers.get_all(header::CONTENT_TYPE)"));
     assert!(write.contains("parts.uri.query().is_some()"));
+    // The serve loop (`serve.rs`, up to its test stub) reads the request's
+    // method and path once, to pick the request deadline, and no header;
+    // it writes the connection's peer into every request's extensions.
+    let serve = read_stripped("admin_http/serve.rs");
+    let serve = &serve[..serve.find("mod stub").expect("serve.rs has its test stub")];
+    for (word, count) in [
+        ("headers", 0),
+        ("uri", 1),
+        ("Uri", 0),
+        ("OriginalUri", 0),
+        ("Host", 0),
+        ("extensions_mut", 1),
+    ] {
+        assert_eq!(
+            identifier_count(serve, word),
+            count,
+            "serve.rs names `{word}`"
+        );
+    }
+    assert!(squeezed(serve).contains("request.extensions_mut().insert(self.peer.clone());"));
 
     let peer = read_stripped("admin_http/peer.rs");
     // The unit tests at the end build peers through `from_peer_spki` only;
@@ -226,17 +562,24 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "the attributes of `AdminPeer`"
     );
     assert_eq!(
-        lines[definition + 1..definition + 3]
+        lines[definition + 1..definition + 4]
             .iter()
             .map(|line| line.trim())
             .collect::<Vec<_>>(),
-        ["public_identity: String,", "}"],
-        "one private field"
+        ["public_identity: String,", "anchors: Anchors,", "}"],
+        "two private fields: the identity and the trust anchor references"
     );
+    // The unchecked peer (no anchored check) exists only in a test build
+    // or under `test-support`: its variant, the check's arm that passes it,
+    // and the fake acceptor's `with_admin_peer`, inside the gated module.
+    let squeezed_code = squeezed(code);
+    assert_eq!(identifier_count(code, "Unchecked"), 3, "{code}");
+    assert!(squeezed_code.contains("#[cfg(any(test,feature=))]Unchecked,"));
+    assert!(squeezed_code.contains("#[cfg(any(test,feature=))]Anchors::Unchecked=>returnOk(()),"));
 
     // Exactly two values are built: `Self { .. }` in `from_peer_spki` and
-    // `AdminPeer { .. }` in `with_admin_peer`.
-    let squeezed_code = squeezed(code);
+    // `AdminPeer { .. }` in the fake acceptor's `with_peer`, which
+    // `with_admin_peer` and `with_admin_peer_anchored` call.
     assert_eq!(squeezed_code.matches("Self{").count(), 1);
     let builds: Vec<usize> = lines
         .iter()
@@ -254,6 +597,10 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         .expect("`test_support` is gated on the feature and hidden");
     let build_at = squeezed(&lines[..builds[0]].join("\n")).len();
     assert!(build_at > test_support, "the literal is in `test_support`");
+    assert!(
+        squeezed_code.rfind("Anchors::Unchecked").unwrap() > test_support,
+        "the third `Unchecked` is the fake acceptor's, in `test_support`"
+    );
     assert!(
         squeezed_code.contains(
             "#[cfg_attr(not(test),expect(dead_code,reason=))]\
@@ -470,14 +817,16 @@ fn a_dependent_crate_cannot_make_an_admin_peer() {
         &library,
         &probes,
         "admin_http_literal",
-        &format!("pub fn f() -> {peer} {{ {peer} {{ public_identity: String::new() }} }}\n"),
+        &format!(
+            "pub fn f() -> {peer} {{ {peer} {{ public_identity: String::new(), anchors: todo!() }} }}\n"
+        ),
         "E0451",
     );
     assert_refused(
         &library,
         &probes,
         "admin_http_acceptor",
-        &format!("pub fn f() {{ let _ = {peer}::from_peer_spki(&[]); }}\n"),
+        &format!("pub fn f() {{ let _ = {peer}::from_peer_spki(&[], Vec::new()); }}\n"),
         "E0624",
     );
     for (name, source) in [
@@ -511,6 +860,10 @@ fn a_dependent_crate_cannot_make_an_admin_peer() {
         (
             "admin_http_with_peer",
             "admin_http::test_support::with_admin_peer",
+        ),
+        (
+            "admin_http_with_anchored_peer",
+            "admin_http::test_support::with_admin_peer_anchored",
         ),
     ] {
         let output = compile_probe(

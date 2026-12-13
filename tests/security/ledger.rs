@@ -1,8 +1,9 @@
 //! No write left behind: the state of a test database that a refusal must
 //! leave as it was, shared by the A22 wire tests (`security::a22_wire`), the
 //! A49 wire tests (`security::a49_wire`), the A65 tests (`security::a65`) and
-//! the demo journeys `demo::m1a_6` and `demo::m1a_5`; a helper module of the
-//! `pg` target, not a scenario (no test, no name matching `a\d\d_`).
+//! the demo journeys `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3`,
+//! `demo::m1a_4`, `demo::m1a_2` and `demo::m1a_1`; a helper module of the `pg` target, not a scenario (no
+//! test, no name matching `a\d\d_`).
 //!
 //! A [`Ledger`] is every table of the test database's schema, by name
 //! (byte-wise), with its row count and the MD5 of its rows' text, sorted

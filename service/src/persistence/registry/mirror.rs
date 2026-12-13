@@ -379,8 +379,11 @@ pub enum MirrorError {
     /// No audit event ID could be generated.
     Id(IdError),
     /// The row's `signature_algorithm_policy` is not a canonical text (its
-    /// `CHECK` dropped by hand, say): the row is read as no policy, never
-    /// as every key `allowed`, and the start refuses.
+    /// `CHECK` dropped by hand, say), or holds the `blocked` state the
+    /// `CHECK` admits ahead of its enforcement
+    /// ([`RESERVED_STATE`](crate::algorithm_policy::RESERVED_STATE)): the
+    /// row is read as no policy, never as every key `allowed`, and the
+    /// start refuses.
     UnreadableAlgorithmPolicy,
     /// The configured signature algorithm policy widens `keys` against the
     /// row and the configured acknowledgement is not exactly

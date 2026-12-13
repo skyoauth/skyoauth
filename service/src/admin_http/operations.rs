@@ -3,7 +3,7 @@
 //! [`crate::admin_http`], "Routes"), and what the other lists (the operator
 //! lists of `operators`, the keyset versions read of `keysets`, the trust
 //! source reads of `sources`, the instance security policy's read of
-//! `policy`) share with
+//! `policy`, the instance-identity read of `identity`) share with
 //! them: the query, and the one read transaction, authorization and cursor
 //! of a list of registry rows.
 
@@ -27,7 +27,7 @@ use crate::operation::{
 };
 use crate::persistence::registry::{
     AdminRole, OperatorRequest, OperatorScope, Page, RegistryError, authenticate_operator,
-    authorize_operator, get_administrative_operation,
+    authorize_any_binding, authorize_operator, get_administrative_operation,
 };
 
 /// The page size of a list that names no `limit` (inferred).
@@ -165,7 +165,8 @@ pub(super) fn list_query(
 
 /// The `BEGIN` of every read's one transaction (the operation reads, the
 /// operator lists and the keyset versions read, the trust source reads,
-/// the instance security policy's read): the caller's binding, then the
+/// the instance security policy's read, the instance-identity read): the
+/// caller's binding, then the
 /// page (or the one row), so both see one snapshot. Stated in `BEGIN`
 /// itself: the timeouts' statement that follows is the transaction's first
 /// query, after which PostgreSQL refuses a `SET TRANSACTION`.
@@ -182,10 +183,23 @@ const BEGIN_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 /// `Retry-After: 1` (a read writes nothing, so a retry is safe). Neither
 /// setting outlives the transaction. A failure to begin, or of the
 /// statement, maps as [`store`] maps it.
+///
+/// Then, in that transaction and under those bounds, the anchored check of
+/// `peer` ([`AdminPeer::check_anchor`]): 401 `unauthenticated` for a peer
+/// whose credential's `trust_anchor_ref` is not one of its references or
+/// that has no credential row, before the caller reads anything, so a
+/// binding that would answer 200 or 403, and a row that would answer 404,
+/// is never reached. Every read path takes its transaction here (the
+/// reads, the approval reads, [`authenticate`](super::write::authenticate)),
+/// so none runs a statement before the check and none checks on its own.
+/// On a refusal the transaction rolls back as it drops: it wrote nothing.
 pub(super) async fn bounded_read(
     state: &AdminState,
+    peer: &AdminPeer,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    begin_bounded(state, BEGIN_READ).await.map_err(store)
+    let mut transaction = begin_bounded(state, BEGIN_READ).await.map_err(store)?;
+    peer.check_anchor(&mut transaction).await?;
+    Ok(transaction)
 }
 
 /// A list's store failure, mapped as [`RegistryError`]: a
@@ -200,16 +214,22 @@ pub(super) fn store(err: RegistryError) -> AdminHttpError {
 }
 
 /// The transaction of a list of registry rows ([`bounded_read`]: its
-/// timeouts set first), once the caller holds an enabled `role` binding on
-/// `scope` in it: 401 for a credential that authenticates no one, 403 for a
-/// usable one without that binding, both before any row is read.
+/// timeouts set first, then the anchored check), once the caller holds an
+/// enabled `role` binding on `scope` in it: 401 for a peer whose
+/// credential's `trust_anchor_ref` is not one of its references (the
+/// anchored check, [`AdminPeer::check_anchor`], in [`bounded_read`], so a
+/// binding that would answer 200 or 403 is never read) and for a
+/// credential that authenticates no one, 403 for a usable one without that
+/// binding, all before any row is read.
 pub(super) async fn read_as(
     state: &AdminState,
     peer: &AdminPeer,
     scope: OperatorScope<'_>,
     role: AdminRole,
 ) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
-    let mut transaction = bounded_read(state).await?;
+    // The anchor (in `bounded_read`) before the binding, which could answer
+    // 200 or 403.
+    let mut transaction = bounded_read(state, peer).await?;
     let request = OperatorRequest {
         public_identity: peer.public_identity(),
         scope,
@@ -222,14 +242,45 @@ pub(super) async fn read_as(
     {
         return Ok(transaction);
     }
-    let usable = authenticate_operator(&mut *transaction, peer.public_identity())
+    Err(refusal(&mut transaction, peer).await)
+}
+
+/// The transaction of the instance-identity read (`identity`), as
+/// [`read_as`] with its one difference: the caller holds an enabled binding
+/// of any role, an instance one or one on an enabled tenant
+/// ([`authorize_any_binding`]; public-api OQ-API-16), instead of one role
+/// in one scope. The anchored check first ([`bounded_read`]), then 401 for
+/// a credential that authenticates no one and 403 for a usable one without
+/// such a binding, all before any row is read.
+pub(super) async fn read_as_any_binding(
+    state: &AdminState,
+    peer: &AdminPeer,
+) -> Result<Transaction<'static, Postgres>, AdminHttpError> {
+    // The anchor (in `bounded_read`) before the binding, which could answer
+    // 200 or 403.
+    let mut transaction = bounded_read(state, peer).await?;
+    if authorize_any_binding(&mut *transaction, peer.public_identity())
         .await
-        .map_err(store)?;
-    Err(if usable {
-        AdminHttpError::FORBIDDEN
-    } else {
-        AdminHttpError::UNAUTHENTICATED
-    })
+        .map_err(store)?
+    {
+        return Ok(transaction);
+    }
+    Err(refusal(&mut transaction, peer).await)
+}
+
+/// The answer to a caller the read's authorization refused, in the read's
+/// transaction: 403 for a usable credential, 401 for one that
+/// authenticates no one ([`authenticate_operator`]); a store failure maps
+/// as [`store`] maps it.
+async fn refusal(
+    transaction: &mut Transaction<'static, Postgres>,
+    peer: &AdminPeer,
+) -> AdminHttpError {
+    match authenticate_operator(&mut **transaction, peer.public_identity()).await {
+        Ok(true) => AdminHttpError::FORBIDDEN,
+        Ok(false) => AdminHttpError::UNAUTHENTICATED,
+        Err(err) => store(err),
+    }
 }
 
 /// Ends a list's transaction, which wrote nothing: the commit only ends the
@@ -257,13 +308,18 @@ fn failed(err: &OperationReadError) -> AdminHttpError {
     mapped
 }
 
+/// One operation, in one bounded read transaction ([`bounded_read`], whose
+/// anchored check, [`AdminPeer::check_anchor`], 401 on a mismatch, comes
+/// before the library's authorization and read, [`read_operation_in`]); the
+/// transaction ends before the record is built. [`list`] is the same for a
+/// page ([`list_operations_in`]).
 async fn read(
     state: &AdminState,
     peer: &AdminPeer,
     scope: ApprovalScope<'_>,
     operation_id: &str,
 ) -> Result<Json<OperationBody>, AdminHttpError> {
-    let mut transaction = bounded_read(state).await?;
+    let mut transaction = bounded_read(state, peer).await?;
     let fetched = read_operation_in(
         &mut transaction,
         peer.public_identity(),
@@ -285,7 +341,7 @@ async fn list(
 ) -> Result<Json<PageBody>, AdminHttpError> {
     let query = list_query(query)?;
     let page = query.page();
-    let mut transaction = bounded_read(state).await?;
+    let mut transaction = bounded_read(state, peer).await?;
     let fetched = list_operations_in(
         &mut transaction,
         peer.public_identity(),

@@ -87,8 +87,9 @@
 //!    reply holds no signature and no seed.
 //!
 //! Once per refusal, after the preview and after the status,
-//! [`unchanged_line`] reads every table of the database back and the
-//! audit chain, against the ledger taken before it
+//! [`unchanged_line`] (`demo::helpers`, shared with the other journeys)
+//! reads every table of the database back and the audit chain, against
+//! the ledger taken before it
 //! ([`crate::security::ledger`]), and fails the journey if anything
 //! changed.
 //!
@@ -147,7 +148,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ed25519_dalek::SigningKey;
 use skyoauth_operator::{
     identity::public_identity_of_spki,
     local::{
@@ -171,9 +171,10 @@ use skyoauth_service::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
+use super::helpers::{TRUST_ANCHOR, spki, unchanged_line};
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::ledger::{audit_head, ledger};
 
 /// The journey's ids and title (§6.1, §6.2).
 pub(super) static JOURNEY: Journey = Journey {
@@ -187,7 +188,6 @@ pub(super) static JOURNEY: Journey = Journey {
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000005";
 /// The instance the workstation's check is asked about in vain.
 const OTHER_INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000055";
-const TRUST_ANCHOR: &str = "deployment/operator-ca";
 /// The seeds of the two operators' mTLS keys ([`spki`]): the first
 /// `security_admin`'s and the replacement's. Never shown; registered as
 /// secrets.
@@ -214,23 +214,6 @@ const CHALLENGE_SHOWN: &str = "<M in hexadecimal: read on the workstation below>
 /// the test instead of hanging it; never reached by a passing run, and
 /// nothing waits on it.
 const IO_GUARD: Duration = Duration::from_secs(60);
-
-/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
-
-/// The DER `SubjectPublicKeyInfo` of the operator key of `seed`: the
-/// Ed25519 public key of the 32 bytes `seed`.
-fn spki(seed: u8) -> Vec<u8> {
-    let mut der = ED25519_SPKI_PREFIX.to_vec();
-    der.extend_from_slice(
-        SigningKey::from_bytes(&[seed; 32])
-            .verifying_key()
-            .as_bytes(),
-    );
-    der
-}
 
 /// The canonical public identity of the operator key of `seed`, as the
 /// service derives it from the DER.
@@ -573,17 +556,6 @@ const EXPECTED_ACTIONS: [&str; 4] = [
     "sequence 3: admin_identity.restore, success",
     "sequence 4: recovery_state.rotate_key, success",
 ];
-
-/// The line a transcript shows once every table and the audit chain are
-/// found as `before` left them ([`assert_unchanged`]). Panics otherwise.
-async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -> String {
-    let after = ledger(pool).await;
-    assert_unchanged(what, before, &after);
-    format!(
-        "written: nothing (every table row for row as before; audit chain intact, last sequence {})",
-        count(after.head)
-    )
-}
 
 /// The workstation's check of `challenge` for `instance_id` at `now`,
 /// expecting what the operator approves: epoch 1, the replacement's

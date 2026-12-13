@@ -152,16 +152,19 @@ CREATE TABLE instance_security_policy (
     -- The signature algorithm policy (docs/proposals/signature-algorithm-
     -- policy.md, section 3; amended in place, pre-beta, 2026-12-04): the
     -- canonical text of SKYOAUTH_SIGNATURE_ALGORITHMS, every key in
-    -- byte-wise order, each allowed, flagged or refused. Text, not jsonb, so
-    -- the row holds exactly the bytes the mirror compares. The DEFAULT is
-    -- every key allowed (the user, 2026-12-04, U1); the CHECK admits only
-    -- the canonical form, so a reader never sees another.
+    -- byte-wise order, each allowed, flagged, refused or blocked. Text, not
+    -- jsonb, so the row holds exactly the bytes the mirror compares. The
+    -- DEFAULT is every key allowed (the user, 2026-12-04, U1); the CHECK
+    -- admits only the canonical form, so a reader never sees another.
+    -- blocked is admitted ahead of its enforcement (slice 4, promoted to
+    -- release scope by the owner, 2026-12-12; amended in place, pre-beta), so
+    -- enforcing it later needs no migration; no service text parses it yet.
     signature_algorithm_policy text COLLATE "C" NOT NULL
         DEFAULT 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed'
-        CHECK (signature_algorithm_policy ~ ('^ed25519=(allowed|flagged|refused),'
-            'p256=(allowed|flagged|refused),p384=(allowed|flagged|refused),'
-            'p521=(allowed|flagged|refused),rsa=(allowed|flagged|refused),'
-            'rsa2048=(allowed|flagged|refused)$')),
+        CHECK (signature_algorithm_policy ~ ('^ed25519=(allowed|flagged|refused|blocked),'
+            'p256=(allowed|flagged|refused|blocked),p384=(allowed|flagged|refused|blocked),'
+            'p521=(allowed|flagged|refused|blocked),rsa=(allowed|flagged|refused|blocked),'
+            'rsa2048=(allowed|flagged|refused|blocked)$')),
     revision                  bigint      NOT NULL DEFAULT 1 CHECK (revision >= 1),
     -- Only a configured sink can have been validated.
     CHECK (audit_sink_validated_at IS NULL OR audit_sink_config_digest IS NOT NULL)

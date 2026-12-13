@@ -97,9 +97,12 @@ pub async fn list_egress_allowlist_entries<'e>(
 /// authorization, no audit event, no destination syntax (the `0002`
 /// comment leaves the URL rule to the service) and no second-approver rule
 /// (IR-052, IR-152: adding an entry is widening-class). Within the crate
-/// only [`crate::admin::egress::create_egress_entry`] calls it, after its
-/// authorization, its widening gate and its destination check, and with
-/// the audit event.
+/// only `crate::admin::egress::apply_entry_create` calls it, the shared
+/// write step of [`crate::admin::egress::create_egress_entry`] applied at
+/// once (after its authorization, its widening gate and its destination
+/// check) and of the approval of an `egress_allowlist_entry_create`
+/// operation (after the approver's checks and the destination check
+/// again); each caller appends the audit event.
 pub(crate) async fn create_egress_allowlist_entry<'e>(
     executor: impl PgExecutor<'e>,
     new: &NewEgressAllowlistEntry,
@@ -131,10 +134,15 @@ pub(crate) async fn create_egress_allowlist_entry<'e>(
 ///
 /// **The unchecked floor, crate-private**, like
 /// [`create_egress_allowlist_entry`]: re-enabling is widening-class
-/// (IR-152), and only [`crate::admin::egress::enable_egress_entry`], after
-/// the authorization and the widening gate, and
-/// [`crate::admin::egress::disable_egress_entry`], after the
-/// authorization, call it, each with the audit event.
+/// (IR-152), and only `crate::admin::egress::apply_entry_status` calls it,
+/// the shared write step of
+/// [`crate::admin::egress::enable_egress_entry`] applied at once (after
+/// the authorization and the widening gate), of
+/// [`crate::admin::egress::disable_egress_entry`] (after the
+/// authorization) and of the approval of an
+/// `egress_allowlist_entry_enable` operation (after the approver's checks
+/// and the entry locked at the operation's revision); each caller appends
+/// the audit event.
 pub(crate) async fn update_egress_allowlist_entry<'e>(
     executor: impl PgExecutor<'e>,
     id: &str,

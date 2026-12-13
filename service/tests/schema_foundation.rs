@@ -15,6 +15,10 @@ mod common;
 use std::time::Duration;
 
 use common::TestDb;
+use skyoauth_service::algorithm_policy::{
+    ALGORITHM_STATES, AlgorithmPolicy, AlgorithmState, DEFAULT_CANONICAL, POLICY_KEYS, PolicyKey,
+    RESERVED_STATE,
+};
 use skyoauth_service::persistence::{self, PgPool};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, PgConnection, Postgres, postgres::PgConnectOptions,
@@ -776,7 +780,7 @@ async fn instance_security_policy_is_one_row_with_safe_defaults() {
         23514 INSERT INTO instance_security_policy (instance_id, audit_sink_validated_at) VALUES ('inst_1', now())
         SK001 INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest, revision) VALUES ('inst_1', '\x01', 2)
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', '')
-        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
+        23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=Blocked,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa2048=allowed,rsa=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ed25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed')
         23514 INSERT INTO instance_security_policy (instance_id, signature_algorithm_policy) VALUES ('inst_1', 'ED25519=allowed,p256=allowed,p384=allowed,p521=allowed,rsa=allowed,rsa2048=allowed')
@@ -815,6 +819,73 @@ async fn instance_security_policy_is_one_row_with_safe_defaults() {
         23505 INSERT INTO instance_security_policy (instance_id, audit_sink_config_digest) VALUES ('inst_2', '\x02')
         23505 INSERT INTO instance_security_policy (instance_id) VALUES ('inst_2')
     ").await;
+    db.drop([pool]).await;
+}
+
+/// The policy column's states (slice 4's vocabulary, the owner,
+/// 2026-12-12): its `CHECK` admits each key in each of the service's
+/// states and in the reserved `blocked`, and no other state text; a row
+/// inserted without it holds every key `allowed`, the state of a key added
+/// later.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_signature_algorithm_policy_check_admits_blocked_and_no_other_state() {
+    let (db, pool) = migrated().await;
+    run(&pool, POLICY).await;
+    let stored: String =
+        sqlx::query_scalar("SELECT signature_algorithm_policy FROM instance_security_policy")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, DEFAULT_CANONICAL);
+    assert_eq!(
+        AlgorithmPolicy::parse_canonical(&stored),
+        Ok(AlgorithmPolicy::default())
+    );
+    let text = |key: PolicyKey, state: &str| {
+        DEFAULT_CANONICAL.replace(&format!("{key}=allowed"), &format!("{key}={state}"))
+    };
+    let update = |text: String| {
+        sqlx::query("UPDATE instance_security_policy SET signature_algorithm_policy = $1")
+            .bind(text)
+            .execute(&pool)
+    };
+    // `blocked` first, so no update rewrites the stored text unchanged (an
+    // unchanged mirror write is an operator write without its revision).
+    let states = ALGORITHM_STATES.map(AlgorithmState::name);
+    for key in POLICY_KEYS {
+        for state in [RESERVED_STATE].into_iter().chain(states) {
+            let updated = update(text(key, state)).await.unwrap();
+            assert_eq!(updated.rows_affected(), 1, "{key}={state}");
+        }
+        for state in [
+            "Blocked",
+            "BLOCKED",
+            "block",
+            "blocked ",
+            "blockedx",
+            "unblocked",
+            "deny",
+            "",
+        ] {
+            let err = update(text(key, state)).await.unwrap_err();
+            assert_eq!(sqlstate(&err), "23514", "{key}={state:?}: {err}");
+            assert_eq!(
+                err.as_database_error().unwrap().constraint(),
+                Some("instance_security_policy_signature_algorithm_policy_check"),
+                "{key}={state:?}"
+            );
+        }
+    }
+    let every_blocked = POLICY_KEYS
+        .into_iter()
+        .fold(DEFAULT_CANONICAL.to_owned(), |row, key| {
+            row.replace(
+                &format!("{key}=allowed"),
+                &format!("{key}={RESERVED_STATE}"),
+            )
+        });
+    update(every_blocked).await.unwrap();
     db.drop([pool]).await;
 }
 

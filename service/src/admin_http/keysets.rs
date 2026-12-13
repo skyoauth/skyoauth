@@ -5,8 +5,10 @@
 //! The tenant and the keyset are the path's, never the body's: the body
 //! names neither. A create is exactly: the peer and the request's bytes
 //! ([`AdminWrite`] with the upload's bound, [`parameter`], the window), the
-//! credential ([`authenticate`], on the pool, so a credential that
-//! authenticates no one takes no validation worker), [`validate_upload`] of
+//! credential ([`authenticate`], in a bounded read transaction of its own,
+//! ended before the upload is validated, so a credential that
+//! authenticates no one takes no validation worker and no connection is
+//! held while the validation waits for one), [`validate_upload`] of
 //! the raw set against the state's allowed algorithms on the Stage A pool,
 //! outside any transaction, then [`run_write`] with
 //! [`submit_create_version`] and the same allowed set. An enable is
@@ -589,12 +591,15 @@ mod tests {
             .body(Body::from(body.to_owned()))
             .unwrap();
         request.extensions_mut().insert(
-            AdminPeer::from_peer_spki(&[
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51, 0xf4,
-                0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb, 0x53, 0x90,
-                0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51, 0x8d, 0x91, 0x63,
-                0xf0, 0xe4,
-            ])
+            AdminPeer::from_peer_spki(
+                &[
+                    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x51,
+                    0xf4, 0x58, 0x9a, 0x4c, 0xc7, 0x8f, 0xa1, 0xb0, 0xb8, 0xb6, 0x2c, 0x23, 0xeb,
+                    0x53, 0x90, 0x68, 0x97, 0x4c, 0x29, 0xee, 0x0c, 0x6a, 0x22, 0x94, 0x40, 0x51,
+                    0x8d, 0x91, 0x63, 0xf0, 0xe4,
+                ],
+                [],
+            )
             .unwrap(),
         );
         Ok(AdminWrite::<T, LIMIT>::from_request(request, &())

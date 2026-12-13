@@ -53,7 +53,8 @@
 //!    deployment-local socket's, not the router's, so it has no HTTP
 //!    status: a note says so).
 //!
-//! Once per class of refusal, [`unchanged_line`] reads every table of the
+//! Once per class of refusal, [`unchanged_line`] (`demo::helpers`, as
+//! every helper this journey shares with others) reads every table of the
 //! database back (its rows, as text, and their count) and the audit chain,
 //! against the ledger taken before that class ([`crate::security::ledger`]),
 //! and fails the journey if anything changed: no write left behind. The
@@ -92,23 +93,23 @@ use skyoauth_service::admin::{self, AdminRequest, AdminWriteError, EgressEntryCr
 use skyoauth_service::admin_http::{
     self, AdminHttpError, AdminState, INSTANCE_OPERATION, INSTANCE_OPERATIONS, admin_router,
 };
-use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
+use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
 use skyoauth_service::operation::{ApprovalError, Gated, Submission, submit_widening_toggle};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
         self, AdminRole, AdminRoleBindingChanges, AssertionProfile, BootstrapError,
-        BootstrapRequest, EgressPurpose, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
-        NewTenant, OperatorRequest, OperatorScope, RegistryError, Status, TrustSourceKind,
-        bootstrap_instance,
+        BootstrapRequest, EgressPurpose, NewTenant, OperatorRequest, OperatorScope, RegistryError,
+        Status, TrustSourceKind, bootstrap_instance,
     },
 };
 use skyoauth_service::trust::{SourceWriteError, submit_create_source};
 
+use super::helpers::{TRUST_ANCHOR, base64url, new_id, operator, unchanged_line};
 use super::m1a_9::{on_demand_source, test_recovery_public_key};
 use super::redaction::{self, Secrets};
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::ledger::{audit_head, ledger};
 use crate::security::wire_fixture::{
     Answer, FixedClock, WireError, assert_wire_error, at, get_with, key, wire_error,
 };
@@ -133,7 +134,6 @@ const TRUST: u8 = 0x63;
 const SECOND: u8 = 0x64;
 /// The key of the second bootstrap: never registered.
 const NEWCOMER: u8 = 0x65;
-const TRUST_ANCHOR: &str = "deployment/operator-ca";
 /// The admin's email and the ID token's issuer and audience.
 const ADMIN_EMAIL: &str = "admin@example.test";
 const IDP: &str = "https://idp.example.test";
@@ -142,28 +142,6 @@ const ADMIN_AUDIENCE: &str = "https://admin.example.test";
 const ROLE_CLAIM: &str = "roles=security_admin";
 /// The egress entry and the trust source the `auditor` tries to create.
 const CI_DISCOVERY: &str = "https://ci.example/.well-known/openid-configuration";
-
-fn new_id(ids: &SequentialIds, kind: IdKind) -> String {
-    ids.new_id(kind).expect("a sequential ID")
-}
-
-/// Unpadded base64url (RFC 4648 §5) of `bytes`.
-fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
-        for i in 0..=chunk.len() {
-            out.push(char::from(
-                ALPHABET[((group >> (18 - 6 * i)) & 0x3f) as usize],
-            ));
-        }
-    }
-    out
-}
 
 /// An unsigned ID-token-shaped JWT (`alg: none`) whose claims name the
 /// admin `admin_id` as a `security_admin`: what an upstream IdP or a
@@ -183,26 +161,6 @@ fn id_token(admin_id: &str) -> String {
         base64url(header.to_string().as_bytes()),
         base64url(claims.to_string().as_bytes())
     )
-}
-
-// ---------------------------------------------------------------------------
-// No write left behind
-
-/// The line a transcript shows after a refusal, once every table and the
-/// audit chain are found as `before` left them ([`assert_unchanged`]).
-/// Panics otherwise.
-#[track_caller]
-fn unchanged(what: &str, before: &Ledger, after: &Ledger) -> String {
-    assert_unchanged(what, before, after);
-    format!(
-        "written: nothing (every table row for row as before; audit chain intact, last sequence {})",
-        count(after.head)
-    )
-}
-
-async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -> String {
-    let after = ledger(pool).await;
-    unchanged(what, before, &after)
 }
 
 // ---------------------------------------------------------------------------
@@ -414,60 +372,6 @@ fn read_line(what: &str, answer: &Answer, operation: &str) -> String {
 // ---------------------------------------------------------------------------
 // Setup helpers
 
-/// One operator: an enabled identity `admin_id`, its enabled credential
-/// `credential_id` of `key(seed)`, and its enabled binding `binding_id` of
-/// `role` in `tenant` (`None`: the instance). Written with the bare
-/// registry writers, as every scenario fixture does (no operator write is
-/// served or audited yet, S5).
-async fn operator(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    seed: u8,
-    role: AdminRole,
-    tenant: Option<&str>,
-) -> (String, String) {
-    let (admin_id, credential_id, binding_id) = (
-        new_id(ids, IdKind::AdminIdentity),
-        new_id(ids, IdKind::AdminCredential),
-        new_id(ids, IdKind::AdminRoleBinding),
-    );
-    registry::test_support::create_admin_identity(
-        pool,
-        &NewAdminIdentity {
-            id: admin_id.clone(),
-            status: Status::Enabled,
-            created_at: at(0),
-        },
-    )
-    .await
-    .unwrap();
-    registry::test_support::create_admin_credential(
-        pool,
-        &NewAdminCredential {
-            id: credential_id,
-            admin_id: admin_id.clone(),
-            public_identity: key(seed),
-            trust_anchor_ref: TRUST_ANCHOR.into(),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-    registry::test_support::create_admin_role_binding(
-        pool,
-        &NewAdminRoleBinding {
-            id: binding_id.clone(),
-            admin_id: admin_id.clone(),
-            role,
-            tenant_id: tenant.map(Into::into),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-    (admin_id, binding_id)
-}
-
 /// The widening toggle requested by `public_identity`, turning it on, as
 /// a new operation and event, at `seconds` after bootstrap, in a
 /// transaction committed whatever the call returned.
@@ -613,9 +517,10 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
     t.command(
         "registry::test_support::create_admin_identity, _credential, _role_binding (three operators)",
     );
-    let (auditor, _) = operator(pool, &ids, AUDITOR, AdminRole::Auditor, None).await;
-    let (trust_admin, _) = operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
-    let (second, second_binding) =
+    let (auditor, _, _) = operator(pool, &ids, AUDITOR, AdminRole::Auditor, None).await;
+    let (trust_admin, _, _) =
+        operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
+    let (second, second_binding, _) =
         operator(pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
     t.output(&[
         format!("auditor: {auditor}, of the instance"),

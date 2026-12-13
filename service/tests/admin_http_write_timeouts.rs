@@ -18,13 +18,15 @@
 //! pending. With the audit chain head held, a write times out after its
 //! own statements ran (the source's `UPDATE`, the approve's insert, seen
 //! as their table locks while the write waits), and they are rolled back.
-//! The approve's `prepare_approval` and the reads, outside the write's
-//! transaction, are not delayed; another operator's write is not either. A
+//! The approve's approval reads and the reads, outside the write's
+//! transaction, are not delayed (they take no row lock); another
+//! operator's write is not either. A
 //! `FOR SHARE` holder of the tenant and policy rows blocks no write. Once
 //! the holder ends, the same requests apply. With the audit chain head held,
-//! one valid request of each of the seventeen write routes
+//! one valid request of each of the nineteen write routes
 //! (`ADMIN_WRITE_ROUTES`, the test's list checked against it), the operator
-//! routes and the keyset version disable among them, times out the same
+//! routes, the egress allowlist routes and the keyset version disable among
+//! them, times out the same
 //! way. That the bounds are set for
 //! the transaction only, before the credential check, and that a
 //! statement past the `statement_timeout` is cut while one past the
@@ -456,8 +458,9 @@ fn operation_uri(id: &str, action: &str) -> String {
 }
 
 /// What a write could change: the operation rows, the audit events, the
-/// trust sources, the keyset versions, the policy and tenant rows and the
-/// operators' identities, credentials and bindings.
+/// trust sources, the keyset versions, the policy and tenant rows, the
+/// egress allowlist entries and the operators' identities, credentials and
+/// bindings.
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut rows = Vec::new();
     for statement in [
@@ -473,6 +476,7 @@ async fn snapshot(pool: &PgPool) -> Vec<String> {
         "SELECT id || ':' || status || ':' || revision FROM trust_keyset_version ORDER BY id",
         "SELECT widening_second_approver || ':' || revision FROM instance_security_policy",
         "SELECT id || ':' || status || ':' || revision FROM tenant ORDER BY id",
+        "SELECT id || ':' || status || ':' || revision FROM egress_allowlist_entry ORDER BY id",
     ] {
         let found: Vec<String> = sqlx::query_scalar(statement).fetch_all(pool).await.unwrap();
         rows.push(statement.to_owned());
@@ -737,10 +741,10 @@ async fn a_held_keyset_row_bounds_the_keyset_version_create() {
 /// Under the gate: with the tenant row's status `UPDATE` held, the approve
 /// of a pending trust source create waits for the tenant row no longer
 /// than the `lock_timeout`, and the operation stays pending; its
-/// `prepare_approval`, outside the transaction, does not wait for the row
-/// (the approve of an unknown operation answers its 404, which it would
-/// never do while waiting: no timeout bounds that read), nor does the
-/// operation's read. With
+/// approval reads, in their own read transaction before the write's, do not
+/// wait for the row (the approve of an unknown operation answers its 404 at
+/// once: those reads take no row lock; a table lock they wait behind is the
+/// unit tests' of `admin_http::write`), nor does the operation's read. With
 /// two operation rows held `FOR UPDATE`, their cancel and reject time out
 /// the same way. Once the holders end, the three apply.
 #[tokio::test]
@@ -1050,7 +1054,7 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
     let tenant = |(id, _): &(String, Value), action: &str| operation_uri(id, action);
     let echo = |(_, echo): &(String, Value)| echo.clone();
 
-    let cases: [(Method, &str, &str, String, Value); 17] = [
+    let cases: [(Method, &str, &str, String, Value); 19] = [
         (
             Method::POST,
             admin_http::INSTANCE_APPROVE,
@@ -1172,6 +1176,23 @@ async fn every_write_route_waits_for_the_audit_head_no_longer_than_the_lock_time
             KEY_SEC,
             "/admin/v1/operator-roles/rb_aud_off".to_owned(),
             json!({"status": "enabled", "expected_revision": 1, "acknowledge_widening": true}),
+        ),
+        (
+            Method::POST,
+            admin_http::EGRESS_ALLOWLIST,
+            KEY_SEC,
+            admin_http::EGRESS_ALLOWLIST.to_owned(),
+            json!({
+                "purpose": "jwks", "exact_destination": "https://issuer.example/jwks",
+                "status": "enabled", "acknowledge_widening": true,
+            }),
+        ),
+        (
+            Method::PATCH,
+            admin_http::EGRESS_ENTRY,
+            KEY_SEC,
+            "/admin/v1/egress-allowlist/egr_disc".to_owned(),
+            short_disable(1),
         ),
     ];
     let routes: Vec<(Method, &str)> = (cases.iter())
