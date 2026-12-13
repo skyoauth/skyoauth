@@ -52,10 +52,10 @@ use skyoauth_service::operation::{Gated, Submission};
 use skyoauth_service::persistence::{
     PgPool,
     registry::{
-        self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose,
-        InvariantKind, MAX_PAGE_SIZE, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding,
-        NewTenant, NewTrustSource, Page, RegistryError, ReplayMode, Status, TrustSource,
-        TrustSourceChanges, TrustSourceKind, bootstrap_instance,
+        self, AdminRole, AssertionProfile, BootstrapRequest, EgressPurpose, InvariantKind,
+        MAX_PAGE_SIZE, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewTenant,
+        NewTrustSource, Page, RegistryError, ReplayMode, Status, TrustSource, TrustSourceChanges,
+        TrustSourceKind, bootstrap_instance,
     },
 };
 use skyoauth_service::trust::{SourceWriteError, submit_create_source, submit_update_source};
