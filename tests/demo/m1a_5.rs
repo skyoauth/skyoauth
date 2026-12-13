@@ -148,7 +148,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ed25519_dalek::SigningKey;
 use skyoauth_operator::{
     identity::public_identity_of_spki,
     local::{
@@ -172,7 +171,7 @@ use skyoauth_service::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
-use super::helpers::{TRUST_ANCHOR, unchanged_line};
+use super::helpers::{TRUST_ANCHOR, spki, unchanged_line};
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
 use crate::security::ledger::{audit_head, ledger};
@@ -215,23 +214,6 @@ const CHALLENGE_SHOWN: &str = "<M in hexadecimal: read on the workstation below>
 /// the test instead of hanging it; never reached by a passing run, and
 /// nothing waits on it.
 const IO_GUARD: Duration = Duration::from_secs(60);
-
-/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
-
-/// The DER `SubjectPublicKeyInfo` of the operator key of `seed`: the
-/// Ed25519 public key of the 32 bytes `seed`.
-fn spki(seed: u8) -> Vec<u8> {
-    let mut der = ED25519_SPKI_PREFIX.to_vec();
-    der.extend_from_slice(
-        SigningKey::from_bytes(&[seed; 32])
-            .verifying_key()
-            .as_bytes(),
-    );
-    der
-}
 
 /// The canonical public identity of the operator key of `seed`, as the
 /// service derives it from the DER.
