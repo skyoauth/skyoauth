@@ -87,8 +87,9 @@
 //!    reply holds no signature and no seed.
 //!
 //! Once per refusal, after the preview and after the status,
-//! [`unchanged_line`] reads every table of the database back and the
-//! audit chain, against the ledger taken before it
+//! [`unchanged_line`] (`demo::helpers`, shared with the other journeys)
+//! reads every table of the database back and the audit chain, against
+//! the ledger taken before it
 //! ([`crate::security::ledger`]), and fails the journey if anything
 //! changed.
 //!
@@ -171,9 +172,10 @@ use skyoauth_service::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 
+use super::helpers::{TRUST_ANCHOR, unchanged_line};
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::ledger::{audit_head, ledger};
 
 /// The journey's ids and title (§6.1, §6.2).
 pub(super) static JOURNEY: Journey = Journey {
@@ -187,7 +189,6 @@ pub(super) static JOURNEY: Journey = Journey {
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000005";
 /// The instance the workstation's check is asked about in vain.
 const OTHER_INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000055";
-const TRUST_ANCHOR: &str = "deployment/operator-ca";
 /// The seeds of the two operators' mTLS keys ([`spki`]): the first
 /// `security_admin`'s and the replacement's. Never shown; registered as
 /// secrets.
@@ -573,17 +574,6 @@ const EXPECTED_ACTIONS: [&str; 4] = [
     "sequence 3: admin_identity.restore, success",
     "sequence 4: recovery_state.rotate_key, success",
 ];
-
-/// The line a transcript shows once every table and the audit chain are
-/// found as `before` left them ([`assert_unchanged`]). Panics otherwise.
-async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -> String {
-    let after = ledger(pool).await;
-    assert_unchanged(what, before, &after);
-    format!(
-        "written: nothing (every table row for row as before; audit chain intact, last sequence {})",
-        count(after.head)
-    )
-}
 
 /// The workstation's check of `challenge` for `instance_id` at `now`,
 /// expecting what the operator approves: epoch 1, the replacement's

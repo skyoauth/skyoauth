@@ -53,7 +53,8 @@
 //!    binding, are each refused at create by the `0004` foreign key,
 //!    nothing written.
 //!
-//! After each class of denial, [`unchanged_line`] reads every table and
+//! After each class of denial, [`unchanged_line`] (`demo::helpers`, as
+//! every helper this journey shares with others) reads every table and
 //! the audit chain back against the ledger taken before it
 //! ([`crate::security::ledger`]) and fails the journey if anything
 //! changed.
@@ -78,7 +79,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use serde_json::json;
 use skyoauth_scenarios::pg::TestDb;
@@ -86,7 +87,7 @@ use skyoauth_service::admin::{
     self, AdminRequest, AdminWriteError, AssignmentCreate, Audited, EgressEntryCreate, GrantCreate,
     PrincipalCreate, ResourceServerCreate, ServiceCreate,
 };
-use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
+use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
 use skyoauth_service::operation::{Gated, Submission};
 use skyoauth_service::persistence::{
     PgPool,
@@ -101,10 +102,11 @@ use skyoauth_service::persistence::{
 use skyoauth_service::policy::{EligibleBinding, Evidence, match_binding};
 use skyoauth_service::trust::submit_create_source;
 
+use super::helpers::{at, new_id, strings, unchanged_line};
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::ledger::{audit_head, ledger};
 use crate::security::wire_fixture;
 
 /// The journey's ids and title (§6.1, §6.2).
@@ -141,21 +143,6 @@ fn trust_key_b() -> String {
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000003";
 /// The one denial every miss gives, as [`selection_outcome`] shows it.
 const DENIAL: &str = "denied: SelectionError::NotSelectable, \"no grant can be selected\"";
-
-/// The fixed clock: `micros` after an origin in microseconds from the
-/// Unix epoch. Never shown.
-fn at(micros: u64) -> SystemTime {
-    const T0: u64 = 1_790_000_000_000_000;
-    UNIX_EPOCH + Duration::from_micros(T0 + micros)
-}
-
-fn new_id(ids: &SequentialIds, kind: IdKind) -> String {
-    ids.new_id(kind).expect("a sequential ID")
-}
-
-fn strings(values: &[&str]) -> Vec<String> {
-    values.iter().map(|value| value.to_string()).collect()
-}
 
 /// The names the transcript shows beside IDs: principals and sources.
 #[derive(Default)]
@@ -406,17 +393,6 @@ fn expect_selected(
         "{what}: other eligible bindings"
     );
     selection
-}
-
-/// The line a transcript shows after a class of denials, once every table
-/// and the audit chain are found as `before` left them. Panics otherwise.
-async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -> String {
-    let after = ledger(pool).await;
-    assert_unchanged(what, before, &after);
-    format!(
-        "written: nothing (every table row for row as before; audit chain intact, last sequence {})",
-        count(after.head)
-    )
 }
 
 /// An admin write's request by `key`, at `now`.
