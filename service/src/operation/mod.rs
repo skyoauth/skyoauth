@@ -859,6 +859,13 @@ impl fmt::Display for ApprovalError {
             Self::Keyset(err) => write!(f, "the approved keyset write was refused: {err}"),
             Self::Source(err) => write!(f, "the approved trust source write was refused: {err}"),
             Self::Operator(err) => write!(f, "the approved operator write was refused: {err}"),
+            // The admin error's own text of a registry error names the
+            // operator writes; an egress refusal names its own.
+            Self::Egress(AdminWriteError::Registry(err)) => write!(
+                f,
+                "the approved egress allowlist write was refused: \
+                 egress allowlist write failed: {err}"
+            ),
             Self::Egress(err) => {
                 write!(f, "the approved egress allowlist write was refused: {err}")
             }
@@ -1234,9 +1241,13 @@ mod tests {
             constraint: "egress_allowlist_entry_purpose_exact_destination_key",
         }));
         assert!(format!("{err:?}").starts_with("Egress(Registry(AlreadyExists"));
-        assert!(err.to_string().starts_with(
-            "the approved egress allowlist write was refused: operator write failed: "
-        ));
+        assert!(
+            err.to_string().starts_with(
+                "the approved egress allowlist write was refused: egress allowlist write failed: "
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("operator"), "{err}");
         assert!(std::error::Error::source(&err).is_some());
     }
 

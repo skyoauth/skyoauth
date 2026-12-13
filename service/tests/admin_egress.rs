@@ -999,7 +999,8 @@ async fn a_pending_egress_write_stores_its_plan_and_nothing_else() {
 /// a create's invalid destination `InvalidDestination`, an enable of a
 /// missing entry `Registry(NotFound)`, at another revision
 /// `Registry(StaleRevision)`, of an entry whose stored destination fails
-/// the rule `InvalidStoredDestination`. (Without a policy row the mode is
+/// the rule `InvalidStoredDestination` (at its revision; at another, the
+/// revision is checked first: `Registry(StaleRevision)`). (Without a policy row the mode is
 /// never read: `a_widening_egress_write_needs_the_policy_row`.)
 #[tokio::test]
 #[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
@@ -1060,6 +1061,12 @@ async fn a_pending_egress_request_refuses_as_the_direct_write() {
     refused(
         enable(KEY_SEC, "egr_bad", 1, ACK).await,
         "InvalidStoredDestination",
+    );
+    // The revision first, as the direct write's compare-and-set does:
+    // `egr_bad` at another revision is `StaleRevision`, not its destination.
+    refused(
+        enable(KEY_SEC, "egr_bad", 2, ACK).await,
+        "Registry(StaleRevision)",
     );
     assert_eq!(snapshot(&pool).await, before);
     let fresh = SequentialIds::with_seed(31);
@@ -1137,6 +1144,117 @@ async fn a_widening_egress_write_holds_the_policy_row() {
             (_, other) => panic!("{write:?}: {other:?}"),
         }
         toggle.rollback().await.unwrap();
+        tx.rollback().await.unwrap();
+    }
+    db.drop([pool]).await;
+}
+
+/// A generator that gives the IDs of `inner` and records the kind of each
+/// call, in order.
+struct RecordingIds {
+    inner: SequentialIds,
+    kinds: std::sync::Mutex<Vec<IdKind>>,
+}
+
+impl RecordingIds {
+    fn new(seed: u64) -> Self {
+        Self {
+            inner: SequentialIds::with_seed(seed),
+            kinds: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The kinds asked for since the last call, in order.
+    fn take(&self) -> Vec<IdKind> {
+        std::mem::take(&mut *self.kinds.lock().unwrap())
+    }
+}
+
+impl IdGenerator for RecordingIds {
+    fn new_id(&self, kind: IdKind) -> Result<String, IdError> {
+        self.kinds.lock().unwrap().push(kind);
+        self.inner.new_id(kind)
+    }
+}
+
+/// The order a request takes its IDs in, call by call (E3): a pending
+/// create takes the entry's, then the operation's, then its event's; a
+/// pending enable the operation's, then its event's; applied at once, a
+/// create the entry's, then its event's, and an enable its event's.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn an_egress_request_takes_its_ids_in_order() {
+    let (db, pool) = seeded().await;
+    let ids = RecordingIds::new(33);
+    let sec = request(KEY_SEC, &ids);
+    let (entry, operation, event) = (
+        IdKind::EgressEntry,
+        IdKind::AdministrativeOperation,
+        IdKind::AuditEvent,
+    );
+    for (gate, write, expected) in [
+        (true, Write::Create, vec![entry, operation, event]),
+        (true, Write::Enable, vec![operation, event]),
+        (false, Write::Create, vec![entry, event]),
+        (false, Write::Enable, vec![event]),
+    ] {
+        set_policy(&pool, gate, false).await;
+        let mut tx = pool.begin().await.unwrap();
+        let result = match write {
+            Write::Create => {
+                let destination = format!("https://order-{gate}.example/");
+                admin::create_egress_entry(&mut tx, &sec, &created(&destination), ACK).await
+            }
+            _ => admin::enable_egress_entry(&mut tx, &sec, write.target(), 1, ACK).await,
+        };
+        tx.rollback().await.unwrap();
+        match (gate, result) {
+            (true, Ok(Gated::Pending(_))) | (false, Ok(Gated::Applied(_))) => {}
+            (_, other) => panic!("{gate} {write:?}: {other:?}"),
+        }
+        assert_eq!(ids.take(), expected, "{gate} {write:?}");
+    }
+    db.drop([pool]).await;
+}
+
+/// With the gate on, a pending create or enable takes no lock on any entry:
+/// a pending enable reads its entry without one (the approval locks it), so
+/// while the request's transaction is open another transaction locks every
+/// entry `FOR UPDATE` (which waits for any row lock) at once; the request
+/// still holds the policy row `FOR SHARE`.
+#[tokio::test]
+#[ignore = "needs SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pending_egress_request_locks_no_entry() {
+    let (db, pool) = seeded().await;
+    set_policy(&pool, true, false).await;
+    let ids = SequentialIds::with_seed(32);
+    let sec = request(KEY_SEC, &ids);
+    for write in [Write::Create, Write::Enable] {
+        let mut tx = pool.begin().await.unwrap();
+        let result = match write {
+            Write::Create => {
+                admin::create_egress_entry(&mut tx, &sec, &created(CREATED), ACK).await
+            }
+            _ => admin::enable_egress_entry(&mut tx, &sec, write.target(), 1, ACK).await,
+        };
+        assert!(
+            matches!(result, Ok(Gated::Pending(_))),
+            "{write:?}: {result:?}"
+        );
+        let mut other = pool.begin().await.unwrap();
+        let locked = sqlx::query("SELECT FROM egress_allowlist_entry FOR UPDATE NOWAIT")
+            .execute(&mut *other)
+            .await
+            .unwrap_or_else(|err| panic!("{write:?} locked an entry: {err:?}"));
+        assert_eq!(locked.rows_affected(), 3, "{write:?}");
+        let policy = sqlx::query("SELECT FROM instance_security_policy FOR UPDATE NOWAIT")
+            .execute(&mut *other)
+            .await;
+        assert!(
+            format!("{policy:?}").contains("55P03"),
+            "{write:?}: {policy:?}"
+        );
+        other.rollback().await.unwrap();
         tx.rollback().await.unwrap();
     }
     db.drop([pool]).await;

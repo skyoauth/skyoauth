@@ -64,12 +64,12 @@ use skyoauth_service::{
             BootstrapRequest, ChainVerdict, EgressAllowlistEntry, EgressPurpose, JsonObject,
             NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAdministrativeOperation,
             NewAuditEvent, NewEgressAllowlistEntry, NewTenant, NewTrustSource, ReplayMode, Status,
-            TrustSourceKind, bootstrap_instance, lock_administrative_operation,
+            TrustSource, TrustSourceKind, bootstrap_instance, lock_administrative_operation,
             test_support::{append_audit_event, insert_administrative_operation},
             verify_audit_chain,
         },
     },
-    trust::submit_create_source,
+    trust::{SourceWriteError, submit_create_source},
 };
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction, types::Json};
 use tokio::task::JoinHandle;
@@ -981,8 +981,10 @@ async fn the_approver_is_another_instance_security_admin() {
 /// A plan the stored state no longer admits is refused at the approval
 /// with the direct write's error inside `Egress`, which the approve route
 /// answers 409 `not_approvable` (no retry of the approve can succeed):
-/// an enable whose entry was disabled since the request (`StaleRevision`,
-/// though the entry's members are still the plan's), a create whose pair
+/// an enable whose entry was disabled since the request (`StaleRevision`:
+/// the entry's status is no longer the plan's either, but the revision is
+/// checked before the members, so the moved revision is the answer, not
+/// `PlanIntegrity`), a create whose pair
 /// was created since, a create whose pair was there at the request (a
 /// duplicate create goes pending), a create whose entry ID was taken since
 /// (each `AlreadyExists`). Nothing is written and each operation stays
@@ -1446,6 +1448,45 @@ async fn an_enable_approval_and_a_disable_serialize_on_the_entry() {
     db.drop([pool]).await;
 }
 
+/// An egress approval reads no policy row (the toggle and the signature
+/// algorithm policy are not its concern) and no tenant row: while an
+/// applied, uncommitted approval of a create and of an enable holds its
+/// locks, another transaction locks the policy row and the tenant
+/// `FOR UPDATE` (which waits for any row lock) at once.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_egress_approval_locks_no_policy_or_tenant_row() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(14);
+    for write in [
+        Write::Create(CREATED, Status::Enabled),
+        Write::Enable("egr_off"),
+    ] {
+        let pending = pending(&pool, &ids, write).await;
+        let prepared = prepare(&pool, KEY_SEC2, &pending.id).await.unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        let echoed = echo(&pending);
+        applied_entry(
+            approve_in(&mut transaction, KEY_SEC2, INSTANCE, &prepared, &echoed, 10).await,
+        );
+        let mut other = pool.begin().await.unwrap();
+        for statement in [
+            "SELECT FROM instance_security_policy FOR UPDATE NOWAIT",
+            "SELECT FROM tenant FOR UPDATE NOWAIT",
+        ] {
+            let done = sqlx::query(statement)
+                .execute(&mut *other)
+                .await
+                .unwrap_or_else(|err| panic!("{write:?}: {statement}: {err:?}"));
+            assert_eq!(done.rows_affected(), 1, "{write:?}: {statement}");
+        }
+        other.rollback().await.unwrap();
+        transaction.rollback().await.unwrap();
+        revoke(&pool, true, KEY_SEC, &pending.id).await.unwrap();
+    }
+    db.drop([pool]).await;
+}
+
 /// An `oidc_discovery` source of `ten_a` with `discovery_url`.
 fn oidc(id: &str, discovery_url: &str) -> NewTrustSource {
     NewTrustSource {
@@ -1473,8 +1514,12 @@ fn oidc(id: &str, discovery_url: &str) -> NewTrustSource {
 }
 
 /// A source create of `discovery_url` by [`KEY_TRUST`] as the operation
-/// `op`, which must be pending.
-async fn pending_source(pool: &PgPool, op: &str, discovery_url: &str) -> PendingOperation {
+/// `op`, in a transaction committed either way.
+async fn request_source(
+    pool: &PgPool,
+    op: &str,
+    discovery_url: &str,
+) -> Result<Gated<TrustSource>, SourceWriteError> {
     let event_id = format!("evt_{op}");
     let submission = Submission {
         public_identity: KEY_TRUST,
@@ -1487,10 +1532,124 @@ async fn pending_source(pool: &PgPool, op: &str, discovery_url: &str) -> Pending
     let result =
         submit_create_source(&mut transaction, &submission, &oidc(op, discovery_url)).await;
     transaction.commit().await.unwrap();
-    match result {
+    result
+}
+
+/// [`request_source`], which must be pending.
+async fn pending_source(pool: &PgPool, op: &str, discovery_url: &str) -> PendingOperation {
+    match request_source(pool, op, discovery_url).await {
         Ok(Gated::Pending(pending)) => pending,
         other => panic!("{op} not pending: {other:?}"),
     }
+}
+
+/// A source request reads the committed entry, never a pending egress
+/// operation (the A05 distinction of
+/// `docs/proposals/egress-gated-operation-kinds.md`, section 7): with a
+/// duplicate create of its destination pending, a source on an enabled
+/// entry is accepted (pending under the gate), and one on a disabled entry
+/// is refused with `EgressNotAllowed`; the duplicate's approval is
+/// `AlreadyExists` and changes nothing. A destination with no entry stays
+/// refused while its create is pending, and after the approval of a
+/// disabled create too: a disabled entry allows nothing.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_source_request_reads_the_committed_entry_not_a_pending_create() {
+    let (db, pool) = seeded().await;
+    let ids = SequentialIds::with_seed(15);
+    let not_allowed = "EgressNotAllowed { member: \"discovery_url\" }";
+    let on_enabled = pending(&pool, &ids, Write::Create(DISCOVERY, Status::Enabled)).await;
+    let on_disabled = pending(&pool, &ids, Write::Create(DISCOVERY_OFF, Status::Enabled)).await;
+    let disabled_create = pending(&pool, &ids, Write::Create(CREATED, Status::Disabled)).await;
+
+    pending_source(&pool, "op_src_enabled", DISCOVERY).await;
+    refused(
+        request_source(&pool, "op_src_disabled", DISCOVERY_OFF).await,
+        not_allowed,
+    );
+    refused(
+        request_source(&pool, "op_src_created", CREATED).await,
+        not_allowed,
+    );
+
+    let pair = "Egress(Registry(AlreadyExists { constraint: \
+                \"egress_allowlist_entry_purpose_exact_destination_key\" }))";
+    for duplicate in [&on_enabled, &on_disabled] {
+        let before = snapshot(&pool).await;
+        refused(prepare_and_approve(&pool, KEY_SEC2, duplicate).await, pair);
+        assert_eq!(snapshot(&pool).await, before);
+        assert_pending(&pool, &duplicate.id).await;
+    }
+    let row = applied_entry(prepare_and_approve(&pool, KEY_SEC2, &disabled_create).await);
+    assert_eq!(
+        (row.exact_destination.as_str(), row.status),
+        (CREATED, Status::Disabled)
+    );
+    for (op, destination) in [
+        ("op_src_disabled_after", DISCOVERY_OFF),
+        ("op_src_created_after", CREATED),
+    ] {
+        refused(request_source(&pool, op, destination).await, not_allowed);
+    }
+    pending_source(&pool, "op_src_enabled_after", DISCOVERY).await;
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// An enable's approval checks the locked row's destination before its
+/// compare-and-set, so nothing the update would do can stand in for
+/// `InvalidStoredDestination`: with a trigger that refuses every update of
+/// an entry, the approval of an entry with a valid destination fails at the
+/// update (an `Egress(Registry(..))` error), and of one whose stored
+/// destination fails the rule, at its revision and as planned, is
+/// `InvalidStoredDestination`. Both stay pending.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_enable_approval_checks_the_stored_destination_before_its_update() {
+    let (db, pool) = seeded().await;
+    let pathless = "https://k8s-a.example:6443";
+    let review = EgressPurpose::TokenReview;
+    seed_entry(&pool, "egr_bad", review, pathless, Status::Disabled).await;
+    let kind = "egress_allowlist_entry_enable";
+    let bad = plan("egr_bad", "token_review", pathless, "disabled");
+    let good = plan("egr_off", "oidc_discovery", DISCOVERY_OFF, "disabled");
+    let bad_echo = insert_raw(&pool, "op_enable_bad", kind, 1, bad).await;
+    let good_echo = insert_raw(&pool, "op_enable_good", kind, 1, good).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_entry_update() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'every entry update is refused here'; END $$; \
+         CREATE TRIGGER refuse_entry_update BEFORE UPDATE ON egress_allowlist_entry \
+         FOR EACH ROW EXECUTE FUNCTION refuse_entry_update();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = snapshot(&pool).await;
+    let prepared = prepare(&pool, KEY_SEC2, "op_enable_good").await.unwrap();
+    let err = approve(&pool, KEY_SEC2, &prepared, &good_echo, 10)
+        .await
+        .expect_err("the trigger refuses the update");
+    assert!(
+        format!("{err:?}").starts_with("Egress(Registry("),
+        "{err:?}"
+    );
+    let prepared = prepare(&pool, KEY_SEC2, "op_enable_bad").await.unwrap();
+    refused(
+        approve(&pool, KEY_SEC2, &prepared, &bad_echo, 10).await,
+        "Egress(InvalidStoredDestination)",
+    );
+    assert_eq!(snapshot(&pool).await, before);
+    for op in ["op_enable_good", "op_enable_bad"] {
+        assert_pending(&pool, op).await;
+    }
+    sqlx::raw_sql(
+        "DROP TRIGGER refuse_entry_update ON egress_allowlist_entry; \
+         DROP FUNCTION refuse_entry_update();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    db.drop([pool]).await;
 }
 
 /// A source approval and an enable's approval of the same entry do not

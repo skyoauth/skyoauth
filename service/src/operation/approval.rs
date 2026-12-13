@@ -1093,8 +1093,9 @@ async fn apply_operator_enable(
 
 /// Step 5 of an `egress_allowlist_entry_create`'s approve
 /// (`docs/proposals/egress-gated-operation-kinds.md`, section 6): no tenant
-/// row and no policy row; the destination rule again (only a plan written
-/// outside the service fails it), then the insert of the plan's entry,
+/// row and no policy row; the destination rule again (a plan written
+/// outside the service fails it, and so does one requested before a
+/// stricter rule shipped), then the insert of the plan's entry,
 /// where a pair or an ID already taken is `AlreadyExists`. A refusal is the
 /// direct write's error in [`ApprovalError::Egress`].
 async fn apply_egress_create(
@@ -1124,8 +1125,10 @@ async fn apply_egress_create(
 /// refusals, in [`ApprovalError::Egress`]); then its `purpose`,
 /// `exact_destination` and `status` must be the plan's (inferred: the first
 /// two are immutable and the revision pins the third, so another value is
-/// [`ApprovalError::PlanIntegrity`]); then the enable's steps, the stored
-/// destination's rule and the compare-and-set to `enabled` (D26).
+/// [`ApprovalError::PlanIntegrity`]); then the locked row's destination
+/// against the rule ([`AdminWriteError::InvalidStoredDestination`]), before
+/// any write; then the enable's steps, the compare-and-set to `enabled`
+/// (D26), whose own destination check then finds the same row.
 async fn apply_egress_enable(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &AdministrativeOperation,
@@ -1148,6 +1151,13 @@ async fn apply_egress_enable(
         || stored.status != plan.entry.status
     {
         return Err(ApprovalError::PlanIntegrity);
+    }
+    // The locked row's destination, before the compare-and-set, so no error
+    // of the update can stand in for this refusal (section 6's order).
+    if !is_valid_destination(&stored.exact_destination) {
+        return Err(ApprovalError::Egress(
+            AdminWriteError::InvalidStoredDestination,
+        ));
     }
     let target = (plan.entry_id.as_str(), locked.expected_revision);
     let (row, event) = apply_entry_status(transaction, requester, target, Status::Enabled)

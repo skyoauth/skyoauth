@@ -492,9 +492,10 @@ pub fn from_approval(err: &ApprovalError) -> AdminHttpError {
         // entry that moved since the request (`StaleRevision`), a pair or an
         // ID already taken (`AlreadyExists`, at the request already, which a
         // create does not refuse, or since) and an entry gone (`NotFound`).
-        // So is a destination the rule refuses (inferred): a plan's, which
-        // only a plan written outside the service holds, or an enable's
-        // stored one, which is immutable; the approver can fix neither.
+        // So is a destination the rule refuses (inferred): a create plan's,
+        // which a plan written outside the service holds, and so does a plan
+        // requested before a stricter rule shipped, or an enable's stored
+        // one, which is immutable; the approver can fix neither.
         ApprovalError::Egress(
             AdminWriteError::InvalidDestination
             | AdminWriteError::InvalidStoredDestination

@@ -19,9 +19,9 @@
 //! enable goes pending ([`Gated::Pending`]): an instance operation of kind
 //! `egress_allowlist_entry_create` or `egress_allowlist_entry_enable`
 //! (`docs/proposals/egress-gated-operation-kinds.md`), whose plan
-//! ([`crate::operation::egress_plan`]) a distinct instance `security_admin`
-//! approves; the approval runs [`apply_entry_create`] or
-//! [`apply_entry_status`], the same post-authorization steps the write
+//! (`crate::operation::egress_plan`) a distinct instance `security_admin`
+//! approves; the approval runs `apply_entry_create` or
+//! `apply_entry_status`, the same post-authorization steps the write
 //! applied at once runs, from the plan.
 //!
 //! The destination rule ([`is_valid_destination`]) is checked at a create,

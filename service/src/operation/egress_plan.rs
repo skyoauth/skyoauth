@@ -22,6 +22,8 @@
 use serde_json::Value;
 
 use super::PLAN_REQUESTER_CREDENTIAL_ID;
+// The ID rule of the operator plans: non-empty, at most the `0005` bound.
+use super::operator_plan::id;
 use crate::admin::egress::{EgressEntryCreate, MAX_DESTINATION_BYTES};
 use crate::persistence::registry::{EgressPurpose, JsonObject, Status};
 
@@ -29,15 +31,6 @@ const ENTRY_ID: &str = "entry_id";
 const PURPOSE: &str = "purpose";
 const EXACT_DESTINATION: &str = "exact_destination";
 const STATUS: &str = "status";
-
-/// The `0005` bound of an ID column (`…_id_octet_length_check`).
-const MAX_ID_BYTES: usize = 255;
-
-/// A bounded, non-empty ID member.
-fn id(plan: &JsonObject, name: &str) -> Option<String> {
-    let value = plan.get(name)?.as_str()?;
-    (!value.is_empty() && value.len() <= MAX_ID_BYTES).then(|| value.into())
-}
 
 /// The plan of an `egress_allowlist_entry_create` or
 /// `egress_allowlist_entry_enable`: five members, the entry's ID, its
@@ -106,6 +99,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::operation::operator_plan::MAX_ID_BYTES;
 
     fn plan() -> EgressEntryPlan {
         EgressEntryPlan {

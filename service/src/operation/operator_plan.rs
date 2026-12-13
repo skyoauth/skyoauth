@@ -35,11 +35,12 @@ const BINDING_ID: &str = "binding_id";
 const ROLE: &str = "role";
 const TENANT_ID: &str = "tenant_id";
 
-/// The `0005` bound of an ID column (`…_id_octet_length_check`).
-const MAX_ID_BYTES: usize = 255;
+/// The `0005` bound of an ID column (`…_id_octet_length_check`). The
+/// egress plans (`super::egress_plan`) share it.
+pub(super) const MAX_ID_BYTES: usize = 255;
 
-/// A bounded, non-empty ID member.
-fn id(plan: &JsonObject, name: &str) -> Option<String> {
+/// A bounded, non-empty ID member. The egress plans share this rule.
+pub(super) fn id(plan: &JsonObject, name: &str) -> Option<String> {
     let value = plan.get(name)?.as_str()?;
     (!value.is_empty() && value.len() <= MAX_ID_BYTES).then(|| value.into())
 }

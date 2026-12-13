@@ -385,7 +385,7 @@
 //! A pending create checks the destination rule first, as the direct write
 //! does, then takes the entry's ID, the operation's and its event's from
 //! the generator, in that order, and stores the plan
-//! ([`crate::operation::egress_plan`]): the entry's ID, `purpose`,
+//! (`crate::operation::egress_plan`): the entry's ID, `purpose`,
 //! `exact_destination` and `status`. It reads no unique key: a
 //! `(purpose, exact_destination)` pair that exists already, or is created
 //! before the approval, is the approval's `AlreadyExists`, and the
