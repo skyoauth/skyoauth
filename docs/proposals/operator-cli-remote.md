@@ -214,8 +214,10 @@ acceptor and its chain check (S6, folded into S7b) are not built either:
   chain check (S6 folded in) and the wiring.
 - Every other route of public-api §7.1, the tenant and workload routes
   included (`/admin/v1/tenants`, the tenant's principals, services,
-  keysets, bindings and grants, the egress allowlist, the resource
-  servers): no change on `main` puts them on the router yet.
+  keysets, bindings and grants, the tenant-scope read of the egress
+  allowlist, the resource servers): no change on `main` puts them on the
+  router yet. The instance egress allowlist routes (`/admin/v1/egress-allowlist`
+  and its `{entry}`) are served.
 
 ## Design
 

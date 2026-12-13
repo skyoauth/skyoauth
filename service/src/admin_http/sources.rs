@@ -75,8 +75,9 @@ use crate::trust::{
 /// `replay_mode`: a JSON string, parsed as the registry parses the stored
 /// value (the type's `FromStr`), so the stored names and nothing else. No
 /// derived `Deserialize`: serde's enum forms are not a string, and a
-/// malformed body (400), as a `status` ([`status`]).
-fn stored<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+/// malformed body (400), as a `status` ([`status`]). An egress entry
+/// create's `purpose` too (`egress`).
+pub(super) fn stored<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: FromStr,
