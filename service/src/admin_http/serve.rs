@@ -4,10 +4,11 @@
 //! service that gives every request the connection's [`AdminPeer`], the
 //! caps, the request deadline D of each route class, and the drain.
 //!
-//! Nothing serves it yet: the rustls acceptor (S7b) is the one production
-//! implementor of [`Accepted`] and `serve()`'s configuration its caller, so
-//! the whole module carries an `expect(dead_code)` outside `cfg(test)`
-//! (`mod serve` in the module root), as `AdminPeer::from_peer_spki` does.
+//! Nothing serves it yet: the rustls acceptor ([`tls`], S7b-3) is the one
+//! production implementor of [`Accepted`] and `serve()`'s configuration
+//! (S7b-4) its caller, so the whole module carries an `expect(dead_code)`
+//! outside `cfg(test)` (`mod serve` in the module root), as
+//! `AdminPeer::from_peer_spki`, which only the acceptor calls, does.
 //! The unit tests run it over real sockets with a stub acceptor (`stub`,
 //! `cfg(test)` only). The loop takes its streams through a private seam,
 //! `AcceptSource` (the bound [`TcpListener`] in production; in the tests
@@ -235,8 +236,8 @@ mod sealed {
 
 /// A connection the admin acceptor accepted: its verified peer and its
 /// byte stream. Sealed: implemented only in this module, by the rustls
-/// acceptor's connection (S7b) and, in a test build, by the stub
-/// acceptor's; no production implementor exists yet.
+/// acceptor's connection ([`tls::TlsAccepted`]) and, in a test build, by
+/// the stub acceptor's.
 pub(crate) trait Accepted: sealed::Sealed + Send + 'static {
     /// The stream the HTTP connection runs on (TLS in production).
     type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
@@ -1381,6 +1382,8 @@ fn joined(ended: Result<(), JoinError>, held: &Held) {
         tracing::warn!("an admin connection task panicked");
     }
 }
+
+pub(in crate::admin_http) mod tls;
 
 /// The stub acceptor of the tests (`cfg(test)` only) and their HTTP/1.1
 /// client: real sockets, a handshake of one line naming the peer.

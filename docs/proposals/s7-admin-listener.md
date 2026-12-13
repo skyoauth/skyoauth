@@ -1491,6 +1491,51 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    unwired: `expect(dead_code)` stays on `mod serve`. Source checks (TEST;
    `service/tests/admin_http_private.rs`, owner unverified):
    `from_peer_spki` called only from `serve/tls.rs`.
+
+   Status (S7b-3, on its branch, unmerged):
+   `admin_http/serve/tls.rs` has the provider (`aws-lc-rs`'s default
+   cipher suites with the key exchange groups pinned to X25519MLKEM768
+   and X25519, the `prefer-post-quantum` feature not relied on; the
+   server takes the client's order, so classical clients are not refused
+   and the hybrid group is not forced (a hybrid-only listener is an open
+   owner choice); TLS 1.3
+   only on the `ServerConfig`), the 19 chain verification algorithms of
+   the families selected by an explicit match on their identifiers
+   (`CHAIN_ALGORITHMS`; ML-DSA-44/65/87 on `REFUSED_ALGORITHMS`), the 10
+   schemes of 7.2 (`VERIFY_SCHEMES`), one `webpki` verifier per
+   reference, `AdminClientVerifier` (chain first, then the leaf by
+   `canonical_public_identity_with_algorithm`, refused as
+   `ApplicationVerificationFailure`; a CertificateVerify scheme other than
+   Ed25519 or ECDSA P-256 SHA-256 refused before it is delegated),
+   `AdminTls` (`with_single_cert`, so a key that does not match the
+   chain's first certificate is the new
+   `ListenerConfigError::ServerKeyMismatch`; `http/1.1` the one ALPN
+   protocol, a connection without it closed; no session storage, tickets
+   or early data) and `TlsAccepted`, whose peer is built by
+   `from_peer_spki` from the leaf's SPKI and the non-empty set of
+   references recomputed at the acceptor's time. The parse loads the
+   server key with that provider (a listed kind it does not load is
+   `UnsupportedServerKey`), and the kind check refuses a version 0 PKCS#8
+   key with a `[1] publicKey` (item 3's deferrals). Done of the tests
+   above: no client certificate, a client under no configured bundle, a
+   leaf whose issuer did not sign it, a server leaf as a client's, an
+   expired and a not yet valid client (by the acceptor's clock), an
+   ML-DSA-44 chain signature (the fixture leaf re-encoded in the test),
+   `client_p384`, `client_rsa2048`, `client_p521`, a key that does not
+   match the leaf, TLS 1.2 only, ALPN `h2` only and no ALPN, each with its
+   exact error and no HTTP byte; the selection and the provider's table;
+   `client_ed25519` and `client_p256` accepted with their identity and
+   reference, and through the serve loop; X25519MLKEM768 with a
+   hybrid-first client and X25519 with a classical-first one (X25519
+   offered first), a client offering neither refused; the
+   CertificateRequest's empty CA names and the 7 schemes the resolver
+   sees (the 10 from the verifier); no ticket; the server key's match,
+   with real P-521 keys. Not yet: the tests that need fixtures not in
+   `tls.test-key.json` (a bundle of two CAs, the cross-certified chain,
+   the RSA and P-384 issuer chains, an RSA-8192 key, ML-DSA keys), the
+   database tests through the real acceptor (the repository's database
+   tests are `#[ignore]`d, which this slice was not to add), and the Q15
+   WARN (the policy slice).
 5. **S7b-4, wiring and the S6 fold** (code and docs). `serve()` reads the
    configuration, binds, serves; the dead-code guards go; the doc and
    comment edits of 7.4 that are not TEST's. The wiring binds exactly

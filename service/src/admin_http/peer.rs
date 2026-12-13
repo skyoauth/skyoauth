@@ -22,7 +22,7 @@ use crate::persistence::registry::RegistryError;
 /// peer's DER `SubjectPublicKeyInfo` ([`canonical_public_identity`]), never
 /// from a client-supplied string, takes the names of the configured trust
 /// anchor references whose CA bundle the chain verified under, and is
-/// visible only within `crate::admin_http`, where the acceptor will live;
+/// visible only within `crate::admin_http`, where the acceptor lives;
 /// and, under the `test-support` feature only, the `#[doc(hidden)]`
 /// `admin_http::test_support::with_admin_peer` (whose peer's anchor is not
 /// checked) and `with_admin_peer_anchored` of the integration tests' fake
@@ -53,7 +53,7 @@ enum Anchors {
         not(any(test, feature = "test-support")),
         expect(
             dead_code,
-            reason = "the rustls acceptor (a later slice) makes it through from_peer_spki"
+            reason = "the rustls acceptor (serve::tls, unwired until S7b-4) makes it through from_peer_spki"
         )
     )]
     Verified(BTreeSet<String>),
@@ -93,14 +93,17 @@ impl AdminPeer {
     /// validity"), so a key has one peer identity and a small-order key
     /// none.
     ///
-    /// Not yet called: the rustls acceptor is a later slice (S6). It passes
-    /// the references of the bundles the chain verified under; the edge then
-    /// requires the credential's `trust_anchor_ref` to be one of them (D5).
+    /// Called only by the rustls acceptor (`serve::tls`, S7b-3), with the
+    /// leaf's `SubjectPublicKeyInfo` once its chain verified, and the
+    /// references of the bundles the chain verified under (never an empty
+    /// set); the edge then requires the credential's `trust_anchor_ref` to
+    /// be one of them (D5). The acceptor is not wired yet (S7b-4), so this
+    /// stays dead code outside `cfg(test)`.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "the rustls acceptor (a later slice) is its caller"
+            reason = "the rustls acceptor (serve::tls) is its caller, unwired until S7b-4"
         )
     )]
     pub(in crate::admin_http) fn from_peer_spki(

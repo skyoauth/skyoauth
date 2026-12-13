@@ -9,9 +9,13 @@
 //! DER (the PKCS#8 algorithm identifier and its curve, the SEC 1 curve, or
 //! the RSA modulus), never as "what the TLS provider loads": a provider
 //! that loads more kinds after a dependency upgrade (ML-DSA, say) does not
-//! widen the list. This parse loads no key: building the signing key from
-//! it, and checking that it matches the chain's first certificate, is the
-//! `ServerConfig`'s (S7b-3, with the provider of the listener).
+//! widen the list. This parse loads no key: the listener's configuration
+//! then loads it with the listener's provider (`serve::tls::provider`), and
+//! the `ServerConfig` (`serve::tls`, S7b-3) checks that it matches the
+//! chain's first certificate.
+//!
+//! A PKCS#8 key of version 0 that carries the `[1] publicKey` of version 1
+//! (RFC 5958) is refused: the form is read whole or not at all.
 
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
@@ -71,7 +75,8 @@ pub(crate) fn server_key_kind(key: &PrivateKeyDer<'_>) -> Option<ServerKeyKind> 
 }
 
 /// A PKCS#8 (RFC 5958) `OneAsymmetricKey`: version 0 or 1, the algorithm,
-/// the private key, then only the optional `attributes` and `publicKey`.
+/// the private key, then only the optional `attributes` and, in version 1
+/// only, `publicKey`.
 fn pkcs8(der: &[u8]) -> Option<ServerKeyKind> {
     let body = only(der, SEQUENCE)?;
     let (version, body) = take(body, INTEGER)?;
@@ -84,14 +89,18 @@ fn pkcs8(der: &[u8]) -> Option<ServerKeyKind> {
     // PKCS#8 v2). The constructed `[1]` (0xa1) of older Ed25519 encoders is
     // refused: fail-closed by design, since a key the parse cannot read
     // whole is never taken.
+    let mut public_key = false;
     for tag in [CONTEXT_0, CONTEXT_1_PRIMITIVE] {
         if let Some((found, _, after)) = element(rest)
             && found == tag
         {
+            public_key = tag == CONTEXT_1_PRIMITIVE;
             rest = after;
         }
     }
-    if !rest.is_empty() {
+    // The `publicKey` is v2's (RFC 5958 section 2: version 1 when it is
+    // present); a version 0 key carrying one is malformed, and refused.
+    if !rest.is_empty() || (public_key && version == [0]) {
         return None;
     }
     let (oid, parameters) = take(algorithm, OBJECT_IDENTIFIER)?;
@@ -567,6 +576,14 @@ mod tests {
             ("an empty version", &[], Vec::new()),
             ("[1] before [0]", &[1], concat(&[&public_key, &attributes])),
             ("[1] twice", &[1], concat(&[&public_key, &public_key])),
+            // `publicKey` is v2's: version 0 with it is refused, alone or
+            // after attributes.
+            ("version 0, [1]", &[0], public_key.clone()),
+            (
+                "version 0, [0] then [1]",
+                &[0],
+                concat(&[&attributes, &public_key]),
+            ),
             // The constructed [1] of older Ed25519 encoders (fail-closed).
             ("constructed [1]", &[1], tlv(CONTEXT_1, &[0x03, 0x01, 0x00])),
             ("another element", &[0], tlv(OCTET_STRING, &[1])),
