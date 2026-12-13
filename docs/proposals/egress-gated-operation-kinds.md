@@ -229,7 +229,7 @@ kind's own; the one clock sample and expiry (D28); the approve event, the
 (`approval.rs:450-472`) and the locked comparison of the stored plan with
 the parsed one (`approval.rs:662-667`); an egress plan has no key material
 or payload, so the kinds skip the key-material preparation that the keyset
-kinds do, and there is nothing to prepare outside the transaction.
+kinds do.
 
 Step 5 of the egress kinds (E5):
 
@@ -415,7 +415,7 @@ IR-052 and IR-054 already require the approval and need no edit; design
 | `service/tests/admin_egress.rs`               | a pending request still refuses as the direct write: no acknowledgement, no policy row, an invalid destination, a missing entry, a stale revision, an invalid stored destination, a non-`security_admin` | A48 |
 | `service/tests/admin_egress.rs`               | under `single_actor_mode` both apply at once with `success_single_actor`; a disable is never gated                                                                | A48      |
 | new `service/tests/egress_approval.rs`        | a distinct instance `security_admin` approves each kind: the entry as planned, the events, the operation consumed; the requester is `SelfApproval`, a `trust_admin` `Unauthorized`, a tenant path `NotFound` | A48 |
-| `service/tests/egress_approval.rs`            | the stale-plan refusals: a disable between an enable's request and its approval (`StaleRevision`), a pair created meanwhile (`AlreadyExists`); nothing written, still pending | A48 |
+| `service/tests/egress_approval.rs`            | the stale-plan refusals: a disable between an enable's request and its approval (`StaleRevision`), a pair created meanwhile and a pair already present at the request (a duplicate create goes pending) are each `AlreadyExists`, 409 `not_approvable` on the wire; nothing written, still pending | A48 |
 | `service/tests/egress_approval.rs`            | a plan altered in the row is `PlanIntegrity`; an expired operation `NotApprovable(Expired)`; cancel and reject                                                     | A48      |
 | `service/tests/egress_approval.rs`            | two connections: an enable's approval and a disable serialize on the entry row; a source approval and an enable's approval do not deadlock                         | A05      |
 | `tests/security` (A05)                        | a pending source whose entry was disabled is refused, its entry's re-enable goes pending, and after that approval the same source operation is approved             | A05      |

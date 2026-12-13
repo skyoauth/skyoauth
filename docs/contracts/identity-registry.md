@@ -1102,8 +1102,9 @@ Other allowlists in the registry, each with the rule its source states:
     and its stored `purpose`, `exact_destination` and `status` at the
     expected revision; no plan holds a secret. The approval writes the plan
     through the direct write's checks, reads no tenant, and refuses an
-    entry whose revision moved or a pair that exists since the request,
-    leaving the operation pending. A disable is never gated, and entries
+    entry whose revision moved or a pair that exists at the approval (taken
+    since the request, or already present at the request, which a create
+    does not refuse), leaving the operation pending. A disable is never gated, and entries
     have no delete. (`docs/proposals/egress-gated-operation-kinds.md`)
 
   (design §5.4, §7.2; tasks §3 "Egress and secret namespaces", T11.2, T11.8,
