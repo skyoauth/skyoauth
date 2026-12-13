@@ -2169,10 +2169,12 @@ const HUGE_BOUNDS: &str = "{\"max_ttl_s\": 1e400, \"nested\": [-1e400, [1e400], 
 ///
 /// The full replace is unchanged: its echo of the imprecise row is
 /// widening (422 without the acknowledgement; 409 `tenant_disabled` with it
-/// in a disabled tenant), and a row beyond range does not decode, so every
-/// full replace of it is 500 (the tasks' note (k)). The `GET` of each row
-/// and the list `GET` of the page holding them answer them as the short
-/// disable does (200).
+/// in a disabled tenant). A row beyond range, which the full replace once
+/// failed to read (500), is read with its bounds as text (the tasks' note
+/// (k), done), and its disable is widening too, also when it echoes the
+/// `GET`'s clamped bounds: no request's bounds equal the stored ones. The
+/// `GET` of each row and the list `GET` of the page holding them answer
+/// them as the short disable does (200).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
@@ -2198,9 +2200,10 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
     let precise_id = cases[0].1.clone();
     let huge_id = cases[2].1.clone();
 
-    // The full replace, unchanged, in an enabled tenant: the echo of the
-    // imprecise row is widening, and the row beyond range is 500 (the
-    // stored row cannot be read under the replace's lock; its `GET` is 200).
+    // The full replace in an enabled tenant: the echo of the imprecise row
+    // is widening, and so is a disable of the row beyond range, with the
+    // bounds as created or as the `GET` answers them, clamped (once 500:
+    // the replace could not read the stored row under its lock).
     let echoed = |object: &Value, bounds: Value| {
         with(
             with(
@@ -2224,17 +2227,17 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "widening_not_acknowledged",
     );
-    for ack in [false, true] {
+    for bounds in [cases[2].0["proof_bounds"].clone(), huge.clone()] {
         let body = with(
-            echoed(&cases[2].0, cases[2].0["proof_bounds"].clone()),
+            echoed(&cases[2].0, bounds),
             "acknowledge_widening",
-            json!(ack),
+            json!(false),
         );
         let uri = source_uri("ten_a", &huge_id);
         assert_error(
             &patch(&router, KEY_TRUST, &uri, &body).await,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
         );
     }
     // The reads answer every row as the short disable does: the imprecise
@@ -2266,11 +2269,12 @@ async fn a_short_disable_of_bounds_beyond_f64_precision_or_range_applies() {
         set_tenant(&pool, "ten_a", tenant).await;
         for (object, id, bounds, answered, _) in cases.iter().filter(|case| case.4 == tenant) {
             let uri = source_uri("ten_a", id);
-            if tenant == "disabled" && *bounds == PRECISE_BOUNDS {
-                // The acknowledged full replace that echoes the imprecise
-                // row is widening: 409 in a disabled tenant.
+            if tenant == "disabled" {
+                // The acknowledged full replace that echoes the row as the
+                // `GET` answers it (rounded or clamped) is widening: 409 in
+                // a disabled tenant.
                 let body = with(
-                    echoed(object, precise.clone()),
+                    echoed(object, (*answered).clone()),
                     "acknowledge_widening",
                     json!(true),
                 );
@@ -2352,8 +2356,10 @@ fn deep_bounds() -> String {
 /// as written but `proof_bounds`, `null`: the stored bounds cannot be
 /// rendered. Again on the disabled source, it applies the same way. The
 /// `GET` of the row and the list `GET` of the page holding it answer it the
-/// same way (200, `proof_bounds` `null`); the full replace of it stays 500
-/// `server_error` and writes nothing (the tasks' note (k)).
+/// same way (200, `proof_bounds` `null`). A full replace of it, once 500,
+/// reads it (the tasks' note (k), done): its disable is widening (422
+/// without the acknowledgement, 409 `tenant_disabled` with it in a disabled
+/// tenant) and writes nothing.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null() {
@@ -2389,27 +2395,35 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
         assert!(listed.contains(&read), "{tenant}");
         assert!(listed.iter().all(|source| source["proof_bounds"].is_null()));
         assert_eq!(list.body["next"], Value::Null);
-        for ack in [false, true] {
-            let body = with(
-                with(
-                    with(echo(object), "expected_revision", json!(2)),
-                    "status",
-                    json!("disabled"),
-                ),
-                "acknowledge_widening",
-                json!(ack),
-            );
+        let replace = with(
+            with(echo(object), "expected_revision", json!(2)),
+            "status",
+            json!("disabled"),
+        );
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &replace).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        if *tenant == "disabled" {
             assert_error(
-                &patch(&router, KEY_TRUST, &uri, &body).await,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
+                &patch(
+                    &router,
+                    KEY_TRUST,
+                    &uri,
+                    &with(replace, "acknowledge_widening", json!(true)),
+                )
+                .await,
+                StatusCode::CONFLICT,
+                "tenant_disabled",
             );
         }
-        // A client that echoes the `GET`'s answer as a full replace sends
+        // A client that echoes the `GET`'s mutable members as a full replace
+        // (`echo`: no response-only member, `expected_revision`) sends
         // `"proof_bounds": null`, which is no object: 400, before the store
-        // is read, and nothing written.
+        // is read, and nothing written; `null` is the only invalid member.
         let echoed = with(
-            with(read.clone(), "status", json!("disabled")),
+            with(echo(&read), "status", json!("disabled")),
             "acknowledge_widening",
             json!(true),
         );
@@ -2472,6 +2486,200 @@ async fn a_short_disable_of_bounds_too_deep_to_render_applies_and_answers_null()
         }
     }
     assert_eq!(operations(&pool).await, 0);
+    assert_chain_intact(&pool).await;
+    db.drop([pool]).await;
+}
+
+/// Every column of the stored source `id` that a full replace echoing its
+/// members leaves as stored, as the database's own text: all but
+/// `proof_bounds`, `status` and `revision`.
+async fn other_columns(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT (to_jsonb(t) - 'proof_bounds' - 'status' - 'revision')::text \
+         FROM trust_source t WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Whether the stored `proof_bounds` of the source `id` is `jsonb`-equal to
+/// `bounds`, and its status and revision.
+async fn stored_bounds(pool: &PgPool, id: &str, bounds: &Value) -> (bool, String, i64) {
+    sqlx::query_as(
+        "SELECT proof_bounds = $2::text::jsonb, status, revision FROM trust_source WHERE id = $1",
+    )
+    .bind(id)
+    .bind(bounds.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The full replace reads a row whose stored `proof_bounds` holds a number
+/// beyond `f64` range or nests deeper than `serde_json`'s recursion limit
+/// (written by raw SQL; once 500 `server_error`, the tasks' note (k)), and
+/// compares the stored bounds in the database: no request's bounds equal
+/// them, so the bounds are a changed member and every replace widening.
+///
+/// On one row of each: its disable echoing the bounds as the `GET`
+/// answers them (clamped; for the row too deep, whose `GET` answers `null`,
+/// no object, an empty object), is 422 without the acknowledgement and
+/// writes nothing; under the gate it is pending with `changed`
+/// `["proof_bounds","status"]`, the row untouched, and the approve applies
+/// it (200): the stored bounds are the request's, every other column as
+/// stored. On another row of each, with the gate off, an acknowledged
+/// replace that sets ordinary bounds applies at once (200,
+/// `success_widening`), answers the written row, and stores the request's
+/// bounds, every other column as stored. On a third row of each, with the
+/// gate off, the disable echoing the rendered bounds is 422 without the
+/// acknowledgement, and with it applies at once (200) as a widening write,
+/// outcome `success_widening`, not the `success` of a disable-only one.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_full_replace_of_bounds_beyond_f64_range_or_too_deep_applies() {
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let max = f64::MAX;
+    let clamped = json!({
+        "max_ttl_s": max, "nested": [-max, [max], {"x": max}], "s": "1e400", "1e400": 600
+    });
+    let deep = deep_bounds();
+    for (raw, echoed) in [(HUGE_BOUNDS, &clamped), (deep.as_str(), &json!({}))] {
+        let mut rows = Vec::new();
+        for case in ["gated", "replaced", "disabled"] {
+            let name = format!("issuer-{}-{case}", raw.len());
+            let object = created(&router, &pool, &oidc(&name)).await;
+            let id = object["id"].as_str().unwrap().to_owned();
+            set_raw_bounds(&pool, &id, raw).await;
+            rows.push((object, id));
+        }
+
+        // Under the gate: the disable echoing the rendered bounds.
+        set_policy(&pool, true, false).await;
+        let (object, id) = &rows[0];
+        let uri = source_uri("ten_a", id);
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_eq!(get.status, StatusCode::OK, "{:?}", get.body);
+        let rendered = if raw == HUGE_BOUNDS {
+            echoed
+        } else {
+            &Value::Null
+        };
+        assert_eq!(&get.body["proof_bounds"], rendered);
+        let disable = with(
+            with(echo(&get.body), "status", json!("disabled")),
+            "proof_bounds",
+            echoed.clone(),
+        );
+        let (others, kept) = (
+            other_columns(&pool, id).await,
+            kept_columns(&pool, id).await,
+        );
+        let before = snapshot(&pool).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &disable).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        assert_eq!(snapshot(&pool).await, before);
+        let acknowledged = with(disable.clone(), "acknowledge_widening", json!(true));
+        let pending = patch(&router, KEY_TRUST, &uri, &acknowledged).await;
+        let (operation, approve, plan) =
+            pending_operation(&pending, ("trust_source_update", "adm_trust", 2));
+        assert_eq!(plan["changed"], json!(["proof_bounds", "status"]));
+        assert_eq!(kept_columns(&pool, id).await, kept);
+        let approved = post(&router, KEY_SEC, &approve_uri(&operation), &approve).await;
+        assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+        let written = with(
+            with(object.clone(), "status", json!("disabled")),
+            "proof_bounds",
+            echoed.clone(),
+        );
+        assert_eq!(approved.body["object"], with(written, "revision", json!(3)));
+        assert_eq!(
+            stored_bounds(&pool, id, echoed).await,
+            (true, "disabled".into(), 3)
+        );
+        assert_eq!(other_columns(&pool, id).await, others);
+
+        // With the gate off: an acknowledged replace setting ordinary
+        // bounds applies at once.
+        set_policy(&pool, false, false).await;
+        let (object, id) = &rows[1];
+        let uri = source_uri("ten_a", id);
+        let bounds = json!({"max_ttl_s": 900, "skew": 1.5});
+        let replace = with(
+            with(
+                with(echo(object), "expected_revision", json!(2)),
+                "proof_bounds",
+                bounds.clone(),
+            ),
+            "acknowledge_widening",
+            json!(true),
+        );
+        let others = other_columns(&pool, id).await;
+        let answer = patch(&router, KEY_TRUST, &uri, &replace).await;
+        let written = assert_source(&answer, StatusCode::OK, ("ten_a", &replace, 3));
+        assert_eq!(
+            written,
+            with(
+                with(object.clone(), "proof_bounds", bounds.clone()),
+                "revision",
+                json!(3)
+            )
+        );
+        let (_, _, action, object_id, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id.as_str(), "success_widening")
+        );
+        assert_eq!(
+            stored_bounds(&pool, id, &bounds).await,
+            (true, "enabled".into(), 3)
+        );
+        assert_eq!(other_columns(&pool, id).await, others);
+        let get = send(&router, Some(KEY_TRUST), Method::GET, &uri, "").await;
+        assert_eq!(get.body, written);
+
+        // With the gate off: the disable echoing the rendered bounds is
+        // still widening, never disable-only: 422 without the
+        // acknowledgement, writing nothing; with it, applied at once (200)
+        // with outcome `success_widening`, not `success`.
+        let (object, id) = &rows[2];
+        let uri = source_uri("ten_a", id);
+        let disable = with(
+            with(
+                with(echo(object), "expected_revision", json!(2)),
+                "status",
+                json!("disabled"),
+            ),
+            "proof_bounds",
+            echoed.clone(),
+        );
+        let others = other_columns(&pool, id).await;
+        let before = snapshot(&pool).await;
+        assert_error(
+            &patch(&router, KEY_TRUST, &uri, &disable).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "widening_not_acknowledged",
+        );
+        assert_eq!(snapshot(&pool).await, before);
+        let acknowledged = with(disable, "acknowledge_widening", json!(true));
+        let answer = patch(&router, KEY_TRUST, &uri, &acknowledged).await;
+        assert_source(&answer, StatusCode::OK, ("ten_a", &acknowledged, 3));
+        let (_, _, action, object_id, outcome) = last_event(&pool).await;
+        assert_eq!(
+            (action.as_str(), object_id.as_str(), outcome.as_str()),
+            ("trust_source.update", id.as_str(), "success_widening")
+        );
+        assert_eq!(
+            stored_bounds(&pool, id, echoed).await,
+            (true, "disabled".into(), 3)
+        );
+        assert_eq!(other_columns(&pool, id).await, others);
+    }
     assert_chain_intact(&pool).await;
     db.drop([pool]).await;
 }
