@@ -270,11 +270,14 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   listener (both ends are ours); the `tls12` feature stays for the audit
   sink's client. Client authentication mandatory; ALPN `http/1.1` only; no
   tickets, no stateful resumption, no early data; the provider's default
-  suites. Owner-informational, not decided here: after PR 1 the
-  `aws-lc-rs` defaults offer X25519MLKEM768 last ([aws-lc-rs
-  plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes"); the
-  listener could prefer it, since TLS is outside the algorithm policy (U4,
-  `docs/proposals/signature-algorithm-policy.md`). These meet "What S7
+  suites. Owner-informational, not decided here: the `aws-lc-rs`
+  defaults offer X25519MLKEM768 last ([aws-lc-rs
+  plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes");
+  TLS is outside the algorithm policy (U4,
+  `docs/proposals/signature-algorithm-policy.md`). What the listener's
+  group list can and cannot do is in 7.1 item 3 and question 16 (O13):
+  a `rustls` server takes the first group in the client's order that it
+  supports, so its own order does not make the hybrid group win. These meet "What S7
   must guarantee" in [the remote client proposal](operator-cli-remote.md).
 - **Item 1, ruled (lead, 2026-12-12):** a refused key fails the handshake.
   S7 wraps `WebPkiClientVerifier`: after its chain check, the wrapper runs
@@ -733,6 +736,9 @@ section 2 and 4. Still open, each with a recommendation:
    Recommended: `Retry-After: 1` for reads, since a read writes nothing.
 7. **Prefer X25519MLKEM768 on the admin listener after PR 1?** For the
    owner, informational (item 13); recommended: decide with PR 1.
+   Default accepted with PR 1 (#356; see question 16, O13, in 7.6):
+   the listener enables X25519MLKEM768 and X25519 and does not refuse a
+   classical client; hybrid-only stays open.
 
 Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
 (2026-12-12), 16 the owner's.
@@ -797,7 +803,9 @@ Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
    wait has no bound of its own: only the class's deadline limits it
    (accepted, lead, 2026-12-12).
 5. **Instance-identity route** (small). Done (2(g)3).
-6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
+6. **PR 1 of the aws-lc-rs plan.** Done: merged as #356 (`8a26088`,
+   2026-12-13), after the owner's go-ahead; the service builds
+   `aws-lc-rs` (section 3).
 7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only
    `ServerConfig`, the verifier wrapper, bundles, configuration in
    `serve()`, the doc edits of 2(g)7, real-TLS tests, the fixtures TEST
@@ -854,11 +862,21 @@ The acceptor's flow, in order:
    verify) in the PR, by a test that no ticket is sent. The provider:
    `rustls::crypto::aws_lc_rs::default_provider()` with its
    default cipher suites (item 13) and 7.2's narrowed signature
-   verification (7.2); its key exchange order stays open, the owner's
-   (questions 7 and 16, tracked as O13): #356 moved X25519MLKEM768
-   first for the audit sink's client (`tls_provider` in
-   `service/src/audit_sink/config.rs`), and the listener could do the
-   same.
+   verification (7.2). Its key exchange groups (questions 7 and 16, O13;
+   the default accepted by the owner with #356, 7.6): X25519MLKEM768 and
+   X25519, the hybrid group first in the listener's own list. That order
+   does not decide the group: a `rustls` 0.23.46 server builds the
+   candidate list in the **client's** order and takes the first group it
+   also supports (read in `server/hs.rs`, `choose_suite_and_kx_group`:
+   the loop over the client's groups, then the first supported one;
+   `ignore_client_order` applies to cipher suites only). So a client
+   that offers X25519MLKEM768 first negotiates it; a client that offers
+   X25519 first negotiates X25519 (with a HelloRetryRequest if it sent
+   no X25519 key share). Moving the hybrid group first in the listener's
+   list, as #356's `tls_provider` does for the audit sink's client
+   (`service/src/audit_sink/config.rs`), changes nothing against a
+   classical-first client; only removing X25519 (hybrid-only) would,
+   and that would refuse such a client: not decided (O13, 7.6).
 4. **ALPN.** `rustls` refuses a client that offers ALPN without
    `http/1.1` (`NoApplicationProtocol` alert, read in `server/hs.rs`) and
    accepts a client that offers no ALPN at all. **Ruled (lead,
@@ -1473,7 +1491,12 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    of each; the cross-certified chain carries both references, and a
    credential stored under either one passes the anchored check (Q13;
    always run, the fixture is required); TLS 1.2-only, ALPN `h2`-only
-   and no-ALPN clients fail (Q14);
+   and no-ALPN clients fail (Q14); the key exchange (O13, 7.6 question
+   16): a client that offers X25519 first, then X25519MLKEM768,
+   completes the handshake on X25519, and a client that offers
+   X25519MLKEM768 first completes it on X25519MLKEM768 (each asserted
+   on the negotiated group, as `audit_sink/validate.rs` does for the
+   sink);
    the CertificateRequest carries no CA names (Q14) and its
    `signature_algorithms` is exactly the full advertised list of 7.2, all
    10 schemes (ruled, Q12), in the issuer-chain handshakes above too. The
@@ -1580,9 +1603,22 @@ The instance-identity route (section 6, step 5) is independent of these.
     same CA by subject and SPKI (7.1, 7.2, 7.3).
 15. **The `flagged` WARN.** **Ruled (lead, 2026-12-12):** logged at the
     anchored check, with the credential's ID (7.2).
-16. **Open, the owner's** (tracked as O13; question 7):
-    X25519MLKEM768 first on the listener, as #356 did for the audit
-    sink's client.
+16. **The listener's key exchange groups** (the owner's; tracked as O13;
+    question 7). **Accepted:** the owner answered "Go ahead with default
+    for O11-13" on 2026-12-13 (recorded on #356), and X25519MLKEM768
+    preferred is the owner's earlier ruling (relayed by the lead). What
+    that default means, given that a `rustls` server follows the
+    client's group order (7.1 item 3): the listener enables
+    X25519MLKEM768 and X25519, the hybrid group first in its own list
+    (which only matters for completeness, not for what is negotiated); a
+    client that offers the hybrid group first negotiates it (the remote
+    operator client is meant to, S9a; [the client
+    note](operator-cli-remote.md) leaves its order to S9a); a client that
+    offers X25519 first negotiates X25519; the listener does **not**
+    refuse classical clients. **Not decided:** hybrid-only (enabling
+    X25519MLKEM768 alone), which would refuse every client that does not
+    offer it. An explicit open choice for the owner; the default is not
+    hybrid-only. S7b-3 tests both behaviours (7.5 item 4).
 
 ## Not verified
 

@@ -6,9 +6,20 @@ key-exchange order; updated 2026-12-13: **PR 1 is merged** (#356,
 `8a26088`), and its key-exchange lines (section 4, PR 1; section 5)
 now state the order each TLS client offers as merged. PR 1 also added
 to CI the `ring` build-graph guard that D4 proposes (a step in the
-`rust` job) and `AWS_LC_SYS_USE_SYSTEM: "0"` (D6, CI only). Everything
-else (the S9a line, PR 3, PR 4, the open decisions, the checks of
-3(g)-(j)) is unchanged and still open. Docs only: no code, no manifest,
+`rust` job) and `AWS_LC_SYS_USE_SYSTEM: "0"` (D6, CI only). Of the
+checks of section 3, **completed with PR 1**: 3(i), the MSRV check
+(the `msrv` job, `cargo check` on 1.98.1, passed on PR #356's head
+`0beba6e`, merged as `8a26088`), and the native aarch64 build of 3(c)
+(the `rust` job's aarch64 leg passed on the same head); and of 3(j), the RustSec reading for the
+pinned versions (as reported on #356: the five `aws-lc-sys` advisories,
+RUSTSEC-2026-0044 to RUSTSEC-2026-0048, patched before 0.47.0, none for
+the other new crates). **Outstanding**, tracked in
+[tasks §13](../skyoauth-tasks.md#13-m1a-lead-decisions-2026-11-24),
+"TLS provider follow-ups after #356": 3(g), the licence review and a
+cargo-deny or cargo-audit gate; 3(h), build time and binary size; 3(j),
+the publisher and repository tag of the six new crates. Everything else
+(the S9a line, PR 3, PR 4, the open decisions) is unchanged and still
+open. Docs only: no code, no manifest,
 no lock file, no `deny.toml`, no CI, no test and no contract change.
 Nothing in it is approved: no code or dependency change starts until the
 lead approves this plan, and the dependency change itself is its own PR
@@ -686,7 +697,13 @@ point cases of `jwk/point.rs`).
   groups, the client would also offer X25519MLKEM768, last (the
   database client's order since PR 1, not the audit sink's, which
   reorders to put it first; section 4), and verify P-521 server
-  signatures; the S7 listener's choices decide what is used. The S9a
+  signatures. The S7 listener decides which groups and signatures are
+  available, but not which of the client's groups wins: a `rustls`
+  server takes the first group in the client's order that it supports
+  (read in `rustls` 0.23.46 `server/hs.rs`), so a client offering the
+  hybrid group last negotiates X25519 with a listener that enables both
+  ([the S7 note](s7-admin-listener.md), 7.1 item 3 and question 16,
+  O13). The S9a
   code has not landed (no `rustls` edge in `operator/` at `8a26088`),
   so this order is the plan's, not a merged fact; the operator client's
   order is S9a's.

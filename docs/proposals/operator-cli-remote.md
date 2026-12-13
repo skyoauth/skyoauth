@@ -300,7 +300,10 @@ never ships `ring`. Still without `logging` and without
   and TLS 1.3 only, as the service's admin listener. Against the `ring`
   provider the client also offers the hybrid post-quantum group
   X25519MLKEM768 and verifies P-521 server signatures; S7's listener
-  decides what is used. Whether the operator offers X25519MLKEM768 first,
+  decides which groups are available, and the client's own order decides
+  which of them is used (a `rustls` server takes the first group in the
+  client's order that it supports; [the S7 note](s7-admin-listener.md),
+  7.1 item 3 and O13). Whether the operator offers X25519MLKEM768 first,
   as the audit sink's client does since the plan's PR 1, or last (the
   provider's own order), is S9a's to settle. Since ruled: the admin
   listener S7b builds is TLS 1.3 only (lead, 2026-12-12; [the S7
