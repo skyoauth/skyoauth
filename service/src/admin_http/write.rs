@@ -571,9 +571,15 @@ where
 /// [`run_write`]'s credential check (its step 3) before the write's
 /// transaction, in a read transaction of its own
 /// ([`bounded_read`](super::operations::bounded_read): `REPEATABLE READ`,
-/// `READ ONLY`, the state's timeouts set first, as every `GET`'s), ended
-/// before this returns: the anchored check ([`AdminPeer::check_anchor`],
-/// run by `bounded_read`) first, then the credential, 401 `unauthenticated` for a peer whose
+/// `READ ONLY`, the state's timeouts set first, as every `GET`'s). The
+/// transaction is ended before this returns only once the credential check
+/// has answered (its `COMMIT`, for a usable credential and for one that
+/// authenticates no one) or failed (its `ROLLBACK`, awaited). A refusal of
+/// the anchored check (in `bounded_read`) is returned at once and the
+/// transaction, which wrote nothing, rolls back as it drops: its `ROLLBACK`
+/// may still be running after the error is returned. The anchored check
+/// ([`AdminPeer::check_anchor`], run by `bounded_read`) first, then the
+/// credential, 401 `unauthenticated` for a peer whose
 /// credential's `trust_anchor_ref` is not one of its references and for a
 /// peer that names no usable credential, the bytes of no peer; a store
 /// failure maps as
@@ -3353,6 +3359,76 @@ mod tests {
             db.drop().await;
         }
 
+        /// A write's anchored check comes before its credential check, in
+        /// its transaction ([`run_write`], step 3): while another session
+        /// holds `admin_identity` in `ACCESS EXCLUSIVE` mode (which
+        /// `authenticate_operator` reads and the anchored check does not),
+        /// a peer whose chain verified under another reference is 401
+        /// `unauthenticated` at once, without `Retry-After` and well within
+        /// the `lock_timeout`, while a [`MATCHING`] peer waits for the lock
+        /// and gets 503 `auth_unavailable` with `Retry-After: 1` (so the
+        /// lock does hold the credential check). Had the anchor been checked
+        /// after the credential, the mismatched peer would get that 503
+        /// too. Nothing is written; once the lock is released, the
+        /// mismatched peer is 401 still and the matching one writes. The
+        /// session's own timeouts are none ([`untimed_pool`]).
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn a_mismatched_anchor_is_401_before_the_write_reads_the_credential() {
+            let db = Db::create().await;
+            let bound = Duration::from_millis(200);
+            let pool = untimed_pool(&db, 2).await;
+            let state = AdminState::new(pool.clone(), Arc::new(Fixed))
+                .with_ids(Arc::new(SequentialIds::new()))
+                .with_write_timeouts(bound, Duration::from_secs(30));
+            let body = r#"{"name":"ordered","expected_revision":0}"#;
+            let mismatched: &[&str] = &["deployment/other-ca"];
+            let mut holder = db.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE admin_identity IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let (status, retry, answer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                send_as(&state, KEY, Some(mismatched), Method::POST, PROBES, body),
+            )
+            .await
+            .expect("the anchored check waits for no lock");
+            // The 401 alone shows no wait on the lock: a read blocked on it
+            // answers 503 after the bound, so no timing assertion is needed.
+            assert_eq!(
+                (status, retry),
+                (StatusCode::UNAUTHORIZED, None),
+                "{answer}"
+            );
+            assert_eq!(answer, error("unauthenticated"));
+            let start = std::time::Instant::now();
+            let (status, retry, answer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                send_as(&state, KEY, Some(&[ANCHOR]), Method::POST, PROBES, body),
+            )
+            .await
+            .expect("the credential check waits no longer than the lock_timeout");
+            assert_eq!(
+                (status, retry.as_deref()),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+                "{answer}"
+            );
+            assert_eq!(answer, error("auth_unavailable"));
+            assert!(start.elapsed() >= bound, "{:?}", start.elapsed());
+            holder.rollback().await.unwrap();
+            assert_eq!(rows(db.pool(), "ordered").await, 0);
+            let (status, _, _) =
+                send_as(&state, KEY, Some(mismatched), Method::POST, PROBES, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _, answer) =
+                send_as(&state, KEY, Some(&[ANCHOR]), Method::POST, PROBES, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            assert_eq!(rows(db.pool(), "ordered").await, 1);
+            pool.close().await;
+            db.drop().await;
+        }
+
         /// [`AdminPeer::check_anchor`] on its own: a checked peer passes only
         /// with its credential's own reference; a peer with no credential
         /// row is refused, never passed on to the caller's check; the
@@ -3622,7 +3698,8 @@ mod tests {
         /// keyset version, trust source and policy reads,
         /// `read_as_any_binding` for the instance-identity read, and the
         /// operation reads before the library's authorization): on every
-        /// path of the six read tables (`crate::admin_http::tests::read_paths`), a
+        /// `GET` route of the router
+        /// (`crate::admin_http::tests::registered_read_paths`), a
         /// [`MISMATCHED`] peer is 401 `unauthenticated` where the probe
         /// operator's missing binding answers 403 to a [`MATCHING`] or an
         /// unchecked one; and where a binding answers 200 (or the target
@@ -3640,16 +3717,11 @@ mod tests {
             let state = state_of(&db);
             let (approve, _) = pending_create(&state).await;
             let operation = approve.trim_end_matches("/approve").to_owned();
-            // Every `GET` route of the router: each reaches the store only
-            // through `bounded_read`, which runs the anchored check, so a
-            // read route added later is anchored by construction (pinned in
-            // `service/tests/admin_http_private.rs`) and driven here.
-            let paths = crate::admin_http::tests::read_paths();
-            let mut covered = paths.clone();
-            covered.sort();
-            let mut routed = crate::admin_http::tests::registered_read_paths();
-            routed.sort();
-            assert_eq!(covered, routed, "a GET route this test does not read");
+            // Every `GET` route of the router, from its registration: each
+            // reaches the store only through `bounded_read`, which runs the
+            // anchored check (pinned in `service/tests/admin_http_private.rs`),
+            // and a read route added later is driven here.
+            let paths = crate::admin_http::tests::registered_read_paths();
             let checked = |key: &'static str, path: String, expected: StatusCode| {
                 let state = state.clone();
                 async move {

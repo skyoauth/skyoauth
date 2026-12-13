@@ -191,9 +191,13 @@ fn the_pre_transaction_phases_are_the_tabled_ones() {
 /// in `serve.rs`), `begin_bounded` is called only by `bounded_read`, the
 /// one transaction of every read path (the reads, the approval reads,
 /// `authenticate`), and by `run_write`, a write's, and those two are the
-/// only callers of `check_anchor`. A read route added later reaches the
-/// store through `bounded_read` or fails here; so does a read path that
-/// checks the anchor itself or opens a transaction of its own.
+/// only callers of `check_anchor`; in each, the check comes after the
+/// begin (and in `run_write` before `authenticate_operator`). It is a pin
+/// on the source text: a read path that calls `check_anchor` or
+/// `begin_bounded` itself, or begins a transaction on `state.pool`, fails
+/// here, and the database tests of `write.rs` (`a_mismatched_anchor_is_401_*`)
+/// check the 401s themselves. Not seen here: a fully qualified call
+/// (`AdminPeer::check_anchor(..)`) and a second pool reached otherwise.
 #[test]
 fn every_admin_transaction_begins_with_the_anchored_check() {
     let is_identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -250,30 +254,34 @@ fn every_admin_transaction_begins_with_the_anchored_check() {
     assert_eq!(sites, expected);
     // In `bounded_read`, the bounded transaction is begun before the
     // anchor is checked in it, and the check's refusal is returned (`?`).
-    let operations = squeezed(&read_stripped("admin_http/operations.rs"));
-    let start = operations
-        .find("asyncfnbounded_read(")
-        .expect("operations.rs defines `bounded_read`");
-    let body = &operations[start..];
-    let open = body.find('{').expect("`bounded_read` has a body");
-    let mut depth = 0usize;
-    let end = body[open..]
-        .char_indices()
-        .find_map(|(at, c)| {
-            match c {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-            (depth == 0).then_some(open + at)
-        })
-        .expect("balanced braces");
-    let body = &body[open + 1..end];
+    let body = function_body("admin_http/operations.rs", "bounded_read");
     let begin = body.find("begin_bounded(").expect("`bounded_read` begins");
     let check = body.find(".check_anchor(").expect("`bounded_read` checks");
     assert!(begin < check, "{body}");
     let statement = &body[check..check + body[check..].find(';').expect("a statement")];
     assert!(statement.ends_with(".await?"), "{body}");
+    // In `run_write`, the anchor is checked after the begin and before the
+    // credential (`a_mismatched_anchor_is_401_before_the_write_reads_the_credential`
+    // in `write.rs` is the same order seen from the store).
+    let body = function_body("admin_http/write.rs", "run_write");
+    let begin = body.find("begin_bounded(").expect("`run_write` begins");
+    let check = body.find(".check_anchor(").expect("`run_write` checks");
+    let credential = body
+        .find("authenticate_operator(")
+        .expect("`run_write` authenticates");
+    assert!(begin < check && check < credential, "{body}");
+}
+
+/// The squeezed body of the function `name` in the stripped service source
+/// `file`, between its braces.
+fn function_body(file: &str, name: &str) -> String {
+    let code = squeezed(&read_stripped(file));
+    let start = code
+        .find(&format!("fn{name}"))
+        .unwrap_or_else(|| panic!("{file} defines `{name}`"));
+    let body = &code[start..];
+    let body = &body[body.find('{').expect("a body")..];
+    body[1..closing(body)].to_owned()
 }
 
 /// The index of the bracket that closes the one opening `text` (`(` or
