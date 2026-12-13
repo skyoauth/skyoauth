@@ -445,10 +445,11 @@
 //! it) before they read the text, and now reads too: a number beyond range
 //! clamped, bounds that cannot be rendered `null` for that source alone,
 //! so no stored `proof_bounds` fails a read, and a page never loses its
-//! other sources for one such row. The full replace and its approval read
-//! the locked row with its `proof_bounds` as text too (`lock_source`;
-//! tasks, "S4 write router: open tasks", note (k)), so a row beyond range
-//! or too deep no longer fails them (it was 500). Its class compares the
+//! other sources for one such row. The full replace and its approval lock
+//! the row without fetching its `proof_bounds` at all (`lock_source`, an
+//! empty object in its place that nothing reads; tasks, "S4 write router:
+//! open tasks", note (k)), so a row beyond range or too deep no longer
+//! fails them (it was 500). Its class compares the
 //! stored column in the database, as for every row: no bounds a request
 //! can carry (`serde_json` parsed them, so each number is within `f64`
 //! range and the nesting under 128 levels) are `jsonb`-equal to such
@@ -649,16 +650,17 @@ const STRING_LIST_CHECK: &str = "skyoauth_string_list_check";
 /// `FOR UPDATE`, which blocks foreign-key inserts that reference the source
 /// until the commit (see the module docs, "Order and locks"). The gate
 /// reads the whole row: the class of an update (Q2) and its plan's
-/// `changed` compare every mutable member. `proof_bounds` is read as the
-/// short disable returns it ([`TrustSourceText`]): an empty object, and the
-/// stored one as its `jsonb` text, never decoded as JSON, so stored bounds
+/// `changed` compare every mutable member, but `proof_bounds`, which is not
+/// fetched at all: the statement selects an empty object in its place, a
+/// placeholder that nothing may read, since the class of `proof_bounds` is
+/// decided in the database alone ([`PROOF_BOUNDS_EQUAL`]). So stored bounds
 /// that `serde_json` refuses (a number beyond `f64` range, nesting to its
-/// recursion limit) do not fail the lock; the class compares the stored
-/// column in the database ([`PROOF_BOUNDS_EQUAL`]), never this text.
+/// recursion limit; the tasks' S4 write router note (k)) never fail the
+/// lock, and the stored value, of no bound in size, is never loaded.
 const LOCK_SOURCE: &str = "SELECT id, tenant_id, name, kind, exact_issuer, discovery_url, \
      jwks_keyset_id, cluster_id, token_review_endpoint, ca_bundle_ref, ca_fingerprint, \
      reviewer_credential_ref, review_timeout_ms, audiences, algorithms, \
-     '{}'::jsonb AS proof_bounds, proof_bounds::text AS proof_bounds_text, \
+     '{}'::jsonb AS proof_bounds, \
      assertion_profile, stale_revocation_acknowledged, replay_mode, status, revision \
      FROM trust_source WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE";
 
@@ -1520,29 +1522,26 @@ pub(crate) async fn require_enabled_tenant(
 /// missing row is [`RegistryError::NotFound`] and another revision than
 /// `expected_revision` [`RegistryError::StaleRevision`].
 ///
-/// The stored `proof_bounds` is read as its `jsonb` text and never decoded
-/// as stored (the tasks' S4 write router note (k)): the row's
-/// `proof_bounds` is that text as [`rendered_source`] renders it (for every
-/// row `serde_json` reads, the stored value, as a decode of the column
-/// reads it; a number beyond `f64` range clamped; an empty object for
-/// bounds that cannot be rendered), so a full replace or its approval
-/// reaches every stored row. Nothing in the update reads it: the class and
-/// the plan's `changed` take [`proof_bounds_equal`], the database's `jsonb`
-/// equality of the stored column, and the write and its answer and event
-/// are the new row's.
+/// The stored `proof_bounds` is never fetched (the tasks' S4 write router
+/// note (k)): the returned row's `proof_bounds` is an empty object, a
+/// placeholder that callers must not read, so a full replace or its
+/// approval reaches every stored row, also one whose bounds `serde_json`
+/// refuses. Nothing in the update reads it: the class and the plan's
+/// `changed` take [`proof_bounds_equal`], the database's `jsonb` equality
+/// of the stored column, and the write and its answer and event are the
+/// new row's.
 pub(crate) async fn lock_source(
     transaction: &mut Transaction<'_, Postgres>,
     tenant_id: &str,
     id: &str,
     expected_revision: i64,
 ) -> Result<TrustSource, SourceWriteError> {
-    let stored: TrustSourceText = sqlx::query_as(LOCK_SOURCE)
+    let stored: TrustSource = sqlx::query_as(LOCK_SOURCE)
         .bind(tenant_id)
         .bind(id)
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(RegistryError::NotFound)?;
-    let stored = rendered_source(stored).source;
     if stored.revision != expected_revision {
         return Err(RegistryError::StaleRevision.into());
     }
@@ -1756,7 +1755,8 @@ pub(crate) enum UpdateClass {
 /// Whether the `proof_bounds` of the source `stored`, which this
 /// transaction has locked, equals `proof_bounds` under the database's
 /// `jsonb` equality: exact for every stored number, also one beyond `f64`
-/// precision that the row read into [`TrustSource`] has rounded; key order
+/// precision that a read into [`TrustSource`] would round (the locked row
+/// holds no stored bounds: [`lock_source`]); key order
 /// does not count, and numbers compare by value (`1` equals `1.0`). It
 /// never decodes the stored value, so stored bounds beyond `f64` range or
 /// nested too deep for `serde_json` compare too: unequal to any
@@ -2356,17 +2356,20 @@ mod tests {
             "SELECT status = 'enabled' FROM tenant WHERE id = $1 FOR SHARE"
         );
         // The full stored row: every column `TrustSource` reads, but
-        // `proof_bounds`, an empty object, and the stored one as its `jsonb`
-        // text, never decoded as JSON (`TrustSourceText`; the tasks' S4
-        // write router note (k)).
+        // `proof_bounds`, which is not fetched: an empty object in its place,
+        // a placeholder nothing reads (the tasks' S4 write router note (k)).
         assert!(LOCK_SOURCE.starts_with(
             "SELECT id, tenant_id, name, kind, exact_issuer, discovery_url, jwks_keyset_id, \
              cluster_id, token_review_endpoint, ca_bundle_ref, ca_fingerprint, \
              reviewer_credential_ref, review_timeout_ms, audiences, algorithms, \
-             '{}'::jsonb AS proof_bounds, proof_bounds::text AS proof_bounds_text, \
+             '{}'::jsonb AS proof_bounds, \
              assertion_profile, stale_revocation_acknowledged, replay_mode, status, revision \
              FROM trust_source "
         ));
+        // The stored column is named once, as the placeholder's alias: no
+        // `proof_bounds::text`, no other read of the stored value.
+        assert_eq!(LOCK_SOURCE.matches("proof_bounds").count(), 1);
+        assert!(LOCK_SOURCE.contains("'{}'::jsonb AS proof_bounds,"));
     }
 
     fn object(value: serde_json::Value) -> crate::persistence::registry::JsonObject {

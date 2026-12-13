@@ -546,13 +546,13 @@ codes and their statuses are the admin wire error catalogue's,
   source `PATCH` row in section 7.1). The trust source `GET` and list
   `GET` answer such a row the same way (`null` for that source alone,
   never a 500 for its bounds), so the short disable's one prerequisite,
-  the stored `revision`, is always read there; the full replace keeps its
-  500 (`server_error`, a well-formed body) for a row beyond range or too
-  deep, which it cannot read under its lock; a full replace that echoes
-  the `GET`'s `"proof_bounds":null` of a too-deep row is 400
+  the stored `revision`, is always read there; the full replace reads such a row too,
+  and is widening: no request's bounds equal it (the class compares the
+  stored column in the database, never a decoded copy); a full replace that
+  echoes the `GET`'s `"proof_bounds":null` of a too-deep row is 400
   `invalid_request` (`null` is not an object; the body is checked before
   the store is read), and the clamped bounds of a row beyond range, echoed,
-  meet the 500. A body
+  are a widening change like any other bounds. A body
   with any member more (`acknowledge_widening` included) is a
   full-replace body, whose every member is then required, and a short
   body whose `status` is not `"disabled"` (`"enabled"` with only these two

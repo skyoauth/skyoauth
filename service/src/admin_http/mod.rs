@@ -585,7 +585,8 @@
 //! bounds it cannot render (nested to `serde_json`'s recursion limit of
 //! 128 or deeper, or otherwise undecodable) answer `"proof_bounds": null`.
 //! The reads answer such a row the same way (see "The reads"); the full
-//! replace of a row beyond range or too deep stays 500.
+//! replace reads such a row too, and is widening: no request's bounds
+//! equal it (see `trust::source`, "The short disable").
 //!
 //! The object a create, an update and the approve of either answer is the
 //! source (see "Objects"), built by one type. Before the authorization,
