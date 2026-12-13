@@ -235,8 +235,9 @@ SKYOAUTH_DATABASE_URL=postgres://user:password@host:5432/skyoauth \
   `CaUsedAsEndEntity`. Other `PG*` variables (`PGHOST`, `PGUSER`,
   `PGSSLROOTCERT` and so on) are still read for settings the URL omits; put
   what matters in the URL. The database TLS is sqlx's `rustls` client with
-  the `aws-lc-rs` provider and that provider's default key exchange
-  order, X25519MLKEM768 last (sqlx builds the configuration itself).
+  the `aws-lc-rs` provider; it offers X25519MLKEM768 first, then X25519
+  (sqlx builds the configuration itself, so the service turns on rustls's
+  `prefer-post-quantum` feature to set that order).
 - The migrate URL and the runtime URL are checked and get this TLS default
   each on its own: nothing written in one is inherited by the other, and
   errors name the variable that was read. The ambient `PG*` variables
