@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { CLOCK, EXPECTED_CERTIFICATES, EXPECTED_KEY_FILES, SENTINEL_SAN, TLS_DIR, TLS_FILE, canonicalIp, checkDirectory, checkEnvelope, checkRoot, opensslVersion, pemSections } from './check-tls-fixtures.mjs';
+import { CLOCK, CROSS_PAIRS, EXPECTED_CERTIFICATES, EXPECTED_KEY_FILES, SENTINEL_SAN, TLS_DIR, TLS_FILE, canonicalIp, checkDirectory, checkDocumentedSet, checkEnvelope, checkRoot, opensslVersion, pemSections } from './check-tls-fixtures.mjs';
 import { generate } from './gen-tls-fixtures.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -74,6 +74,16 @@ function forgeClient(prefix, ext) {
   return readFileSync(join(dir, 'leaf.crt'), 'utf8');
 }
 
+// A self-signed P-256 CA certificate with this subject CN, serial (hex)
+// and basic constraints: a look-alike of a documented CA with another key.
+function forgeCa(prefix, cn, serial, bc) {
+  const { dir, run } = opensslIn(prefix);
+  writeFileSync(join(dir, 'req.cnf'), `[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n[dn]\nCN = ${cn}\n[ext]\nbasicConstraints = ${bc}\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n`);
+  run('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', 'ca.key');
+  run('req', '-x509', '-new', '-config', 'req.cnf', '-key', 'ca.key', '-set_serial', `0x${serial}`, '-days', '36500', '-out', 'ca.crt');
+  return readFileSync(join(dir, 'ca.crt'), 'utf8');
+}
+
 // client_ed25519's key, encrypted by openssl pkcs8 with this cipher and
 // password.
 function encryptClientKey(prefix, cipher, password) {
@@ -96,14 +106,79 @@ describe('the committed fixtures', () => {
   test('the CLI exits 0 on them', () => {
     const r = spawnSync(process.execPath, [SCRIPT, '--root', ROOT], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /18 certificates and 6 key files hold their documented properties/);
+    assert.match(r.stdout, /35 certificates and 6 key files hold their documented properties/);
   });
 
   test('the documented set is the one the proposals ask for', () => {
     assert.deepEqual(
       EXPECTED_CERTIFICATES.map((c) => c.name),
-      ['server_ca', 'client_ca', 'unrelated_ca', 'server_localhost', 'server_localhost_ed25519', 'server_sentinel', 'server_wrong_name', 'server_unrelated_ca', 'server_cn_only', 'server_expired', 'server_not_yet_valid', 'server_localhost_p521', 'client_ed25519', 'client_p256', 'client_p384', 'client_rsa2048', 'client_p521', 'client_ed25519_mismatched_key'],
+      [
+        'server_ca',
+        'client_ca',
+        'unrelated_ca',
+        'client_ca_2',
+        'client_ca_rsa',
+        'client_ca_p384',
+        'cross_root_a',
+        'cross_root_b',
+        'client_cross_ca',
+        'client_cross_ca_by_b',
+        'server_localhost',
+        'server_localhost_ed25519',
+        'server_sentinel',
+        'server_wrong_name',
+        'server_unrelated_ca',
+        'server_cn_only',
+        'server_expired',
+        'server_not_yet_valid',
+        'server_localhost_p521',
+        'client_ed25519',
+        'client_p256',
+        'client_p384',
+        'client_rsa2048',
+        'client_p521',
+        'client_ed25519_mismatched_key',
+        'client_expired',
+        'client_unrelated_ca',
+        'client_ca2_ed25519',
+        'client_rsa_ca_ed25519',
+        'client_rsa_ca_p256',
+        'client_p384_ca_ed25519',
+        'client_p384_ca_p256',
+        'client_cross_leaf',
+        'client_rsa8192',
+        'server_localhost_rsa8192',
+      ],
     );
+    assert.deepEqual(
+      EXPECTED_CERTIFICATES.map((c) => `${c.name} ${c.serial}`).filter((x) => /^(client_ca_2|client_ca_rsa|client_ca_p384|cross_root_|client_cross_ca|client_expired|client_unrelated_ca|client_ca2_|client_rsa_ca_|client_p384_ca_|client_cross_leaf|client_rsa8192|server_localhost_rsa8192)/.test(x)),
+      ['client_ca_2 1004', 'client_ca_rsa 1005', 'client_ca_p384 1006', 'cross_root_a 1007', 'cross_root_b 1008', 'client_cross_ca 1009', 'client_cross_ca_by_b 1010', 'client_expired 3006', 'client_unrelated_ca 3007', 'client_ca2_ed25519 3008', 'client_rsa_ca_ed25519 3009', 'client_rsa_ca_p256 3010', 'client_p384_ca_ed25519 3011', 'client_p384_ca_p256 3012', 'client_cross_leaf 3013', 'client_rsa8192 3014', 'server_localhost_rsa8192 2010'],
+    );
+    const ent = (n) => EXPECTED_CERTIFICATES.find((e) => e.name === n);
+    assert.deepEqual(
+      EXPECTED_CERTIFICATES.filter((e) => e.role === 'ca').map((e) => [e.name, e.key_algorithm, e.pathlen, e.issuer]),
+      [
+        ['server_ca', 'P-256', 0, 'server_ca'],
+        ['client_ca', 'P-256', 0, 'client_ca'],
+        ['unrelated_ca', 'P-256', 0, 'unrelated_ca'],
+        ['client_ca_2', 'P-256', 0, 'client_ca_2'],
+        ['client_ca_rsa', 'RSA-2048', 0, 'client_ca_rsa'],
+        ['client_ca_p384', 'P-384', 0, 'client_ca_p384'],
+        ['cross_root_a', 'P-256', 1, 'cross_root_a'],
+        ['cross_root_b', 'P-256', 1, 'cross_root_b'],
+        ['client_cross_ca', 'P-256', 0, 'cross_root_a'],
+        ['client_cross_ca_by_b', 'P-256', 0, 'cross_root_b'],
+      ],
+    );
+    assert.deepEqual(CROSS_PAIRS, [['client_cross_ca', 'client_cross_ca_by_b']]);
+    assert.equal(ent('client_cross_ca').subject, ent('client_cross_ca_by_b').subject);
+    assert.deepEqual(ent('client_cross_leaf').verify.filter((v) => v.via), [
+      { ca: 'cross_root_a', via: 'client_cross_ca', purpose: 'sslclient', result: 'ok' },
+      { ca: 'cross_root_b', via: 'client_cross_ca_by_b', purpose: 'sslclient', result: 'ok' },
+    ]);
+    assert.equal(ent('client_rsa8192').key_algorithm, 'RSA-8192');
+    assert.equal(ent('server_localhost_rsa8192').key_algorithm, 'RSA-8192');
+    assert.deepEqual(ent('server_localhost_rsa8192').san, ent('server_localhost').san);
     assert.deepEqual(
       EXPECTED_KEY_FILES.map((k) => k.name),
       ['client_p256_sec1', 'client_rsa2048_pkcs1', 'client_ed25519_encrypted', 'client_ed25519_two_sections', 'client_ed25519_text_before', 'client_ed25519_text_after'],
@@ -116,8 +191,18 @@ describe('the committed fixtures', () => {
     assert.equal(window('server_localhost'), '2026-01-01T00:00:00Z 2126-01-01T00:00:00Z');
     assert.equal(window('server_ca'), '2026-01-01T00:00:00Z 2126-01-01T00:00:00Z');
     assert.equal(window('server_expired'), '2026-01-01T00:00:00Z 2026-02-01T00:00:00Z');
+    assert.equal(window('client_expired'), '2026-01-01T00:00:00Z 2026-02-01T00:00:00Z');
+    assert.equal(window('cross_root_a'), '2026-01-01T00:00:00Z 2126-01-01T00:00:00Z');
     assert.equal(window('server_not_yet_valid'), '2125-01-01T00:00:00Z 2126-01-01T00:00:00Z');
     assert.ok(SENTINEL_SAN.endsWith('.invalid'));
+  });
+
+  test('the documented set refers only to entries it holds', () => {
+    assert.deepEqual(checkDocumentedSet(), []);
+  });
+
+  test('no CA entry carries a private key, the cross pair included', () => {
+    for (const c of COMMITTED.certificates) if (c.role === 'ca') assert.ok(!('private_key' in c), c.name);
   });
 
   test('every private key is registered as a secret of the transcript check', async () => {
@@ -470,6 +555,160 @@ describe('mutants of the PEM the envelope holds', () => {
   test('a certificate from another generation (a look-alike client CA)', () => {
     const forged = forgeClient('lookalike-', ['basicConstraints=critical,CA:FALSE', 'keyUsage=critical,digitalSignature', 'extendedKeyUsage=clientAuth']);
     assertReports(mutant(['client_ed25519'], (e) => (cert(e, 'client_ed25519').certificate = forged)), /client_ed25519: openssl reads validity/, /client_ed25519: openssl verify at .* against client_ca \(sslclient\) gives (untrusted|openssl error \d+), documented ok/);
+  });
+});
+
+describe('mutants of the documented set', () => {
+  // A copy of the documented set with one reference broken; the check of
+  // the set must name it.
+  const docMutant = (mutate, pairs = CROSS_PAIRS) => {
+    const set = structuredClone(EXPECTED_CERTIFICATES);
+    mutate(new Map(set.map((e) => [e.name, e])), set);
+    return checkDocumentedSet(set, pairs);
+  };
+  const leaf = (m) => m.get('client_cross_leaf');
+  test('a via row naming an unknown certificate', () => {
+    assertReports(docMutant((m) => (leaf(m).verify[1].via = 'client_cross_ca_by_c')), /client_cross_leaf: verify row .* names via client_cross_ca_by_c, which is no certificate entry/);
+  });
+  test('a via row naming a self-signed CA', () => {
+    assertReports(docMutant((m) => (leaf(m).verify[1].via = 'cross_root_b')), /names via cross_root_b, which is not an intermediate/);
+  });
+  test('a via row naming a leaf', () => {
+    assertReports(docMutant((m) => (leaf(m).verify[1].via = 'client_ed25519')), /names via client_ed25519, which is not an intermediate/);
+  });
+  test('a via row naming the intermediate of the other root', () => {
+    assertReports(docMutant((m) => (leaf(m).verify[1].via = 'client_cross_ca')), /names via client_cross_ca, which cross_root_b did not issue \(its issuer is cross_root_a\)/);
+  });
+  test('a verify row naming an unknown CA', () => {
+    assertReports(docMutant((m) => (m.get('client_ca2_ed25519').verify[0].ca = 'client_ca_3')), /client_ca2_ed25519: verify row .* names client_ca_3, which is not a CA entry/);
+  });
+  test('a verify row with an unknown member, or its members out of order', () => {
+    assertReports(docMutant((m) => (leaf(m).verify[0].through = 'x')), /must have the members ca, via, purpose, result/);
+    assertReports(
+      docMutant((m) => {
+        const { ca, via, purpose, result } = leaf(m).verify[0];
+        leaf(m).verify[0] = { via, ca, purpose, result };
+      }),
+      /in that order/,
+    );
+  });
+  test('an issuer that is not a CA entry', () => {
+    assertReports(docMutant((m) => (m.get('client_cross_leaf').issuer = 'client_ed25519')), /client_cross_leaf: issuer client_ed25519 is not a CA entry/);
+  });
+  test('a pathlen other than 0 or 1', () => {
+    assertReports(docMutant((m) => (m.get('cross_root_a').pathlen = 2)), /cross_root_a: pathlen must be 0 or 1, is 2/);
+    assertReports(docMutant((m) => delete m.get('server_ca').pathlen), /server_ca: pathlen must be 0 or 1/);
+  });
+  test('a certified CA with no verify row against its issuer', () => {
+    assertReports(docMutant((m) => (m.get('client_cross_ca').verify = [{ ca: 'cross_root_b', purpose: 'any', result: 'untrusted' }])), /client_cross_ca: a CA certified by cross_root_a must verify ok against it/);
+  });
+  test('a cross pair with another subject', () => {
+    assertReports(docMutant((m) => (m.get('client_cross_ca_by_b').subject = 'CN=skyoauth TEST-ONLY client cross CA B')), /cross pair client_cross_ca, client_cross_ca_by_b: the subjects must be equal/);
+  });
+  test('a cross pair with one issuer or one serial', () => {
+    assertReports(docMutant((m) => (m.get('client_cross_ca_by_b').issuer = 'cross_root_a')), /the issuers must differ/);
+    assertReports(docMutant((m) => (m.get('client_cross_ca_by_b').serial = '1009')), /the serials must differ/);
+  });
+  test('a cross pair with another key algorithm', () => {
+    assertReports(docMutant((m) => (m.get('client_cross_ca_by_b').key_algorithm = 'P-384')), /the key algorithms must be equal/);
+  });
+  test('a cross pair naming a leaf or no entry', () => {
+    assertReports(docMutant(() => {}, [['client_cross_ca', 'client_cross_leaf']]), /cross pair client_cross_ca, client_cross_leaf: both must be CA entries/);
+    assertReports(docMutant(() => {}, [['client_cross_ca', 'client_cross_ca_by_c']]), /both must be CA entries/);
+  });
+});
+
+describe('mutants of the new entries', () => {
+  const swapCert = (to, from) => (e) => (cert(e, to).certificate = cert(e, from).certificate);
+  test('a via row changed in the envelope', () => {
+    assertReports(mutant(['client_cross_leaf'], (e) => (cert(e, 'client_cross_leaf').verify[1].via = 'client_cross_ca')), /client_cross_leaf: verify is/);
+  });
+  test('the via row dropped from the envelope', () => {
+    assertReports(mutant(['client_cross_leaf'], (e) => delete cert(e, 'client_cross_leaf').verify[1].via), /client_cross_leaf: verify is/);
+  });
+  test('the intermediate a via row names is missing from the envelope', () => {
+    assertReports(
+      mutant(['client_cross_leaf'], (e) => e.certificates.splice(e.certificates.indexOf(cert(e, 'client_cross_ca_by_b')), 1)),
+      /certificates: names must be exactly/,
+      /client_cross_leaf: cannot verify against cross_root_b via client_cross_ca_by_b: no such certificate/,
+    );
+  });
+  test('the second intermediate replaced by the first: the leaf no longer verifies under cross_root_b', () => {
+    assertReports(
+      mutant(['client_cross_leaf'], swapCert('client_cross_ca_by_b', 'client_cross_ca')),
+      /client_cross_leaf: openssl verify at .* against cross_root_b via client_cross_ca_by_b \(sslclient\) gives (untrusted|openssl error \d+), documented ok/,
+    );
+  });
+  test('the cross leaf issued by client_ca: it verifies under client_ca and not through the intermediates', () => {
+    assertReports(
+      mutant(['client_cross_leaf'], swapCert('client_cross_leaf', 'client_ed25519')),
+      /client_cross_leaf: openssl verify at .* against cross_root_a via client_cross_ca \(sslclient\) gives (untrusted|openssl error \d+), documented ok/,
+      /client_cross_leaf: openssl verify at .* against client_ca \(sslclient\) gives ok, documented untrusted/,
+    );
+  });
+  test('the stated key algorithm of the RSA CA', () => {
+    assertReports(mutant(['client_ca_rsa'], (e) => (cert(e, 'client_ca_rsa').key_algorithm = 'P-256')), /client_ca_rsa: key_algorithm is "P-256", documented "RSA-2048"/);
+  });
+  test('the P-384 CA swapped for the RSA CA', () => {
+    assertReports(mutant(['client_ca_p384'], swapCert('client_ca_p384', 'client_ca_rsa')), /client_ca_p384: openssl reads key algorithm RSA-2048, documented P-384/);
+  });
+  test('the RSA 8192 leaf swapped for the RSA 2048 one', () => {
+    assertReports(
+      mutant(['client_rsa8192'], (e) => {
+        cert(e, 'client_rsa8192').certificate = cert(e, 'client_rsa2048').certificate;
+        cert(e, 'client_rsa8192').private_key = cert(e, 'client_rsa2048').private_key;
+      }),
+      /client_rsa8192: openssl reads key algorithm RSA-2048, documented RSA-8192/,
+    );
+  });
+  test('a leaf of client_ca as client_ca2_ed25519: the mismatch case does not hold', () => {
+    assertReports(
+      mutant(['client_ca2_ed25519'], swapCert('client_ca2_ed25519', 'client_ed25519')),
+      /client_ca2_ed25519: openssl verify at .* against client_ca_2 \(sslclient\) gives untrusted, documented ok/,
+      /client_ca2_ed25519: openssl verify at .* against client_ca \(sslclient\) gives ok, documented untrusted/,
+    );
+  });
+  test('a good certificate as client_expired', () => {
+    assertReports(mutant(['client_expired'], swapCert('client_expired', 'client_ed25519')), /client_expired: openssl reads validity/, /against client_ca \(sslclient\) gives ok, documented expired/);
+  });
+  test('client_expired verified at 2026-01-15: the time is the clock', () => {
+    assertReports(checkEnvelope(copy(), { only: new Set(['client_expired']), at: '2026-01-15T00:00:00Z' }), /client_expired: openssl verify at 2026-01-15T00:00:00Z against client_ca \(sslclient\) gives ok, documented expired/);
+  });
+  for (const [label, bc] of [['pathlen:0', 'critical,CA:TRUE,pathlen:0'], ['no path length', 'critical,CA:TRUE']]) {
+    test(`a cross root with ${label} (documented pathlen:1)`, () => {
+      const forged = forgeCa(`root-${label.replace(/\W/g, '')}-`, 'skyoauth TEST-ONLY cross root A', '1007', bc);
+      const errors = mutant(['cross_root_a'], (e) => (cert(e, 'cross_root_a').certificate = forged));
+      assertReports(errors, /cross_root_a: basic constraints must be critical with CA:TRUE, pathlen:1/);
+      assert.ok(!errors.some((m) => /key usage must be|openssl reads subject|openssl reads serial/.test(m)), errors.join('\n'));
+    });
+  }
+  test('an intermediate with pathlen:1 (documented pathlen:0)', () => {
+    // A look-alike, self-signed: the issuer checks fail too.
+    const forged = forgeCa('inter-', 'skyoauth TEST-ONLY client cross CA', '1009', 'critical,CA:TRUE,pathlen:1');
+    assertReports(
+      mutant(['client_cross_ca'], (e) => (cert(e, 'client_cross_ca').certificate = forged)),
+      /client_cross_ca: basic constraints must be critical with CA:TRUE, pathlen:0/,
+      /client_cross_ca: openssl reads issuer "CN=skyoauth TEST-ONLY client cross CA", documented "CN=skyoauth TEST-ONLY cross root A" \(cross_root_a\)/,
+      /client_cross_ca: openssl verify at .* against its documented issuer cross_root_a gives (untrusted|openssl error \d+), not ok/,
+    );
+  });
+  test('an intermediate certified by the other root', () => {
+    assertReports(
+      mutant(['client_cross_ca'], swapCert('client_cross_ca', 'client_cross_ca_by_b')),
+      /client_cross_ca: openssl reads issuer "CN=skyoauth TEST-ONLY cross root B"/,
+      /client_cross_ca: openssl verify at .* against its documented issuer cross_root_a gives untrusted, not ok/,
+      /cross pair client_cross_ca, client_cross_ca_by_b: openssl reads the same issuer/,
+      /cross pair client_cross_ca, client_cross_ca_by_b: openssl reads the same serial 1010/,
+    );
+  });
+  test('a cross pair with two keys', () => {
+    const forged = forgeCa('pairkey-', 'skyoauth TEST-ONLY client cross CA', '1010', 'critical,CA:TRUE,pathlen:0');
+    const errors = mutant(['client_cross_ca_by_b'], (e) => (cert(e, 'client_cross_ca_by_b').certificate = forged));
+    assertReports(errors, /cross pair client_cross_ca, client_cross_ca_by_b: openssl reads two public keys, documented the same key/);
+    assert.ok(!errors.some((m) => /the subjects|the same issuer|the same serial/.test(m)), errors.join('\n'));
+  });
+  test('a cross pair with two subjects', () => {
+    assertReports(mutant(['client_cross_ca_by_b'], swapCert('client_cross_ca_by_b', 'client_ca_2')), /cross pair client_cross_ca, client_cross_ca_by_b: openssl reads the subjects .*, documented equal/, /openssl reads two public keys/);
   });
 });
 
