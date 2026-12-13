@@ -3784,11 +3784,27 @@ mod tests {
         L: AcceptSource + Send + Sync + 'static,
         H: Fn(TcpStream) -> stub::Handshaking + Send + 'static,
     {
+        spawn_loop_with(echo_router(), source, addr, handshake, limits, gauge)
+    }
+
+    /// [`spawn_loop`] with `router` in place of [`echo_router`].
+    fn spawn_loop_with<L, H>(
+        router: Router,
+        source: L,
+        addr: SocketAddr,
+        handshake: H,
+        limits: ServeLimits,
+        gauge: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Served
+    where
+        L: AcceptSource + Send + Sync + 'static,
+        H: Fn(TcpStream) -> stub::Handshaking + Send + 'static,
+    {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(serve_loop(
             source,
             handshake,
-            echo_router(),
+            router,
             long(),
             limits,
             async move {
@@ -3912,6 +3928,68 @@ mod tests {
         assert_eq!(calls_of(&calls).len(), 1, "no accept after the shutdown");
     }
 
+    /// A shutdown is taken before a ready accept: a loop whose shutdown has
+    /// resolved before its first poll, over a listener whose every accept
+    /// is ready at once (failing), ends with no accept call. Run 32 times,
+    /// so a loop that picked its branch at random would make a call in one
+    /// of them all but surely.
+    #[tokio::test]
+    async fn a_ready_source_is_not_accepted_from_after_the_shutdown() {
+        for round in 0..32 {
+            let (source, addr, calls) = Scripted::bind(usize::MAX).await;
+            let gauge = Arc::default();
+            let served = spawn_loop(source, addr, stub::handshake(peers()), limits(), &gauge);
+            // The loop's task has not run yet (one thread): the shutdown
+            // resolves before its first poll.
+            tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+                .await
+                .expect("the loop ends at its shutdown")
+                .unwrap();
+            assert_eq!(calls_of(&calls).len(), 0, "round {round}: no accept");
+        }
+    }
+
+    /// Accepting is not throttled: three connections queued before the
+    /// loop runs are accepted back to back with no virtual time passing,
+    /// the third refused at its admission (the handshake sub-budget of a
+    /// limit of 8 connections is 2, both held by the first two, whose
+    /// tasks have not run yet), and the accept after that refusal is made
+    /// at once too. The first two are then served, the third closed
+    /// unanswered.
+    #[tokio::test(start_paused = true)]
+    async fn queued_connections_are_accepted_without_a_backoff() {
+        let (source, addr, calls) = Scripted::bind(0).await;
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let mut client = Client::connect(addr, "alpha").await;
+            client.send("GET", OPERATORS, "").await;
+            clients.push(client);
+        }
+        let limits = limits().with_max_connections(8).unwrap();
+        let start = tokio::time::Instant::now();
+        let gauge = Arc::default();
+        let served = spawn_loop(source, addr, stub::handshake(peers()), limits, &gauge);
+        let [first, second, third] = &mut clients[..] else {
+            unreachable!("three clients");
+        };
+        assert_eq!(first.answer().await.body, "key-alpha");
+        assert_eq!(second.answer().await.body, "key-alpha");
+        assert_eq!(
+            third.until_closed(Duration::from_secs(5)).await,
+            Some(Vec::new()),
+            "the third is refused at its admission, unanswered"
+        );
+        let made = calls_of(&calls);
+        assert!(made.len() >= 4, "{} accept calls", made.len());
+        for (index, at) in made[..4].iter().enumerate() {
+            assert_eq!(*at, start, "accept call {index} after {:?}", *at - start);
+        }
+        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+            .await
+            .expect("the loop ends at its shutdown")
+            .unwrap();
+    }
+
     /// With no shutdown, the loop reaps each ended connection task as it
     /// runs: one connection held open counts one task, twelve opened and
     /// closed one after the other (six times the limit of two, so each
@@ -3983,26 +4061,37 @@ mod tests {
     }
 
     /// The drain reaps every task: an idle connection, closed at once, and
-    /// a request held past the drain's grace, aborted; the gauge reads zero
-    /// once the loop has ended.
+    /// a request held in its handler (never released) past the drain's
+    /// grace, aborted at it; the gauge reads zero once the loop has ended.
     #[tokio::test]
     async fn the_drain_reaps_every_task() {
-        let limits = limits()
-            .with_drain_grace(Duration::from_millis(300))
-            .unwrap();
+        let grace = Duration::from_millis(300);
+        let limits = limits().with_drain_grace(grace).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let hold = Hold::default();
+        let router = Router::new()
+            .route(OPERATORS, get(who))
+            .route(OPERATOR, get(hold.handler()));
         let gauge = Arc::default();
-        let served = spawn_loop(listener, addr, stub::handshake(peers()), limits, &gauge);
+        let handshake = stub::handshake(peers());
+        let served = spawn_loop_with(router, listener, addr, handshake, limits, &gauge);
         let mut idle = Client::connect(addr, "alpha").await;
         assert_eq!(idle.request("GET", OPERATORS, "").await.status, 200);
         let mut held = Client::connect(addr, "beta").await;
-        held.send("GET", "/admin/v1/operators/5000", "").await;
+        held.send("GET", "/admin/v1/operators/x_1", "").await;
+        hold.entered().await;
         until_held(&gauge, 2).await;
-        tokio::time::timeout(Duration::from_secs(5), served.shutdown())
+        let start = Instant::now();
+        tokio::time::timeout(grace + Duration::from_secs(5), served.shutdown())
             .await
             .expect("the drain ends at its grace")
             .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= grace,
+            "the held request was aborted at {elapsed:?}"
+        );
         assert_eq!(gauge.load(Ordering::SeqCst), 0, "every task reaped");
         assert_eq!(
             held.until_closed(Duration::from_secs(2)).await,
