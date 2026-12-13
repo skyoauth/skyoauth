@@ -385,6 +385,17 @@ proposal adds none (E7).
   egress create and enable over the admin read router's approve route and
   receives the entry). The request routes stay later.
 
+- `service/tests/ungated_writes_private.rs` (protected; the test session
+  edits it): the approval's entry writes change the private writer caller
+  inventory, which rejects unexpected callers. The code PR shares the
+  post-authorization write steps between the direct write and the
+  approval, and checks their visibility and their exact callers in the same
+  PR.
+- The gate-off callers of the egress writes in the demo journeys (M1a-3,
+  M1a-8 and M1a-9 read `.row` and `.event` of the result directly): with the
+  `Gated` return type they require `Gated::Applied` instead (E3), updated in
+  the same PR.
+
 The `/admin/v1/egress-allowlist` request routes stay unserved by that PR
 (open question 1); the approve route and its response are part of it.
 
