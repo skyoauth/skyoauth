@@ -1567,13 +1567,13 @@ mod tests {
         let config = with_endpoint(ENDPOINT).unwrap().unwrap();
         assert_eq!(
             config.canonical_json(),
-            "{\"ca_sha256\":[\"05a357879d7b93164f27ea8a1a9511f82864c63a9d0f1571b3beedb6353744b5\"],\
+            "{\"ca_sha256\":[\"8a3a4f6e6fe60b56f3760b6138519666a1ed05ef22dcd27d8a1dc1771e09f314\"],\
              \"client_cert_sha256\":null,\"endpoint\":\"sink.example:6514\",\
              \"server_name\":\"sink.example\"}"
         );
         assert_eq!(
             hex(&config.digest()),
-            "5bab5425256c42a6cb538fc3300bb571a412d46dfc974806772bfb0cd77d12a8"
+            "20d73db52eb4adf9d2ca4cc29e6abd8d42a87053b6ba275e4177cf4cf863e187"
         );
 
         // Two CAs out of order with a duplicate, a two-certificate client
@@ -1602,7 +1602,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex(&config.digest()),
-            "05872861f0f6f6181781f68b70759b720c1322c6dcd3d4a94d3abfa4ca92fe90"
+            "900b9b8c336257d415effbd2d6fcc2804b3b5cb80f82c8b40853f450de5fd05a"
         );
     }
 

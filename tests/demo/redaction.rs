@@ -2777,11 +2777,28 @@ fn the_committed_test_keys_are_refused() {
         .map(|(label, _)| label.as_str())
         .collect();
     assert!(labels.contains(&"recovery.test-key.json keys[0].seed"));
-    assert!(labels.contains(&"tls.test-key.json certificates[10].private_key"));
+    // The key is found by its certificate's name, so a fixture added before
+    // it moves the index and not this test.
+    let fixture: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("conformance/fixtures/_tls/tls.test-key.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let index = fixture["certificates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["name"] == "server_localhost")
+        .expect("a server_localhost certificate");
+    let tls_label = format!("tls.test-key.json certificates[{index}].private_key");
+    assert!(labels.contains(&tls_label.as_str()));
     let (_, tls) = secrets
         .entries
         .iter()
-        .find(|(label, _)| label == "tls.test-key.json certificates[10].private_key")
+        .find(|(label, _)| *label == tls_label)
         .unwrap();
     let body_line = tls
         .iter()
@@ -2798,9 +2815,7 @@ fn the_committed_test_keys_are_refused() {
         ];
         let problems = check(&records, &[], &secrets);
         assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("tls.test-key.json certificates[10].private_key")),
+            problems.iter().any(|p| p.contains(&tls_label)),
             "{problems:?}"
         );
     }
