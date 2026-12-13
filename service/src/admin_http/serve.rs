@@ -3870,21 +3870,33 @@ mod tests {
     }
 
     /// After three failed accepts, each a backoff after the last, the
-    /// loop accepts a connection (queued before it ran) and serves it.
+    /// loop accepts a connection (queued before it ran) and serves it. The
+    /// call times are virtual, read once the fourth accept has started;
+    /// the answer is then awaited in real time (a paused clock would jump
+    /// to the next timer while the runtime idles on the socket).
     #[tokio::test(start_paused = true)]
     async fn after_failed_accepts_the_loop_serves_the_next_connection() {
         const FAILURES: u32 = 3;
         let (source, addr, calls) = Scripted::bind(FAILURES as usize).await;
+        // No timer is pending yet, so this real I/O cannot advance the clock.
         let mut client = Client::connect(addr, "alpha").await;
         client.send("GET", OPERATORS, "").await;
         let start = tokio::time::Instant::now();
         let gauge = Arc::default();
         let served = spawn_loop(source, addr, stub::handshake(peers()), limits(), &gauge);
+        // Steps of virtual time, bounded, until the fourth accept starts.
+        while calls_of(&calls).len() <= FAILURES as usize {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{} accept calls in 5 s of virtual time",
+                calls_of(&calls).len()
+            );
+            tokio::time::sleep(ACCEPT_BACKOFF / 5).await;
+        }
+        let made = calls_of(&calls);
+        tokio::time::resume();
         let answer = client.answer().await;
         assert_eq!((answer.status, answer.body.as_str()), (200, "key-alpha"));
-        let answered = start.elapsed();
-        assert!(answered >= ACCEPT_BACKOFF * FAILURES, "{answered:?}");
-        let made = calls_of(&calls);
         assert!(
             made.len() > FAILURES as usize,
             "{} accept calls",
@@ -4177,15 +4189,11 @@ mod tests {
         assert!(idle.until_closed(Duration::from_secs(2)).await.is_some());
     }
 
-    /// Lets the test know the request has entered, waits until released,
-    /// then panics: the connection task's panic, at a time of the test's
-    /// choosing.
-    async fn panics_when_released(
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    ) -> String {
-        entered.notify_one();
-        release.notified().await;
+    /// Waits for `held` (a [`Hold`] handler's answer, given once the test
+    /// releases it), then panics: the connection task's panic, at a time
+    /// of the test's choosing.
+    async fn panic_after(held: Answering) -> String {
+        let _ = held.await;
         panic!("a scripted panic of an admin request during the drain");
     }
 
@@ -4200,29 +4208,19 @@ mod tests {
         let capture = crate::audit_sink::test_logs::Capture::start();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let handler = {
-            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-            move |_: AdminPeer| -> Answering {
-                Box::pin(panics_when_released(
-                    Arc::clone(&entered),
-                    Arc::clone(&release),
-                ))
-            }
-        };
+        let hold = Hold::default();
+        let held = hold.handler();
+        let handler = move |peer: AdminPeer| -> Answering { Box::pin(panic_after(held(peer))) };
         let router = Router::new().route(OPERATOR, get(handler));
         let gauge = Arc::default();
         let handshake = stub::handshake(peers());
         let served = spawn_loop_with(router, listener, addr, handshake, limits(), &gauge);
         let mut client = Client::connect(addr, "alpha").await;
         client.send("GET", "/admin/v1/operators/x_1", "").await;
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("the request enters its handler within 5 s");
+        hold.entered().await;
         until_held(&gauge, 1).await;
         let task = served.shutdown();
-        release.notify_one();
+        hold.release();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the drain ends once the task has panicked")
