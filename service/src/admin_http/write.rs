@@ -728,9 +728,9 @@ mod tests {
 
     use super::*;
     use crate::admin_http::{
-        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, ErrorCode, IDENTITY_READ_ROUTES, INSTANCE_OPERATIONS,
-        KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES, SOURCE_READ_ROUTES,
-        admin_router, finish, routes,
+        ADMIN_ROUTES, ADMIN_WRITE_ROUTES, EGRESS_READ_ROUTES, ErrorCode, IDENTITY_READ_ROUTES,
+        INSTANCE_OPERATIONS, KEYSET_READ_ROUTES, OPERATOR_READ_ROUTES, POLICY_READ_ROUTES,
+        SOURCE_READ_ROUTES, admin_router, finish, routes,
     };
     use crate::operation::SystemClock;
 
@@ -1520,19 +1520,21 @@ mod tests {
     /// write method that `writes` lists for it (`Some(true)`) and for the
     /// `GET` of a read of [`ADMIN_ROUTES`], [`OPERATOR_READ_ROUTES`],
     /// [`KEYSET_READ_ROUTES`], [`SOURCE_READ_ROUTES`],
-    /// [`POLICY_READ_ROUTES`] or [`IDENTITY_READ_ROUTES`] (`Some(false)`),
-    /// the fallback (404) for any
+    /// [`POLICY_READ_ROUTES`], [`IDENTITY_READ_ROUTES`] or
+    /// [`EGRESS_READ_ROUTES`] (`Some(false)`), the fallback (404) for any
     /// other method (`None`). Built from the tables, so a path that is a
     /// read and a write (an operator list and its create, the keyset
     /// versions read and their create, a trust source read and its write,
-    /// the policy's read and its toggle) expects both handlers.
+    /// an egress allowlist read and its write, the policy's read and its
+    /// toggle) expects both handlers.
     fn handled_by(route: &str, writes: &[(Method, &str)], method: &Method) -> Option<bool> {
         let read = ADMIN_ROUTES.contains(&route)
             || OPERATOR_READ_ROUTES.contains(&route)
             || KEYSET_READ_ROUTES.contains(&route)
             || SOURCE_READ_ROUTES.contains(&route)
             || POLICY_READ_ROUTES.contains(&route)
-            || IDENTITY_READ_ROUTES.contains(&route);
+            || IDENTITY_READ_ROUTES.contains(&route)
+            || EGRESS_READ_ROUTES.contains(&route);
         if writes
             .iter()
             .any(|(write, path)| *path == route && write == method)
@@ -1634,6 +1636,7 @@ mod tests {
             r#"{"public_jwks":{"keys":[{"kty":"EC","kid":"k1","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]},"effective_at":0,"expires_at":null,"status":"enabled","provenance":{}}"#
         } else if route == crate::admin_http::KEYSET_VERSION
             || route == crate::admin_http::OPERATOR_ROLE
+            || route == crate::admin_http::EGRESS_ENTRY
         {
             r#"{"status":"disabled","expected_revision":1}"#
         } else if route == crate::admin_http::OPERATORS
@@ -1646,6 +1649,8 @@ mod tests {
             r#"{"status":"disabled"}"#
         } else if route == crate::admin_http::OPERATOR_ROLES {
             r#"{"admin_id":"adm_1","role":"auditor","tenant_id":null}"#
+        } else if route == crate::admin_http::EGRESS_ALLOWLIST {
+            r#"{"purpose":"jwks","exact_destination":"https://idp.example/jwks","status":"enabled"}"#
         } else if route == crate::admin_http::TRUST_SOURCES {
             r#"{"name":"s","kind":"uploaded_jwks","exact_issuer":"https://i.example","discovery_url":null,"jwks_keyset_id":"ks_1","token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a"],"algorithms":["ES256"],"proof_bounds":{},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":null,"replay_mode":"reusable","status":"enabled"}"#
         } else if route == crate::admin_http::TRUST_SOURCE {
@@ -1675,6 +1680,7 @@ mod tests {
                 ("xcredential", "xcreden%00tial"),
                 ("xbinding", "xbin%00ding"),
                 ("xsource", "xsou%00rce"),
+                ("xentry", "xen%00try"),
             ] {
                 if path.contains(segment) {
                     refused.push(path.replacen(segment, with_nul, 1));
@@ -2641,8 +2647,8 @@ mod tests {
         /// Every `GET` reads in a bounded transaction: a session that holds
         /// a lock the read's credential lookup waits for (an `ACCESS
         /// EXCLUSIVE` lock of `admin_credential`, as a migration's) delays
-        /// every path of the six read tables
-        /// (`crate::admin_http::tests::read_paths`, the sixteen read
+        /// every path of the seven read tables
+        /// (`crate::admin_http::tests::read_paths`, the eighteen read
         /// routes, checked to be exactly the router's `GET` routes) by the
         /// `lock_timeout`, or by the `statement_timeout` when that is the
         /// shorter, within [200 ms, 2 s) (the S7 note, 2(c)), 503
@@ -2671,7 +2677,7 @@ mod tests {
             let mut routed = crate::admin_http::tests::registered_read_paths();
             routed.sort();
             assert_eq!(covered, routed, "a GET route this test does not read");
-            assert_eq!(paths.len(), 16, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 18, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let state_with = |lock, statement| {
                 AdminState::new(pool.clone(), Arc::new(Fixed))
@@ -4045,7 +4051,7 @@ mod tests {
             let ceiling = Duration::from_secs(2);
             let long = Duration::from_secs(30);
             let paths = crate::admin_http::tests::read_paths();
-            assert_eq!(paths.len(), 16, "a read route added: {paths:?}");
+            assert_eq!(paths.len(), 18, "a read route added: {paths:?}");
             let pool = untimed_pool(&db, 2).await;
             let mut holder = db.pool().begin().await.unwrap();
             sqlx::raw_sql("LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")

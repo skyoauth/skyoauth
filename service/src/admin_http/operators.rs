@@ -179,8 +179,9 @@ pub(super) struct RolesPage {
 }
 
 /// The request of a [`crate::admin`] write: the authenticated identity,
-/// the state's generator and the request's time.
-fn admin_request<'a, const N: usize>(call: &WriteCall<'a, N>) -> AdminRequest<'a> {
+/// the state's generator and the request's time (the egress routes'
+/// too).
+pub(super) fn admin_request<'a, const N: usize>(call: &WriteCall<'a, N>) -> AdminRequest<'a> {
     AdminRequest {
         public_identity: call.public_identity,
         ids: call.generator,
@@ -192,8 +193,9 @@ fn admin_request<'a, const N: usize>(call: &WriteCall<'a, N>) -> AdminRequest<'a
 const NO_IDS: [IdKind; 0] = [];
 
 /// A gated write's answer: the applied row, as `applied` wraps it, or the
-/// pending instance operation (202), read back in the write's transaction.
-async fn gated<T, O>(
+/// pending instance operation (202), read back in the write's transaction
+/// (the egress routes' too).
+pub(super) async fn gated<T, O>(
     transaction: &mut Transaction<'static, Postgres>,
     gated: Gated<T>,
     applied: impl FnOnce(T) -> Result<Written<O, OperationBody>, RegistryError>,

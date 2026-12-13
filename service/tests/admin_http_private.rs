@@ -475,6 +475,7 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "identity.rs",
         "keysets.rs",
         "sources.rs",
+        "egress.rs",
         "objects.rs",
         "mod.rs",
     ] {

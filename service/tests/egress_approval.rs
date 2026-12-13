@@ -16,7 +16,7 @@
 //! `FOR NO KEY UPDATE`, so an enable's approval and a disable serialize on
 //! it, and a source approval and an enable's approval do not deadlock); the
 //! runtime role; and the admin router's approve route, which answers the
-//! approved entry (the egress request routes are not served yet).
+//! approved entry (the request routes are `admin_http_egress.rs`'s).
 //!
 //! Every helper here commits the outer transaction even when the call
 //! returned an error, so each refusal also shows that the call's savepoint
