@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
 use skyoauth_service::admin::{AdminRequest, GrantCreate};
+use skyoauth_service::identity::canonical_public_identity;
 use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
 use skyoauth_service::persistence::{
     PgPool,
@@ -221,7 +222,7 @@ pub(super) fn binding_input(
 // Setup
 
 /// One operator: an enabled identity `admin_id`, its enabled credential of
-/// `wire_fixture::key(seed)` under [`TRUST_ANCHOR`], and its enabled
+/// `canonical_public_identity` of [`spki`]`(seed)` under [`TRUST_ANCHOR`], and its enabled
 /// binding `binding_id` of `role` in `tenant` (`None`: the instance),
 /// created at the wire fixture's bootstrap time. These are direct registry
 /// writes, setup that omits audit events (audited enrolment and role writes
@@ -255,7 +256,7 @@ pub(super) async fn operator(
         &NewAdminCredential {
             id: credential_id.clone(),
             admin_id: admin_id.clone(),
-            public_identity: wire_fixture::key(seed),
+            public_identity: canonical_public_identity(&spki(seed)).unwrap(),
             trust_anchor_ref: TRUST_ANCHOR.into(),
             status: Status::Enabled,
         },
