@@ -104,7 +104,11 @@
 //! replicas, one consumption) and `demo::m1a_9` (M1a-9, `single_use`
 //! refused; its test recovery key is shared with `demo::m1a_3`,
 //! `demo::m1a_4`, `demo::m1a_6` and `demo::m1a_8`, its control source with
-//! `demo::m1a_6`). A journey's
+//! `demo::m1a_6`). `demo::helpers` holds what several journeys each had a
+//! copy of (a sequential ID, string lists and JSON objects, the
+//! fixed clock of `demo::m1a_3` and `demo::m1a_9`, unpadded base64url, the
+//! "nothing written" line after a refusal and the bare-writer operator);
+//! it is a helper module, with no tests of its own. A journey's
 //! tests run it on fresh databases and compare its transcript with its
 //! golden and across two runs. They are not scenario tests either: no name
 //! matches `a\d\d_`, and the registry does not list them.
@@ -206,6 +210,8 @@ mod harness {
 }
 
 mod demo {
+    #[path = "helpers.rs"]
+    mod helpers;
     #[path = "m1a_3.rs"]
     mod m1a_3;
     #[path = "m1a_4.rs"]

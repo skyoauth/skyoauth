@@ -67,7 +67,8 @@
 //! a cancel and a reject change only `administrative_operation`,
 //! `audit_event` and `audit_chain_head`, and an approval those and its
 //! target's table. A refusal
-//! leaves every table as it was ([`unchanged_line`]). Every transaction is
+//! leaves every table as it was ([`unchanged_line`], `demo::helpers`, as
+//! every helper this journey shares with others). Every transaction is
 //! committed whatever the call returned (as `security::a48` does), so a
 //! savepoint's leftovers would show.
 //!
@@ -105,7 +106,7 @@ use skyoauth_service::admin::{self, AdminRequest, Audited, EgressEntryCreate};
 use skyoauth_service::admin_http::{
     AdminState, INSTANCE_OPERATION, INSTANCE_SECURITY_POLICY, TENANT_OPERATION, admin_router,
 };
-use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
+use skyoauth_service::ids::{IdKind, test_support::SequentialIds};
 use skyoauth_service::jwk::{DEFAULT_ALLOWED_ALGORITHMS, JwkError, JwkSetError, ValidatedKeyset};
 use skyoauth_service::operation::{
     Applied, ApprovalEcho, ApprovalError, ApprovalIds, ApprovalScope, Clock, Gated,
@@ -117,8 +118,7 @@ use skyoauth_service::persistence::{
     PgPool,
     registry::{
         self, AdminRole, AssertionProfile, BootstrapRequest, EgressAllowlistEntry, EgressPurpose,
-        JsonObject, NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewTenant,
-        NewTrustKeyset, NewTrustSource, Page, RegistryError, ReplayMode, Status,
+        NewTenant, NewTrustKeyset, NewTrustSource, Page, RegistryError, ReplayMode, Status,
         TrustKeysetVersion, TrustSourceKind, bootstrap_instance,
     },
 };
@@ -127,10 +127,11 @@ use skyoauth_service::trust::{
     submit_create_version, validate_upload,
 };
 
+use super::helpers::{TRUST_ANCHOR, base64url, new_id, object, operator, strings, unchanged_line};
 use super::m1a_9::test_recovery_public_key;
 use super::redaction::Secrets;
 use super::runner::{self, Journey, Transcript, count};
-use crate::security::ledger::{Ledger, assert_unchanged, audit_head, ledger};
+use crate::security::ledger::{Ledger, audit_head, ledger};
 use crate::security::source_rows;
 use crate::security::wire_fixture::{FixedClock, at, get_with, key};
 
@@ -148,7 +149,6 @@ const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-000000000004";
 const FIRST: u8 = 0x41;
 const SECOND: u8 = 0x42;
 const TRUST: u8 = 0x43;
-const TRUST_ANCHOR: &str = "deployment/operator-ca";
 
 /// The two partner CIs: their issuers and discovery documents, each with
 /// an egress allowlist entry.
@@ -179,21 +179,6 @@ const PRIVATE_D: &str = "placeholder-not-a-private-scalar";
 
 const DAY: u64 = 86_400;
 
-fn new_id(ids: &SequentialIds, kind: IdKind) -> String {
-    ids.new_id(kind).expect("a sequential ID")
-}
-
-fn strings(values: &[&str]) -> Vec<String> {
-    values.iter().map(|value| value.to_string()).collect()
-}
-
-fn object(value: Value) -> JsonObject {
-    match value {
-        Value::Object(map) => map,
-        other => panic!("not an object: {other}"),
-    }
-}
-
 /// A time as a transcript shows it: whole days after bootstrap.
 fn day(time: SystemTime) -> String {
     let seconds = time
@@ -213,39 +198,8 @@ impl Clock for ApproveClock {
     }
 }
 
-/// Unpadded base64url (RFC 4648 §5) of `bytes`: how the router writes a
-/// request digest. Compared, never shown.
-fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
-        for i in 0..=chunk.len() {
-            out.push(char::from(
-                ALPHABET[((group >> (18 - 6 * i)) & 0x3f) as usize],
-            ));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // What changed
-
-/// The line a transcript shows after a refusal, once every table and the
-/// audit chain are found as `before` left them ([`assert_unchanged`]).
-/// Panics otherwise.
-async fn unchanged_line(pool: &PgPool, what: &str, before: &Ledger) -> String {
-    let after = ledger(pool).await;
-    assert_unchanged(what, before, &after);
-    format!(
-        "written: nothing (every table row for row as before; audit chain intact, last sequence {})",
-        count(after.head)
-    )
-}
 
 /// The tables a pending request changes: its operation, its event and the
 /// audit chain's head, and nothing else.
@@ -671,58 +625,6 @@ fn revoke_ids(ids: &SequentialIds) -> (String, String) {
 // ---------------------------------------------------------------------------
 // Setup helpers
 
-/// One operator: an enabled identity, its enabled credential of
-/// `key(seed)` and its enabled binding of `role` in `tenant` (`None`: the
-/// instance), with the bare registry writers.
-async fn operator(
-    pool: &PgPool,
-    ids: &SequentialIds,
-    seed: u8,
-    role: AdminRole,
-    tenant: Option<&str>,
-) -> String {
-    let (admin_id, credential_id, binding_id) = (
-        new_id(ids, IdKind::AdminIdentity),
-        new_id(ids, IdKind::AdminCredential),
-        new_id(ids, IdKind::AdminRoleBinding),
-    );
-    registry::test_support::create_admin_identity(
-        pool,
-        &NewAdminIdentity {
-            id: admin_id.clone(),
-            status: Status::Enabled,
-            created_at: at(0),
-        },
-    )
-    .await
-    .unwrap();
-    registry::test_support::create_admin_credential(
-        pool,
-        &NewAdminCredential {
-            id: credential_id,
-            admin_id: admin_id.clone(),
-            public_identity: key(seed),
-            trust_anchor_ref: TRUST_ANCHOR.into(),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-    registry::test_support::create_admin_role_binding(
-        pool,
-        &NewAdminRoleBinding {
-            id: binding_id,
-            admin_id: admin_id.clone(),
-            role,
-            tenant_id: tenant.map(Into::into),
-            status: Status::Enabled,
-        },
-    )
-    .await
-    .unwrap();
-    admin_id
-}
-
 /// The egress allowlist entry of `destination`, created by the first
 /// `security_admin`, acknowledged as widening; panics unless it applies.
 async fn egress_entry(
@@ -935,8 +837,8 @@ async fn journey(pool: &PgPool) -> Transcript {
     )
     .await
     .unwrap();
-    let second = operator(pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
-    let trust_admin = operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
+    let (second, _) = operator(pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
+    let (trust_admin, _) = operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
     t.output(&[
         format!("tenant: {tenant}"),
         format!("security_admin: {second} (the second)"),
