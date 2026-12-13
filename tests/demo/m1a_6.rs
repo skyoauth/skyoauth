@@ -517,9 +517,10 @@ async fn journey(pool: &PgPool, secrets: &mut Secrets) -> Transcript {
     t.command(
         "registry::test_support::create_admin_identity, _credential, _role_binding (three operators)",
     );
-    let (auditor, _) = operator(pool, &ids, AUDITOR, AdminRole::Auditor, None).await;
-    let (trust_admin, _) = operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
-    let (second, second_binding) =
+    let (auditor, _, _) = operator(pool, &ids, AUDITOR, AdminRole::Auditor, None).await;
+    let (trust_admin, _, _) =
+        operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
+    let (second, second_binding, _) =
         operator(pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
     t.output(&[
         format!("auditor: {auditor}, of the instance"),
