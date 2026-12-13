@@ -33,7 +33,11 @@
 //! 2. the bootstrap (`registry::bootstrap_instance`, the library call, not
 //!    the deployment-local socket): the first `security_admin` with its
 //!    credential and role binding, and the committed TEST-ONLY recovery key
-//!    (its public key; the seed is never shown), in one transaction;
+//!    (its public key; the seed is never shown), in one transaction; its
+//!    input is the test-only `BootstrapRequest`, which takes the key's
+//!    identity string, not a DER SPKI (`InstanceBootstrap` takes one), and
+//!    the audited enrollment with a real DER key builder is a tasks row,
+//!    not built here;
 //! 3. the egress allowlist entry of the trust source's discovery document,
 //!    by the `security_admin` (`admin::create_egress_entry`; the gate is
 //!    off, so it applies at once);
@@ -206,6 +210,55 @@ fn read_back<T: PartialEq + Debug>(
     format!("{shown}: as written")
 }
 
+/// The lines of the operator `admin_id` (`role`, as the transcript names
+/// it) read back, after asserting that its identity is enabled and its
+/// credential `credential_id` belongs to it, holds `key` under
+/// [`TRUST_ANCHOR`], is enabled and is not revoked.
+async fn operator_lines(
+    pool: &PgPool,
+    role: &str,
+    admin_id: &str,
+    credential_id: &str,
+    key: &str,
+) -> [String; 2] {
+    let identity = registry::get_admin_identity(pool, admin_id)
+        .await
+        .unwrap_or_else(|err| panic!("the {role}: not read back: {err:?}"));
+    assert!(
+        identity.id == admin_id && identity.status == Status::Enabled,
+        "the {role}: {identity:?}"
+    );
+    let credential = registry::get_admin_credential(pool, credential_id)
+        .await
+        .unwrap_or_else(|err| panic!("the {role}'s credential: not read back: {err:?}"));
+    assert!(
+        (
+            credential.id.as_str(),
+            credential.admin_id.as_str(),
+            credential.public_identity.as_str(),
+            credential.trust_anchor_ref.as_str(),
+            credential.status,
+            credential.revoked_at,
+        ) == (
+            credential_id,
+            admin_id,
+            key,
+            TRUST_ANCHOR,
+            Status::Enabled,
+            None
+        ),
+        "the {role}'s credential was not written as requested: {credential:?}"
+    );
+    [
+        format!("{role} {admin_id}: {}", identity.status.as_str()),
+        format!(
+            "  credential {credential_id}: its key, {}, {}, not revoked: as written",
+            credential.trust_anchor_ref,
+            credential.status.as_str()
+        ),
+    ]
+}
+
 /// Runs the journey on `pool` (a fresh test database) and returns its
 /// transcript. Panics on any outcome the journey does not expect.
 async fn journey(pool: &PgPool) -> Transcript {
@@ -265,6 +318,10 @@ async fn journey(pool: &PgPool) -> Transcript {
         new_id(&ids, IdKind::AdminCredential),
         new_id(&ids, IdKind::AdminRoleBinding),
         new_id(&ids, IdKind::AuditEvent),
+    );
+    t.note(
+        "A test-only input: BootstrapRequest takes the key's identity string, not a DER SPKI\n\
+         The audited enrollment with a real DER key builder is a tasks row, not built here",
     );
     t.command("registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")");
     let first_key = key(FIRST);
@@ -430,16 +487,19 @@ async fn journey(pool: &PgPool) -> Transcript {
     )]);
 
     t.command("registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of the tenant)");
-    let (trust_admin, trust_binding) =
+    let (trust_admin, trust_binding, trust_credential) =
         operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant.id)).await;
     let trust_key = key(TRUST);
     let trust_binding_row = registry::get_admin_role_binding(pool, &trust_binding)
         .await
         .unwrap();
-    t.output(&[format!(
-        "trust_admin: {trust_admin}, role binding {trust_binding} in the tenant, revision {}",
-        count(trust_binding_row.revision)
-    )]);
+    t.output(&[
+        format!("trust_admin: {trust_admin}, credential {trust_credential}"),
+        format!(
+            "  role binding {trust_binding} in the tenant, revision {}",
+            count(trust_binding_row.revision)
+        ),
+    ]);
 
     // 5. The audience.
     t.caption(
@@ -858,6 +918,11 @@ async fn journey(pool: &PgPool) -> Transcript {
         ),
         "the grant was not written as requested"
     );
+    assert_eq!(
+        row.scopes,
+        strings(&["read"]),
+        "the grant's scopes are not exactly [\"read\"]"
+    );
     events.push(grant.event.sequence);
     t.output(&[
         format!(
@@ -885,22 +950,24 @@ async fn journey(pool: &PgPool) -> Transcript {
         "registry::get_admin_identity, _admin_credential, _admin_role_binding, get_recovery_state, \
          get_instance_security_policy",
     );
-    let first_identity = registry::get_admin_identity(pool, &first).await.unwrap();
-    let first_credential_row = registry::get_admin_credential(pool, &first_credential)
-        .await
-        .unwrap();
-    let trust_identity = registry::get_admin_identity(pool, &trust_admin)
-        .await
-        .unwrap();
-    assert!(
-        first_identity.status == Status::Enabled
-            && trust_identity.status == Status::Enabled
-            && first_credential_row.admin_id == first
-            && first_credential_row.public_identity == first_key
-            && first_credential_row.trust_anchor_ref == TRUST_ANCHOR
-            && first_credential_row.status == Status::Enabled
-            && first_credential_row.revoked_at.is_none(),
-        "the operators were not written as requested"
+    let mut lines = operator_lines(
+        pool,
+        "security_admin",
+        &first,
+        &first_credential,
+        &first_key,
+    )
+    .await
+    .to_vec();
+    lines.extend(
+        operator_lines(
+            pool,
+            "trust_admin",
+            &trust_admin,
+            &trust_credential,
+            &trust_key,
+        )
+        .await,
     );
     // (what, the role binding, its admin, its role, its tenant)
     let bindings: [(&str, &str, &str, AdminRole, Option<&str>); 2] = [
@@ -917,17 +984,6 @@ async fn journey(pool: &PgPool) -> Transcript {
             &trust_admin,
             AdminRole::TrustAdmin,
             Some(&tenant.id),
-        ),
-    ];
-    let mut lines = vec![
-        format!("security_admin {first}: {}", first_identity.status.as_str()),
-        format!(
-            "  credential {first_credential}: its key, {TRUST_ANCHOR}, {}, not revoked: as written",
-            first_credential_row.status.as_str()
-        ),
-        format!(
-            "trust_admin {trust_admin}: {}",
-            trust_identity.status.as_str()
         ),
     ];
     for (what, id, admin_id, role, scope) in bindings {
@@ -1043,6 +1099,17 @@ async fn journey(pool: &PgPool) -> Transcript {
         ) == (workload.row.id.as_str(), Some(identity.row.id.as_str())),
         "the grant names another actor or target"
     );
+    let stored_grant = registry::get_service_grant(pool, &tenant.id, &grant.row.id).await;
+    let stored_scopes = stored_grant
+        .as_ref()
+        .map(|read| read.scopes.clone())
+        .unwrap_or_else(|err| panic!("the grant: not read back: {err:?}"));
+    assert_eq!(
+        stored_scopes,
+        strings(&["read"]),
+        "the stored grant's scopes are not exactly [\"read\"]"
+    );
+    let scopes = stored_scopes.join(", ");
     t.output(&[
         read_back(
             "the workload",
@@ -1102,7 +1169,7 @@ async fn journey(pool: &PgPool) -> Transcript {
         ),
         read_back(
             "the grant",
-            registry::get_service_grant(pool, &tenant.id, &grant.row.id).await,
+            stored_grant,
             &grant.row,
             format!(
                 "grant {}: {}, {}, revision {}",
@@ -1112,7 +1179,7 @@ async fn journey(pool: &PgPool) -> Transcript {
                 count(grant.row.revision)
             ),
         ),
-        format!("  actor {WORKLOAD}, target {SERVICE}, scope read"),
+        format!("  actor {WORKLOAD}, target {SERVICE}, scope {scopes}"),
         format!(
             "  binding {}, audience {}",
             grant.row.allowed_binding_ids.join(", "),

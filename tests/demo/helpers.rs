@@ -207,14 +207,15 @@ pub(super) fn binding_input(
 /// created at the wire fixture's bootstrap time. These are direct registry
 /// writes, setup that omits audit events (audited enrolment and role writes
 /// exist in `admin`, but this fixture does not use them), so the ledger
-/// holds no event for them. Returns `(admin_id, binding_id)`.
+/// holds no event for them. Returns `(admin_id, binding_id,
+/// credential_id)`.
 pub(super) async fn operator(
     pool: &PgPool,
     ids: &SequentialIds,
     seed: u8,
     role: AdminRole,
     tenant: Option<&str>,
-) -> (String, String) {
+) -> (String, String, String) {
     let (admin_id, credential_id, binding_id) = (
         new_id(ids, IdKind::AdminIdentity),
         new_id(ids, IdKind::AdminCredential),
@@ -233,7 +234,7 @@ pub(super) async fn operator(
     registry::test_support::create_admin_credential(
         pool,
         &NewAdminCredential {
-            id: credential_id,
+            id: credential_id.clone(),
             admin_id: admin_id.clone(),
             public_identity: wire_fixture::key(seed),
             trust_anchor_ref: TRUST_ANCHOR.into(),
@@ -254,5 +255,5 @@ pub(super) async fn operator(
     )
     .await
     .unwrap();
-    (admin_id, binding_id)
+    (admin_id, binding_id, credential_id)
 }

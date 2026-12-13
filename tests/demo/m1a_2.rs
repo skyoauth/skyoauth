@@ -520,7 +520,8 @@ async fn journey(pool: &PgPool) -> Transcript {
     t.command("registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of A, of B)");
     let mut lines = Vec::new();
     for (side, seed) in sides.iter().zip([TRUST_A, TRUST_B]) {
-        let (admin_id, _) = operator(pool, &ids, seed, AdminRole::TrustAdmin, Some(&side.id)).await;
+        let (admin_id, _, _) =
+            operator(pool, &ids, seed, AdminRole::TrustAdmin, Some(&side.id)).await;
         lines.push(format!("trust_admin of tenant {}: {admin_id}", side.label));
     }
     let policy = registry::get_instance_security_policy(pool).await.unwrap();

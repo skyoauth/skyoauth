@@ -5,51 +5,52 @@
 {"step":4,"type":"command","text":"registry::get_recovery_state(), registry::verify_audit_chain()"}
 {"step":5,"type":"output","text":"recovery state: none (bootstrap open)\n29 tables; rows only in the 4 the migrations fill: _sqlx_migrations, audit_chain_head, audit_sink_cursor, schema_info\naudit chain intact, last sequence 0: no event yet"}
 {"step":6,"type":"caption","text":"Bootstrap: the first security_admin and the TEST-ONLY recovery key, in one transaction"}
-{"step":7,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
-{"step":8,"type":"output","text":"security_admin: adm_00000000000000000000000001, credential cred_00000000000000000000000001\n  role binding role_00000000000000000000000001: security_admin, instance scope, revision 1\nrecovery key: the public key of recovery.test-key.json (its seed is never shown), epoch 1\n  event evt_00000000000000000000000001: recovery_state.create, sequence 1\nwidening_second_approver: off (revision 1): a widening write applies at once"}
-{"step":9,"type":"caption","text":"The egress allowlist: the source's discovery document, by the security_admin"}
-{"step":10,"type":"command","text":"admin::create_egress_entry(oidc_discovery, https://ci.example/.well-known/openid-configuration)"}
-{"step":11,"type":"output","text":"egress entry: egr_00000000000000000000000001, enabled, revision 1\n  event evt_00000000000000000000000002: egress_allowlist_entry.create, sequence 2, outcome success_widening"}
-{"step":12,"type":"caption","text":"A tenant and its trust_admin: the bare writers, as M1a-2 and M1a-3 write theirs"}
-{"step":13,"type":"note","text":"The bare tenant writer: the secret_namespace generator awaits a ruling (IR-034)\nThe bare operator writers: identity, credential and role binding, with no audit event"}
-{"step":14,"type":"command","text":"registry::test_support::create_tenant(name: \"example\")"}
-{"step":15,"type":"output","text":"tenant: ten_00000000000000000000000001, example, enabled, revision 1"}
-{"step":16,"type":"command","text":"registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of the tenant)"}
-{"step":17,"type":"output","text":"trust_admin: adm_00000000000000000000000002, role binding role_00000000000000000000000002 in the tenant, revision 1"}
-{"step":18,"type":"caption","text":"An audience: a resource server and its assignment to the tenant, by the security_admin"}
-{"step":19,"type":"command","text":"admin::create_resource_server(\"deploy\", audience: https://deploy.example, profiles: wif, scopes: read)"}
-{"step":20,"type":"output","text":"resource server: rsrv_00000000000000000000000001, https://deploy.example, revision 1\n  event evt_00000000000000000000000003: resource_server.create, sequence 3, outcome success"}
-{"step":21,"type":"command","text":"admin::create_audience_tenant_assignment(the resource server, the tenant, wif, read)"}
-{"step":22,"type":"output","text":"assignment: asgn_00000000000000000000000001, revision 1\n  event evt_00000000000000000000000004: audience_tenant_assignment.create, sequence 4, outcome success"}
-{"step":23,"type":"caption","text":"The tenant's trust_admin: a workload, and a service on the audience"}
-{"step":24,"type":"command","text":"admin::create_workload_principal(the tenant, \"release-pipeline\")"}
-{"step":25,"type":"output","text":"workload principal: wld_00000000000000000000000001, release-pipeline, revision 1\n  event evt_00000000000000000000000005: principal.create, sequence 5, outcome success"}
-{"step":26,"type":"command","text":"admin::create_service_principal(the tenant, \"deploy-api\", audience: the resource server, scopes: read)"}
-{"step":27,"type":"output","text":"service principal and identity: svc_00000000000000000000000001 (one ID), deploy-api, revisions 1 and 1\n  event evt_00000000000000000000000006: principal.create, sequence 6, outcome success\n  event evt_00000000000000000000000007: service_identity.create, sequence 7, outcome success"}
-{"step":28,"type":"caption","text":"A trust source: the security_admin holds no trust_admin binding in the tenant, so is refused"}
-{"step":29,"type":"note","text":"A missing role (A48: missing roles deny); roles do not inherit\ndemo::m1a_6 shows the full set of refusals"}
-{"step":30,"type":"command","text":"trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the security_admin"}
-{"step":31,"type":"output","text":"refused: SourceWriteError::Unauthorized\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 7)"}
-{"step":32,"type":"caption","text":"The same source by the tenant's trust_admin: applied, with the ID the journey generated"}
-{"step":33,"type":"command","text":"trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the trust_admin"}
-{"step":34,"type":"output","text":"trust source: tsrc_00000000000000000000000001, ci, oidc_discovery, on_demand_jwt, revision 1\n  one event appended (the write returns its row, not its event); chain intact, last sequence 8"}
-{"step":35,"type":"caption","text":"A grant: release-pipeline to deploy-api on the audience, through the S3b grant write"}
-{"step":36,"type":"note","text":"The bare binding writer: no audited binding write exists yet"}
-{"step":37,"type":"command","text":"registry::test_support::create_principal_binding(\"release-deploy\", release-pipeline on ci)"}
-{"step":38,"type":"output","text":"binding: bind_00000000000000000000000001, release-deploy, generic_production, revision 1"}
-{"step":39,"type":"command","text":"admin::create_service_grant(the tenant, \"release-to-deploy\", delegation to deploy-api, the audience, scope read)"}
-{"step":40,"type":"output","text":"grant: grnt_00000000000000000000000001, release-to-deploy, delegation, revision 1\n  event evt_0000000000000000000000000a: service_grant.create, sequence 9, outcome success_widening"}
-{"step":41,"type":"caption","text":"Read back: each object through its get_* reader, equal to the row its write returned"}
-{"step":42,"type":"note","text":"Library reads of the rows: no audit event list is read (no audit read exists yet)"}
-{"step":43,"type":"command","text":"registry::get_admin_identity, _admin_credential, _admin_role_binding, get_recovery_state, get_instance_security_policy"}
-{"step":44,"type":"output","text":"security_admin adm_00000000000000000000000001: enabled\n  credential cred_00000000000000000000000001: its key, deployment/operator-ca, enabled, not revoked: as written\ntrust_admin adm_00000000000000000000000002: enabled\nrole binding role_00000000000000000000000001: security_admin of the instance, enabled, revision 1: as written\nrole binding role_00000000000000000000000002: trust_admin of the tenant, enabled, revision 1: as written\nrecovery state: bootstrap closed, the test key's public key, epoch 1, revision 1: as written\ninstance security policy: widening_second_approver off, revision 1: as written"}
-{"step":45,"type":"command","text":"registry::get_egress_allowlist_entry, get_tenant, get_resource_server, get_audience_tenant_assignment"}
-{"step":46,"type":"output","text":"egress entry egr_00000000000000000000000001: oidc_discovery, enabled, revision 1: as written\ntenant ten_00000000000000000000000001: example, enabled, revision 1: as written\nresource server rsrv_00000000000000000000000001: deploy, https://deploy.example, revision 1: as written\nassignment asgn_00000000000000000000000001: the resource server to the tenant, revision 1: as written"}
-{"step":47,"type":"command","text":"registry::get_principal (twice), get_service_identity, get_trust_source, get_principal_binding, get_service_grant"}
-{"step":48,"type":"output","text":"workload principal wld_00000000000000000000000001: release-pipeline, revision 1: as written\nservice principal svc_00000000000000000000000001: deploy-api, revision 1: as written\nservice identity svc_00000000000000000000000001: audience rsrv_00000000000000000000000001, revision 1: as written\ntrust source tsrc_00000000000000000000000001: ci, revision 1: as written\nbinding bind_00000000000000000000000001: release-deploy on tsrc_00000000000000000000000001, revision 1: as written\ngrant grnt_00000000000000000000000001: release-to-deploy, delegation, revision 1: as written\n  actor release-pipeline, target deploy-api, scope read\n  binding bind_00000000000000000000000001, audience rsrv_00000000000000000000000001"}
-{"step":49,"type":"caption","text":"The audit chain, verified at library level: intact, one event per audited write"}
-{"step":50,"type":"note","text":"Library level only: no route serves or lists audit events yet (the served audit read blocks M1a-7)"}
-{"step":51,"type":"command","text":"registry::verify_audit_chain() (the shared ledger helper)"}
-{"step":52,"type":"output","text":"audit chain intact, last sequence 9\n9 events: the bootstrap's, the egress entry's, the resource server's, the assignment's,\n  the workload's, the service's two, the source's and the grant's; none for the bare writers or the refusal"}
-{"step":53,"type":"note","text":"Not shown (library level): the bootstrap on the deployment-local socket as raw JSON lines, and an audit event list\nThe served form needs the remaining S4 write routes, the admin listener (S7b), the remote mTLS client (S9)\nand the workstation binary's admin commands (T13.3); the audited operator enrollment exists, unused here"}
-{"step":54,"type":"caption","text":"Provisioned with no SQL: each object reads back as written, the chain intact (both read at library level)"}
+{"step":7,"type":"note","text":"A test-only input: BootstrapRequest takes the key's identity string, not a DER SPKI\nThe audited enrollment with a real DER key builder is a tasks row, not built here"}
+{"step":8,"type":"command","text":"registry::bootstrap_instance(first security_admin, the TEST-ONLY recovery key \"recovery\")"}
+{"step":9,"type":"output","text":"security_admin: adm_00000000000000000000000001, credential cred_00000000000000000000000001\n  role binding role_00000000000000000000000001: security_admin, instance scope, revision 1\nrecovery key: the public key of recovery.test-key.json (its seed is never shown), epoch 1\n  event evt_00000000000000000000000001: recovery_state.create, sequence 1\nwidening_second_approver: off (revision 1): a widening write applies at once"}
+{"step":10,"type":"caption","text":"The egress allowlist: the source's discovery document, by the security_admin"}
+{"step":11,"type":"command","text":"admin::create_egress_entry(oidc_discovery, https://ci.example/.well-known/openid-configuration)"}
+{"step":12,"type":"output","text":"egress entry: egr_00000000000000000000000001, enabled, revision 1\n  event evt_00000000000000000000000002: egress_allowlist_entry.create, sequence 2, outcome success_widening"}
+{"step":13,"type":"caption","text":"A tenant and its trust_admin: the bare writers, as M1a-2 and M1a-3 write theirs"}
+{"step":14,"type":"note","text":"The bare tenant writer: the secret_namespace generator awaits a ruling (IR-034)\nThe bare operator writers: identity, credential and role binding, with no audit event"}
+{"step":15,"type":"command","text":"registry::test_support::create_tenant(name: \"example\")"}
+{"step":16,"type":"output","text":"tenant: ten_00000000000000000000000001, example, enabled, revision 1"}
+{"step":17,"type":"command","text":"registry::test_support::create_admin_identity, _credential, _role_binding (trust_admin of the tenant)"}
+{"step":18,"type":"output","text":"trust_admin: adm_00000000000000000000000002, credential cred_00000000000000000000000002\n  role binding role_00000000000000000000000002 in the tenant, revision 1"}
+{"step":19,"type":"caption","text":"An audience: a resource server and its assignment to the tenant, by the security_admin"}
+{"step":20,"type":"command","text":"admin::create_resource_server(\"deploy\", audience: https://deploy.example, profiles: wif, scopes: read)"}
+{"step":21,"type":"output","text":"resource server: rsrv_00000000000000000000000001, https://deploy.example, revision 1\n  event evt_00000000000000000000000003: resource_server.create, sequence 3, outcome success"}
+{"step":22,"type":"command","text":"admin::create_audience_tenant_assignment(the resource server, the tenant, wif, read)"}
+{"step":23,"type":"output","text":"assignment: asgn_00000000000000000000000001, revision 1\n  event evt_00000000000000000000000004: audience_tenant_assignment.create, sequence 4, outcome success"}
+{"step":24,"type":"caption","text":"The tenant's trust_admin: a workload, and a service on the audience"}
+{"step":25,"type":"command","text":"admin::create_workload_principal(the tenant, \"release-pipeline\")"}
+{"step":26,"type":"output","text":"workload principal: wld_00000000000000000000000001, release-pipeline, revision 1\n  event evt_00000000000000000000000005: principal.create, sequence 5, outcome success"}
+{"step":27,"type":"command","text":"admin::create_service_principal(the tenant, \"deploy-api\", audience: the resource server, scopes: read)"}
+{"step":28,"type":"output","text":"service principal and identity: svc_00000000000000000000000001 (one ID), deploy-api, revisions 1 and 1\n  event evt_00000000000000000000000006: principal.create, sequence 6, outcome success\n  event evt_00000000000000000000000007: service_identity.create, sequence 7, outcome success"}
+{"step":29,"type":"caption","text":"A trust source: the security_admin holds no trust_admin binding in the tenant, so is refused"}
+{"step":30,"type":"note","text":"A missing role (A48: missing roles deny); roles do not inherit\ndemo::m1a_6 shows the full set of refusals"}
+{"step":31,"type":"command","text":"trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the security_admin"}
+{"step":32,"type":"output","text":"refused: SourceWriteError::Unauthorized\nwritten: nothing (every table row for row as before; audit chain intact, last sequence 7)"}
+{"step":33,"type":"caption","text":"The same source by the tenant's trust_admin: applied, with the ID the journey generated"}
+{"step":34,"type":"command","text":"trust::submit_create_source(the tenant, \"ci\", oidc_discovery, on_demand_jwt) by the trust_admin"}
+{"step":35,"type":"output","text":"trust source: tsrc_00000000000000000000000001, ci, oidc_discovery, on_demand_jwt, revision 1\n  one event appended (the write returns its row, not its event); chain intact, last sequence 8"}
+{"step":36,"type":"caption","text":"A grant: release-pipeline to deploy-api on the audience, through the S3b grant write"}
+{"step":37,"type":"note","text":"The bare binding writer: no audited binding write exists yet"}
+{"step":38,"type":"command","text":"registry::test_support::create_principal_binding(\"release-deploy\", release-pipeline on ci)"}
+{"step":39,"type":"output","text":"binding: bind_00000000000000000000000001, release-deploy, generic_production, revision 1"}
+{"step":40,"type":"command","text":"admin::create_service_grant(the tenant, \"release-to-deploy\", delegation to deploy-api, the audience, scope read)"}
+{"step":41,"type":"output","text":"grant: grnt_00000000000000000000000001, release-to-deploy, delegation, revision 1\n  event evt_0000000000000000000000000a: service_grant.create, sequence 9, outcome success_widening"}
+{"step":42,"type":"caption","text":"Read back: each object through its get_* reader, equal to the row its write returned"}
+{"step":43,"type":"note","text":"Library reads of the rows: no audit event list is read (no audit read exists yet)"}
+{"step":44,"type":"command","text":"registry::get_admin_identity, _admin_credential, _admin_role_binding, get_recovery_state, get_instance_security_policy"}
+{"step":45,"type":"output","text":"security_admin adm_00000000000000000000000001: enabled\n  credential cred_00000000000000000000000001: its key, deployment/operator-ca, enabled, not revoked: as written\ntrust_admin adm_00000000000000000000000002: enabled\n  credential cred_00000000000000000000000002: its key, deployment/operator-ca, enabled, not revoked: as written\nrole binding role_00000000000000000000000001: security_admin of the instance, enabled, revision 1: as written\nrole binding role_00000000000000000000000002: trust_admin of the tenant, enabled, revision 1: as written\nrecovery state: bootstrap closed, the test key's public key, epoch 1, revision 1: as written\ninstance security policy: widening_second_approver off, revision 1: as written"}
+{"step":46,"type":"command","text":"registry::get_egress_allowlist_entry, get_tenant, get_resource_server, get_audience_tenant_assignment"}
+{"step":47,"type":"output","text":"egress entry egr_00000000000000000000000001: oidc_discovery, enabled, revision 1: as written\ntenant ten_00000000000000000000000001: example, enabled, revision 1: as written\nresource server rsrv_00000000000000000000000001: deploy, https://deploy.example, revision 1: as written\nassignment asgn_00000000000000000000000001: the resource server to the tenant, revision 1: as written"}
+{"step":48,"type":"command","text":"registry::get_principal (twice), get_service_identity, get_trust_source, get_principal_binding, get_service_grant"}
+{"step":49,"type":"output","text":"workload principal wld_00000000000000000000000001: release-pipeline, revision 1: as written\nservice principal svc_00000000000000000000000001: deploy-api, revision 1: as written\nservice identity svc_00000000000000000000000001: audience rsrv_00000000000000000000000001, revision 1: as written\ntrust source tsrc_00000000000000000000000001: ci, revision 1: as written\nbinding bind_00000000000000000000000001: release-deploy on tsrc_00000000000000000000000001, revision 1: as written\ngrant grnt_00000000000000000000000001: release-to-deploy, delegation, revision 1: as written\n  actor release-pipeline, target deploy-api, scope read\n  binding bind_00000000000000000000000001, audience rsrv_00000000000000000000000001"}
+{"step":50,"type":"caption","text":"The audit chain, verified at library level: intact, one event per audited write"}
+{"step":51,"type":"note","text":"Library level only: no route serves or lists audit events yet (the served audit read blocks M1a-7)"}
+{"step":52,"type":"command","text":"registry::verify_audit_chain() (the shared ledger helper)"}
+{"step":53,"type":"output","text":"audit chain intact, last sequence 9\n9 events: the bootstrap's, the egress entry's, the resource server's, the assignment's,\n  the workload's, the service's two, the source's and the grant's; none for the bare writers or the refusal"}
+{"step":54,"type":"note","text":"Not shown (library level): the bootstrap on the deployment-local socket as raw JSON lines, and an audit event list\nThe served form needs the remaining S4 write routes, the admin listener (S7b), the remote mTLS client (S9)\nand the workstation binary's admin commands (T13.3); the audited operator enrollment exists, unused here"}
+{"step":55,"type":"caption","text":"Provisioned with no SQL: each object reads back as written, the chain intact (both read at library level)"}

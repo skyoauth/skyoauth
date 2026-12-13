@@ -837,8 +837,9 @@ async fn journey(pool: &PgPool) -> Transcript {
     )
     .await
     .unwrap();
-    let (second, _) = operator(pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
-    let (trust_admin, _) = operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
+    let (second, _, _) = operator(pool, &ids, SECOND, AdminRole::SecurityAdmin, None).await;
+    let (trust_admin, _, _) =
+        operator(pool, &ids, TRUST, AdminRole::TrustAdmin, Some(&tenant)).await;
     t.output(&[
         format!("tenant: {tenant}"),
         format!("security_admin: {second} (the second)"),
