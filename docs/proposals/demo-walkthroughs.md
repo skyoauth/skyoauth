@@ -150,7 +150,8 @@ off (acknowledged as widening) goes pending too and the second
 with a private member `d` is refused at Stage A before any transaction;
 the rotation key `signing-b` (from day 20) goes pending with no version
 written, and its plan, read on the wire by the requesting `trust_admin`,
-holds the public projection only (`crv`, `kid`, `kty`, `x`, `y`); the
+holds the public projection only (`crv`, `kid`, `kty`, `x`, `y`, the
+upload's `use` dropped); the
 `trust_admin` cannot approve it (`Unauthorized`), the first
 `security_admin` does, and the keyset keeps its ID and first version and
 has both, whose windows overlap from day 20 to day 30 (A04's overlap as
@@ -160,7 +161,8 @@ once), and the approval is refused with
 `ApprovalError::Source(EgressNotAllowed)` naming `discovery_url`, nothing
 written and the operation still pending, which its requester then
 cancels; a second source on a listed destination goes pending and the
-second `security_admin`'s approval writes it. Against the row: every step
+second `security_admin`'s approval writes it, its operation then
+`applied`. Against the row: every step
 is shown at library level; the approve, cancel and reject are library
 calls, not the S4-1 routes, which exist on the admin router but no
 listener serves until S7b (S6 is folded into it). Not shown:

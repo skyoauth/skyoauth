@@ -46,7 +46,8 @@
 //!    is refused at Stage A, before any transaction; the rotation key
 //!    `signing-b` (from day 20) goes pending, no version is written, and
 //!    the operation's plan, read on the wire by the requesting `trust_admin`,
-//!    holds the public projection only; the `trust_admin` cannot approve
+//!    holds the public projection only (the upload's `use` dropped); the
+//!    `trust_admin` cannot approve
 //!    it (`Unauthorized`), the first `security_admin` approves it, and the
 //!    keyset then has both versions, whose windows overlap from day 20 to
 //!    day 30, with its ID and the first version unchanged;
@@ -56,7 +57,8 @@
 //!    `ApprovalError::Source(EgressNotAllowed)` naming `discovery_url`,
 //!    nothing written and the operation still pending; the `trust_admin`
 //!    cancels it; a `release-ci` source on a listed destination goes
-//!    pending and the second `security_admin`'s approval writes it.
+//!    pending, and the second `security_admin`'s approval writes it and
+//!    leaves its operation `applied`.
 //!
 //! After every request and approval, [`delta`] compares every table of the
 //! database (its rows, as text, and their count) and the audit chain with
@@ -80,8 +82,8 @@
 //! the same transcript ([`two_runs_give_byte_identical_transcripts`]); the
 //! golden test ([`the_transcript_matches_its_golden`]) compares with
 //! `tests/demo/golden/m1a/m1a-4.jsonl` (`runner::finish`). No digest, key
-//! coordinate or fingerprint is printed, and the RFC 7517 private member
-//! the refused upload carries is registered as a secret.
+//! coordinate or fingerprint is printed, and the placeholder value of the
+//! private member the refused upload carries is registered as a secret.
 //!
 //! Not shown: `single_actor_mode` (a deployment setting mirrored at start,
 //! under which one `security_admin` acts alone; `security::a48`), the
@@ -167,9 +169,12 @@ const SIGNING_B: (&str, &str) = (
     "fPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXg",
     "B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E",
 );
-/// The RFC 7517 appendix A.2 private `d`: what the refused upload carries.
-/// Registered as a secret, never printed.
-const PRIVATE_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
+/// The value of the private `d` the refused upload carries: a placeholder,
+/// not a key. Stage A refuses a JWK on the presence of a private member,
+/// whatever its value (`skyoauth_service::jwk`), so no real vector is
+/// needed. Registered as a secret all the same, so a transcript that
+/// echoes the refused upload fails; never printed.
+const PRIVATE_D: &str = "placeholder-not-a-private-scalar";
 
 const DAY: u64 = 86_400;
 
@@ -1273,10 +1278,14 @@ async fn journey(pool: &PgPool) -> Transcript {
     let second_version = new_id(&ids, IdKind::TrustKeysetVersion);
     t.command(
         "trust::validate_upload, submit_create_version(the trust_admin's key, \"signing-b\", \
-         from day 20, enabled)",
+         \"use\": \"sig\", from day 20, enabled)",
     );
     let before = ledger(pool).await;
-    let keys = upload(key_set("signing-b", SIGNING_B)).await.unwrap();
+    // A member the upload accepts and the projection drops: the plan's
+    // members below are the projection's, not the upload's.
+    let mut rotation_set = key_set("signing-b", SIGNING_B);
+    rotation_set["keys"][0]["use"] = json!("sig");
+    let keys = upload(rotation_set).await.unwrap();
     let rotation = pending(
         "the rotation key",
         create_version(
@@ -1333,7 +1342,11 @@ async fn journey(pool: &PgPool) -> Transcript {
         "  plan: version {second_version}, public_jwks: kid signing-b, members {}",
         members.join(", ")
     ));
-    lines.push("  (the public projection the upload validated to; never the raw upload)".into());
+    lines.push(
+        "  (the public projection the upload validated to, without its \"use\"; never the raw \
+         upload)"
+            .into(),
+    );
     t.output(&lines);
 
     t.caption(
@@ -1588,13 +1601,23 @@ async fn journey(pool: &PgPool) -> Transcript {
         RELEASE_ISSUER,
         RELEASE_DISCOVERY,
     );
+    let before = ledger(pool).await;
     let release_request = pending(
         "the release source",
         create_source(pool, &ids, &release_new, 300).await,
         OperationKind::TrustSourceCreate,
         0,
     );
-    t.output(&[pending_line(&release_request)]);
+    assert!(matches!(
+        registry::get_trust_source(pool, &tenant, &release).await,
+        Err(RegistryError::NotFound)
+    ));
+    let mut lines = vec![
+        pending_line(&release_request),
+        format!("source {release}: not found"),
+    ];
+    lines.extend(delta(pool, "the release source", &before, &PENDING_TABLES).await);
+    t.output(&lines);
     t.command(format!(
         "operation::prepare_approval, approve_operation(the second security_admin's key, {})",
         release_request.id
@@ -1623,10 +1646,18 @@ async fn journey(pool: &PgPool) -> Transcript {
         ),
         "the source is not the request's"
     );
-    let mut lines = vec![format!(
-        "source {release} (release-ci): {}, enabled, revision 1",
-        stored.kind.as_str()
-    )];
+    let release_uri = TENANT_OPERATION
+        .replace("{tenant}", &tenant)
+        .replace("{operation}", &release_request.id);
+    let body = read(&router, &trust_key, &release_uri).await;
+    operation_lines(&body, &release_request, &trust_admin, "applied");
+    let mut lines = vec![
+        format!(
+            "source {release} (release-ci): {}, enabled, revision 1",
+            stored.kind.as_str()
+        ),
+        format!("  operation {}: outcome applied", release_request.id),
+    ];
     lines.extend(
         event_lines(
             pool,
@@ -1672,12 +1703,13 @@ async fn journey(pool: &PgPool) -> Transcript {
 }
 
 /// The journey on a fresh test database, with the secrets of that run: the
-/// database's and the private member the refused upload carried.
+/// database's and the placeholder private member the refused upload
+/// carried.
 async fn run() -> (Transcript, Secrets) {
     let db = TestDb::create().await;
     let pool = db.pool().await;
     let mut secrets = Secrets::for_database(&db);
-    secrets.add("the refused upload's private d", PRIVATE_D);
+    secrets.add("the refused upload's placeholder d", PRIVATE_D);
     let transcript = journey(&pool).await;
     db.drop([pool]).await;
     (transcript, secrets)
