@@ -7,12 +7,14 @@
 //! written with the bare registry writers, an admin write's request, a
 //! committed transaction checked usable first, the grant input of
 //! `demo::m1a_1`, `demo::m1a_2` and `demo::m1a_3`, and the binding input of
-//! `demo::m1a_1` and `demo::m1a_2`. What one journey alone uses, or shows
+//! `demo::m1a_1` and `demo::m1a_2`, and the DER key of an operator's seed
+//! (`spki`). What one journey alone uses, or shows
 //! in text of its own, stays in that journey.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::SigningKey;
 use serde_json::Value;
 use skyoauth_service::admin::{AdminRequest, GrantCreate};
 use skyoauth_service::ids::{IdGenerator, IdKind, test_support::SequentialIds};
@@ -56,6 +58,23 @@ pub(super) fn object(value: Value) -> JsonObject {
         Value::Object(map) => map,
         other => panic!("not an object: {other}"),
     }
+}
+
+/// The DER prefix of an Ed25519 `SubjectPublicKeyInfo`.
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The DER `SubjectPublicKeyInfo` of the operator key of `seed`: the
+/// Ed25519 public key of the 32 bytes `seed`.
+pub(super) fn spki(seed: u8) -> Vec<u8> {
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(
+        SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    der
 }
 
 /// Unpadded base64url (RFC 4648 §5) of `bytes`: how the router writes a
