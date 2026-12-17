@@ -153,8 +153,9 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// operation's outcome first.
 const EXIT_UNKNOWN: u8 = 5;
 
-/// Nothing was changed by this command: the request was not sent, or the
-/// reply of a `preview`, a `status`, a `remote status` or a remote read
+/// Nothing was changed by this command: the request was not sent (a remote
+/// decision: the decision was not sent, though its reads may have been), or
+/// the reply of a `preview`, a `status`, a `remote status` or a remote read
 /// cannot be believed (they change no row). The same command may be run again.
 const EXIT_UNCHANGED: u8 = 6;
 

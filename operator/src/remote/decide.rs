@@ -5,24 +5,30 @@
 //!
 //! 1. The first connection: the instance read, then the operation read
 //!    (`GET .../operations/{operation}`, its 200 of the operation's exact
-//!    shape, [`Object::operation`]), the connection's last. The operation
+//!    shape, [`Object::operation`], else exit 6), the connection's last,
+//!    so its answer may close the connection. The operation
 //!    is shown for review (the caller's `review`, before any check), then
 //!    an approve checks it: the digest recomputed from its envelope
 //!    ([`recomputed_digest`], the preimage of public-api OQ-API-14) must
 //!    equal both its `request_digest` and `--request-digest`, its
 //!    `expected_revision` `--expected-revision`, and its `outcome` must be
-//!    `pending`. Any mismatch is [`RemoteError::Mismatch`], exit 1, and
-//!    nothing more is sent. A cancel and a reject check nothing of it.
+//!    `pending`. Any mismatch is [`RemoteError::Mismatch`], exit 1: the
+//!    decision is not sent (the first connection's reads were). A cancel
+//!    and a reject check nothing of it.
 //! 2. The second connection: its handshake's end-entity certificate must
 //!    be the first's, byte for byte (else exit 6, nothing sent on it);
-//!    then the instance read, and the decision, the connection's last
-//!    ([`Session::write`]): an approve's body exactly
-//!    `{"request_digest":"...","expected_revision":N}`, a cancel's and a
-//!    reject's exactly `{}`.
+//!    then the instance read (a complete refusal or another instance is
+//!    exit 1, any other failure exit 6: the decision is not sent), and the
+//!    decision, the connection's last ([`Session::write`]): an approve's
+//!    body exactly `{"request_digest":"...","expected_revision":N}`, a
+//!    cancel's and a reject's exactly `{}`.
 //!
 //! The answer must be the decision's exact 200: an approve's
-//! `{"result":"applied","operation_id":"<--operation>","object":{...}}`, a
-//! cancel's `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
+//! `{"result":"applied","operation_id":"<--operation>","object":{...}}`,
+//! its `object` of the operation's kind ([`Decision::answer`]: a trust
+//! source of the `--tenant` for [`TRUST_SOURCE_KINDS`], any object for the
+//! kinds whose read the client lacks), a cancel's
+//! `{"id":"<--operation>","outcome":"cancelled"}`, a reject's
 //! `"rejected"`. Any other 2xx, or one of another shape, is
 //! [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`]: exit 5, the
 //! decision may have been applied. One `--total-wait` spans both
@@ -32,6 +38,10 @@
 use std::fmt;
 
 use sha2::{Digest as _, Sha256};
+
+// The strings of `C` are escaped as RFC 8785 escapes them, as the recovery
+// challenge's writer escapes its own (the service's `push_string`).
+use crate::recovery::canonical::push_string;
 
 use super::{
     client::{Deadline, NotSent, ReadFailure, RemoteError, Session, Step, Waits},
@@ -75,6 +85,18 @@ impl fmt::Display for Mismatch {
         })
     }
 }
+
+/// The operation kinds whose approve answers a trust source as its
+/// `object`, checked against the trust source read's shape, its
+/// `tenant_id` the `--tenant`. The client has no read of the other kinds'
+/// objects, so their `object` is checked to be an object only, and shown
+/// as received: `trust_keyset_version_create`,
+/// `trust_keyset_version_enable`, `instance_security_policy_update`,
+/// `operator_enroll`, `operator_credential_add`,
+/// `operator_role_binding_create`, `operator_role_binding_enable`,
+/// `egress_allowlist_entry_create`, `egress_allowlist_entry_enable`, and
+/// any kind the client does not know.
+pub const TRUST_SOURCE_KINDS: [&str; 2] = ["trust_source_create", "trust_source_update"];
 
 /// The decision a command sends on the pending operation `operation` (the
 /// instance's without `tenant`, the tenant's with it). `Debug` prints the
@@ -179,13 +201,17 @@ impl Decision {
     }
 
     /// The decision's answer of `status` with `body`, checked: its members
-    /// but an approve's `result` (which must be `applied`).
+    /// but an approve's `result` (which must be `applied`). `kind` is the
+    /// reviewed operation's: an approve's `object` is the object the direct
+    /// write of that kind answers (public-api, the approve row), checked
+    /// against its read's shape where the client has one
+    /// ([`TRUST_SOURCE_KINDS`]), else only an object.
     ///
     /// # Errors
     ///
     /// [`RemoteError::WriteFailed`] with [`ReadFailure::Shape`] for any
     /// other status or shape: exit 5.
-    pub fn answer(&self, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
+    pub fn answer(&self, kind: &str, status: u16, body: &[u8]) -> Result<Object, RemoteError> {
         let shape = RemoteError::WriteFailed(ReadFailure::Shape);
         let Some(Value::Object(members)) = json::parse(body).filter(|_| status == 200) else {
             return Err(shape);
@@ -197,7 +223,7 @@ impl Decision {
                 [
                     (result, Value::String(applied)),
                     (operation_id, value),
-                    (object, Value::Object(_)),
+                    (object, applied_object @ Value::Object(_)),
                 ],
             ) => {
                 result == "result"
@@ -205,6 +231,8 @@ impl Decision {
                     && operation_id == "operation_id"
                     && *value == id
                     && object == "object"
+                    && (!TRUST_SOURCE_KINDS.contains(&kind)
+                        || Object::is_trust_source(applied_object, self.tenant.as_ref()))
             }
             (
                 DecisionKind::Cancel | DecisionKind::Reject,
@@ -266,6 +294,7 @@ pub fn decide(
     let operation = Object::operation(body.as_bytes(), tenant, &decision.operation)?;
     review(&operation);
     decision.check(&operation)?;
+    let kind = text(&operation, "kind").unwrap_or_default().to_owned();
     let certificate = first.end_entity().map(<[u8]>::to_vec);
     // The first connection ends (its `close_notify` was sent after the
     // operation read) before the second is made.
@@ -281,12 +310,21 @@ pub fn decide(
         RemoteError::NotSent(not_sent) => RemoteError::WriteNotSent(not_sent),
         error => error,
     })?;
-    if certificate.is_none() || second.end_entity() != certificate.as_deref() {
+    if !same_certificate(certificate.as_deref(), second.end_entity()) {
         return Err(RemoteError::WriteNotSent(NotSent::OtherCertificate));
     }
+    // A refusal or another instance is exit 1 here too; every other
+    // failure of this read is exit 6, as a read's: the decision is not
+    // sent.
     second.read_instance(remote.instance_id, false, progress)?;
     let (status, answer) = second.write(&decision.request(), progress)?;
-    decision.answer(status, answer.as_bytes())
+    decision.answer(&kind, status, answer.as_bytes())
+}
+
+/// Whether the second connection's end-entity certificate is the first's,
+/// byte for byte (neither missing).
+fn same_certificate(first: Option<&[u8]>, second: Option<&[u8]>) -> bool {
+    first.is_some() && first == second
 }
 
 /// The digest of the operation's envelope, as the server computes its
@@ -341,27 +379,6 @@ fn member<'a>(object: &'a Object, name: &str) -> Option<&'a Value> {
 /// The string member `name` of `object`.
 fn text<'a>(object: &'a Object, name: &str) -> Option<&'a str> {
     member(object, name).and_then(Value::as_str)
-}
-
-/// Writes `text` as a JSON string as RFC 8785 escapes it: `\"`, `\\`, the
-/// five short control escapes, `\u00XX` (lowercase) for another character
-/// below U+0020, every other character as itself.
-fn push_string(out: &mut String, text: &str) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            control if control < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(control))),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
 }
 
 /// The base64url alphabet (RFC 4648 section 5).

@@ -12,13 +12,20 @@
 //!   carry the digest the client recomputes;
 //! - a review that does not match (the read's digest not its envelope's,
 //!   the flags not the read's, the operation not pending) never makes the
-//!   second connection;
-//! - a second connection whose server shows another end-entity
-//!   certificate is exit 6, nothing sent after its handshake;
+//!   second connection, nor does another instance, a `Connection: close`
+//!   on the instance read or an operation read of another shape on the
+//!   first;
+//! - on the second connection: another end-entity certificate, a silent
+//!   server or one without ALPN is exit 6, nothing sent; its instance
+//!   read's refusal or another instance is exit 1, its `Connection: close`
+//!   or a cut-off exit 6, no `POST`; no session of the first connection
+//!   is resumed, though the server offers tickets;
 //! - after the write was sent, an error of the catalogue is exit 1
 //!   (`auth_unavailable` with `Retry-After: 1` included), `server_error`,
-//!   another `auth_unavailable`, a cut-off or a wrong answer exit 5; too
-//!   little time left for it is exit 6, nothing sent.
+//!   another `auth_unavailable`, a mismatched pair, a cut-off, no answer
+//!   within the idle wait or a wrong answer exit 5 (an approve's `object`
+//!   checked by the operation's kind); too little time left for it is
+//!   exit 6, nothing sent.
 //!
 //! Each test names, in a comment, the mutants it kills.
 
@@ -33,7 +40,7 @@ use skyoauth_operator::remote::{
 use super::{
     exchange::{
         ClientAuth, INSTANCE, OTHER_INSTANCE, Reply, Script, Seen, Server, TEST_WAIT, client,
-        fixture, good_server, kept_identity, response, server_config,
+        fixture, good_server, identity, kept_identity, response, server_config, ticket_server,
     },
     reads::shared_body,
 };
@@ -73,6 +80,25 @@ fn approve(digest: &str, revision: &str) -> Decision {
 /// The approve the instance operation's review asks for.
 fn good_approve() -> Decision {
     approve("ADLXFPdej2fUMHet8yKrWYW7ghkwLoSe-DV2TB3L8x0", "7")
+}
+
+/// The approve the tenant operation's review asks for (a
+/// `trust_source_update`).
+fn tenant_approve() -> Decision {
+    Decision {
+        tenant: Some(value("ten_a")),
+        operation: value("op_tenant_1"),
+        kind: DecisionKind::Approve {
+            request_digest: RequestDigest::parse("d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54")
+                .unwrap(),
+            expected_revision: ExpectedRevision::parse("7").unwrap(),
+        },
+    }
+}
+
+/// An approve's answer of `operation` with `object`.
+fn applied(operation: &str, object: &str) -> String {
+    format!(r#"{{"result":"applied","operation_id":"{operation}","object":{object}}}"#)
 }
 
 /// The outcome of one decision: its result, the review it showed (as JSON
@@ -232,30 +258,23 @@ fn each_decision_is_reviewed_then_sent_on_a_second_connection() {
     let instance = instance_operation();
     let tenant = tenant_operation();
     let identity_path = "/admin/v1/instance-identity";
+    let policy_applied = applied("op_instance_1", r#"{"a":1}"#);
+    // A `trust_source_update`'s approve answers the trust source.
+    let source_applied = applied("op_tenant_1", &shared_body("trust_source"));
     let cases = [
         (
             good_approve(),
             instance.as_str(),
             "/admin/v1/operations/op_instance_1",
             r#"{"request_digest":"ADLXFPdej2fUMHet8yKrWYW7ghkwLoSe-DV2TB3L8x0","expected_revision":7}"#,
-            r#"{"result":"applied","operation_id":"op_instance_1","object":{"a":1}}"#,
+            policy_applied.as_str(),
         ),
         (
-            Decision {
-                tenant: Some(value("ten_a")),
-                operation: value("op_tenant_1"),
-                kind: DecisionKind::Approve {
-                    request_digest: RequestDigest::parse(
-                        "d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54",
-                    )
-                    .unwrap(),
-                    expected_revision: ExpectedRevision::parse("7").unwrap(),
-                },
-            },
+            tenant_approve(),
             tenant.as_str(),
             "/admin/v1/tenants/ten_a/operations/op_tenant_1",
             r#"{"request_digest":"d7cLac5vpSjuqL2BMEMEdit0j_oRufgYL8-_rTIna54","expected_revision":7}"#,
-            r#"{"result":"applied","operation_id":"op_tenant_1","object":{}}"#,
+            source_applied.as_str(),
         ),
         (
             Decision {
@@ -422,8 +441,9 @@ fn another_certificate_on_the_second_connection_is_never_written_to() {
 
 // Mutants: the 5-vs-6 mapping inverted or merged (an answer after the
 // write taken for "nothing changed", a failure before it for unknown);
-// `auth_unavailable` with `Retry-After: 1` taken for unknown; the write
-// sent with less time left than its idle wait.
+// `auth_unavailable` with `Retry-After: 1` taken for unknown; a code with
+// another status than its own taken as a refusal; the write sent with less
+// time left than its idle wait.
 #[test]
 fn each_answer_to_a_write_has_its_exit() {
     let instance = instance_operation();
@@ -457,6 +477,10 @@ fn each_answer_to_a_write_has_its_exit() {
         (
             response("409 Conflict", r#"{"error":"teapot"}"#),
             RemoteError::WriteFailed(ReadFailure::OutsideCatalogue),
+        ),
+        (
+            response("404 Not Found", r#"{"error":"conflict"}"#),
+            RemoteError::WriteFailed(ReadFailure::MismatchedPair),
         ),
         (
             response("201 Created", applied),
@@ -502,4 +526,280 @@ fn each_answer_to_a_write_has_its_exit() {
         RemoteError::WriteNotSent(NotSent::TimeLeft)
     );
     assert_eq!(decided.seen[1].requests.len(), 1);
+}
+
+/// Waits whose idle wait (1 s) a server that never answers runs out.
+const SHORT_IDLE: Waits = Waits {
+    total: TEST_WAIT,
+    idle: Duration::from_secs(1),
+};
+
+/// Asserts that `error` is exit 6: neither a refusal nor unknown.
+fn unchanged(error: &RemoteError) {
+    assert!(!error.is_refusal() && !error.is_unknown(), "{error:?}");
+}
+
+// Mutants: the operation's kind not carried into the answer's check (the
+// direct write's object of a trust source kind taken as any object); an
+// approve's answer of another shape taken.
+#[test]
+fn an_approves_answer_is_checked_by_the_operations_kind() {
+    let shape = RemoteError::WriteFailed(ReadFailure::Shape);
+    let source = shared_body("trust_source");
+    for (decision, operation, answer, outcome) in [
+        // A policy change: not the approve's answer at all.
+        (
+            good_approve(),
+            instance_operation(),
+            r#"{"a":1}"#.to_owned(),
+            Err(shape),
+        ),
+        // A policy change: any object, as received.
+        (
+            good_approve(),
+            instance_operation(),
+            applied("op_instance_1", "{}"),
+            Ok(()),
+        ),
+        // A trust source update: its object a trust source of the tenant.
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", "{}"),
+            Err(shape),
+        ),
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &source.replace("\"ten_a\"", "\"ten_b\"")),
+            Err(shape),
+        ),
+        (
+            tenant_approve(),
+            tenant_operation(),
+            applied("op_tenant_1", &source),
+            Ok(()),
+        ),
+    ] {
+        let decided = decide_on(&decision, &operation, vec![response("200 OK", &answer)]);
+        let result = decided.result.map(|_| ());
+        assert_eq!(result, outcome, "{answer}");
+        if let Err(error) = result {
+            assert!(error.is_unknown(), "{answer}");
+        }
+        assert_eq!(decided.seen[1].requests.len(), 2, "{answer}");
+    }
+}
+
+// Mutants: the first connection's instance mismatch or malformed
+// operation read not ending the command (the second connection made, the
+// review shown); a malformed read taken for a refusal.
+#[test]
+fn a_first_connection_that_fails_never_makes_the_second() {
+    let fixture = fixture();
+    for (first, outcome) in [
+        (
+            vec![
+                kept_identity(OTHER_INSTANCE),
+                response("200 OK", &instance_operation()),
+            ],
+            RemoteError::InstanceMismatch,
+        ),
+        (
+            vec![
+                identity(INSTANCE),
+                response("200 OK", &instance_operation()),
+            ],
+            RemoteError::ReadFailed(ReadFailure::Closed),
+        ),
+        (
+            vec![kept_identity(INSTANCE), response("200 OK", "{}")],
+            RemoteError::RequestFailed(ReadFailure::Shape),
+        ),
+        (
+            vec![
+                kept_identity(INSTANCE),
+                response("200 OK", &tenant_operation()),
+            ],
+            RemoteError::RequestFailed(ReadFailure::Shape),
+        ),
+    ] {
+        let decided = decide_with(
+            &good_approve(),
+            WAITS,
+            vec![
+                Script::Tls(good_server(&fixture), Reply::Exchanges(first)),
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", "{}")]),
+                ),
+            ],
+        );
+        let error = decided.result.unwrap_err();
+        assert_eq!(error, outcome);
+        assert_eq!(
+            error.is_refusal(),
+            outcome == RemoteError::InstanceMismatch,
+            "{outcome:?}"
+        );
+        assert!(!error.is_unknown());
+        assert!(decided.reviewed.is_empty(), "{outcome:?}");
+        assert!(!decided.seen[1].handshake, "{outcome:?}");
+    }
+}
+
+// Mutants: the second connection's instance read not made, or its refusal
+// or mismatch mapped to exit 6 (or 5), its other failures to 1 or 5; a
+// `Connection: close` on it, or its answer cut off, not stopping the write.
+#[test]
+fn the_second_instance_read_decides_before_the_write() {
+    let fixture = fixture();
+    let applied_answer = response("200 OK", &applied("op_instance_1", "{}"));
+    let mut cut = kept_identity(INSTANCE);
+    cut.truncate(40);
+    for (replies, outcome) in [
+        (
+            vec![kept_identity(OTHER_INSTANCE), applied_answer.clone()],
+            RemoteError::InstanceMismatch,
+        ),
+        (
+            vec![
+                response("403 Forbidden", r#"{"error":"forbidden"}"#),
+                applied_answer.clone(),
+            ],
+            RemoteError::Refused("forbidden"),
+        ),
+        (
+            vec![identity(INSTANCE), applied_answer.clone()],
+            RemoteError::ReadFailed(ReadFailure::Closed),
+        ),
+        // Cut off by the server's `close_notify`.
+        (vec![cut], RemoteError::ReadFailed(ReadFailure::CutOff)),
+    ] {
+        let decided = decide_with(
+            &good_approve(),
+            WAITS,
+            vec![
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![
+                        kept_identity(INSTANCE),
+                        response("200 OK", &instance_operation()),
+                    ]),
+                ),
+                Script::Tls(good_server(&fixture), Reply::Exchanges(replies)),
+            ],
+        );
+        let error = decided.result.unwrap_err();
+        assert_eq!(error, outcome);
+        let refused = matches!(
+            outcome,
+            RemoteError::InstanceMismatch | RemoteError::Refused(_)
+        );
+        assert_eq!(error.is_refusal(), refused, "{outcome:?}");
+        assert!(!error.is_unknown(), "{outcome:?}");
+        // The instance read only: no `POST`.
+        assert_eq!(decided.seen[1].requests.len(), 1, "{outcome:?}");
+    }
+}
+
+// Mutants: a failed handshake or client check on the second connection
+// mapped to anything but "the write was not sent" (exit 6).
+#[test]
+fn a_second_connection_that_fails_its_handshake_is_not_written_to() {
+    let fixture = fixture();
+    let no_alpn = server_config(&fixture, "server_localhost", ClientAuth::Required, &[]);
+    for (second, outcome) in [
+        (Script::Silent, NotSent::IdleWait),
+        (
+            Script::Tls(
+                no_alpn,
+                Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", "{}")]),
+            ),
+            NotSent::Alpn,
+        ),
+    ] {
+        let decided = decide_with(
+            &good_approve(),
+            SHORT_IDLE,
+            vec![
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![
+                        kept_identity(INSTANCE),
+                        response("200 OK", &instance_operation()),
+                    ]),
+                ),
+                second,
+            ],
+        );
+        let error = decided.result.unwrap_err();
+        assert_eq!(error, RemoteError::WriteNotSent(outcome));
+        unchanged(&error);
+        assert!(decided.seen[1].requests.is_empty(), "{outcome:?}");
+    }
+}
+
+// Mutants: a write the server read and never answered taken for "nothing
+// changed", or waited for past the idle wait.
+#[test]
+fn a_write_left_unanswered_is_unknown() {
+    let fixture = fixture();
+    let decided = decide_with(
+        &good_approve(),
+        SHORT_IDLE,
+        vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &instance_operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Unanswered(vec![kept_identity(INSTANCE)]),
+            ),
+        ],
+    );
+    let error = decided.result.unwrap_err();
+    assert_eq!(error, RemoteError::WriteFailed(ReadFailure::IdleWait));
+    assert!(error.is_unknown());
+    // The server read the whole `POST`.
+    assert_eq!(decided.seen[1].requests.len(), 2);
+    assert!(decided.seen[1].requests[1].ends_with(b",\"expected_revision\":7}"));
+}
+
+// Mutant: a session of the first connection resumed on the second (its
+// server certificate then not shown afresh). The server offers tickets on
+// both connections, from one session cache.
+#[test]
+fn no_session_is_resumed_on_the_second_connection() {
+    let fixture = fixture();
+    let config = ticket_server(&fixture);
+    let decided = decide_with(
+        &good_approve(),
+        WAITS,
+        vec![
+            Script::Tls(
+                config.clone(),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &instance_operation()),
+                ]),
+            ),
+            Script::Tls(
+                config,
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &applied("op_instance_1", "{}")),
+                ]),
+            ),
+        ],
+    );
+    decided.result.unwrap();
+    assert_eq!(decided.seen.len(), 2);
+    for seen in &decided.seen {
+        assert!(seen.handshake && !seen.resumed);
+    }
 }

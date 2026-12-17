@@ -566,6 +566,15 @@ struct Answering {
     written: Vec<u8>,
     /// Whether a read found the server's first byte before any write.
     early: bool,
+    /// The first reads' errors, in turn, before anything else.
+    read_errors: VecDeque<io::ErrorKind>,
+    /// How long the first read waits before it is answered.
+    first_read_delay: Option<Duration>,
+    /// How many writes are interrupted (`Interrupted`) before the first
+    /// that takes a byte.
+    write_interrupts: usize,
+    /// Whether setting a read timeout fails.
+    refuse_read_timeout: bool,
 }
 
 impl Answering {
@@ -576,12 +585,22 @@ impl Answering {
             answer,
             written: Vec::new(),
             early: false,
+            read_errors: VecDeque::new(),
+            first_read_delay: None,
+            write_interrupts: 0,
+            refuse_read_timeout: false,
         }
     }
 }
 
 impl io::Read for Answering {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(delay) = self.first_read_delay.take() {
+            std::thread::sleep(delay);
+        }
+        if let Some(kind) = self.read_errors.pop_front() {
+            return Err(kind.into());
+        }
         if (self.written.is_empty() && !self.early) || self.answer.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -594,6 +613,10 @@ impl io::Read for Answering {
 
 impl io::Write for Answering {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.write_interrupts > 0 {
+            self.write_interrupts -= 1;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if self.accept == 0 {
             return Err(self.then.into());
         }
@@ -610,6 +633,9 @@ impl io::Write for Answering {
 
 impl Transport for Answering {
     fn set_read_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        if self.refuse_read_timeout {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         check_wait(wait)
     }
 
@@ -831,6 +857,33 @@ fn an_early_answer_during_the_send_is_read_first() {
         assert_eq!(outcome.is_refusal(), exit_1);
         assert_eq!(outcome.is_unknown(), !exit_1);
     }
+    // The rest of the note's list (a write sent whole): the name in any
+    // case and OWS around the one byte `1` is not applied; every other
+    // value is unknown.
+    let unknown = RemoteError::WriteAnswered("auth_unavailable");
+    for (retry, outcome) in [
+        ("retry-AFTER:  1 \r\n", RemoteError::NotApplied),
+        ("Retry-After:\t1\t\r\n", RemoteError::NotApplied),
+        ("Retry-After: 0\r\n", unknown),
+        ("Retry-After: 01\r\n", unknown),
+        ("Retry-After: 1.0\r\n", unknown),
+        ("Retry-After: +1\r\n", unknown),
+        ("Retry-After: 1 1\r\n", unknown),
+        ("Retry-After: 1,1\r\n", unknown),
+        ("Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n", unknown),
+        ("Retry-After:\r\n", unknown),
+        ("Retry-After: \r\n", unknown),
+        ("Retry-After: one\r\n", unknown),
+        ("Retry-After: 1\r\nretry-after: 1\r\n", unknown),
+    ] {
+        let (result, _, _) = write_over(
+            Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new()),
+            waits(),
+            &request,
+            |server| records(server, &unavailable(retry)),
+        );
+        assert_eq!(result.unwrap_err(), outcome, "{retry:?}");
+    }
     // A partial answer is no answer: the failure of the send stands.
     let (result, _, _) = write_over(
         Answering::new(20 * 1024, io::ErrorKind::ConnectionReset, Vec::new()),
@@ -883,6 +936,62 @@ fn a_write_is_not_sent_without_its_wait_or_after_early_bytes() {
         RemoteError::WriteNotSent(NotSent::EarlyBytes)
     );
     assert!(session.socket.written.is_empty());
+}
+
+// Mutants: the time left checked before the probe (or before the
+// request's bytes) rather than just before the first write, so a probe
+// that used up the margin leaves a write the client cannot wait out.
+#[test]
+fn the_time_left_is_checked_just_before_the_first_write() {
+    let request = write_request(b"{}".to_vec());
+    let idle = Duration::from_secs(5);
+    let mut slow = Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new());
+    // The probe's read takes longer than the margin over the idle wait.
+    slow.first_read_delay = Some(Duration::from_millis(900));
+    let (result, socket, _) = write_over(
+        slow,
+        deadline(idle + Duration::from_millis(400), idle),
+        &request,
+        |server| records(server, &http_response("200 OK", CANCELLED, true)),
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        RemoteError::WriteNotSent(NotSent::TimeLeft)
+    );
+    assert!(socket.written.is_empty());
+}
+
+// Mutants: the probe's failure to set its timeout, or a read error other
+// than a timeout, taken for a quiet connection; a read interrupted by a
+// signal taken for the server's bytes (or not read again); a write
+// interrupted by a signal taken for the socket's failure.
+#[test]
+fn the_probe_and_the_write_take_their_errors_as_they_are() {
+    let request = write_request(b"{}".to_vec());
+    let answered = |socket: Answering| {
+        write_over(socket, waits(), &request, |server| {
+            records(server, &http_response("200 OK", CANCELLED, true))
+        })
+    };
+    let mut refused = Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new());
+    refused.refuse_read_timeout = true;
+    let mut reset = Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new());
+    reset.read_errors = [io::ErrorKind::ConnectionReset].into();
+    for socket in [refused, reset] {
+        let (result, socket, _) = answered(socket);
+        assert_eq!(
+            result.unwrap_err(),
+            RemoteError::WriteNotSent(NotSent::EarlyBytes)
+        );
+        assert!(socket.written.is_empty());
+    }
+    let mut interrupted = Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new());
+    interrupted.read_errors = [io::ErrorKind::Interrupted, io::ErrorKind::Interrupted].into();
+    interrupted.write_interrupts = 2;
+    let (result, socket, _) = answered(interrupted);
+    let (status, answer) = result.unwrap();
+    assert_eq!((status, answer.as_bytes()), (200, CANCELLED.as_bytes()));
+    assert!(!socket.written.is_empty());
 }
 
 // Mutant: each address given the whole time left, or none.

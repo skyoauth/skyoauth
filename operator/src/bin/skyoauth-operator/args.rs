@@ -282,23 +282,28 @@ approve, the operation's request_digest recomputed from its members must
 equal both its own and --request-digest (43 characters of unpadded
 base64url), its expected_revision must equal --expected-revision (an
 integer from 0, in its shortest form), and its outcome must be pending,
-else the command exits 1 and sends nothing. The second connection must show
-the server's same end-entity certificate, byte for byte, else exit 6 and
-nothing is sent; it reads the instance identity again, then sends the
+else the command exits 1 and the decision is not sent. The second
+connection must show the server's same end-entity certificate, byte for
+byte, else exit 6 and nothing is sent on it; it reads the instance
+identity again (another instance ID or an error of the catalogue: exit 1;
+any other failure: exit 6, the decision not sent), then sends the
 decision, its last request (Connection: close): approve sends the digest
 and the expected revision, cancel and reject an empty JSON object. The
-answer is printed as a read's, then result: applied. The waits are whole
-seconds from 51 (cancel, reject; --idle-wait default 60) or from 131
-(approve; --idle-wait default 140) to 1000000000, and the time left must
-cover --idle-wait before the decision is sent (else exit 6). Exit 1:
-another instance ID, a review that does not match, an error of the
-catalogue (not_approvable:
-the operation is no longer pending; stale_revision: read it again), or
-auth_unavailable answered with Retry-After: 1 (nothing was applied).
-Exit 6: nothing was sent. Exit 5: the decision was sent and its outcome is
-unknown (another 503, a 500, an answer outside the catalogue or not of
-its shape, a wait run out after the send): read the operation with remote
-operations get before running the command again.
+answer must be the route's exact 200 (an approve's object, for a trust
+source operation, a trust source of the tenant), printed as a read's, then
+result: applied. The waits are whole seconds from 51 (cancel, reject;
+--idle-wait default 60) or from 131 (approve; --idle-wait default 140) to
+1000000000, and the time left must cover --idle-wait just before the
+decision is sent (else exit 6). Exit 1: another instance ID, a review that
+does not match, an error of the catalogue (not_approvable: refused on the
+operation's stored state; it may still read pending, as an expired one
+does: approve is refused, cancel and reject still work; stale_revision:
+read it again), or auth_unavailable answered with Retry-After: 1 (nothing
+was applied). Exit 6: the decision was not sent.
+Exit 5: the decision was sent and its outcome is unknown (another 503, a
+500, an answer outside the catalogue or not of its shape, a wait run out
+after the send): read the operation with remote operations get before
+running the command again.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -316,13 +321,13 @@ that exists; after a write that succeeded, the message says what was
 committed, as does an issue whose --out cannot then be written; a 5 stays
 5, and such a write whose standard error cannot be written either is 5);
 4 (verify-challenge) every given check passed, but the replacement is not
-confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore)
-is unknown: do not repeat a bootstrap or a restore, reconcile first as the
-message says; an issue-challenge cannot be reconciled: issue again;
-6 nothing was changed: the request was not sent, or the reply of preview,
-status, remote status or a remote read cannot be believed; the same command
-may be run again. A remote decision's 5 and 6 are as its paragraph above
-says: after a 5, read the operation before running it again.
+confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore,
+a remote decision) is unknown: do not repeat a bootstrap, a restore or a
+remote decision, reconcile first as the message says; an issue-challenge
+cannot be reconciled: issue again;
+6 nothing was changed: the request was not sent (a remote decision: the
+decision was not sent), or the reply of preview, status, remote status or
+a remote read cannot be believed; the same command may be run again.
 ";
 
 /// A command and its flags.

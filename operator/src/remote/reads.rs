@@ -167,6 +167,13 @@ impl Object {
         Self(members)
     }
 
+    /// Whether `value` is a trust source object of `tenant`, as a `get`
+    /// reads one (an approve's `object`, [`super::decide`]); no trust
+    /// source is the instance's (`tenant` `None`).
+    pub(crate) fn is_trust_source(value: &Value, tenant: Option<&PathValue>) -> bool {
+        checked(value.clone(), &TRUST_SOURCE, tenant_of(tenant)).is_some()
+    }
+
     /// Whether the object's `id` (its first member) is `id`.
     fn is(&self, id: &PathValue) -> bool {
         self.0

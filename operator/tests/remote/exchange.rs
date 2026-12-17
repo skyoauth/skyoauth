@@ -49,8 +49,8 @@ use std::{
 };
 
 use rustls::{
-    AlertDescription, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    ServerConnection, SignatureScheme,
+    AlertDescription, DigitallySignedStruct, DistinguishedName, HandshakeKind, RootCertStore,
+    ServerConfig, ServerConnection, SignatureScheme,
     client::danger::HandshakeSignatureValid,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject as _},
@@ -300,6 +300,16 @@ pub(crate) fn good_server(fixture: &Value) -> Arc<ServerConfig> {
     )
 }
 
+/// [`good_server`]'s configuration, but offering two TLS 1.3 session
+/// tickets on each connection (stateful, the server's session cache):
+/// one configuration shared by two connections would resume the first's
+/// session on the second, were the client to offer it.
+pub(crate) fn ticket_server(fixture: &Value) -> Arc<ServerConfig> {
+    let mut config = (*good_server(fixture)).clone();
+    config.send_tls13_tickets = 2;
+    Arc::new(config)
+}
+
 /// What a TLS server does once it has read the request.
 pub(crate) enum Reply {
     /// Writes these bytes, then `close_notify`.
@@ -321,6 +331,10 @@ pub(crate) enum Reply {
     /// reads the client's stream to its end ([`Seen::close_notify`]).
     /// Every request read is kept in [`Seen::requests`].
     Exchanges(Vec<Vec<u8>>),
+    /// As [`Reply::Exchanges`], then reads one more request whole (kept in
+    /// [`Seen::requests`]) and answers nothing: no byte, no
+    /// `close_notify`, until the client ends its stream.
+    Unanswered(Vec<Vec<u8>>),
 }
 
 /// What a server does with its one connection.
@@ -339,6 +353,8 @@ pub(crate) enum Script {
 pub(crate) struct Seen {
     /// Whether the TLS handshake completed.
     pub(crate) handshake: bool,
+    /// Whether the handshake resumed an earlier session.
+    pub(crate) resumed: bool,
     /// The client's certificates, as the TLS server received them.
     pub(crate) peer_certificates: Vec<Vec<u8>>,
     /// The request's bytes, as far as they came.
@@ -487,6 +503,7 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
         }
     }
     seen.handshake = true;
+    seen.resumed = connection.handshake_kind() == Some(HandshakeKind::Resumed);
     seen.peer_certificates = connection
         .peer_certificates()
         .unwrap_or_default()
@@ -530,31 +547,53 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
             }
         }
         Reply::Exchanges(replies) => {
-            seen.requests.push(seen.request.clone());
-            for (at, bytes) in replies.iter().enumerate() {
-                if at > 0 {
-                    let mut request = Vec::new();
-                    let complete = read_head(&mut connection, socket, &mut request)
-                        && read_content(&mut connection, socket, &mut request);
-                    if !request.is_empty() {
-                        seen.requests.push(request);
-                    }
-                    if !complete {
-                        drain(socket);
-                        return;
-                    }
-                }
-                if send(&mut connection, socket, bytes).is_err() {
-                    drain(socket);
-                    return;
+            if exchanges(&mut connection, socket, seen, &replies) {
+                connection.send_close_notify();
+                let _ = flush(&mut connection, socket);
+                seen.close_notify = closed_cleanly(&mut connection, socket);
+            }
+        }
+        Reply::Unanswered(replies) => {
+            if exchanges(&mut connection, socket, seen, &replies) {
+                let mut request = Vec::new();
+                read_head(&mut connection, socket, &mut request);
+                read_content(&mut connection, socket, &mut request);
+                if !request.is_empty() {
+                    seen.requests.push(request);
                 }
             }
-            connection.send_close_notify();
-            let _ = flush(&mut connection, socket);
-            seen.close_notify = closed_cleanly(&mut connection, socket);
         }
     }
     drain(socket);
+}
+
+/// Writes the first of `replies`, then for each further one reads the next
+/// request whole and writes it, each request kept in [`Seen::requests`]:
+/// whether every request came whole and every reply was written.
+fn exchanges(
+    connection: &mut ServerConnection,
+    socket: &mut TcpStream,
+    seen: &mut Seen,
+    replies: &[Vec<u8>],
+) -> bool {
+    seen.requests.push(seen.request.clone());
+    for (at, bytes) in replies.iter().enumerate() {
+        if at > 0 {
+            let mut request = Vec::new();
+            let complete = read_head(connection, socket, &mut request)
+                && read_content(connection, socket, &mut request);
+            if !request.is_empty() {
+                seen.requests.push(request);
+            }
+            if !complete {
+                return false;
+            }
+        }
+        if send(connection, socket, bytes).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Reads the client's stream to its end: whether it ended with

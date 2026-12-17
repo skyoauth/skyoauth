@@ -47,10 +47,11 @@
 //!   and its review on a first connection (an approve's
 //!   [`RequestDigest`] and [`ExpectedRevision`] checked against it, the
 //!   digest recomputed by [`recomputed_digest`]; a [`Mismatch`] is exit 1
-//!   and nothing is sent), then the write on a second connection to the
-//!   same server certificate, after its instance read. A write sent and
-//!   then failed, or answered outside its route's 200 and the
-//!   catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
+//!   and the decision is not sent), then the write on a second connection
+//!   to the same server certificate, after its instance read. A write sent
+//!   and then failed, or answered outside its route's 200 (an approve's
+//!   `object` checked by the operation's kind, [`TRUST_SOURCE_KINDS`]) and
+//!   the catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
 
 #[cfg(unix)]
 mod client;
@@ -91,7 +92,9 @@ pub use credential::{
     MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES,
 };
 #[cfg(unix)]
-pub use decide::{Decision, DecisionKind, Mismatch, Remote, decide, recomputed_digest};
+pub use decide::{
+    Decision, DecisionKind, Mismatch, Remote, TRUST_SOURCE_KINDS, decide, recomputed_digest,
+};
 #[cfg(unix)]
 pub use der::KeyKind;
 #[cfg(unix)]

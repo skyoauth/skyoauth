@@ -40,9 +40,10 @@
 //! the operation on a first connection, shows it for review on standard
 //! error (one line `skyoauth-operator: review: NAME: value` per member, in
 //! the response's order), checks it (an approve's digest, revision and
-//! outcome: a mismatch is exit 1, nothing sent), then sends the decision
-//! on a second connection to the same server certificate ([`decide`]) and
-//! prints the answer's members then `result: applied`. Exit 5 when the
+//! outcome: a mismatch is exit 1, the decision not sent), then sends the
+//! decision on a second connection to the same server certificate
+//! ([`decide`]) and prints the answer's members then `result: applied`.
+//! Exit 5 when the
 //! decision was sent and its outcome is unknown, with the read that
 //! reconciles it.
 
@@ -217,7 +218,9 @@ fn decided(decide: &Decide, error: RemoteError) -> Failure {
         return Failure::Unknown(message).with_line(&format!(
             "Reconcile first: read the operation with remote operations get (the same --operation \
              and --tenant) before running this command again: an outcome of {} means the {action} \
-             committed; pending means it did not, and it may be run again.",
+             committed; pending means it did not: pending and unexpired, it may be run again; an \
+             expired operation still reads pending: approve is refused, cancel and reject may \
+             still succeed.",
             match decide {
                 Decide::Approve { .. } => "applied",
                 Decide::Cancel => "cancelled",

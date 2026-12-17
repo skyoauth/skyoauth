@@ -146,7 +146,10 @@ fn an_approve_is_checked_against_its_review() {
 fn a_decisions_answer_is_its_exact_200() {
     let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
     let applied = r#"{"result":"applied","operation_id":"op_1","object":{"a":[1]}}"#;
-    let shown = approve(FIRST, "3").answer(200, applied.as_bytes()).unwrap();
+    let policy = "instance_security_policy_update";
+    let shown = approve(FIRST, "3")
+        .answer(policy, 200, applied.as_bytes())
+        .unwrap();
     assert_eq!(
         shown.members(),
         [
@@ -162,7 +165,7 @@ fn a_decisions_answer_is_its_exact_200() {
     );
     let approved = |status, body: &str| {
         approve(FIRST, "3")
-            .answer(status, body.as_bytes())
+            .answer(policy, status, body.as_bytes())
             .map(|_| ())
     };
     assert_eq!(approved(201, applied), shape);
@@ -186,10 +189,11 @@ fn a_decisions_answer_is_its_exact_200() {
     ] {
         let decision = revoke(kind);
         let body = format!(r#"{{"id":"op_1","outcome":"{outcome}"}}"#);
-        let shown = decision.answer(200, body.as_bytes()).unwrap();
+        let shown = decision.answer(policy, 200, body.as_bytes()).unwrap();
         assert_eq!(shown.members().len(), 2);
         assert_eq!(shown.members()[1].1, Value::String(outcome.to_owned()));
-        let answered = |status, body: &str| decision.answer(status, body.as_bytes()).map(|_| ());
+        let answered =
+            |status, body: &str| decision.answer(policy, status, body.as_bytes()).map(|_| ());
         assert_eq!(answered(201, &body), shape);
         for body in [
             format!(r#"{{"id":"op_1","outcome":"{other}"}}"#),
@@ -200,6 +204,143 @@ fn a_decisions_answer_is_its_exact_200() {
         ] {
             assert_eq!(answered(200, &body), shape, "{body}");
         }
+    }
+}
+
+/// A trust source of `tenant` as a `get` reads it, its `name` `name`.
+fn trust_source(tenant: &str, name: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"id":"tsrc_1","tenant_id":"{}","name":"{}","kind":"uploaded_jwks","#,
+            r#""exact_issuer":"https://issuer.example/a","discovery_url":null,"#,
+            r#""jwks_keyset_id":"tks_1","cluster_id":null,"token_review_endpoint":null,"#,
+            r#""ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"#,
+            r#""review_timeout_ms":null,"audiences":["aud_a"],"algorithms":null,"#,
+            r#""proof_bounds":null,"assertion_profile":"reusable_jwt","#,
+            r#""stale_revocation_acknowledged":null,"replay_mode":"single_use","#,
+            r#""status":"enabled","revision":4}}"#
+        ),
+        tenant, name
+    )
+}
+
+// Mutants: the operation's kind not carried into the answer's check (an
+// approve's `object` checked as an object whatever its kind); the trust
+// source kinds' `object` not checked against the trust source read's
+// shape, or its `tenant_id` not against `--tenant`; a kind whose read the
+// client lacks held to another shape.
+#[test]
+fn an_approves_object_is_checked_by_the_operations_kind() {
+    let tenant_approve = Decision {
+        tenant: Some(value("ten_a")),
+        ..approve(FIRST, "3")
+    };
+    let answer = |object: &str| {
+        format!(r#"{{"result":"applied","operation_id":"op_1","object":{object}}}"#).into_bytes()
+    };
+    let shape = Err(RemoteError::WriteFailed(ReadFailure::Shape));
+    let source = trust_source("ten_a", "a");
+    for kind in TRUST_SOURCE_KINDS {
+        let shown = tenant_approve.answer(kind, 200, &answer(&source)).unwrap();
+        assert_eq!(shown.members()[0].0, "operation_id", "{kind}");
+        for object in [
+            "{}".to_owned(),
+            r#"{"a":1}"#.to_owned(),
+            trust_source("ten_b", "a"),
+            source.replace(r#""revision":4"#, r#""revision":"4""#),
+            source.replace(r#","revision":4"#, ""),
+        ] {
+            assert_eq!(
+                tenant_approve
+                    .answer(kind, 200, &answer(&object))
+                    .map(|_| ()),
+                shape,
+                "{kind} {object}"
+            );
+        }
+        // No trust source is the instance's.
+        assert_eq!(
+            approve(FIRST, "3")
+                .answer(kind, 200, &answer(&source))
+                .map(|_| ()),
+            shape,
+            "{kind}"
+        );
+    }
+    // A kind whose read the client lacks: any object, as received.
+    for kind in [
+        "instance_security_policy_update",
+        "trust_keyset_version_create",
+        "operator_enroll",
+        "egress_allowlist_entry_create",
+        "a_kind_not_known",
+    ] {
+        for object in ["{}", r#"{"a":1}"#, source.as_str()] {
+            let shown = tenant_approve.answer(kind, 200, &answer(object)).unwrap();
+            assert_eq!(
+                shown.members()[1].1,
+                json::parse(object.as_bytes()).unwrap(),
+                "{kind}"
+            );
+        }
+        for object in ["[]", "null", "1", r#""{}""#] {
+            assert_eq!(
+                tenant_approve
+                    .answer(kind, 200, &answer(object))
+                    .map(|_| ()),
+                shape,
+                "{kind} {object}"
+            );
+        }
+    }
+}
+
+// Mutants: the certificates compared by length, by a prefix or by their
+// first bytes; a missing certificate on either side taken.
+#[test]
+fn the_second_certificate_is_the_first_byte_for_byte() {
+    let first: Vec<u8> = (0..=255).collect();
+    assert!(same_certificate(Some(&first), Some(&first.clone())));
+    let mut last = first.clone();
+    last[255] ^= 1;
+    let mut start = first.clone();
+    start[0] ^= 1;
+    for other in [
+        &last[..],
+        &start[..],
+        &first[..255],
+        &[first.clone(), vec![0]].concat(),
+    ] {
+        assert!(!same_certificate(Some(&first), Some(other)));
+    }
+    assert!(!same_certificate(None, None));
+    assert!(!same_certificate(None, Some(&first)));
+    assert!(!same_certificate(Some(&first), None));
+}
+
+// Mutant: a review's mismatch said to send nothing (the first connection's
+// reads were sent), or not naming what does not match.
+#[test]
+fn a_mismatch_says_the_decision_was_not_sent() {
+    for (mismatch, text) in [
+        (
+            Mismatch::Digest,
+            "the operation's request_digest is not the digest of its envelope as read",
+        ),
+        (
+            Mismatch::RequestDigest,
+            "the operation's digest is not --request-digest",
+        ),
+        (
+            Mismatch::ExpectedRevision,
+            "the operation's expected_revision is not --expected-revision",
+        ),
+        (Mismatch::Outcome, "the operation is not pending"),
+    ] {
+        assert_eq!(
+            RemoteError::Mismatch(mismatch).to_string(),
+            format!("the decision was not sent: {text}")
+        );
     }
 }
 

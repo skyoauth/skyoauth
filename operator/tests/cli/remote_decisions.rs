@@ -7,9 +7,11 @@
 //! Unix: against `exchange`'s in-process TLS server serving the two
 //! connections in turn: the review lines on standard error, the answer and
 //! `result: applied` (`--json` too), and each failure's exit code and
-//! lines: 1 with its hint (`not_approvable`), 1 for a review that does not
-//! match, 5 with the read that reconciles it, 6 for another certificate on
-//! the second connection. Every run is checked as `super::remote::remote`
+//! lines: 1 with its hint (`not_approvable`, `stale_revision`), 1 for a
+//! review that does not match ("the decision was not sent"), 5 with the
+//! read that reconciles it, 6 for another certificate on the second
+//! connection, and 3 with the line that it committed when its output
+//! cannot be written. Every run is checked as `super::remote::remote`
 //! checks one: the endpoint, a path and the key file never printed.
 
 use std::ffi::OsString;
@@ -199,7 +201,15 @@ fn the_help_shows_the_decisions() {
          --request-digest DIGEST",
         "skyoauth-operator remote operations cancel|reject CONN [--tenant ID]",
         "review: NAME: VALUE",
-        "Exit 5: the decision was sent and its outcome is\nunknown",
+        "Exit 6: the decision was not sent.\nExit 5: the decision was sent and its outcome is \
+         unknown",
+        "not_approvable: refused on the\noperation's stored state; it may still read pending, \
+         as an expired one\ndoes: approve is refused, cancel and reject still work;",
+        "another instance ID or an error of the catalogue: exit 1;\nany other failure: exit 6, \
+         the decision not sent",
+        "for a trust\nsource operation, a trust source of the tenant",
+        "6 nothing was changed: the request was not sent (a remote decision: the\ndecision was \
+         not sent)",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -385,13 +395,34 @@ mod unix {
         assert!(
             run_5.stderr.ends_with(
                 "\nReconcile first: read the operation with remote operations get (the same --operation and --tenant) before running this command again: an \
-                 outcome of cancelled means the cancel committed; pending means it did not, and \
-                 it may be run again.\n"
+                 outcome of cancelled means the cancel committed; pending means it did not: \
+                 pending and unexpired, it may be run again; an expired operation still reads \
+                 pending: approve is refused, cancel and reject may still succeed.\n"
             ),
             "{run_5:?}"
         );
 
-        // The flag is not the digest read: nothing is sent.
+        let (run_stale, seen) = run(
+            "approve",
+            approve,
+            &operation(),
+            response("409 Conflict", r#"{"error":"stale_revision"}"#),
+            false,
+        );
+        assert_eq!(run_stale.code, 1, "{run_stale:?}");
+        assert_eq!(seen.requests.len(), 2);
+        assert_eq!(
+            run_stale.stderr,
+            format!(
+                "{}skyoauth-operator: remote operations approve: refused by the server: \
+                 stale_revision\nif an earlier attempt of this write may have committed, read \
+                 the object and compare its revision and values before writing again\n",
+                review()
+            ),
+            "{run_stale:?}"
+        );
+
+        // The flag is not the digest read: the decision is not sent.
         let mut other = approve.to_vec();
         other[3] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let (run_mismatch, seen) = run(
@@ -401,9 +432,19 @@ mod unix {
             response("200 OK", "{}"),
             false,
         );
-        assert_eq!(run_mismatch.code, 1, "{run_mismatch:?}");
+        assert_eq!(
+            run_mismatch,
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "{}skyoauth-operator: remote operations approve: the decision was not sent: \
+                     the operation's digest is not --request-digest\n",
+                    review()
+                ),
+            }
+        );
         assert!(!seen.handshake);
-        assert!(run_mismatch.stderr.starts_with(&review()));
 
         let (run_6, seen) = run(
             "reject",
@@ -415,5 +456,61 @@ mod unix {
         assert_eq!(run_6.code, 6, "{run_6:?}");
         assert!(seen.handshake && seen.request.is_empty());
         assert!(run_6.stderr.ends_with(UNCHANGED_NEXT), "{run_6:?}");
+    }
+
+    // Mutants: a decision that committed but whose output cannot be
+    // written (standard output a pipe whose reading end is closed) not
+    // exit 3, or without the line that says it committed and what to read.
+    #[test]
+    fn a_decision_whose_output_fails_is_exit_3() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = Server::start_each(vec![
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", &operation()),
+                ]),
+            ),
+            Script::Tls(
+                good_server(&fixture),
+                Reply::Exchanges(vec![
+                    kept_identity(INSTANCE),
+                    response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                ]),
+            ),
+        ]);
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = decision(
+            "cancel",
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            DECISIONS[1].1,
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let seen = server.seen_each();
+        assert_eq!(seen[1].requests.len(), 2);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "{}skyoauth-operator: the output cannot be written ({})\nthe decision committed, \
+                 but its output cannot be written: read the operation's outcome with remote \
+                 operations get\n",
+                review(),
+                std::io::ErrorKind::BrokenPipe
+            )
+        );
     }
 }

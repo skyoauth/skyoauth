@@ -108,8 +108,9 @@ fn push_name(out: &mut String, name: &str) {
 /// registry's `push_string`, RFC 8785 section 3.2.2.2): `"` and `\` after a
 /// reverse solidus, the five short control escapes, any other character
 /// below U+0020 as `\u` and four lowercase hexadecimal digits, and every
-/// other character as is.
-fn push_string(out: &mut String, value: &str) {
+/// other character as is. The remote client's digest of an operation's
+/// envelope writes its strings with it too (`remote::decide`).
+pub(crate) fn push_string(out: &mut String, value: &str) {
     out.push('"');
     for character in value.chars() {
         match character {

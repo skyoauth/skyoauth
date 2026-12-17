@@ -429,9 +429,9 @@ fn the_help_names_the_online_commands() {
         "issue-challenge creates --out, a new\nfile",
         "revoked_credential_ids_complete: yes or no",
         "On a\nplatform without Unix sockets, the online commands exit 2.",
-        "; 5 the outcome of a write (bootstrap, issue-challenge, restore)\nis unknown: do not \
-         repeat a bootstrap or a restore, reconcile first as the\nmessage says; an \
-         issue-challenge cannot be reconciled: issue again;",
+        "; 5 the outcome of a write (bootstrap, issue-challenge, restore,\na remote decision) \
+         is unknown: do not repeat a bootstrap, a restore or a\nremote decision, reconcile \
+         first as the message says; an issue-challenge\ncannot be reconciled: issue again;",
         "after a write that succeeded, the message says what was\ncommitted, as does an issue \
          whose --out cannot then be written; a 5 stays\n5, and such a write whose standard \
          error cannot be written either is 5)",

@@ -31,12 +31,13 @@
 //!
 //! [`Session::write`] sends a decision, the connection's last request: a
 //! `POST` with its `Content-Type` and `Content-Length`. It is sent only
-//! when the time left covers the idle wait and nothing has arrived on the
-//! connection since the last response (a byte, an end or an error is
-//! [`NotSent::EarlyBytes`]). The request is handed to the TLS writer in
-//! turns, as much as its buffer takes, each turn flushed to the socket
-//! before the next; it counts as sent once the first TLS record byte is
-//! taken by the socket. A failure before that is
+//! when nothing has arrived on the connection since the last response (a
+//! byte, an end or an error is [`NotSent::EarlyBytes`]; a read interrupted
+//! by a signal is read again) and then, checked just before the first
+//! write, the time left covers the idle wait. The request is handed to the
+//! TLS writer in turns, as much as its buffer takes, each turn flushed to
+//! the socket before the next; it counts as sent once the first TLS record
+//! byte is taken by the socket. A failure before that is
 //! [`RemoteError::WriteNotSent`] (exit 6); after it, the client first reads
 //! what the server may already have answered (a refusal sent before the
 //! body was read), and only when no complete answer is there is it
@@ -392,7 +393,8 @@ impl fmt::Display for RemoteError {
                 "the server's instance_id is not --instance-id: this endpoint is not the expected \
                  installation, or --instance-id is wrong",
             ),
-            Self::Mismatch(mismatch) => write!(f, "nothing was sent: {mismatch}"),
+            // The first connection's reads were sent: the decision was not.
+            Self::Mismatch(mismatch) => write!(f, "the decision was not sent: {mismatch}"),
             Self::WriteNotSent(not_sent) => write!(f, "the write was not sent: {not_sent}"),
             Self::WriteFailed(failure) => {
                 f.write_str("the write was sent, but ")?;
@@ -796,10 +798,11 @@ impl<S: Transport> Session<S> {
     /// on it that left it open: its 2xx status and body, whose pair and
     /// shape the caller checks (any other is exit 5).
     ///
-    /// Before any byte of it is handed over: the time left must be at
-    /// least the idle wait (else [`NotSent::TimeLeft`]), and one read of
-    /// about a millisecond must find nothing from the server
-    /// ([`NotSent::EarlyBytes`]). Then it is handed to the TLS writer in
+    /// Before any byte of it is handed over: one read of about a
+    /// millisecond must find nothing from the server
+    /// ([`NotSent::EarlyBytes`]), and then, just before the first write,
+    /// the time left must be at least the idle wait (else
+    /// [`NotSent::TimeLeft`]). Then it is handed to the TLS writer in
     /// turns ([`send_write`]): it is sent from the first `write_tls` of it
     /// that returns more than zero. A failure after that is exit 5, but
     /// for a socket error or a stalled write the client first reads any
@@ -818,6 +821,12 @@ impl<S: Transport> Session<S> {
     ) -> Result<(u16, Body), RemoteError> {
         let phase = Phase::Write;
         progress(Step::Request);
+        if !quiet(&mut self.connection, &mut self.socket, &self.deadline) {
+            return Err(RemoteError::WriteNotSent(NotSent::EarlyBytes));
+        }
+        let bytes = request.bytes(&self.host, true);
+        // Checked last, after the probe and the request's bytes: the time
+        // they took is not counted on.
         if self
             .deadline
             .left()
@@ -825,10 +834,6 @@ impl<S: Transport> Session<S> {
         {
             return Err(RemoteError::WriteNotSent(NotSent::TimeLeft));
         }
-        if !quiet(&mut self.connection, &mut self.socket) {
-            return Err(RemoteError::WriteNotSent(NotSent::EarlyBytes));
-        }
-        let bytes = request.bytes(&self.host, true);
         let mut received = Vec::new();
         let cap = request.success_cap();
         let response = match send_write(
@@ -1165,20 +1170,35 @@ fn send_write<S: Transport>(
 
 /// Whether the server has sent nothing since the last response was read:
 /// one read of the socket, waiting about a millisecond, finds no byte, no
-/// end of stream and no error.
-fn quiet<S: Transport>(connection: &mut ClientConnection, socket: &mut S) -> bool {
+/// end of stream and no error. A read interrupted by a signal is no sign
+/// of the server's: it is read again (as [`read_some`] does), until the
+/// time left runs out, which the time-left check then refuses.
+fn quiet<S: Transport>(
+    connection: &mut ClientConnection,
+    socket: &mut S,
+    deadline: &Deadline,
+) -> bool {
     if socket
         .set_read_timeout(Some(Duration::from_millis(1)))
         .is_err()
     {
         return false;
     }
-    match connection.read_tls(socket) {
-        Err(err) => matches!(
-            err.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        ),
-        Ok(_) => false,
+    loop {
+        match connection.read_tls(socket) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if deadline.left().is_none() {
+                    return true;
+                }
+            }
+            Err(err) => {
+                return matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                );
+            }
+            Ok(_) => return false,
+        }
     }
 }
 
