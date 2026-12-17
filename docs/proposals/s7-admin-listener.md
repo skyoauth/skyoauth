@@ -271,7 +271,10 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   sink's client. Client authentication mandatory; ALPN `http/1.1` only; no
   tickets, no stateful resumption, no early data; the provider's default
   suites. Owner-informational, not decided here: the `aws-lc-rs`
-  defaults offer X25519MLKEM768 last ([aws-lc-rs
+  provider's own order offers X25519MLKEM768 last, and first only in a
+  build with `rustls`'s `prefer-post-quantum` (the service's direct
+  `rustls` line turns it on for a workspace build; the listener's pin is
+  in code, S7b-3) ([aws-lc-rs
   plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes");
   TLS is outside the algorithm policy (U4,
   `docs/proposals/signature-algorithm-policy.md`). What the listener's
@@ -849,11 +852,18 @@ The acceptor's flow, in order:
 2. **Handshake under its timeout** (done in S7a-4): `connection` runs the
    handshake future under `ServeLimits`' handshake timeout (10 s by
    default, 100 ms to 60 s) and returns at the stop. A failure, a refusal
-   or the timeout is `None`: no HTTP byte, the slot freed, one DEBUG line
-   with a reason class only (2(f), Logging).
+   (the acceptor's `None`) or the timeout: no HTTP byte, the slot freed,
+   one DEBUG line with a reason class only (2(f), Logging). The line of a
+   failure or a refusal is the acceptor's, with its class (S7b-3's
+   `AdminTls::handshake`); the loop logs only the timeout, so a refused
+   handshake is never logged twice (S7b-3's
+   `the_serve_loop_serves_the_verified_peer` and S7a-4's
+   `a_stalled_handshake_closes_at_its_bound` count the lines).
 3. **`ServerConfig`** (S7b-3; the provider is in the tree since #356): built once at start
-   by `ServerConfig::builder_with_provider` with the listener's provider
-   (below), `with_protocol_versions(&[&rustls::version::TLS13])` (item 13,
+   by `ServerConfig::builder_with_details(provider, clock)` with the
+   listener's provider (below) and the acceptor's clock (the system
+   clock in production, a fixed one in the tests; the acceptor computes
+   the set of references at the same clock), `with_protocol_versions(&[&rustls::version::TLS13])` (item 13,
    ruled: TLS 1.3 only; the `tls12` feature stays for the audit sink's
    client), `with_client_cert_verifier` with 7.2's wrapper (client
    authentication mandatory), `with_single_cert` from
@@ -1012,10 +1022,21 @@ The acceptor's flow, in order:
 - **Inner verifiers:** one `WebPkiClientVerifier` per configured
   reference (7.3), each `builder_with_provider(bundle_roots, provider)`
   with the narrowed provider below, no CRLs, no `allow_unauthenticated`.
-- `verify_client_cert(end_entity, intermediates, now)`: at least one
+- `verify_client_cert(end_entity, intermediates, now)`: at most 3
+  intermediates (`MAX_INTERMEDIATES`), else refused before any inner
+  verifier is called (Cost, below); at least one
   inner verifier accepts the chain (else its error: no bundle is
   `UnknownIssuer`, alert `unknown_ca`; an expired leaf
-  `certificate_expired`); then `canonical_public_identity_with_algorithm`
+  `certificate_expired`; a `webpki` budget error ends the loop at once,
+  and ends the collection of the references after the handshake too).
+  The inner verifiers check the chain for client authentication with
+  `webpki`'s `KeyUsage::client_auth()`, which is required only if
+  present: a certificate of the path (the leaf and each intermediate)
+  that has an extended key usage extension must list `clientAuth` (a
+  `serverAuth`-only leaf is refused, `InvalidPurposeContext`), and one
+  with no extended key usage extension passes; requiring the extension
+  is an open owner choice (tasks, "optionally require the `clientAuth`
+  EKU"). Then `canonical_public_identity_with_algorithm`
   on the leaf's SPKI; a refusal is
   `CertificateError::ApplicationVerificationFailure` (alert
   `access_denied`, read in `rustls` `error.rs`; which alert is the
@@ -1177,7 +1198,67 @@ second is the acceptor's reference collection after the handshake
 references (the cap above), that is at most 16 + 16 = 32 verifier calls
 per handshake, plus the one CertificateVerify signature check. They are
 bounded by the handshake sub-budget and the per-source cap below, and
-`webpki`'s own path budget bounds each call (to verify). The alternative, one verifier over the
+`webpki`'s path budget bounds each call: 200,000 path-build calls and
+100 signature checks per call, per inner verifier, run synchronously on
+the shared runtime. That budget alone is not enough (review of PR
+#393, measured): a chain of 40 same-subject CA certificates and a leaf
+cost about 65 ms of handshake CPU with 1 bundle and about 1 s with 16,
+since each inner verifier spends its own budget and the bundle loop
+went on after `webpki` returned `MaximumPathBuildCallsExceeded`. So
+(S7b-3): `verify_client_cert` refuses a chain of more than 3
+intermediates (`MAX_INTERMEDIATES`) before any inner verifier is called
+(`Refusal::ChainTooLong`, one DEBUG line of class "client chain over
+the intermediate cap"), and a `webpki` budget error (signature checks,
+path-build calls or name-constraint comparisons; `rustls` passes them
+on as `CertificateError::Other`, matched by `webpki`'s error text, of
+which only the signature-check one is pinned by a real error: the
+path-build budget cannot be reached at the cap, and the name-constraint
+budget is spent only once a path's signatures verify up to a CA) ends
+the bundle loop at once.
+
+The cap was 4 until the second review of PR #393, which measured what a
+chain at that cap costs. An attacker who knows a configured anchor's
+subject name X sends a leaf issued by X and 4 crafted intermediates
+whose subject and issuer are both X, each with its own key: `webpki`
+builds every partial path (the leaf alone, then 4 + 4·3 + 4·3·2 +
+4·3·2·1, 65 in all; it uses an intermediate once per path), and each
+ends in one signature check against the anchor X, which fails: 65
+signature checks per bundle, and with up to 16 bundles that hold an
+anchor of that name, one each, about 1,040 per handshake. Measured per
+call (release build, 4 vCPUs), for 16 bundles: 51 to 68 ms with a P-256
+anchor key, 217 ms with P-384, 352 ms with P-521, 22 ms with RSA-2048
+and 278 ms with RSA-8192; plus 16 to 322 ms for the collection of the
+references after the handshake; 1.5 to 22 ms with the name in a single
+bundle. For comparison: a normal verification costs 0.055 ms, a chain
+whose names match no anchor 1.06 ms over 16 bundles, and a chain over
+the cap 0 ms (refused before any bundle). With the cap at 3, a call
+builds at most 16 partial paths (the leaf alone, then 3 + 3·2 + 3·2·1),
+so the same attack costs at most 16 signature checks per bundle with
+one anchor of the name, at most 256 over 16 bundles; a bundle with
+several anchors of one name is still bounded by `webpki`'s 100 per call,
+and reaching that budget ends the loop (a chain crafted at the cap
+against 12 same-named anchors reaches it, as the unit test
+`a_budget_error_ends_the_bundle_loop` does, and the loop then stops at
+that bundle). The residual is bounded by bundles × 16 partial paths;
+offloading the verification to `spawn_blocking` or limiting same-name
+anchors across bundles is an S7b-4 decision after measurement (a task
+row of `docs/skyoauth-tasks.md`); the configuration does not refuse
+same-name anchors across bundles today.
+
+The collection of the references after the handshake stops at a budget
+error as well (review of PR #393, second round), so
+the bundles' order cannot change the outcome: with one bundle that
+accepts a chain and one that runs out of its budget on it, the
+handshake's pass stops at the budget error when that bundle comes first
+and accepts when it comes second, but the collection meets the budget
+error in both orders, and the connection is refused both ways
+(`Refusal::OverBudget`, one DEBUG line of class "client chain over the
+path-building budget"; the unit test
+`a_budget_error_refuses_the_chain_in_either_order`). The fixtures' longest chain
+sends 2 intermediates (the cross-certified one), and a deployment's
+chain of a root, one or two issuing CAs and the leaf sends at most 2.
+The collection after the handshake runs only on a chain that passed
+the cap. The alternative, one verifier over the
 union and the path's anchor, needs `webpki`'s `VerifiedPath`, which
 `rustls` does not return (a direct `rustls-webpki` edge), and yields one
 path, hence one reference.
@@ -1541,15 +1622,18 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    7.1 item 3);
    the CertificateRequest carries no CA names (Q14) and its
    `signature_algorithms` is exactly the full advertised list of 7.2, all
-   10 schemes (ruled, Q12), in the issuer-chain handshakes above too. The
-   test reads that list from the CertificateRequest itself (the server
-   config or a recorded handshake message), before the client filters it:
-   `rustls` drops the three RSA PKCS#1 schemes (TLS 1.3 does not allow them
-   for handshake signatures) before it calls the client's resolver, so the
-   resolver sees only the TLS 1.3 subset, 7 schemes. The test client's
-   certificate resolver therefore records the `root_hint_subjects` and
-   `sigschemes` passed to `ResolvesClientCert::resolve` and asserts the
-   subset of 7 and the empty CA hints there, nothing more. The
+   10 schemes (ruled, Q12), in the issuer-chain handshakes above too.
+   The server sends all 10: the verifier's `supported_verify_schemes`,
+   which `rustls` puts unchanged in the CertificateRequest (a unit test
+   asserts the verifier's list is the 10). The client's `rustls` then
+   drops the three RSA PKCS#1 schemes (TLS 1.3 does not allow them for
+   handshake signatures) before it calls the client's resolver, so the
+   resolver sees 7 of the 10. The test client's certificate resolver
+   records the `root_hint_subjects` and `sigschemes` passed to
+   `ResolvesClientCert::resolve`, and the loopback tests assert there the
+   empty CA hints and that filtered list of 7, which is the 10 less the
+   three PKCS#1 schemes; no test records the CertificateRequest message
+   itself. The
    single-certificate resolver the other tests use ignores the offered
    list, so an interop test alone would pass with a wrong list (review of
    PR #362, head 889f3ad); no ticket is sent, a
@@ -1562,6 +1646,87 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    unwired: `expect(dead_code)` stays on `mod serve`. Source checks (TEST;
    `service/tests/admin_http_private.rs`, owner unverified):
    `from_peer_spki` called only from `serve/tls.rs`.
+
+   Status (S7b-3, on its branch, unmerged):
+   `admin_http/serve/tls.rs` has the provider (`aws-lc-rs`'s default
+   cipher suites with the key exchange groups pinned to X25519MLKEM768
+   and X25519, the `prefer-post-quantum` feature not relied on; the
+   server takes the client's order, so classical clients are not refused
+   and the hybrid group is not forced (a hybrid-only listener is an open
+   owner choice); TLS 1.3
+   only on the `ServerConfig`), the 19 chain verification algorithms of
+   the families selected by an explicit match on their identifiers
+   (`CHAIN_ALGORITHMS`; ML-DSA-44/65/87 on `REFUSED_ALGORITHMS`), the 10
+   schemes of 7.2 (`VERIFY_SCHEMES`), one `webpki` verifier per
+   reference, `AdminClientVerifier` (chain first, then the leaf by
+   `canonical_public_identity_with_algorithm`, refused as
+   `ApplicationVerificationFailure`; a CertificateVerify scheme other than
+   Ed25519 or ECDSA P-256 SHA-256 refused before it is delegated),
+   `AdminTls` (`with_single_cert`, so a key that does not match the
+   chain's first certificate is the new
+   `ListenerConfigError::ServerKeyMismatch`; `http/1.1` the one ALPN
+   protocol, a connection without it closed; no session storage, tickets
+   or early data) and `TlsAccepted`, whose peer is built by
+   `from_peer_spki` from the leaf's SPKI and the non-empty set of
+   references recomputed at the acceptor's time. The parse loads the
+   server key with that provider (a listed kind it does not load is
+   `UnsupportedServerKey`), and the kind check refuses a version 0 PKCS#8
+   key with a `[1] publicKey` (item 3's deferrals). Done of the tests
+   above: no client certificate, a client under no configured bundle, a
+   leaf whose issuer did not sign it, a server leaf as a client's, an
+   expired and a not yet valid client (by the acceptor's clock), an
+   ML-DSA-44 chain signature (the fixture leaf re-encoded in the test),
+   `client_p384`, `client_rsa2048`, `client_rsa8192`, `client_p521`, a key
+   that does not match the leaf, TLS 1.2 only, ALPN `h2` only and no ALPN,
+   each with its exact error and no HTTP byte (the dedicated
+   `client_expired` and `client_unrelated_ca` fixtures among them); the
+   selection and the provider's table; `client_ed25519` and `client_p256`
+   accepted with their identity and reference (each reference asserted on
+   the peer the acceptor built, which the anchored check reads), and
+   through the serve loop, where a refused handshake logs one DEBUG line;
+   a bundle of two CAs (`client_ca`, `client_ca_2`) accepting a
+   client of each under its one reference; the cross-certified chain
+   (`client_cross_leaf` with `client_cross_ca` and
+   `client_cross_ca_by_b`) carrying both references, and one reference
+   when one CA certificate is sent; an Ed25519 and a P-256 leaf under the
+   RSA issuer chain and under the P-384 issuer chain accepted, with the
+   same CertificateRequest; X25519MLKEM768 with a hybrid-first client and
+   X25519 with a classical-first one (X25519 offered first), a client
+   offering neither refused; the CertificateRequest's empty CA names, its
+   10 schemes (the verifier's list) and the 7 of them the client's
+   resolver sees once its `rustls` drops the PKCS#1 ones; no ticket;
+   the server key's match, with real P-521 and RSA-8192 keys (an RSA-8192
+   server key serves); the real ML-DSA fixtures (second round of the
+   review of #393): `client_ed25519_mldsa_ca` under `client_ca_mldsa65`
+   refused by the listener's verifier and in the handshake with the
+   ML-DSA-65 identifier, while `aws-lc-rs`'s default provider's verifier
+   accepts it (the positive control), the committed ML-DSA-65 server key
+   with its own certificate (`server_localhost_mldsa65`) refusing the
+   start with `UnsupportedServerKey`, and the ML-DSA-44, -65 and -87
+   leaves under the client CA refused by the leaf rule; the re-encoded
+   ML-DSA-44 chain signature stays as a second identifier. The P-384
+   issuer chain's leaves are signed with ECDSA SHA-384 (asserted on the
+   certificate) and accepted. Not yet: the database
+   tests through the real acceptor, including the anchored check of a
+   credential stored under either reference of the cross-certified chain
+   (S7b-4, as `service/tests` integration tests); and the Q15 WARN (the
+   policy slice). The RSA size bound (review of #393): the pin of the 19
+   pairs cannot see a key size, since no algorithm identifier carries
+   one; the 2048 to 8192 bit bound is the provider's, whose table
+   (`rustls`'s `SUPPORTED_SIG_ALGS`, `crypto/aws_lc_rs/mod.rs`) holds
+   `webpki`'s `RSA_*_2048_8192_*` algorithms only (`aws-lc-rs` also has
+   `RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY`, under the same
+   identifiers). `the_rsa_key_size_bound_is_the_providers` pins it with
+   fixed OpenSSL vectors (no RSA key outside 2048 to 8192 bits can be
+   made or used in process): both selected SHA-256 PKCS#1 algorithms
+   accept a 2048-bit key's signature and refuse a 1024-bit and an
+   8200-bit one's, and (second review of #393) accept the 8192-bit
+   `client_rsa8192` fixture key's signature, made in process with its
+   private key, so a table capped below 8192 bits fails it too. Also
+   done (review of #393): the cap on intermediates (4, then 3 after the
+   second review's measurement) and the budget stop (7.2, Cost), the leaf rule called directly on the
+   verifier, the acceptor's own clock, and the refusal kept after an
+   `UnknownIssuer`.
 5. **S7b-4, wiring and the S6 fold** (code and docs). `serve()` reads the
    configuration, binds, serves; the dead-code guards go; the doc and
    comment edits of 7.4 that are not TEST's. The wiring binds exactly

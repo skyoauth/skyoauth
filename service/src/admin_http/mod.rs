@@ -1081,9 +1081,9 @@ mod operators;
 mod page_body;
 mod peer;
 mod policy;
-// The serve loop of the admin listener (S7a-4): only its unit tests run it
-// until the rustls acceptor (S7b) implements its `Accepted` and `serve()`
-// calls it.
+// The serve loop of the admin listener (S7a-4) and its rustls acceptor
+// (`serve::tls`, S7b-3, the one production `Accepted`): only their unit
+// tests run them until `serve()` (S7b-4) calls them.
 #[cfg_attr(
     not(test),
     expect(

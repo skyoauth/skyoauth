@@ -3,12 +3,14 @@
 //! section 2(b), 7.2 and 7.3), parsed and validated by
 //! [`AdminListenerConfig::from_lookup`].
 //!
-//! Parse only: nothing binds, serves or builds a TLS configuration from it
-//! yet. S7b-3 builds the `ServerConfig` and the client verifier from it (the
-//! provider loads the server key there, and checks that it matches the
-//! chain's first certificate), and the wiring PR calls the parse at start,
-//! logs its [`ListenerNotice`]s as WARN lines and the unset address as one
-//! INFO line, and refuses the start, exit 1, on an error.
+//! Parse only: nothing binds or serves from it yet. The parse loads the
+//! server key with the listener's provider (`serve::tls::provider`); the
+//! acceptor (`serve::tls::AdminTls::new`, S7b-3) builds the `ServerConfig`
+//! and the client verifier from it, and refuses a key that does not match
+//! the chain's first certificate ([`ListenerConfigError::ServerKeyMismatch`]).
+//! The wiring PR calls both at start, logs the [`ListenerNotice`]s as WARN
+//! lines and the unset address as one INFO line, and refuses the start,
+//! exit 1, on an error.
 //!
 //! Every error names the variable, never its value or anything read from a
 //! file; an error about one trust anchor bundle also names its reference
@@ -32,7 +34,7 @@ use tokio_rustls::rustls::{
     server::ParsedCertificate,
 };
 
-use super::super::serve::ServeLimits;
+use super::super::serve::{ServeLimits, tls};
 use super::server_key::{ServerKeyKind, server_key_kind};
 use crate::audit_sink::{
     MAX_FILE_SIZE, PemCertificatesError, pem_certificates, pem_private_key, read_regular_file,
@@ -138,8 +140,13 @@ pub(crate) enum ListenerConfigError {
     /// The file named by the variable failed.
     File(&'static str, FileProblem),
     /// The private key of [`TLS_KEY_FILE_VAR`]'s file is not of a kind of
-    /// [`ServerKeyKind`] (ML-DSA, say), or cannot be parsed.
+    /// [`ServerKeyKind`] (ML-DSA, say), or cannot be parsed, or the
+    /// listener's provider does not load it.
     UnsupportedServerKey,
+    /// The private key of [`TLS_KEY_FILE_VAR`]'s file does not match the
+    /// first certificate of [`TLS_CERT_FILE_VAR`]'s chain (found when the
+    /// listener's `ServerConfig` is built, not at the parse).
+    ServerKeyMismatch,
     /// [`TRUST_ANCHORS_FILE_VAR`]'s file is not one JSON object whose
     /// values are non-empty strings.
     InvalidTrustAnchors,
@@ -199,6 +206,11 @@ impl fmt::Display for ListenerConfigError {
                  and RSA of 2048 to 8192 bits; ML-DSA and every other kind are refused) \
                  or one that cannot be parsed"
             ),
+            Self::ServerKeyMismatch => write!(
+                f,
+                "the private key in the file named by {TLS_KEY_FILE_VAR} does not match \
+                 the first certificate of the chain in the file named by {TLS_CERT_FILE_VAR}"
+            ),
             Self::InvalidTrustAnchors => write!(
                 f,
                 "the file named by {ANCHORS} must be one JSON object mapping each trust \
@@ -253,7 +265,7 @@ impl ListenerConfigError {
             Self::Missing(var) | Self::NotUtf8(var) | Self::File(var, _) => var,
             Self::UnresolvableAddress | Self::HttpListenerAddress => ADDR_VAR,
             Self::NotANumber | Self::MaxConnectionsOutOfRange => MAX_CONNECTIONS_VAR,
-            Self::UnsupportedServerKey => TLS_KEY_FILE_VAR,
+            Self::UnsupportedServerKey | Self::ServerKeyMismatch => TLS_KEY_FILE_VAR,
             Self::InvalidTrustAnchors
             | Self::DuplicateReference
             | Self::NoReference
@@ -441,6 +453,12 @@ impl AdminListenerConfig {
             .map_err(in_file(TLS_KEY_FILE_VAR))?;
         let server_key_kind =
             server_key_kind(&server_key).ok_or(ListenerConfigError::UnsupportedServerKey)?;
+        // The listener's provider loads it, as `with_single_cert` will (a
+        // key of a listed kind it refuses: a malformed one, say).
+        tls::provider()
+            .key_provider
+            .load_private_key(server_key.clone_key())
+            .map_err(|_| ListenerConfigError::UnsupportedServerKey)?;
 
         let anchors =
             read_file(Path::new(&anchors_file)).map_err(in_file(TRUST_ANCHORS_FILE_VAR))?;
@@ -1259,6 +1277,10 @@ mod tests {
             ("client_rsa2048", ServerKeyKind::Rsa(2048)),
             ("client_p256_sec1", ServerKeyKind::EcdsaP256),
             ("client_rsa2048_pkcs1", ServerKeyKind::Rsa(2048)),
+            ("server_localhost_p521", ServerKeyKind::EcdsaP521),
+            ("client_p521", ServerKeyKind::EcdsaP521),
+            ("server_localhost_rsa8192", ServerKeyKind::Rsa(8192)),
+            ("client_rsa8192", ServerKeyKind::Rsa(8192)),
         ] {
             let config = Setup::full()
                 .file(KEY_FILE, fixture.private_key(name))
@@ -1271,6 +1293,18 @@ mod tests {
             assert_eq!(error, ListenerConfigError::UnsupportedServerKey, "{last}");
             assert_eq!(error.variable(), TLS_KEY_FILE_VAR);
         }
+        // The committed ML-DSA-65 server key with its own certificate
+        // (`server_localhost`'s names under the server CA): a real key, its
+        // chain whole, still refused.
+        let error = Setup::full()
+            .file(
+                CERT_FILE,
+                fixture.certificate("server_localhost_mldsa65") + &fixture.certificate("server_ca"),
+            )
+            .file(KEY_FILE, fixture.private_key("server_localhost_mldsa65"))
+            .refused();
+        assert_eq!(error, ListenerConfigError::UnsupportedServerKey);
+        assert_eq!(error.variable(), TLS_KEY_FILE_VAR);
         // Ed448 (1.3.101.113), and an RSA key of a modulus under 2048 bits.
         let ed448 = [
             &[
@@ -1301,6 +1335,136 @@ mod tests {
         assert!(
             message.contains(TLS_KEY_FILE_VAR) && message.contains("ML-DSA"),
             "{message}"
+        );
+    }
+
+    /// A key of a listed kind that the listener's provider does not load is
+    /// refused at the parse: an RSA key of 2048 bits whose other fields are
+    /// not its own, and a P-256 key whose scalar is zero.
+    #[test]
+    fn the_provider_loads_the_server_key() {
+        let rsa = {
+            let mut modulus = vec![0x00, 0x80];
+            modulus.extend([0xa5; 255]);
+            let mut body = vec![0x02, 0x01, 0x00, 0x02, 0x82, 0x01, 0x01];
+            body.extend(modulus);
+            for _ in 0..7 {
+                body.extend([0x02, 0x03, 0x01, 0x00, 0x01]);
+            }
+            let length = u16::try_from(body.len()).unwrap().to_be_bytes();
+            [&[0x30, 0x82, length[0], length[1]][..], &body].concat()
+        };
+        let zero_scalar = {
+            let mut der = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+            der.extend([0; 32]);
+            der.extend([
+                0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ]);
+            der
+        };
+        for (label, der, kind) in [
+            ("RSA PRIVATE KEY", rsa, ServerKeyKind::Rsa(2048)),
+            ("EC PRIVATE KEY", zero_scalar, ServerKeyKind::EcdsaP256),
+        ] {
+            let key = PrivateKeyDer::from_pem_slice(pem(label, &der).as_bytes()).unwrap();
+            assert_eq!(server_key_kind(&key), Some(kind), "{label}");
+            assert_eq!(
+                Setup::full().file(KEY_FILE, pem(label, &der)).refused(),
+                ListenerConfigError::UnsupportedServerKey,
+                "{label}"
+            );
+        }
+    }
+
+    /// A PKCS#8 key of version 0 that carries the `[1] publicKey` of
+    /// version 1 is refused, naming the key variable: `client_ed25519`'s
+    /// key with its own public key appended.
+    ///
+    /// This test passes even with the kind check's version 0 refusal
+    /// mutated away: `aws-lc-rs` refuses that encoding too when the key is
+    /// loaded. `server_key`'s `each_form_is_read_whole` is the test that
+    /// isolates the kind check.
+    #[test]
+    fn a_version_0_key_with_a_public_key_is_refused() {
+        let fixture = Fixture::load();
+        let key = PrivateKeyDer::from_pem_slice(fixture.private_key("client_ed25519").as_bytes())
+            .unwrap();
+        let der = key.secret_der();
+        // The RFC 8410 form: version 0, id-Ed25519, the 32-octet seed.
+        assert_eq!(der.len(), 48);
+        assert_eq!(&der[..5], &[0x30, 0x2e, 0x02, 0x01, 0x00]);
+        let certificate =
+            CertificateDer::from_pem_slice(fixture.certificate("client_ed25519").as_bytes())
+                .unwrap();
+        let spki = ParsedCertificate::try_from(&certificate)
+            .unwrap()
+            .subject_public_key_info();
+        let public = &spki.as_ref()[spki.as_ref().len() - 32..];
+        let mut body = der[2..].to_vec();
+        body.extend([0x81, 0x21, 0x00]);
+        body.extend(public);
+        let with_public = |version: u8| {
+            let mut body = body.clone();
+            body[2] = version;
+            [&[0x30, u8::try_from(body.len()).unwrap()][..], &body].concat()
+        };
+        assert_eq!(
+            Setup::full()
+                .file(KEY_FILE, pem("PRIVATE KEY", &with_public(1)))
+                .config()
+                .server_key_kind(),
+            ServerKeyKind::Ed25519
+        );
+        let error = Setup::full()
+            .file(KEY_FILE, pem("PRIVATE KEY", &with_public(0)))
+            .refused();
+        assert_eq!(error, ListenerConfigError::UnsupportedServerKey);
+        assert_eq!(error.variable(), TLS_KEY_FILE_VAR);
+    }
+
+    /// The acceptor's TLS builds from a configuration whose key matches its
+    /// chain's first certificate, and refuses one whose key does not,
+    /// naming the key variable.
+    #[test]
+    fn the_server_key_must_match_the_chain() {
+        let fixture = Fixture::load();
+        assert!(tls::AdminTls::new(&Setup::full().config()).is_ok());
+        // A real P-521 key, and an RSA key at the 8192-bit bound.
+        for (name, kind) in [
+            ("server_localhost_p521", ServerKeyKind::EcdsaP521),
+            ("server_localhost_rsa8192", ServerKeyKind::Rsa(8192)),
+        ] {
+            let chain = fixture.certificate(name) + &fixture.certificate("server_ca");
+            let config = Setup::full()
+                .file(CERT_FILE, chain)
+                .file(KEY_FILE, fixture.private_key(name))
+                .config();
+            assert_eq!(config.server_key_kind(), kind, "{name}");
+            assert!(tls::AdminTls::new(&config).is_ok(), "{name}");
+        }
+        for name in [
+            "client_p384",
+            "server_localhost_ed25519",
+            "client_p521",
+            "client_rsa8192",
+        ] {
+            let config = Setup::full()
+                .file(KEY_FILE, fixture.private_key(name))
+                .config();
+            let error = tls::AdminTls::new(&config).err();
+            assert_eq!(
+                error,
+                Some(ListenerConfigError::ServerKeyMismatch),
+                "{name}"
+            );
+        }
+        let error = ListenerConfigError::ServerKeyMismatch;
+        assert_eq!(error.variable(), TLS_KEY_FILE_VAR);
+        assert_eq!(
+            error.to_string(),
+            "the private key in the file named by SKYOAUTH_ADMIN_TLS_KEY_FILE does not \
+             match the first certificate of the chain in the file named by \
+             SKYOAUTH_ADMIN_TLS_CERT_FILE"
         );
     }
 

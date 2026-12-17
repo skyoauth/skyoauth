@@ -1,6 +1,7 @@
 //! The admin router is served nowhere, and nothing but the rustls acceptor
-//! (a later slice) and, under `test-support`, the tests' fake acceptor can
-//! make the peer identity it trusts (`crate::admin_http`, D5).
+//! (`admin_http/serve/tls.rs`, not yet wired) and, under `test-support`,
+//! the tests' fake acceptor can make the peer identity it trusts
+//! (`crate::admin_http`, D5).
 //!
 //! The source checks read the library's code, comments and string and
 //! character literals blanked:
@@ -18,10 +19,16 @@
 //!   its two private fields are the identity and the references, and the
 //!   unchecked peer of `with_admin_peer` (no anchored check) is compiled
 //!   only under `cfg(any(test, feature = "test-support"))`;
-//!   its one derive is `Clone`, its `impl`s are the three of `peer.rs` (no
-//!   `Default`, `From`, `FromStr` or `Deserialize`); `from_peer_spki` is
-//!   `pub(in crate::admin_http)` and carries the `expect(dead_code)` that a
-//!   build without `cfg(test)` turns into a warning once anything calls it;
+//!   its one derive is `Clone`, its `impl`s outside `cfg(test)` are the
+//!   three of `peer.rs` before its unit tests (no `Default`, `From`,
+//!   `FromStr` or `Deserialize`; the unit tests' module adds a test-only
+//!   inherent `impl`, the `references` accessor, which the count leaves
+//!   out with the rest of that module); `from_peer_spki` is
+//!   `pub(in crate::admin_http)`, named outside `peer.rs` once, by the
+//!   rustls acceptor (`serve/tls.rs`), and carries the `expect(dead_code)`
+//!   that a build without `cfg(test)` turns into a warning once anything
+//!   live calls it (the acceptor is under `mod serve`'s own until the
+//!   wiring calls it);
 //!   `with_admin_peer` sits in the `cfg(feature = "test-support")` module;
 //!   and no file of `admin_http` reads a request header or uses `#[path]`
 //!   or `include!`;
@@ -42,7 +49,7 @@
 //! The compile probes check the library as a dependent crate sees it,
 //! without features, as `ungated_writes_private.rs` does (and in its target
 //! directory, to build the workspace once): the build emits no diagnostic
-//! (so `from_peer_spki` has no caller outside tests), the public items of
+//! (so `from_peer_spki` has no live caller outside tests), the public items of
 //! `admin_http` resolve, `admin_http::test_support` and its two functions do
 //! not, and naming the
 //! private fields (E0451), calling `from_peer_spki` (E0624) or asking for a
@@ -426,6 +433,9 @@ fn is_item_header(line: &str) -> bool {
         .any(|prefix| line.starts_with(prefix))
 }
 
+/// The rustls acceptor's source: the one caller of `from_peer_spki`.
+const ACCEPTOR: &str = "service/src/admin_http/serve/tls.rs";
+
 #[test]
 fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
     let sources = library_sources();
@@ -440,7 +450,9 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
             !squeezed.contains("AdminPeer{"),
             "{name} builds or implements `AdminPeer`"
         );
-        assert_eq!(identifier_count(code, "from_peer_spki"), 0, "{name}");
+        // The rustls acceptor calls it once, on a chain that verified.
+        let callers = usize::from(name == ACCEPTOR);
+        assert_eq!(identifier_count(code, "from_peer_spki"), callers, "{name}");
         assert_eq!(identifier_count(code, "with_admin_peer"), 0, "{name}");
         assert!(
             !code
@@ -449,6 +461,10 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
             "{name} implements a trait for `AdminPeer`"
         );
     }
+    assert!(
+        sources.iter().any(|(name, _)| name == ACCEPTOR),
+        "the rustls acceptor is {ACCEPTOR}"
+    );
     for (name, code) in &sources {
         if !name.starts_with("service/src/admin_http/") {
             continue;
@@ -730,7 +746,7 @@ fn check_plain_library(target_dir: &Path) -> PlainLibrary {
     assert!(
         diagnostics.is_empty(),
         "the library without `test-support` emitted diagnostics (an unfulfilled \
-         `expect(dead_code)` means `from_peer_spki` has a caller):\n{}",
+         `expect(dead_code)` means `from_peer_spki` has a live caller):\n{}",
         diagnostics.join("\n")
     );
     let rmeta = found.expect("cargo reported the library's artifact");

@@ -14,9 +14,9 @@ use std::{ffi::OsString, fmt, ops::RangeInclusive, time::Duration};
 
 use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
 
-// The listener's configuration (S7b-2): only its unit tests read it until
-// the rustls acceptor (S7b-3) builds its TLS configuration from it and
-// `serve()` (the wiring PR) calls the parse.
+// The listener's configuration (S7b-2): the rustls acceptor
+// (`serve::tls`, S7b-3) builds its TLS configuration from it, and nothing
+// calls either until `serve()` (the wiring PR) does.
 #[cfg_attr(
     not(test),
     expect(
@@ -24,7 +24,7 @@ use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
         reason = "the rustls acceptor and serve() of S7b read the listener's configuration"
     )
 )]
-mod listener;
+pub(in crate::admin_http) mod listener;
 #[cfg_attr(
     not(test),
     expect(
