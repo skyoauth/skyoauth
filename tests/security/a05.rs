@@ -131,8 +131,8 @@
 //! [`seed_entry`] acknowledges it and runs while `widening_second_approver`
 //! is still off (outcome `success_widening`), before a gated fixture turns
 //! it on; a disable is not widening and needs neither. No entry is
-//! SQL-seeded. The writer has no endpoint yet; its library call is what one
-//! will make.
+//! SQL-seeded. The writer's endpoint (`admin_http::egress`) is not driven here; its library call is what the
+//! endpoint makes.
 //!
 //! # Spec and registry picks
 //!
@@ -184,9 +184,12 @@
 //!   `scenarios-hermetic/aarch64`): the job does not exist.
 //! - **A05's M2 stage** ("generic issuer keysets"): disallowed issuer or
 //!   algorithm, conflicting `kid`, cross-tenant keyset.
-//! - **Endpoints.** No admin endpoint writes a keyset version or a trust
-//!   source yet (T13.8); the gated functions here are the library that one
-//!   will call.
+//! - **Endpoints.** The admin write routes of the keyset versions, the
+//!   trust sources and the egress allowlist exist (`admin_http`); the gated
+//!   functions here are the library they call. `security::a05_wire` sends
+//!   their refusals over the router and over mutual TLS (partial, no claim;
+//!   the gate is off there, and the fetches and the OP client are not
+//!   covered).
 //!
 //! # Overlap
 //!

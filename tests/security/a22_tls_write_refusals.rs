@@ -50,6 +50,9 @@
 //! The client is the blocking client of `harness::admin_tls`; the listener is
 //! stopped and its task joined at the end of each test (no sleep).
 //!
+//! [`stage`], its [`Stage`] and [`Case`] are also the A05 write route
+//! tests' (`security::a05_wire`).
+//!
 //! **A22 partial: no claim.** Like the wire tests, these are registered (by
 //! the test session) on A22's planned M1a stage and count for nothing until
 //! it says otherwise.
@@ -101,9 +104,9 @@ use crate::harness::admin_tls::{
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f3";
 
 /// `adm_first`, the bootstrapped instance `security_admin`.
-const SEC: &str = "client_ed25519";
+pub(super) const SEC: &str = "client_ed25519";
 /// `adm_trust_a`: `ten_a`'s `trust_admin`, requester of `op_a1`.
-const TRUST_A: &str = "client_p256";
+pub(super) const TRUST_A: &str = "client_p256";
 /// `adm_aud_i`: an instance `auditor`.
 const AUDITOR: &str = "client_rsa_ca_ed25519";
 /// `adm_roleless`: an enabled identity and credential, no binding.
@@ -135,7 +138,11 @@ const _: () = assert!(SERVED_CONNECTIONS >= MIN_SERVED_CONNECTIONS);
 const TARGET: u8 = 0x5a;
 
 /// The seeded egress allowlist entry, enabled at revision 1.
-const EGRESS_ID: &str = "egr_x";
+pub(super) const EGRESS_ID: &str = "egr_x";
+/// Its purpose is `oidc_discovery`, and its destination this (the
+/// `discovery_url` of `a49_wire`'s `source_writes`).
+pub(super) const EGRESS_DESTINATION: &str =
+    "https://issuer.example/.well-known/openid-configuration";
 
 /// What `leaf` presents: its certificate, and for `client_cross_leaf` its
 /// intermediate `client_cross_ca` (under `cross_root_a`).
@@ -148,13 +155,13 @@ fn presented(leaf: &'static str) -> Presentation {
 
 /// One stage's database, the admin listener serving it, and the oneshot
 /// router of the same state.
-struct Stage {
+pub(super) struct Stage {
     db: TestDb,
-    pool: PgPool,
+    pub(super) pool: PgPool,
     served_pool: PgPool,
     /// `None` only between [`Stage::drained_ledger`] and its restart.
     listener: Option<ServedListener>,
-    router: axum::Router,
+    pub(super) router: axum::Router,
     tls: TlsFixture,
     /// The `request_digest`s of `op_i1` and `op_a1`, as their reads return
     /// them.
@@ -163,7 +170,7 @@ struct Stage {
 
 /// The fixture of the module docs, its listener generating the writes' IDs
 /// with `ids` when given.
-async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
+pub(super) async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
     let tls = TlsFixture::load();
     let leaves = [SEC, TRUST_A, AUDITOR, ROLELESS, REVOKED, UNENROLLED];
     let identities: BTreeSet<String> = leaves
@@ -241,7 +248,7 @@ async fn stage(ids: Option<Arc<dyn IdGenerator>>) -> Stage {
         &NewEgressAllowlistEntry {
             id: EGRESS_ID.into(),
             purpose: EgressPurpose::OidcDiscovery,
-            exact_destination: "https://issuer.example/.well-known/openid-configuration".into(),
+            exact_destination: EGRESS_DESTINATION.into(),
             status: Status::Enabled,
         },
     )
@@ -279,7 +286,7 @@ impl Stage {
         self.listener.as_ref().expect("a listener").address()
     }
 
-    fn identity(&self, leaf: &str) -> String {
+    pub(super) fn identity(&self, leaf: &str) -> String {
         credential_identity(&self.tls, leaf)
     }
 
@@ -289,7 +296,7 @@ impl Stage {
 
     /// The requests over one connection presenting `leaf`, each answer
     /// unwrapped: the connection served every one.
-    async fn over_tls(&self, leaf: &'static str, requests: Vec<Request>) -> Vec<Answer> {
+    pub(super) async fn over_tls(&self, leaf: &'static str, requests: Vec<Request>) -> Vec<Answer> {
         let count = requests.len();
         let results = exchanges(self.address(), self.config(leaf), requests).await;
         assert_eq!(results.len(), count, "as {leaf}: {results:?}");
@@ -301,7 +308,7 @@ impl Stage {
 
     /// The oneshot answer of `case` with `headers` and the verified peer
     /// `peer` (the fake acceptor's), or none.
-    async fn oneshot(
+    pub(super) async fn oneshot(
         &self,
         peer: Option<&str>,
         case: &Case,
@@ -328,7 +335,7 @@ impl Stage {
         drained
     }
 
-    async fn finish(mut self) {
+    pub(super) async fn finish(mut self) {
         self.listener.take().expect("a listener").stop().await;
         self.db.drop([self.pool, self.served_pool]).await;
     }
@@ -342,17 +349,17 @@ type Headers = Vec<(&'static str, String)>;
 
 /// One well-formed request of a write route.
 #[derive(Debug, Clone)]
-struct Case {
-    method: Method,
-    route: &'static str,
-    uri: String,
-    body: String,
+pub(super) struct Case {
+    pub(super) method: Method,
+    pub(super) route: &'static str,
+    pub(super) uri: String,
+    pub(super) body: String,
 }
 
 impl Case {
     /// The request over TLS with the one `Content-Type: application/json`
     /// and `headers`.
-    fn request(&self, headers: &[(&'static str, String)]) -> Request {
+    pub(super) fn request(&self, headers: &[(&'static str, String)]) -> Request {
         let body = self.body.as_bytes().to_vec();
         let request = match self.method {
             Method::POST => Request::post(&self.uri, body),
@@ -365,7 +372,7 @@ impl Case {
         )
     }
 
-    fn what(&self) -> String {
+    pub(super) fn what(&self) -> String {
         format!("{} {}", self.method, self.uri)
     }
 
