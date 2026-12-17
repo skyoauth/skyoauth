@@ -409,22 +409,36 @@ impl AdminClientVerifier {
     /// The set of references: every configured reference whose bundle's
     /// verifier accepts the chain at `now` (more than one through
     /// cross-certification, Q13), each once.
+    ///
+    /// # Errors
+    ///
+    /// A `webpki` budget error ([`BUDGET_ERRORS`]) of any bundle, at once,
+    /// as in [`Self::verify_chain`]: it is not read as "this bundle does not
+    /// verify the chain", so the bundles' order cannot change the outcome.
+    /// With one bundle that accepts a chain and another whose budget it
+    /// exhausts, the handshake's pass stops at whichever comes first (`Ok`
+    /// or the budget error) and this pass meets the budget error in either
+    /// order: the connection is refused both ways.
     fn references(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
-    ) -> BTreeSet<String> {
-        self.inner
-            .iter()
-            .filter(|inner| {
-                inner
-                    .verifier
-                    .verify_client_cert(end_entity, intermediates, now)
-                    .is_ok()
-            })
-            .map(|inner| inner.reference.clone())
-            .collect()
+    ) -> Result<BTreeSet<String>, Error> {
+        let mut references = BTreeSet::new();
+        for inner in &self.inner {
+            match inner
+                .verifier
+                .verify_client_cert(end_entity, intermediates, now)
+            {
+                Ok(_) => {
+                    references.insert(inner.reference.clone());
+                }
+                Err(error) if is_budget(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(references)
     }
 }
 
@@ -507,6 +521,10 @@ pub(in crate::admin_http) enum Refusal {
     /// The client sent more than [`MAX_INTERMEDIATES`] intermediates: the
     /// verifier's [`ChainTooLong`], refused before any bundle was tried.
     ChainTooLong,
+    /// A bundle's `webpki` verifier ran out of its budget on the client's
+    /// chain ([`BUDGET_ERRORS`]), in the handshake or in the collection of
+    /// the references after it.
+    OverBudget,
     /// The stream failed outside TLS (a reset, an early end).
     Io(io::ErrorKind),
     /// The negotiated ALPN protocol is not `http/1.1`, or there is none.
@@ -529,9 +547,20 @@ impl Refusal {
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<Error>())
         {
-            Some(tls) if ChainTooLong::is(tls) => Self::ChainTooLong,
-            Some(tls) => Self::Tls(tls.clone()),
+            Some(tls) => Self::of_tls(tls),
             None => Self::Io(error.kind()),
+        }
+    }
+
+    /// The refusal of `rustls`'s `error`, the verifier's own two read out
+    /// of [`CertificateError::Other`].
+    fn of_tls(error: &Error) -> Self {
+        if ChainTooLong::is(error) {
+            Self::ChainTooLong
+        } else if is_budget(error) {
+            Self::OverBudget
+        } else {
+            Self::Tls(error.clone())
         }
     }
 
@@ -543,6 +572,7 @@ impl Refusal {
             | Self::NoReference
             | Self::Identity(_) => "client certificate refused",
             Self::ChainTooLong => "client chain over the intermediate cap",
+            Self::OverBudget => "client chain over the path-building budget",
             Self::Tls(_) => "TLS handshake failed",
             Self::Io(_) => "stream failed during the handshake",
             Self::NotHttp11 => "ALPN protocol is not http/1.1",
@@ -706,7 +736,10 @@ impl AdminTls {
             .peer_certificates()
             .and_then(<[CertificateDer<'static>]>::split_first)
             .ok_or(Refusal::NoCertificate)?;
-        let references = self.verifier.references(leaf, intermediates, now);
+        let references = self
+            .verifier
+            .references(leaf, intermediates, now)
+            .map_err(|error| Refusal::of_tls(&error))?;
         if references.is_empty() {
             return Err(Refusal::NoReference);
         }
@@ -1545,21 +1578,31 @@ mod tests {
     /// PR #362), carry their reference, and see the same CertificateRequest
     /// as under the P-256 CA, as the client's resolver sees it: no CA
     /// names, and the ten schemes the server sent less the three the client
-    /// drops ([`TLS13_SCHEMES`]).
+    /// drops ([`TLS13_SCHEMES`]). Each leaf's signature algorithm is
+    /// checked first: SHA-256 with RSA under the RSA CA, and ECDSA with
+    /// SHA-384 under the P-384 CA, the pairing of `ECDSA_NISTP384_SHA384`.
+    /// Mutant "no P-384 with SHA-384" (that entry of [`CHAIN_ALGORITHMS`]
+    /// replaced by a second P-384 with SHA-256): the P-384 CA's leaves are
+    /// refused, which fails this test.
     #[tokio::test]
     async fn identity_leaves_under_rsa_and_p384_issuers_are_accepted() {
-        for (ca, leaves) in [
+        let fixture = Fixture::load();
+        for (ca, signed_with, leaves) in [
             (
                 "client_ca_rsa",
+                alg_id::RSA_PKCS1_SHA256,
                 ["client_rsa_ca_ed25519", "client_rsa_ca_p256"],
             ),
             (
                 "client_ca_p384",
+                alg_id::ECDSA_SHA384,
                 ["client_p384_ca_ed25519", "client_p384_ca_p256"],
             ),
         ] {
             let tls = server_with(&[("ops-a", "client_ca"), ("ops-i", ca)], CLOCK);
             for name in leaves {
+                let leaf = certificates(&fixture, &[name]).remove(0);
+                assert_eq!(signature_algorithm(&leaf), signed_with.as_ref(), "{name}");
                 let (config, presenting) = Client::of(name).config();
                 let (server, _client) = connect(&tls, config).await;
                 let accepted = match server {
@@ -1889,6 +1932,55 @@ mod tests {
         );
     }
 
+    /// A real ML-DSA-65 CA signature on a client's chain is refused: the
+    /// committed `client_ed25519_mldsa_ca` (an Ed25519 leaf, an identity
+    /// key) under `client_ca_mldsa65`, which `aws-lc-rs`'s default
+    /// provider's verifier accepts at the fixture's clock (the positive
+    /// control: the refusal is the narrowed table's, not a damaged
+    /// fixture), is refused by the listener's verifier and in the
+    /// handshake with the ML-DSA-65 identifier. The re-encoded ML-DSA-44
+    /// case of [`the_refusals_are_exact`] stays: it covers a second
+    /// identifier without a fixture.
+    #[tokio::test]
+    async fn a_real_ml_dsa_ca_signature_is_refused() {
+        let fixture = Fixture::load();
+        let leaf = certificates(&fixture, &["client_ed25519_mldsa_ca"]).remove(0);
+        assert_eq!(signature_algorithm(&leaf), alg_id::ML_DSA_65.as_ref());
+        let mldsa_ca = roots(&fixture, "client_ca_mldsa65");
+
+        // The positive control: the default provider's verifier.
+        let default = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(mldsa_ca.clone()),
+            Arc::new(aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
+        default
+            .verify_client_cert(&leaf, &[], at(CLOCK))
+            .expect("the default provider verifies the ML-DSA-65 signature");
+
+        let refusal = CertificateError::UnsupportedSignatureAlgorithmContext {
+            signature_algorithm_id: alg_id::ML_DSA_65.as_ref().to_vec(),
+            supported_algorithms: VERIFY_ALGORITHMS
+                .all
+                .iter()
+                .map(|algorithm| algorithm.signature_alg_id())
+                .collect(),
+        };
+        // The listener's verifier, called directly.
+        let verifier = AdminClientVerifier::new([("ops-m", &mldsa_ca)], &provider());
+        assert_eq!(
+            verifier.verify_client_cert(&leaf, &[], at(CLOCK)).err(),
+            Some(Error::InvalidCertificate(refusal.clone()))
+        );
+        // The handshake.
+        let tls = server_with(&[("ops-m", "client_ca_mldsa65")], CLOCK);
+        assert_eq!(
+            refused(&tls, Client::of("client_ed25519_mldsa_ca")).await,
+            invalid(refusal)
+        );
+    }
+
     /// An inner verifier of the tests: counts its calls and accepts every
     /// chain.
     #[derive(Debug, Default)]
@@ -1945,6 +2037,17 @@ mod tests {
         let tbs = elements(&parts[0].1);
         assert_eq!(tbs[0].0, 0xa0, "a v3 certificate");
         tbs
+    }
+
+    /// The contents of `certificate`'s outer signature algorithm (the one
+    /// its signature is verified with).
+    fn signature_algorithm(certificate: &CertificateDer<'_>) -> Vec<u8> {
+        let [(0x30, outer)] = &elements(certificate.as_ref())[..] else {
+            panic!("a certificate is one SEQUENCE");
+        };
+        let parts = elements(outer);
+        assert_eq!(parts[1].0, 0x30, "an AlgorithmIdentifier");
+        parts[1].1.clone()
     }
 
     /// `template` with its issuer, subject and key replaced by those
@@ -2061,27 +2164,26 @@ mod tests {
         );
     }
 
-    /// A `webpki` budget error ends the bundle loop: the next bundle is
-    /// not tried. The chain: `client_ed25519` and 4 intermediates named as
-    /// the client CA (issuer and subject), each with another key, made
-    /// from `cross_root_a` (pathlen 1); the first bundle holds 8 anchors
-    /// named as the client CA with other keys, so every partial path ends
-    /// at 8 anchors whose signature checks fail, and the path build passes
-    /// `webpki`'s 100 signature checks (17 paths of at most 2
-    /// intermediates, 8 checks each). The second bundle, the client CA,
-    /// verifies the leaf directly. This also pins the text `rustls` gives
-    /// a real budget error ([`BUDGET_ERRORS`]). Mutant "the loop goes on
-    /// after a budget error" (the `is_budget` arm of `verify_chain`
-    /// deleted): the second bundle accepts the chain, which fails this
-    /// test.
-    #[test]
-    fn a_budget_error_ends_the_bundle_loop() {
-        let fixture = Fixture::load();
-        let fields = |name: &str| tbs_fields(&certificates(&fixture, &[name]).remove(0));
+    /// A chain and a bundle on which `webpki` runs out of its budget: the
+    /// leaf `client_ed25519`, 4 intermediates named as the client CA
+    /// (issuer and subject), each with another key, made from
+    /// `cross_root_a` (pathlen 1), and 8 anchors named as the client CA
+    /// with other keys, so every partial path ends at 8 anchors whose
+    /// signature checks fail, and the path build passes `webpki`'s 100
+    /// signature checks (17 paths of at most 2 intermediates, 8 checks
+    /// each). The client CA's bundle verifies the leaf directly.
+    fn over_budget(
+        fixture: &Fixture,
+    ) -> (
+        CertificateDer<'static>,
+        Vec<CertificateDer<'static>>,
+        RootCertStore,
+    ) {
+        let fields = |name: &str| tbs_fields(&certificates(fixture, &[name]).remove(0));
         let client_ca = fields("client_ca");
         let name = &client_ca[5];
         let key_of = |name: &str| fields(name)[6].clone();
-        let template = certificates(&fixture, &["cross_root_a"]).remove(0);
+        let template = certificates(fixture, &["cross_root_a"]).remove(0);
         let intermediates: Vec<CertificateDer<'static>> = [
             "client_ca_p384",
             "client_ca_rsa",
@@ -2091,7 +2193,7 @@ mod tests {
         .iter()
         .map(|other| crafted(&template, name, name, &key_of(other)))
         .collect();
-        let anchor_template = certificates(&fixture, &["client_ca_2"]).remove(0);
+        let anchor_template = certificates(fixture, &["client_ca_2"]).remove(0);
         let mut anchors = RootCertStore::empty();
         let (added, ignored) = anchors.add_parsable_certificates(
             [
@@ -2108,12 +2210,29 @@ mod tests {
             .map(|other| crafted(&anchor_template, name, name, &key_of(other))),
         );
         assert_eq!((added, ignored), (8, 0));
-        let leaf = certificates(&fixture, &["client_ed25519"]).remove(0);
-        let budget = |error: &Error| match error {
+        let leaf = certificates(fixture, &["client_ed25519"]).remove(0);
+        (leaf, intermediates, anchors)
+    }
+
+    /// The `webpki` error text of a budget error.
+    fn budget(error: &Error) -> String {
+        match error {
             Error::InvalidCertificate(CertificateError::Other(other)) => other.to_string(),
             other => panic!("not a budget error: {other:?}"),
-        };
+        }
+    }
 
+    /// A `webpki` budget error ends the bundle loop: the next bundle is
+    /// not tried. The chain and the first bundle are [`over_budget`]'s;
+    /// the second bundle, the client CA, verifies the leaf directly. This
+    /// also pins the text `rustls` gives a real budget error
+    /// ([`BUDGET_ERRORS`]). Mutant "the loop goes on after a budget error"
+    /// (the `is_budget` arm of `verify_chain` deleted): the second bundle
+    /// accepts the chain, which fails this test.
+    #[test]
+    fn a_budget_error_ends_the_bundle_loop() {
+        let fixture = Fixture::load();
+        let (leaf, intermediates, anchors) = over_budget(&fixture);
         let provider = provider();
         let one = AdminClientVerifier::new([("ops-x", &anchors)], &provider);
         let error = one
@@ -2133,13 +2252,81 @@ mod tests {
         assert!(alone.verify_chain(&leaf, &intermediates, at(CLOCK)).is_ok());
     }
 
+    /// The bundles' order does not change the outcome of a chain that
+    /// runs one bundle out of its budget while another accepts it: the
+    /// handshake's pass stops at the budget error when that bundle comes
+    /// first and accepts at the other one when it comes second, and the
+    /// collection of the references after the handshake stops at the
+    /// budget error in both orders, so the acceptor refuses the chain in
+    /// both, with [`Refusal::OverBudget`]. Mutant "the references go on
+    /// after a budget error" (the `is_budget` arm of `references`
+    /// deleted): in the order (client CA, budget bundle) the references
+    /// are `ops-a` and the connection is accepted, which fails this test.
+    #[tokio::test]
+    async fn a_budget_error_refuses_the_chain_in_either_order() {
+        let fixture = Fixture::load();
+        let (leaf, intermediates, anchors) = over_budget(&fixture);
+        let client_ca = roots(&fixture, "client_ca");
+        let provider = provider();
+        let orders = [
+            [("ops-x", &anchors), ("ops-a", &client_ca)],
+            [("ops-a", &client_ca), ("ops-x", &anchors)],
+        ];
+
+        // The verifier: the handshake's pass depends on the order, the
+        // references' pass does not.
+        let [first, second] = orders.map(|order| AdminClientVerifier::new(order, &provider));
+        let error = first
+            .verify_chain(&leaf, &intermediates, at(CLOCK))
+            .expect_err("the budget bundle first");
+        assert_eq!(budget(&error), "MaximumSignatureChecksExceeded");
+        assert!(
+            second
+                .verify_chain(&leaf, &intermediates, at(CLOCK))
+                .is_ok(),
+            "the client CA first accepts"
+        );
+        for verifier in [&first, &second] {
+            let error = verifier
+                .references(&leaf, &intermediates, at(CLOCK))
+                .expect_err("the references stop at the budget error");
+            assert_eq!(budget(&error), "MaximumSignatureChecksExceeded");
+            assert_eq!(Refusal::of_tls(&error), Refusal::OverBudget);
+        }
+
+        // The acceptor: refused in both orders, with the same refusal.
+        let mut chain = vec![leaf];
+        chain.extend(intermediates);
+        for order in orders {
+            let tls = AdminTls::build(
+                &certificates(&fixture, &["server_localhost", "server_ca"]),
+                &private_key(&fixture, "server_localhost"),
+                order,
+                clock(CLOCK),
+            )
+            .unwrap_or_else(|error| panic!("{error}"));
+            let client = Client::presenting(chain.clone(), private_key(&fixture, "client_ed25519"));
+            assert_eq!(
+                refused(&tls, client).await,
+                Refusal::OverBudget,
+                "{:?}",
+                order.map(|(reference, _)| reference)
+            );
+        }
+        assert_eq!(
+            Refusal::OverBudget.class(),
+            "client chain over the path-building budget"
+        );
+    }
+
     /// The leaf rule is the verifier's own: each non-identity leaf under
     /// the client CA is refused by `verify_client_cert` itself, called
     /// directly (the handshake refuses them in the CertificateVerify too,
-    /// so a handshake test alone would not see the rule removed); the
-    /// identity leaves pass. Mutant "the leaf rule removed" (the
-    /// `canonical_public_identity_with_algorithm` check of
-    /// `verify_client_cert` deleted): the four are accepted, which fails
+    /// so a handshake test alone would not see the rule removed), the
+    /// three ML-DSA leaves included (their chain is the client CA's
+    /// ECDSA signature); the identity leaves pass. Mutant "the leaf rule
+    /// removed" (the `canonical_public_identity_with_algorithm` check of
+    /// `verify_client_cert` deleted): the seven are accepted, which fails
     /// this test.
     #[test]
     fn the_leaf_rule_is_the_verifiers_own() {
@@ -2150,6 +2337,9 @@ mod tests {
             "client_rsa2048",
             "client_p521",
             "client_rsa8192",
+            "client_mldsa44",
+            "client_mldsa65",
+            "client_mldsa87",
         ] {
             let leaf = certificates(&fixture, &[name]).remove(0);
             assert_eq!(

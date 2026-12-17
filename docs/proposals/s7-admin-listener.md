@@ -1027,7 +1027,8 @@ The acceptor's flow, in order:
   verifier is called (Cost, below); at least one
   inner verifier accepts the chain (else its error: no bundle is
   `UnknownIssuer`, alert `unknown_ca`; an expired leaf
-  `certificate_expired`; a `webpki` budget error ends the loop at once).
+  `certificate_expired`; a `webpki` budget error ends the loop at once,
+  and ends the collection of the references after the handshake too).
   The inner verifiers check the chain for client authentication with
   `webpki`'s `KeyUsage::client_auth()`, which is required only if
   present: a certificate of the path (the leaf and each intermediate)
@@ -1215,7 +1216,16 @@ most 4 intermediates a call builds at most 64 partial paths (4 + 12 +
 budget's 100 signature checks (a chain crafted at the cap against
 several same-named anchors reaches that budget, as the unit test
 `a_budget_error_ends_the_bundle_loop` does, and the loop then stops at
-that bundle); the fixtures' longest chain
+that bundle). The collection of the references after the handshake
+stops at a budget error as well (review of PR #393, second round), so
+the bundles' order cannot change the outcome: with one bundle that
+accepts a chain and one that runs out of its budget on it, the
+handshake's pass stops at the budget error when that bundle comes first
+and accepts when it comes second, but the collection meets the budget
+error in both orders, and the connection is refused both ways
+(`Refusal::OverBudget`, one DEBUG line of class "client chain over the
+path-building budget"; the unit test
+`a_budget_error_refuses_the_chain_in_either_order`). The fixtures' longest chain
 sends 2 intermediates (the cross-certified one), and a deployment's
 chain of a root, one or two issuing CAs and the leaf sends at most 2.
 The collection after the handshake runs only on a chain that passed
@@ -1657,9 +1667,17 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    10 schemes (the verifier's list) and the 7 of them the client's
    resolver sees once its `rustls` drops the PKCS#1 ones; no ticket;
    the server key's match, with real P-521 and RSA-8192 keys (an RSA-8192
-   server key serves). Not yet: the real ML-DSA fixtures (an ML-DSA
-   server key refusing the start, an ML-DSA chain signature from a real
-   issuer; the test re-encodes a fixture leaf until then); the database
+   server key serves); the real ML-DSA fixtures (second round of the
+   review of #393): `client_ed25519_mldsa_ca` under `client_ca_mldsa65`
+   refused by the listener's verifier and in the handshake with the
+   ML-DSA-65 identifier, while `aws-lc-rs`'s default provider's verifier
+   accepts it (the positive control), the committed ML-DSA-65 server key
+   with its own certificate (`server_localhost_mldsa65`) refusing the
+   start with `UnsupportedServerKey`, and the ML-DSA-44, -65 and -87
+   leaves under the client CA refused by the leaf rule; the re-encoded
+   ML-DSA-44 chain signature stays as a second identifier. The P-384
+   issuer chain's leaves are signed with ECDSA SHA-384 (asserted on the
+   certificate) and accepted. Not yet: the database
    tests through the real acceptor, including the anchored check of a
    credential stored under either reference of the cross-certified chain
    (S7b-4, as `service/tests` integration tests); and the Q15 WARN (the

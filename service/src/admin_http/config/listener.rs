@@ -1293,6 +1293,18 @@ mod tests {
             assert_eq!(error, ListenerConfigError::UnsupportedServerKey, "{last}");
             assert_eq!(error.variable(), TLS_KEY_FILE_VAR);
         }
+        // The committed ML-DSA-65 server key with its own certificate
+        // (`server_localhost`'s names under the server CA): a real key, its
+        // chain whole, still refused.
+        let error = Setup::full()
+            .file(
+                CERT_FILE,
+                fixture.certificate("server_localhost_mldsa65") + &fixture.certificate("server_ca"),
+            )
+            .file(KEY_FILE, fixture.private_key("server_localhost_mldsa65"))
+            .refused();
+        assert_eq!(error, ListenerConfigError::UnsupportedServerKey);
+        assert_eq!(error.variable(), TLS_KEY_FILE_VAR);
         // Ed448 (1.3.101.113), and an RSA key of a modulus under 2048 bits.
         let ed448 = [
             &[
