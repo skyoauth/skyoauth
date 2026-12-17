@@ -49,6 +49,8 @@ pub mod config;
 #[cfg(unix)]
 mod credential;
 #[cfg(unix)]
+mod decide;
+#[cfg(unix)]
 mod der;
 #[cfg(unix)]
 pub mod http;
@@ -69,8 +71,10 @@ pub use client::{
     read_instance_identity, read_route,
 };
 pub use config::{
-    DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_READ_WAIT,
-    PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, ServerName, ValueError,
+    APPROVE_IDLE_WAIT, APPROVE_REQUEST_DEADLINE, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision,
+    Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_APPROVE_WAIT, MIN_READ_WAIT,
+    MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, RequestDigest, ServerName,
+    ValueError, WRITE_IDLE_WAIT, WRITE_REQUEST_DEADLINE,
 };
 #[cfg(unix)]
 pub use credential::{
@@ -78,11 +82,13 @@ pub use credential::{
     MAX_CERTIFICATE_FILE_BYTES, MAX_CERTIFICATES, MAX_KEY_FILE_BYTES,
 };
 #[cfg(unix)]
+pub use decide::{Decision, DecisionKind, Mismatch, Remote, decide, recomputed_digest};
+#[cfg(unix)]
 pub use der::KeyKind;
 #[cfg(unix)]
 pub use http::{
-    MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed,
-    Method, Request,
+    MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES,
+    MAX_WRITE_BODY_BYTES, Malformed, Method, Request,
 };
 #[cfg(unix)]
 pub use json::{MAX_DEPTH, Value};

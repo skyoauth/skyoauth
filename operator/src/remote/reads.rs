@@ -161,6 +161,12 @@ impl Object {
         &self.0
     }
 
+    /// The object of `members`, checked by the caller (a decision's
+    /// answer, [`super::decide`]).
+    pub(crate) const fn of_members(members: Vec<(String, Value)>) -> Self {
+        Self(members)
+    }
+
     /// Whether the object's `id` (its first member) is `id`.
     fn is(&self, id: &PathValue) -> bool {
         self.0

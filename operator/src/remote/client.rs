@@ -92,6 +92,7 @@ use rustls::{AlertDescription, CertificateError, ClientConnection, Error as TlsE
 
 use super::{
     config::{Endpoint, Host, InstanceId, ServerName},
+    decide::Mismatch,
     http::{self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request},
     tls::{ALPN_HTTP_1_1, ClientTls},
 };
@@ -187,6 +188,18 @@ pub enum NotSent {
     Alpn,
     /// The socket failed (an I/O error of this kind).
     Io(io::ErrorKind),
+    /// A write's second connection: the server's end-entity certificate is
+    /// not, byte for byte, the one of the command's first connection.
+    OtherCertificate,
+    /// Less of `--total-wait` is left than the write's `--idle-wait`: the
+    /// client might not wait for its answer, so it is not sent.
+    TimeLeft,
+    /// The server sent something (a byte, an end of stream, an alert, an
+    /// error) after the response before the write, before the write was
+    /// handed over.
+    EarlyBytes,
+    /// The socket took no byte of the write within `--idle-wait`.
+    Stalled,
 }
 
 /// Why a handshake failed, as a class: never the certificate, the name or
@@ -266,14 +279,47 @@ pub enum RemoteError {
     Refused(&'static str),
     /// The server's `instance_id` is not `--instance-id`: exit 1.
     InstanceMismatch,
+    /// The operation read before a decision does not match what the
+    /// decision requires (an approve's digest, revision or outcome): the
+    /// decision is never sent, exit 1.
+    Mismatch(Mismatch),
+    /// A write was not sent (no `write_tls` of it returned more than
+    /// zero): exit 6.
+    WriteNotSent(NotSent),
+    /// A write was sent and failed before a complete response: its outcome
+    /// is unknown, exit 5.
+    WriteFailed(ReadFailure),
+    /// `--total-wait` ran out once a write was sent: exit 5.
+    WriteTotalWait,
+    /// A write was answered `server_error` 500, or `auth_unavailable` 503
+    /// without exactly one `Retry-After: 1`: it may have been applied,
+    /// exit 5.
+    WriteAnswered(&'static str),
+    /// A write was answered `auth_unavailable` 503 with exactly one
+    /// `Retry-After` field of value `1`: not applied, retry later, exit 1.
+    NotApplied,
 }
 
 impl RemoteError {
-    /// Whether the error is a refusal (exit 1), else nothing was changed
-    /// (exit 6).
+    /// Whether the error is a refusal (exit 1); else, unless the outcome of
+    /// a write is unknown ([`RemoteError::is_unknown`], exit 5), nothing
+    /// was changed (exit 6).
     #[must_use]
     pub const fn is_refusal(&self) -> bool {
-        matches!(self, Self::Refused(_) | Self::InstanceMismatch)
+        matches!(
+            self,
+            Self::Refused(_) | Self::InstanceMismatch | Self::Mismatch(_) | Self::NotApplied
+        )
+    }
+
+    /// Whether the error leaves a write's outcome unknown (exit 5): it was
+    /// sent and no complete answer says what happened.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteFailed(_) | Self::WriteTotalWait | Self::WriteAnswered(_)
+        )
     }
 }
 
@@ -305,33 +351,7 @@ impl fmt::Display for RemoteError {
             Self::TotalWait { sent: true } => {
                 f.write_str("--total-wait ran out before the instance read was answered")
             }
-            Self::NotSent(not_sent) => {
-                f.write_str("nothing was sent: ")?;
-                match not_sent {
-                    NotSent::Resolve(kind) => {
-                        write!(f, "the endpoint's host cannot be resolved ({kind})")
-                    }
-                    NotSent::NoAddress => f.write_str("the endpoint's host has no address"),
-                    NotSent::Connect(kind) => {
-                        write!(f, "the endpoint cannot be connected to ({kind})")
-                    }
-                    NotSent::Closed => {
-                        f.write_str("the server closed the connection during the handshake")
-                    }
-                    NotSent::IdleWait => f.write_str("the handshake waited --idle-wait in vain"),
-                    NotSent::Handshake(handshake) => write!(f, "{handshake}"),
-                    NotSent::NoCertificateRequest => {
-                        f.write_str("the server did not ask for the client's certificate")
-                    }
-                    NotSent::NoUsableScheme => f.write_str(
-                        "the server offered no signature scheme the client's key can sign with: \
-                         the client's certificate was not sent",
-                    ),
-                    NotSent::NotTls13 => f.write_str("the connection is not TLS 1.3"),
-                    NotSent::Alpn => f.write_str("the server did not select ALPN http/1.1"),
-                    NotSent::Io(kind) => write!(f, "the connection failed ({kind})"),
-                }
-            }
+            Self::NotSent(not_sent) => write!(f, "nothing was sent: {not_sent}"),
             Self::ReadFailed(failure) => {
                 f.write_str("the instance read was sent, but ")?;
                 failure.describe(f, "the instance identity's shape")
@@ -348,6 +368,56 @@ impl fmt::Display for RemoteError {
                 "the server's instance_id is not --instance-id: this endpoint is not the expected \
                  installation, or --instance-id is wrong",
             ),
+            Self::Mismatch(mismatch) => write!(f, "nothing was sent: {mismatch}"),
+            Self::WriteNotSent(not_sent) => write!(f, "the write was not sent: {not_sent}"),
+            Self::WriteFailed(failure) => {
+                f.write_str("the write was sent, but ")?;
+                failure.describe(f, "of the route's shape")
+            }
+            Self::WriteTotalWait => {
+                f.write_str("--total-wait ran out once the write was sent, before its answer")
+            }
+            Self::WriteAnswered(code) => write!(
+                f,
+                "the server answered {code} to the write, which may have been applied"
+            ),
+            Self::NotApplied => {
+                f.write_str("refused by the server: auth_unavailable, not applied, retry later")
+            }
+        }
+    }
+}
+
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Resolve(kind) => write!(f, "the endpoint's host cannot be resolved ({kind})"),
+            Self::NoAddress => f.write_str("the endpoint's host has no address"),
+            Self::Connect(kind) => write!(f, "the endpoint cannot be connected to ({kind})"),
+            Self::Closed => f.write_str("the server closed the connection during the handshake"),
+            Self::IdleWait => f.write_str("the handshake waited --idle-wait in vain"),
+            Self::Handshake(handshake) => write!(f, "{handshake}"),
+            Self::NoCertificateRequest => {
+                f.write_str("the server did not ask for the client's certificate")
+            }
+            Self::NoUsableScheme => f.write_str(
+                "the server offered no signature scheme the client's key can sign with: the \
+                 client's certificate was not sent",
+            ),
+            Self::NotTls13 => f.write_str("the connection is not TLS 1.3"),
+            Self::Alpn => f.write_str("the server did not select ALPN http/1.1"),
+            Self::Io(kind) => write!(f, "the connection failed ({kind})"),
+            Self::OtherCertificate => f.write_str(
+                "the server's certificate on the second connection is not the first connection's",
+            ),
+            Self::TimeLeft => f.write_str(
+                "less of --total-wait is left than --idle-wait, so its answer might not be \
+                 waited for",
+            ),
+            Self::EarlyBytes => {
+                f.write_str("the server sent something before the write was handed over")
+            }
+            Self::Stalled => f.write_str("the socket took none of it within --idle-wait"),
         }
     }
 }
@@ -382,8 +452,10 @@ impl ReadFailure {
     }
 }
 
-/// The command's deadline, and its idle wait.
-struct Deadline {
+/// The command's deadline, and its idle wait: one for the whole command,
+/// across both connections of a decision.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline {
     /// `None` when the total wait is too long for the clock to add (the
     /// command line takes none that long, [`MAX_WAIT`](super::MAX_WAIT)):
     /// no deadline, as the local client's.
@@ -392,7 +464,7 @@ struct Deadline {
 }
 
 impl Deadline {
-    fn new(waits: Waits) -> Self {
+    pub(crate) fn new(waits: Waits) -> Self {
         Self {
             end: Instant::now().checked_add(waits.total),
             idle: waits.idle,
@@ -555,7 +627,22 @@ impl Session<TcpStream> {
         waits: Waits,
         progress: &mut dyn FnMut(Step),
     ) -> Result<Self, RemoteError> {
-        let deadline = Deadline::new(waits);
+        Self::connect_within(tls, endpoint, server_name, Deadline::new(waits), progress)
+    }
+
+    /// [`Session::connect`] within `deadline`, a command's whose deadline
+    /// spans more than this connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::connect`].
+    pub(crate) fn connect_within(
+        tls: &ClientTls,
+        endpoint: &Endpoint,
+        server_name: &ServerName,
+        deadline: Deadline,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Self, RemoteError> {
         let other = RemoteError::NotSent(NotSent::Handshake(Handshake::Other));
         let name = tls_server_name(server_name).ok_or(other)?;
         progress(Step::Resolve);
@@ -585,6 +672,17 @@ impl Session<TcpStream> {
             deadline,
             host: host_field(server_name, endpoint.port()),
         })
+    }
+}
+
+impl<S> Session<S> {
+    /// The server's end-entity certificate, as the handshake received it
+    /// (DER; resumption is off, so every connection shows it in full).
+    pub(crate) fn end_entity(&self) -> Option<&[u8]> {
+        self.connection
+            .peer_certificates()
+            .and_then(<[_]>::first)
+            .map(AsRef::as_ref)
     }
 }
 
@@ -670,6 +768,93 @@ impl<S: Transport> Session<S> {
         Ok(body)
     }
 
+    /// Sends the write `request`, the connection's last, after a response
+    /// on it that left it open: its 2xx status and body, whose pair and
+    /// shape the caller checks (any other is exit 5).
+    ///
+    /// Before any byte of it is handed over: the time left must be at
+    /// least the idle wait (else [`NotSent::TimeLeft`]), and one read of
+    /// about a millisecond must find nothing from the server
+    /// ([`NotSent::EarlyBytes`]). Then it is handed to the TLS writer in
+    /// turns ([`send_write`]): it is sent from the first `write_tls` of it
+    /// that returns more than zero. A failure after that is exit 5, but
+    /// for a socket error or a stalled write the client first reads any
+    /// complete answer the server sent (an early 503 or 400 before it read
+    /// the whole body), which decides as any complete answer does.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::WriteNotSent`] (exit 6), a refusal (exit 1:
+    /// [`RemoteError::Refused`] for a catalogue 4xx,
+    /// [`RemoteError::NotApplied`]), else exit 5.
+    pub(crate) fn write(
+        &mut self,
+        request: &Request,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<(u16, Body), RemoteError> {
+        let phase = Phase::Write;
+        progress(Step::Request);
+        if self
+            .deadline
+            .left()
+            .is_none_or(|left| left < self.deadline.idle)
+        {
+            return Err(RemoteError::WriteNotSent(NotSent::TimeLeft));
+        }
+        if !quiet(&mut self.connection, &mut self.socket) {
+            return Err(RemoteError::WriteNotSent(NotSent::EarlyBytes));
+        }
+        let bytes = request.bytes(&self.host, true);
+        let mut received = Vec::new();
+        let cap = request.success_cap();
+        let response = match send_write(
+            &mut self.connection,
+            &mut self.socket,
+            &self.deadline,
+            &bytes,
+        ) {
+            Ok(()) => receive(
+                phase,
+                &mut self.connection,
+                &mut self.socket,
+                &self.deadline,
+                &mut received,
+                cap,
+            )?,
+            Err(SendFailure::Unsent(blocked)) => {
+                return Err(RemoteError::WriteNotSent(match blocked {
+                    Blocked::Total => NotSent::TimeLeft,
+                    Blocked::Idle => NotSent::Stalled,
+                    Blocked::Io(kind) => NotSent::Io(kind),
+                    Blocked::Eof | Blocked::Tls(_) => NotSent::Io(io::ErrorKind::Other),
+                }));
+            }
+            Err(SendFailure::Sent(blocked)) => {
+                let answer = matches!(blocked, Blocked::Io(_) | Blocked::Idle)
+                    .then(|| {
+                        receive(
+                            phase,
+                            &mut self.connection,
+                            &mut self.socket,
+                            &self.deadline,
+                            &mut received,
+                            cap,
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                answer.ok_or_else(|| phase.blocked(blocked))?
+            }
+        };
+        progress(Step::Response(response.status));
+        if !(200..300).contains(&response.status) {
+            return Err(write_refusal(&response));
+        }
+        let answer = (response.status, Body(response.body.to_vec()));
+        self.close();
+        Ok(answer)
+    }
+
     /// Sends `request` and reads its response whole into `received`; the
     /// caller classifies it, then checks with [`open`] that the connection
     /// stays open when a request follows.
@@ -716,6 +901,8 @@ enum Phase {
     InstanceRead,
     /// The command's own request, after the instance read.
     Request,
+    /// A write, once sent ([`Session::write`]).
+    Write,
 }
 
 impl Phase {
@@ -724,6 +911,7 @@ impl Phase {
         match self {
             Self::InstanceRead => RemoteError::ReadFailed(failure),
             Self::Request => RemoteError::RequestFailed(failure),
+            Self::Write => RemoteError::WriteFailed(failure),
         }
     }
 
@@ -733,15 +921,18 @@ impl Phase {
         match self {
             Self::InstanceRead => RemoteError::TotalWait { sent: true },
             Self::Request => RemoteError::RequestTotalWait,
+            Self::Write => RemoteError::WriteTotalWait,
         }
     }
 
     /// The TLS writer refused the request: for the instance read, nothing
-    /// was sent; for a later request, the instance read was.
+    /// was sent; for a later request, the instance read was. (A write is
+    /// handed over by [`send_write`], never here.)
     const fn not_handed(self, kind: io::ErrorKind) -> RemoteError {
         match self {
             Self::InstanceRead => RemoteError::NotSent(NotSent::Io(kind)),
             Self::Request => RemoteError::RequestFailed(ReadFailure::Io(kind)),
+            Self::Write => RemoteError::WriteNotSent(NotSent::Io(kind)),
         }
     }
 
@@ -854,14 +1045,15 @@ fn resolve(endpoint: &Endpoint, deadline: &Deadline) -> Result<Vec<SocketAddr>, 
 }
 
 /// A TCP connection to the first of `addresses` that answers, each tried
-/// for the time left.
+/// for its share of the time left: the time left divided by the addresses
+/// not tried yet, so an address that hangs leaves the others theirs.
 fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, RemoteError> {
     let mut last = io::ErrorKind::NotFound;
-    for address in addresses {
+    for (at, address) in addresses.iter().enumerate() {
         let left = deadline
             .left()
             .ok_or(RemoteError::TotalWait { sent: false })?;
-        match TcpStream::connect_timeout(address, left) {
+        match TcpStream::connect_timeout(address, connect_budget(left, addresses.len() - at)) {
             Ok(socket) => {
                 let _ = socket.set_nodelay(true);
                 return Ok(socket);
@@ -873,6 +1065,14 @@ fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, R
         return Err(RemoteError::TotalWait { sent: false });
     }
     Err(RemoteError::NotSent(NotSent::Connect(last)))
+}
+
+/// One address's connect budget: `left` shared by the `untried` addresses
+/// (this one included), at least a millisecond (`connect_timeout` refuses
+/// zero).
+fn connect_budget(left: Duration, untried: usize) -> Duration {
+    let share = u32::try_from(untried).unwrap_or(u32::MAX).max(1);
+    (left / share).max(Duration::from_millis(1))
 }
 
 /// Hands `request` to the TLS writer, then sends it. From the moment it is
@@ -890,6 +1090,87 @@ fn send_request<S: Transport>(
         .write_all(request)
         .map_err(|err| phase.not_handed(err.kind()))?;
     flush(connection, socket, deadline).map_err(|blocked| phase.blocked(blocked))
+}
+
+/// How a write failed: before it was sent, or after.
+enum SendFailure {
+    /// No `write_tls` of the write had returned more than zero.
+    Unsent(Blocked),
+    /// A `write_tls` of the write had returned more than zero.
+    Sent(Blocked),
+}
+
+/// Hands the write `request` to the TLS writer in turns and sends it:
+/// `rustls` takes at most its buffer's limit of plaintext at a time
+/// (64 KiB), so the writer is given what is left, then what it took is
+/// flushed (`write_tls` until nothing waits), until the whole request is
+/// sent. It is sent from the first `write_tls` that returns more than
+/// zero.
+fn send_write<S: Transport>(
+    connection: &mut ClientConnection,
+    socket: &mut S,
+    deadline: &Deadline,
+    request: &[u8],
+) -> Result<(), SendFailure> {
+    let mut handed = 0;
+    let mut sent = false;
+    let failed = |sent, blocked| {
+        if sent {
+            SendFailure::Sent(blocked)
+        } else {
+            SendFailure::Unsent(blocked)
+        }
+    };
+    while handed < request.len() {
+        let took = connection
+            .writer()
+            .write(&request[handed..])
+            .map_err(|err| failed(sent, Blocked::Io(err.kind())))?;
+        if took == 0 && !connection.wants_write() {
+            return Err(failed(sent, Blocked::Io(io::ErrorKind::WriteZero)));
+        }
+        handed += took;
+        while connection.wants_write() {
+            let written = write_some(connection, socket, deadline)
+                .map_err(|blocked| failed(sent, blocked))?;
+            sent |= written > 0;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the server has sent nothing since the last response was read:
+/// one read of the socket, waiting about a millisecond, finds no byte, no
+/// end of stream and no error.
+fn quiet<S: Transport>(connection: &mut ClientConnection, socket: &mut S) -> bool {
+    if socket
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .is_err()
+    {
+        return false;
+    }
+    match connection.read_tls(socket) {
+        Err(err) => matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        Ok(_) => false,
+    }
+}
+
+/// The error of a complete response to a write, of `status` (not a 2xx):
+/// a catalogue 4xx is a refusal; `auth_unavailable` 503 with exactly one
+/// `Retry-After` field of value `1` is not applied; `server_error` 500,
+/// another 503 and anything outside the catalogue leave the outcome
+/// unknown.
+fn write_refusal(response: &Received<'_>) -> RemoteError {
+    match http::catalogue_error(response.status, response.body) {
+        Ok("auth_unavailable") if response.retry_after == [b"1"] => RemoteError::NotApplied,
+        Ok(code @ ("auth_unavailable" | "server_error")) => RemoteError::WriteAnswered(code),
+        Ok(code) => RemoteError::Refused(code),
+        Err(ErrorBody::Shape) => RemoteError::WriteFailed(ReadFailure::OutsideCatalogue),
+        Err(ErrorBody::Status) => RemoteError::WriteFailed(ReadFailure::MismatchedPair),
+    }
 }
 
 /// Drives the handshake to its end and sends the client's last flight.
@@ -949,12 +1230,13 @@ fn blocked_io(err: &io::Error, deadline: &Deadline) -> Blocked {
     }
 }
 
-/// Writes some of the TLS bytes waiting, within the wait.
+/// Writes some of the TLS bytes waiting, within the wait: how many the
+/// socket took.
 fn write_some<S: Transport>(
     connection: &mut ClientConnection,
     socket: &mut S,
     deadline: &Deadline,
-) -> Result<(), Blocked> {
+) -> Result<usize, Blocked> {
     let wait = deadline.wait().ok_or(Blocked::Total)?;
     socket
         .set_write_timeout(Some(wait))
@@ -963,8 +1245,8 @@ fn write_some<S: Transport>(
         // Bytes were waiting: a socket that takes none of them would be
         // asked again at once, until the total wait.
         Ok(0) => Err(Blocked::Io(io::ErrorKind::WriteZero)),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Ok(written) => Ok(written),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(0),
         Err(err) => Err(blocked_io(&err, deadline)),
     }
 }
@@ -1014,6 +1296,8 @@ struct Received<'a> {
     /// Whether the stream had ended (`close_notify` or the end of TCP)
     /// once the response was read.
     ended: bool,
+    /// Every `Retry-After` value, as given, its OWS removed.
+    retry_after: Vec<&'a [u8]>,
 }
 
 /// Reads the response into `received`, bounded, until it is complete: its
@@ -1078,6 +1362,7 @@ fn receive<'a, S: Transport>(
         body: response.body,
         close: response.close,
         ended,
+        retry_after: response.retry_after,
     })
 }
 

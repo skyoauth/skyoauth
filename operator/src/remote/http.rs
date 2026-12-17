@@ -5,8 +5,10 @@
 //!
 //! # The request
 //!
-//! `GET <target> HTTP/1.1`, then `Host` (the server name and the port),
-//! `Accept: application/json` and, on the connection's last request,
+//! `GET <target> HTTP/1.1` (a read) or `POST <target> HTTP/1.1` (a write),
+//! then `Host` (the server name and the port), `Accept: application/json`,
+//! for a `POST` `Content-Type: application/json` and `Content-Length` (its
+//! body follows the head) and, on the connection's last request,
 //! `Connection: close`; no `Expect`, no `Transfer-Encoding`, no
 //! `Accept-Encoding`, no cookie, no proxy. The target ([`Request`]) is
 //! built from the client's constants ([`INSTANCE_IDENTITY_PATH`], the
@@ -85,15 +87,23 @@ pub const MAX_OBJECT_BODY_BYTES: usize = 1024 * 1024;
 /// listed alone, is refused).
 pub const MAX_PAGE_BODY_BYTES: usize = 1024 * 1024;
 
+/// The largest 2xx body of a write (an approve's, a cancel's, a reject's):
+/// 1 MiB (the lead's ruling of 2026-12-17, "Caps per route": an approve
+/// answers the object it applied, which can read back longer than the
+/// 64 KiB body that wrote it).
+pub const MAX_WRITE_BODY_BYTES: usize = 1024 * 1024;
+
 /// The prefix of every admin path.
 const ADMIN_PREFIX: &str = "/admin/v1";
 
-/// A request's method. Only `GET` so far: the reads.
+/// A request's method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Method {
-    /// `GET`.
+    /// `GET`: a read.
     Get,
+    /// `POST` with a JSON body: a write.
+    Post,
 }
 
 /// A segment of a path under `/admin/v1`.
@@ -107,12 +117,14 @@ pub(crate) enum Segment<'a> {
 /// One request: its method, its target (the path, built only from the
 /// client's constants and [`PathValue`]s, never from raw text, then the
 /// query, whose names are constants and whose values are path values, so
-/// nothing in it needs percent-encoding), and the cap of its 2xx body.
-/// `Debug` prints the method alone: never the target, which holds the
-/// command line's IDs.
+/// nothing in it needs percent-encoding), its body (a write's JSON, built
+/// by the client; none for a read), and the cap of its 2xx body. `Debug`
+/// prints the method alone: never the target, which holds the command
+/// line's IDs, or the body.
 pub struct Request {
     method: Method,
     target: String,
+    body: Vec<u8>,
     success_cap: usize,
 }
 
@@ -131,23 +143,21 @@ impl Request {
         query: &[(&'static str, &PathValue)],
         success_cap: usize,
     ) -> Self {
-        let mut target = ADMIN_PREFIX.to_owned();
-        for segment in segments {
-            target.push('/');
-            target.push_str(match segment {
-                Segment::Fixed(text) => text,
-                Segment::Value(value) => value.as_str(),
-            });
-        }
-        for (at, (name, value)) in query.iter().enumerate() {
-            target.push(if at == 0 { '?' } else { '&' });
-            target.push_str(name);
-            target.push('=');
-            target.push_str(value.as_str());
-        }
         Self {
             method: Method::Get,
-            target,
+            target: target(segments, query),
+            body: Vec::new(),
+            success_cap,
+        }
+    }
+
+    /// A `POST` of `/admin/v1` and `segments` with the JSON `body`, whose
+    /// 2xx body is at most `success_cap` bytes.
+    pub(crate) fn post(segments: &[Segment<'_>], body: Vec<u8>, success_cap: usize) -> Self {
+        Self {
+            method: Method::Post,
+            target: target(segments, &[]),
+            body,
             success_cap,
         }
     }
@@ -157,6 +167,7 @@ impl Request {
         Self {
             method: Method::Get,
             target: INSTANCE_IDENTITY_PATH.to_owned(),
+            body: Vec::new(),
             success_cap: MAX_INSTANCE_IDENTITY_BODY_BYTES,
         }
     }
@@ -173,12 +184,47 @@ impl Request {
     }
 
     /// The request's bytes on `host` (the server name and the port, as
-    /// `Host` takes them), with `Connection: close` when `last`.
+    /// `Host` takes them), with `Connection: close` when `last`: a `POST`'s
+    /// head then its body.
     pub(crate) fn bytes(&self, host: &str, last: bool) -> Vec<u8> {
         match self.method {
             Method::Get => get_request(host, &self.target, last),
+            Method::Post => {
+                let mut request = format!(
+                    "POST {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nContent-Type: \
+                     application/json\r\nContent-Length: {}\r\n",
+                    self.target,
+                    self.body.len()
+                );
+                if last {
+                    request.push_str("Connection: close\r\n");
+                }
+                request.push_str("\r\n");
+                let mut request = request.into_bytes();
+                request.extend_from_slice(&self.body);
+                request
+            }
         }
     }
+}
+
+/// The target of `/admin/v1`, `segments` and `query`.
+fn target(segments: &[Segment<'_>], query: &[(&'static str, &PathValue)]) -> String {
+    let mut target = ADMIN_PREFIX.to_owned();
+    for segment in segments {
+        target.push('/');
+        target.push_str(match segment {
+            Segment::Fixed(text) => text,
+            Segment::Value(value) => value.as_str(),
+        });
+    }
+    for (at, (name, value)) in query.iter().enumerate() {
+        target.push(if at == 0 { '?' } else { '&' });
+        target.push_str(name);
+        target.push('=');
+        target.push_str(value.as_str());
+    }
+    target
 }
 
 /// The admin API's error catalogue
@@ -265,7 +311,6 @@ pub(crate) struct Response<'a> {
     /// Whether a `Connection` field's token list held `close`.
     pub(crate) close: bool,
     /// Every `Retry-After` value, as given, its OWS removed.
-    #[allow(dead_code)]
     pub(crate) retry_after: Vec<&'a [u8]>,
 }
 
