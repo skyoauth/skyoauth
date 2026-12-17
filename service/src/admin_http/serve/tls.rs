@@ -788,7 +788,7 @@ mod tests {
             client::ResolvesClientCert,
             crypto::SupportedKxGroup,
             internal::msgs::codec::Codec as _,
-            pki_types::{ServerName, SubjectPublicKeyInfoDer},
+            pki_types::{InvalidSignature, ServerName, SubjectPublicKeyInfoDer},
             sign::CertifiedKey,
         },
     };
@@ -2720,5 +2720,402 @@ mod tests {
             ),
             "{logs}"
         );
+    }
+
+    /// One CA key type of [`a_measurement_of_the_pre_auth_cost`]: the
+    /// fixtures whose keys its anchors take (cycled over the bundles; a
+    /// verifier keeps nothing between calls, so a repeated key costs the
+    /// same), and the fixture whose key makes the crafted signatures with
+    /// `scheme`, under the certificate signature `algorithm`.
+    struct KeyType {
+        label: &'static str,
+        anchor_keys: &'static [&'static str],
+        signer: &'static str,
+        scheme: SignatureScheme,
+        algorithm: AlgorithmIdentifier,
+    }
+
+    /// The CA key types of the fixtures, each with a signature algorithm
+    /// the listener takes on a chain ([`CHAIN_ALGORITHMS`]).
+    const KEY_TYPES: [KeyType; 6] = [
+        KeyType {
+            label: "P-256",
+            anchor_keys: &[
+                "client_p256",
+                "server_localhost",
+                "server_sentinel",
+                "server_wrong_name",
+                "server_unrelated_ca",
+                "server_cn_only",
+                "client_rsa_ca_p256",
+                "client_p384_ca_p256",
+            ],
+            signer: "client_p256",
+            scheme: SignatureScheme::ECDSA_NISTP256_SHA256,
+            algorithm: alg_id::ECDSA_SHA256,
+        },
+        KeyType {
+            label: "P-384",
+            anchor_keys: &["client_p384", "client_ca_p384"],
+            signer: "client_p384",
+            scheme: SignatureScheme::ECDSA_NISTP384_SHA384,
+            algorithm: alg_id::ECDSA_SHA384,
+        },
+        KeyType {
+            label: "P-521",
+            anchor_keys: &["client_p521", "server_localhost_p521"],
+            signer: "client_p521",
+            scheme: SignatureScheme::ECDSA_NISTP521_SHA512,
+            algorithm: alg_id::ECDSA_SHA512,
+        },
+        KeyType {
+            label: "RSA-2048",
+            anchor_keys: &["client_rsa2048", "client_ca_rsa"],
+            signer: "client_rsa2048",
+            scheme: SignatureScheme::RSA_PKCS1_SHA256,
+            algorithm: alg_id::RSA_PKCS1_SHA256,
+        },
+        KeyType {
+            label: "RSA-8192",
+            anchor_keys: &["client_rsa8192", "server_localhost_rsa8192"],
+            signer: "client_rsa8192",
+            scheme: SignatureScheme::RSA_PKCS1_SHA256,
+            algorithm: alg_id::RSA_PKCS1_SHA256,
+        },
+        KeyType {
+            label: "Ed25519",
+            anchor_keys: &[
+                "client_ed25519",
+                "server_localhost_ed25519",
+                "client_unrelated_ca",
+                "client_ca2_ed25519",
+                "client_rsa_ca_ed25519",
+                "client_p384_ca_ed25519",
+                "client_cross_leaf",
+                "client_ed25519_mldsa_ca",
+            ],
+            signer: "client_ed25519",
+            scheme: SignatureScheme::ED25519,
+            algorithm: alg_id::ED25519,
+        },
+    ];
+
+    /// `certificate` with its signature algorithm (in the TBS and outside
+    /// it) `algorithm` and its signature `signature`: a signature of the
+    /// key type's own form and size, made over another message, so it
+    /// costs a full check under any key and verifies under none.
+    fn with_signature(
+        certificate: &CertificateDer<'_>,
+        algorithm: AlgorithmIdentifier,
+        signature: &[u8],
+    ) -> CertificateDer<'static> {
+        let certificate = with_signature_algorithm(certificate, algorithm);
+        let [(0x30, outer)] = &elements(certificate.as_ref())[..] else {
+            panic!("a certificate is one SEQUENCE");
+        };
+        let mut parts = elements(outer);
+        assert_eq!(parts[2].0, 0x03, "the signature is a BIT STRING");
+        parts[2].1 = [&[0x00][..], signature].concat();
+        CertificateDer::from(tlv(0x30, &encode(&parts)))
+    }
+
+    /// `certificate` (a CA) with its basicConstraints `CA:TRUE` and no
+    /// path length, so a crafted chain of it reaches the cap of
+    /// intermediates (the fixtures' CAs have a path length of 0 or 1).
+    fn without_path_length(certificate: &CertificateDer<'_>) -> CertificateDer<'static> {
+        let [(0x30, outer)] = &elements(certificate.as_ref())[..] else {
+            panic!("a certificate is one SEQUENCE");
+        };
+        let mut parts = elements(outer);
+        let mut tbs = tbs_fields(certificate);
+        let (0xa3, wrapped) = &tbs[7] else {
+            panic!("the extensions");
+        };
+        let [(0x30, list)] = &elements(wrapped)[..] else {
+            panic!("the extensions are one SEQUENCE");
+        };
+        let mut extensions = elements(list);
+        let mut found = 0;
+        for (_, extension) in &mut extensions {
+            let mut fields = elements(extension);
+            if fields[0] == (0x06, vec![0x55, 0x1d, 0x13]) {
+                let last = fields.len() - 1;
+                fields[last] = (0x04, tlv(0x30, &tlv(0x01, &[0xff])));
+                *extension = encode(&fields);
+                found += 1;
+            }
+        }
+        assert_eq!(found, 1, "one basicConstraints extension");
+        tbs[7] = (0xa3, tlv(0x30, &encode(&extensions)));
+        parts[0].1 = encode(&tbs);
+        CertificateDer::from(tlv(0x30, &encode(&parts)))
+    }
+
+    /// A verification algorithm of the listener's that counts its
+    /// signature checks in `checks`.
+    #[derive(Debug)]
+    struct Counted {
+        inner: &'static dyn SignatureVerificationAlgorithm,
+        checks: &'static AtomicUsize,
+    }
+
+    impl SignatureVerificationAlgorithm for Counted {
+        fn verify_signature(
+            &self,
+            public_key: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<(), InvalidSignature> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.inner.verify_signature(public_key, message, signature)
+        }
+
+        fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+            self.inner.public_key_alg_id()
+        }
+
+        fn signature_alg_id(&self) -> AlgorithmIdentifier {
+            self.inner.signature_alg_id()
+        }
+
+        fn fips(&self) -> bool {
+            self.inner.fips()
+        }
+    }
+
+    /// The listener's provider with each chain algorithm counting its
+    /// signature checks in `checks` (leaked: the provider's table holds
+    /// `'static` slices).
+    fn counting(checks: &'static AtomicUsize) -> Arc<CryptoProvider> {
+        let base = provider();
+        let all: Vec<&'static dyn SignatureVerificationAlgorithm> = base
+            .signature_verification_algorithms
+            .all
+            .iter()
+            .map(|inner| {
+                let counted: &'static Counted = Box::leak(Box::new(Counted {
+                    inner: *inner,
+                    checks,
+                }));
+                counted as &'static dyn SignatureVerificationAlgorithm
+            })
+            .collect();
+        let mut provider = (*base).clone();
+        provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+            all: all.leak(),
+            mapping: base.signature_verification_algorithms.mapping,
+        };
+        Arc::new(provider)
+    }
+
+    /// A verifier of `stores` (references `ops-00`, `ops-01` and on, in
+    /// order) with the listener's provider, and the same with a counting
+    /// one.
+    struct Measured {
+        timed: AdminClientVerifier,
+        counted: AdminClientVerifier,
+    }
+
+    impl Measured {
+        fn of(stores: &[RootCertStore], checks: &'static AtomicUsize) -> Self {
+            let names: Vec<String> = (0..stores.len())
+                .map(|index| format!("ops-{index:02}"))
+                .collect();
+            let bundles = || names.iter().map(String::as_str).zip(stores);
+            Self {
+                timed: AdminClientVerifier::new(bundles(), &provider()),
+                counted: AdminClientVerifier::new(bundles(), &counting(checks)),
+            }
+        }
+
+        /// The outcome of `call` and its signature checks, through the
+        /// counting verifier, then the median wall time in milliseconds of
+        /// `runs` calls through the listener's (after one to warm up).
+        fn cost<T>(
+            &self,
+            checks: &AtomicUsize,
+            runs: usize,
+            call: impl Fn(&AdminClientVerifier) -> T,
+        ) -> (T, usize, f64) {
+            let before = checks.load(Ordering::SeqCst);
+            let outcome = call(&self.counted);
+            let count = checks.load(Ordering::SeqCst) - before;
+            std::hint::black_box(call(&self.timed));
+            let mut samples: Vec<f64> = (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(call(&self.timed));
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            samples.sort_by(f64::total_cmp);
+            (outcome, count, samples[samples.len() / 2])
+        }
+    }
+
+    /// `verify_client_cert` of `chain` (its leaf, then its intermediates)
+    /// at `now`, its outcome only.
+    fn verify_at<'a>(
+        chain: &'a [CertificateDer<'static>],
+        now: UnixTime,
+    ) -> impl Fn(&AdminClientVerifier) -> Result<(), Error> + 'a {
+        move |verifier| {
+            verifier
+                .verify_client_cert(&chain[0], &chain[1..], now)
+                .map(|_| ())
+        }
+    }
+
+    /// A measurement, not a check of timing (S7b-4's cost row; the S7
+    /// note's 7.2, Cost): the pre-authentication CPU of the listener's
+    /// chain verification with 16 client CA bundles and a crafted chain at
+    /// the cap of [`MAX_INTERMEDIATES`], for each CA key type of the
+    /// fixtures, printed as a table of the median of 25 calls (one call in
+    /// a debug build, whose times mean nothing). Run it alone in a release
+    /// build:
+    ///
+    /// `cargo nextest run --release -p skyoauth-service --run-ignored only
+    /// --no-capture -E 'test(a_measurement_of_the_pre_auth_cost)'`
+    ///
+    /// The chain: the leaf `client_ed25519` (issued by the client CA's
+    /// name X) and 3 intermediates with subject and issuer X, each with its
+    /// own key, made from the client CA without its path length; leaf and
+    /// intermediates carry a signature of the key type made over another
+    /// message, so each anchor check costs a full verification and fails.
+    /// The columns, each with its signature checks (counted through a
+    /// provider whose algorithms count, and asserted where the path build
+    /// fixes them):
+    ///
+    /// - `verify16`: one `verify_client_cert` with 16 bundles, each one
+    ///   anchor named X with a key of the type: 16 partial paths (the leaf
+    ///   alone, then 3 + 3·2 + 3·2·1) each ending in one check, 256.
+    /// - `verify1`: the same with the first bundle only, 16.
+    /// - `refs`: the references pass after the handshake of the real leaf
+    ///   (unchanged) with the same intermediates, whose handshake the
+    ///   first bundle (the client CA) accepts at once, while the other 15
+    ///   each hold an anchor named X of the type: 1 check, then 16 per
+    ///   bundle (15 where the leaf's P-256 signature does not fit the key).
+    /// - `noname`: the crafted chain with 16 bundles whose anchors are of
+    ///   the type but named otherwise: no partial path reaches an anchor,
+    ///   no check.
+    ///
+    /// The baseline is one `verify_client_cert` of the real leaf alone
+    /// under the client CA's bundle, 1 check. Timing is not asserted: the
+    /// table is read by a person, so the test cannot fail on a slow host.
+    #[test]
+    #[ignore = "a measurement: run alone in a release build (see its docs)"]
+    fn a_measurement_of_the_pre_auth_cost() {
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let runs = if cfg!(debug_assertions) { 1 } else { 25 };
+        let fixture = Fixture::load();
+        let certificate = |name: &str| certificates(&fixture, &[name]).remove(0);
+        let fields = |name: &str| tbs_fields(&certificate(name));
+        let name = fields("client_ca")[5].clone();
+        let other_name = fields("unrelated_ca")[5].clone();
+        let leaf = certificate("client_ed25519");
+        let template = without_path_length(&certificate("client_ca"));
+        let anchor_template = certificate("client_ca_2");
+        let now = at(CLOCK);
+        let anchor = |name: &(u8, Vec<u8>), key: &str| {
+            let mut store = RootCertStore::empty();
+            let (added, ignored) = store.add_parsable_certificates([crafted(
+                &anchor_template,
+                name,
+                name,
+                &fields(key)[6],
+            )]);
+            assert_eq!((added, ignored), (1, 0));
+            store
+        };
+        let baseline = Measured::of(&[roots(&fixture, "client_ca")], &CHECKS);
+        let alone = [leaf.clone()];
+        let (outcome, checks, baseline_ms) = baseline.cost(&CHECKS, runs, verify_at(&alone, now));
+        assert_eq!((outcome, checks), (Ok(()), 1), "the baseline");
+
+        println!(
+            "pre-auth handshake cost, {} build, {} threads available, median of {runs} \
+             call(s) in ms (signature checks):",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+        );
+        println!("baseline (one bundle, the leaf alone): {baseline_ms:.3} (1)");
+        println!(
+            "{:<9}{:>18}{:>16}{:>18}{:>16}",
+            "CA key", "verify16", "verify1", "refs", "noname"
+        );
+        for key_type in &KEY_TYPES {
+            let signature = aws_lc_rs::default_provider()
+                .key_provider
+                .load_private_key(private_key(&fixture, key_type.signer))
+                .unwrap()
+                .choose_scheme(&[key_type.scheme])
+                .expect("the key signs with its scheme")
+                .sign(b"not a certificate")
+                .unwrap();
+            let signed = |certificate: &CertificateDer<'_>| {
+                with_signature(certificate, key_type.algorithm, &signature)
+            };
+            let intermediates: Vec<CertificateDer<'static>> =
+                ["client_ca_2", "unrelated_ca", "server_ca"]
+                    .iter()
+                    .map(|key| signed(&crafted(&template, &name, &name, &fields(key)[6])))
+                    .collect();
+            assert_eq!(intermediates.len(), MAX_INTERMEDIATES, "at the cap");
+            let mut chain = vec![signed(&leaf)];
+            chain.extend(intermediates.iter().cloned());
+            let mut real_chain = vec![leaf.clone()];
+            real_chain.extend(intermediates.iter().cloned());
+            let keys = key_type.anchor_keys.iter().cycle();
+            let named: Vec<RootCertStore> = keys
+                .clone()
+                .take(16)
+                .map(|key| anchor(&name, key))
+                .collect();
+            let other_named: Vec<RootCertStore> = keys
+                .clone()
+                .take(16)
+                .map(|key| anchor(&other_name, key))
+                .collect();
+            let mut after_client_ca = vec![roots(&fixture, "client_ca")];
+            after_client_ca.extend(named.iter().take(15).cloned());
+
+            let (outcome, checks16, verify16) =
+                Measured::of(&named, &CHECKS).cost(&CHECKS, runs, verify_at(&chain, now));
+            let error = outcome.expect_err("no bundle verifies the crafted chain");
+            assert!(!is_budget(&error), "{error:?}");
+            assert_eq!(
+                checks16, 256,
+                "{}: 16 partial paths in each of 16",
+                key_type.label
+            );
+            let (outcome, checks1, verify1) =
+                Measured::of(&named[..1], &CHECKS).cost(&CHECKS, runs, verify_at(&chain, now));
+            assert!(outcome.is_err());
+            assert_eq!(checks1, 16, "{}: 16 partial paths", key_type.label);
+            let (outcome, checks_refs, refs) = Measured::of(&after_client_ca, &CHECKS).cost(
+                &CHECKS,
+                runs,
+                |verifier: &AdminClientVerifier| {
+                    verifier.references(&real_chain[0], &real_chain[1..], now)
+                },
+            );
+            assert_eq!(outcome.expect("no budget error"), references(&["ops-00"]));
+            let (outcome, checks_none, noname) =
+                Measured::of(&other_named, &CHECKS).cost(&CHECKS, runs, verify_at(&chain, now));
+            assert!(outcome.is_err());
+            assert_eq!(checks_none, 0, "{}: no anchor of the name", key_type.label);
+            println!(
+                "{:<9}{:>18}{:>16}{:>18}{:>16}",
+                key_type.label,
+                format!("{verify16:.3} ({checks16})"),
+                format!("{verify1:.3} ({checks1})"),
+                format!("{refs:.3} ({checks_refs})"),
+                format!("{noname:.3} ({checks_none})"),
+            );
+        }
     }
 }
