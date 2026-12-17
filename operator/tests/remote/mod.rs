@@ -2,10 +2,14 @@
 //! docs/proposals/operator-cli-remote.md, S9a): its one new dependency
 //! edge, pinned in the manifest and the lock file ("TLS stack and the new
 //! dependency", "Pin test"), and (Unix only, `exchange`) its instance read
-//! against in-process TLS servers.
+//! against in-process TLS servers, and (`reads`, S9b PR 1a) the reads'
+//! session: the instance read, then the command's request on the same
+//! connection.
 
 #[cfg(unix)]
 pub(crate) mod exchange;
+#[cfg(unix)]
+mod reads;
 
 use std::{fs, path::Path};
 

@@ -18,7 +18,11 @@
 //! "Commands"): the same rules, every one of their values UTF-8 (a path
 //! included), and two switches that take no value, `--json` and
 //! `--verbose`, each given at most once. Every remote command requires
-//! `--instance-id`; there is no default endpoint.
+//! `--instance-id`; there is no default endpoint. The remote reads
+//! (`remote operations list` and `get`, `remote trust-sources list` and
+//! `get`) take CONN and their IDs (`--tenant`, `--operation`, `--source`,
+//! `--after`), each a path value (`PathValue`), refused here when it is
+//! not one.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -30,8 +34,8 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use skyoauth_operator::{
     recovery::RecoveryPublicKey,
     remote::{
-        DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, MAX_WAIT, MIN_READ_WAIT, READ_IDLE_WAIT,
-        ServerName,
+        DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, MAX_WAIT, MIN_READ_WAIT, PathValue,
+        READ_IDLE_WAIT, ServerName,
     },
 };
 
@@ -65,6 +69,14 @@ Usage:
   skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
       --credential-spki FILE --trust-anchor REF --recovery-key HEX (Unix only)
   skyoauth-operator remote status CONN                             (Unix only)
+  skyoauth-operator remote operations list CONN [--tenant ID]
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote operations get CONN [--tenant ID]
+      --operation ID                                               (Unix only)
+  skyoauth-operator remote trust-sources list CONN --tenant ID
+      [--after ID]                                                 (Unix only)
+  skyoauth-operator remote trust-sources get CONN --tenant ID
+      --source ID                                                  (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
@@ -228,12 +240,38 @@ printed), and 6 for every other failure, before or after the read was sent
 response that is malformed or outside the catalogue):
 nothing was changed. It never exits 5.
 
+remote operations list and get and remote trust-sources list and get are
+reads of the admin API: each makes one connection as remote status does,
+reads and compares the instance identity on it, then sends its one GET on
+the same connection, after the identity's response. remote operations
+reads the instance's operations, or with --tenant the tenant's;
+remote trust-sources reads a tenant's trust sources, so --tenant is
+required. --tenant, --operation, --source and --after are IDs: 1 to 128
+bytes of 0-9, a-z, _ and -, else a usage error (exit 2) before any file is
+read. A list prints one page and sends no limit, the server's page size
+its own: operations: N (or sources: N), the page's length, then each
+element's members as operations[I].NAME: (sources[I].NAME:), then next:,
+the ID to give as --after for the next page, or null after the last page
+(continue only while next is non-null: a short or empty page may carry
+either). A get prints the object asked
+for, NAME: each. The members are in the response's order, one per line,
+strings quoted, an array or an object on one line, then result: ok; with
+--json one JSON object, the response's members and \"result\":\"ok\", every
+character but printable ASCII escaped. The response must be exactly its
+route's shape, at most 1 MiB, its next null or such an ID, and a get's
+object the one asked for.
+The exit codes are those of remote status: for the exchange, 1 for an error
+of the server's catalogue or another instance ID, 6 for every other
+failure, never 5; a usage error or a local credential failure has its own
+exit, as for remote status.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
-answered; remote status: the instance ID read is --instance-id), or the
-help was printed; 1 refused (sign: also a seed file of at
-most 128 bytes that is not a seed; online: also refused by the service, or
+answered; remote status: the instance ID read is --instance-id; a remote
+read: also its response of its shape), or the help was printed; 1 refused
+(sign: also a seed file of at most 128 bytes that is not a seed; online:
+also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
 anything is sent); 2 usage error; 3 a file, the clock or the output could
 not be read or written (sign: also a seed file that is not protected as
@@ -246,8 +284,8 @@ confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore)
 is unknown: do not repeat a bootstrap or a restore, reconcile first as the
 message says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent, or the reply of preview,
-status or remote status cannot be believed; the same command may be run
-again.
+status, remote status or a remote read cannot be believed; the same command
+may be run again.
 ";
 
 /// A command and its flags.
@@ -279,6 +317,10 @@ pub enum Command {
     /// `remote status` (its flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteStatus(RemoteStatus),
+    /// `remote operations list` or `get`, `remote trust-sources list` or
+    /// `get` (their flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteRead(RemoteRead),
 }
 
 /// The flags of `verify-challenge`.
@@ -453,6 +495,54 @@ pub struct RemoteStatus {
     pub conn: Conn,
 }
 
+/// The flags of a remote read.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteRead {
+    pub conn: Conn,
+    pub read: Read,
+}
+
+/// What a remote read asks for, each ID a path value.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum Read {
+    /// `remote operations list`: the instance's operations, or with
+    /// `--tenant` the tenant's, the page after `--after`.
+    Operations {
+        tenant: Option<PathValue>,
+        after: Option<PathValue>,
+    },
+    /// `remote operations get`: `--operation`, of the instance or of
+    /// `--tenant`.
+    Operation {
+        tenant: Option<PathValue>,
+        operation: PathValue,
+    },
+    /// `remote trust-sources list`: `--tenant`'s trust sources, the page
+    /// after `--after`.
+    TrustSources {
+        tenant: PathValue,
+        after: Option<PathValue>,
+    },
+    /// `remote trust-sources get`: `--source` of `--tenant`.
+    TrustSource {
+        tenant: PathValue,
+        source: PathValue,
+    },
+}
+
+impl Read {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Operations { .. } => "remote operations list",
+            Self::Operation { .. } => "remote operations get",
+            Self::TrustSources { .. } => "remote trust-sources list",
+            Self::TrustSource { .. } => "remote trust-sources get",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -467,7 +557,8 @@ impl Command {
             | Self::VerifyChallenge(_)
             | Self::Sign(_)
             | Self::VerifyResponse(_)
-            | Self::RemoteStatus(_) => None,
+            | Self::RemoteStatus(_)
+            | Self::RemoteRead(_) => None,
         }
     }
 }
@@ -483,6 +574,10 @@ const STATUS: &str = "status";
 const REMOTE: &str = "remote";
 /// `remote status`, as messages name it.
 const REMOTE_STATUS: &str = "remote status";
+const OPERATIONS: &str = "operations";
+const TRUST_SOURCES: &str = "trust-sources";
+const LIST: &str = "list";
+const GET: &str = "get";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -509,6 +604,10 @@ const CERT: &str = "--cert";
 const SERVER_NAME: &str = "--server-name";
 const JSON: &str = "--json";
 const VERBOSE: &str = "--verbose";
+const TENANT: &str = "--tenant";
+const AFTER: &str = "--after";
+const OPERATION: &str = "--operation";
+const SOURCE: &str = "--source";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -619,6 +718,10 @@ const CONN_SWITCHES: [&str; 2] = [JSON, VERBOSE];
 /// The position of a remote command's first flag: after `remote` and its
 /// command.
 const REMOTE_FIRST_POSITION: usize = 3;
+
+/// The position of a remote read's first flag: after `remote`, its family
+/// and its command.
+const REMOTE_READ_FIRST_POSITION: usize = 4;
 
 fn usage(message: impl Into<String>) -> Failure {
     Failure::Usage(message.into())
@@ -789,8 +892,71 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
                 conn: given.conn(READ_IDLE_WAIT, MIN_READ_WAIT)?,
             }))
         }
+        Some(OPERATIONS) => remote_read(OPERATIONS, flags),
+        Some(TRUST_SOURCES) => remote_read(TRUST_SOURCES, flags),
         _ => Err(usage("unknown remote command (argument 2)")),
     }
+}
+
+/// A remote read of `family` (`operations` or `trust-sources`), from the
+/// arguments after the family: its command, `list` or `get` (where the
+/// help may also be asked for), then its flags, the connection flags first
+/// and the IDs after them, each a path value. Nothing here reads a file.
+fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let Some((command, flags)) = arguments.split_first() else {
+        return Err(usage(format!(
+            "remote {family} needs a command (argument 3)"
+        )));
+    };
+    if is_help(command) || command == "help" {
+        return if flags.is_empty() {
+            Ok(Command::Help)
+        } else {
+            Err(usage("the help takes no other argument"))
+        };
+    }
+    let (name, ids): (&str, [&'static str; 2]) = match (family, command.to_str()) {
+        (OPERATIONS, Some(LIST)) => ("remote operations list", [TENANT, AFTER]),
+        (OPERATIONS, Some(GET)) => ("remote operations get", [TENANT, OPERATION]),
+        (TRUST_SOURCES, Some(LIST)) => ("remote trust-sources list", [TENANT, AFTER]),
+        (TRUST_SOURCES, Some(GET)) => ("remote trust-sources get", [TENANT, SOURCE]),
+        _ => {
+            return Err(usage(format!(
+                "unknown remote {family} command (argument 3)"
+            )));
+        }
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(&ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        flags,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = given.conn(READ_IDLE_WAIT, MIN_READ_WAIT)?;
+    let read = match (family, ids[1]) {
+        (OPERATIONS, AFTER) => Read::Operations {
+            tenant: given.path_value(TENANT)?,
+            after: given.path_value(AFTER)?,
+        },
+        (OPERATIONS, _) => Read::Operation {
+            tenant: given.path_value(TENANT)?,
+            operation: given.required_path_value(OPERATION)?,
+        },
+        (_, AFTER) => Read::TrustSources {
+            tenant: given.required_path_value(TENANT)?,
+            after: given.path_value(AFTER)?,
+        },
+        _ => Read::TrustSource {
+            tenant: given.required_path_value(TENANT)?,
+            source: given.required_path_value(SOURCE)?,
+        },
+    };
+    Ok(Command::RemoteRead(RemoteRead { conn, read }))
 }
 
 /// What `status` asks, from its flags but the socket's: a selector
@@ -1081,6 +1247,20 @@ impl Given {
             )));
         }
         Ok(wait)
+    }
+
+    /// An ID of a remote read's path or query, if given: a [`PathValue`].
+    fn path_value(&mut self, flag: &str) -> Result<Option<PathValue>, Failure> {
+        self.text(flag)?
+            .map(|text| {
+                PathValue::parse(&text).map_err(|err| usage(format!("{flag} is refused: {err}")))
+            })
+            .transpose()
+    }
+
+    fn required_path_value(&mut self, flag: &str) -> Result<PathValue, Failure> {
+        self.path_value(flag)?
+            .ok_or_else(|| usage(format!("{flag} is required")))
     }
 
     fn key(&mut self, flag: &str) -> Result<Option<RecoveryPublicKey>, Failure> {

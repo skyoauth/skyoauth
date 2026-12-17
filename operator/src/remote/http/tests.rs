@@ -1,7 +1,13 @@
 //! The HTTP/1.1 request bytes and the response parser: each cap at both
 //! sides of its boundary, each refusal of the grammar, and every prefix of
 //! a valid response incomplete. Each test names, in a comment, the mutants
-//! it kills.
+//! it kills. The error catalogue's codes and statuses come from the shared
+//! fixture `tests/conformance/fixtures/_wire/errors.v1.json`, read at test
+//! time.
+
+use std::{fs, path::Path};
+
+use serde_json::Value;
 
 use super::*;
 
@@ -73,6 +79,76 @@ fn a_well_formed_response_is_read_whole() {
     assert_eq!(parsed.length, input.len() - 4);
     assert!(parsed.close);
     assert_eq!(parsed.retry_after, [&b"1"[..], b"2"]);
+}
+
+// Mutants: the `Connection` value compared whole (`keep-alive, close`
+// missed); compared case-sensitively; a token taken by its prefix or
+// suffix (`closed`, `x-close`); the OWS around a token not removed.
+#[test]
+fn a_connection_field_is_a_token_list() {
+    for (value, close) in [
+        ("close", true),
+        ("Close", true),
+        ("CLOSE", true),
+        ("keep-alive, close", true),
+        ("keep-alive,close", true),
+        ("close, keep-alive", true),
+        ("keep-alive ,\tclose\t, upgrade", true),
+        (",close,", true),
+        ("keep-alive", false),
+        ("closed", false),
+        ("x-close", false),
+        ("close-x", false),
+        ("keep-alive, upgrade", false),
+        ("", false),
+        ("c lose", false),
+    ] {
+        let input = response("200 OK", &[&format!("Connection: {value}")], BODY);
+        assert_eq!(parse(&input).unwrap().unwrap().close, close, "{value:?}");
+    }
+    // Every field is read: a second `Connection` field's `close` counts.
+    let input = response(
+        "200 OK",
+        &["Connection: keep-alive", "Connection: close"],
+        BODY,
+    );
+    assert!(parse(&input).unwrap().unwrap().close);
+}
+
+// Mutants: the prefix, a segment's `/`, a value's text, the query's `?`
+// and `&` or a name's `=` built otherwise; the cap not the one given.
+#[test]
+fn a_request_target_is_built_from_its_segments_and_query() {
+    let tenant = PathValue::parse("ten_a").unwrap();
+    let after = PathValue::parse("op-9").unwrap();
+    let request = Request::get(
+        &[
+            Segment::Fixed("tenants"),
+            Segment::Value(&tenant),
+            Segment::Fixed("x"),
+        ],
+        &[("after", &after), ("b", &tenant)],
+        77,
+    );
+    assert_eq!(
+        request.target,
+        "/admin/v1/tenants/ten_a/x?after=op-9&b=ten_a"
+    );
+    assert_eq!(request.success_cap(), 77);
+    assert_eq!(request.method(), Method::Get);
+    assert_eq!(
+        request.bytes("h:1", false),
+        b"GET /admin/v1/tenants/ten_a/x?after=op-9&b=ten_a HTTP/1.1\r\nHost: h:1\r\nAccept: \
+          application/json\r\n\r\n"
+    );
+    assert_eq!(Request::get(&[], &[], 1).target, "/admin/v1");
+    let identity = Request::instance_identity();
+    assert_eq!(identity.target, INSTANCE_IDENTITY_PATH);
+    assert_eq!(identity.success_cap(), MAX_INSTANCE_IDENTITY_BODY_BYTES);
+    assert_eq!(
+        identity.bytes("localhost:8443", true),
+        get_request("localhost:8443", INSTANCE_IDENTITY_PATH, true)
+    );
 }
 
 // Mutant: a response taken, or refused, before it is complete.
@@ -366,18 +442,68 @@ fn a_header_line_is_strict() {
     }
 }
 
+/// The admin API's error catalogue as the shared fixture
+/// (`tests/conformance/fixtures/_wire/errors.v1.json`) gives it: each code
+/// with its one HTTP status, read at test time, never from the parser's
+/// own table.
+fn fixture_catalogue() -> Vec<(String, u16)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/conformance/fixtures/_wire/errors.v1.json");
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let errors = fixture["errors"].as_object().unwrap();
+    let catalogue: Vec<(String, u16)> = errors
+        .iter()
+        .map(|(code, entry)| {
+            let status = entry["http_status"].as_u64().unwrap();
+            (code.clone(), u16::try_from(status).unwrap())
+        })
+        .collect();
+    assert!(!catalogue.is_empty());
+    catalogue
+}
+
+// Mutants: an entry dropped from `ERROR_CODES`, added to it, or given
+// another status: the parser's table is the fixture's, entry for entry.
+#[test]
+fn the_parser_catalogue_is_the_fixture_catalogue() {
+    let fixture = fixture_catalogue();
+    let mut expected: Vec<(&str, u16)> = fixture
+        .iter()
+        .map(|(code, status)| (code.as_str(), *status))
+        .collect();
+    expected.sort_unstable();
+    let mut table = ERROR_CODES.to_vec();
+    table.sort_unstable();
+    assert_eq!(table, expected);
+}
+
 // Mutants: a body of another shape taken; an escape in a value taken; a
-// code outside the catalogue taken; a code with another status taken.
+// code outside the catalogue taken; a code with another status taken; an
+// entry dropped from `ERROR_CODES` (its fixture code then refused).
 #[test]
 fn an_error_body_is_one_catalogue_code_with_its_status() {
-    for (code, status) in ERROR_CODES {
+    let catalogue = fixture_catalogue();
+    for (code, status) in &catalogue {
         let body = format!(r#"{{"error":"{code}"}}"#);
-        assert_eq!(catalogue_error(status, body.as_bytes()), Ok(code));
-        let other = if status == 500 { 503 } else { 500 };
         assert_eq!(
-            catalogue_error(other, body.as_bytes()),
-            Err(ErrorBody::Status)
+            catalogue_error(*status, body.as_bytes()),
+            Ok(code.as_str()),
+            "{code}"
         );
+        // Every status the fixture gives another code, and one it gives
+        // none, is not this code's.
+        for other in catalogue
+            .iter()
+            .map(|(_, other)| *other)
+            .chain([418])
+            .filter(|other| other != status)
+        {
+            assert_eq!(
+                catalogue_error(other, body.as_bytes()),
+                Err(ErrorBody::Status),
+                "{code} {other}"
+            );
+        }
     }
     for body in [
         &br#"{"error":"teapot"}"#[..],

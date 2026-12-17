@@ -31,6 +31,17 @@
 //!   instance binding ([`read_instance_identity`], its errors
 //!   [`RemoteError`]: exit 1 for a refusal, exit 6 for every other failure,
 //!   never exit 5, a read changing nothing).
+//! - S9b, PR 1a, the reads: [`read_route`], one connection whose requests
+//!   are sent one after the other, the instance read first and the
+//!   command's request only after a matching one (the connection itself is
+//!   not public, so nothing else can be sent on it); the routes of the operations and the trust sources
+//!   ([`Request`], each built from checked [`PathValue`]s, with its 2xx
+//!   cap, [`MAX_OBJECT_BODY_BYTES`] or [`MAX_PAGE_BODY_BYTES`]); and their
+//!   200 bodies, each checked against its route's exact shape before
+//!   anything of it is shown ([`Object`], [`Page`], their values a
+//!   [`Value`] of the service's compact JSON): a body of another shape,
+//!   or a page whose `next` is not an ID the client can send back, is
+//!   exit 6.
 
 #[cfg(unix)]
 mod client;
@@ -42,18 +53,24 @@ mod der;
 #[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
+mod json;
+#[cfg(unix)]
 mod pem;
+#[cfg(unix)]
+mod reads;
+#[cfg(unix)]
+mod route;
 #[cfg(unix)]
 mod tls;
 
 #[cfg(unix)]
 pub use client::{
-    Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
-    read_instance_identity,
+    Body, Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
+    read_instance_identity, read_route,
 };
 pub use config::{
-    DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, MAX_WAIT, MIN_READ_WAIT, READ_IDLE_WAIT,
-    READ_REQUEST_DEADLINE, ServerName, ValueError,
+    DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, MAX_PATH_VALUE_BYTES, MAX_WAIT, MIN_READ_WAIT,
+    PathValue, READ_IDLE_WAIT, READ_REQUEST_DEADLINE, ServerName, ValueError,
 };
 #[cfg(unix)]
 pub use credential::{
@@ -63,6 +80,13 @@ pub use credential::{
 #[cfg(unix)]
 pub use der::KeyKind;
 #[cfg(unix)]
-pub use http::{MAX_INSTANCE_IDENTITY_BODY_BYTES, Malformed};
+pub use http::{
+    MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed,
+    Method, Request,
+};
+#[cfg(unix)]
+pub use json::{MAX_DEPTH, Value};
+#[cfg(unix)]
+pub use reads::{Object, Page};
 #[cfg(unix)]
 pub use tls::{ALPN_HTTP_1_1, ClientTls, KX_GROUPS};

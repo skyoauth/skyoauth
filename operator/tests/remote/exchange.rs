@@ -85,7 +85,7 @@ pub(crate) const OTHER_INSTANCE: &str = "7d2e9a10-3f4b-4c8d-a1e6-5b0f2c9d8e73";
 const GARBAGE_PEM: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
 
 /// Waits that never run out in a test that does not wait for them.
-const LONG: Waits = Waits {
+pub(crate) const LONG: Waits = Waits {
     total: TEST_WAIT,
     idle: TEST_WAIT,
 };
@@ -170,7 +170,7 @@ fn client_of(fixture: &Value, cert: &str, client: &str) -> ClientTls {
 }
 
 /// The client of the fixture's `client`.
-fn client(fixture: &Value, client: &str) -> ClientTls {
+pub(crate) fn client(fixture: &Value, client: &str) -> ClientTls {
     client_of(fixture, entry(fixture, client, "certificate"), client)
 }
 
@@ -314,6 +314,11 @@ pub(crate) enum Reply {
     /// `close_notify` nor an end: the stream stays open until the client
     /// closes it.
     Pieces(Vec<Vec<u8>>),
+    /// Writes the first reply, then for each further reply reads the next
+    /// request up to its empty line and writes it; then `close_notify`, and
+    /// reads the client's stream to its end ([`Seen::close_notify`]).
+    /// Every request read is kept in [`Seen::requests`].
+    Exchanges(Vec<Vec<u8>>),
 }
 
 /// What a server does with its one connection.
@@ -336,6 +341,11 @@ pub(crate) struct Seen {
     pub(crate) peer_certificates: Vec<Vec<u8>>,
     /// The request's bytes, as far as they came.
     pub(crate) request: Vec<u8>,
+    /// For [`Reply::Exchanges`], each request read whole, in order.
+    pub(crate) requests: Vec<Vec<u8>>,
+    /// For [`Reply::Exchanges`], whether the client sent `close_notify`
+    /// after the last reply, before the end of its stream.
+    pub(crate) close_notify: bool,
     /// What a plain socket read after its answer.
     pub(crate) after: Vec<u8>,
 }
@@ -446,15 +456,9 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
         .iter()
         .map(|certificate| certificate.to_vec())
         .collect();
-    let mut chunk = [0_u8; 1024];
-    while !seen.request.windows(4).any(|window| window == b"\r\n\r\n") {
-        match rustls::Stream::new(&mut connection, socket).read(&mut chunk) {
-            Ok(0) | Err(_) => {
-                drain(socket);
-                return;
-            }
-            Ok(count) => seen.request.extend_from_slice(&chunk[..count]),
-        }
+    if !read_head(&mut connection, socket, &mut seen.request) {
+        drain(socket);
+        return;
     }
     match reply {
         Reply::Whole(bytes) => {
@@ -488,8 +492,74 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
                 }
             }
         }
+        Reply::Exchanges(replies) => {
+            seen.requests.push(seen.request.clone());
+            for (at, bytes) in replies.iter().enumerate() {
+                if at > 0 {
+                    let mut request = Vec::new();
+                    let complete = read_head(&mut connection, socket, &mut request);
+                    if !request.is_empty() {
+                        seen.requests.push(request);
+                    }
+                    if !complete {
+                        drain(socket);
+                        return;
+                    }
+                }
+                if send(&mut connection, socket, bytes).is_err() {
+                    drain(socket);
+                    return;
+                }
+            }
+            connection.send_close_notify();
+            let _ = flush(&mut connection, socket);
+            seen.close_notify = closed_cleanly(&mut connection, socket);
+        }
     }
     drain(socket);
+}
+
+/// Reads the client's stream to its end: whether it ended with
+/// `close_notify` (a clean end of the TLS stream), not with the end of TCP
+/// alone or an error.
+fn closed_cleanly(connection: &mut ServerConnection, socket: &mut TcpStream) -> bool {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match rustls::Stream::new(connection, socket).read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Writes `bytes`, as many records as they need (the connection buffers
+/// a bounded amount of plaintext), each flushed.
+fn send(connection: &mut ServerConnection, socket: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let written = connection.writer().write(rest)?;
+        flush(connection, socket)?;
+        rest = &rest[written..];
+    }
+    Ok(())
+}
+
+/// Reads a request into `request` up to its empty line (a client sends no
+/// byte of the next before this one's response): whether it came whole.
+fn read_head(
+    connection: &mut ServerConnection,
+    socket: &mut TcpStream,
+    request: &mut Vec<u8>,
+) -> bool {
+    let mut byte = [0_u8; 1];
+    while !request.ends_with(b"\r\n\r\n") {
+        match rustls::Stream::new(connection, socket).read(&mut byte) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => request.push(byte[0]),
+        }
+    }
+    true
 }
 
 /// A response of `status` (its line's rest) with a JSON `body`.
@@ -502,9 +572,24 @@ pub(crate) fn response(status: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// A response of `status` with a JSON `body` and no `Connection` field:
+/// the answer to a request that is not the connection's last.
+pub(crate) fn kept(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
 /// The good answer: `instance_id`.
 pub(crate) fn identity(instance_id: &str) -> Vec<u8> {
     response("200 OK", &format!("{{\"instance_id\":\"{instance_id}\"}}"))
+}
+
+/// The good answer of an instance read that a request follows.
+pub(crate) fn kept_identity(instance_id: &str) -> Vec<u8> {
+    kept("200 OK", &format!("{{\"instance_id\":\"{instance_id}\"}}"))
 }
 
 /// The outcome of one read: its result, the steps it told and what the

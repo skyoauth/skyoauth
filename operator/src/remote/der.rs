@@ -16,7 +16,8 @@
 //! `ECPrivateKey` of version 1 with a 32-octet scalar, its optional curve
 //! (P-256 only) and public key. Each optional public key (PKCS#8's and
 //! SEC 1's) is a BIT STRING whose contents start with their count of
-//! unused bits, present and at most 7.
+//! unused bits, present and at most 7, 0 for an empty bit string, and
+//! whose unused bits are zero (DER, X.690 11.2).
 //!
 //! This parse loads no key and derives no public key: the TLS client's
 //! configuration (`super::tls`) loads the key with its provider, compares
@@ -150,11 +151,22 @@ fn p256_private_key(der: &[u8]) -> bool {
                 .is_some_and(|key| only(key, BIT_STRING).is_some_and(is_bit_string_contents)))
 }
 
-/// Whether `contents` can be a BIT STRING's contents (X.690 8.6.2): a first
-/// octet, the count of unused bits in the last octet, that is present and
-/// at most 7.
+/// Whether `contents` can be a DER BIT STRING's contents (X.690 8.6.2 and
+/// 11.2): a first octet, the count of unused bits in the last octet, that
+/// is present and at most 7; a count of 0 when no octet follows it (an
+/// empty bit string is that one octet alone); and the unused bits of the
+/// last octet, those the count names, all zero.
 fn is_bit_string_contents(contents: &[u8]) -> bool {
-    contents.first().is_some_and(|unused| *unused <= 7)
+    let Some((&unused, bits)) = contents.split_first() else {
+        return false;
+    };
+    if unused > 7 {
+        return false;
+    }
+    match bits.last() {
+        None => unused == 0,
+        Some(last) => last & ((1_u8 << unused) - 1) == 0,
+    }
 }
 
 /// Whether `der` is one whole DER `SEQUENCE` and nothing after it: the
@@ -487,7 +499,9 @@ mod tests {
     // Mutants: `is_bit_string_contents` dropped from the PKCS#8 `[1]
     // publicKey` or from the SEC 1 `[1]` wrapper's BIT STRING (an empty
     // one, or a count of unused bits over 7, taken); its bound off by one
-    // (`< 7`, or `<= 8`).
+    // (`< 7`, or `<= 8`); the padding check dropped (an unused bit set
+    // taken) or its mask off by one bit; the empty payload's zero count
+    // dropped (a count with no octet after it taken).
     #[test]
     fn a_public_key_bit_string_starts_with_its_unused_bits() {
         let key = tlv(OCTET_STRING, &[7; 32]);
@@ -506,16 +520,38 @@ mod tests {
             ]
         };
         let sec1 = |contents: &[u8]| sec1_with_wrapper(&tlv(BIT_STRING, contents));
-        // The largest count, 7, taken in both places.
-        for der in outer(&[7, 9, 9]) {
-            assert_eq!(pkcs8_kind(&der), Ok(KeyKind::Ed25519));
+        // Taken in both places: the largest count, 7, its unused bits zero;
+        // each count with only its unused bits zero; the empty bit string,
+        // a count of 0 alone.
+        for contents in [
+            &[7, 9, 0x80][..],
+            &[0],
+            &[0, 0xff],
+            &[1, 0xfe],
+            &[3, 9, 0xf8],
+            &[6, 0xc0],
+        ] {
+            for der in outer(contents) {
+                assert_eq!(pkcs8_kind(&der), Ok(KeyKind::Ed25519), "{contents:02x?}");
+            }
+            assert_eq!(
+                pkcs8_kind(&sec1(contents)),
+                Ok(KeyKind::EcdsaP256),
+                "{contents:02x?}"
+            );
         }
-        assert_eq!(pkcs8_kind(&sec1(&[7, 4, 1])), Ok(KeyKind::EcdsaP256));
         for (name, contents) in [
             ("no count", &[][..]),
             ("a count of 8", &[8, 9, 9]),
             ("a count of 8 alone", &[8]),
             ("a count of 255", &[0xff, 9]),
+            ("a count of 1 alone", &[1]),
+            ("a count of 7 alone", &[7]),
+            ("a count of 7, an unused bit set", &[7, 9, 9]),
+            ("a count of 7, the lowest unused bit set", &[7, 0x81]),
+            ("a count of 7, the highest unused bit set", &[7, 0xc0]),
+            ("a count of 1, its unused bit set", &[1, 0xff]),
+            ("a count of 3, an unused bit set", &[3, 0, 0xfc]),
         ] {
             for der in outer(contents) {
                 assert_eq!(

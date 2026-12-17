@@ -609,7 +609,8 @@ fn the_local_client_never_names_the_signer() {
 ///
 /// The check fails if it does not read the module's `mod.rs`, its
 /// configuration, [`REMOTE_READING_FILE`], [`REMOTE_NETWORK_FILE`], its
-/// TLS configuration and its HTTP parser.
+/// TLS configuration, its HTTP parser, its routes, its JSON parser and its
+/// reads' shapes.
 #[test]
 fn the_remote_module_reads_its_credential_files_only() {
     let src = source_dir();
@@ -629,6 +630,9 @@ fn the_remote_module_reads_its_credential_files_only() {
         REMOTE_NETWORK_FILE,
         "remote/tls.rs",
         "remote/http.rs",
+        "remote/route.rs",
+        "remote/json.rs",
+        "remote/reads.rs",
     ] {
         assert!(
             sources.iter().any(|(path, _)| *path == src.join(read)),
@@ -699,19 +703,22 @@ fn the_remote_module_reads_its_credential_files_only() {
 /// The remote module's configuration values show nothing of what they
 /// hold in their `Debug` (they have no `Display`), and its value errors
 /// none of the value refused.
-// Mutant: a derived `Debug` on `Endpoint`, `Host`, `ServerName` or
-// `InstanceId`; a `ValueError` message that repeats the value.
+// Mutant: a derived `Debug` on `Endpoint`, `Host`, `ServerName`,
+// `InstanceId` or `PathValue`; a `ValueError` message that repeats the
+// value.
 #[test]
 fn no_remote_configuration_value_is_shown() {
-    use skyoauth_operator::remote::{Endpoint, InstanceId, ServerName};
+    use skyoauth_operator::remote::{Endpoint, InstanceId, PathValue, ServerName};
     let endpoint = Endpoint::parse("sentinel-7f3a.example:8443").unwrap();
     let v6 = Endpoint::parse("[fd00::7f3a]:8443").unwrap();
     let v4 = Endpoint::parse("192.0.2.173:8443").unwrap();
     let name = ServerName::parse("name-sentinel.example").unwrap();
     let instance = InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-00000007f3a1").unwrap();
+    let tenant = PathValue::parse("ten_sentinel-7f3a").unwrap();
     let mut shown = Vec::new();
     for value in [
-        &endpoint as &dyn Debug,
+        &tenant as &dyn Debug,
+        &endpoint,
         &v6,
         &v4,
         endpoint.host(),
@@ -727,6 +734,7 @@ fn no_remote_configuration_value_is_shown() {
         Endpoint::parse("sentinel-7f3a.example:98443").unwrap_err(),
         ServerName::parse("sentinel_7f3a.example").unwrap_err(),
         InstanceId::parse("SENTINEL-7f3a").unwrap_err(),
+        PathValue::parse("SENTINEL-7f3a").unwrap_err(),
     ] {
         shown.extend(shown_error(&refused));
     }
