@@ -235,7 +235,11 @@ fn assert_pending(answer: &Answer, actor: &str, what: &str) -> Value {
         operation["kind"], "instance_security_policy_update",
         "{what}"
     );
-    assert_eq!(operation["tenant_id"], Value::Null, "{what}");
+    assert_eq!(
+        operation.get("tenant_id"),
+        Some(&Value::Null),
+        "{what}: tenant_id is present and null"
+    );
     assert_eq!(operation["actor_id"], actor, "{what}");
     assert_eq!(operation["outcome"], "pending", "{what}");
     assert_eq!(operation["revision"], 1, "{what}");
