@@ -504,8 +504,13 @@ async fn a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_ref
 // modulus): `security::a05`'s vectors.
 const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
-const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
-const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
+// The P-256 public key is not the stage's seeded `kv_a1` key (RFC 7517
+// A.1's): `a49_wire`'s second key, so that its public upload is not a
+// duplicate of an enabled key in an overlapping window (409), and the
+// control below shows it accepted. The `d` is RFC 7517's: the refusals are
+// on the member's presence, not on its pairing with the key.
+const P256_X: &str = "60KU-t7I0SkALarT8sfRB5iNa5QkWCUlbefzbW7OlQw";
+const P256_Y: &str = "AB530pP2cpYhadpS5FNwg9m8w4UgWFlJJkxIxFl_MPk";
 const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
 const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
 
@@ -649,10 +654,11 @@ fn keyset_refusals() -> Vec<Refusal> {
 }
 
 fn control_version_body() -> Value {
-    version_body(vec![ed25519()], json!({"supplied_by": "a05"}))
+    version_body(vec![ed25519(), p256()], json!({"supplied_by": "a05"}))
 }
 
-/// The control: `ten_a`'s `trust_admin` uploads the public Ed25519 key, 201
+/// The control: `ten_a`'s `trust_admin` uploads the public Ed25519 and P-256
+/// keys (the public halves of the refusals' private keys), 201
 /// applied, one new version, its object exactly the contract's members (no
 /// key set) and read back as answered; its stored key set has no private
 /// member.
@@ -697,6 +703,7 @@ async fn keyset_control(stage: &Stage, leg: Leg, what: &str) {
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_no_private_member(&stored, what);
     assert_eq!(stored["keys"][0]["x"], ED25519_X, "{what}: {stored}");
+    assert_eq!(stored["keys"][1]["x"], P256_X, "{what}: {stored}");
 }
 
 async fn keyset_create(leg: Leg) {
@@ -709,7 +716,7 @@ async fn keyset_create(leg: Leg) {
 }
 
 /// The keyset version create over the router. The control: a public-only
-/// Ed25519 (`OKP`) set with a 30-day window, acknowledged, 201 applied, its
+/// Ed25519 (`OKP`) and P-256 (`EC`) set with a 30-day window, acknowledged, 201 applied, its
 /// object without the key set and read back so, before and after. Each
 /// refused, 400 `invalid_request`, writing nothing (the contract: a refused
 /// upload or a private member in `provenance`): a key with a private
@@ -1042,6 +1049,12 @@ async fn source_change_route(leg: Leg) {
     let case = source_change(&back, &[("name", json!("a05-renamed"))], true);
     let what = "a rename through the disabled egr_x";
     let renamed = source_applied(&stage, leg, &case, (StatusCode::OK, 0), what).await;
+    assert_eq!(renamed["name"], "a05-renamed", "{what}");
+    assert_eq!(
+        renamed["revision"],
+        back["revision"].as_i64().unwrap() + 1,
+        "{what}"
+    );
     assert_eq!(renamed["discovery_url"], EGRESS_DESTINATION);
     let case = source_change(&renamed, &[("status", json!("disabled"))], false);
     let what = "a disable-only update through the disabled egr_x";

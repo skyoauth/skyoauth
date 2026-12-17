@@ -184,9 +184,12 @@
 //!   `scenarios-hermetic/aarch64`): the job does not exist.
 //! - **A05's M2 stage** ("generic issuer keysets"): disallowed issuer or
 //!   algorithm, conflicting `kid`, cross-tenant keyset.
-//! - **Endpoints.** No admin endpoint writes a keyset version or a trust
-//!   source yet (T13.8); the gated functions here are the library that one
-//!   will call.
+//! - **Endpoints.** The admin write routes of the keyset versions, the
+//!   trust sources and the egress allowlist exist (`admin_http`); the gated
+//!   functions here are the library they call. `security::a05_wire` sends
+//!   their refusals over the router and over mutual TLS (partial, no claim;
+//!   the gate is off there, and the fetches and the OP client are not
+//!   covered).
 //!
 //! # Overlap
 //!
