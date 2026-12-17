@@ -68,10 +68,10 @@ use crate::security::wire_fixture::Answer;
 // ---------------------------------------------------------------------------
 // The fixture reader
 
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/conformance/fixtures/_tls/tls.test-key.json"
-);
+fn fixture_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("conformance/fixtures/_tls/tls.test-key.json")
+}
 
 /// The committed TLS test set. Panic messages name an entry and a member,
 /// never PEM text.
@@ -89,8 +89,9 @@ pub(crate) enum Lookup {
 
 impl Fixture {
     pub(crate) fn load() -> Self {
-        let text = std::fs::read_to_string(FIXTURE)
-            .unwrap_or_else(|err| panic!("the TLS fixture {FIXTURE}: {err}"));
+        let path = fixture_path();
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("the TLS fixture {}: {err}", path.display()));
         let json = serde_json::from_str(&text)
             .unwrap_or_else(|err| panic!("the TLS fixture is no JSON: {err}"));
         Self::from_json(json)
