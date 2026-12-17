@@ -718,15 +718,20 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         let what = format!("{} as ten_a's trust_admin", case.what());
         same_answer_modulo_date(plain, claimed)
             .unwrap_or_else(|diff| panic!("{what}: the headers changed the answer:\n{diff}"));
-        assert!(
-            ![
-                StatusCode::BAD_REQUEST,
-                StatusCode::UNAUTHORIZED,
-                StatusCode::FORBIDDEN
-            ]
-            .contains(&plain.status),
-            "{what}: the request did not reach the handler: {plain:?}"
-        );
+        // The answer of the handler the request reached, per route: the
+        // `trust_admin`'s cancel of its own `op_a1`, the keyset and trust
+        // source creations and the keyset version's disable applied, and
+        // the disable of `tsrc_a1`, a source the stage does not seed, the
+        // handler's 404 (where the instance `security_admin` is the 403).
+        let (status, member, value) = match case.route {
+            TENANT_CANCEL => (StatusCode::OK, "outcome", "cancelled"),
+            KEYSET_VERSIONS | TRUST_SOURCES => (StatusCode::CREATED, "result", "applied"),
+            KEYSET_VERSION => (StatusCode::OK, "result", "applied"),
+            TRUST_SOURCE => (StatusCode::NOT_FOUND, "error", "not_found"),
+            route => panic!("a trusted route without an expected answer: {route}"),
+        };
+        assert_eq!(plain.status, status, "{what}: {plain:?}");
+        assert_eq!(plain.json()[member], value, "{what}: {plain:?}");
     }
     let (cases, plain) = &runs[0];
     let (_, claimed) = &runs[1];
