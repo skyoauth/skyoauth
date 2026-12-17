@@ -433,8 +433,8 @@ that entry names in its Source column the reading of OQ-API-11 it uses: the
 sibling reading (replace the last segment) or the child reading (append to the
 whole first path).
 
-Every response of an admin route to a `GET`, `POST` or `PATCH`, a read's
-included, is framed by `Content-Length` and carries its body whole (never
+Every final response of an admin route to a `GET`, `POST` or `PATCH`, a
+read's included, is framed by `Content-Length` and carries its body whole (never
 chunked), with exactly one `Content-Type`, exactly `application/json` (no
 parameter), and no `Content-Encoding`. No admin route answers 204 or 304
 (API-158 for the writes): a read answers 200 with its object or page, a
@@ -442,7 +442,9 @@ write its 2xx of API-158 or API-159, and a refusal its catalogue status
 with `{"error":"<code>"}`. The only answers outside these rules are the
 listener's transport answers to a request head it cannot parse or that is
 over 64 KiB (431, API-162), sent before any request exists, which carry no
-body.
+body. An interim `1xx` is not a route's response: the HTTP stack may send a
+`100` for a request with `Expect: 100-continue`, and a client that sends no
+`Expect` header has no use for one and refuses an unsolicited `1xx`.
 
 | Methods                  | Path                                                                         | Role                                                                                                                                                                                                                                                                                                                       | Required behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Source                                                                                                                                |
 | ------------------------ | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |

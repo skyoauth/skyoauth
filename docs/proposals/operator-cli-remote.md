@@ -185,8 +185,14 @@ command, `remote status` included, requires `--instance-id`.
   `--expected-revision` and `--acknowledge-widening` are added to the
   file's object by the client ([HTTP](#http), JSON bodies); a file whose
   top-level object already names `expected_revision` (with
-  `--expected-revision`) or `acknowledge_widening` (with
-  `--acknowledge-widening`) is refused, exit 2, nothing sent.
+  `--expected-revision`) is refused, exit 2, nothing sent. A `--body`
+  file of a create or an update that names `acknowledge_widening` at its
+  top level is refused, exit 2, nothing sent, **whether or not
+  `--acknowledge-widening` is given** (lead ruling, 2026-12-17): the body
+  is forwarded verbatim and the service reads the member (the sources
+  write path, `service/src/admin_http/sources.rs:321-329`), so a value in
+  the file would otherwise acknowledge a widening the operator did not opt
+  into; only the flag carries it, appended by the client as `true`.
 - **Lists are one page per invocation** **(pick)**: the command prints the
   page and its `next` (`next: "<ID>"` or `next: null`; the member in
   `--json`), and a caller pages with `--after`. There is no `--all`.
@@ -889,7 +895,7 @@ and [Exit codes](#exit-codes), applied):
 | ---- | ------- |
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
-| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
+| 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
 | 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
@@ -942,7 +948,14 @@ it itself; one write per invocation, never repeated:
   still shows enabled (which should not happen) is exit 1 with the
   message `unexpected state: still enabled after stale_revision`, the row
   printed, and no retry (lead, 2026-12-11).
-- **Creates** (a POST whose ID the server generates): find the object by
+- **Creates** (a POST whose ID the server generates). A create the server
+  may have gated (a trust source create that widens access) leaves no
+  object when the answer is lost after it was accepted as pending, so an
+  empty list does not mean nothing was written: first follow the gated-write
+  rule below (list the tenant's open operations for one of the write's
+  kind and plan; an open operation found means do not repeat it), then find
+  the object by its natural key across every page of the list (follow
+  `next`) before any retry. Find the object by
   its natural key with the family's list, for example a principal by
   (tenant, kind, name) (tasks §13 D2), an egress entry by (purpose,
   exact destination). A family without a unique natural key (a tenant,
@@ -1159,8 +1172,15 @@ what).
   accepted; `Connection: close` on the instance read and on approve's
   operation read; a server that keeps the connection open after a
   complete write response (the command ends at once with the response's
-  exit code, without waiting for the end of the stream); the `limit`
-  sent on each list (8 for operations, 50 otherwise).
+  exit code, without waiting for the end of the stream); no `limit`
+  on either list family (the request line of a first page has no query,
+  and `--after` adds only the `after` cursor).
+- **Body files:** a create and an update `--body` file naming
+  `acknowledge_widening` at its top level (`true`, `false`, any value) is
+  exit 2 with nothing sent, both without `--acknowledge-widening` (the
+  flag absent) and with it (the duplicate); a file naming
+  `expected_revision` with `--expected-revision` is exit 2, and without the
+  flag is forwarded as given; the flag's member appended exactly once.
 - **Codec:** every golden response of the shared fixture parses to its
   value; a 2xx write body with an unknown member exits 5, a read's exits 6;
   every catalogue code with its status exits 1; a code outside the
