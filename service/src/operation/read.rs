@@ -91,8 +91,11 @@
 //! unrevoked and unexpired at the caller's `now` (the proposal's read query,
 //! D22), ordered by ID byte-wise in a [`Page`] (at most
 //! [`MAX_PAGE_SIZE`](crate::persistence::registry::MAX_PAGE_SIZE) rows after
-//! the cursor). The request layer must reject a cursor with a NUL character
-//! before it calls (`22021` is otherwise a [`RegistryError::Other`]).
+//! the cursor, and the leading ones whose PostgreSQL size estimates fit the
+//! caller's fetch budget, but always the first), and whether an open one
+//! follows the last of them. The request layer must reject a cursor with a
+//! NUL character before it calls (`22021` is otherwise a
+//! [`RegistryError::Other`]).
 //!
 //! # What is returned
 //!
@@ -120,8 +123,8 @@ use super::{
     digest::microseconds_since_epoch,
 };
 use crate::persistence::registry::{
-    AdminRole, AdministrativeOperation, OperatorRequest, OperatorScope, Page, RegistryError,
-    authenticate_operator, authorize_operator, get_administrative_operation,
+    AdminRole, AdministrativeOperation, OpenOperations, OperatorRequest, OperatorScope, Page,
+    RegistryError, authenticate_operator, authorize_operator, get_administrative_operation,
     list_open_administrative_operations,
 };
 
@@ -360,14 +363,19 @@ impl Fetched<'_, AdministrativeOperation> {
     }
 }
 
-impl Fetched<'_, Vec<AdministrativeOperation>> {
-    /// The page as records (see [`list_operations_in`]): a row without an
-    /// envelope fails the whole page.
-    pub(crate) fn records(self) -> Result<Vec<OperationRecord>, OperationReadError> {
-        self.rows
+impl Fetched<'_, OpenOperations> {
+    /// The page as records (see [`list_operations_in`]), and whether an
+    /// open operation the caller may read follows the last of them
+    /// ([`OpenOperations::more`]): a row without an envelope fails the
+    /// whole page.
+    pub(crate) fn records(self) -> Result<(Vec<OperationRecord>, bool), OperationReadError> {
+        let records = self
+            .rows
+            .operations
             .into_iter()
             .map(|row| record(row, self.scope, &self.reader))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((records, self.rows.more))
     }
 }
 
@@ -415,8 +423,13 @@ pub(crate) async fn read_operation_in<'a>(
 /// as [`read_operation_in`]: the authorization
 /// ([`OperationReadError::Unauthenticated`] or
 /// [`OperationReadError::Unauthorized`]), then the page, by ID byte-wise;
-/// a `trust_admin` lists only its own. [`Fetched::records`], called once
-/// the caller has ended the transaction, fails the whole page with
+/// a `trust_admin` lists only its own. The page holds at most
+/// `page.limit()` operations and stops before the one that would take the
+/// sum of PostgreSQL's estimates of their sizes over `fetch_budget`, but
+/// holds the first whatever its size
+/// ([`list_open_administrative_operations`]); [`Fetched::records`] says
+/// whether one follows. [`Fetched::records`], called once the caller has
+/// ended the transaction, fails the whole page with
 /// [`OperationReadError::PlanIntegrity`] for a row without an envelope.
 /// Takes no row lock and writes nothing.
 pub(crate) async fn list_operations_in<'a>(
@@ -425,14 +438,18 @@ pub(crate) async fn list_operations_in<'a>(
     scope: ApprovalScope<'a>,
     now: SystemTime,
     page: Page<'_>,
-) -> Result<Fetched<'a, Vec<AdministrativeOperation>>, OperationReadError> {
+    fetch_budget: i64,
+) -> Result<Fetched<'a, OpenOperations>, OperationReadError> {
     let reader = authorize_reader(&mut *connection, public_identity, scope).await?;
     let tenant_id = tenant_of(scope);
     if !tenant_id.is_none_or(storable) {
         return Ok(Fetched {
             scope,
             reader,
-            rows: Vec::new(),
+            rows: OpenOperations {
+                operations: Vec::new(),
+                more: false,
+            },
         });
     }
     let kinds = kinds_of(scope);
@@ -443,6 +460,7 @@ pub(crate) async fn list_operations_in<'a>(
         reader.actor(),
         now,
         page,
+        fetch_budget,
     )
     .await
     .map_err(OperationReadError::Registry)?;

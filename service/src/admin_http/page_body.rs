@@ -1,8 +1,9 @@
-//! The measure of a page body of the trust reads: the keyset versions read
-//! (`keysets`) and the trust sources list (`sources`) each fetch the
-//! leading rows whose PostgreSQL estimate fits their 1 MiB budget, which
-//! only bounds what they load, then [`trim`] leaves out the trailing ones
-//! the page body, as written, does not fit.
+//! The measure of a page body of the trust reads and the operation lists:
+//! the keyset versions read (`keysets`), the trust sources list (`sources`)
+//! and the operation lists (`operations`) each fetch the leading rows whose
+//! PostgreSQL estimate fits their 1 MiB budget, which only bounds what they
+//! load, then [`trim`] leaves out the trailing ones the page body, as
+//! written, does not fit.
 //!
 //! The estimate cannot be the page's own measure: the service reads a
 //! number beyond the 64-bit integers as an `f64`, which PostgreSQL stores
