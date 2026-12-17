@@ -18,7 +18,8 @@
 //! database client offers.
 //!
 //! The child's database settings come from the test alone: the ones it
-//! would inherit from the test process are removed (`DATABASE_SETTINGS`).
+//! would inherit from the test process are removed
+//! (`database_env::DATABASE_SETTINGS`).
 
 use std::{
     io::{Read, Write},
@@ -33,6 +34,8 @@ use std::{
 };
 
 use tokio_rustls::rustls::{NamedGroup, server::Acceptor};
+
+mod database_env;
 
 /// How long one `migrate` run may take before it is killed. Each run fails
 /// within the 1-second acquire timeout; the margin is for slow CI machines.
@@ -172,35 +175,6 @@ fn migrate_with_env(
     (server.finish(), output)
 }
 
-/// The database settings that the child would otherwise inherit from the
-/// test process, each removed from its environment so that only the URL a
-/// test supplies picks the server: `migrate` connects with
-/// `SKYOAUTH_DATABASE_MIGRATE_URL` in preference to `SKYOAUTH_DATABASE_URL`
-/// (with its runtime role, it would also grant privileges), and sqlx reads
-/// the `PG*` variables for what the URL leaves out (`PGHOSTADDR` changes the
-/// address it dials; the certificate and key files are read before the
-/// ClientHello).
-const DATABASE_SETTINGS: [&str; 18] = [
-    "SKYOAUTH_DATABASE_URL",
-    "SKYOAUTH_DATABASE_MIGRATE_URL",
-    "SKYOAUTH_DATABASE_RUNTIME_ROLE",
-    "SKYOAUTH_DATABASE_MAX_CONNECTIONS",
-    "SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS",
-    "PGHOST",
-    "PGHOSTADDR",
-    "PGPORT",
-    "PGUSER",
-    "PGPASSWORD",
-    "PGPASSFILE",
-    "PGDATABASE",
-    "PGSSLMODE",
-    "PGSSLROOTCERT",
-    "PGSSLCERT",
-    "PGSSLKEY",
-    "PGAPPNAME",
-    "PGOPTIONS",
-];
-
 /// Runs `skyoauth-service migrate` with `url`, and `pgsslmode` and
 /// `pghostaddr` set on the child only, and returns its output.
 fn run_migrate(url: &str, pgsslmode: Option<&str>, pghostaddr: Option<&str>) -> Output {
@@ -209,18 +183,15 @@ fn run_migrate(url: &str, pgsslmode: Option<&str>, pghostaddr: Option<&str>) -> 
 }
 
 /// [`run_migrate`] with `command` as the starting point, so a test can set
-/// what an inherited environment would hold: every [`DATABASE_SETTINGS`]
-/// variable is removed from it first.
+/// what an inherited environment would hold: every
+/// [`database_env::DATABASE_SETTINGS`] variable is removed from it first.
 fn run_migrate_with(
     mut command: Command,
     url: &str,
     pgsslmode: Option<&str>,
     pghostaddr: Option<&str>,
 ) -> Output {
-    for var in DATABASE_SETTINGS {
-        command.env_remove(var);
-    }
-    command
+    database_env::remove_database_settings(&mut command)
         .arg("migrate")
         .env("SKYOAUTH_DATABASE_URL", url)
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
@@ -477,7 +448,10 @@ fn the_database_client_hello_offers_the_hybrid_group_first() {
 /// prefers, and which here names a second fake server), a runtime role, a
 /// `PGHOSTADDR` and certificate files are set on the command before the
 /// shared builder runs, as an inherited environment would hold them, and
-/// the supplied server still receives the ClientHello.
+/// the supplied server still receives the ClientHello. The supplied URL
+/// asks for `verify-full`, under which sqlx reads the root certificate file
+/// before the ClientHello (under `require` it would not read it at all);
+/// the fake server reads the ClientHello before any certificate check.
 #[test]
 fn inherited_database_settings_do_not_redirect_the_child() {
     let server = FakeServer::start_with(read_client_hello_groups);
@@ -497,7 +471,7 @@ fn inherited_database_settings_do_not_redirect_the_child() {
         .env("PGSSLCERT", "/nonexistent/client.pem")
         .env("PGSSLKEY", "/nonexistent/client.key");
     let url = format!(
-        "postgres://skyoauth:{SECRET}@127.0.0.1:{}/skyoauth?sslmode=require",
+        "postgres://skyoauth:{SECRET}@127.0.0.1:{}/skyoauth?sslmode=verify-full",
         server.port
     );
     let output = run_migrate_with(inherited, &url, None, None);

@@ -9,6 +9,14 @@
 // issued here by a look-alike CA), and the check must report that
 // property. A fresh generation must pass the same check and equal the
 // committed envelope once the PEM values and openssl_version are masked.
+// The ML-DSA entries are checked by structure (their DER), so their mutants
+// are made by patching the DER of the committed PEM. The generator's Python
+// step needs python3 with cryptography==50.0.1, a generator-only
+// requirement CI does not install: the fresh generation takes the committed
+// ML-DSA PEMs as the Python step's answer (its request is still checked),
+// always, and the tests that run the step exist only with
+// SKYOAUTH_TLS_MLDSA_PYTHON=1 (named "[opt-in: ...]"; then a missing python3
+// or module fails them). No test is ever skipped.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -19,8 +27,8 @@ import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { CLOCK, CROSS_PAIRS, EXPECTED_CERTIFICATES, EXPECTED_KEY_FILES, SENTINEL_SAN, TLS_DIR, TLS_FILE, canonicalIp, checkDirectory, checkDocumentedSet, checkEnvelope, checkRoot, opensslVersion, pemSections } from './check-tls-fixtures.mjs';
-import { generate } from './gen-tls-fixtures.mjs';
+import { CLOCK, CROSS_PAIRS, EXPECTED_CERTIFICATES, EXPECTED_KEY_FILES, KEY_OIDS, SENTINEL_SAN, SIGNATURE_OIDS, TLS_DIR, TLS_FILE, canonicalIp, checkDirectory, checkDocumentedSet, checkEnvelope, checkRoot, derChildren, derOfPem, derRead, oidOf, opensslVersion, parseCertificate, parsePrivateKeyInfo, pemSections } from './check-tls-fixtures.mjs';
+import { MLDSA_REQUIREMENT, MLDSA_SCRIPT, checkMldsaRequirement, generate, runMldsaStep } from './gen-tls-fixtures.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -28,6 +36,17 @@ const SCRIPT = join(HERE, 'check-tls-fixtures.mjs');
 const COMMITTED = JSON.parse(readFileSync(join(ROOT, TLS_DIR, TLS_FILE), 'utf8'));
 const TOP = mkdtempSync(join(tmpdir(), 'check-tls-fixtures-test-'));
 after(() => rmSync(TOP, { recursive: true, force: true }));
+
+// The generator's Python step (gen-tls-mldsa.py) needs python3 with
+// cryptography==50.0.1, a GENERATOR-only requirement that CI never
+// installs. The tests of the step itself are therefore opt-in: they exist
+// only with SKYOAUTH_TLS_MLDSA_PYTHON=1 (their names say so), and then a
+// missing python3 or module FAILS them (never skips). Every other test,
+// CI's included, runs always, with the committed ML-DSA PEMs standing in
+// for the Python step's answer (its request is still checked field by
+// field).
+const PYTHON_OPT_IN = process.env.SKYOAUTH_TLS_MLDSA_PYTHON === '1';
+const OPT_IN = '[opt-in: SKYOAUTH_TLS_MLDSA_PYTHON=1]';
 
 const copy = () => structuredClone(COMMITTED);
 const cert = (env, name) => env.certificates.find((c) => c.name === name);
@@ -106,7 +125,7 @@ describe('the committed fixtures', () => {
   test('the CLI exits 0 on them', () => {
     const r = spawnSync(process.execPath, [SCRIPT, '--root', ROOT], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /35 certificates and 6 key files hold their documented properties/);
+    assert.match(r.stdout, /41 certificates and 6 key files hold their documented properties/);
   });
 
   test('the documented set is the one the proposals ask for', () => {
@@ -123,6 +142,7 @@ describe('the committed fixtures', () => {
         'cross_root_b',
         'client_cross_ca',
         'client_cross_ca_by_b',
+        'client_ca_mldsa65',
         'server_localhost',
         'server_localhost_ed25519',
         'server_sentinel',
@@ -148,11 +168,16 @@ describe('the committed fixtures', () => {
         'client_cross_leaf',
         'client_rsa8192',
         'server_localhost_rsa8192',
+        'client_mldsa44',
+        'client_mldsa65',
+        'client_mldsa87',
+        'client_ed25519_mldsa_ca',
+        'server_localhost_mldsa65',
       ],
     );
     assert.deepEqual(
-      EXPECTED_CERTIFICATES.map((c) => `${c.name} ${c.serial}`).filter((x) => /^(client_ca_2|client_ca_rsa|client_ca_p384|cross_root_|client_cross_ca|client_expired|client_unrelated_ca|client_ca2_|client_rsa_ca_|client_p384_ca_|client_cross_leaf|client_rsa8192|server_localhost_rsa8192)/.test(x)),
-      ['client_ca_2 1004', 'client_ca_rsa 1005', 'client_ca_p384 1006', 'cross_root_a 1007', 'cross_root_b 1008', 'client_cross_ca 1009', 'client_cross_ca_by_b 1010', 'client_expired 3006', 'client_unrelated_ca 3007', 'client_ca2_ed25519 3008', 'client_rsa_ca_ed25519 3009', 'client_rsa_ca_p256 3010', 'client_p384_ca_ed25519 3011', 'client_p384_ca_p256 3012', 'client_cross_leaf 3013', 'client_rsa8192 3014', 'server_localhost_rsa8192 2010'],
+      EXPECTED_CERTIFICATES.map((c) => `${c.name} ${c.serial}`).filter((x) => /^(client_ca_2|client_ca_rsa|client_ca_p384|cross_root_|client_cross_ca|client_ca_mldsa65|client_expired|client_unrelated_ca|client_ca2_|client_rsa_ca_|client_p384_ca_|client_cross_leaf|client_rsa8192|server_localhost_rsa8192|client_mldsa|client_ed25519_mldsa_ca|server_localhost_mldsa65)/.test(x)),
+      ['client_ca_2 1004', 'client_ca_rsa 1005', 'client_ca_p384 1006', 'cross_root_a 1007', 'cross_root_b 1008', 'client_cross_ca 1009', 'client_cross_ca_by_b 1010', 'client_ca_mldsa65 1011', 'client_expired 3006', 'client_unrelated_ca 3007', 'client_ca2_ed25519 3008', 'client_rsa_ca_ed25519 3009', 'client_rsa_ca_p256 3010', 'client_p384_ca_ed25519 3011', 'client_p384_ca_p256 3012', 'client_cross_leaf 3013', 'client_rsa8192 3014', 'server_localhost_rsa8192 2010', 'client_mldsa44 3015', 'client_mldsa65 3016', 'client_mldsa87 3017', 'client_ed25519_mldsa_ca 3018', 'server_localhost_mldsa65 2011'],
     );
     const ent = (n) => EXPECTED_CERTIFICATES.find((e) => e.name === n);
     assert.deepEqual(
@@ -168,8 +193,25 @@ describe('the committed fixtures', () => {
         ['cross_root_b', 'P-256', 1, 'cross_root_b'],
         ['client_cross_ca', 'P-256', 0, 'cross_root_a'],
         ['client_cross_ca_by_b', 'P-256', 0, 'cross_root_b'],
+        ['client_ca_mldsa65', 'ML-DSA-65', 0, 'client_ca_mldsa65'],
       ],
     );
+    // The ML-DSA entries: checked by structure, no openssl verify rows.
+    assert.deepEqual(
+      EXPECTED_CERTIFICATES.filter((e) => e.structural).map((e) => [e.name, e.role, e.key_algorithm, e.issuer, e.verify.length]),
+      [
+        ['client_ca_mldsa65', 'ca', 'ML-DSA-65', 'client_ca_mldsa65', 0],
+        ['client_mldsa44', 'client', 'ML-DSA-44', 'client_ca', 0],
+        ['client_mldsa65', 'client', 'ML-DSA-65', 'client_ca', 0],
+        ['client_mldsa87', 'client', 'ML-DSA-87', 'client_ca', 0],
+        ['client_ed25519_mldsa_ca', 'client', 'Ed25519', 'client_ca_mldsa65', 0],
+        ['server_localhost_mldsa65', 'server', 'ML-DSA-65', 'server_ca', 0],
+      ],
+    );
+    assert.ok(EXPECTED_CERTIFICATES.filter((e) => !e.structural).every((e) => e.verify.length > 0));
+    assert.deepEqual(ent('server_localhost_mldsa65').san, ent('server_localhost').san);
+    assert.deepEqual(KEY_OIDS, { 'ML-DSA-44': '2.16.840.1.101.3.4.3.17', 'ML-DSA-65': '2.16.840.1.101.3.4.3.18', 'ML-DSA-87': '2.16.840.1.101.3.4.3.19', Ed25519: '1.3.101.112' });
+    assert.equal(SIGNATURE_OIDS['P-256'], '1.2.840.10045.4.3.2');
     assert.deepEqual(CROSS_PAIRS, [['client_cross_ca', 'client_cross_ca_by_b']]);
     assert.equal(ent('client_cross_ca').subject, ent('client_cross_ca_by_b').subject);
     assert.deepEqual(ent('client_cross_leaf').verify.filter((v) => v.via), [
@@ -282,10 +324,55 @@ test('the transcript check finds a TLS key in the forms the docs name, and a hex
   for (const form of forms) assert.match(found(form, seedSecrets).join('\n'), /the value of seed\.test-key\.json/, form);
 });
 
+// The committed ML-DSA PEMs as the Python step's answer to a request.
+const committedMldsa = (request) => Object.fromEntries(request.entries.map((e) => [e.name, e.role === 'ca' ? { certificate: cert(COMMITTED, e.name).certificate } : { certificate: cert(COMMITTED, e.name).certificate, private_key: cert(COMMITTED, e.name).private_key }]));
+
 describe('a fresh generation', () => {
-  const fresh = generate();
-  test('holds every documented property', () => {
+  const requests = [];
+  const fresh = generate({
+    mldsa: (request) => {
+      requests.push(structuredClone(request));
+      return PYTHON_OPT_IN ? runMldsaStep(request) : committedMldsa(request);
+    },
+  });
+  if (!PYTHON_OPT_IN) test('holds every documented property, the committed ML-DSA PEMs standing in for the Python step (exactly 8 errors, the leaves the fresh CAs did not sign)', () => {
+    const errors = checkEnvelope(fresh);
+    // The committed ML-DSA PEMs stand in for the Python step's answer: the
+    // fresh client_ca and server_ca did not sign the committed leaves they
+    // issue, and that (their signature and authority key identifier) is
+    // all the check may report.
+    const byName = new Map(EXPECTED_CERTIFICATES.map((e) => [e.name, e]));
+    const unlinked = EXPECTED_CERTIFICATES.filter((e) => e.structural && !byName.get(e.issuer).structural);
+    assert.deepEqual(unlinked.map((e) => e.name), ['client_mldsa44', 'client_mldsa65', 'client_mldsa87', 'server_localhost_mldsa65']);
+    assert.deepEqual(
+      errors,
+      unlinked.flatMap((e) => [`certificates.${e.name}: the ECDSA signature does not verify against ${e.issuer}'s certificate`, `certificates.${e.name}: the authority key identifier must be the subject key identifier of ${e.issuer}'s certificate alone, not critical`]),
+    );
+  });
+  test('asks the Python step once for exactly the ML-DSA entries, with their documented properties', () => {
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.deepEqual(Object.keys(request.issuers), ['client_ca', 'server_ca']);
+    for (const paths of Object.values(request.issuers)) assert.deepEqual(Object.keys(paths), ['key', 'certificate']);
+    const want = EXPECTED_CERTIFICATES.filter((e) => e.structural).map((e) => ({
+      name: e.name,
+      role: e.role,
+      cn: e.subject.replace(/^CN=/, ''),
+      serial: e.serial,
+      not_before: e.window[0],
+      not_after: e.window[1],
+      key_algorithm: e.key_algorithm,
+      issuer: e.issuer,
+      pathlen: e.role === 'ca' ? e.pathlen : null,
+      san: e.san,
+      eku: e.eku,
+    }));
+    assert.deepEqual(request.entries, want);
+  });
+  if (PYTHON_OPT_IN) test(`${OPT_IN} a fresh generation with the real Python step holds every documented property and makes new ML-DSA keys and certificates`, () => {
     assert.deepEqual(checkEnvelope(fresh), []);
+    assert.notEqual(cert(fresh, 'client_mldsa65').private_key, cert(COMMITTED, 'client_mldsa65').private_key);
+    assert.notEqual(cert(fresh, 'client_ca_mldsa65').certificate, cert(COMMITTED, 'client_ca_mldsa65').certificate);
   });
   test('equals the committed envelope but for the PEM values and openssl_version', () => {
     const mask = (env) =>
@@ -558,6 +645,23 @@ describe('mutants of the PEM the envelope holds', () => {
   });
 });
 
+describe('the signature algorithm of a P-384 issuer', () => {
+  test('a leaf of the P-384 CA signed with SHA-256 is reported', () => {
+    const { dir, run } = opensslIn('sha256-p384-');
+    run('ecparam', '-name', 'secp384r1', '-genkey', '-noout', '-out', 'k.pem');
+    run('req', '-x509', '-sha256', '-key', 'k.pem', '-subj', '/CN=x', '-days', '2', '-out', 'c.pem');
+    const sha256Cert = readFileSync(join(dir, 'c.pem'), 'utf8');
+    assertReports(mutant(['client_p384_ca_p256'], (e) => (cert(e, 'client_p384_ca_p256').certificate = sha256Cert)), /client_p384_ca_p256: issued by the P-384 key client_ca_p384, signed with ecdsa-with-SHA256, documented ecdsa-with-SHA384/);
+  });
+  test('the committed P-384 CA and its leaves are signed with SHA-384', () => {
+    for (const name of ['client_ca_p384', 'client_p384_ca_ed25519', 'client_p384_ca_p256']) {
+      const { dir, run } = opensslIn('sig-');
+      writeFileSync(join(dir, 'c.pem'), cert(COMMITTED, name).certificate);
+      assert.match(run('x509', '-in', 'c.pem', '-noout', '-text'), /Signature Algorithm: ecdsa-with-SHA384/, name);
+    }
+  });
+});
+
 describe('mutants of the documented set', () => {
   // A copy of the documented set with one reference broken; the check of
   // the set must name it.
@@ -591,6 +695,10 @@ describe('mutants of the documented set', () => {
       }),
       /in that order/,
     );
+  });
+  test('a verify row missing purpose or result', () => {
+    assertReports(docMutant((m) => delete leaf(m).verify[0].purpose), /must have the members ca, via, purpose, result/);
+    assertReports(docMutant((m) => delete leaf(m).verify[0].result), /must have the members ca, via, purpose, result/);
   });
   test('an issuer that is not a CA entry', () => {
     assertReports(docMutant((m) => (m.get('client_cross_leaf').issuer = 'client_ed25519')), /client_cross_leaf: issuer client_ed25519 is not a CA entry/);
@@ -786,6 +894,277 @@ describe('mutants of the hand-made key files', () => {
   });
 });
 
+describe('the Python step of the generator', () => {
+  test('a missing python3 fails with a message naming the requirement', () => {
+    for (const call of [() => checkMldsaRequirement({ python: 'python3-skyoauth-absent' }), () => runMldsaStep({ issuers: {}, entries: [] }, { python: 'python3-skyoauth-absent' })]) {
+      assert.throws(call, (e) => /python3-skyoauth-absent is not on PATH/.test(e.message) && /cryptography==50\.0\.1/.test(e.message) && /GENERATOR-only/.test(e.message));
+    }
+  });
+  if (PYTHON_OPT_IN) test(`${OPT_IN} the script refuses a request that is not JSON, with a clear message`, () => {
+    const r = spawnSync('python3', [MLDSA_SCRIPT], { input: 'not json', encoding: 'utf8' });
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /^gen-tls-mldsa: the request on stdin is not JSON/);
+  });
+  if (PYTHON_OPT_IN) test(`${OPT_IN} the script refuses an entry whose issuer it was not given`, () => {
+    const entry = { name: 'x', role: 'client', cn: 'x', serial: '3015', not_before: '2026-01-01T00:00:00Z', not_after: '2126-01-01T00:00:00Z', key_algorithm: 'ML-DSA-44', issuer: 'client_ca', pathlen: null, san: null, eku: ['clientAuth'] };
+    const r = spawnSync('python3', [MLDSA_SCRIPT], { input: JSON.stringify({ issuers: {}, entries: [entry] }), encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /bad request: x: issuer 'client_ca' is neither an issuer of the request nor an earlier CA entry/);
+    assert.throws(() => runMldsaStep({ issuers: {}, entries: [entry] }), /gen-tls-mldsa\.py exited 2/);
+  });
+  if (PYTHON_OPT_IN) test(`${OPT_IN} the script refuses an issuer whose key is not its certificate's`, () => {
+    const dir = mkdtempSync(join(TOP, 'issuer-'));
+    writeFileSync(join(dir, 'ca.crt'), cert(COMMITTED, 'client_ca').certificate);
+    writeFileSync(join(dir, 'ca.key'), cert(COMMITTED, 'client_p256').private_key);
+    const entry = { name: 'x', role: 'client', cn: 'x', serial: '3015', not_before: '2026-01-01T00:00:00Z', not_after: '2126-01-01T00:00:00Z', key_algorithm: 'ML-DSA-44', issuer: 'client_ca', pathlen: null, san: null, eku: ['clientAuth'] };
+    const r = spawnSync('python3', [MLDSA_SCRIPT], { input: JSON.stringify({ issuers: { client_ca: { key: join(dir, 'ca.key'), certificate: join(dir, 'ca.crt') } }, entries: [entry] }), encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /issuer client_ca: the key does not match the certificate/);
+  });
+});
+
+// PEM of a DER buffer, 64 characters a line.
+const pemOf = (label, der) => `-----BEGIN ${label}-----\n${der.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END ${label}-----\n`;
+
+// The PEM with the one occurrence (or the last, or every one) of `from`
+// in its DER replaced by `to`, of the same length.
+function patchPem(pem, from, to, { which = 'one' } = {}) {
+  const label = pemSections(pem)[0].label;
+  const der = Buffer.from(derOfPem(pem));
+  const a = Buffer.from(from);
+  const b = Buffer.from(to);
+  assert.equal(a.length, b.length);
+  const at = [];
+  for (let i = der.indexOf(a); i >= 0; i = der.indexOf(a, i + 1)) at.push(i);
+  assert.ok(at.length > 0, `${a.toString('hex')} not found`);
+  if (which === 'one') assert.equal(at.length, 1, `${a.toString('hex')} found ${at.length} times`);
+  for (const i of which === 'last' ? at.slice(-1) : at) b.copy(der, i);
+  return pemOf(label, der);
+}
+
+// DER TLV encoding, for the mutants that change a length.
+const tlv = (tag, body) => {
+  const n = body.length;
+  const len = n < 0x80 ? [n] : n < 0x100 ? [0x81, n] : n < 0x10000 ? [0x82, n >> 8, n & 0xff] : [0x83, n >> 16, (n >> 8) & 0xff, n & 0xff];
+  return Buffer.concat([Buffer.from([tag, ...len]), body]);
+};
+
+// The certificate PEM with tbsCertificate's child `index` replaced by the
+// DER `child` (the signature no longer holds).
+function replaceTbsChild(pem, index, child) {
+  const der = derOfPem(pem);
+  const [tbs, sigAlg, sig] = derChildren(der, derRead(der, 0));
+  const kids = derChildren(der, tbs).map((k) => k.der);
+  kids[index] = child;
+  return pemOf('CERTIFICATE', tlv(0x30, Buffer.concat([tlv(0x30, Buffer.concat(kids)), sigAlg.der, sig.der])));
+}
+
+const oidBytes = (oid) => {
+  const arcs = oid.split('.').map(BigInt);
+  const out = [Number(arcs[0] * 40n + arcs[1])];
+  for (const arc of arcs.slice(2)) {
+    const chunk = [];
+    let v = arc;
+    do {
+      chunk.unshift(Number(v & 0x7fn) | (chunk.length ? 0x80 : 0));
+      v >>= 7n;
+    } while (v);
+    out.push(...chunk);
+  }
+  return tlv(0x06, Buffer.from(out));
+};
+
+describe('the ML-DSA entries: the structural check', () => {
+  const STRUCTURAL = EXPECTED_CERTIFICATES.filter((e) => e.structural).map((e) => e.name);
+  const setCert = (name, pem) => (e) => (cert(e, name).certificate = pem);
+  const setKey = (name, pem) => (e) => (cert(e, name).private_key = pem);
+  const committedCert = (name) => cert(COMMITTED, name).certificate;
+  const committedKey = (name) => cert(COMMITTED, name).private_key;
+
+  test('every ML-DSA entry passes it', () => {
+    assert.deepEqual(checkEnvelope(copy(), { only: new Set(STRUCTURAL) }), []);
+  });
+  test('the DER reader reads what openssl 3.0 reads of their names, serial and window', () => {
+    for (const name of STRUCTURAL) {
+      const { dir, run } = opensslIn('read-');
+      writeFileSync(join(dir, 'c.pem'), committedCert(name));
+      const out = run('x509', '-in', 'c.pem', '-noout', '-subject', '-issuer', '-serial', '-startdate', '-enddate', '-dateopt', 'iso_8601', '-nameopt', 'RFC2253');
+      const c = parseCertificate(derOfPem(committedCert(name)));
+      const iso = (t) => t.replace('T', ' ');
+      assert.equal(out, `subject=${c.subject.text}\nissuer=${c.issuer.text}\nserial=${c.serial}\nnotBefore=${iso(c.notBefore.iso)}\nnotAfter=${iso(c.notAfter.iso)}\n`, name);
+    }
+  });
+  test('the private keys: PKCS#8 of the documented algorithm, ML-DSA in its seed form', () => {
+    for (const name of STRUCTURAL.filter((n) => cert(COMMITTED, n).role !== 'ca')) {
+      const k = parsePrivateKeyInfo(derOfPem(committedKey(name)));
+      assert.equal(k.algorithm.oid, KEY_OIDS[cert(COMMITTED, name).key_algorithm], name);
+    }
+  });
+
+  test('a wrong public key OID: ML-DSA-44 for ML-DSA-65', () => {
+    const pem = patchPem(committedCert('client_mldsa65'), oidBytes(KEY_OIDS['ML-DSA-65']), oidBytes(KEY_OIDS['ML-DSA-44']));
+    assertReports(
+      mutant(['client_mldsa65'], setCert('client_mldsa65', pem)),
+      /client_mldsa65: the DER reads key algorithm ML-DSA-44 \(2\.16\.840\.1\.101\.3\.4\.3\.17\), documented ML-DSA-65 \(2\.16\.840\.1\.101\.3\.4\.3\.18\)/,
+      /client_mldsa65: the ECDSA signature does not verify against client_ca's certificate/,
+    );
+  });
+  test('a wrong signature OID outside the TBS', () => {
+    const errors = mutant(['client_ed25519_mldsa_ca'], setCert('client_ed25519_mldsa_ca', patchPem(committedCert('client_ed25519_mldsa_ca'), oidBytes(KEY_OIDS['ML-DSA-65']), oidBytes(KEY_OIDS['ML-DSA-87']), { which: 'last' })));
+    assertReports(errors, /client_ed25519_mldsa_ca: the DER reads signature algorithm ML-DSA-87 .*, documented ML-DSA-65 .* \(the ML-DSA-65 key of client_ca_mldsa65\)/, /the TBS signature algorithm ML-DSA-65 .* differs from the certificate's ML-DSA-87/);
+  });
+  test('a wrong signature OID inside and outside the TBS', () => {
+    const errors = mutant(['client_ed25519_mldsa_ca'], setCert('client_ed25519_mldsa_ca', patchPem(committedCert('client_ed25519_mldsa_ca'), oidBytes(KEY_OIDS['ML-DSA-65']), oidBytes(KEY_OIDS['ML-DSA-44']), { which: 'all' })));
+    assertReports(errors, /client_ed25519_mldsa_ca: the DER reads signature algorithm ML-DSA-44/);
+    assert.ok(!errors.some((m) => /differs from/.test(m)), errors.join('\n'));
+  });
+  test('ECDSA for an ML-DSA CA signature: client_ed25519 as client_ed25519_mldsa_ca', () => {
+    assertReports(
+      mutant(['client_ed25519_mldsa_ca'], setCert('client_ed25519_mldsa_ca', committedCert('client_ed25519'))),
+      /client_ed25519_mldsa_ca: the DER reads signature algorithm ecdsa-with-SHA256 \(1\.2\.840\.10045\.4\.3\.2\), documented ML-DSA-65/,
+      /client_ed25519_mldsa_ca: the DER reads issuer "CN=skyoauth TEST-ONLY client CA", documented "CN=skyoauth TEST-ONLY client CA ML-DSA-65" \(client_ca_mldsa65\)/,
+      /client_ed25519_mldsa_ca: the private key does not match the certificate, documented matching/,
+    );
+  });
+  test('a wrong serial', () => {
+    assertReports(
+      mutant(['client_mldsa65'], setCert('client_mldsa65', patchPem(committedCert('client_mldsa65'), [0x02, 0x02, 0x30, 0x16], [0x02, 0x02, 0x30, 0x17]))),
+      /client_mldsa65: the DER reads serial 3017, documented 3016/,
+      /client_mldsa65: the ECDSA signature does not verify/,
+    );
+  });
+  test('a wrong pathlen on the ML-DSA CA (its ML-DSA signature is not checked: only the pathlen is reported)', () => {
+    const errors = mutant(['client_ca_mldsa65'], setCert('client_ca_mldsa65', patchPem(committedCert('client_ca_mldsa65'), Buffer.from('30060101ff020100', 'hex'), Buffer.from('30060101ff020101', 'hex'))));
+    assert.deepEqual(errors, ['certificates.client_ca_mldsa65: basic constraints must be critical with CA:TRUE, pathlen:0']);
+  });
+  test('a wrong issuer CN', () => {
+    const errors = mutant(['client_ed25519_mldsa_ca'], setCert('client_ed25519_mldsa_ca', patchPem(committedCert('client_ed25519_mldsa_ca'), Buffer.from('client CA ML-DSA-65'), Buffer.from('client CA ML-DSA-66'))));
+    assertReports(errors, /client_ed25519_mldsa_ca: the DER reads issuer "CN=skyoauth TEST-ONLY client CA ML-DSA-66", documented "CN=skyoauth TEST-ONLY client CA ML-DSA-65" \(client_ca_mldsa65\)/);
+  });
+  test('a wrong subject CN (and so the ECDSA signature)', () => {
+    assertReports(
+      mutant(['client_mldsa87'], setCert('client_mldsa87', patchPem(committedCert('client_mldsa87'), Buffer.from('client ML-DSA-87'), Buffer.from('client ML-DSA-88')))),
+      /client_mldsa87: the DER reads subject "CN=skyoauth TEST-ONLY operator client ML-DSA-88", documented/,
+      /client_mldsa87: the ECDSA signature does not verify against client_ca's certificate/,
+    );
+  });
+  test('an authority key identifier that is not the issuer\'s', () => {
+    const der = derOfPem(committedCert('client_ed25519_mldsa_ca'));
+    const aki = parseCertificate(der).extensions.find((x) => x.oid === '2.5.29.35').value;
+    const forged = Buffer.from(aki);
+    forged[forged.length - 1] ^= 0xff;
+    assertReports(mutant(['client_ed25519_mldsa_ca'], setCert('client_ed25519_mldsa_ca', patchPem(committedCert('client_ed25519_mldsa_ca'), aki, forged))), /client_ed25519_mldsa_ca: the authority key identifier must be the subject key identifier of client_ca_mldsa65's certificate alone/);
+  });
+  test('a server_ca leaf as a client_ca one: issuer, key identifier, EKU, SAN and signature', () => {
+    assertReports(
+      mutant(['client_mldsa65'], setCert('client_mldsa65', committedCert('server_localhost_mldsa65'))),
+      /client_mldsa65: the DER reads issuer "CN=skyoauth TEST-ONLY server CA"/,
+      /client_mldsa65: the DER reads the extensions basicConstraints, keyUsage, extendedKeyUsage, subjectAltName, subjectKeyIdentifier, authorityKeyIdentifier, documented basicConstraints, keyUsage, extendedKeyUsage, subjectKeyIdentifier, authorityKeyIdentifier/,
+      /client_mldsa65: the DER reads extended key usage serverAuth, documented clientAuth/,
+      /client_mldsa65: the DER reads subjectAltName DNS:localhost, IP:127\.0\.0\.1, IP:::1, documented \(none\)/,
+      /client_mldsa65: the authority key identifier must be the subject key identifier of client_ca's certificate/,
+      /client_mldsa65: the ECDSA signature does not verify against client_ca's certificate/,
+    );
+  });
+  test('the server leaf without its SAN: server_localhost_mldsa65 given a client leaf of another level', () => {
+    assertReports(mutant(['server_localhost_mldsa65'], setCert('server_localhost_mldsa65', committedCert('client_mldsa65'))), /server_localhost_mldsa65: the DER reads subjectAltName \(none\), documented DNS:localhost, IP:127\.0\.0\.1, IP:::1/);
+  });
+  test('an ML-DSA entry given a non-ML-DSA certificate and key: client_p256 as client_mldsa44', () => {
+    assertReports(
+      mutant(['client_mldsa44'], (e) => {
+        setCert('client_mldsa44', committedCert('client_p256'))(e);
+        setKey('client_mldsa44', committedKey('client_p256'))(e);
+      }),
+      /client_mldsa44: the DER reads key algorithm id-ecPublicKey \(1\.2\.840\.10045\.2\.1\), documented ML-DSA-44/,
+      /client_mldsa44: the DER reads serial 3002, documented 3015/,
+      /client_mldsa44: the DER reads private key algorithm id-ecPublicKey .*, documented ML-DSA-44/,
+    );
+  });
+  test('the ML-DSA CA given client_ca\'s certificate', () => {
+    assertReports(
+      mutant(['client_ca_mldsa65'], setCert('client_ca_mldsa65', committedCert('client_ca'))),
+      /client_ca_mldsa65: the DER reads serial 1002, documented 1011/,
+      /client_ca_mldsa65: the DER reads key algorithm id-ecPublicKey .*, documented ML-DSA-65/,
+      /client_ca_mldsa65: the DER reads signature algorithm ecdsa-with-SHA256 .*, documented ML-DSA-65/,
+    );
+  });
+  test('an ML-DSA key of another level: ML-DSA-87 certificate and key as client_mldsa44', () => {
+    assertReports(
+      mutant(['client_mldsa44'], (e) => {
+        setCert('client_mldsa44', committedCert('client_mldsa87'))(e);
+        setKey('client_mldsa44', committedKey('client_mldsa87'))(e);
+      }),
+      /client_mldsa44: the DER reads key algorithm ML-DSA-87 .*, documented ML-DSA-44/,
+      /client_mldsa44: the DER reads private key algorithm ML-DSA-87 .*, documented ML-DSA-44/,
+    );
+  });
+  test('a wrong private key OID', () => {
+    const pem = patchPem(committedKey('client_mldsa65'), oidBytes(KEY_OIDS['ML-DSA-65']), oidBytes(KEY_OIDS['ML-DSA-87']));
+    assertReports(mutant(['client_mldsa65'], setKey('client_mldsa65', pem)), /client_mldsa65: the DER reads private key algorithm ML-DSA-87 \(2\.16\.840\.1\.101\.3\.4\.3\.19\), documented ML-DSA-65 \(2\.16\.840\.1\.101\.3\.4\.3\.18\)/);
+  });
+  test('an ML-DSA private key not in its seed form', () => {
+    const der = derOfPem(committedKey('client_mldsa44'));
+    const seed = Buffer.concat([Buffer.from([0x80, 0x20]), der.subarray(der.length - 32)]);
+    const pem = patchPem(committedKey('client_mldsa44'), seed, Buffer.concat([Buffer.from([0x04, 0x20]), seed.subarray(2)]));
+    assertReports(mutant(['client_mldsa44'], setKey('client_mldsa44', pem)), /client_mldsa44: the ML-DSA private key must be its 32-byte seed/);
+  });
+  test('an ML-DSA private key with trailing bytes', () => {
+    const pem = pemOf('PRIVATE KEY', Buffer.concat([derOfPem(committedKey('client_mldsa44')), Buffer.from([0])]));
+    assertReports(mutant(['client_mldsa44'], setKey('client_mldsa44', pem)), /client_mldsa44: the private key's DER does not parse as PKCS#8: 1 bytes after the key/);
+  });
+  test('the Ed25519 key of another entry on the ML-DSA CA\'s leaf', () => {
+    assertReports(mutant(['client_ed25519_mldsa_ca'], setKey('client_ed25519_mldsa_ca', committedKey('client_ed25519'))), /client_ed25519_mldsa_ca: the private key does not match the certificate, documented matching/);
+  });
+  test('a notBefore of 2026 encoded as GeneralizedTime', () => {
+    const pem = replaceTbsChild(committedCert('client_ca_mldsa65'), 4, tlv(0x30, Buffer.concat([tlv(0x18, Buffer.from('20260101000000Z')), tlv(0x18, Buffer.from('21260101000000Z'))])));
+    const errors = mutant(['client_ca_mldsa65'], setCert('client_ca_mldsa65', pem));
+    assert.deepEqual(errors, ['certificates.client_ca_mldsa65: validity encoded as GENERALIZEDTIME, GENERALIZEDTIME, RFC 5280 wants UTCTIME, GENERALIZEDTIME']);
+  });
+  test('a version 1 certificate', () => {
+    const der = derOfPem(committedCert('client_ca_mldsa65'));
+    const [tbs, sigAlg, sig] = derChildren(der, derRead(der, 0));
+    const kids = derChildren(der, tbs).map((k) => k.der);
+    const v1 = pemOf('CERTIFICATE', tlv(0x30, Buffer.concat([tlv(0x30, Buffer.concat(kids.slice(1, 7))), sigAlg.der, sig.der])));
+    assertReports(mutant(['client_ca_mldsa65'], setCert('client_ca_mldsa65', v1)), /client_ca_mldsa65: not an X\.509 version 3 certificate/, /client_ca_mldsa65: the DER reads the extensions \(none\)/, /basic constraints must be critical/);
+  });
+  test('bytes after the certificate, and a truncated one', () => {
+    const der = derOfPem(committedCert('client_mldsa44'));
+    assertReports(mutant(['client_mldsa44'], setCert('client_mldsa44', pemOf('CERTIFICATE', Buffer.concat([der, Buffer.from([0])])))), /client_mldsa44: the certificate's DER does not parse: 1 bytes after the certificate/);
+    assertReports(mutant(['client_mldsa44'], setCert('client_mldsa44', pemOf('CERTIFICATE', der.subarray(0, der.length - 1)))), /client_mldsa44: the certificate's DER does not parse: truncated/);
+  });
+  test('the stated key algorithm changed', () => {
+    assertReports(mutant(['client_mldsa87'], (e) => (cert(e, 'client_mldsa87').key_algorithm = 'ML-DSA-65')), /client_mldsa87: key_algorithm is "ML-DSA-65", documented "ML-DSA-87"/);
+  });
+  test('an openssl verify row stated for an ML-DSA entry', () => {
+    assertReports(mutant(['client_mldsa44'], (e) => (cert(e, 'client_mldsa44').verify = [{ ca: 'client_ca', purpose: 'sslclient', result: 'ok' }])), /client_mldsa44: verify is \[/);
+  });
+
+  // The documented set: `structural` exactly on the ML-DSA entries.
+  const docMutant = (mutate) => {
+    const set = structuredClone(EXPECTED_CERTIFICATES);
+    mutate(new Map(set.map((e) => [e.name, e])));
+    return checkDocumentedSet(set);
+  };
+  test('the documented set: an ML-DSA entry without structural', () => {
+    assertReports(docMutant((m) => delete m.get('client_mldsa44').structural), /client_mldsa44: an ML-DSA key or issuer needs structural: true/);
+    assertReports(docMutant((m) => delete m.get('client_ed25519_mldsa_ca').structural), /client_ed25519_mldsa_ca: an ML-DSA key or issuer needs structural: true/);
+  });
+  test('the documented set: structural on a non-ML-DSA entry', () => {
+    assertReports(docMutant((m) => (m.get('client_ed25519').structural = true)), /client_ed25519: structural is only for an ML-DSA key or issuer/);
+  });
+  test('the documented set: verify rows on a structural entry, none on another', () => {
+    assertReports(docMutant((m) => (m.get('client_mldsa65').verify = [{ ca: 'client_ca', purpose: 'sslclient', result: 'ok' }])), /client_mldsa65: a structural entry has no verify rows/);
+    assertReports(docMutant((m) => (m.get('client_p256').verify = [])), /client_p256: needs at least one verify row/);
+  });
+  test('the documented set: a verify row against the ML-DSA CA', () => {
+    assertReports(docMutant((m) => m.get('client_ed25519').verify.push({ ca: 'client_ca_mldsa65', purpose: 'sslclient', result: 'untrusted' })), /client_ed25519: verify row .* names a structural \(ML-DSA\) CA/);
+  });
+  test('the documented set: a structural leaf documented as not matching its key', () => {
+    assertReports(docMutant((m) => (m.get('client_mldsa87').key_matches_certificate = false)), /client_mldsa87: a structural leaf's key matches its certificate/);
+  });
+});
+
 describe('helpers', () => {
   test('canonicalIp', () => {
     assert.equal(canonicalIp('0:0:0:0:0:0:0:1'), '::1');
@@ -793,6 +1172,14 @@ describe('helpers', () => {
     assert.equal(canonicalIp('2001:DB8:0:0:1:0:0:1'), '2001:db8::1:0:0:1');
     assert.equal(canonicalIp('2001:db8:0:1:1:1:1:1'), '2001:db8:0:1:1:1:1:1');
     assert.equal(canonicalIp('127.0.0.1'), '127.0.0.1');
+  });
+  test('the DER reader', () => {
+    assert.equal(oidOf(derRead(Buffer.from('060960864801650304031 2'.replace(/ /g,''), 'hex'))), '2.16.840.1.101.3.4.3.18');
+    assert.equal(oidOf(derRead(Buffer.from('06032b6570', 'hex'))), '1.3.101.112');
+    assert.equal(oidOf(derRead(Buffer.from('06082a8648ce3d040302', 'hex'))), '1.2.840.10045.4.3.2');
+    assert.throws(() => derRead(Buffer.from('048101aa', 'hex')), /non-minimal length/);
+    assert.throws(() => derRead(Buffer.from('0403aa', 'hex')), /truncated/);
+    assert.deepEqual(derChildren(Buffer.from('3006020101020102', 'hex'), derRead(Buffer.from('3006020101020102', 'hex'))).map((n) => n.body[0]), [1, 2]);
   });
   test('pemSections', () => {
     const one = '-----BEGIN A-----\nQQ==\n-----END A-----\n';

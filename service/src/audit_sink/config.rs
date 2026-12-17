@@ -968,6 +968,121 @@ mod tests {
         }
     }
 
+    /// The committed ML-DSA keys are PKCS#8 version 0 in the seed form (the
+    /// `[0]` seed of 32 octets, no public key, 54 bytes of DER, RFC 9881):
+    /// `aws-lc-rs` loads each into a signing key of the matching scheme and
+    /// no other. The sink's own use of such a key is the next test.
+    #[test]
+    fn an_ml_dsa_seed_form_key_loads_into_a_signing_key_of_its_scheme() {
+        use tokio_rustls::rustls::{
+            SignatureScheme, crypto::aws_lc_rs::default_provider, pki_types::pem::PemObject,
+            sign::CertifiedKey,
+        };
+        let fixture = Fixture::load();
+        for (name, scheme) in [
+            ("client_mldsa44", SignatureScheme::ML_DSA_44),
+            ("client_mldsa65", SignatureScheme::ML_DSA_65),
+            ("client_mldsa87", SignatureScheme::ML_DSA_87),
+            ("server_localhost_mldsa65", SignatureScheme::ML_DSA_65),
+        ] {
+            let pem = fixture.private_key(name);
+            let der = pem_private_key(pem.as_bytes()).expect(name);
+            assert_eq!(der.secret_der().len(), 54, "{name}: the seed form");
+            let key = default_provider()
+                .key_provider
+                .load_private_key(der)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(key.choose_scheme(&[scheme]).is_some(), "{name}: {scheme:?}");
+            // The key belongs to its own certificate (the server key too,
+            // which the sink's leaf match does not reach).
+            let leaf =
+                CertificateDer::from_pem_slice(fixture.certificate(name).as_bytes()).expect(name);
+            CertifiedKey::new(vec![leaf], key.clone())
+                .keys_match()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            for other in [
+                SignatureScheme::ED25519,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            ] {
+                assert!(key.choose_scheme(&[other]).is_none(), "{name}: {other:?}");
+            }
+        }
+    }
+
+    /// Today the audit sink takes an ML-DSA client key (the three client
+    /// leaves; `server_localhost_mldsa65` is a server key, issued by
+    /// `server_ca`, and is not a client chain): the tasks row "Audit sink:
+    /// refuse or pin ML-DSA client keys" decides whether it should. This
+    /// pins what is true now: if the sink starts refusing the key, this
+    /// fails and the row is the place to decide.
+    #[test]
+    fn the_sink_takes_an_ml_dsa_client_key_today() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        for name in ["client_mldsa44", "client_mldsa65", "client_mldsa87"] {
+            let chain = fixture.certificate(name) + &fixture.certificate("client_ca");
+            let config = with_files(
+                Some(ca.as_bytes()),
+                Some(chain.as_bytes()),
+                Some(fixture.private_key(name).as_bytes()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                config.client_cert_sha256.as_ref().unwrap().len(),
+                2,
+                "{name}"
+            );
+        }
+    }
+
+    /// A positive control for the ML-DSA refusals: the committed chain of
+    /// `client_ed25519_mldsa_ca` (an Ed25519 leaf signed by the ML-DSA-65
+    /// CA `client_ca_mldsa65`) verifies at the fixture clock with the
+    /// default provider's verifier, so a refusal elsewhere (the admin
+    /// listener's narrowed provider) cannot come from a damaged signature
+    /// in the fixture.
+    #[test]
+    fn the_ml_dsa_ca_signature_verifies_with_the_default_provider() {
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{
+            RootCertStore,
+            crypto::aws_lc_rs::default_provider,
+            pki_types::{CertificateDer, pem::PemObject},
+            server::WebPkiClientVerifier,
+        };
+        let fixture = Fixture::load();
+        let der = |name: &str| {
+            CertificateDer::from_pem_slice(fixture.certificate(name).as_bytes()).unwrap()
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(der("client_ca_mldsa65")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .unwrap();
+        let now = fixture.clock().current_time().expect("the fixture time");
+        verifier
+            .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
+            .expect("the ML-DSA-65 CA signature verifies");
+        // And not under the unrelated CA: the control can fail.
+        let mut other = RootCertStore::empty();
+        other.add(der("client_ca")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(other),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .unwrap();
+        assert!(
+            verifier
+                .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
+                .is_err()
+        );
+    }
+
     #[test]
     fn unreadable_empty_and_unparsable_files_are_refused() {
         let fixture = Fixture::load();
@@ -1570,13 +1685,13 @@ mod tests {
         let config = with_endpoint(ENDPOINT).unwrap().unwrap();
         assert_eq!(
             config.canonical_json(),
-            "{\"ca_sha256\":[\"8a3a4f6e6fe60b56f3760b6138519666a1ed05ef22dcd27d8a1dc1771e09f314\"],\
+            "{\"ca_sha256\":[\"28b3af5a5545eb43635f600ea71b1503886f99d9681c9f3f504e5134f194edc9\"],\
              \"client_cert_sha256\":null,\"endpoint\":\"sink.example:6514\",\
              \"server_name\":\"sink.example\"}"
         );
         assert_eq!(
             hex(&config.digest()),
-            "20d73db52eb4adf9d2ca4cc29e6abd8d42a87053b6ba275e4177cf4cf863e187"
+            "e422faa0299d035f32b8ccdf8b499e01a05de2b2d467beaa6d6916111f8b0b85"
         );
 
         // Two CAs out of order with a duplicate, a two-certificate client
@@ -1605,7 +1720,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex(&config.digest()),
-            "900b9b8c336257d415effbd2d6fcc2804b3b5cb80f82c8b40853f450de5fd05a"
+            "88fc68ed14de28bb906747d1997595f5aac3812138dac5edb71a4c2064de5f66"
         );
     }
 

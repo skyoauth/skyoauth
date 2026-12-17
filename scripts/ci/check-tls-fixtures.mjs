@@ -37,6 +37,42 @@
 //              leaf's private key one PKCS#8 PRIVATE KEY section, each
 //              ending in a line feed, the key's public key matching, or for
 //              the mismatched pair not matching, the certificate's;
+//   - structural  the ML-DSA entries (`structural: true` in the documented
+//              set, kept here only: every entry with an ML-DSA key, and
+//              every entry an ML-DSA CA issues) are checked from their
+//              certificate's DER with the minimal DER reader below instead
+//              of openssl, which (3.0, here and in CI) can neither verify
+//              ML-DSA signatures nor read ML-DSA keys; Node's crypto is not
+//              used on ML-DSA either (CI's Node may differ from the one
+//              that generated them). Exact values: version 3; serial;
+//              subject and issuer, each one UTF8String CN, the issuer
+//              equal to the documented issuer's subject (the issuer link
+//              by name); the window and its RFC 5280 time encoding; the
+//              signature algorithm OID, equal in the TBS and outside it and
+//              with no parameters, is the issuer's key algorithm's
+//              (ML-DSA-44 2.16.840.1.101.3.4.3.17, -65 .18, -87 .19,
+//              ecdsa-with-SHA256 1.2.840.10045.4.3.2 for server_ca and
+//              client_ca); the SubjectPublicKeyInfo OID is the entry's key
+//              algorithm's (ML-DSA as above, Ed25519 1.3.101.112), with no
+//              parameters and the key length of that algorithm; an ML-DSA
+//              signature has that algorithm's length, and an ECDSA one
+//              (an openssl-made P-256 CA's) is verified with node:crypto
+//              against that CA's certificate; the extensions are exactly
+//              those the generator writes, in its order: basic constraints
+//              (critical, CA:TRUE with the pathlen or CA:FALSE), key usage
+//              (critical), extended key usage and subjectAltName as
+//              documented (absent where documented absent), subject key
+//              identifier (the SHA-1 of the public key) and authority key
+//              identifier (the issuer certificate's subject key
+//              identifier, read from its DER: the issuer link by key). A
+//              leaf's private key is one PKCS#8 PRIVATE KEY section of
+//              version 0 with the entry's key algorithm OID and no
+//              attributes, an ML-DSA key in its 32-byte seed form; an
+//              Ed25519 key's public key (openssl) equals the
+//              certificate's. An ML-DSA key cannot be matched to its
+//              certificate without ML-DSA, so that match, and every
+//              ML-DSA signature, is verified at generation time only
+//              (scripts/ci/gen-tls-mldsa.py); their verify rows are empty;
 //   - cross    the two certificates of the cross-certified intermediate
 //              (CROSS_PAIRS) have the same subject and public key and
 //              another issuer and serial, as openssl reads them;
@@ -52,12 +88,14 @@
 //              proves nothing).
 // The documented set itself is checked first (checkDocumentedSet): every
 // name it refers to, as an issuer, a verify row's CA or via, or a cross
-// pair, is an entry of the right kind.
+// pair, is an entry of the right kind, and `structural` is set exactly on
+// the ML-DSA entries, which have no verify rows.
 // Errors exit 1, one per line. Usage errors and a missing openssl exit 2.
 // Needs Node (>=20) and the openssl command line tool (OpenSSL 3), no
 // network, no dependencies.
 
 import { spawnSync } from 'node:child_process';
+import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -130,6 +168,10 @@ const underOnly = (anchor) => [
   { ca: anchor, purpose: 'sslclient', result: 'ok' },
   { ca: 'client_ca', purpose: 'sslclient', result: 'untrusted' },
 ];
+// An ML-DSA entry (an ML-DSA key, or an ML-DSA CA's signature): openssl
+// 3.0 cannot verify it, so it has no verify rows and the structural check
+// replaces the openssl one.
+const structural = { verify: [], structural: true };
 
 // The documented set, in envelope order. Every property here is checked
 // twice: the envelope must state it, and openssl must read it from the
@@ -159,6 +201,7 @@ export const EXPECTED_CERTIFICATES = [
       { ca: 'cross_root_a', purpose: 'any', result: 'untrusted' },
     ],
   }),
+  ca('client_ca_mldsa65', 'skyoauth TEST-ONLY client CA ML-DSA-65', '1011', { key_algorithm: 'ML-DSA-65', ...structural }),
   server('server_localhost', {
     subject: 'CN=skyoauth TEST-ONLY server localhost',
     serial: '2001',
@@ -227,6 +270,11 @@ export const EXPECTED_CERTIFICATES = [
   }),
   client('client_rsa8192', { subject: 'CN=skyoauth TEST-ONLY operator client RSA 8192', key_algorithm: 'RSA-8192', serial: '3014' }),
   server('server_localhost_rsa8192', { subject: 'CN=skyoauth TEST-ONLY server localhost RSA 8192', key_algorithm: 'RSA-8192', serial: '2010', verify: serverOk }),
+  client('client_mldsa44', { subject: 'CN=skyoauth TEST-ONLY operator client ML-DSA-44', key_algorithm: 'ML-DSA-44', serial: '3015', ...structural }),
+  client('client_mldsa65', { subject: 'CN=skyoauth TEST-ONLY operator client ML-DSA-65', key_algorithm: 'ML-DSA-65', serial: '3016', ...structural }),
+  client('client_mldsa87', { subject: 'CN=skyoauth TEST-ONLY operator client ML-DSA-87', key_algorithm: 'ML-DSA-87', serial: '3017', ...structural }),
+  client('client_ed25519_mldsa_ca', { subject: 'CN=skyoauth TEST-ONLY operator client Ed25519 (ML-DSA-65 CA)', issuer: 'client_ca_mldsa65', key_algorithm: 'Ed25519', serial: '3018', ...structural }),
+  server('server_localhost_mldsa65', { subject: 'CN=skyoauth TEST-ONLY server localhost ML-DSA-65', key_algorithm: 'ML-DSA-65', serial: '2011', ...structural }),
 ];
 
 // The cross-certified intermediate: two CA entries with the same subject
@@ -261,6 +309,41 @@ const EKU_NAMES = new Map([
   ['TLS Web Server Authentication', 'serverAuth'],
   ['TLS Web Client Authentication', 'clientAuth'],
 ]);
+
+// The structural check's exact values. KEY_OIDS: the SubjectPublicKeyInfo
+// (and PKCS#8) algorithm of a structural entry's key; SIGNATURE_OIDS: the
+// signature algorithm an issuer's key makes (an ECDSA P-256 CA signs with
+// SHA-256, the generator's default_md). ML-DSA: FIPS 204, RFC 9881.
+export const KEY_OIDS = {
+  'ML-DSA-44': '2.16.840.1.101.3.4.3.17',
+  'ML-DSA-65': '2.16.840.1.101.3.4.3.18',
+  'ML-DSA-87': '2.16.840.1.101.3.4.3.19',
+  Ed25519: '1.3.101.112',
+};
+export const SIGNATURE_OIDS = {
+  'P-256': '1.2.840.10045.4.3.2',
+  'ML-DSA-44': KEY_OIDS['ML-DSA-44'],
+  'ML-DSA-65': KEY_OIDS['ML-DSA-65'],
+  'ML-DSA-87': KEY_OIDS['ML-DSA-87'],
+};
+const PUBLIC_KEY_BYTES = { 'ML-DSA-44': 1312, 'ML-DSA-65': 1952, 'ML-DSA-87': 2592, Ed25519: 32 };
+const SIGNATURE_BYTES = { 'ML-DSA-44': 2420, 'ML-DSA-65': 3309, 'ML-DSA-87': 4627 };
+const OID_NAMES = new Map([...Object.entries(KEY_OIDS).map(([k, v]) => [v, k]), ['1.2.840.10045.4.3.2', 'ecdsa-with-SHA256'], ['1.2.840.10045.2.1', 'id-ecPublicKey'], ['1.2.840.113549.1.1.1', 'rsaEncryption'], ['1.2.840.113549.1.1.11', 'sha256WithRSAEncryption']]);
+const oidLabel = (oid) => (OID_NAMES.has(oid) ? `${OID_NAMES.get(oid)} (${oid})` : oid);
+const EXT = { bc: '2.5.29.19', ku: '2.5.29.15', eku: '2.5.29.37', san: '2.5.29.17', ski: '2.5.29.14', aki: '2.5.29.35' };
+const EXT_NAMES = new Map([
+  [EXT.bc, 'basicConstraints'],
+  [EXT.ku, 'keyUsage'],
+  [EXT.eku, 'extendedKeyUsage'],
+  [EXT.san, 'subjectAltName'],
+  [EXT.ski, 'subjectKeyIdentifier'],
+  [EXT.aki, 'authorityKeyIdentifier'],
+]);
+const EKU_OIDS = new Map([
+  ['1.3.6.1.5.5.7.3.1', 'serverAuth'],
+  ['1.3.6.1.5.5.7.3.2', 'clientAuth'],
+]);
+const isMldsa = (alg) => typeof alg === 'string' && alg.startsWith('ML-DSA');
 
 // ---------------------------------------------------------------------------
 // openssl
@@ -353,6 +436,201 @@ export function pemSections(text) {
 }
 
 // ---------------------------------------------------------------------------
+// A minimal DER reader (definite lengths, single-byte tags), for the
+// structural check: no dependency and no crypto library reads the ML-DSA
+// certificates.
+
+// The TLV at `off`: { tag, off, start, end, body, der }; throws on a
+// truncated or non-minimal encoding.
+export function derRead(buf, off = 0, limit = buf.length) {
+  if (off + 2 > limit) throw new Error(`truncated at byte ${off}`);
+  const tag = buf[off];
+  if ((tag & 0x1f) === 0x1f) throw new Error(`a multi-byte tag at byte ${off}`);
+  let len = buf[off + 1];
+  let start = off + 2;
+  if (len & 0x80) {
+    const n = len & 0x7f;
+    if (n === 0 || n > 4 || start + n > limit) throw new Error(`a bad length at byte ${off}`);
+    len = 0;
+    for (let i = 0; i < n; i++) len = len * 256 + buf[start + i];
+    if (buf[start] === 0 || len < 0x80) throw new Error(`a non-minimal length at byte ${off}`);
+    start += n;
+  }
+  if (start + len > limit) throw new Error(`truncated at byte ${off}`);
+  return { tag, off, start, end: start + len, body: buf.subarray(start, start + len), der: buf.subarray(off, start + len) };
+}
+
+// The TLVs that fill `node`'s contents exactly.
+export function derChildren(buf, node) {
+  const out = [];
+  for (let off = node.start; off < node.end; ) {
+    const child = derRead(buf, off, node.end);
+    out.push(child);
+    off = child.end;
+  }
+  return out;
+}
+
+function derExpect(node, tag, what) {
+  if (!node || node.tag !== tag) throw new Error(`${what}: tag 0x${tag.toString(16).padStart(2, '0')} wanted, found ${node ? `0x${node.tag.toString(16).padStart(2, '0')}` : 'nothing'}`);
+  return node;
+}
+
+export function oidOf(node) {
+  derExpect(node, 0x06, 'an OBJECT IDENTIFIER');
+  const b = node.body;
+  if (!b.length) throw new Error('an empty OBJECT IDENTIFIER');
+  const arcs = [];
+  let v = 0n;
+  for (let i = 0; i < b.length; i++) {
+    v = (v << 7n) | BigInt(b[i] & 0x7f);
+    if (!(b[i] & 0x80)) {
+      arcs.push(v);
+      v = 0n;
+    } else if (i === b.length - 1) throw new Error('a truncated OBJECT IDENTIFIER');
+  }
+  const first = arcs[0] < 80n ? arcs[0] / 40n : 2n;
+  return [first, arcs[0] - first * 40n, ...arcs.slice(1)].join('.');
+}
+
+// An AlgorithmIdentifier: { oid, params (the DER of the parameters, or
+// null when absent), der }.
+function algorithmOf(buf, node, what) {
+  const kids = derChildren(buf, derExpect(node, 0x30, what));
+  if (kids.length < 1 || kids.length > 2) throw new Error(`${what}: not an AlgorithmIdentifier`);
+  return { oid: oidOf(kids[0]), params: kids[1] ? kids[1].der : null, der: node.der };
+}
+
+// A Name as RFC 2253 text of its attributes (CN=..., others by OID), and
+// whether every value is a UTF8String.
+function nameOf(buf, node) {
+  const parts = [];
+  let utf8 = true;
+  for (const rdn of derChildren(buf, derExpect(node, 0x30, 'a Name'))) {
+    for (const ava of derChildren(buf, derExpect(rdn, 0x31, 'a RelativeDistinguishedName'))) {
+      const [type, value] = derChildren(buf, derExpect(ava, 0x30, 'an AttributeTypeAndValue'));
+      const oid = oidOf(type);
+      if (value.tag !== 0x0c) utf8 = false;
+      parts.push(`${oid === '2.5.4.3' ? 'CN' : oid}=${value.body.toString('utf8')}`);
+    }
+  }
+  return { text: parts.reverse().join(','), utf8 };
+}
+
+// A Time: { encoding: 'UTCTIME' | 'GENERALIZEDTIME', iso }.
+function timeOf(node) {
+  const text = node.body.toString('latin1');
+  let m;
+  if (node.tag === 0x17 && (m = /^(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/.exec(text))) return { encoding: 'UTCTIME', iso: `${Number(m[1]) < 50 ? '20' : '19'}${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z` };
+  if (node.tag === 0x18 && (m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/.exec(text))) return { encoding: 'GENERALIZEDTIME', iso: `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z` };
+  throw new Error(`not a UTCTime or GeneralizedTime of RFC 5280's form: ${JSON.stringify(text)}`);
+}
+
+// A BIT STRING with no unused bits: its bytes.
+function bitsOf(node, what) {
+  derExpect(node, 0x03, what);
+  if (node.body[0] !== 0) throw new Error(`${what}: ${node.body[0]} unused bits`);
+  return node.body.subarray(1);
+}
+
+// The DER of a PEM text's first section.
+export function derOfPem(pem) {
+  return Buffer.from(pem.replace(/-----(BEGIN|END) [A-Z0-9 ]+-----/g, '').replace(/\s/g, ''), 'base64');
+}
+
+// An X.509 certificate's DER, read structurally (RFC 5280 4.1). Throws on
+// anything that is not a certificate's shape.
+export function parseCertificate(der) {
+  const top = derExpect(derRead(der, 0), 0x30, 'Certificate');
+  if (top.end !== der.length) throw new Error(`${der.length - top.end} bytes after the certificate`);
+  const outer = derChildren(der, top);
+  if (outer.length !== 3) throw new Error('a Certificate is tbsCertificate, signatureAlgorithm, signatureValue');
+  const [tbsNode, sigAlgNode, sigNode] = outer;
+  const tbs = derChildren(der, derExpect(tbsNode, 0x30, 'tbsCertificate'));
+  let i = 0;
+  let version = 1;
+  if (tbs[i]?.tag === 0xa0) {
+    const [v] = derChildren(der, tbs[i++]);
+    derExpect(v, 0x02, 'version');
+    version = Number(v.body.readUIntBE(0, v.body.length)) + 1;
+  }
+  const serialNode = derExpect(tbs[i++], 0x02, 'serialNumber');
+  if (serialNode.body[0] & 0x80) throw new Error('a negative serial');
+  const serial = serialNode.body.toString('hex').replace(/^0+(?=.)/, '').toUpperCase();
+  const tbsSignature = algorithmOf(der, tbs[i++], 'signature');
+  const issuer = nameOf(der, tbs[i++]);
+  const [nb, na, ...moreTimes] = derChildren(der, derExpect(tbs[i++], 0x30, 'validity'));
+  if (!na || moreTimes.length) throw new Error('validity is notBefore and notAfter');
+  const subject = nameOf(der, tbs[i++]);
+  const spkiNode = derExpect(tbs[i++], 0x30, 'subjectPublicKeyInfo');
+  const [spkiAlg, spkiKey, ...spkiMore] = derChildren(der, spkiNode);
+  if (spkiMore.length) throw new Error('subjectPublicKeyInfo is algorithm and subjectPublicKey');
+  const extensions = [];
+  let extensionsNode = null;
+  for (; i < tbs.length; i++) {
+    if (tbs[i].tag === 0xa3 && !extensionsNode) extensionsNode = tbs[i];
+    else throw new Error(`an unexpected field (tag 0x${tbs[i].tag.toString(16)}) in tbsCertificate`);
+  }
+  if (extensionsNode) {
+    const [list, ...rest] = derChildren(der, extensionsNode);
+    if (rest.length) throw new Error('extensions hold one SEQUENCE');
+    for (const ext of derChildren(der, derExpect(list, 0x30, 'extensions'))) {
+      const kids = derChildren(der, derExpect(ext, 0x30, 'an Extension'));
+      const oid = oidOf(kids[0]);
+      let critical = false;
+      let k = 1;
+      if (kids[k]?.tag === 0x01) {
+        if (kids[k].body.length !== 1 || kids[k].body[0] !== 0xff) throw new Error(`extension ${oid}: critical must be absent or TRUE (0xff) in DER`);
+        critical = true;
+        k++;
+      }
+      const value = derExpect(kids[k], 0x04, `extension ${oid} extnValue`);
+      if (kids.length !== k + 1) throw new Error(`extension ${oid}: extra fields`);
+      extensions.push({ oid, critical, value: value.body });
+    }
+  }
+  return {
+    version,
+    serial,
+    tbsSignature,
+    issuer,
+    notBefore: timeOf(nb),
+    notAfter: timeOf(na),
+    subject,
+    spki: { algorithm: algorithmOf(der, spkiAlg, 'subjectPublicKeyInfo algorithm'), publicKey: bitsOf(spkiKey, 'subjectPublicKey'), der: spkiNode.der },
+    extensions,
+    tbsDer: tbsNode.der,
+    signatureAlgorithm: algorithmOf(der, sigAlgNode, 'signatureAlgorithm'),
+    signature: bitsOf(sigNode, 'signatureValue'),
+  };
+}
+
+// A PKCS#8 PrivateKeyInfo's DER (RFC 5208, version 0, no attributes):
+// { algorithm, privateKey (the OCTET STRING's contents) }.
+export function parsePrivateKeyInfo(der) {
+  const top = derExpect(derRead(der, 0), 0x30, 'PrivateKeyInfo');
+  if (top.end !== der.length) throw new Error(`${der.length - top.end} bytes after the key`);
+  const kids = derChildren(der, top);
+  if (kids.length !== 3) throw new Error('a PrivateKeyInfo of version 0 is version, privateKeyAlgorithm, privateKey (no attributes, no public key)');
+  const v = derExpect(kids[0], 0x02, 'version');
+  if (v.body.length !== 1 || v.body[0] !== 0) throw new Error('version must be 0');
+  return { algorithm: algorithmOf(der, kids[1], 'privateKeyAlgorithm'), privateKey: derExpect(kids[2], 0x04, 'privateKey').body };
+}
+
+// SubjectAltName GeneralNames as DNS:/IP: strings.
+function sansOfDer(value) {
+  const buf = Buffer.from(value);
+  const out = [];
+  for (const g of derChildren(buf, derExpect(derRead(buf, 0), 0x30, 'GeneralNames'))) {
+    if (g.tag === 0x82) out.push(`DNS:${g.body.toString('latin1')}`);
+    else if (g.tag === 0x87 && g.body.length === 4) out.push(`IP:${[...g.body].join('.')}`);
+    else if (g.tag === 0x87 && g.body.length === 16) out.push(`IP:${canonicalIp(g.body.toString('hex').match(/.{4}/g).join(':'))}`);
+    else out.push(`(GeneralName tag 0x${g.tag.toString(16)})`);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // The documented set's own consistency
 
 // Checks that a documented set (EXPECTED_CERTIFICATES, or a test's copy)
@@ -371,11 +649,25 @@ export function checkDocumentedSet(expected = EXPECTED_CERTIFICATES, pairs = CRO
     if (!isCa(e.issuer)) err(`${e.name}: issuer ${e.issuer} is not a CA entry`);
     if (e.role === 'ca' && e.pathlen !== 0 && e.pathlen !== 1) err(`${e.name}: pathlen must be 0 or 1, is ${JSON.stringify(e.pathlen)}`);
     if (e.role !== 'ca' && 'pathlen' in e) err(`${e.name}: a leaf has no pathlen`);
-    if (e.role === 'ca' && e.issuer !== e.name && !e.verify.some((v) => v.ca === e.issuer && !v.via && v.result === 'ok')) err(`${e.name}: a CA certified by ${e.issuer} must verify ok against it`);
+    if (e.role === 'ca' && e.issuer !== e.name && !e.structural && !e.verify.some((v) => v.ca === e.issuer && !v.via && v.result === 'ok')) err(`${e.name}: a CA certified by ${e.issuer} must verify ok against it`);
+    // The structural entries: exactly those with an ML-DSA key or an
+    // ML-DSA issuer, with no verify rows, a key and issuer the structural
+    // check knows, and (an ML-DSA leaf) a matching key.
+    const issuerAlg = byName.get(e.issuer)?.key_algorithm;
+    const wantStructural = isMldsa(e.key_algorithm) || isMldsa(issuerAlg);
+    if ('structural' in e && e.structural !== true) err(`${e.name}: structural is true or absent`);
+    if (Boolean(e.structural) !== wantStructural) err(`${e.name}: ${wantStructural ? 'an ML-DSA key or issuer needs structural: true' : 'structural is only for an ML-DSA key or issuer'}`);
+    if (e.structural) {
+      if (e.verify.length) err(`${e.name}: a structural entry has no verify rows (openssl 3.0 cannot verify ML-DSA)`);
+      if (!(e.key_algorithm in KEY_OIDS)) err(`${e.name}: the structural check knows no key algorithm ${e.key_algorithm}`);
+      if (!(issuerAlg in SIGNATURE_OIDS)) err(`${e.name}: the structural check knows no signature of a ${issuerAlg} issuer`);
+      if (e.role !== 'ca' && e.key_matches_certificate !== true) err(`${e.name}: a structural leaf's key matches its certificate (checked at generation time)`);
+    } else if (!e.verify.length) err(`${e.name}: needs at least one verify row`);
     for (const v of e.verify) {
       const row = JSON.stringify(v);
-      if (Object.keys(v).some((k) => !VERIFY_ROW_KEYS.includes(k)) || Object.keys(v).join() !== VERIFY_ROW_KEYS.filter((k) => k in v).join()) err(`${e.name}: verify row ${row} must have the members ${VERIFY_ROW_KEYS.join(', ')} (via optional), in that order`);
+      if (!same(Object.keys(v), VERIFY_ROW_KEYS.filter((k) => k !== 'via' || 'via' in v))) err(`${e.name}: verify row ${row} must have the members ${VERIFY_ROW_KEYS.join(', ')} (via optional), in that order`);
       if (!isCa(v.ca)) err(`${e.name}: verify row ${row} names ${v.ca}, which is not a CA entry`);
+      else if (byName.get(v.ca).structural || byName.get(v.via)?.structural) err(`${e.name}: verify row ${row} names a structural (ML-DSA) CA, which openssl 3.0 cannot verify with`);
       if ('via' in v) {
         const via = byName.get(v.via);
         if (!via) err(`${e.name}: verify row ${row} names via ${v.via}, which is no certificate entry`);
@@ -505,6 +797,10 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
     err(`${at}: certificate must be exactly one CERTIFICATE PEM section ending in a line feed`);
     return;
   }
+  if (exp.structural) {
+    checkStructural(c, exp, at, err, byName, publicKeyOfKey);
+    return;
+  }
 
   // What openssl reads from the certificate, against the documented set.
   const certFile = file(`${exp.name}.crt`, c.certificate);
@@ -535,6 +831,12 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
   if (!/^\s*Version: 3 \(0x2\)/m.test(text)) err(`${at}: not an X.509 version 3 certificate`);
   const alg = keyAlgorithmOf(text);
   if (alg !== exp.key_algorithm) err(`${at}: openssl reads key algorithm ${alg}, documented ${exp.key_algorithm}`);
+  // A P-384 issuer signs with SHA-384 (ecdsa-with-SHA384, the pairing of
+  // S7b's ECDSA_NISTP384_SHA384), so a regeneration keeps that coverage.
+  if (EXPECTED_CERTIFICATES.find((e) => e.name === exp.issuer).key_algorithm === 'P-384') {
+    const sig = /Signature Algorithm: (\S+)/.exec(text)?.[1];
+    if (sig !== 'ecdsa-with-SHA384') err(`${at}: issued by the P-384 key ${exp.issuer}, signed with ${sig}, documented ecdsa-with-SHA384`);
+  }
 
   const extOut = openssl(['x509', '-in', certFile, '-noout', '-ext', 'subjectAltName,extendedKeyUsage,basicConstraints,keyUsage']).out;
   const exts = extensionsOf(extOut);
@@ -574,20 +876,153 @@ function checkCertificate(c, exp, at, err, byName, file, publicKeyOfKey, time) {
     }
   }
 
-  if (exp.role === 'ca') return;
-  if (typeof c.private_key !== 'string') {
-    err(`${at}: private_key must be a string`);
-    return;
-  }
-  const keySections = pemSections(c.private_key);
-  if (keySections.length !== 1 || keySections[0].label !== 'PRIVATE KEY' || keySections[0].pem !== c.private_key || !c.private_key.endsWith('\n')) {
-    err(`${at}: private_key must be exactly one PKCS#8 PRIVATE KEY section ending in a line feed`);
-    return;
-  }
+  if (exp.role === 'ca' || !privateKeySectionOk(c, at, err)) return;
   const keyPub = publicKeyOfKey(c.private_key);
   const certPub = openssl(['x509', '-in', certFile, '-noout', '-pubkey']).out;
   if (keyPub === null) err(`${at}: openssl cannot read the private key`);
   else if ((keyPub === certPub) !== exp.key_matches_certificate) err(`${at}: the private key ${keyPub === certPub ? 'matches' : 'does not match'} the certificate, documented ${exp.key_matches_certificate ? 'matching' : 'not matching'}`);
+}
+
+// A leaf's private_key is one PRIVATE KEY section ending in a line feed.
+function privateKeySectionOk(c, at, err) {
+  if (typeof c.private_key !== 'string') {
+    err(`${at}: private_key must be a string`);
+    return false;
+  }
+  const keySections = pemSections(c.private_key);
+  if (keySections.length !== 1 || keySections[0].label !== 'PRIVATE KEY' || keySections[0].pem !== c.private_key || !c.private_key.endsWith('\n')) {
+    err(`${at}: private_key must be exactly one PKCS#8 PRIVATE KEY section ending in a line feed`);
+    return false;
+  }
+  return true;
+}
+
+// The structural check of an ML-DSA entry (see the header): the
+// certificate's DER against the documented values, no openssl and no
+// crypto on ML-DSA.
+function checkStructural(c, exp, at, err, byName, publicKeyOfKey) {
+  let cert;
+  try {
+    cert = parseCertificate(derOfPem(c.certificate));
+  } catch (e) {
+    err(`${at}: the certificate's DER does not parse: ${e.message}`);
+    return;
+  }
+  const issuerExp = EXPECTED_CERTIFICATES.find((e) => e.name === exp.issuer);
+  if (cert.version !== 3) err(`${at}: not an X.509 version 3 certificate`);
+  if (cert.serial.toLowerCase() !== exp.serial.toLowerCase()) err(`${at}: the DER reads serial ${cert.serial}, documented ${exp.serial}`);
+  if (cert.subject.text !== exp.subject) err(`${at}: the DER reads subject ${JSON.stringify(cert.subject.text)}, documented ${JSON.stringify(exp.subject)}`);
+  if (cert.issuer.text !== issuerExp.subject) err(`${at}: the DER reads issuer ${JSON.stringify(cert.issuer.text)}, documented ${JSON.stringify(issuerExp.subject)} (${exp.issuer})`);
+  if (!cert.subject.utf8 || !cert.issuer.utf8) err(`${at}: the subject and issuer must be UTF8String values`);
+  const window = [cert.notBefore.iso, cert.notAfter.iso];
+  if (!same(window, exp.window)) err(`${at}: the DER reads validity ${window.join(' to ')}, documented ${exp.window.join(' to ')}`);
+  const times = [cert.notBefore.encoding, cert.notAfter.encoding];
+  const wantTimes = exp.window.map((t) => (Number(t.slice(0, 4)) < 2050 ? 'UTCTIME' : 'GENERALIZEDTIME'));
+  if (!same(times, wantTimes)) err(`${at}: validity encoded as ${times.join(', ')}, RFC 5280 wants ${wantTimes.join(', ')}`);
+
+  // Signature: the issuer's key algorithm, the same inside and outside the
+  // TBS, no parameters.
+  const wantSig = SIGNATURE_OIDS[issuerExp.key_algorithm];
+  if (cert.signatureAlgorithm.oid !== wantSig) err(`${at}: the DER reads signature algorithm ${oidLabel(cert.signatureAlgorithm.oid)}, documented ${oidLabel(wantSig)} (the ${issuerExp.key_algorithm} key of ${exp.issuer})`);
+  if (!cert.signatureAlgorithm.der.equals(cert.tbsSignature.der)) err(`${at}: the TBS signature algorithm ${oidLabel(cert.tbsSignature.oid)} differs from the certificate's ${oidLabel(cert.signatureAlgorithm.oid)}`);
+  if (cert.signatureAlgorithm.params !== null) err(`${at}: the signature algorithm must have no parameters`);
+  if (isMldsa(issuerExp.key_algorithm)) {
+    if (cert.signature.length !== SIGNATURE_BYTES[issuerExp.key_algorithm]) err(`${at}: the signature is ${cert.signature.length} bytes, an ${issuerExp.key_algorithm} signature ${SIGNATURE_BYTES[issuerExp.key_algorithm]}`);
+  } else {
+    // An openssl-made ECDSA CA's signature: node:crypto on P-256 only.
+    const issuerPem = byName.get(exp.issuer)?.certificate;
+    let ok = false;
+    try {
+      ok = verifySignature('sha256', cert.tbsDer, createPublicKey(issuerPem), cert.signature);
+    } catch {
+      ok = false;
+    }
+    if (!ok) err(`${at}: the ECDSA signature does not verify against ${exp.issuer}'s certificate`);
+  }
+
+  // The public key: the entry's algorithm, no parameters, its length.
+  const wantKey = KEY_OIDS[exp.key_algorithm];
+  if (cert.spki.algorithm.oid !== wantKey) err(`${at}: the DER reads key algorithm ${oidLabel(cert.spki.algorithm.oid)}, documented ${oidLabel(wantKey)}`);
+  else if (cert.spki.algorithm.params !== null) err(`${at}: the key algorithm must have no parameters`);
+  else if (cert.spki.publicKey.length !== PUBLIC_KEY_BYTES[exp.key_algorithm]) err(`${at}: the public key is ${cert.spki.publicKey.length} bytes, an ${exp.key_algorithm} key ${PUBLIC_KEY_BYTES[exp.key_algorithm]}`);
+
+  // Extensions: exactly the generator's, in its order, with the exact
+  // values.
+  const wantOids = [EXT.bc, EXT.ku, ...(exp.eku ? [EXT.eku] : []), ...(exp.san ? [EXT.san] : []), EXT.ski, EXT.aki];
+  const gotOids = cert.extensions.map((x) => x.oid);
+  if (!same(gotOids, wantOids)) err(`${at}: the DER reads the extensions ${gotOids.map((o) => EXT_NAMES.get(o) ?? o).join(', ') || '(none)'}, documented ${wantOids.map((o) => EXT_NAMES.get(o)).join(', ')}`);
+  const ext = (oid) => cert.extensions.find((x) => x.oid === oid);
+  const hex = (b) => Buffer.from(b).toString('hex');
+  const bc = ext(EXT.bc);
+  const wantBc = exp.is_ca ? `CA:TRUE, pathlen:${exp.pathlen}` : 'CA:FALSE';
+  if (!bc || !bc.critical || hex(bc.value) !== (exp.is_ca ? `30060101ff02010${exp.pathlen}` : '3000')) err(`${at}: basic constraints must be critical with ${wantBc}`);
+  const ku = ext(EXT.ku);
+  const wantKu = exp.is_ca ? 'Certificate Sign, CRL Sign' : 'Digital Signature';
+  if (!ku || !ku.critical || hex(ku.value) !== (exp.is_ca ? '03020106' : '03020780')) err(`${at}: key usage must be critical ${wantKu}`);
+  const ekuExt = ext(EXT.eku);
+  let eku = null;
+  if (ekuExt) {
+    try {
+      const buf = Buffer.from(ekuExt.value);
+      eku = derChildren(buf, derExpect(derRead(buf, 0), 0x30, 'ExtKeyUsageSyntax')).map((n) => EKU_OIDS.get(oidOf(n)) ?? oidOf(n));
+    } catch (e) {
+      eku = [`(unreadable: ${e.message})`];
+    }
+  }
+  if (!same(eku, exp.eku) || (ekuExt && ekuExt.critical)) err(`${at}: the DER reads extended key usage ${eku ? eku.join(', ') : '(none)'}${ekuExt?.critical ? ' (critical)' : ''}, documented ${exp.eku ? exp.eku.join(', ') : '(none)'}, not critical`);
+  const sanExt = ext(EXT.san);
+  let san = null;
+  if (sanExt) {
+    try {
+      san = sansOfDer(sanExt.value);
+    } catch (e) {
+      san = [`(unreadable: ${e.message})`];
+    }
+  }
+  const wantSan = exp.san ? exp.san.map(canonicalSan) : null;
+  if (!same(san, wantSan) || (sanExt && sanExt.critical)) err(`${at}: the DER reads subjectAltName ${san ? san.join(', ') : '(none)'}${sanExt?.critical ? ' (critical)' : ''}, documented ${wantSan ? wantSan.join(', ') : '(none)'}, not critical`);
+  // Key identifiers: the SKI is the SHA-1 of the public key; the AKI is
+  // the issuer certificate's SKI (keyIdentifier only), read from its DER.
+  const ski = ext(EXT.ski);
+  const wantSki = `0414${createHash('sha1').update(cert.spki.publicKey).digest('hex')}`;
+  if (!ski || ski.critical || hex(ski.value) !== wantSki) err(`${at}: the subject key identifier must be the SHA-1 of the public key, not critical`);
+  let keyId = null;
+  try {
+    const issuerCert = exp.issuer === exp.name ? cert : parseCertificate(derOfPem(byName.get(exp.issuer)?.certificate ?? ''));
+    const issuerSki = issuerCert.extensions.find((x) => x.oid === EXT.ski)?.value;
+    if (!issuerSki) throw new Error('it has no subject key identifier');
+    const buf = Buffer.from(issuerSki);
+    keyId = derExpect(derRead(buf, 0), 0x04, 'SubjectKeyIdentifier').body;
+    if (keyId.length !== 20) throw new Error(`its key identifier is ${keyId.length} bytes, not 20`);
+  } catch (e) {
+    err(`${at}: cannot read the key identifier of its issuer ${exp.issuer}: ${e.message}`);
+  }
+  // AuthorityKeyIdentifier ::= SEQUENCE { [0] keyIdentifier } (20 bytes).
+  const aki = ext(EXT.aki);
+  if (keyId && (!aki || aki.critical || hex(aki.value) !== `30168014${hex(keyId)}`)) err(`${at}: the authority key identifier must be the subject key identifier of ${exp.issuer}'s certificate alone, not critical`);
+
+  if (exp.role === 'ca' || !privateKeySectionOk(c, at, err)) return;
+  let key;
+  try {
+    key = parsePrivateKeyInfo(derOfPem(c.private_key));
+  } catch (e) {
+    err(`${at}: the private key's DER does not parse as PKCS#8: ${e.message}`);
+    return;
+  }
+  if (key.algorithm.oid !== wantKey) err(`${at}: the DER reads private key algorithm ${oidLabel(key.algorithm.oid)}, documented ${oidLabel(wantKey)}`);
+  else if (key.algorithm.params !== null) err(`${at}: the private key algorithm must have no parameters`);
+  else if (isMldsa(exp.key_algorithm)) {
+    // The seed form (RFC 9881: [0] IMPLICIT OCTET STRING of 32 bytes), as
+    // the generator's library writes it. Its match to the certificate is
+    // verified at generation time only.
+    if (key.privateKey.length !== 34 || key.privateKey[0] !== 0x80 || key.privateKey[1] !== 0x20) err(`${at}: the ML-DSA private key must be its 32-byte seed ([0] IMPLICIT OCTET STRING)`);
+  } else {
+    // Ed25519 (not ML-DSA): openssl reads the key's public key, which must
+    // be the certificate's SubjectPublicKeyInfo.
+    const keyPub = publicKeyOfKey(c.private_key);
+    if (keyPub === null) err(`${at}: openssl cannot read the private key`);
+    else if (derOfPem(keyPub).equals(cert.spki.der) !== exp.key_matches_certificate) err(`${at}: the private key ${exp.key_matches_certificate ? 'does not match' : 'matches'} the certificate, documented ${exp.key_matches_certificate ? 'matching' : 'not matching'}`);
+  }
 }
 
 // `openssl verify -attime` of certFile against the one anchor in caFile,
