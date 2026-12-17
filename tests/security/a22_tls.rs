@@ -56,7 +56,10 @@ use skyoauth_service::{
     admin_http::{ADMIN_ROUTES, INSTANCE_OPERATION, INSTANCE_OPERATIONS},
     persistence::{
         PgPool,
-        registry::{AdminRole, BootstrapRequest, bootstrap_instance},
+        registry::{
+            self, AdminRole, AdminRoleBindingChanges, BootstrapRequest, NewAdminCredential,
+            NewAdminIdentity, NewAdminRoleBinding, Status, bootstrap_instance,
+        },
     },
 };
 
@@ -722,4 +725,177 @@ async fn a22_pos_the_cross_certified_chain_authorizes_under_either_reference() {
         stage.assert_unauthenticated_presenting(other).await;
         stage.finish().await;
     }
+}
+
+/// A credential revoked after it read is the 401 of no peer over TLS:
+/// `client_ed25519` (under `client_ca`) and `client_ca2_ed25519` (under
+/// `client_ca_2`) are enrolled as instance `security_admin`s and read (200,
+/// the oneshot answer); after `crd_client_ed25519` is revoked, its handshake
+/// still completes (the chain is good) and both reads get the catalogue's
+/// 401, the oneshot no-peer answer modulo `date`, with every table and the
+/// audit chain's head unchanged by the refused reads, while the other
+/// credential still reads. The revoked credential's operator keeps its
+/// enabled identity and binding, so the refusal is the credential's.
+#[tokio::test]
+async fn a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls() {
+    let stage = stage().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, sec).await;
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    stage.assert_reads("client_ed25519").await;
+    stage.assert_reads("client_ca2_ed25519").await;
+    let revoked =
+        registry::test_support::revoke_admin_credential(&stage.pool, "crd_client_ed25519", at(2))
+            .await
+            .unwrap();
+    assert_eq!(
+        (revoked.status, revoked.revoked_at),
+        (Status::Disabled, Some(at(2)))
+    );
+    let before = ledger(&stage.pool).await;
+    stage
+        .assert_unauthenticated_presenting(&Presentation::leaf("client_ed25519"))
+        .await;
+    let after = ledger(&stage.pool).await;
+    assert_unchanged("the revoked credential's refused reads", &before, &after);
+    stage.assert_reads("client_ca2_ed25519").await;
+    stage.finish().await;
+}
+
+/// A credential created disabled, and the credential of a disabled
+/// identity, are the 401 of no peer over TLS: `client_p256`'s credential is
+/// created disabled (its identity and instance `security_admin` binding are
+/// enabled) and is refused at once; `client_ed25519` reads (200) and, after
+/// its identity `adm_client_ed25519` is disabled, is refused the same way,
+/// each answer the oneshot no-peer answer modulo `date`; the untouched
+/// `client_ca2_ed25519` still reads.
+#[tokio::test]
+async fn a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_401_of_no_peer() {
+    let stage = stage().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, sec).await;
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    enroll_with_disabled_credential(&stage, "client_p256").await;
+    stage
+        .assert_unauthenticated_presenting(&Presentation::leaf("client_p256"))
+        .await;
+    stage.assert_reads("client_ed25519").await;
+    let disabled =
+        registry::test_support::disable_admin_identity(&stage.pool, "adm_client_ed25519")
+            .await
+            .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+    let before = ledger(&stage.pool).await;
+    stage
+        .assert_unauthenticated_presenting(&Presentation::leaf("client_ed25519"))
+        .await;
+    stage
+        .assert_unauthenticated_presenting(&Presentation::leaf("client_p256"))
+        .await;
+    let after = ledger(&stage.pool).await;
+    assert_unchanged("the refused reads", &before, &after);
+    stage.assert_reads("client_ca2_ed25519").await;
+    stage.finish().await;
+}
+
+/// `leaf`'s operator `adm_<leaf>` with an enabled identity and instance
+/// `security_admin` binding and a credential created disabled.
+async fn enroll_with_disabled_credential(stage: &Stage, leaf: &str) {
+    let admin_id = format!("adm_{leaf}");
+    registry::test_support::create_admin_identity(
+        &stage.pool,
+        &NewAdminIdentity {
+            id: admin_id.clone(),
+            status: Status::Enabled,
+            created_at: at(0),
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_admin_credential(
+        &stage.pool,
+        &NewAdminCredential {
+            id: format!("crd_{leaf}"),
+            admin_id: admin_id.clone(),
+            public_identity: stage.identity(leaf),
+            trust_anchor_ref: CLIENT_CA_REF.into(),
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_admin_role_binding(
+        &stage.pool,
+        &NewAdminRoleBinding {
+            id: format!("rb_{leaf}"),
+            admin_id,
+            role: AdminRole::SecurityAdmin,
+            tenant_id: None,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A disabled role binding is the 403 of a usable credential without the
+/// role over TLS: `client_ed25519` reads as an instance `security_admin`
+/// (200); after `rb_client_ed25519` is disabled the same handshake gets the
+/// catalogue's `forbidden` on both reads, the oneshot answer of its identity
+/// modulo `date` and the same bytes as `client_p256`, an enabled credential
+/// enrolled as an instance `auditor` (not a 401: the credential is still
+/// usable), with the tables and audit head unchanged by the refused reads;
+/// `client_ca2_ed25519`, a `security_admin` under the other CA, still reads.
+#[tokio::test]
+async fn a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_the_role_over_tls() {
+    let stage = stage().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    let forbidden = wire_error("forbidden");
+    stage.enroll("client_ed25519", CLIENT_CA_REF, sec).await;
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    stage
+        .enroll(
+            "client_p256",
+            CLIENT_CA_REF,
+            Some((AdminRole::Auditor, None)),
+        )
+        .await;
+    stage.assert_reads("client_ed25519").await;
+    let binding = registry::test_support::update_admin_role_binding(
+        &stage.pool,
+        "rb_client_ed25519",
+        1,
+        &AdminRoleBindingChanges {
+            status: Status::Disabled,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+    let before = ledger(&stage.pool).await;
+    let identity = stage.identity("client_ed25519");
+    let off = stage.reads_as("client_ed25519", &READS).await;
+    let auditor = stage.reads_as("client_p256", &READS).await;
+    assert_eq!(off.len(), READS.len(), "{off:?}");
+    assert_eq!(auditor.len(), READS.len(), "{auditor:?}");
+    for ((uri, off), auditor) in READS.iter().zip(off).zip(auditor) {
+        let off = off.unwrap_or_else(|error| panic!("{uri}: {error:?}"));
+        let auditor = auditor.unwrap_or_else(|error| panic!("{uri}: {error:?}"));
+        assert_wire_error(&off, &forbidden, uri);
+        let oneshot = stage.oneshot(Some(&identity), uri, &[]).await;
+        same_answer_modulo_date(&off, &oneshot)
+            .unwrap_or_else(|diff| panic!("{uri}: TLS != oneshot:\n{diff}"));
+        same_answer_modulo_date(&off, &auditor)
+            .unwrap_or_else(|diff| panic!("{uri}: not the role-less 403:\n{diff}"));
+    }
+    let after = ledger(&stage.pool).await;
+    assert_unchanged("the disabled binding's refused reads", &before, &after);
+    stage.assert_reads("client_ca2_ed25519").await;
+    stage.finish().await;
 }

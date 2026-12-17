@@ -602,6 +602,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_pos_the_servers_identity_of_the_presented_key_is_the_leafs_canonical_identity",
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_credential_registered_under_reference_a_is_a_401_when_only_reference_b_verifies_the_chain",
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_pos_the_cross_certified_chain_authorizes_under_either_reference",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_401_of_no_peer",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_the_role_over_tls",
 ]
 
 [[scenario.stage]]
