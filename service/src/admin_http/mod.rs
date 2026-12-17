@@ -136,9 +136,13 @@
 //! leading operations whose PostgreSQL estimate (`row_to_json` of the
 //! object's members with the plan as text, and the ID, which only bounds
 //! what it loads) sums to at most 1 MiB, then leaves out the trailing ones
-//! the body as written does not fit. A page always holds its first
-//! operation, so a page body is at most 1 MiB except a single operation
-//! larger than that, which is listed alone (its `next` by the same rule).
+//! the body as written does not fit. So a page may end early on either
+//! cutoff, the estimate or the written size, and `next` is the signal to
+//! continue. A page always holds its first operation, so a page body is at
+//! most 1 MiB except a page of one operation, listed alone whatever its
+//! size (its `next` by the same rule). A stored operation without its whole
+//! digest envelope, among those a page reads, fails the whole page with
+//! 500 `server_error`.
 //! `plan` is the canonical text the digest preimage embeds, as a string
 //! (D29: a plan integer may exceed
 //! 2^53), `expires_at` the preimage's integer microseconds, and
@@ -492,9 +496,10 @@
 //! whatever its size, so a page body is at most 1 MiB except a single
 //! version larger than that, which is listed alone.
 //! Its `next` is the page's last ID exactly when a version follows it, and
-//! `null` otherwise: unlike the other lists, a full page with nothing
-//! behind it has `next` `null`, and a short page is the last only when its
-//! `next` is `null`; a client follows `next` until it is `null`. The page
+//! `null` otherwise: as for the trust sources list and the operation
+//! lists, a full page with nothing behind it has `next` `null`, and a
+//! short page is the last only when its `next` is `null`; a client follows
+//! `next` until it is `null`. The page
 //! is read without the key sets (the registry's version summaries: no
 //! statement selects `public_jwks`), and no version's `provenance` past
 //! the fetch bound is fetched (its size is measured in SQL). Each element

@@ -1185,6 +1185,164 @@ async fn a_page_ends_within_its_budget() {
     db.drop([pool]).await;
 }
 
+/// The sum of PostgreSQL's size estimates of the operations `ids`, as the
+/// list's fetch measures each (`row_to_json` of the object's members with
+/// the plan as text, plus the ID as a JSON string), on `pool`'s sessions.
+async fn estimated(pool: &PgPool, ids: &[&str]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(octet_length(row_to_json(o)::text) + octet_length(to_json(o.id)::text))::bigint \
+         FROM (SELECT id, tenant_id, actor_id, kind, request_digest, expected_revision, \
+         expires_at, immutable_plan::text AS plan, outcome, revision \
+         FROM administrative_operation WHERE id = ANY($1)) AS o",
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Inserts `op_q1` and then `op_q2` in `ten_b` by `adm_trust_b`, both with
+/// the stored `digest`, expiring at `at(expires)`, with `members` short plan
+/// members (`"m0000":0`, ...), and `op_q2`'s plan padded so that the page
+/// body holding both, after `op_b1` (nothing follows them), is `written`
+/// bytes as the server writes it: measured on the page of `op_q1` alone
+/// (before `op_q2` exists) and checked on the page of `op_q2` alone.
+async fn insert_pair(
+    pool: &PgPool,
+    router: &Router,
+    (digest, expires, members): (&[u8; 32], u64, usize),
+    written: usize,
+) {
+    const PATH: &str = "/admin/v1/tenants/ten_b/operations";
+    let plan = |pad: usize| {
+        let mut plan = object(json!({
+            "requester_credential_id": "crd_adm_trust_b",
+            "pad": "x".repeat(pad),
+        }));
+        for n in 0..members {
+            plan.insert(format!("m{n:04}"), json!(0));
+        }
+        plan
+    };
+    let op = |id: &str, pad: usize| {
+        let kind = "trust_source_update";
+        let tenant = Some("ten_b");
+        operation(
+            id,
+            tenant,
+            "adm_trust_b",
+            kind,
+            expires,
+            plan(pad),
+            Some(digest.to_vec()),
+        )
+    };
+    // A page of one with `next` `null`, and of two.
+    let (one, two) = (
+        r#"{"operations":[],"next":null}"#.len(),
+        r#"{"operations":[,],"next":null}"#.len(),
+    );
+    insert(pool, &op("op_q1", 0)).await;
+    let alone = get(router, KEY_SEC, &format!("{PATH}?after=op_b1")).await;
+    assert_eq!(page(&alone), (vec!["op_q1".to_owned()], None));
+    let first = alone.body.len() - one;
+    // `op_q2` is `op_q1` but for its ID's last digit and the pad, so its
+    // object is `pad` bytes longer.
+    let pad = written - two - 2 * first;
+    insert(pool, &op("op_q2", pad)).await;
+    let second = get(router, KEY_SEC, &format!("{PATH}?after=op_q1")).await;
+    assert_eq!(page(&second), (vec!["op_q2".to_owned()], None));
+    assert_eq!(second.body.len() - one, first + pad);
+    assert_eq!(two + first + (first + pad), written);
+}
+
+/// The page is cut by its body as written, not only by PostgreSQL's
+/// estimate: two operations whose estimates fit the 1 MiB budget together
+/// but whose page body, as written, is one byte over it come in two pages,
+/// the first holding the first operation, its `next` that operation's ID,
+/// the second the other, so the pages neither skip nor repeat one. The
+/// fixture: with `bytea_output` `escape`, PostgreSQL writes a printable
+/// 32-byte digest in 32 characters, not the 43 of its base64url, and an
+/// expiry on a whole second without a fraction, so the estimate is smaller
+/// than the written object.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_page_is_cut_by_its_written_size() {
+    const BUDGET: usize = 1_048_576;
+    let (db, pool) = seeded().await;
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET bytea_output = escape', \
+         current_database()); END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // New sessions, with the setting.
+    let escaped = db.pool().await;
+    let router = router(&escaped);
+    let digest = b"abcdefghijklmnopqrstuvwxyz012345";
+    // `T0 + expires` is a whole second, after the clock's now.
+    let expires = DAY - 123_456;
+    assert_eq!((T0 + expires) % 1_000_000, 0);
+    insert_pair(&escaped, &router, (digest, expires, 0), BUDGET + 1).await;
+    let estimate = estimated(&escaped, &["op_q1", "op_q2"]).await;
+    assert!(estimate <= i64::try_from(BUDGET).unwrap(), "{estimate}");
+    for key in [KEY_SEC, KEY_TRUST_B] {
+        for query in ["", "&limit=500"] {
+            let uri = format!("/admin/v1/tenants/ten_b/operations?after=op_b1{query}");
+            let first = get(&router, key, &uri).await;
+            assert!(first.body.len() <= BUDGET, "{uri}: {}", first.body.len());
+            let expected = (vec!["op_q1".to_owned()], Some("op_q1".to_owned()));
+            assert_eq!(page(&first), expected, "{key} {uri}");
+            let uri = format!("/admin/v1/tenants/ten_b/operations?after=op_q1{query}");
+            let expected = (vec!["op_q2".to_owned()], None);
+            assert_eq!(
+                page(&get(&router, key, &uri).await),
+                expected,
+                "{key} {uri}"
+            );
+        }
+    }
+    db.drop([pool, escaped]).await;
+}
+
+/// The fetch is bounded by PostgreSQL's estimate too: two operations whose
+/// page body, as written, is exactly the 1 MiB budget, but whose estimates
+/// do not fit it together (each of their many plan members costs the
+/// estimate two bytes more, the spaces PostgreSQL writes after each `:`
+/// and `,` of a `jsonb`), come in two pages, the first holding the first
+/// operation, its `next` that operation's ID.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_page_is_cut_by_its_estimate() {
+    const BUDGET: usize = 1_048_576;
+    let (db, pool) = seeded().await;
+    let router = router(&pool);
+    let digest = &[0xd1; 32];
+    insert_pair(&pool, &router, (digest, DAY, 2_000), BUDGET).await;
+    let estimate = estimated(&pool, &["op_q1", "op_q2"]).await;
+    assert!(estimate > i64::try_from(BUDGET).unwrap(), "{estimate}");
+    for key in [KEY_SEC, KEY_TRUST_B] {
+        for query in ["", "&limit=500"] {
+            let uri = format!("/admin/v1/tenants/ten_b/operations?after=op_b1{query}");
+            let expected = (vec!["op_q1".to_owned()], Some("op_q1".to_owned()));
+            assert_eq!(
+                page(&get(&router, key, &uri).await),
+                expected,
+                "{key} {uri}"
+            );
+            let uri = format!("/admin/v1/tenants/ten_b/operations?after=op_q1{query}");
+            let expected = (vec!["op_q2".to_owned()], None);
+            assert_eq!(
+                page(&get(&router, key, &uri).await),
+                expected,
+                "{key} {uri}"
+            );
+        }
+    }
+    db.drop([pool]).await;
+}
+
 /// The error bodies reachable through these routes, end to end: 400 for a
 /// malformed query, 500 for a broken row in the caller's view (and 404 for
 /// the same row outside it), 503 for an unavailable store; never a value of

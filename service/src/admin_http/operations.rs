@@ -132,8 +132,8 @@ pub(super) struct PageBody {
 }
 
 /// The page budget of the operation lists: 1 MiB, the most bytes a page
-/// body holds, measured as [`trimmed`] writes it, but for a single
-/// operation larger than that, which is listed alone. The same number
+/// body holds, measured as [`trimmed`] writes it, except a page of one
+/// operation, listed alone whatever its size. The same number
 /// bounds what [`list_operations_in`] fetches, by PostgreSQL's estimate of
 /// each operation. A plan has no bound of its own in the database (only
 /// the write bodies bound it, up to 128 KiB for a keyset version create,

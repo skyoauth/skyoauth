@@ -1625,3 +1625,77 @@ async fn open_operations_are_fetched_within_their_budget() {
     assert!(open.more);
     db.drop([pool]).await;
 }
+
+/// The size estimate of each open operation, as the fetch first measured
+/// it: `row_to_json` of the object's members with the plan cast to text
+/// under the `LIMIT`, plus the ID as a JSON string. The fetch now casts the
+/// plan above the `LIMIT` only, and its sizes must stay the same.
+const SIZES_AS_BEFORE: &str = "SELECT o.id, \
+     (octet_length(row_to_json(o)::text) + octet_length(to_json(o.id)::text))::bigint \
+     FROM (SELECT id, tenant_id, actor_id, kind, request_digest, expected_revision, \
+     expires_at, immutable_plan::text AS plan, outcome, revision \
+     FROM administrative_operation WHERE id = ANY($1)) AS o ORDER BY o.id COLLATE \"C\"";
+
+/// The fetch measures each operation exactly as before: for every prefix
+/// of a tenant's and of the instance's open operations, a budget of the
+/// sum of their sizes by [`SIZES_AS_BEFORE`] fetches that prefix (and says
+/// more follow), and one byte less fetches one fewer, so each size is the
+/// same, byte for byte, for plans with escapes, non-ASCII text, nested
+/// members and large numbers.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn open_operation_sizes_are_measured_as_before() {
+    let (db, pool) = seeded().await;
+    let plans = [
+        json!({"id": "a", "pad": "x".repeat(300)}),
+        json!({"quote": "\"\\/\u{1}\t", "text": "é😀", "nested": {"list": [1, 2.5, null, true]}}),
+        json!({"big": 1_152_921_504_606_846_976_u64, "neg": -7, "f": 1.5e300, "empty": {}}),
+        json!({"members": (0..40).map(|n| (format!("m{n}"), json!(n))).collect::<serde_json::Map<_, _>>()}),
+    ];
+    let kind = "trust_source_create";
+    for (tenant, actor, prefix) in [
+        (Some("ten_a"), "adm_req", "op_t"),
+        (None, "adm_sec1", "op_i"),
+    ] {
+        let mut ids = Vec::new();
+        for (n, plan) in plans.iter().enumerate() {
+            let id = format!("{prefix}{n}");
+            let mut new = new_operation(&id, tenant, actor, kind, None);
+            new.immutable_plan = object(plan.clone());
+            new.expected_revision = i64::try_from(n).unwrap() * 1_000_003;
+            new.request_digest = (0..32).map(|b| b * 8).collect();
+            create(&pool, &new, "administrative_operation.create", &id)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let sizes: Vec<(String, i64)> = sqlx::query_as(SIZES_AS_BEFORE)
+            .bind(&ids)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            sizes.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        let mut sum = 0;
+        for (taken, (_, size)) in sizes.iter().enumerate() {
+            sum += size;
+            let all = taken + 1 == ids.len();
+            let page = registry::Page::first(10);
+            assert_eq!(
+                open_ids(&pool, tenant, None, page, sum).await,
+                (ids[..=taken].to_vec(), !all),
+                "{prefix} {sum}"
+            );
+            if taken > 0 {
+                assert_eq!(
+                    open_ids(&pool, tenant, None, page, sum - 1).await,
+                    (ids[..taken].to_vec(), true),
+                    "{prefix} {sum}"
+                );
+            }
+        }
+    }
+    db.drop([pool]).await;
+}

@@ -364,13 +364,20 @@ macro_rules! open_operations {
 /// (PostgreSQL writes the plan's `jsonb` with a space after each `:` and
 /// `,`, the digest as hex and the expiry as a timestamp, so the estimate is
 /// mostly larger). No row's `jsonb` reaches the caller.
+///
+/// The plan is cast to its text only above the `LIMIT`, in the lateral
+/// `p`: the inner subquery carries the stored `jsonb` as is, so a plan that
+/// sorts the candidates under the `LIMIT` sorts the rows as stored and
+/// writes the text of the at most `$limit` rows it keeps, not of every
+/// candidate. `p` has the members of the object, by the same names and in
+/// the same order, so its `row_to_json` is the row's as before.
 macro_rules! open_probe {
     ($tenant:literal, $time:literal, $kinds:literal, $actor:literal, $after:literal, $limit:literal) => {
         concat!(
-            "SELECT o.id, \
-             (octet_length(row_to_json(o)::text) + octet_length(to_json(o.id)::text))::bigint \
+            "SELECT p.id, \
+             (octet_length(row_to_json(p)::text) + octet_length(to_json(p.id)::text))::bigint \
              FROM (SELECT id, tenant_id, actor_id, kind, request_digest, expected_revision, \
-             expires_at, immutable_plan::text AS plan, outcome, revision \
+             expires_at, immutable_plan, outcome, revision \
              FROM administrative_operation WHERE ",
             open_operations!($tenant, $time, $kinds, $actor),
             " AND (",
@@ -379,7 +386,10 @@ macro_rules! open_probe {
             $after,
             " COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT ",
             $limit,
-            ") AS o ORDER BY o.id COLLATE \"C\""
+            ") AS o CROSS JOIN LATERAL (SELECT o.id, o.tenant_id, o.actor_id, o.kind, \
+             o.request_digest, o.expected_revision, o.expires_at, \
+             o.immutable_plan::text AS plan, o.outcome, o.revision) AS p \
+             ORDER BY p.id COLLATE \"C\""
         )
     };
 }
@@ -978,7 +988,8 @@ mod tests {
     }
 
     /// The open operations' probe returns each row's ID and size only, the
-    /// plan as its text, after the cursor and at most the limit; the rows
+    /// plan as its text, after the cursor and at most the limit, casting the
+    /// plan above the `LIMIT` only; the rows
     /// statement restates the whole predicate of the probe, so it returns
     /// no row the probe could not have listed, and takes the IDs as an
     /// array. The instance's pair is the tenant's with `tenant_id IS NULL`
@@ -998,23 +1009,27 @@ mod tests {
                 "$4",
             ),
         ] {
-            assert!(
-                probe.starts_with(
-                    "SELECT o.id, (octet_length(row_to_json(o)::text) \
-                     + octet_length(to_json(o.id)::text))::bigint FROM (SELECT id, tenant_id, \
+            assert_eq!(
+                probe,
+                format!(
+                    "SELECT p.id, (octet_length(row_to_json(p)::text) \
+                     + octet_length(to_json(p.id)::text))::bigint FROM (SELECT id, tenant_id, \
                      actor_id, kind, request_digest, expected_revision, expires_at, \
-                     immutable_plan::text AS plan, outcome, revision \
-                     FROM administrative_operation WHERE "
-                ),
-                "{probe}"
+                     immutable_plan, outcome, revision \
+                     FROM administrative_operation \
+                     WHERE {predicate} AND ({after}::text IS NULL OR id > {after} COLLATE \"C\") \
+                     ORDER BY id COLLATE \"C\" LIMIT {limit}) AS o \
+                     CROSS JOIN LATERAL (SELECT o.id, o.tenant_id, o.actor_id, o.kind, \
+                     o.request_digest, o.expected_revision, o.expires_at, \
+                     o.immutable_plan::text AS plan, o.outcome, o.revision) AS p \
+                     ORDER BY p.id COLLATE \"C\""
+                )
             );
-            assert!(
-                probe.ends_with(&format!(
-                    "WHERE {predicate} AND ({after}::text IS NULL OR id > {after} COLLATE \"C\") \
-                     ORDER BY id COLLATE \"C\" LIMIT {limit}) AS o ORDER BY o.id COLLATE \"C\""
-                )),
-                "{probe}"
-            );
+            // The plan's text is written only above the `LIMIT`: the
+            // subquery under it carries the stored `jsonb`, uncast.
+            let (inner, outer) = probe.split_once(" AS o ").unwrap();
+            assert!(!inner.contains("::text AS plan"), "{inner}");
+            assert!(outer.contains("o.immutable_plan::text AS plan"), "{outer}");
             assert_eq!(
                 rows,
                 format!(
