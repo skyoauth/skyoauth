@@ -41,12 +41,13 @@
 //!   enrollment, and, to reconcile a restore or a bootstrap of unknown
 //!   outcome, the verdict and the next step.
 //!
-//! One remote command, `remote status` (Unix only), is the first part of
-//! the D3 provisioning client (`docs/proposals/operator-cli-remote.md`,
-//! S9a): it checks its connection flags and reads and checks the client
-//! credential's files (`--ca`, `--cert`, and `--key`, a private key read
-//! from that file only, never shown), then, with no TLS client built yet,
-//! ends with exit 6, no connection made.
+//! One remote command, `remote status` (Unix only), is the first of the D3
+//! provisioning client (`docs/proposals/operator-cli-remote.md`, S9a): it
+//! checks its connection flags and reads and checks the client credential's
+//! files (`--ca`, `--cert`, and `--key`, a private key read from that file
+//! only, never shown), then reads the admin listener's instance identity
+//! over mutual TLS and compares it with `--instance-id`. A read changes
+//! nothing: it never exits 5.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -101,7 +102,9 @@ use args::Command;
 const EXIT_OK: u8 = 0;
 
 /// An artifact was refused: a check failed, an artifact is not what it
-/// must be, `sign` refused to sign, or a seed file's bytes are not a seed.
+/// must be, `sign` refused to sign, or a seed file's bytes are not a seed;
+/// for `remote status`, a credential's contents, a catalogue error of the
+/// server, or another instance ID.
 const EXIT_REFUSED: u8 = 1;
 
 /// The command line is wrong: an unknown command or flag, a flag missing,
@@ -130,12 +133,12 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// to issue again. Also a write that committed but that no channel could
 /// say so: its output and error output both could not be written, or an
 /// issue whose `--out` could not be written and whose error output could
-/// not be either. `preview` and `status` never exit 5.
+/// not be either. `preview`, `status` and `remote status` never exit 5.
 const EXIT_UNKNOWN: u8 = 5;
 
 /// Nothing was changed by this command: the request was not sent, or the
-/// reply of a `preview` or a `status` cannot be believed (they change no
-/// row). The same command may be run again.
+/// reply of a `preview`, a `status` or a `remote status` cannot be believed
+/// (they change no row). The same command may be run again.
 const EXIT_UNCHANGED: u8 = 6;
 
 /// The line after the message of [`EXIT_UNCHANGED`]: what to do next.

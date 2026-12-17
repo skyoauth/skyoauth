@@ -64,6 +64,51 @@ const NOW: i64 = EXPIRES_AT - 300_000_000;
 /// The usage hint after every usage error.
 const HINT: &str = "Run `skyoauth-operator --help` for the usage.\n";
 
+/// The start of a `remote status --verbose` step line on standard error.
+const STEP_PREFIX: &str = "skyoauth-operator: step: ";
+
+/// The steps a step line may name.
+const STEPS: [&str; 5] = ["resolve", "connect", "handshake", "checks", "instance read"];
+
+/// Whether `line` is a step line: [`STEP_PREFIX`], then one of [`STEPS`] or
+/// `response` and a three-digit status.
+fn is_step_line(line: &str) -> bool {
+    let Some(step) = line.strip_prefix(STEP_PREFIX) else {
+        return false;
+    };
+    STEPS.contains(&step)
+        || step.strip_prefix("response ").is_some_and(|status| {
+            status.len() == 3 && status.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+#[test]
+fn a_step_line_is_matched_whole() {
+    for line in [
+        "skyoauth-operator: step: resolve",
+        "skyoauth-operator: step: instance read",
+        "skyoauth-operator: step: response 200",
+        "skyoauth-operator: step: response 999",
+    ] {
+        assert!(is_step_line(line), "{line}");
+    }
+    for line in [
+        "skyoauth-operator: step: ",
+        "skyoauth-operator: step: resolve ",
+        "skyoauth-operator: step: Resolve",
+        "skyoauth-operator: step: instance",
+        "skyoauth-operator: step: response 20",
+        "skyoauth-operator: step: response 2000",
+        "skyoauth-operator: step: response 2x0",
+        "skyoauth-operator: step: response +20",
+        "skyoauth-operator: steps: resolve",
+        "skyoauth-operator: remote status: refused by the server: forbidden",
+        "step: resolve",
+    ] {
+        assert!(!is_step_line(line), "{line}");
+    }
+}
+
 /// A fresh directory under the system's temporary directory, removed when
 /// dropped.
 struct TempDir(PathBuf);
@@ -167,9 +212,18 @@ fn run_up_to<S: AsRef<OsStr>>(dir: Option<&Path>, arguments: &[S], highest: i32)
         stdout: String::from_utf8(output.stdout).unwrap(),
         stderr: String::from_utf8(output.stderr).unwrap(),
     };
-    assert_eq!(run.code == 0, run.stderr.is_empty(), "{run:?}");
-    if run.code != 0 {
-        assert!(run.stderr.starts_with("skyoauth-operator: "), "{run:?}");
+    // `remote status --verbose` writes its step lines to standard error,
+    // first, whatever its result: they are not an error. No other run
+    // writes one.
+    let arguments: Vec<&OsStr> = arguments.iter().map(AsRef::as_ref).collect();
+    let verbose_remote = arguments.starts_with(&[OsStr::new("remote"), OsStr::new("status")])
+        && arguments.contains(&OsStr::new("--verbose"));
+    let mut lines = run.stderr.lines().peekable();
+    while verbose_remote && lines.next_if(|line| is_step_line(line)).is_some() {}
+    let errors: Vec<&str> = lines.collect();
+    assert_eq!(run.code == 0, errors.is_empty(), "{run:?}");
+    if let Some(first) = errors.first() {
+        assert!(first.starts_with("skyoauth-operator: "), "{run:?}");
     }
     for needle in secrets() {
         assert!(
