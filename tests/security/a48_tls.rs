@@ -462,7 +462,9 @@ async fn a48_neg_self_approval_over_tls_is_forbidden_and_writes_nothing() {
 /// `ten_a`'s path, the cancel of `op_a1` by [`REQUESTER`], an instance
 /// `security_admin` but not `ten_a`'s `trust_admin` (the cancel's role is
 /// the path's), is 403 and writes nothing; its requester `adm_trust_a`
-/// then cancels it (200 `cancelled`).
+/// then cancels it (200 `cancelled`), and [`APPROVER`]'s exact approve
+/// echo on that route is 409 `not_approvable`, writing nothing (so the
+/// tenant approve route is no blanket 403 for the self-approval probe).
 #[tokio::test]
 async fn a48_neg_cancel_and_reject_authority_over_tls() {
     let stage = stage().await;
@@ -515,6 +517,22 @@ async fn a48_neg_cancel_and_reject_authority_over_tls() {
         stage.read(&tenant_operation_uri()).await["outcome"],
         "cancelled"
     );
+    // The distinct approver's valid echo on the same tenant route is the
+    // 409 of the settled operation, not a 403: the tenant approve is
+    // reachable by an approver who is not the requester, so the self-approval
+    // 403 above is the requester's own and no blanket denial of the route.
+    let echo = json!({
+        "request_digest": seeded["request_digest"],
+        "expected_revision": seeded["expected_revision"],
+    });
+    stage
+        .assert_refused(
+            APPROVER,
+            act(TENANT_APPROVE, TENANT_OP, &echo.to_string()),
+            "not_approvable",
+            "the distinct security_admin's approve of the cancelled op_a1",
+        )
+        .await;
     stage.finish().await;
 }
 
