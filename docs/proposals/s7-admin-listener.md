@@ -737,8 +737,9 @@ section 2 and 4. Still open, each with a recommendation:
 7. **Prefer X25519MLKEM768 on the admin listener after PR 1?** For the
    owner, informational (item 13); recommended: decide with PR 1.
    Default accepted with PR 1 (#356; see question 16, O13, in 7.6):
-   the listener enables X25519MLKEM768 and X25519 and does not refuse a
-   classical client; hybrid-only stays open.
+   the listener enables exactly X25519MLKEM768 and X25519, does not
+   refuse a classical client that offers X25519, and refuses a NIST-only
+   client (P-256 and P-384 only); hybrid-only stays open.
 
 Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
 (2026-12-12), 16 the owner's.
@@ -863,20 +864,56 @@ The acceptor's flow, in order:
    `rustls::crypto::aws_lc_rs::default_provider()` with its
    default cipher suites (item 13) and 7.2's narrowed signature
    verification (7.2). Its key exchange groups (questions 7 and 16, O13;
-   the default accepted by the owner with #356, 7.6): X25519MLKEM768 and
-   X25519, the hybrid group first in the listener's own list. That order
-   does not decide the group: a `rustls` 0.23.46 server builds the
-   candidate list in the **client's** order and takes the first group it
-   also supports (read in `server/hs.rs`, `choose_suite_and_kx_group`:
-   the loop over the client's groups, then the first supported one;
-   `ignore_client_order` applies to cipher suites only). So a client
-   that offers X25519MLKEM768 first negotiates it; a client that offers
-   X25519 first negotiates X25519 (with a HelloRetryRequest if it sent
-   no X25519 key share). Moving the hybrid group first in the listener's
-   list, as #356's `tls_provider` does for the audit sink's client
+   the default accepted by the owner with #356, 7.6): exactly
+   X25519MLKEM768 and X25519, the hybrid group first in the listener's
+   own list, and no other group (no P-256, P-384 or other NIST group:
+   the decision below). That order does not decide the group: a
+   `rustls` 0.23.46 server builds the candidate list in the
+   **client's** order and takes the first group it also supports (read
+   in `server/hs.rs`, `choose_suite_and_kx_group`: the loop over the
+   client's groups, then the first supported one;
+   `ignore_client_order` applies to cipher suites only). So, by the
+   client's list:
+   - **hybrid first** (X25519MLKEM768 before X25519): negotiates
+     X25519MLKEM768;
+   - **classical first** (X25519 listed before X25519MLKEM768, or
+     X25519 without it): negotiates X25519, even when the client also
+     lists the hybrid group second; it is not refused;
+   - a client that lists a group outside the two first (P-256, say)
+     and then one of the two gets that one, after a HelloRetryRequest
+     if it sent no key share for it;
+   - **classical NIST-only** (a client that omits **both**
+     X25519MLKEM768 and X25519, such as one offering only P-256 and
+     P-384): no group in common, the handshake is refused
+     (`PeerIncompatible::NoKxGroupsInCommon`). Only such a client lacks
+     a common group.
+
+   S7b-3's test `the_client_order_picks_between_the_two_groups`
+   (`service/src/admin_http/serve/tls.rs`) pins each case: a
+   hybrid-first client gets X25519MLKEM768, `[X25519, X25519MLKEM768]`
+   gets X25519, `[P-256, X25519]` gets X25519 after a
+   HelloRetryRequest, and `[P-256, P-384]` is refused with
+   `NoKxGroupsInCommon`.
+
+   **Decision: NIST-only clients are refused** (the default; owner-visible,
+   O13, 7.6 question 16). The admin listener serves operator clients
+   only: the remote operator client (S9a) and other `rustls` clients on
+   the `aws-lc-rs` defaults, which all offer X25519. This is about key
+   exchange, not identities: the rule that every algorithm is allowed
+   by default concerns enrolled identities (the signature algorithm
+   policy) and does not apply to TLS groups (TLS is outside the policy,
+   U4). It is a compatibility choice for the owner, reversible by adding
+   P-256 and P-384 after the two groups (S7b-3's test changes with it).
+
+   Moving the hybrid group first in the listener's list, as #356's
+   `tls_provider` does for the audit sink's client
    (`service/src/audit_sink/config.rs`), changes nothing against a
-   classical-first client; only removing X25519 (hybrid-only) would,
-   and that would refuse such a client: not decided (O13, 7.6).
+   classical-first client. Only a hybrid-only listener (X25519MLKEM768
+   alone) would: it would refuse every client that does not offer
+   X25519MLKEM768 at all (X25519 without it, or NIST groups only), and
+   a client listing X25519 first and the hybrid group second would then
+   get X25519MLKEM768 after a HelloRetryRequest (inferred from the same
+   code, not tested). Not decided (O13, 7.6).
 4. **ALPN.** `rustls` refuses a client that offers ALPN without
    `http/1.1` (`NoApplicationProtocol` alert, read in `server/hs.rs`) and
    accepts a client that offers no ALPN at all. **Ruled (lead,
@@ -1496,7 +1533,9 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    completes the handshake on X25519, and a client that offers
    X25519MLKEM768 first completes it on X25519MLKEM768 (each asserted
    on the negotiated group, as `audit_sink/validate.rs` does for the
-   sink);
+   sink), and a client offering only P-256 and P-384 is refused with
+   `NoKxGroupsInCommon` (S7b-3's `the_client_order_picks_between_the_two_groups`,
+   7.1 item 3);
    the CertificateRequest carries no CA names (Q14) and its
    `signature_algorithms` is exactly the full advertised list of 7.2, all
    10 schemes (ruled, Q12), in the issuer-chain handshakes above too. The
@@ -1608,17 +1647,26 @@ The instance-identity route (section 6, step 5) is independent of these.
     for O11-13" on 2026-12-13 (recorded on #356), and X25519MLKEM768
     preferred is the owner's earlier ruling (relayed by the lead). What
     that default means, given that a `rustls` server follows the
-    client's group order (7.1 item 3): the listener enables
+    client's group order (7.1 item 3): the listener enables exactly
     X25519MLKEM768 and X25519, the hybrid group first in its own list
     (which only matters for completeness, not for what is negotiated); a
     client that offers the hybrid group first negotiates it (the remote
     operator client is meant to, S9a; [the client
     note](operator-cli-remote.md) leaves its order to S9a); a client that
-    offers X25519 first negotiates X25519; the listener does **not**
-    refuse classical clients. **Not decided:** hybrid-only (enabling
-    X25519MLKEM768 alone), which would refuse every client that does not
-    offer it. An explicit open choice for the owner; the default is not
-    hybrid-only. S7b-3 tests both behaviours (7.5 item 4).
+    lists X25519 first negotiates X25519, even if it also lists the
+    hybrid group second; the listener does **not** refuse classical
+    clients that offer X25519. **Decided with that default
+    (owner-visible):** classical NIST-only clients (offering neither
+    X25519MLKEM768 nor X25519, such as P-256 and P-384 only) are
+    refused, since the listener serves operator clients only, which
+    offer X25519 (7.1 item 3). A key exchange choice, not an identity
+    one: the "every algorithm allowed by default" rule is about enrolled
+    identities. Reversible by adding the NIST groups. **Not decided:**
+    hybrid-only (enabling X25519MLKEM768 alone), which would refuse every
+    client that does not offer it. An explicit open choice for the
+    owner; the default is not hybrid-only. S7b-3's test
+    `the_client_order_picks_between_the_two_groups` pins the hybrid-first,
+    classical-first and NIST-only outcomes (7.1 item 3, 7.5 item 4).
 
 ## Not verified
 
