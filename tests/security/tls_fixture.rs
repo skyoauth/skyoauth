@@ -1,5 +1,6 @@
 //! The real admin listener for the stages over mutual TLS
-//! (`security::a22_tls` and `security::a49_tls`;
+//! (`security::a22_tls`, `security::a22_tls_write_refusals` and
+//! `security::a49_tls`;
 //! docs/proposals/s7-admin-listener.md, 7.5 step 6):
 //! a helper module of the `pg` target, not a scenario (no test, no name
 //! matching `a\d\d_`). It names the service's types, which the client
@@ -57,6 +58,7 @@ use rustls::ClientConfig;
 use serde_json::{Map, Value};
 use skyoauth_service::{
     admin_http::{AdminListener, AdminState, admin_router},
+    ids::IdGenerator,
     persistence::{
         PgPool,
         registry::{
@@ -146,6 +148,18 @@ impl ServedListener {
     /// tests' clock. `pool` must hold at least [`MIN_SERVED_CONNECTIONS`]
     /// connections.
     pub(crate) async fn start(pool: &PgPool, bundles: &[(&str, &[&str])]) -> Self {
+        Self::start_with_ids(pool, bundles, None).await
+    }
+
+    /// [`ServedListener::start`] whose state generates the writes' IDs with
+    /// `ids` when given (`AdminState::with_ids`; the state's own random IDs
+    /// otherwise), so two stages that send the same writes get the same
+    /// answers (`security::a22_tls_write_refusals`).
+    pub(crate) async fn start_with_ids(
+        pool: &PgPool,
+        bundles: &[(&str, &[&str])],
+        ids: Option<Arc<dyn IdGenerator>>,
+    ) -> Self {
         let connections = pool.options().get_max_connections();
         assert!(
             connections >= MIN_SERVED_CONNECTIONS,
@@ -202,7 +216,10 @@ impl ServedListener {
             panic!("one bound address: {addrs:?}")
         };
         let (stop, stopped) = oneshot::channel::<()>();
-        let state = AdminState::new(pool.clone(), Arc::new(FixedClock));
+        let mut state = AdminState::new(pool.clone(), Arc::new(FixedClock));
+        if let Some(ids) = ids {
+            state = state.with_ids(ids);
+        }
         let task = tokio::spawn(bound.serve(state, async move {
             // A dropped sender stops it too.
             let _ = stopped.await;

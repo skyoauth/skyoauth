@@ -628,10 +628,11 @@ impl Stage {
         }
     }
 
-    /// The controls after a lever on `ten_a`'s `trust_admin`: `ten_b`'s
-    /// readers and `ten_a`'s second `trust_admin` read their own paths.
-    async fn assert_others_read(&self) {
-        for reader in [&READERS[1], &READERS[3], &READERS[4]] {
+    /// The controls after a lever on `affected`: every other reader of the
+    /// fixture (`ten_a`'s second `trust_admin` and auditor, `ten_b`'s
+    /// readers) reads its own paths.
+    async fn assert_others_read(&self, affected: &Reader) {
+        for reader in READERS.iter().filter(|reader| reader.name != affected.name) {
             let uris = reader_uris(reader);
             let answers = self.gets(reader.leaf, &uris).await;
             self.assert_reader_reads(reader, &answers, reader.who);
@@ -683,15 +684,7 @@ async fn a49_neg_a_revoked_credential_or_disabled_identity_of_a_tenant_admin_is_
         };
         let (before, changed, open) = stage.gets_across(reader.leaf, &uris, ledger_lever).await;
         stage.assert_reader_reads(reader, &before, &format!("{lever}: before"));
-        let fresh = {
-            let config = client_config(&stage.tls, Some(&presented(reader.leaf)));
-            let requests = uris.iter().map(|uri| Request::get(uri)).collect();
-            let results = exchanges(stage.listener.address(), config, requests).await;
-            results
-                .into_iter()
-                .map(|result| result.expect("a fresh handshake still completes"))
-                .collect::<Vec<_>>()
-        };
+        let fresh = stage.gets(reader.leaf, &uris).await;
         for (connection, after) in [("the open connection", &open), ("a new handshake", &fresh)] {
             stage
                 .assert_refused(
@@ -709,7 +702,7 @@ async fn a49_neg_a_revoked_credential_or_disabled_identity_of_a_tenant_admin_is_
             &changed,
             &ledger_after,
         );
-        stage.assert_others_read().await;
+        stage.assert_others_read(reader).await;
         stage.finish().await;
     }
 }
@@ -772,10 +765,7 @@ async fn a49_neg_a_disabled_binding_of_a_tenant_admin_is_the_403_of_no_tenant_ov
         &changed,
         &ledger_after,
     );
-    for other in [&READERS[1], &READERS[3], &READERS[4]] {
-        let answers = stage.gets(other.leaf, &reader_uris(other)).await;
-        stage.assert_reader_reads(other, &answers, other.who);
-    }
+    stage.assert_others_read(reader).await;
     stage.finish().await;
 }
 
