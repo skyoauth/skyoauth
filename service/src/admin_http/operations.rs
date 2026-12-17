@@ -17,6 +17,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
 
+use super::page_body::{trim, unwritable};
 use super::{
     AdminHttpError, AdminPeer, AdminState, error::from_operation_read, write::begin_bounded,
 };
@@ -71,6 +72,11 @@ impl From<OperationRecord> for OperationBody {
 }
 
 impl OperationBody {
+    /// The operation's ID, the cursor of a page that ends with it.
+    fn id(&self) -> &str {
+        &self.id
+    }
+
     /// The `operation` of a write's 202 (public-api API-159): the pending
     /// operation the write just inserted, read back in the write's own
     /// transaction (`connection`), so its requester and its plan's canonical
@@ -114,11 +120,45 @@ impl OperationBody {
 }
 
 /// One page of a list: the operations, and the cursor of the next page
-/// (the last ID) when this one is full, else `null`.
+/// (the last ID) when an open operation the caller may read follows the
+/// last one listed, else `null`. As the keyset versions read and the trust
+/// sources list, a full page with nothing behind it has `next` `null`, and
+/// a short page is not the last unless `next` is `null` (the page is also
+/// cut by [`OPERATIONS_PAGE_BUDGET`]).
 #[derive(Debug, Serialize)]
 pub(super) struct PageBody {
     operations: Vec<OperationBody>,
     next: Option<String>,
+}
+
+/// The page budget of the operation lists: 1 MiB, the most bytes a page
+/// body holds, measured as [`trimmed`] writes it, except a page of one
+/// operation, listed alone whatever its size. The same number
+/// bounds what [`list_operations_in`] fetches, by PostgreSQL's estimate of
+/// each operation. A plan has no bound of its own in the database (only
+/// the write bodies bound it, up to 128 KiB for a keyset version create,
+/// whose plan holds the key set's projection), so 500 operations could
+/// otherwise make a page of tens of MiB.
+pub(super) const OPERATIONS_PAGE_BUDGET: usize = 1_048_576;
+
+/// The bytes of a page body besides its operations, the commas between
+/// them and its `next`: `{"operations":[` (15), `],"next":` (9) and `}`
+/// (1).
+const PAGE_ENVELOPE: usize = 25;
+
+/// The page of `operations`, the fetched operations by ID, where `more`
+/// says whether an operation follows the last of them: the leading
+/// operations whose page body, `{"operations":[<e1>,...],"next":<n>}` with
+/// each element and `<n>` measured as written, is at most `budget` bytes,
+/// but always the first, and `next` the last listed ID exactly when an
+/// operation follows it ([`trim`]).
+fn trimmed(
+    operations: Vec<OperationBody>,
+    more: bool,
+    budget: usize,
+) -> Result<PageBody, serde_json::Error> {
+    let (operations, next) = trim(operations, more, (budget, PAGE_ENVELOPE), OperationBody::id)?;
+    Ok(PageBody { operations, next })
 }
 
 /// The query of a list: `limit` (clamped to `1..=500`, [`Page`]) and the
@@ -292,7 +332,9 @@ pub(super) async fn end_read(
 }
 
 /// The cursor of the next page: the last ID when the page of `ids` is full,
-/// else `None` (as the operation lists).
+/// else `None` (the operator and egress lists; the operation lists, the
+/// keyset versions read and the trust sources list set it only when a row
+/// follows, [`trim`]).
 pub(super) fn next(page: Page<'_>, ids: &[&str]) -> Option<String> {
     let full = ids.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
     ids.last().filter(|_| full).map(|last| (*last).to_owned())
@@ -312,7 +354,7 @@ fn failed(err: &OperationReadError) -> AdminHttpError {
 /// anchored check, [`AdminPeer::check_anchor`], 401 on a mismatch, comes
 /// before the library's authorization and read, [`read_operation_in`]); the
 /// transaction ends before the record is built. [`list`] is the same for a
-/// page ([`list_operations_in`]).
+/// page ([`list_operations_in`]), bounded by [`OPERATIONS_PAGE_BUDGET`].
 async fn read(
     state: &AdminState,
     peer: &AdminPeer,
@@ -333,6 +375,11 @@ async fn read(
     Ok(Json(OperationBody::from(record)))
 }
 
+/// One page of the open operations of the path, bounded by `limit` and by
+/// [`OPERATIONS_PAGE_BUDGET`]: [`list_operations_in`] fetches the
+/// operations that PostgreSQL's estimate fits in it, then [`trimmed`]
+/// leaves out the trailing ones the page body as written does not fit;
+/// `next` is set exactly when an operation follows the page's last.
 async fn list(
     state: &AdminState,
     peer: &AdminPeer,
@@ -342,23 +389,22 @@ async fn list(
     let query = list_query(query)?;
     let page = query.page();
     let mut transaction = bounded_read(state, peer).await?;
+    let fetch_budget = i64::try_from(OPERATIONS_PAGE_BUDGET).unwrap_or(i64::MAX);
     let fetched = list_operations_in(
         &mut transaction,
         peer.public_identity(),
         scope,
         state.clock.now(),
         page,
+        fetch_budget,
     )
     .await
     .map_err(|err| failed(&err))?;
     end_read(transaction).await?;
-    let records = fetched.records().map_err(|err| failed(&err))?;
-    let full = records.len() == usize::try_from(page.limit()).unwrap_or(usize::MAX);
-    let next = records.last().filter(|_| full).map(|last| last.id.clone());
-    Ok(Json(PageBody {
-        operations: records.into_iter().map(OperationBody::from).collect(),
-        next,
-    }))
+    let (records, more) = fetched.records().map_err(|err| failed(&err))?;
+    let operations = records.into_iter().map(OperationBody::from).collect();
+    let page = trimmed(operations, more, OPERATIONS_PAGE_BUDGET).map_err(unwritable)?;
+    Ok(Json(page))
 }
 
 /// `GET /admin/v1/operations/{operation}`.
@@ -411,4 +457,137 @@ pub(super) async fn list_tenant(
         return Err(AdminHttpError::INVALID_REQUEST);
     };
     list(&state, &peer, ApprovalScope::Tenant(&tenant_id), query).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The operation `n` of a page: an ID with a character JSON escapes
+    /// that grows with `n`, and a plan whose text holds a pad of `pad`
+    /// bytes and quotes, which the page writes escaped.
+    fn page_operation(n: usize, pad: usize) -> OperationBody {
+        OperationBody {
+            id: format!("op_\\{}{n}", "a".repeat(n)),
+            tenant_id: Some("ten_a".into()),
+            actor_id: "adm_trust_a".into(),
+            kind: "trust_source_create",
+            request_digest: "A".repeat(43),
+            expected_revision: 3,
+            expires_at: 1_790_086_400_123_456,
+            plan: format!(
+                "{{\"pad\":\"{}\",\"requester_credential_id\":\"crd_1\"}}",
+                "x".repeat(pad)
+            ),
+            outcome: "pending".into(),
+            revision: 1,
+        }
+    }
+
+    /// The written length of the page body of `operations` with `next`.
+    fn written(operations: Vec<OperationBody>, next: Option<String>) -> usize {
+        serde_json::to_vec(&PageBody { operations, next })
+            .unwrap()
+            .len()
+    }
+
+    /// For every budget at, one byte below and one byte above each
+    /// prefix's written body of `operations()`, the page is that prefix,
+    /// written exactly as measured, and its `next` is its last ID exactly
+    /// when an operation follows it (one left out, or `more`).
+    fn assert_pages_fit(operations: &dyn Fn() -> Vec<OperationBody>) {
+        let count = operations().len();
+        let ids: Vec<String> = operations().iter().map(|op| op.id.clone()).collect();
+        for more in [false, true] {
+            let prefix = |taken: usize| {
+                let next = (more || taken < count).then(|| ids[taken - 1].clone());
+                written(operations().into_iter().take(taken).collect(), next)
+            };
+            let lens: Vec<usize> = (1..=count).map(prefix).collect();
+            let budgets = lens.iter().flat_map(|len| [len - 1, *len, len + 1]);
+            for budget in budgets.chain([0, PAGE_ENVELOPE, usize::MAX]) {
+                let expected = (1..=count)
+                    .filter(|taken| lens[taken - 1] <= budget)
+                    .max()
+                    .unwrap_or(1);
+                let page = trimmed(operations(), more, budget).unwrap();
+                let body = serde_json::to_vec(&page).unwrap().len();
+                assert_eq!(page.operations.len(), expected, "{more} {budget}");
+                assert_eq!(body, lens[expected - 1], "{more} {budget}");
+                assert!(expected == 1 || body <= budget, "{more} {budget}");
+                let next = (more || expected < count).then(|| ids[expected - 1].clone());
+                assert_eq!(page.next, next, "{more} {budget}");
+            }
+        }
+    }
+
+    /// A page holds the most leading operations whose body, as the page is
+    /// written (the envelope, each element, the commas and `next`), is at
+    /// most the budget, and at least the first: for every budget at, one
+    /// byte below and one byte above each prefix's written body, the page
+    /// is that prefix, written exactly as measured, and its `next` is its
+    /// last ID exactly when an operation follows it (one left out, or
+    /// `more`), so a full page with nothing behind it has `next` `null`.
+    #[test]
+    fn a_page_holds_the_operations_its_written_body_fits() {
+        let pads = [100, 0, 300, 50, 7];
+        let operations = || -> Vec<OperationBody> {
+            (pads.iter().enumerate())
+                .map(|(n, pad)| page_operation(n, *pad))
+                .collect()
+        };
+        assert_pages_fit(&operations);
+        // No operation: the envelope and `null`.
+        let page = trimmed(Vec::new(), false, 0).unwrap();
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"operations":[],"next":null}"#
+        );
+        assert_eq!(PAGE_ENVELOPE, r#"{"operations":[],"next":}"#.len());
+        // The plan is written as a string, its quotes escaped.
+        let one = serde_json::to_string(&page_operation(0, 0)).unwrap();
+        assert!(one.contains(r#""plan":"{\"pad\":\"\","#), "{one}");
+        // Everything fits: a full page is the last one unless `more`.
+        let page = trimmed(operations(), false, usize::MAX).unwrap();
+        assert_eq!((page.operations.len(), page.next), (5, None));
+        let page = trimmed(operations(), true, usize::MAX).unwrap();
+        assert_eq!(page.next.as_deref(), Some(r"op_\aaaa4"));
+    }
+
+    /// The budget is 1 MiB of the page body as written: a page of exactly
+    /// 1,048,576 bytes keeps its operations, one byte more leaves out the
+    /// last (and sets `next` to the one before it).
+    #[test]
+    fn the_page_budget_is_one_mebibyte_as_written() {
+        const MIB: usize = 1_048_576;
+        let base = written(vec![page_operation(0, 10), page_operation(1, 0)], None);
+        let pad = MIB - base;
+        let pair = |pad: usize| vec![page_operation(0, 10), page_operation(1, pad)];
+        let page = trimmed(pair(pad), false, OPERATIONS_PAGE_BUDGET).unwrap();
+        assert_eq!(page.operations.len(), 2, "a body of exactly 1 MiB fits");
+        assert_eq!(page.next, None);
+        assert_eq!(serde_json::to_vec(&page).unwrap().len(), MIB);
+        let page = trimmed(pair(pad + 1), false, OPERATIONS_PAGE_BUDGET).unwrap();
+        assert_eq!(page.operations.len(), 1, "one byte over 1 MiB does not");
+        assert_eq!(page.next.as_deref(), Some(r"op_\0"));
+        assert_eq!(OPERATIONS_PAGE_BUDGET, MIB);
+    }
+
+    /// A single operation larger than the budget is listed alone, its
+    /// page over the budget: with `next` `null` when nothing follows it,
+    /// and with its ID when one does (fetched and left out, or `more`).
+    #[test]
+    fn a_single_operation_over_the_budget_is_listed_alone() {
+        let big = || page_operation(0, OPERATIONS_PAGE_BUDGET);
+        for (operations, more, next) in [
+            (vec![big()], false, None),
+            (vec![big()], true, Some(r"op_\0")),
+            (vec![big(), page_operation(1, 0)], false, Some(r"op_\0")),
+        ] {
+            let page = trimmed(operations, more, OPERATIONS_PAGE_BUDGET).unwrap();
+            assert_eq!(page.operations.len(), 1, "{more}");
+            assert_eq!(page.next.as_deref(), next, "{more}");
+            assert!(serde_json::to_vec(&page).unwrap().len() > OPERATIONS_PAGE_BUDGET);
+        }
+    }
 }

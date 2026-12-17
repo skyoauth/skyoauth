@@ -280,14 +280,16 @@ acceptor and its chain check (S6, folded into S7b) were not built either
   `POST .../{operation}/approve`, `.../cancel` and `.../reject`, instance
   and tenant. The single read has its public-api §7.1 rows (lead ruling,
   2026-12-17): the operation object, its `outcome` values and its errors;
-  OQ-API-14 gives the digest's preimage and two vectors. The list's row
-  is not written yet: a separate service change gives the operations
-  list the trust sources list's 1 MiB page budget and its `next` only
-  when an operation follows, and writes that row (lead ruling,
-  2026-12-17). Until it lands, the list has no byte budget (only `limit`,
-  default 100, clamped to 1 to 500) and sets `next` whenever a page is
-  full, even with nothing behind it (`service/src/admin_http/operations.rs`,
-  the list handler).
+  OQ-API-14 gives the digest's preimage and two vectors. The lists have
+  their public-api §7.1 rows too (lead ruling, 2026-12-17; #411): the
+  operations list has the trust sources list's 1 MiB page budget (and
+  `limit`, default 100, clamped to 1 to 500) and its `next` only when an
+  operation follows, so a full page with nothing behind it has `next`
+  `null`, as for the trust sources and the keyset versions. A page may
+  end early, on the server's size estimate or on its written size, with
+  `next` the signal to continue; a page of one operation is listed alone
+  whatever its size (`service/src/admin_http/operations.rs`, the list
+  handler).
 - **The instance security policy** (S4-1, #283; the read, S4 open tasks
   (a) and (b), #335): the `PATCH` of `/admin/v1/instance-security-policy` (the
   widening toggle) and its `GET`, for an instance `security_admin`, which
@@ -673,13 +675,12 @@ and the user's call (open question 5).
   default page, `after` when `--after` is given, one page per invocation
   ([Commands](#commands)), under the 1 MiB list cap below. A short page
   is not the last: only `next` `null` ends a list, and an empty page with
-  a `next` is followed like any other. For the trust sources (and the
-  keyset versions) the server bounds a page at 1 MiB of body, except a
-  single element larger than that, listed alone, which the client's cap
-  refuses (exit 6, "page over the client cap"). For the operations the
-  1 MiB cap holds once the service change that gives their list the same
-  budget lands ([The S9b routes today](#the-s9b-routes-today)); until
-  then a page of large plans can exceed it.
+  a `next` is followed like any other. For the trust sources, the keyset
+  versions and the operations ([The S9b routes
+  today](#the-s9b-routes-today)) the server bounds a page at 1 MiB of
+  body, except a page of one element, listed alone whatever its size,
+  which the client's cap refuses when it is over 1 MiB (exit 6, "page
+  over the client cap").
 
 **Responses: the grammar** (lead, 2026-12-03, item 9). Anything else is
 malformed: exit 5 after a write was sent, exit 6 after a read.
@@ -740,7 +741,7 @@ malformed: exit 5 after a write was sent, exit 6 after a read.
   plan, whose escapes can double it. A body over its cap is a failure of
   its phase: after a read exit 6, after a write by the first `write_tls`
   rule ([Timeouts](#timeouts), the phase table), so exit 5 once the write
-  was sent. The operations list's 1 MiB waits for its server budget
+  was sent. The operations list's server budget is the same 1 MiB
   ([Lists](#http), above).
 - **What the server guarantees** (lead, 2026-12-03; in the contract since
   2026-12-17, public-api §7.1, the paragraph before the rows): every
@@ -1496,11 +1497,10 @@ The first four go to the user (the lead takes them; lead, 2026-12-03).
      revision, the body member `expected_revision`, never `If-Match`;
    - the list parameters (`limit`, `after`, inferred in S4) and the list
      cap (N3): **ruled** (lead, 2026-12-17): the client sends no `limit`
-     and caps every list page at 1 MiB; the operations list gets the
+     and caps every list page at 1 MiB; the operations list has the
      trust sources list's 1 MiB page budget and `next` only when an
-     operation follows in a separate service change, which also writes
-     its public-api row ([The S9b routes today](#the-s9b-routes-today));
-     until then the operations list's 1 MiB cap is not assured;
+     operation follows, and its public-api rows (#411; [The S9b routes
+     today](#the-s9b-routes-today));
    - **decided** (lead, 2026-12-17; public-api API-157): `--body FILE` is
      checked for syntax only and sent verbatim, the server's schema the
      one check (N7; [HTTP](#http), JSON bodies);

@@ -563,12 +563,14 @@ pub use operation::{
     lock_administrative_operation, lock_instance_security_policy,
     lock_instance_security_policy_shared, share_signature_algorithm_policy,
 };
+pub use operation::{
+    OpenOperations, get_administrative_operation, list_open_administrative_operations,
+};
 pub(crate) use operation::{
     consume_administrative_operation, insert_administrative_operation,
     revoke_administrative_operation, set_widening_second_approver,
     share_available_signature_algorithm_policy,
 };
-pub use operation::{get_administrative_operation, list_open_administrative_operations};
 pub use operator::{
     AdminCredential, AdminCredentialSummary, AdminIdentity, AdminRoleBinding,
     AdminRoleBindingChanges, AuthorizedOperator, DEPLOYMENT_OPERATOR_ACTOR, MAX_TRUST_ANCHOR_REF,
