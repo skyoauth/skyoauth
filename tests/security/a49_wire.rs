@@ -3773,7 +3773,7 @@ fn spki(seed: u8) -> Vec<u8> {
 
 /// Unpadded base64url (RFC 4648 section 5), written out here so the test
 /// does not share the service's decoder.
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut text = String::new();
     for chunk in bytes.chunks(3) {
