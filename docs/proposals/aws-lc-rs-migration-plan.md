@@ -2,12 +2,30 @@
 
 Status: plan for the lead, 2026-12-11; updated 2026-12-12 for the
 owner's ruling on randomized signing (accepted) and the audit sink's
-key-exchange order. Docs only: no code, no manifest,
+key-exchange order; updated 2026-12-13: **PR 1 is merged** (#356,
+`8a26088`), and its key-exchange lines (section 4, PR 1; section 5)
+now state the order each TLS client offers as merged. PR 1 also added
+to CI the `ring` build-graph guard that D4 proposes (a step in the
+`rust` job) and `AWS_LC_SYS_USE_SYSTEM: "0"` (D6, CI only). Of the
+checks of section 3, **completed with PR 1**: 3(i), the MSRV check
+(the `msrv` job, `cargo check` on 1.98.1, passed on PR #356's head
+`0beba6e`, merged as `8a26088`), and the native aarch64 build of 3(c)
+(the `rust` job's aarch64 leg passed on the same head); and of 3(j), the RustSec reading for the
+pinned versions (as reported on #356: the five `aws-lc-sys` advisories,
+RUSTSEC-2026-0044 to RUSTSEC-2026-0048, patched before 0.47.0, none for
+the other new crates). **Outstanding**, tracked in
+[tasks §13](../skyoauth-tasks.md#13-m1a-lead-decisions-2026-11-24),
+"TLS provider follow-ups after #356": 3(g), the licence review and a
+cargo-deny or cargo-audit gate; 3(h), build time and binary size; 3(j),
+the publisher and repository tag of the six new crates. Everything else
+(the S9a line, PR 3, PR 4, the open decisions) is unchanged and still
+open. Docs only: no code, no manifest,
 no lock file, no `deny.toml`, no CI, no test and no contract change.
 Nothing in it is approved: no code or dependency change starts until the
 lead approves this plan, and the dependency change itself is its own PR
-with a review and a check by the owner (ruling 3). Line numbers refer to
-`main` at `5b13da9`. Labels, as in
+with a review and a check by the owner (ruling 3). (Written before the
+approval: the owner approved the plan on 2026-12-12, tasks §13 "TLS
+dependency".) Line numbers refer to `main` at `5b13da9`. Labels, as in
 [the crypto-agility spike](crypto-agility.md): **(pick)** a choice made
 here that no source fixes; **(inferred)** a reading of the sources
 that no text states; **(to verify)** a claim not checked in this
@@ -454,6 +472,10 @@ the dependency's, as `ring`'s are today.
 
 ### PR 1: the TLS provider switch only
 
+**Merged** (#356, `8a26088`, 2026-12-13). The bullets below are the
+plan as written, except the audit sink's configuration and key-exchange
+lines, which state what PR 1 did.
+
 - **Before it:** the lead approves this plan, the exact manifest lines
   below, and D5 and D6; then the owner checks the dependency PR
   (ruling 3), and it is shown to the user before merge (D1). The tasks
@@ -467,11 +489,15 @@ the dependency's, as `ring`'s are today.
     the hyphenated alias, as `tokio-rustls` and `rustls` both define
     it), and its comment (:30-33): "the `aws-lc-rs` provider".
   - `service/Cargo.toml`:29: `tls-rustls` → `tls-rustls-aws-lc-rs`.
-  - `service/src/audit_sink/config.rs`:96-97 (doc) and :333-335:
-    `rustls::crypto::aws_lc_rs::default_provider()` and the `expect`
-    text; `test_acceptor.rs`:285; `service/tests/serve_audit_sink.rs`
-    :111. The explicit `builder_with_provider` stays (pick): no
-    process-wide default provider is installed.
+  - `service/src/audit_sink/config.rs`:96-97 (doc) and :333-335,
+    `test_acceptor.rs`:285, `service/tests/serve_audit_sink.rs`:111: the
+    `aws-lc-rs` provider. As merged, the audit sink's client does not
+    take `rustls::crypto::aws_lc_rs::default_provider()` as it is: its
+    `tls_provider()` (`service/src/audit_sink/config.rs`, at `8a26088`
+    :629-636) starts from it and moves `kx_group::X25519MLKEM768` to the
+    front of `kx_groups`, without the `prefer-post-quantum` feature. The
+    explicit `builder_with_provider` stays (:334): no process-wide
+    default provider is installed.
   - `Cargo.lock`: the six packages and edges of 3(e), nothing else.
   - If the S9a code has landed before PR 1, its `operator/Cargo.toml`
     line and pin test change here too (section 5); otherwise S9a lands
@@ -486,10 +512,30 @@ the dependency's, as `ring`'s are today.
   - The sink's certificate: **ECDSA P-521** signatures are verified
     (`mod.rs`:167-169, :191-205), so a P-521 sink certificate, which
     fails today (`README.md`:476-480), validates.
-  - **Key exchange:** the default groups are X25519, SECP256R1,
-    SECP384R1 and then X25519MLKEM768 without `prefer-post-quantum`
-    (`mod.rs`:254-262), against `ring`'s X25519, SECP256R1, SECP384R1.
-    The hybrid post-quantum group is offered, last.
+  - **Key exchange:** the provider's default groups are X25519,
+    SECP256R1, SECP384R1 and then X25519MLKEM768 without
+    `prefer-post-quantum` (`mod.rs`:254-262), against `ring`'s X25519,
+    SECP256R1, SECP384R1. As merged (#356), per TLS client:
+    - the **audit sink's client** offers X25519MLKEM768 **first**, then
+      X25519, SECP256R1, SECP384R1: its explicit `tls_provider()` reorders
+      the default groups (above; pinned by
+      `the_client_offers_the_hybrid_post_quantum_group_first` in
+      `config.rs`, and `a_tls_1_3_sink_negotiates_the_hybrid_post_quantum_group`
+      in `validate.rs` shows a TLS 1.3 handshake with a `rustls` sink
+      negotiating it; TLS 1.2 uses the classical groups only);
+    - the **database client** offered it **last** at `8a26088`, the
+      provider's own order; since the O13 PR (#383) it offers it first,
+      then X25519, through a direct `rustls` line with
+      `prefer-post-quantum` (the owner's default, 2026-12-13). `sqlx` builds its `rustls` configuration itself, from
+      `rustls::crypto::aws_lc_rs::default_provider()` (`sqlx-core` 0.9.1
+      `src/net/tls/tls_rustls.rs`:118-128), and no crate in the build
+      enabled `rustls`'s `prefer-post-quantum` at that commit. Offering it
+      first there needs a direct `rustls` line with `prefer-post-quantum`
+      in `service/Cargo.toml`, which this plan did not list (tasks §13,
+      "Database TLS offers X25519MLKEM768 first");
+    - the **operator's** TLS client does not exist yet: `operator/` has
+      no `rustls` edge at `8a26088`, so PR 1 changed nothing there; its
+      order is S9a's (section 5).
   - RSA client key sizes: `aws-lc-rs` knows RSA keys up to 8192 bits
     (`rsa/key.rs`:44-78); whether the README's "2048 to 4096 bits" still
     holds for the client key: **to verify** with a 8192-bit test key.
@@ -648,9 +694,20 @@ point cases of `jwk/point.rs`).
   `webpki-roots`), and the remote operator client's own (the `--ca` trust
   only, `Resumption::disabled()`, no early data, ALPN `http/1.1`) are
   S9a's, in the client note.
-  The client now also offers X25519MLKEM768 (last) and verifies P-521
-  server signatures (section 4); the S7 listener's choices decide what is
-  used.
+  With this line (no `prefer-post-quantum`) and the provider's default
+  groups, the client would also offer X25519MLKEM768, last (the
+  database client's order since PR 1, not the audit sink's, which
+  reorders to put it first; section 4), and verify P-521 server
+  signatures. The S7 listener decides which groups and signatures are
+  available, but not which of the client's groups wins: a `rustls`
+  server takes the first group in the client's order that it supports
+  (read in `rustls` 0.23.46 `server/hs.rs`), so a client offering the
+  hybrid group last negotiates X25519 with a listener that enables both
+  ([the S7 note](s7-admin-listener.md), 7.1 item 3 and question 16,
+  O13). The S9a
+  code has not landed (no `rustls` edge in `operator/` at `8a26088`),
+  so this order is the plan's, not a merged fact; the operator client's
+  order is S9a's.
 - **Key loading step 4:** `rustls::crypto::aws_lc_rs::sign::any_eddsa_type`,
   else `any_ecdsa_type` (both exist with the same signatures, `sign.rs`
   :51, :87). `any_ecdsa_type` also loads **P-521** keys (:69-71), so the

@@ -257,9 +257,11 @@ never ships `ring`. Still without `logging` and without
   `webpki-roots`. (With `ring`, the count was 11 on x86_64 Linux.)
 - **Features:** `std` is already enabled on the locked `rustls` by the
   service's `tokio-rustls` (`cargo tree -e features`), so a `--workspace`
-  build's features do not change; a build of the operator alone gets
-  exactly `aws-lc-rs`, `std` and `tls12` (no `logging`, no
-  `prefer-post-quantum`, no `ring`). It also turns on `zeroize`'s `alloc`
+  build's features do not change except that the service's direct `rustls`
+  line turns on `prefer-post-quantum` (the database client's key exchange
+  order), which a `--workspace` build then also gives the operator; a build
+  of the operator alone gets exactly `aws-lc-rs`, `std` and `tls12` (no
+  `logging`, no `prefer-post-quantum`, no `ring`). It also turns on `zeroize`'s `alloc`
   feature in that build (through `rustls-pki-types`, and `aws-lc-rs`
   depends on `zeroize` with its defaults), so the operator manifest's
   comment that its `zeroize` is "Without `alloc`" must be amended with the
@@ -300,7 +302,10 @@ never ships `ring`. Still without `logging` and without
   and TLS 1.3 only, as the service's admin listener. Against the `ring`
   provider the client also offers the hybrid post-quantum group
   X25519MLKEM768 and verifies P-521 server signatures; S7's listener
-  decides what is used. Whether the operator offers X25519MLKEM768 first,
+  decides which groups are available, and the client's own order decides
+  which of them is used (a `rustls` server takes the first group in the
+  client's order that it supports; [the S7 note](s7-admin-listener.md),
+  7.1 item 3 and O13). Whether the operator offers X25519MLKEM768 first,
   as the audit sink's client does since the plan's PR 1, or last (the
   provider's own order), is S9a's to settle. Since ruled: the admin
   listener S7b builds is TLS 1.3 only (lead, 2026-12-12; [the S7

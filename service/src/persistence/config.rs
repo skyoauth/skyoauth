@@ -1111,6 +1111,31 @@ mod tests {
         assert!(matches!(local, PgSslMode::Require));
     }
 
+    /// sqlx builds the database TLS client from
+    /// `rustls::crypto::aws_lc_rs::default_provider()` and cannot be handed
+    /// a provider, so its key exchange order is `rustls`'s default one,
+    /// which offers the hybrid post-quantum group X25519MLKEM768 first only
+    /// with `rustls`'s `prefer-post-quantum` feature (`service/Cargo.toml`).
+    /// This pins that feature: without it the hybrid group comes last.
+    #[test]
+    fn the_database_tls_client_offers_the_hybrid_group_first() {
+        use tokio_rustls::rustls::{NamedGroup, crypto::aws_lc_rs};
+        let defaults: Vec<NamedGroup> = aws_lc_rs::DEFAULT_KX_GROUPS
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        let provider: Vec<NamedGroup> = aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            defaults[..2],
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
+        assert_eq!(provider, defaults);
+    }
+
     fn sets(url: &str) -> bool {
         url_sets_ssl_mode(&query_pairs(&url::Url::parse(url).unwrap()))
     }
