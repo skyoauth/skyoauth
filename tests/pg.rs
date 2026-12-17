@@ -78,7 +78,13 @@
 //! against the service's `LocalTransport` on a socket in a private
 //! directory (on a database): the bootstrap, a signed restore and their
 //! reconcile, the page walk over more than a page with a tie, and every
-//! operation state. Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
+//! operation state; `harness::admin_tls` is the client side of the A22
+//! and A49 stages over real mutual TLS (a scaffold until the service's
+//! serve entry point, S7b-4, exists): the reader of
+//! `_tls/tls.test-key.json` by entry name, a blocking `rustls` client at
+//! the fixture's clock, sockets with read and write timeouts, a
+//! hand-written HTTP/1.1 client and a leaf's credential identity, with
+//! tests that need no server and no database. Their tests are not scenario tests, no name in them matches `a\d\d_`, and the registry
 //! (`tests/conformance/scenarios.toml`) does not list them.
 //!
 //! The `demo` layer (`tests/demo/`) holds the demo walk-through journeys
@@ -187,6 +193,8 @@ mod security {
 }
 
 mod harness {
+    #[path = "admin_tls.rs"]
+    pub(crate) mod admin_tls;
     // Where the service binds (Linux on x86_64, aarch64 and riscv64: the
     // same targets as `BINDS_SUPPORTED` in `socket_path_fixture.rs`); on
     // other targets there is no transport to talk to, so the module is not
