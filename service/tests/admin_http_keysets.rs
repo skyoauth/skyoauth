@@ -2359,7 +2359,8 @@ async fn the_version_read_has_the_versions_reads_checks_in_its_order() {
 // The versions read's provenance budget
 
 /// The page budget (public-api, the keyset versions row): 1 MiB of the
-/// page body as written, but for a single version larger than that; also
+/// page body as written, except a page of one version, listed alone
+/// whatever its size; also
 /// the bound of what a page fetches, by each version's `provenance` text
 /// as PostgreSQL prints it (an estimate).
 const BUDGET: usize = 1_048_576;

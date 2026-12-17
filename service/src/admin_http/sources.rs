@@ -31,8 +31,9 @@
 //! (401 for a credential that authenticates no one, 403 for a usable one
 //! without it, both before any row is read), then the source or the page,
 //! so both see one snapshot. A page holds at most `limit` sources and its
-//! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes but for a
-//! single larger source; its `next` is set exactly when a source follows.
+//! body, as written, at most [`SOURCES_PAGE_BUDGET`] bytes except a page
+//! of one source, listed alone whatever its size; its `next` is set
+//! exactly when a source follows.
 //! Both read `proof_bounds` as text and answer each source as the short
 //! disable does ([`rendered`]): a stored number beyond `f64` range clamped
 //! to the largest finite `f64` of its sign, and bounds that cannot be
@@ -412,8 +413,8 @@ pub(super) struct SourcesPage {
 }
 
 /// The page budget of the trust sources read: 1 MiB, the most bytes a page
-/// body holds, measured as [`trimmed`] writes it, but for a single source
-/// larger than that, which is listed alone. The same number bounds what
+/// body holds, measured as [`trimmed`] writes it, except a page of one
+/// source, listed alone whatever its size. The same number bounds what
 /// [`list_trust_source_page`] fetches, by PostgreSQL's estimate of each
 /// source. A source's `audiences`, `algorithms` and `proof_bounds` have no
 /// bound of their own in the database (only the write's 64 KiB body bounds

@@ -11,8 +11,9 @@
 //! then 403 for another role, another tenant's path and an unknown tenant,
 //! then 404 for a source the path's tenant does not hold); the list pages
 //! by ID with `limit` (clamped) and `after`, `next` set exactly when a
-//! source follows; a page body is at most 1 MiB but for a single larger
-//! source; and no read writes anything or needs a write privilege.
+//! source follows; a page body is at most 1 MiB except a page of one
+//! source, listed alone whatever its size; and no read writes anything or
+//! needs a write privilege.
 //!
 //! The operators, tenants, keysets, egress entries and policy row are
 //! seeded with plain SQL; the sources come from the routes, but those of

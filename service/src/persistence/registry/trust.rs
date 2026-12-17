@@ -316,9 +316,17 @@ pub(crate) struct TrustKeysetVersionSummaries {
 /// writes, not a bound: PostgreSQL writes a space after each `:` and `,`,
 /// but a number beyond the 64-bit integers is written back by the service
 /// as an `f64` with an exponent, up to three bytes longer.
-const SUMMARY_PROBE: &str = "SELECT id, octet_length(provenance::text)::bigint \
-     FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
-     AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4";
+///
+/// The `provenance` is cast to its text only above the `LIMIT`, in the
+/// outer query, as the open operations' probe casts the plan: the
+/// subquery `v` carries the stored `jsonb` as is, so a plan that sorts the
+/// candidates under the `LIMIT` sorts the rows as stored and writes the
+/// text of the at most `$4` rows it keeps, not of every version of the
+/// keyset. Each size is the same as when the cast was under the `LIMIT`.
+const SUMMARY_PROBE: &str = "SELECT v.id, octet_length(v.provenance::text)::bigint \
+     FROM (SELECT id, provenance FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
+     AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4) AS v \
+     ORDER BY v.id COLLATE \"C\"";
 
 /// The rows of [`list_trust_keyset_version_summaries`]: the summary
 /// columns (no `public_jwks`) of the versions of the keyset `$2` of the
@@ -1193,18 +1201,32 @@ mod tests {
 
     /// No statement of the summaries (the page's two, the single
     /// version's one) names the key set; the probe returns no `jsonb`, only
-    /// each version's ID and size.
+    /// each version's ID and size, and casts the `provenance` to its text
+    /// above the `LIMIT` only.
     #[test]
     fn the_summary_statements_never_read_the_key_set() {
         for statement in [SUMMARY_PROBE, SUMMARY_ROWS, SUMMARY_ROW] {
             assert!(!statement.contains("public_jwks"), "{statement}");
         }
-        assert!(
-            SUMMARY_PROBE.starts_with(
-                "SELECT id, octet_length(provenance::text)::bigint FROM trust_keyset_version "
-            ),
-            "{SUMMARY_PROBE}"
+        assert_eq!(
+            SUMMARY_PROBE,
+            "SELECT v.id, octet_length(v.provenance::text)::bigint FROM (SELECT id, provenance \
+             FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
+             AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4) \
+             AS v ORDER BY v.id COLLATE \"C\""
         );
+        // The text is written only above the `LIMIT`: the subquery under it
+        // carries the stored `jsonb`, uncast.
+        let (outer, rest) = SUMMARY_PROBE.split_once(" FROM (").unwrap();
+        let (inner, tail) = rest.split_once(") AS v ").unwrap();
+        assert_eq!(
+            outer,
+            "SELECT v.id, octet_length(v.provenance::text)::bigint"
+        );
+        assert!(!inner.contains("provenance::"), "{inner}");
+        assert!(inner.starts_with("SELECT id, provenance FROM "), "{inner}");
+        assert!(inner.ends_with(" LIMIT $4"), "{inner}");
+        assert!(!tail.contains("LIMIT"), "{tail}");
     }
 
     /// The summaries against a real PostgreSQL server. Needs
@@ -1502,6 +1524,157 @@ mod tests {
             assert_eq!(full.len(), 6);
             let full: Vec<TrustKeysetVersionSummary> = full.into_iter().map(Into::into).collect();
             assert_eq!(summaries, full);
+            db.drop().await;
+        }
+
+        /// The probe as it first measured each version: the `provenance`
+        /// cast to its text under the `LIMIT`. [`SUMMARY_PROBE`] now casts
+        /// it above the `LIMIT` only, and its sizes must stay the same.
+        const SIZES_AS_BEFORE: &str = "SELECT id, octet_length(provenance::text)::bigint \
+             FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
+             AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4";
+
+        /// The probe measures each version exactly as before: for every
+        /// cursor and limit over a keyset whose `provenance` values hold
+        /// escapes, non-ASCII text, nesting, numbers beyond the 64-bit
+        /// integers and a large value, [`SUMMARY_PROBE`] returns the IDs and
+        /// sizes [`SIZES_AS_BEFORE`] returns, byte for byte, row by row. Its
+        /// plan, forced to sort, casts the `provenance` above the `LIMIT`
+        /// only, which equal sizes alone cannot show.
+        #[tokio::test]
+        #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+        async fn the_probe_measures_each_version_as_before() {
+            let db = Db::create().await;
+            let pool = db.pool();
+            seed(pool).await;
+            sqlx::raw_sql(
+                "INSERT INTO trust_keyset (id, tenant_id, name, status) VALUES \
+                   ('ks_3', 'ten_a', 'keyset-3', 'enabled')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            let large = format!(r#"{{"pad": "{}", "n": 1}}"#, "é\\\"x".repeat(20_000));
+            let provenances = [
+                r#"{"quote": "\"\\/\u0001\t\n", "text": "é😀\u00e9\ud83d\ude00", "k\"ey": "\u001f"}"#,
+                r#"{"nested": {"list": [1, 2.5, null, true, false, {"deep": [[[]], {}]}]}}"#,
+                r#"{"big": 18446744073709551616, "huge": 1e400, "neg": -7, "f": 1.5e300, "tiny": 1e-30, "zero": -0.0, "exact": 1.50}"#,
+                r#"{"z": 1, "a": 2, "mm": 3, "b": "ü", "": [], "ab": {"y": null, "x": "Ω"}}"#,
+                r#"{}"#,
+                large.as_str(),
+            ];
+            let mut ids = Vec::new();
+            for (n, provenance) in provenances.iter().enumerate() {
+                let id = format!("kv_p{n}");
+                sqlx::query(
+                    "INSERT INTO trust_keyset_version (id, tenant_id, keyset_id, public_jwks, \
+                       fingerprint, effective_at, status, provenance) \
+                     VALUES ($1, 'ten_a', 'ks_3', '{\"keys\": [{\"kty\": \"EC\"}]}', 'fp_' || $1, \
+                       timestamptz '2026-01-01 00:00:00+00', 'disabled', $2::jsonb)",
+                )
+                .bind(&id)
+                .bind(*provenance)
+                .execute(pool)
+                .await
+                .unwrap();
+                ids.push(id);
+            }
+            let mut connection = pool.acquire().await.unwrap();
+            let probe = |statement: &'static str,
+                         keyset: &'static str,
+                         after: Option<String>,
+                         limit: i64| {
+                sqlx::query_as::<_, (String, i64)>(statement)
+                    .bind("ten_a")
+                    .bind(keyset)
+                    .bind(after)
+                    .bind(limit)
+            };
+            for (keyset, count) in [("ks_3", ids.len()), ("ks_1", 6)] {
+                let all = probe(SIZES_AS_BEFORE, keyset, None, 100)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .unwrap();
+                assert_eq!(all.len(), count, "{keyset}");
+                let cursors =
+                    std::iter::once(None).chain(all.iter().map(|(id, _)| Some(id.clone())));
+                for after in cursors {
+                    for limit in 1..=i64::try_from(count).unwrap() + 1 {
+                        let before = probe(SIZES_AS_BEFORE, keyset, after.clone(), limit)
+                            .fetch_all(&mut *connection)
+                            .await
+                            .unwrap();
+                        let now = probe(SUMMARY_PROBE, keyset, after.clone(), limit)
+                            .fetch_all(&mut *connection)
+                            .await
+                            .unwrap();
+                        assert_eq!(now, before, "{keyset} {after:?} {limit}");
+                    }
+                }
+            }
+            // The values measured: the large one past 100 KB, and a
+            // non-ASCII one whose bytes are more than its characters.
+            let sizes = probe(SUMMARY_PROBE, "ks_3", None, 100)
+                .fetch_all(&mut *connection)
+                .await
+                .unwrap();
+            let chars: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT id, length(provenance::text)::bigint FROM trust_keyset_version \
+                 WHERE keyset_id = 'ks_3' ORDER BY id COLLATE \"C\"",
+            )
+            .fetch_all(&mut *connection)
+            .await
+            .unwrap();
+            drop(connection);
+            assert_eq!(
+                sizes.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+                ids
+            );
+            assert!(sizes[5].1 > 100_000, "{sizes:?}");
+            assert!(sizes[0].1 > chars[0].1, "{sizes:?} {chars:?}");
+
+            // Forced to sort the candidates (no index scan, so no path
+            // reads them in ID order), the plan carries the stored `jsonb`
+            // through the sort and the `LIMIT`, uncast, and writes its text
+            // only above them.
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::raw_sql("SET LOCAL enable_indexscan = off")
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "EXPLAIN (VERBOSE, COSTS OFF) {SUMMARY_PROBE}"
+            )))
+            .bind("ten_a")
+            .bind("ks_3")
+            .bind(None::<String>)
+            .bind(100_i64)
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap();
+            transaction.rollback().await.unwrap();
+            let lines: Vec<&str> = plan.iter().map(|line| line.trim()).collect();
+            let limit = lines
+                .iter()
+                .position(|line| line.trim_start_matches("->  ").starts_with("Limit"))
+                .unwrap_or_else(|| panic!("{plan:#?}"));
+            let output = |line: &&&str| line.starts_with("Output:");
+            let under = lines[limit..].iter().filter(output).collect::<Vec<_>>();
+            assert!(!under.is_empty(), "{plan:#?}");
+            for line in under {
+                assert!(!line.contains("::text"), "{plan:#?}");
+            }
+            assert!(
+                lines[..limit]
+                    .iter()
+                    .filter(output)
+                    .any(|line| line.contains("(v.provenance)::text")),
+                "{plan:#?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.starts_with("Sort Key:")),
+                "{plan:#?}"
+            );
             db.drop().await;
         }
     }

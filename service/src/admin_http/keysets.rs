@@ -25,8 +25,8 @@
 //! without it, both before any row is read), then the keyset in that
 //! tenant (404), then the page, so all three see one snapshot. The page is
 //! read without the key sets and holds at most `limit` versions and its
-//! body, as written, at most [`VERSIONS_PAGE_BUDGET`] bytes (1 MiB) but for
-//! a single larger version, which is listed alone. Its `next` is set
+//! body, as written, at most [`VERSIONS_PAGE_BUDGET`] bytes (1 MiB) except
+//! a page of one version, listed alone whatever its size. Its `next` is set
 //! exactly when a version follows.
 //!
 //! The single version read (`GET .../versions/{version}`, [`read`]) answers
@@ -439,8 +439,8 @@ pub(super) struct VersionsPage {
 }
 
 /// The page budget of the versions read: 1 MiB, the most bytes a page body
-/// holds, measured as [`trimmed`] writes it, but for a single version
-/// larger than that, which is listed alone (one version's `provenance` is
+/// holds, measured as [`trimmed`] writes it, except a page of one version,
+/// listed alone whatever its size (one version's `provenance` is
 /// at most the create's 128 KiB body bound, unless written outside the
 /// service). The same number bounds what
 /// [`list_trust_keyset_version_summaries`] fetches, by each version's

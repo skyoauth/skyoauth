@@ -492,9 +492,9 @@
 //! reads back longer than PostgreSQL writes it), sums to at most 1 MiB,
 //! then measures each version's object as it writes it and leaves out the
 //! trailing versions while the body, its envelope, commas and `next`
-//! included, passes the budget. A page always lists its first version,
-//! whatever its size, so a page body is at most 1 MiB except a single
-//! version larger than that, which is listed alone.
+//! included, passes the budget. A page always lists its first version, so
+//! a page body is at most 1 MiB except a page of one version, listed alone
+//! whatever its size.
 //! Its `next` is the page's last ID exactly when a version follows it, and
 //! `null` otherwise: as for the trust sources list and the operation
 //! lists, a full page with nothing behind it has `next` `null`, and a
@@ -665,7 +665,7 @@
 //! source's object as it writes it and leaves out the trailing sources
 //! while the body, its envelope, commas and `next` included, passes the
 //! budget. A page always lists its first source, so a page body is at most
-//! 1 MiB except a single source larger than that, which is listed alone (a
+//! 1 MiB except a page of one source, listed alone whatever its size (a
 //! source's `audiences`, `algorithms` and `proof_bounds` have no bound in
 //! the database). Its `next` is as the keyset versions read's: the page's
 //! last ID exactly when a source follows it, else `null`, a full page with
