@@ -1,7 +1,13 @@
 //! The HTTP/1.1 request bytes and the response parser: each cap at both
 //! sides of its boundary, each refusal of the grammar, and every prefix of
 //! a valid response incomplete. Each test names, in a comment, the mutants
-//! it kills.
+//! it kills. The error catalogue's codes and statuses come from the shared
+//! fixture `tests/conformance/fixtures/_wire/errors.v1.json`, read at test
+//! time.
+
+use std::{fs, path::Path};
+
+use serde_json::Value;
 
 use super::*;
 
@@ -366,18 +372,68 @@ fn a_header_line_is_strict() {
     }
 }
 
+/// The admin API's error catalogue as the shared fixture
+/// (`tests/conformance/fixtures/_wire/errors.v1.json`) gives it: each code
+/// with its one HTTP status, read at test time, never from the parser's
+/// own table.
+fn fixture_catalogue() -> Vec<(String, u16)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/conformance/fixtures/_wire/errors.v1.json");
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let errors = fixture["errors"].as_object().unwrap();
+    let catalogue: Vec<(String, u16)> = errors
+        .iter()
+        .map(|(code, entry)| {
+            let status = entry["http_status"].as_u64().unwrap();
+            (code.clone(), u16::try_from(status).unwrap())
+        })
+        .collect();
+    assert!(!catalogue.is_empty());
+    catalogue
+}
+
+// Mutants: an entry dropped from `ERROR_CODES`, added to it, or given
+// another status: the parser's table is the fixture's, entry for entry.
+#[test]
+fn the_parser_catalogue_is_the_fixture_catalogue() {
+    let fixture = fixture_catalogue();
+    let mut expected: Vec<(&str, u16)> = fixture
+        .iter()
+        .map(|(code, status)| (code.as_str(), *status))
+        .collect();
+    expected.sort_unstable();
+    let mut table = ERROR_CODES.to_vec();
+    table.sort_unstable();
+    assert_eq!(table, expected);
+}
+
 // Mutants: a body of another shape taken; an escape in a value taken; a
-// code outside the catalogue taken; a code with another status taken.
+// code outside the catalogue taken; a code with another status taken; an
+// entry dropped from `ERROR_CODES` (its fixture code then refused).
 #[test]
 fn an_error_body_is_one_catalogue_code_with_its_status() {
-    for (code, status) in ERROR_CODES {
+    let catalogue = fixture_catalogue();
+    for (code, status) in &catalogue {
         let body = format!(r#"{{"error":"{code}"}}"#);
-        assert_eq!(catalogue_error(status, body.as_bytes()), Ok(code));
-        let other = if status == 500 { 503 } else { 500 };
         assert_eq!(
-            catalogue_error(other, body.as_bytes()),
-            Err(ErrorBody::Status)
+            catalogue_error(*status, body.as_bytes()),
+            Ok(code.as_str()),
+            "{code}"
         );
+        // Every status the fixture gives another code, and one it gives
+        // none, is not this code's.
+        for other in catalogue
+            .iter()
+            .map(|(_, other)| *other)
+            .chain([418])
+            .filter(|other| other != status)
+        {
+            assert_eq!(
+                catalogue_error(other, body.as_bytes()),
+                Err(ErrorBody::Status),
+                "{code} {other}"
+            );
+        }
     }
     for body in [
         &br#"{"error":"teapot"}"#[..],
