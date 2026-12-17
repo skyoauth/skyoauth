@@ -10,7 +10,8 @@
 //! check of the credential's `trust_anchor_ref` (D5).
 //!
 //! **The fixture** ([`stage`]), one fresh database per test, the wire
-//! tests' (`a49_wire`'s `fixture`; its operations [`OPS`] and their [`plan`]
+//! tests' (`a49_wire`'s `fixture`; its operations [`OPS`], their seeding
+//! ([`seed_op`]) and the check of a read operation ([`assert_operation`])
 //! are shared from it, its readers copied here as [`READERS`], whose rows
 //! differ by a leaf in place of a key's seed): the instance
 //! bootstrapped with `adm_first`, the instance `security_admin`; tenants
@@ -73,7 +74,7 @@ use skyoauth_service::{
     },
 };
 
-use super::a49_wire::{OPS, Op, plan, seed_op};
+use super::a49_wire::{OPS, assert_operation, seed_op};
 use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, exchanges_across,
@@ -109,12 +110,6 @@ fn instance_op_uri(operation: &str) -> String {
 
 // ---------------------------------------------------------------------------
 // The fixture
-
-fn op(id: &str) -> &'static Op {
-    OPS.iter()
-        .find(|op| op.id == id)
-        .unwrap_or_else(|| panic!("no operation {id}"))
-}
 
 /// The instance ID [`stage`] bootstraps (`a49_wire`'s).
 const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a49e1";
@@ -438,20 +433,6 @@ impl Stage {
         self.listener.stop().await;
         self.db.drop([self.pool, self.served_pool]).await;
     }
-}
-
-/// `json` is the seeded operation `id`, with its own tenant, requester,
-/// kind and plan.
-#[track_caller]
-fn assert_operation(json: &Value, id: &str, what: &str) {
-    let op = op(id);
-    assert_eq!(json["id"], op.id, "{what}");
-    assert_eq!(json["tenant_id"], json!(op.tenant), "{what}");
-    assert_eq!(json["actor_id"], op.actor, "{what}");
-    assert_eq!(json["kind"], op.kind, "{what}");
-    assert_eq!(json["outcome"], "pending", "{what}");
-    let shown: Value = serde_json::from_str(json["plan"].as_str().unwrap()).unwrap();
-    assert_eq!(shown, Value::Object(plan(op)), "{what}: plan");
 }
 
 // ---------------------------------------------------------------------------

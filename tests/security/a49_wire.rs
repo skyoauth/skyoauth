@@ -634,10 +634,10 @@ const AUD_B: u8 = 0x46;
 
 /// One seeded operation.
 pub(crate) struct Op {
-    pub(crate) id: &'static str,
-    pub(crate) tenant: Option<&'static str>,
-    pub(crate) actor: &'static str,
-    pub(crate) kind: &'static str,
+    id: &'static str,
+    tenant: Option<&'static str>,
+    actor: &'static str,
+    kind: &'static str,
 }
 
 /// The seeded operations, every one pending and expiring a day after
@@ -724,7 +724,7 @@ fn plan_marker(tenant: Option<&str>) -> String {
 /// for an operator kind ([`OPERATOR_OPS`]), the operator kinds' marker,
 /// a public key and the tenant of the binding it names, if any
 /// ([`operator_plan_tenant`]).
-pub(crate) fn plan(op: &Op) -> JsonObject {
+fn plan(op: &Op) -> JsonObject {
     let plan = if op.kind.starts_with("operator_") {
         json!({
             "requester_credential_id": op.actor.replace("adm_", "crd_"),
@@ -910,7 +910,7 @@ impl Fixture {
 /// `json` is the seeded operation `id`, with its own tenant, requester,
 /// kind and plan.
 #[track_caller]
-fn assert_operation(json: &Value, id: &str, what: &str) {
+pub(crate) fn assert_operation(json: &Value, id: &str, what: &str) {
     let op = op(id);
     assert_eq!(json["id"], op.id, "{what}");
     assert_eq!(json["tenant_id"], json!(op.tenant), "{what}");
