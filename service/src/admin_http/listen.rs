@@ -504,9 +504,12 @@ mod tests {
     /// A pool below 3 connections, which `main` refuses but an embedding
     /// may pass, is served with one WARN line at the start (its size, the
     /// cap of 1, no address or secret); a pool of 3 or more logs no WARN.
+    /// Either way the listener still serves after it (an unknown path's
+    /// 404, which needs no database) and stops on its shutdown signal.
     /// Mutants killed: the WARN always (the pools of 3 and 10 fail), never
-    /// (1 and 2 fail), and the threshold at 2 (`< 2`: 2 fails) or at 4
-    /// (`< 4`: 3 fails).
+    /// (1 and 2 fail), the threshold at 2 (`< 2`: 2 fails) or at 4 (`< 4`:
+    /// 3 fails), and `serve` returning right after the WARN (the probe of
+    /// the pools of 1 and 2 fails: nothing listens).
     #[tokio::test]
     async fn a_pool_below_3_is_served_with_one_warn() {
         for (max_connections, warned) in [(1, true), (2, true), (3, false), (10, false)] {
@@ -517,9 +520,24 @@ mod tests {
                 .await
                 .unwrap();
             let addr = bound.local_addrs().unwrap()[0];
-            bound
-                .serve(state_with_pool_of(max_connections), std::future::ready(()))
-                .await;
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let served = tokio::spawn(bound.serve(
+                state_with_pool_of(max_connections),
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            assert_eq!(
+                status_line(addr).await,
+                "HTTP/1.1 404 Not Found",
+                "{max_connections}"
+            );
+            assert!(!served.is_finished(), "{max_connections}");
+            stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(30), served)
+                .await
+                .expect("the drain ends")
+                .unwrap();
             let logs = capture.logs();
             let lines: Vec<&str> = logs.lines().filter(|line| line.contains("WARN")).collect();
             if warned {

@@ -97,7 +97,14 @@ configuration), so a connection limit or a file set alone is never
 ignored silently, while the two timeouts set alone stay silently ignored
 (**ruled (lead, 2026-12-12, review of PR 365)**: they bound the admin router's
 transactions, not the listener, and `AdminTimeouts` reads them on its
-own); "not `SKYOAUTH_ADDR`'s address" is any resolved admin
+own). As wired (S7b-4, `admin_listener` in `main.rs`), the variables
+that refuse the start without the address are exactly
+`SKYOAUTH_ADMIN_TLS_CERT_FILE`, `SKYOAUTH_ADMIN_TLS_KEY_FILE`,
+`SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` and `SKYOAUTH_ADMIN_MAX_CONNECTIONS`;
+`main` parses the two timeouts only once a listener is configured, so
+without the address they are not read at all, an invalid value included,
+and the server starts with the listener off, while with the address an
+invalid timeout refuses the start naming its variable; "not `SKYOAUTH_ADDR`'s address" is any resolved admin
 address on the same port (not 0) as one of the HTTP listener's resolved
 addresses (the caller passes them) whose address is the same (an
 IPv4-mapped IPv6 address read as IPv4) or either a wildcard of any

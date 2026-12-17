@@ -525,25 +525,40 @@ these variables after its start checks:
 The admin listener serves the admin API (`/admin/v1/...`) over HTTP/1.1
 on a private, mutual-TLS listener of its own, beside `SKYOAUTH_ADDR`
 (S7b of the [admin listener proposal](docs/proposals/s7-admin-listener.md),
-which holds the full specification). It is off unless configured: with no
-`SKYOAUTH_ADMIN_*` variable set, the server logs one INFO line and serves
-no admin API. A partial or invalid configuration refuses the start (exit
-1), naming the variable, never its value or a file's content.
+which holds the full specification). It is off unless
+`SKYOAUTH_ADMIN_ADDR` is set: without it, the server logs one INFO line and
+serves no admin API. A partial or invalid configuration refuses the start
+(exit 1). The refusal names the variable and never repeats a value, a
+file's path or content, or key or certificate material; it may name a
+trust anchor reference from the trust anchors file.
 
 | Variable                              | Meaning                                                                                                                                                                      |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SKYOAUTH_ADMIN_ADDR`                 | `host:port`, resolved at start; every address it resolves to is bound. Unset or empty: no admin listener, and no other variable below may be set                               |
-| `SKYOAUTH_ADMIN_TLS_CERT_FILE`        | Required with the address: a PEM file of the listener's certificate chain, leaf first, `CERTIFICATE` sections only                                                          |
-| `SKYOAUTH_ADMIN_TLS_KEY_FILE`         | Required with the address: a PEM file of exactly one private key (PKCS#8, SEC 1 or PKCS#1): Ed25519, ECDSA P-256, P-384 or P-521, or RSA of 2048 to 8192 bits; it must match the certificate |
-| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE`   | Required with the address: a JSON object mapping each trust anchor reference (`trust_anchor_ref`) to the path of its client CA bundle, a PEM file of `CERTIFICATE` sections; 1 to 16 references |
+| `SKYOAUTH_ADMIN_ADDR`                 | `host:port`, resolved at start; every address it resolves to is bound. Unset or empty: no admin listener                                                                     |
+| `SKYOAUTH_ADMIN_TLS_CERT_FILE`        | Required with the address: a PEM file of the listener's certificate chain, leaf first, `CERTIFICATE` sections only, at least one                                            |
+| `SKYOAUTH_ADMIN_TLS_KEY_FILE`         | Required with the address: a PEM file of exactly one private key (PKCS#8, SEC 1 or PKCS#1): Ed25519, ECDSA P-256, P-384 or P-521, or RSA of 2048 to 8192 bits; it must match the chain's first certificate |
+| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE`   | Required with the address: a JSON object mapping each trust anchor reference (`trust_anchor_ref`: 1 to 2048 bytes, no space or control character) to the path of its client CA bundle, a PEM file of `CERTIFICATE` sections only, at least one; 1 to 16 references |
 | `SKYOAUTH_ADMIN_MAX_CONNECTIONS`      | TCP connections at once, handshakes included: 1 to 1024, default 64                                                                                                          |
 | `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS`      | `lock_timeout` of every admin transaction: 1 to 60000, default 5000, at most the statement bound                                                                             |
-| `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of every admin transaction: 1 to 300000, default 30000                                                                                                   |
+| `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of every admin transaction: 1 to 300000, default 30000; below 5000 it also needs `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` set to at most it                        |
 
-- The address must not overlap the HTTP listener's bound address, nor
-  its own other addresses. A wildcard address (`0.0.0.0`, `[::]`) is
-  served with a WARN: the admin listener is for a private network only.
-- No CA may sit in two references' bundles. Advice, not a requirement:
+- Without `SKYOAUTH_ADMIN_ADDR`, setting `SKYOAUTH_ADMIN_TLS_CERT_FILE`,
+  `SKYOAUTH_ADMIN_TLS_KEY_FILE`, `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` or
+  `SKYOAUTH_ADMIN_MAX_CONNECTIONS` refuses the start, naming
+  `SKYOAUTH_ADMIN_ADDR`. The two timeouts are the exception: without the
+  address they are not read at all, so even an invalid value is ignored
+  and the server starts with the admin listener off. With the address,
+  an invalid timeout refuses the start, naming its variable.
+- Each file, the CA bundles included, is a non-empty regular file of at
+  most 1 MiB.
+- A resolved admin address (of a port other than 0) may not be on the
+  same port as an address the HTTP listener is bound to when the two
+  addresses are the same (an IPv4-mapped IPv6 address read as IPv4) or
+  either is a wildcard; the same rule holds between the admin addresses
+  themselves. A wildcard address (`0.0.0.0`, `[::]`) is served with a
+  WARN: the admin listener is for a private network only.
+- No CA (subject and public key) may sit in two references' bundles.
+  Advice, not a requirement:
   prefer client CAs with a P-256 or Ed25519 key. A client that knows an
   anchor's name can send a crafted chain at the intermediate cap (3)
   that costs a signature check against that anchor for each partial
@@ -556,22 +571,33 @@ no admin API. A partial or invalid configuration refuses the start (exit
   not a latency ceiling: the earlier measurement's worst case per crafted
   handshake, both passes, was about 175 ms (P-521), and a slower or
   busier host costs more.
-- The admin listener needs a database pool of at least 3 connections:
-  with `SKYOAUTH_DATABASE_MAX_CONNECTIONS` below 3 the start is refused
-  with a message that names that variable. Its requests in flight are
-  capped at the pool's size less 2; a request over the cap is answered
-  at once 503 with `Retry-After: 1`.
-- The listener speaks TLS 1.3 only, with the ALPN protocol `http/1.1`
-  (a client offering no ALPN, or another protocol, is not served), and
-  no session tickets or early data.
+- With the admin listener configured, it needs a database pool of at
+  least 3 connections: with `SKYOAUTH_DATABASE_MAX_CONNECTIONS` below 3
+  the start is refused with a message that names that variable. Its
+  requests in flight are capped at the pool's size less 2; a request
+  over the cap is answered at once 503 `auth_unavailable` with
+  `Retry-After: 1`, nothing of it started.
+- The listener speaks TLS 1.3 only, with the key exchange groups
+  X25519MLKEM768 and X25519 only (a client must offer one of them), and
+  no session tickets or early data. Its only ALPN protocol is
+  `http/1.1`: a client must offer it, and may offer others beside it
+  (`h2` and `http/1.1`, say, negotiates `http/1.1`); a client that offers
+  no ALPN, or a list without `http/1.1`, is not served.
 - The client must present a certificate chain that verifies under one of
-  the bundles, with at most 3 intermediates. Its leaf's key must be
-  Ed25519 or ECDSA P-256 (any other leaf key is refused at the
+  the bundles, with at most 3 intermediates; each certificate it sends
+  (the leaf and its intermediates) that has an extended key usage
+  extension must list `clientAuth`. Its leaf's key must
+  be Ed25519 or ECDSA P-256 (any other leaf key is refused at the
   handshake); the CAs of its chain may sign with Ed25519, ECDSA P-256,
   P-384 or P-521, or RSA (PKCS#1 or PSS) of 2048 to 8192 bits. ML-DSA is
-  refused everywhere. Each request then needs an admin credential
-  enrolled with the leaf's key whose `trust_anchor_ref` is a reference
-  the chain verified under; otherwise it is answered 401.
+  refused everywhere.
+- After the handshake, an unknown path or method is answered 404 without
+  any credential check. A request to an admin route needs an admin
+  credential enrolled with the leaf's key whose `trust_anchor_ref` is a
+  reference the chain verified under, and that is usable (enabled,
+  unrevoked, of an enabled operator); otherwise it is answered 401. A
+  usable credential without a role binding that grants the request is
+  answered 403.
 
 ## Operator
 
