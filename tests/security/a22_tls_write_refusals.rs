@@ -682,7 +682,13 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// same answers, modulo `date`: the headers change nothing for a caller
 /// they agree with either. None of its answers is a 400 or a 401 (the
 /// cases are well-formed), and its toggle is the 202 of a pending
-/// operation and its egress create the 201 of an entry.
+/// operation and its egress create the 201 of an entry. Not every answer
+/// is a success: the tenant approve of `op_a1` is a 500 `server_error`,
+/// because the seeded `op_a1` has the kind `trust_source_create` and a plan
+/// of another shape (`a49_wire`'s `plan`: a requester and a marker), which
+/// the approval refuses as `PlanIntegrity` (500, `admin_http` module docs,
+/// "Errors"); an operation the service itself stored has a plan of its
+/// kind's shape. The control compares the answers, not their statuses.
 #[tokio::test]
 async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls()
  {
