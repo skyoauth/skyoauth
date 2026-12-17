@@ -4,21 +4,22 @@
 //! service that gives every request the connection's [`AdminPeer`], the
 //! caps, the request deadline D of each route class, and the drain.
 //!
-//! Nothing serves it yet: the rustls acceptor ([`tls`], S7b-3) is the one
-//! production implementor of [`Accepted`] and `serve()`'s configuration
-//! (S7b-4) its caller, so the whole module carries an `expect(dead_code)`
-//! outside `cfg(test)` (`mod serve` in the module root), as
-//! `AdminPeer::from_peer_spki`, which only the acceptor calls, does.
+//! The admin listener's entry (`admin_http::listen`, S7b-4, which `main`
+//! calls) runs it through [`serve`], on the listeners it bound for each
+//! address of `SKYOAUTH_ADMIN_ADDR`, with the rustls acceptor ([`tls`],
+//! S7b-3), the one production implementor of [`Accepted`].
 //! The unit tests run it over real sockets with a stub acceptor (`stub`,
 //! `cfg(test)` only). The loop takes its streams through a private seam,
-//! `AcceptSource` (the bound [`TcpListener`] in production; in the tests
-//! also a listener that fails on cue), and a test build counts the tasks
-//! its `JoinSet` holds (`Held`, a gauge that is nothing outside a test
-//! build); [`serve`] keeps its [`TcpListener`].
-//!
+//! `AcceptSource` (the bound listeners in production, accepted on as one
+//! source; in the tests also a single [`TcpListener`] and a listener that
+//! fails on cue), and a test build counts the tasks its `JoinSet` holds
+//! (`Held`, a gauge that is nothing outside a test build).
+
 //! # The loop
 //!
-//! [`serve`] accepts on a bound [`TcpListener`]. Before any handshake work,
+//! [`serve`] accepts on its bound [`TcpListener`]s, one loop for them all:
+//! the caps below are the admin listener's, shared by its addresses, and
+//! the drain is one. Before any handshake work,
 //! the accepted stream takes one of the [`ServeLimits`]' connection slots
 //! (a semaphore of `max_connections` permits, handshakes included, the
 //! note's `SKYOAUTH_ADMIN_MAX_CONNECTIONS`); with none free, it is closed at
@@ -194,7 +195,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -265,10 +266,11 @@ pub(crate) const MAX_BUF_SIZE: usize = 64 * 1024;
 /// loop at once, without waiting the backoff out.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Where the loop takes its streams from: the bound [`TcpListener`] in
-/// production, and in a test build also a test double that fails on cue.
-/// Private: the loop that is generic over it, `serve_loop`, is too, and
-/// [`serve`] and `serve_router` take a [`TcpListener`].
+/// Where the loop takes its streams from: the bound listeners in
+/// production ([`Listeners`]), and in a test build also one
+/// [`TcpListener`] and a test double that fails on cue. Private: the loop
+/// that is generic over it, `serve_loop`, is too, [`serve`] takes the
+/// bound [`TcpListener`]s and `serve_router` one.
 trait AcceptSource {
     /// The next stream and its peer's address, or the error of a failed
     /// accept.
@@ -278,6 +280,34 @@ trait AcceptSource {
 impl AcceptSource for TcpListener {
     fn accept(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send {
         Self::accept(self)
+    }
+}
+
+/// The admin listener's bound listeners, one per address it resolved to,
+/// accepted on as one source: each accept takes the first that is ready,
+/// looking from the one after the listener that gave the last stream, so a
+/// busy address does not starve another.
+struct Listeners {
+    listeners: Vec<TcpListener>,
+    next: AtomicUsize,
+}
+
+impl AcceptSource for Listeners {
+    fn accept(&self) -> impl Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send {
+        std::future::poll_fn(move |cx| {
+            let count = self.listeners.len();
+            let start = self.next.load(Ordering::Relaxed);
+            for offset in 0..count {
+                let at = (start + offset) % count;
+                // Each listener polled registers the waker: a pending
+                // accept wakes on any of them.
+                if let Poll::Ready(accepted) = self.listeners[at].poll_accept(cx) {
+                    self.next.store((at + 1) % count, Ordering::Relaxed);
+                    return Poll::Ready(accepted);
+                }
+            }
+            Poll::Pending
+        })
     }
 }
 
@@ -334,16 +364,20 @@ impl Held {
 /// (`local_transport`'s, the note's `SKYOAUTH_ADMIN_MAX_CONNECTIONS`).
 const MAX_CONNECTIONS: RangeInclusive<usize> = 1..=1024;
 /// The bounds of [`ServeLimits::with_max_requests`].
+#[cfg(test)]
 const MAX_REQUESTS: RangeInclusive<u32> = 1..=100_000;
 /// The bounds of [`ServeLimits::with_lifetime`].
+#[cfg(test)]
 const LIFETIME: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(3_600);
 /// The bounds of [`ServeLimits::with_header_read_timeout`],
 /// [`ServeLimits::with_handshake_timeout`],
 /// [`ServeLimits::with_response_write_timeout`],
 /// [`ServeLimits::with_drain_grace`] and
 /// [`ServeLimits::with_body_read_timeout`].
+#[cfg(test)]
 const TIMEOUT: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(60);
 /// The bounds of [`ServeLimits::with_handshakes_per_source`].
+#[cfg(test)]
 const HANDSHAKES_PER_SOURCE: RangeInclusive<usize> = 1..=64;
 /// The bounds of [`ServeLimits::with_requests_in_flight`] (at most the
 /// connection limit's maximum).
@@ -387,18 +421,29 @@ impl Default for ServeLimits {
     }
 }
 
-/// A limit of [`ServeLimits`].
+/// A limit of [`ServeLimits`]. Only the connection limit
+/// (`SKYOAUTH_ADMIN_MAX_CONNECTIONS`) and the in-flight cap (derived from
+/// the pool) are set outside the unit tests; the other limits keep their
+/// defaults there, and their setters are the tests' (`cfg(test)` only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServeLimit {
     MaxConnections,
+    #[cfg(test)]
     MaxRequests,
+    #[cfg(test)]
     Lifetime,
+    #[cfg(test)]
     HeaderReadTimeout,
+    #[cfg(test)]
     HandshakeTimeout,
+    #[cfg(test)]
     ResponseWriteTimeout,
+    #[cfg(test)]
     DrainGrace,
+    #[cfg(test)]
     HandshakesPerSource,
     RequestsInFlight,
+    #[cfg(test)]
     BodyReadTimeout,
 }
 
@@ -411,14 +456,22 @@ impl fmt::Display for OutOfBounds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (limit, bounds) = match self.0 {
             ServeLimit::MaxConnections => ("the connection limit", "1 to 1024"),
+            #[cfg(test)]
             ServeLimit::MaxRequests => ("the requests per connection", "1 to 100000"),
+            #[cfg(test)]
             ServeLimit::Lifetime => ("the connection lifetime", "100 ms to 3600 s"),
+            #[cfg(test)]
             ServeLimit::HeaderReadTimeout => ("the header read timeout", "100 ms to 60 s"),
+            #[cfg(test)]
             ServeLimit::HandshakeTimeout => ("the handshake timeout", "100 ms to 60 s"),
+            #[cfg(test)]
             ServeLimit::ResponseWriteTimeout => ("the response write timeout", "100 ms to 60 s"),
+            #[cfg(test)]
             ServeLimit::DrainGrace => ("the drain grace", "100 ms to 60 s"),
+            #[cfg(test)]
             ServeLimit::HandshakesPerSource => ("the handshakes per source", "1 to 64"),
             ServeLimit::RequestsInFlight => ("the requests in flight", "1 to 1024"),
+            #[cfg(test)]
             ServeLimit::BodyReadTimeout => ("the body read timeout", "100 ms to 60 s"),
         };
         write!(f, "{limit} of the admin listener must be {bounds}")
@@ -450,6 +503,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// Requests a connection serves before it closes: 1 to 100000.
     pub(crate) fn with_max_requests(self, max: u32) -> Result<Self, OutOfBounds> {
         let max_requests = within(max, &MAX_REQUESTS, ServeLimit::MaxRequests)?;
@@ -459,6 +513,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// A connection's lifetime from the end of its handshake, after which
     /// it closes between requests: 100 ms to 3600 s.
     pub(crate) fn with_lifetime(self, lifetime: Duration) -> Result<Self, OutOfBounds> {
@@ -466,6 +521,7 @@ impl ServeLimits {
         Ok(Self { lifetime, ..self })
     }
 
+    #[cfg(test)]
     /// `hyper`'s `header_read_timeout`: a request head, and an idle
     /// keep-alive, past it closes the connection: 100 ms to 60 s.
     pub(crate) fn with_header_read_timeout(self, timeout: Duration) -> Result<Self, OutOfBounds> {
@@ -476,6 +532,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// The acceptor's handshake, past which the connection closes and its
     /// slot is freed: 100 ms to 60 s.
     pub(crate) fn with_handshake_timeout(self, timeout: Duration) -> Result<Self, OutOfBounds> {
@@ -486,6 +543,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// The bound of each write phase of a connection (see [`WriteBounded`]):
     /// from the first write after the stream was last flushed (a response
     /// the handler produced, `hyper`'s own error answer, the close) to the
@@ -502,6 +560,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// The drain's grace: how long requests in flight at the shutdown may
     /// take to be answered before the connections left are aborted: 100 ms
     /// to 60 s, and at most the longest D of the loop's deadlines (a longer
@@ -514,6 +573,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// The per-source handshake cap: handshakes in flight at once from one
     /// source (see [`source_of`]), past which a new stream of the source is
     /// closed at once: 1 to 64.
@@ -537,6 +597,7 @@ impl ServeLimits {
         })
     }
 
+    #[cfg(test)]
     /// The bound of a request body's whole read (see [`BodyReadBounded`]):
     /// from the first time the body is polled to its end, past which the
     /// read fails, the request answers 400 `invalid_request` with
@@ -1266,8 +1327,9 @@ async fn connection<A: Accepted>(
     }
 }
 
-/// Serves the admin router of `state` on `listener` until `shutdown`
-/// resolves, then drains (see the module docs). `handshake` is the
+/// Serves the admin router of `state` on `listeners`, all of them in one
+/// loop with one set of caps, until `shutdown` resolves, then drains (see
+/// the module docs). `handshake` is the
 /// acceptor's: it turns an accepted TCP stream into an [`Accepted`]
 /// connection, or `None` for a refused one, whose one DEBUG line (its
 /// reason class) it has logged itself (the loop logs only a handshake past
@@ -1275,7 +1337,7 @@ async fn connection<A: Accepted>(
 /// The deadlines are `state`'s
 /// ([`Deadlines::of_state`]).
 pub(crate) async fn serve<A, H, F>(
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     handshake: H,
     state: AdminState,
     limits: ServeLimits,
@@ -1286,19 +1348,25 @@ pub(crate) async fn serve<A, H, F>(
     F: Future<Output = Option<A>> + Send + 'static,
 {
     let deadlines = Deadlines::of_state(&state);
-    serve_router(
-        listener,
+    let listeners = Listeners {
+        listeners,
+        next: AtomicUsize::new(0),
+    };
+    serve_loop(
+        listeners,
         handshake,
         admin_router(state),
         deadlines,
         limits,
         shutdown,
+        Held::none(),
     )
     .await;
 }
 
-/// [`serve`] of any router with `deadlines`: the loop (`serve_loop`) on
-/// `listener`.
+/// [`serve`] of any router with `deadlines`, on one listener: the loop
+/// (`serve_loop`) on `listener`. The unit tests' entry (`cfg(test)` only).
+#[cfg(test)]
 pub(in crate::admin_http) async fn serve_router<A, H, F>(
     listener: TcpListener,
     handshake: H,
@@ -3821,15 +3889,22 @@ mod tests {
         }
     }
 
-    /// `serve` serves the admin router of its state: an unknown path is the
-    /// router's 404 with `no-store`, reached without the store.
+    /// `serve` serves the admin router of its state on each of its
+    /// listeners, again and again on each (none starved): an unknown path
+    /// is the router's 404 with `no-store`, reached without the store.
     #[tokio::test]
     async fn serve_serves_the_admin_router() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(serve(
-            listener,
+            listeners,
             stub::handshake(peers()),
             state(Duration::from_secs(1)),
             limits(),
@@ -3837,12 +3912,14 @@ mod tests {
                 let _ = stopped.await;
             },
         ));
-        let served = Served::of(addr, stop, task);
-        let mut client = Client::connect(addr, "alpha").await;
-        let answer = client.request("GET", "/admin/v1/unknown", "").await;
-        assert_eq!(answer.status, 404);
-        assert_eq!(answer.body, "{\"error\":\"not_found\"}");
-        assert_eq!(answer.field("cache-control"), Some("no-store"));
+        let served = Served::of(addrs[0], stop, task);
+        for addr in [addrs[1], addrs[0], addrs[1], addrs[1], addrs[0]] {
+            let mut client = Client::connect(addr, "alpha").await;
+            let answer = client.request("GET", "/admin/v1/unknown", "").await;
+            assert_eq!(answer.status, 404, "{addr}");
+            assert_eq!(answer.body, "{\"error\":\"not_found\"}");
+            assert_eq!(answer.field("cache-control"), Some("no-store"));
+        }
         served.shutdown().await.unwrap();
     }
 

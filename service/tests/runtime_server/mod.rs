@@ -82,8 +82,9 @@ pub fn fresh_socket_path() -> PathBuf {
     socket_dir().join(format!("{}.sock", COUNTER.fetch_add(1, Ordering::Relaxed)))
 }
 
-/// The server binary with none of the database, audit sink or
-/// `SKYOAUTH_SINGLE_ACTOR_MODE` variables of the test environment, on an
+/// The server binary with none of the database, audit sink, admin
+/// listener or `SKYOAUTH_SINGLE_ACTOR_MODE` variables of the test
+/// environment, on an
 /// ephemeral port, its deployment-local socket at a fresh path
 /// ([`fresh_socket_path`]), logging at INFO without colour. `url`, when
 /// given, is its `SKYOAUTH_DATABASE_URL`.
@@ -101,6 +102,13 @@ pub fn server_command(url: Option<&str>) -> Command {
         .env_remove("SKYOAUTH_SINGLE_ACTOR_MODE")
         .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS")
         .env_remove("SKYOAUTH_SIGNATURE_ALGORITHMS_ACKNOWLEDGE_WIDENING")
+        .env_remove("SKYOAUTH_ADMIN_ADDR")
+        .env_remove("SKYOAUTH_ADMIN_TLS_CERT_FILE")
+        .env_remove("SKYOAUTH_ADMIN_TLS_KEY_FILE")
+        .env_remove("SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE")
+        .env_remove("SKYOAUTH_ADMIN_MAX_CONNECTIONS")
+        .env_remove("SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS")
+        .env_remove("SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS")
         // As in `cli.rs`: the child dials the URL's own host.
         .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "30")
@@ -179,8 +187,9 @@ impl Drop for Server {
 }
 
 /// Spawns `command` with its stdout piped and reads its log lines up to and
-/// including the `listening` line. Returns the server, still running, and
-/// the lines read.
+/// including the HTTP listener's `listening` line (not the admin listener's
+/// `admin listener listening` lines, which come before it). Returns the
+/// server, still running, and the lines read.
 ///
 /// # Panics
 ///
@@ -193,7 +202,10 @@ pub fn spawn_until_listening(mut command: Command) -> (Server, String) {
     let mut server = Server(command.stdout(Stdio::piped()).spawn().unwrap());
     let mut stdout = BufReader::new(server.0.stdout.take().unwrap());
     let mut lines = String::new();
-    while !lines.contains("listening") {
+    while !lines
+        .lines()
+        .any(|line| line.contains("listening") && !line.contains("admin listener"))
+    {
         let read = stdout.read_line(&mut lines);
         if !matches!(read, Ok(n) if n > 0) {
             panic!("the server exited early: {lines}");

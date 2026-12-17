@@ -38,7 +38,7 @@ with the pinned `search_path` of the guard functions".
   has `/healthz` only (`service/src/lib.rs:31-32`); the root `README.md`
   says "The server does not need a database yet". `AdminState` holds a pool
   (`service/src/admin_http/mod.rs:264-271`), but nothing serves the admin
-  router before the rustls acceptor (S6). So "one URL serves both" is true
+  router before the rustls acceptor (S6, since folded into S7b, which built it). So "one URL serves both" is true
   of the deployment contract, not yet of a running server, and the split
   can land before the first slice that gives `serve()` a pool.
 - **No grants.** No migration of `0001` to `0012` issues a `GRANT` or a

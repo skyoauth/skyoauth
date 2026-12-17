@@ -161,8 +161,9 @@ What exists on the current `main` (2026-12-11, through #333, with the
 instance security policy's `GET` of #335; each entry names the PRs that
 introduced it) for S9b's commands to call. **Built** on the admin router (`admin_router`,
 `service/src/admin_http/mod.rs`, its `registered()` table and module
-docs), which is **served nowhere until S7** (tasks §13 D5); the rustls
-acceptor and its chain check (S6, folded into S7b) are not built either:
+docs), which was **served nowhere until S7** (tasks §13 D5); the rustls
+acceptor and its chain check (S6, folded into S7b) were not built either
+(since S7b-4, the admin listener serves the router through them):
 
 - **Operations** (D4 reads, S4a, #162; approve, cancel and reject, S4-1,
   #283): `GET /admin/v1/operations` and `GET /admin/v1/operations/{operation}`

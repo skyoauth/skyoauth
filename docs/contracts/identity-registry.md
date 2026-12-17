@@ -911,8 +911,8 @@ digits of the SHA-256 of the key's exact DER `SubjectPublicKeyInfo`.
   string (S5); a restoration's replacement is enrolled with the identity of
   the signed plan, which `issue_recovery_challenge` derives from the DER key
   it takes and writes into the plan. `AdminPeer::from_peer_spki` is called
-  only by tests, since no acceptor builds the peer yet (S6 adds the
-  acceptor).
+  by the admin listener's rustls acceptor (S7b, into which S6 is folded),
+  on a client certificate whose chain verified.
 
 - **IR-090** A checker identity MUST be bound to one resource server and an
   explicit tenant set, registered by instance `security_admin`, and MUST NOT
