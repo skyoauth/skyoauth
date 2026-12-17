@@ -1208,13 +1208,6 @@ mod tests {
         for statement in [SUMMARY_PROBE, SUMMARY_ROWS, SUMMARY_ROW] {
             assert!(!statement.contains("public_jwks"), "{statement}");
         }
-        assert_eq!(
-            SUMMARY_PROBE,
-            "SELECT v.id, octet_length(v.provenance::text)::bigint FROM (SELECT id, provenance \
-             FROM trust_keyset_version WHERE tenant_id = $1 AND keyset_id = $2 \
-             AND ($3::text IS NULL OR id > $3 COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT $4) \
-             AS v ORDER BY v.id COLLATE \"C\""
-        );
         // The text is written only above the `LIMIT`: the subquery under it
         // carries the stored `jsonb`, uncast.
         let (outer, rest) = SUMMARY_PROBE.split_once(" FROM (").unwrap();
@@ -1634,14 +1627,19 @@ mod tests {
             assert!(sizes[0].1 > chars[0].1, "{sizes:?} {chars:?}");
 
             // Forced to sort the candidates (no index scan, so no path
-            // reads them in ID order), the plan carries the stored `jsonb`
-            // through the sort and the `LIMIT`, uncast, and writes its text
-            // only above them.
+            // reads them in ID order: a bitmap scan returns them unordered,
+            // and no index holds `provenance` for an index-only scan), the
+            // plan carries the stored `jsonb` through the sort and the
+            // `LIMIT`, uncast, and writes its text only above them. The
+            // identifiers are quoted as the server needs, not all, so the
+            // plan's text does not depend on that setting.
             let mut transaction = pool.begin().await.unwrap();
-            sqlx::raw_sql("SET LOCAL enable_indexscan = off")
-                .execute(&mut *transaction)
-                .await
-                .unwrap();
+            sqlx::raw_sql(
+                "SET LOCAL enable_indexscan = off; SET LOCAL quote_all_identifiers = off",
+            )
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
             let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "EXPLAIN (VERBOSE, COSTS OFF) {SUMMARY_PROBE}"
             )))
@@ -1653,29 +1651,122 @@ mod tests {
             .await
             .unwrap();
             transaction.rollback().await.unwrap();
-            let lines: Vec<&str> = plan.iter().map(|line| line.trim()).collect();
-            let limit = lines
-                .iter()
-                .position(|line| line.trim_start_matches("->  ").starts_with("Limit"))
-                .unwrap_or_else(|| panic!("{plan:#?}"));
-            let output = |line: &&&str| line.starts_with("Output:");
-            let under = lines[limit..].iter().filter(output).collect::<Vec<_>>();
-            assert!(!under.is_empty(), "{plan:#?}");
-            for line in under {
-                assert!(!line.contains("::text"), "{plan:#?}");
-            }
-            assert!(
-                lines[..limit]
+            let nodes = plan_nodes(&plan);
+            let outputs = |node: &PlanNode| -> Vec<String> {
+                node.properties
                     .iter()
-                    .filter(output)
-                    .any(|line| line.contains("(v.provenance)::text")),
+                    .filter(|line| line.starts_with("Output:"))
+                    .cloned()
+                    .collect()
+            };
+            // The one `Limit`, the nodes under it (those after it, indented
+            // deeper, up to the first that is not) and those above it (each
+            // earlier node indented less than every node since).
+            let limits: Vec<usize> = (0..nodes.len())
+                .filter(|&n| nodes[n].name.starts_with("Limit"))
+                .collect();
+            let [limit] = limits[..] else {
+                panic!("not one Limit: {plan:#?}")
+            };
+            let under: Vec<&PlanNode> = nodes[limit + 1..]
+                .iter()
+                .take_while(|node| node.indent > nodes[limit].indent)
+                .collect();
+            let mut above = Vec::new();
+            let mut indent = nodes[limit].indent;
+            for (n, node) in nodes[..limit].iter().enumerate().rev() {
+                if node.indent < indent {
+                    above.push(n);
+                    indent = node.indent;
+                }
+            }
+            // The `Limit`'s input is the sort of the candidates by ID.
+            let sort = under.first().unwrap_or_else(|| panic!("{plan:#?}"));
+            assert!(sort.name.starts_with("Sort"), "{plan:#?}");
+            assert!(
+                sort.properties
+                    .iter()
+                    .any(|line| line.starts_with("Sort Key:") && line.contains("id")),
+                "{plan:#?}"
+            );
+            // At and under the `Limit`, the `provenance` is the stored
+            // `jsonb`, carried and never cast.
+            let limit_outputs = outputs(&nodes[limit]);
+            assert!(
+                limit_outputs.iter().any(|line| line.contains("provenance")),
                 "{plan:#?}"
             );
             assert!(
-                lines.iter().any(|line| line.starts_with("Sort Key:")),
+                outputs(sort).iter().any(|line| line.contains("provenance")),
                 "{plan:#?}"
             );
+            for node in std::iter::once(&nodes[limit]).chain(under.iter().copied()) {
+                for line in outputs(node) {
+                    assert!(!line.contains("::text"), "{plan:#?}");
+                }
+            }
+            // Its text is written above the `Limit`, and only there.
+            assert!(
+                above.iter().any(|&n| outputs(&nodes[n])
+                    .iter()
+                    .any(|line| line.contains("(v.provenance)::text"))),
+                "{plan:#?}"
+            );
+            for (n, node) in nodes.iter().enumerate() {
+                if !above.contains(&n) {
+                    for line in outputs(node) {
+                        assert!(!line.contains("provenance)::text"), "{plan:#?}");
+                    }
+                }
+            }
             db.drop().await;
+        }
+
+        /// A node of an `EXPLAIN` text plan: the indentation of its line,
+        /// its name (the line without the indentation and the `->`), and the
+        /// lines of its properties (`Output:`, `Sort Key:` ...), trimmed.
+        struct PlanNode {
+            indent: usize,
+            name: String,
+            properties: Vec<String>,
+        }
+
+        /// The nodes of an `EXPLAIN` text plan, in its order. The first line
+        /// is the root, at indentation 0; every other node's line starts
+        /// with `->` after its indentation, deeper than its parent's and the
+        /// same as its siblings'. A property line belongs to the node line
+        /// before it and is indented deeper than it; a line that is neither
+        /// (a trailer such as `Query Identifier:`) belongs to no node and is
+        /// never an `Output:` line.
+        fn plan_nodes(plan: &[String]) -> Vec<PlanNode> {
+            let mut nodes: Vec<PlanNode> = Vec::new();
+            for line in plan {
+                let text = line.trim_start();
+                let indent = line.len() - text.len();
+                if nodes.is_empty() {
+                    assert_eq!(indent, 0, "{plan:#?}");
+                    nodes.push(PlanNode {
+                        indent,
+                        name: text.to_owned(),
+                        properties: Vec::new(),
+                    });
+                } else if let Some(name) = text.strip_prefix("->") {
+                    nodes.push(PlanNode {
+                        indent,
+                        name: name.trim_start().to_owned(),
+                        properties: Vec::new(),
+                    });
+                } else {
+                    match nodes.last_mut() {
+                        Some(node) if indent > node.indent => {
+                            node.properties.push(text.trim_end().to_owned());
+                        }
+                        _ => assert!(!text.starts_with("Output:"), "{plan:#?}"),
+                    }
+                }
+            }
+            assert!(!nodes.is_empty(), "{plan:#?}");
+            nodes
         }
     }
 }

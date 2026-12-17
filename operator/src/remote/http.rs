@@ -81,8 +81,10 @@ pub const MAX_INSTANCE_IDENTITY_BODY_BYTES: usize = 1024;
 pub const MAX_OBJECT_BODY_BYTES: usize = 1024 * 1024;
 
 /// The largest 2xx body of a list page, of every list: 1 MiB, the server's
-/// page budget (a page over it, a single element larger than the budget
-/// listed alone, is refused).
+/// page budget. The server holds a page to it except a page of one element,
+/// listed alone whatever its size: an envelope and cursor can push a
+/// one-element page over the cap. Any page over it, such a page included,
+/// is refused.
 pub const MAX_PAGE_BODY_BYTES: usize = 1024 * 1024;
 
 /// The prefix of every admin path.

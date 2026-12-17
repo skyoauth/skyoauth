@@ -81,7 +81,9 @@ const SOURCES_B: &str = "/admin/v1/tenants/ten_b/trust-sources";
 const OP_A: &str = "/admin/v1/tenants/ten_a/operations";
 
 /// The page budget (public-api, the trust-sources row): 1 MiB, the most a
-/// page body holds, as sent, but for a single source larger than that.
+/// page body holds, as sent, except a page of one source, listed alone
+/// whatever its size: an envelope and cursor can push a one-element page
+/// over the cap.
 const BUDGET: usize = 1_048_576;
 
 /// The bytes of a page body besides its sources, the commas between them

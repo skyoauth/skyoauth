@@ -2875,7 +2875,8 @@ async fn a_version_over_the_provenance_budget_is_listed_alone() {
     let (versions, _) = page(&get(&router, Some(KEY_TRUST), VERSIONS_A).await);
     let pad = versions[0]["provenance"]["pad"].as_str().unwrap();
     assert_eq!(pad.len(), large - 11);
-    // Only a page of a single version larger than 1 MiB has a larger body.
+    // Only a page of one version, listed alone whatever its size, has a
+    // body over 1 MiB.
     let pages = walk_sized(&router, VERSIONS_A, "").await;
     let lens: Vec<bool> = pages.iter().map(|(_, len)| *len > BUDGET).collect();
     assert_eq!(lens, [true, false, true]);
