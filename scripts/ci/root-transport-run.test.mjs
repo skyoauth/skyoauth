@@ -2300,6 +2300,7 @@ const NOT_IN_A_TARGET = {
   'operator/src/bin/skyoauth-operator/cmd_bootstrap.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_issue_challenge.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_preview.rs': OPERATOR_BIN,
+  'operator/src/bin/skyoauth-operator/cmd_remote_status.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_restore.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_sign.rs': OPERATOR_BIN,
   'operator/src/bin/skyoauth-operator/cmd_status.rs': OPERATOR_BIN,

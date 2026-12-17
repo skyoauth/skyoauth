@@ -361,28 +361,27 @@ fn the_key_file_must_be_of_mode_0600() {
     }
 }
 
-// Mutant: the owner comparison dropped or inverted. Needs root to give the
-// file another owner; skipped with a NOTICE otherwise.
+// Mutant: the owner comparison dropped or inverted. `check` takes the owner
+// to compare with, so another owner is a different number: no other user (and
+// no root) is needed.
 #[test]
 fn the_key_file_must_be_owned_by_the_effective_user() {
-    use std::os::unix::fs::{MetadataExt as _, chown};
+    use std::os::unix::fs::MetadataExt as _;
     let fixture = fixture();
     let dir = TempDir::new();
     let pem = text(certificate(&fixture, "client_ed25519"), "private_key");
     let path = dir.file("client.key", pem.as_bytes(), 0o600);
+    let metadata = fs::metadata(&path).unwrap();
+    let owner = effective_owner().unwrap();
     assert_eq!(
-        effective_owner().unwrap(),
-        fs::metadata(&path).unwrap().uid(),
+        owner,
+        metadata.uid(),
         "the effective user owns a file it creates"
     );
-    if fs::metadata(&path).unwrap().uid() != 0 {
-        println!("NOTICE: not root: the other-owner case of the key file is not run");
-        return;
-    }
-    chown(&path, Some(1), None).unwrap();
+    assert_eq!(check(&metadata, Some(owner), 4096), Ok(()));
     assert_eq!(
-        ClientKey::load(&path).unwrap_err(),
-        io_error(FileProblem::NotOwned)
+        check(&metadata, Some(owner.wrapping_add(1)), 4096),
+        Err(FileProblem::NotOwned)
     );
 }
 

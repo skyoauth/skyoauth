@@ -63,7 +63,9 @@
 //! moving the key moves a pointer, not the bytes, and wiped when the key is
 //! dropped or wiped by hand ([`zeroize::Zeroize`]); both are wiped on every
 //! return, refusals and errors included. Both array types are checked at
-//! compile time to be wiped on drop. Not covered (the residuals of the
+//! compile time to be wiped on drop; the key's own drop calls the same
+//! in-place wipe the tests check on a live key (what the compiler does not
+//! check is that the heap array is the one wiped, which the tests do). Not covered (the residuals of the
 //! proposal): the copies the system keeps (the page cache of the file,
 //! swap, a core dump, a hibernation image), registers and stack
 //! temporaries of the decoding, a process killed before the wipes run, and,
@@ -117,7 +119,6 @@ const fn assert_wiped_on_drop<T: ZeroizeOnDrop>() {}
 const _: () = {
     assert_wiped_on_drop::<KeyFileBuffer>();
     assert_wiped_on_drop::<KeyDer>();
-    assert_wiped_on_drop::<ClientKey>();
 };
 
 /// The flag that names a credential file, in every message.
@@ -324,8 +325,12 @@ impl Zeroize for ClientKey {
     }
 }
 
-// The DER is a `Zeroizing` array, wiped when the box is dropped.
-impl ZeroizeOnDrop for ClientKey {}
+// Dropping the key runs the same in-place wipe the tests check on a live key.
+impl Drop for ClientKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
 
 impl ClientKey {
     /// Reads and checks the client key file at `path` (`--key`).

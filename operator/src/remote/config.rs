@@ -246,8 +246,9 @@ impl InstanceId {
 
 /// Whether `text` is a DNS name: 1 to 253 bytes of labels joined by dots,
 /// each 1 to 63 ASCII letters, digits or hyphens, not beginning or ending
-/// with a hyphen, the last not all digits (so that a malformed IPv4 address
-/// is not taken for a name); no trailing dot, no underscore.
+/// with a hyphen, the last not all digits and not `0x` or `0X` with only hex
+/// digits after it (so that a malformed IPv4 address, or one in the hex form
+/// the TLS library reads as a number, is not taken for a name); no trailing dot, no underscore.
 fn is_dns_name(text: &str) -> bool {
     if text.is_empty() || text.len() > MAX_DNS_NAME_BYTES {
         return false;
@@ -263,10 +264,13 @@ fn is_dns_name(text: &str) -> bool {
             && bytes.last() != Some(&b'-')
     });
     labels_valid
-        && text
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| !last.bytes().all(|byte| byte.is_ascii_digit()))
+        && text.rsplit('.').next().is_some_and(|last| {
+            let hex_number = last
+                .strip_prefix("0x")
+                .or_else(|| last.strip_prefix("0X"))
+                .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            !last.bytes().all(|byte| byte.is_ascii_digit()) && !hex_number
+        })
 }
 
 /// A port, 1 to 65535 in its shortest decimal form: no sign, no leading
@@ -284,9 +288,9 @@ fn parse_port(text: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
-    // Mutants: the bracket branch dropped (an IPv6 endpoint refused); the
-    // colon check of an unbracketed host removed (`::1:443` split at its
-    // last colon); `rsplit_once` replaced by `split_once`.
+    // Mutants: the bracket branch dropped (an IPv6 endpoint refused);
+    // `rsplit_once` replaced by `split_once`. (The colon check of an
+    // unbracketed host is equivalent: the host check refuses a colon anyway.)
     #[test]
     fn an_endpoint_is_host_colon_port() {
         let cases: [(&str, Host, u16); 9] = [
@@ -333,6 +337,8 @@ mod tests {
     fn a_host_that_is_no_name_or_address_is_refused() {
         let long_label = format!("{}.example:443", "a".repeat(64));
         let long_name = format!("{}a:443", "a.".repeat(127));
+        // 254 bytes: one over.
+        let too_long_name = format!("{}aa:443", "a.".repeat(126));
         for text in [
             "",
             ":443",
@@ -363,6 +369,11 @@ mod tests {
             "\u{e9}t\u{e9}.example:443",
             long_label.as_str(),
             long_name.as_str(),
+            too_long_name.as_str(),
+            // A last label the TLS library reads as an IPv4 number.
+            "admin.0xab:443",
+            "0x1f:443",
+            "h.0X:443",
             // Malformed IPv4, refused as names: the last label is all
             // digits.
             "127.0.0.256:443",
@@ -372,7 +383,10 @@ mod tests {
         ] {
             assert_eq!(Endpoint::parse(text), Err(ValueError::Endpoint), "{text:?}");
         }
-        // 63 bytes a label, 253 bytes a name: the longest taken.
+        // 63 bytes a label, 253 bytes a name: the longest taken (a last label
+        // that only starts like a hex number is a name).
+        assert!(Endpoint::parse("h.0xg:443").is_ok());
+        assert!(Endpoint::parse("h.x0:443").is_ok());
         let label = format!("{}.example:443", "a".repeat(63));
         assert!(Endpoint::parse(&label).is_ok());
         let name = format!("{}a:443", "a.".repeat(126));
@@ -380,8 +394,9 @@ mod tests {
         assert!(Endpoint::parse(&name).is_ok());
     }
 
-    // Mutants: the port's lower bound (0 taken), its leading-zero rule, its
-    // length bound and its digit check.
+    // Mutants: the port's lower bound (0 taken), its leading-zero rule and
+    // its digit check. (The length bound `<= 4` is equivalent: `parse::<u16>`
+    // refuses a longer value anyway.)
     #[test]
     fn the_port_is_1_to_65535_in_its_shortest_form() {
         for (text, port) in [("h:1", 1), ("h:80", 80), ("h:65535", 65535), ("[::1]:9", 9)] {
