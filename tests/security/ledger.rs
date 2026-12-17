@@ -122,3 +122,27 @@ pub(crate) fn assert_unchanged(what: &str, before: &Ledger, after: &Ledger) {
         "{what}: the tables changed"
     );
 }
+
+/// The tables whose rows differ between two ledgers, by name.
+pub(crate) fn changed_tables(before: &Ledger, after: &Ledger) -> Vec<String> {
+    assert_eq!(
+        before
+            .tables
+            .iter()
+            .map(|table| &table.0)
+            .collect::<Vec<_>>(),
+        after
+            .tables
+            .iter()
+            .map(|table| &table.0)
+            .collect::<Vec<_>>(),
+        "the schema changed"
+    );
+    before
+        .tables
+        .iter()
+        .zip(&after.tables)
+        .filter(|(before, after)| before != after)
+        .map(|(before, _)| before.0.clone())
+        .collect()
+}

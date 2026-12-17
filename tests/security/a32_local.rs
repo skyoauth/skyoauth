@@ -42,7 +42,9 @@
 //!   through `registry::test_support`), and again through a new transport
 //!   on a fresh pool; `status` reports the closed state each time
 //!   (`a32_neg_a_second_bootstrap_over_the_socket_is_conflict_and_writes_nothing`).
-//! - Of 8 bootstraps that share nothing, each on its own connection of one
+//! - Of 8 bootstraps with distinct operator and recovery keys (in 2 databases
+//!   with distinct instance IDs, in the third with one instance ID), each on
+//!   its own connection of one
 //!   transport and released together by a barrier, exactly one bootstraps
 //!   and 7 are `conflict`; the rows are the winner's and the audit chain is
 //!   intact at 1, in 3 fresh databases
@@ -56,7 +58,9 @@
 //!   credential authorizes no role
 //!   (`a32_neg_a_replayed_restore_over_the_socket_is_not_restorable_and_writes_nothing`).
 //! - A bootstrap of a wrong shape (an instance ID that is not a lowercase
-//!   hyphenated UUIDv7, a credential that is not a DER Ed25519 SPKI, a
+//!   hyphenated UUIDv7, a credential that is a malformed Ed25519 SPKI (empty,
+//!   truncated, with a trailing byte, or the raw key without its header; the
+//!   transport takes other key kinds, a P-256 key among them), a
 //!   trust anchor reference that is empty, over-long or holds a space or a
 //!   control character, a recovery key that is not 32 bytes) is
 //!   `invalid_request` and writes nothing on an empty database, and a valid
@@ -85,7 +89,7 @@ use std::{
 };
 
 use crate::security::{
-    ledger::{Ledger, assert_unchanged, ledger},
+    ledger::{Ledger, assert_unchanged, changed_tables, ledger},
     local_fixture::{Server, T0, TestClock, call},
 };
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -262,8 +266,12 @@ impl Operator {
 /// with exactly those IDs), the policy row and the recovery state of that
 /// instance (closed, epoch 1, that key), one row in each table bootstrap
 /// writes, no administrative operation, and the audit chain intact at 1.
+/// `empty` is the ledger of the database before the bootstrap: of every
+/// table of the schema, exactly those six and the audit chain's head table
+/// differ from it, so a write to any other table is found too.
 async fn assert_only_bootstrap(
     pool: &PgPool,
+    empty: &Ledger,
     ids: &Bootstrapped,
     n: u8,
     instance_id: &str,
@@ -338,6 +346,20 @@ async fn assert_only_bootstrap(
     }
     assert_eq!(rows(&written, "administrative_operation"), 0);
     assert_eq!(written.head, 1);
+    let mut changed = changed_tables(empty, &written);
+    changed.sort();
+    assert_eq!(
+        changed,
+        [
+            "admin_credential",
+            "admin_identity",
+            "admin_role_binding",
+            "audit_chain_head",
+            "audit_event",
+            "instance_security_policy",
+            "recovery_state",
+        ]
+    );
 }
 
 /// One change to the bootstrapped operator, through
@@ -496,8 +518,9 @@ async fn a32_neg_a_second_bootstrap_over_the_socket_is_conflict_and_writes_nothi
     let client = server.client();
     let first = first_request();
 
+    let empty = ledger(&pool).await;
     let ids = call(|| client.bootstrap(&first)).unwrap();
-    assert_only_bootstrap(&pool, &ids, 1, INSTANCE, &first.recovery_public_key).await;
+    assert_only_bootstrap(&pool, &empty, &ids, 1, INSTANCE, &first.recovery_public_key).await;
     let mut operator = Operator::read(&pool, &ids).await;
 
     let levers = [
@@ -586,8 +609,10 @@ fn race(server: &Server, requests: &[BootstrapRequest]) -> Vec<Result<Bootstrapp
 
 /// 8 clients, each on a connection of its own to one transport (whose pool
 /// has 8 connections), released together by a barrier, each with a
-/// bootstrap that shares nothing with the others' (instance ID, operator
-/// key and recovery key). In each of 3 fresh databases exactly one
+/// bootstrap with its own operator key and recovery key, and its own
+/// instance ID in 2 of the 3 fresh databases and one instance ID shared by
+/// all 8 in the third (so a loser there is refused by the closure, not by an
+/// instance mismatch). In each of the 3 databases exactly one
 /// bootstraps and the 7 others are `conflict`; the database holds the
 /// winner's rows only, no loser's key authorizes, and the audit chain is
 /// intact at 1. Which client wins is not asserted.
@@ -600,10 +625,16 @@ async fn a32_neg_concurrent_bootstraps_over_the_socket_have_one_winner() {
         let pool = db.pool_with_max_connections(u32::from(CLIENTS)).await;
         let server = Server::start(&pool, &TestClock::new()).await;
         let base = 100 + round * CLIENTS;
+        // The last round shares one instance ID, so the 7 losers are refused
+        // by the closure and not by an instance mismatch.
+        let common_instance = round + 1 == DATABASES;
         let numbers: Vec<u8> = (base..base + CLIENTS).collect();
-        let requests: Vec<BootstrapRequest> =
-            numbers.iter().map(|&n| request(n, &instance(n))).collect();
+        let requests: Vec<BootstrapRequest> = numbers
+            .iter()
+            .map(|&n| request(n, &instance(if common_instance { base } else { n })))
+            .collect();
 
+        let empty = ledger(&pool).await;
         let outcomes = race(&server, &requests);
         assert_eq!(outcomes.len(), usize::from(CLIENTS));
         let winners: Vec<usize> = (0..outcomes.len())
@@ -624,6 +655,7 @@ async fn a32_neg_concurrent_bootstraps_over_the_socket_have_one_winner() {
         let ids = outcomes[winner].as_ref().unwrap();
         assert_only_bootstrap(
             &pool,
+            &empty,
             ids,
             numbers[winner],
             &requests[winner].instance_id,
@@ -913,8 +945,10 @@ fn operator_line(request: &BootstrapRequest) -> Vec<u8> {
 /// `invalid_request` and write nothing (every table and the audit chain as
 /// they were; the tables bootstrap writes still empty, and `status` still
 /// sees no instance): an instance ID that is not a lowercase hyphenated
-/// UUIDv7, a credential that is not a DER Ed25519 `SubjectPublicKeyInfo`,
-/// a trust anchor reference that is empty, over 2048 bytes or holds a
+/// UUIDv7, a credential that is a malformed Ed25519
+/// `SubjectPublicKeyInfo` (empty, truncated, with a trailing byte, or the raw
+/// key without its header; the transport takes other key kinds), a trust
+/// anchor reference that is empty, over 2048 bytes or holds a
 /// space or a control character, and a recovery key that is not 32 bytes
 /// (the client's line with the key replaced, its reply read by the
 /// client's parser). Then the valid bootstrap succeeds on the same
@@ -1035,7 +1069,7 @@ async fn a32_neg_the_socket_takes_no_bootstrap_of_a_wrong_shape_and_writes_nothi
 
     // The valid bootstrap succeeds on the same database.
     let ids = call(|| client.bootstrap(&good)).unwrap();
-    assert_only_bootstrap(&pool, &ids, 1, INSTANCE, &good.recovery_public_key).await;
+    assert_only_bootstrap(&pool, &empty, &ids, 1, INSTANCE, &good.recovery_public_key).await;
     server.stop().await;
     db.drop([pool]).await;
 }
