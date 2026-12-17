@@ -252,15 +252,18 @@ read. A list prints one page and sends no limit, the server's page size
 its own: operations: N (or sources: N), the page's length, then each
 element's members as operations[I].NAME: (sources[I].NAME:), then next:,
 the ID to give as --after for the next page, or null after the last page
-(a short or empty page is not the last). A get prints the object asked
+(continue only while next is non-null: a short or empty page may carry
+either). A get prints the object asked
 for, NAME: each. The members are in the response's order, one per line,
 strings quoted, an array or an object on one line, then result: ok; with
 --json one JSON object, the response's members and \"result\":\"ok\", every
 character but printable ASCII escaped. The response must be exactly its
 route's shape, at most 1 MiB, its next null or such an ID, and a get's
 object the one asked for.
-The exit codes are those of remote status: 1 for an error of the server's
-catalogue or another instance ID, 6 for every other failure, never 5.
+The exit codes are those of remote status: for the exchange, 1 for an error
+of the server's catalogue or another instance ID, 6 for every other
+failure, never 5; a usage error or a local credential failure has its own
+exit, as for remote status.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
