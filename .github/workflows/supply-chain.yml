@@ -25,6 +25,8 @@ jobs:
   deny:
     name: cargo-deny (${{ github.event_name == 'schedule' && 'advisories' || 'licenses bans sources' }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
