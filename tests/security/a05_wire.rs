@@ -504,13 +504,13 @@ async fn a05_neg_egress_create_of_an_unsafe_or_unacknowledged_destination_is_ref
 // modulus): `security::a05`'s vectors.
 const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 const ED25519_D: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
-// The P-256 public key is not the stage's seeded `kv_a1` key (RFC 7517
-// A.1's): `a49_wire`'s second key, so that its public upload is not a
-// duplicate of an enabled key in an overlapping window (409), and the
-// control below shows it accepted. The `d` is RFC 7517's: the refusals are
-// on the member's presence, not on its pairing with the key.
-const P256_X: &str = "60KU-t7I0SkALarT8sfRB5iNa5QkWCUlbefzbW7OlQw";
-const P256_Y: &str = "AB530pP2cpYhadpS5FNwg9m8w4UgWFlJJkxIxFl_MPk";
+// The P-256 key is RFC 7517 A.1's matching pair, under the stage's seeded
+// `kv_a1` kid and with its seeded public key: the overlap rule permits the
+// same key and algorithm under the same ID (public-api.md, the keyset
+// version create), so its public upload is accepted (the control) and its
+// private upload is refused on the `d` alone, an otherwise valid key.
+const P256_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+const P256_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
 const P256_D: &str = "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE";
 const RSA_N: &str = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
 
@@ -522,7 +522,7 @@ fn ed25519() -> Value {
 }
 
 fn p256() -> Value {
-    json!({"kty": "EC", "crv": "P-256", "kid": "a05-p256", "x": P256_X, "y": P256_Y})
+    json!({"kty": "EC", "crv": "P-256", "kid": "kv_a1", "x": P256_X, "y": P256_Y})
 }
 
 fn rsa() -> Value {
