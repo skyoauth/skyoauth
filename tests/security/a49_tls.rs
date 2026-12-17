@@ -44,6 +44,15 @@
 //! closed before the next; the listener is stopped and its task joined at
 //! the end of each test (no sleep).
 //!
+//! Three more tests (the last section) change the credential state of
+//! `ten_a`'s `trust_admin` while its connection stays open
+//! (`tls_fixture::exchanges_across`, the ledger taken inside the lever): a
+//! revoked credential and a disabled identity are the 401 of no peer, a
+//! disabled binding is the 403 of a tenant that does not exist, and a
+//! binding on a disabled tenant stops counting for the identity read (the
+//! 403 of no binding); each at the next request of the open connection and
+//! on a fresh one, equal to the oneshot answer, the other readers unaffected.
+//!
 //! **A49 partial: no claim.** Like the wire tests, these count for nothing
 //! on A49's planned M1a stage until the registry says otherwise.
 
@@ -53,20 +62,26 @@ use axum::http::{StatusCode, header};
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
-use skyoauth_service::persistence::{
-    PgPool,
-    registry::{self, AdminRole, BootstrapRequest, NewTenant, Status, bootstrap_instance},
+use skyoauth_service::{
+    admin_http::INSTANCE_IDENTITY,
+    persistence::{
+        PgPool,
+        registry::{
+            self, AdminRole, AdminRoleBindingChanges, BootstrapRequest, NewTenant, Status,
+            TenantPatch, bootstrap_instance,
+        },
+    },
 };
 
 use super::a49_wire::{OPS, Op, plan, seed_op};
-use super::ledger::{assert_unchanged, ledger};
+use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
-    CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, oneshot_router,
-    same_answer_modulo_date,
+    CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, exchanges_across,
+    oneshot_router, same_answer_modulo_date,
 };
 use super::wire_fixture::{Answer, assert_wire_error, at, get_with, wire_error};
 use crate::harness::admin_tls::{
-    Fixture as TlsFixture, Presentation, Request, client_config, credential_identity,
+    Fixture as TlsFixture, HttpError, Presentation, Request, client_config, credential_identity,
 };
 
 // ---------------------------------------------------------------------------
@@ -320,6 +335,43 @@ impl Stage {
         answers
     }
 
+    /// `GET` of each of `uris` over one TLS connection presenting `leaf`
+    /// that stays open across `lever`: the answers before it, what it
+    /// returns, and the answers of the same requests after it, on the same
+    /// connection (see [`exchanges_across`]).
+    async fn gets_across(
+        &self,
+        leaf: &'static str,
+        uris: &[String],
+        lever: impl std::future::Future<Output = Ledger> + Send + 'static,
+    ) -> (Vec<Answer>, Ledger, Vec<Answer>) {
+        let config = client_config(&self.tls, Some(&presented(leaf)));
+        let requests = || uris.iter().map(|uri| Request::get(uri)).collect();
+        let (before, changed, after) = exchanges_across(
+            self.listener.address(),
+            config,
+            requests(),
+            lever,
+            requests(),
+        )
+        .await;
+        let answers = |results: Vec<Result<Answer, HttpError>>, when: &str| {
+            assert_eq!(
+                results.len(),
+                uris.len(),
+                "{leaf} {when} the lever: {results:?}"
+            );
+            results
+                .into_iter()
+                .zip(uris)
+                .map(|(result, uri)| {
+                    result.unwrap_or_else(|error| panic!("GET {uri} as {leaf} {when}: {error:?}"))
+                })
+                .collect::<Vec<_>>()
+        };
+        (answers(before, "before"), changed, answers(after, "after"))
+    }
+
     /// `answer` is a 200 JSON body with the catalogue's `Cache-Control`.
     #[track_caller]
     fn assert_ok(&self, answer: &Answer, what: &str) -> Value {
@@ -546,5 +598,263 @@ async fn a49_neg_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist_o
             )
             .await;
     }
+    stage.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Credential state, tenant-scoped, on an open connection
+
+/// The leaf, operator name and reads of `ten_a`'s `trust_admin`.
+fn trust_a() -> &'static Reader {
+    &READERS[0]
+}
+
+/// The requests of a tenant reader: its tenant's list and each of its reads.
+fn reader_uris(reader: &Reader) -> Vec<String> {
+    let mut uris = vec![list_uri(reader.tenant, "")];
+    uris.extend(reader.reads.iter().map(|id| op_uri(reader.tenant, id)));
+    uris
+}
+
+impl Stage {
+    /// `answers` of [`reader_uris`] are the reader's own list and reads (200).
+    fn assert_reader_reads(&self, reader: &Reader, answers: &[Answer], what: &str) {
+        self.assert_lists(&answers[0], reader.reads, what);
+        for (id, answer) in reader.reads.iter().zip(&answers[1..]) {
+            self.assert_reads(answer, id, what);
+        }
+    }
+
+    /// Every answer of `after`, the results of [`reader_uris`] for `leaf`
+    /// after `lever`, is `expected` (the catalogue's error) and the oneshot
+    /// answer of `peer` modulo `date`.
+    async fn assert_refused(
+        &self,
+        reader: &Reader,
+        peer: Option<&str>,
+        after: &[Answer],
+        expected: &'static str,
+        what: &str,
+    ) {
+        let uris = reader_uris(reader);
+        assert_eq!(after.len(), uris.len(), "{what}");
+        for (uri, answer) in uris.iter().zip(after) {
+            let what = format!("{what}: GET {uri}");
+            assert_wire_error(answer, &wire_error(expected), &what);
+            let oneshot = get_with(&self.router, peer, uri, &[]).await;
+            same_answer_modulo_date(answer, &oneshot)
+                .unwrap_or_else(|diff| panic!("{what}: TLS != oneshot:\n{diff}"));
+        }
+    }
+
+    /// The controls after a lever on `ten_a`'s `trust_admin`: `ten_b`'s
+    /// readers and `ten_a`'s second `trust_admin` read their own paths.
+    async fn assert_others_read(&self) {
+        for reader in [&READERS[1], &READERS[3], &READERS[4]] {
+            let uris = reader_uris(reader);
+            let answers = self.gets(reader.leaf, &uris).await;
+            self.assert_reader_reads(reader, &answers, reader.who);
+        }
+    }
+}
+
+/// A revoked credential and the credential of a disabled identity are the
+/// 401 of no peer for a tenant-scoped `trust_admin` over TLS, at the next
+/// request of an open connection and on a fresh one: `ten_a`'s
+/// `trust_admin` reads its tenant's list and its operations (200) on a
+/// connection that stays open while its credential is revoked, and its next
+/// reads on that connection, like those of a new handshake, are the
+/// catalogue's `unauthenticated`, each the oneshot no-peer answer modulo
+/// `date`; likewise for a connection open while its identity is disabled.
+/// The other tenant's readers and `ten_a`'s second `trust_admin` still
+/// read; the tables and the audit chain's head are unchanged by every
+/// refusal.
+#[tokio::test]
+async fn a49_neg_a_revoked_credential_or_disabled_identity_of_a_tenant_admin_is_the_401_of_no_peer()
+{
+    for lever in ["revoked credential", "disabled identity"] {
+        let stage = stage().await;
+        let reader = trust_a();
+        let uris = reader_uris(reader);
+        let pool = stage.pool.clone();
+        let name = reader.name;
+        let ledger_lever = async move {
+            if lever == "revoked credential" {
+                let revoked = registry::test_support::revoke_admin_credential(
+                    &pool,
+                    &format!("crd_{name}"),
+                    at(2),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    (revoked.status, revoked.revoked_at),
+                    (Status::Disabled, Some(at(2)))
+                );
+            } else {
+                let disabled =
+                    registry::test_support::disable_admin_identity(&pool, &format!("adm_{name}"))
+                        .await
+                        .unwrap();
+                assert_eq!(disabled.status, Status::Disabled);
+            }
+            ledger(&pool).await
+        };
+        let (before, changed, open) = stage.gets_across(reader.leaf, &uris, ledger_lever).await;
+        stage.assert_reader_reads(reader, &before, &format!("{lever}: before"));
+        let fresh = {
+            let config = client_config(&stage.tls, Some(&presented(reader.leaf)));
+            let requests = uris.iter().map(|uri| Request::get(uri)).collect();
+            let results = exchanges(stage.listener.address(), config, requests).await;
+            results
+                .into_iter()
+                .map(|result| result.expect("a fresh handshake still completes"))
+                .collect::<Vec<_>>()
+        };
+        for (connection, after) in [("the open connection", &open), ("a new handshake", &fresh)] {
+            stage
+                .assert_refused(
+                    reader,
+                    None,
+                    after,
+                    "unauthenticated",
+                    &format!("{lever}, {connection}"),
+                )
+                .await;
+        }
+        let ledger_after = ledger(&stage.pool).await;
+        assert_unchanged(
+            &format!("the {lever}'s refused reads"),
+            &changed,
+            &ledger_after,
+        );
+        stage.assert_others_read().await;
+        stage.finish().await;
+    }
+}
+
+/// A disabled binding of a tenant-scoped `trust_admin` is the 403 of a
+/// tenant that does not exist over TLS (the 403 of a usable credential
+/// without the role), at the next request of an open connection and on a
+/// fresh one: `ten_a`'s `trust_admin` reads its tenant's list and
+/// operations (200) on a connection that stays open while `rb_trust_a` is
+/// disabled, and its next reads, like those of a new handshake, are the
+/// catalogue's `forbidden`, each the oneshot answer of its identity and the
+/// very answer `ten_b`'s `trust_admin` gets on `ten_zzz`'s list (status,
+/// body and header set modulo `date`, not a 401: the credential is still
+/// usable). `ten_a`'s second `trust_admin` and `ten_b`'s readers still read;
+/// the tables and the audit chain's head are unchanged by every refusal.
+#[tokio::test]
+async fn a49_neg_a_disabled_binding_of_a_tenant_admin_is_the_403_of_no_tenant_over_tls() {
+    let stage = stage().await;
+    let reader = trust_a();
+    let uris = reader_uris(reader);
+    let pool = stage.pool.clone();
+    let name = reader.name;
+    let lever = async move {
+        let binding = registry::test_support::update_admin_role_binding(
+            &pool,
+            &format!("rb_{name}"),
+            1,
+            &AdminRoleBindingChanges {
+                status: Status::Disabled,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+        ledger(&pool).await
+    };
+    let (before, changed, open) = stage.gets_across(reader.leaf, &uris, lever).await;
+    stage.assert_reader_reads(reader, &before, "disabled binding: before");
+    let fresh = stage.gets(reader.leaf, &uris).await;
+    let reference = stage
+        .gets(READERS[3].leaf, &[list_uri("ten_zzz", "")])
+        .await
+        .remove(0);
+    assert_wire_error(&reference, &wire_error("forbidden"), "ten_b on ten_zzz");
+    let identity = credential_identity(&stage.tls, reader.leaf);
+    for (connection, after) in [("the open connection", &open), ("a new handshake", &fresh)] {
+        let what = format!("disabled binding, {connection}");
+        stage
+            .assert_refused(reader, Some(&identity), after, "forbidden", &what)
+            .await;
+        for (uri, answer) in uris.iter().zip(after) {
+            same_answer_modulo_date(answer, &reference).unwrap_or_else(|diff| {
+                panic!("{what}: GET {uri}: not the 403 of no tenant:\n{diff}")
+            });
+        }
+    }
+    let ledger_after = ledger(&stage.pool).await;
+    assert_unchanged(
+        "the disabled binding's refused reads",
+        &changed,
+        &ledger_after,
+    );
+    for other in [&READERS[1], &READERS[3], &READERS[4]] {
+        let answers = stage.gets(other.leaf, &reader_uris(other)).await;
+        stage.assert_reader_reads(other, &answers, other.who);
+    }
+    stage.finish().await;
+}
+
+/// A binding on a disabled tenant stops counting over TLS: `ten_a`'s
+/// `trust_admin` (whose only binding is on `ten_a`) reads the instance
+/// identity (200, exactly the instance ID) on a connection that stays open
+/// while `ten_a` is disabled, and its next identity read on that
+/// connection, like that of a new handshake, is byte for byte the 403
+/// `forbidden` of a usable credential without a binding that counts (the
+/// answer of `ten_b`'s `trust_admin` for `ten_zzz`'s list), and the oneshot
+/// answer of its identity modulo `date`; the same requests of `ten_b`'s
+/// `trust_admin` still read. The tables and the audit chain's head are
+/// unchanged by every refusal. (What a disabled tenant's bound readers read
+/// of its operations is not asserted here: the wire tests' business.)
+#[tokio::test]
+async fn a49_neg_a_binding_on_a_disabled_tenant_is_the_403_of_no_binding_over_tls() {
+    let stage = stage().await;
+    let reader = trust_a();
+    let uris = vec![INSTANCE_IDENTITY.to_owned()];
+    let pool = stage.pool.clone();
+    let lever = async move {
+        let tenant = registry::test_support::update_tenant(
+            &pool,
+            "ten_a",
+            1,
+            &TenantPatch {
+                name: None,
+                status: Some(Status::Disabled),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tenant.status, Status::Disabled);
+        ledger(&pool).await
+    };
+    let (before, changed, open) = stage.gets_across(reader.leaf, &uris, lever).await;
+    let instance = json!({ "instance_id": INSTANCE_ID });
+    assert_eq!(stage.assert_ok(&before[0], "before the lever"), instance);
+    let fresh = stage.gets(reader.leaf, &uris).await;
+    let reference = stage
+        .gets(READERS[3].leaf, &[list_uri("ten_zzz", "")])
+        .await
+        .remove(0);
+    assert_wire_error(&reference, &wire_error("forbidden"), "ten_b on ten_zzz");
+    for (connection, after) in [("the open connection", &open), ("a new handshake", &fresh)] {
+        let what = format!("disabled tenant, {connection}: GET {INSTANCE_IDENTITY}");
+        assert_wire_error(&after[0], &wire_error("forbidden"), &what);
+        same_answer_modulo_date(&after[0], &reference)
+            .unwrap_or_else(|diff| panic!("{what}: not the 403 of no binding:\n{diff}"));
+    }
+    let ledger_after = ledger(&stage.pool).await;
+    assert_unchanged(
+        "the disabled tenant's refused reads",
+        &changed,
+        &ledger_after,
+    );
+    let control = stage.gets(READERS[3].leaf, &uris).await;
+    assert_eq!(
+        stage.assert_ok(&control[0], "ten_b's trust_admin"),
+        instance
+    );
     stage.finish().await;
 }
