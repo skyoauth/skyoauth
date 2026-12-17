@@ -264,9 +264,11 @@
 //!   workstation and the signed response back to the restore, with `now`
 //!   from its own clock: with the restore's own check of the signature,
 //!   which is tested here, the "local verifier" harness component of the
-//!   row. Nothing here goes through a command, a socket or the binary: the
-//!   tests call the registry functions in its place and sign `M`
-//!   themselves, with fixed test keys, in the workstation's place.
+//!   row. Nothing here goes through a command or the binary: the tests
+//!   call the registry functions in its place and sign `M` themselves, with
+//!   fixed test keys, in the workstation's place. The served socket is
+//!   `security::a32_local`'s (partial, no claim), driven by the library's
+//!   client, not the binary.
 //! - The restart and configuration-omission half of "durably closes" (T13.4)
 //!   beyond a fresh pool: no service starts or restarts here, and no
 //!   configuration is read; a new pool on the same database is all that is

@@ -131,8 +131,8 @@
 //! [`seed_entry`] acknowledges it and runs while `widening_second_approver`
 //! is still off (outcome `success_widening`), before a gated fixture turns
 //! it on; a disable is not widening and needs neither. No entry is
-//! SQL-seeded. The writer has no endpoint yet; its library call is what one
-//! will make.
+//! SQL-seeded. The writer's endpoint (`admin_http::egress`) is not driven here; its library call is what the
+//! endpoint makes.
 //!
 //! # Spec and registry picks
 //!
