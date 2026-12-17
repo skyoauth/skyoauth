@@ -8,7 +8,25 @@
 //
 // PATH defaults to tests/conformance/fixtures/_tls/tls.test-key.json, the
 // committed file. Needs Node (>=20) and OpenSSL 3 (`openssl ca` with
-// -startdate/-enddate, `openssl x509 -dateopt`), no network.
+// -startdate/-enddate, `openssl x509 -dateopt`), no network, and, for the
+// ML-DSA entries, python3 with exactly `cryptography==50.0.1`.
+//
+// The ML-DSA entries (every entry with an ML-DSA key, and every entry an
+// ML-DSA CA issues: PYTHON below) are made by scripts/ci/gen-tls-mldsa.py
+// with the Python `cryptography` library, because openssl 3.0 can neither
+// make nor verify ML-DSA keys and signatures. This script runs it once with
+// python3 after the openssl entries, giving it the paths of the
+// openssl-made CAs it needs (client_ca's and server_ca's key and
+// certificate files in its temporary directory) and each entry's name,
+// subject, serial, window, key algorithm, issuer and extensions as JSON on
+// stdin; it answers with the certificates and private keys as JSON, after
+// checking each certificate it made (the signature against the issuer, the
+// key match, the extension profile of the openssl-made ones).
+// `cryptography==50.0.1` is a GENERATOR-only requirement: CI never
+// installs it or runs the Python step (CI reads the committed file, the
+// source of truth). Without python3 or that exact module this script fails
+// before it makes anything, with a message naming the requirement; it
+// never skips the ML-DSA entries.
 //
 // What is and is not reproducible. Every run makes new private keys
 // (`openssl genpkey`) and new signatures (ECDSA signatures use a random
@@ -36,6 +54,8 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const OUT = join(ROOT, 'tests/conformance/fixtures/_tls/tls.test-key.json');
+export const MLDSA_SCRIPT = join(ROOT, 'scripts/ci/gen-tls-mldsa.py');
+export const MLDSA_REQUIREMENT = 'cryptography==50.0.1';
 
 const SENTINEL_SAN = 'redaction-sentinel-5f0c2e9a.skyoauth.invalid';
 const GOOD = ['2026-01-01T00:00:00Z', '2126-01-01T00:00:00Z'];
@@ -87,6 +107,7 @@ const CAS = [
   { name: 'cross_root_b', cn: 'skyoauth TEST-ONLY cross root B', serial: '1008', pathlen: 1, description: 'The second root of the cross-certified chain (pathlen:1): it certifies client_cross_ca_by_b, so the same client_cross_leaf verifies under it too (S7b, Q13).' },
   { name: 'client_cross_ca', cn: 'skyoauth TEST-ONLY client cross CA', serial: '1009', issuer: 'cross_root_a', alsoVerify: [{ ca: 'cross_root_b', purpose: 'any', result: 'untrusted' }], description: 'The cross-certified intermediate as cross_root_a certifies it (not self-signed, pathlen:0); it issues client_cross_leaf. Same subject and key as client_cross_ca_by_b, another issuer and serial (S7b, Q13: one client chain verifies under two references).' },
   { name: 'client_cross_ca_by_b', cn: 'skyoauth TEST-ONLY client cross CA', serial: '1010', issuer: 'cross_root_b', key: 'client_cross_ca', alsoVerify: [{ ca: 'cross_root_a', purpose: 'any', result: 'untrusted' }], description: "The same intermediate as cross_root_b certifies it: client_cross_ca's subject and key, issued by cross_root_b with its own serial (not self-signed, pathlen:0). It issues nothing itself; client_cross_leaf chains through it because the key is the same (S7b, Q13)." },
+  { name: 'client_ca_mldsa65', cn: 'skyoauth TEST-ONLY client CA ML-DSA-65', serial: '1011', alg: 'ML-DSA-65', description: 'A self-signed client CA with an ML-DSA-65 key (pathlen:0), issuing only client_ed25519_mldsa_ca: the ML-DSA CA signature on a client chain, which the admin listener refuses (S7b, Q12). Made by the Python step; openssl 3.0 cannot verify it, so verify is empty and the checker checks its structure.' },
 ];
 const LEAVES = [
   { name: 'server_localhost', role: 'server', cn: 'skyoauth TEST-ONLY server localhost', serial: '2001', alg: 'P-256', description: 'The good server leaf: DNS localhost and IP 127.0.0.1 and ::1, serverAuth.', verify: [...serverOk, { ca: 'unrelated_ca', purpose: 'sslserver', result: 'untrusted' }, { ca: 'server_ca', purpose: 'sslclient', result: 'unsuitable_purpose' }] },
@@ -128,7 +149,18 @@ const LEAVES = [
   },
   { name: 'client_rsa8192', role: 'client', cn: 'skyoauth TEST-ONLY operator client RSA 8192', serial: '3014', alg: 'RSA-8192', description: 'A client leaf with an RSA 8192 key and its matching key: the large-key case of the admin listener (S7b), a key larger than any family it accepts.', verify: clientVerify },
   { name: 'server_localhost_rsa8192', role: 'server', cn: 'skyoauth TEST-ONLY server localhost RSA 8192', serial: '2010', alg: 'RSA-8192', description: 'The names of server_localhost with an RSA 8192 key: the large-key server case (S7b).', verify: serverOk },
+  { name: 'client_mldsa44', role: 'client', cn: 'skyoauth TEST-ONLY operator client ML-DSA-44', serial: '3015', alg: 'ML-DSA-44', description: 'A client leaf under client_ca with an ML-DSA-44 key and its matching key: the audit sink client key check refuses or pins ML-DSA client keys (#356), and the admin listener refuses an ML-DSA leaf (S7b, Q12). Made by the Python step; openssl 3.0 cannot verify it, so verify is empty and the checker checks its structure.', verify: [] },
+  { name: 'client_mldsa65', role: 'client', cn: 'skyoauth TEST-ONLY operator client ML-DSA-65', serial: '3016', alg: 'ML-DSA-65', description: 'client_mldsa44 with an ML-DSA-65 key: the ML-DSA client key refusals (#356; S7b, Q12). Made by the Python step; openssl 3.0 cannot verify it, so verify is empty and the checker checks its structure.', verify: [] },
+  { name: 'client_mldsa87', role: 'client', cn: 'skyoauth TEST-ONLY operator client ML-DSA-87', serial: '3017', alg: 'ML-DSA-87', description: 'client_mldsa44 with an ML-DSA-87 key: the ML-DSA client key refusals (#356; S7b, Q12). Made by the Python step; openssl 3.0 cannot verify it, so verify is empty and the checker checks its structure.', verify: [] },
+  { name: 'client_ed25519_mldsa_ca', role: 'client', issuer: 'client_ca_mldsa65', cn: 'skyoauth TEST-ONLY operator client Ed25519 (ML-DSA-65 CA)', serial: '3018', alg: 'Ed25519', description: 'An Ed25519 client leaf issued by client_ca_mldsa65, so its certificate signature is ML-DSA-65: the ML-DSA CA signature on a client chain, which the admin listener refuses (S7b, Q12). Made by the Python step; openssl 3.0 cannot verify it, so verify is empty and the checker checks its structure.', verify: [] },
+  { name: 'server_localhost_mldsa65', role: 'server', cn: 'skyoauth TEST-ONLY server localhost ML-DSA-65', serial: '2011', alg: 'ML-DSA-65', description: "The names of server_localhost with an ML-DSA-65 key, issued by server_ca: the ML-DSA server key the admin listener's key loader refuses at start (S7b, Q12). Made by the Python step; openssl 3.0 cannot verify it, so verify is empty and the checker checks its structure.", verify: [] },
 ];
+
+// The entries the Python step makes: those with an ML-DSA key, and those
+// an entry it makes issues (the ML-DSA CA's leaf).
+const isMldsa = (alg) => alg.startsWith('ML-DSA');
+const PYTHON = new Set();
+for (const e of [...CAS, ...LEAVES]) if (e.alg && (isMldsa(e.alg) || PYTHON.has(e.issuer))) PYTHON.add(e.name);
 
 function run(args, { cwd, input } = {}) {
   const r = spawnSync('openssl', args, { cwd, input, encoding: 'utf8' });
@@ -138,6 +170,31 @@ function run(args, { cwd, input } = {}) {
 }
 
 const asn1Time = (iso) => iso.replace(/[-:T]/g, '');
+
+const requirementMessage = (python, why) =>
+  `the ML-DSA entries need ${python} with ${MLDSA_REQUIREMENT} (a GENERATOR-only requirement, never installed or run by CI; see scripts/ci/gen-tls-mldsa.py): ${why}`;
+
+function python(args, input, py) {
+  const r = spawnSync(py, [MLDSA_SCRIPT, ...args], { input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (r.error) throw new Error(requirementMessage(py, r.error.code === 'ENOENT' ? `${py} is not on PATH` : r.error.message));
+  return r;
+}
+
+// Fails unless `py` has the pinned cryptography with its ML-DSA module.
+export function checkMldsaRequirement({ python: py = 'python3' } = {}) {
+  const r = python(['--check'], '', py);
+  if (r.status !== 0) throw new Error(requirementMessage(py, r.stderr.trim() || `exit ${r.status}`));
+}
+
+// The Python step: the request (issuers' key and certificate paths, the
+// entries) in, { name: { certificate, private_key? } } out.
+export function runMldsaStep(request, { python: py = 'python3' } = {}) {
+  const r = python([], JSON.stringify(request), py);
+  if (r.status !== 0) throw new Error(`scripts/ci/gen-tls-mldsa.py exited ${r.status}:\n${r.stderr}`);
+  const out = JSON.parse(r.stdout);
+  if (out.cryptography !== MLDSA_REQUIREMENT.split('==')[1]) throw new Error(`scripts/ci/gen-tls-mldsa.py ran cryptography ${out.cryptography}, not ${MLDSA_REQUIREMENT}`);
+  return out.entries;
+}
 
 const CONFIG = `[ca]
 default_ca = fixture_ca
@@ -172,9 +229,16 @@ function extensions(kind, san, pathlen = 0) {
   return `${lines.join('\n')}\n`;
 }
 
-export function generate() {
+// `mldsa` replaces the Python step (the self-test gives the committed
+// ML-DSA PEMs where python3 lacks the requirement); by default the
+// requirement is checked first and gen-tls-mldsa.py runs.
+export function generate({ mldsa = null } = {}) {
   const version = run(['version']).trim();
   if (!/^OpenSSL 3\./.test(version)) throw new Error(`needs OpenSSL 3, found ${version}`);
+  if (!mldsa) {
+    checkMldsaRequirement();
+    mldsa = runMldsaStep;
+  }
   const tmp = mkdtempSync(join(tmpdir(), 'gen-tls-fixtures-'));
   try {
     const cas = new Map();
@@ -192,7 +256,7 @@ export function generate() {
       writeFileSync(join(dir, 'ca.cnf'), CONFIG);
     };
     // Issues a certificate with `openssl ca`; `ca` undefined self-signs.
-    const issue = ({ name, cn, serial, window, kind, san, pathlen, keyPath, ca }) => {
+    const issue = ({ name, cn, serial, window, kind, san, pathlen, keyPath, ca, selfAlg }) => {
       const dir = join(tmp, ca ? ca : name);
       writeFileSync(join(dir, 'serial'), `${serial}\n`);
       writeFileSync(join(dir, `${name}.ext`), extensions(kind, san, pathlen));
@@ -200,18 +264,36 @@ export function generate() {
       run(['req', '-new', '-config', join(dir, 'ca.cnf'), '-key', keyPath, '-subj', `/CN=${cn}`, '-utf8', '-out', csr]);
       const out = join(tmp, `${name}.crt`);
       const signer = ca ? ['-cert', cas.get(ca).certPath, '-keyfile', cas.get(ca).keyPath] : ['-selfsign', '-keyfile', keyPath];
-      run(['ca', '-batch', '-config', join(dir, 'ca.cnf'), ...signer, '-in', csr, '-extfile', join(dir, `${name}.ext`), '-extensions', 'ext', '-startdate', asn1Time(window[0]), '-enddate', asn1Time(window[1]), '-notext', '-utf8', '-out', out], { cwd: dir });
+      // A P-384 signing key signs with SHA-384 (ecdsa-with-SHA384, the pairing
+      // of S7b's ECDSA_NISTP384_SHA384); every other key keeps the config's
+      // sha256 (Ed25519 ignores it).
+      const md = (ca ? cas.get(ca).alg : selfAlg) === 'P-384' ? ['-md', 'sha384'] : [];
+      run(['ca', '-batch', '-config', join(dir, 'ca.cnf'), ...signer, ...md, '-in', csr, '-extfile', join(dir, `${name}.ext`), '-extensions', 'ext', '-startdate', asn1Time(window[0]), '-enddate', asn1Time(window[1]), '-notext', '-utf8', '-out', out], { cwd: dir });
       return readFileSync(out, 'utf8');
     };
     const certificates = [];
+    // The Python step's request: the entries it makes, in envelope order,
+    // and the openssl-made CAs that issue some of them.
+    const request = { issuers: {}, entries: [] };
+    const viaPython = (entry, fields) => {
+      request.entries.push(fields);
+      if (!PYTHON.has(fields.issuer) && fields.issuer !== fields.name) request.issuers[fields.issuer] = { key: cas.get(fields.issuer).keyPath, certificate: cas.get(fields.issuer).certPath };
+      certificates.push(entry);
+    };
     for (const c of CAS) {
       const alg = c.alg ?? 'P-256';
       const issuer = c.issuer ?? c.name;
+      if (PYTHON.has(c.name)) {
+        // verify is empty: openssl 3.0 cannot verify an ML-DSA certificate.
+        const entry = { name: c.name, role: 'ca', description: c.description, issuer, subject: `CN=${c.cn}`, key_algorithm: alg, serial: c.serial, not_before: GOOD[0], not_after: GOOD[1], is_ca: true, san: null, eku: null, verify: [], certificate: null };
+        viaPython(entry, { name: c.name, role: 'ca', cn: c.cn, serial: c.serial, not_before: GOOD[0], not_after: GOOD[1], key_algorithm: alg, issuer, pathlen: c.pathlen ?? 0, san: null, eku: null });
+        continue;
+      }
       // A reused key is the named CA's own file: the same key, not a copy.
       const keyPath = c.key ? cas.get(c.key).keyPath : newKey(c.name, alg);
       caDir(c.name);
-      const certificate = issue({ ...c, window: GOOD, kind: 'ca', pathlen: c.pathlen ?? 0, keyPath, ca: c.issuer });
-      cas.set(c.name, { keyPath, certPath: join(tmp, `${c.name}.crt`) });
+      const certificate = issue({ ...c, window: GOOD, kind: 'ca', pathlen: c.pathlen ?? 0, keyPath, ca: c.issuer, selfAlg: alg });
+      cas.set(c.name, { alg, keyPath, certPath: join(tmp, `${c.name}.crt`) });
       // A self-signed CA verifies against itself, a certified one against
       // its issuer (and, as `alsoVerify` says, not against another root).
       const verify = [{ ca: issuer, purpose: 'any', result: 'ok' }, ...(c.alsoVerify ?? [])];
@@ -251,6 +333,12 @@ export function generate() {
       const issuer = l.issuer ?? (l.role === 'server' ? 'server_ca' : 'client_ca');
       const window = l.window ?? GOOD;
       const san = l.san === undefined ? (l.role === 'server' ? LOCALHOST : null) : l.san;
+      const eku = [l.role === 'server' ? 'serverAuth' : 'clientAuth'];
+      if (PYTHON.has(l.name)) {
+        const entry = { name: l.name, role: l.role, description: l.description, issuer, subject: `CN=${l.cn}`, key_algorithm: l.alg, serial: l.serial, not_before: window[0], not_after: window[1], is_ca: false, san, eku, verify: l.verify, certificate: null, private_key: null, key_matches_certificate: true };
+        viaPython(entry, { name: l.name, role: l.role, cn: l.cn, serial: l.serial, not_before: window[0], not_after: window[1], key_algorithm: l.alg, issuer, pathlen: null, san, eku });
+        continue;
+      }
       const keyPath = newKey(l.name, l.alg);
       keys.set(l.name, keyPath);
       const certificate = issue({ name: l.name, cn: l.cn, serial: l.serial, window, kind: l.role, san, keyPath, ca: issuer });
@@ -266,13 +354,24 @@ export function generate() {
         not_after: window[1],
         is_ca: false,
         san,
-        eku: [l.role === 'server' ? 'serverAuth' : 'clientAuth'],
+        eku,
         verify: l.verify,
         certificate,
         private_key: readFileSync(keyPath, 'utf8'),
         key_matches_certificate: true,
       });
     }
+
+    // The Python step, once, while the openssl CAs' files still exist.
+    const made = mldsa(request);
+    for (const e of request.entries) {
+      const entry = certificates.find((c) => c.name === e.name);
+      const pems = made[e.name];
+      const want = e.role === 'ca' ? ['certificate'] : ['certificate', 'private_key'];
+      if (!pems || Object.keys(pems).sort().join() !== want.join() || want.some((k) => typeof pems[k] !== 'string')) throw new Error(`the Python step gave no ${want.join(' and ')} for ${e.name}`);
+      for (const k of want) entry[k] = pems[k];
+    }
+    if (Object.keys(made).length !== request.entries.length) throw new Error('the Python step gave entries it was not asked for');
 
     const ed = readFileSync(keys.get('client_ed25519'), 'utf8');
     const key_files = [
@@ -324,7 +423,7 @@ export function generate() {
       fixture_version: 1,
       kind: 'tls_test_certificates',
       description:
-        'TEST-ONLY TLS certificates and private keys, committed on purpose (named by the *.test-key.json convention, conformance layout section 1.3). Never trust one of these CAs or use one of these keys anywhere but a test. Generated by the openssl command line tool through scripts/ci/gen-tls-fixtures.mjs; no CA private key is kept. The committed file is authoritative: a re-run makes new keys and signatures with the same names, subjects, serials, windows and extensions, and scripts/ci/check-tls-fixtures.mjs checks those properties with openssl. Validity windows (D6 "Test certificates", #238 "Tests"): the CAs and every good leaf 2026-01-01T00:00:00Z to 2126-01-01T00:00:00Z, server_expired and client_expired 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z, server_not_yet_valid 2125-01-01T00:00:00Z to 2126-01-01T00:00:00Z; tests fix the time at clock through rustls time_provider. certificates[].verify is the result of openssl verify -attime clock against that CA for that purpose, through the intermediate certificate named by via (given as -untrusted) where a row names one. client_cross_ca and client_cross_ca_by_b are one cross-certified intermediate: the same subject and key, certified by cross_root_a and by cross_root_b. Readers: the D6 audit sink forwarder tests, the operator remote client (#238) tests and the admin listener (S7b) tests.',
+        'TEST-ONLY TLS certificates and private keys, committed on purpose (named by the *.test-key.json convention, conformance layout section 1.3). Never trust one of these CAs or use one of these keys anywhere but a test. Generated by the openssl command line tool through scripts/ci/gen-tls-fixtures.mjs, the ML-DSA entries (client_ca_mldsa65, client_mldsa44, client_mldsa65, client_mldsa87, client_ed25519_mldsa_ca, server_localhost_mldsa65) by the Python cryptography library (cryptography==50.0.1, generator-only) through scripts/ci/gen-tls-mldsa.py, since openssl 3.0 can neither make nor verify ML-DSA; no CA private key is kept. The committed file is authoritative: a re-run makes new keys and signatures with the same names, subjects, serials, windows and extensions, and scripts/ci/check-tls-fixtures.mjs checks those properties with openssl, the ML-DSA entries by their DER structure (their ML-DSA signatures and the match of an ML-DSA key to its certificate are verified at generation time only). Validity windows (D6 "Test certificates", #238 "Tests"): the CAs and every good leaf 2026-01-01T00:00:00Z to 2126-01-01T00:00:00Z, server_expired and client_expired 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z, server_not_yet_valid 2125-01-01T00:00:00Z to 2126-01-01T00:00:00Z; tests fix the time at clock through rustls time_provider. certificates[].verify is the result of openssl verify -attime clock against that CA for that purpose, through the intermediate certificate named by via (given as -untrusted) where a row names one; it is empty for the ML-DSA entries, which openssl 3.0 cannot verify. client_cross_ca and client_cross_ca_by_b are one cross-certified intermediate: the same subject and key, certified by cross_root_a and by cross_root_b. Readers: the D6 audit sink forwarder tests, the operator remote client (#238) tests and the admin listener (S7b) tests.',
       generator: 'scripts/ci/gen-tls-fixtures.mjs',
       openssl_version: version,
       clock: '2026-06-01T00:00:00Z',
