@@ -25,7 +25,8 @@
 //! - [`HttpConnection`], a minimal HTTP/1.1 client written by hand over a
 //!   blocking stream: [`Request`] out, [`Answer`] in, framed by
 //!   `Content-Length` only, keep-alive across exchanges, bytes left after
-//!   an exchange's answer refused as mis-framing;
+//!   an exchange's answer refused as mis-framing; a [`Request::raw`]
+//!   request is the one the harness does not frame, sent as given;
 //! - [`credential_identity`], the canonical public identity of a fixture
 //!   leaf, the `public_identity` a stage enrolls for it.
 //!
@@ -45,8 +46,8 @@
 //! socket timeouts, no sleeps) to show how the client classifies real
 //! handshakes: these are the harness's own, not the admin listener.
 //!
-//! The stages over the real admin listener (`security::a22_tls` and
-//! `security::a49_tls`) start it
+//! The stages over the real admin listener (`security::a22_tls`,
+//! `security::a22_tls_write_refusals` and `security::a49_tls`) start it
 //! through the service's serve entry point (`admin_http::AdminListener`,
 //! S7b-4) with `security::tls_fixture`, which names the service's types;
 //! this module names none of `admin_http`'s. These tests test the harness,
@@ -648,13 +649,16 @@ const MAX_HEAD: u64 = 64 * 1024;
 const MAX_BODY: u64 = 1024 * 1024;
 
 /// A request: `Host: localhost` and, for a body, `Content-Length` are
-/// written by the harness, so a stage cannot frame one differently.
+/// written by the harness, so a stage cannot frame one differently; only a
+/// [`Request::raw`] request, whose bytes are the stage's, is not framed.
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
     method: &'static str,
     target: String,
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
+    /// The bytes of a [`Request::raw`] request, sent as they are.
+    raw: Option<Vec<u8>>,
 }
 
 impl Request {
@@ -664,6 +668,7 @@ impl Request {
             target: target.to_owned(),
             headers: Vec::new(),
             body: None,
+            raw: None,
         }
     }
 
@@ -675,13 +680,25 @@ impl Request {
         }
     }
 
+    /// A `PATCH` with `body`, framed like [`Request::post`].
+    pub(crate) fn patch(target: &str, body: Vec<u8>) -> Self {
+        Self {
+            method: "PATCH",
+            ..Self::post(target, body)
+        }
+    }
+
     pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
+        assert!(self.raw.is_none(), "a raw request takes no header: {name}");
         self.headers.push((name.to_owned(), value.to_owned()));
         self
     }
 
     /// The request's bytes.
     pub(crate) fn encode(&self) -> Vec<u8> {
+        if let Some(raw) = &self.raw {
+            return raw.clone();
+        }
         assert!(
             self.target.starts_with('/') && self.target.bytes().all(|b| b.is_ascii_graphic()),
             "request target {:?}",
@@ -716,6 +733,19 @@ impl Request {
         let mut out = out.into_bytes();
         out.extend_from_slice(self.body.as_deref().unwrap_or_default());
         out
+    }
+
+    /// A request given as its raw bytes, sent exactly as given: the harness
+    /// frames nothing (no `Host`, no `Content-Length`, no check of the
+    /// request line or the headers), so a stage can send a request that
+    /// [`Request::encode`] refuses to write, such as two `Content-Length`
+    /// headers or a body without one. It takes no [`Request::header`].
+    pub(crate) fn raw(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            method: "",
+            raw: Some(bytes.into()),
+            ..Self::get("/")
+        }
     }
 }
 
@@ -1609,6 +1639,13 @@ fn requests_are_framed_by_the_harness() {
         b"POST /v1/admin/tenants HTTP/1.1\r\nHost: localhost\r\n\
           Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
     );
+    let patch = Request::patch("/v1/admin/policy", b"{\"a\":1}".to_vec())
+        .header("Content-Type", "application/json");
+    assert_eq!(
+        patch.encode(),
+        b"PATCH /v1/admin/policy HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}"
+    );
     for (name, value) in [
         ("Host", "elsewhere"),
         ("content-length", "0"),
@@ -1639,6 +1676,43 @@ fn requests_are_framed_by_the_harness() {
         });
         assert_eq!(message, format!("request target {target:?}"));
     }
+}
+
+/// A raw request is sent byte for byte as given, framed by nothing: no
+/// `Host` or `Content-Length` added, and none of the checks of
+/// [`Request::encode`] (two `Content-Length`s, a `Transfer-Encoding`, a
+/// body with no length, a bare LF, a target that is no path), and no
+/// header can be added to it. Its answer is read as any other: the
+/// exchange writes exactly its bytes and reads the one answer. Mutant
+/// "raw framed as a GET" (the early return of `encode` deleted): every
+/// equality fails.
+#[test]
+fn a_raw_request_is_sent_as_given() {
+    let cases: [&[u8]; 5] = [
+        b"PATCH /p HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
+        b"PATCH /p HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+        b"POST /p HTTP/1.1\r\nHost: localhost\r\n\r\n{\"a\":1}",
+        b"POST /p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"GET p\nHTTP/1.1\n\n",
+    ];
+    for bytes in cases {
+        let request = Request::raw(bytes);
+        assert_eq!(
+            request.encode(),
+            bytes,
+            "{:?}",
+            String::from_utf8_lossy(bytes)
+        );
+        let mut connection =
+            Scripted::answering(&[b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}"]);
+        let answer = connection.exchange(&request).expect("an answer");
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(connection.stream().output, bytes);
+    }
+    let message = panic_message(|| {
+        let _ = Request::raw(b"GET / HTTP/1.1\r\n\r\n".to_vec()).header("X-One", "1");
+    });
+    assert_eq!(message, "a raw request takes no header: X-One");
 }
 
 #[test]

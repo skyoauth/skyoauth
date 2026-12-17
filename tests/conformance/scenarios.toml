@@ -605,6 +605,11 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_401_of_no_peer",
   "nextest:skyoauth-scenarios/pg/security::a22_tls::a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_the_role_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_each_write_route_without_a_usable_credential_is_one_401_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential_check_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or_authorises_a_write_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_each_write_route_is_one_403_for_a_usable_credential_without_its_role_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_a_write_the_server_cannot_frame_writes_nothing_over_tls",
 ]
 
 [[scenario.stage]]
