@@ -40,7 +40,7 @@ use std::{
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use ed25519_dalek::SigningKey;
 use serde_json::{Map, Value};
@@ -200,6 +200,50 @@ pub(crate) async fn get_with(
         request = request.header(*name, value);
     }
     let mut request = request.body(Body::empty()).unwrap();
+    if let Some(peer) = peer {
+        request = with_admin_peer(request, peer);
+    }
+    for (name, value) in headers {
+        assert!(
+            request
+                .headers()
+                .get_all(*name)
+                .iter()
+                .any(|sent| sent == value.as_str()),
+            "{uri}: the request does not carry {name}: {value}"
+        );
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// A write (`method`, `uri`, `body` as `Content-Type: application/json`)
+/// through `router`, with the verified peer `peer` when given and
+/// `headers`, checked to carry every header given before it is sent, as
+/// [`get_with`] checks a `GET`.
+pub(crate) async fn write_with(
+    router: &Router,
+    peer: Option<&str>,
+    method: &Method,
+    uri: &str,
+    body: &str,
+    headers: &[(&str, String)],
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let mut request = request.body(Body::from(body.to_owned())).unwrap();
     if let Some(peer) = peer {
         request = with_admin_peer(request, peer);
     }

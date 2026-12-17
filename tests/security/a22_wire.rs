@@ -344,7 +344,7 @@ use super::a49_wire::{assert_no_audit_sink, assert_policy_members, seed_keysets,
 use super::ledger::{assert_unchanged, ledger};
 use super::wire_fixture::{
     Answer, FixedClock, SeededOperation, WireError, assert_wire_error, at, get_with, key,
-    seed_operation, wire_error,
+    seed_operation, wire_error, write_with,
 };
 
 // ---------------------------------------------------------------------------
@@ -1483,37 +1483,15 @@ impl Fixture {
         if call.method == Method::GET {
             return self.get(peer, &call.uri, headers).await;
         }
-        let mut request = Request::builder()
-            .method(&call.method)
-            .uri(&call.uri)
-            .header(header::CONTENT_TYPE, "application/json");
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        let mut request = request.body(Body::from(call.body.clone())).unwrap();
-        if let Some(peer) = peer {
-            request = with_admin_peer(request, peer);
-        }
-        for (name, value) in headers {
-            assert!(
-                request
-                    .headers()
-                    .get_all(*name)
-                    .iter()
-                    .any(|sent| sent == value.as_str()),
-                "{}: the request does not carry {name}: {value}",
-                call.uri
-            );
-        }
-        let response = self.router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        Answer {
-            status,
+        write_with(
+            &self.router,
+            peer,
+            &call.method,
+            &call.uri,
+            &call.body,
             headers,
-            body,
-        }
+        )
+        .await
     }
 
     /// `answer` is what the admin gets when `call` applies or reads: its
