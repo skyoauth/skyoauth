@@ -4,7 +4,8 @@
 //! (`security::a49_wire`, `security::a49_tls`), the A48 and A65 tests
 //! (`security::a48`, `security::a65`), the demo journeys `demo::m1a_1` to
 //! `demo::m1a_6` (and `demo::m1a_9`, which reads the audit head only) with
-//! their helpers (`demo::helpers`), and the local client round trip
+//! their helpers (`demo::helpers`), the A32 tests over the local socket
+//! (`security::a32_local`), and the local client round trip
 //! (`harness::local_client_round_trip`); a helper module of the `pg` target,
 //! not a scenario (no test, no name matching `a\d\d_`).
 //!
@@ -120,4 +121,28 @@ pub(crate) fn assert_unchanged(what: &str, before: &Ledger, after: &Ledger) {
         after.tables.len() == before.tables.len(),
         "{what}: the tables changed"
     );
+}
+
+/// The tables whose rows differ between two ledgers, by name.
+pub(crate) fn changed_tables(before: &Ledger, after: &Ledger) -> Vec<String> {
+    assert_eq!(
+        before
+            .tables
+            .iter()
+            .map(|table| &table.0)
+            .collect::<Vec<_>>(),
+        after
+            .tables
+            .iter()
+            .map(|table| &table.0)
+            .collect::<Vec<_>>(),
+        "the schema changed"
+    );
+    before
+        .tables
+        .iter()
+        .zip(&after.tables)
+        .filter(|(before, after)| before != after)
+        .map(|(before, _)| before.0.clone())
+        .collect()
 }

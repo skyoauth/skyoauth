@@ -44,9 +44,10 @@
 //!   `SEQUENCE` (the certificate's content is the TLS client's to check).
 //!
 //! A refused content is [`CredentialError::Refused`], exit 1. The TLS
-//! client (the next part of S9a) then loads the key with its provider,
-//! compares its public key byte for byte with the two canonical forms and
-//! checks that it matches the certificate (steps 4 and 5).
+//! client's configuration (`super::tls`, `ClientTls::new`) then loads the
+//! key with its provider, compares its public key byte for byte with the
+//! two canonical forms and checks that it matches the certificate (steps 4
+//! and 5), before any connection; each refusal there is also `Refused`.
 //!
 //! # Redaction
 //!
@@ -65,11 +66,17 @@
 //! return, refusals and errors included. Both array types are checked at
 //! compile time to be wiped on drop; the key's own drop calls the same
 //! in-place wipe the tests check on a live key (what the compiler does not
-//! check is that the heap array is the one wiped, which the tests do). Not covered (the residuals of the
+//! check is that the heap array is the one wiped, which the tests do). A
+//! certificate file is read into a heap buffer wiped on drop, allocated
+//! once at its cap plus one byte, and its sections are decoded one at a
+//! time into a second one, wiped on drop too, on every return: a key file
+//! given as `--cert` or `--ca` is read and decoded there before it is
+//! refused. Not covered (the residuals of the
 //! proposal): the copies the system keeps (the page cache of the file,
 //! swap, a core dump, a hibernation image), registers and stack
-//! temporaries of the decoding, a process killed before the wipes run, and,
-//! from the next part of S9a, the copies the TLS client's provider makes.
+//! temporaries of the decoding, a process killed before the wipes run, and
+//! the copies the TLS client's provider makes of the key it loads (their
+//! wipe is the provider's, not verified here).
 //! The key never comes from the command line, the environment or standard
 //! input.
 
@@ -111,15 +118,28 @@ type KeyFileBuffer = Zeroizing<[u8; MAX_KEY_FILE_BYTES + 1]>;
 /// The key's DER: wiped on drop.
 type KeyDer = Zeroizing<[u8; MAX_KEY_DER_BYTES]>;
 
+/// A certificate file's bytes, and the DER of one of its sections while it
+/// is checked: on the heap (each up to 64 KiB, too large for the stack),
+/// allocated once at its full length and never grown, so never moved, and
+/// wiped on drop, its whole allocation included.
+type CertificateBuffer = Zeroizing<Vec<u8>>;
+
 /// Compiles only for a type that is wiped on drop.
 const fn assert_wiped_on_drop<T: ZeroizeOnDrop>() {}
 
-// The buffers that hold the key are wiped on drop, or the crate does not
-// build.
+// The buffers that hold the key, and the certificate files' buffers (a key
+// file given as `--cert` or `--ca` is read there), are wiped on drop, or
+// the crate does not build.
 const _: () = {
     assert_wiped_on_drop::<KeyFileBuffer>();
     assert_wiped_on_drop::<KeyDer>();
+    assert_wiped_on_drop::<CertificateBuffer>();
 };
+
+/// A [`CertificateBuffer`] of `length` zero bytes.
+fn certificate_buffer(length: usize) -> CertificateBuffer {
+    Zeroizing::new(vec![0_u8; length])
+}
 
 /// The flag that names a credential file, in every message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +224,18 @@ pub enum ContentProblem {
     KeyKind,
     /// A certificate's DER is not one whole `SEQUENCE`.
     NotCertificate,
+    /// The TLS provider cannot load the key (key loading step 4).
+    KeyNotLoadable,
+    /// The key's public key, as the TLS provider derives it, is not one of
+    /// the two canonical forms (step 4).
+    PublicKeyForm,
+    /// The key is not the key of the first `--cert` certificate (step 5).
+    KeyMismatch,
+    /// The first `--cert` certificate cannot be read as an X.509
+    /// certificate (step 5 reads its public key).
+    CertificateUnreadable,
+    /// A `--ca` certificate cannot be a trust anchor.
+    NotTrustAnchor,
 }
 
 /// Why a credential file is refused, named by its flag. Carries no path,
@@ -295,6 +327,19 @@ impl fmt::Display for CredentialError {
                     ContentProblem::NotCertificate => {
                         "a CERTIFICATE section is not one DER certificate"
                     }
+                    ContentProblem::KeyNotLoadable => "the TLS provider cannot load the key",
+                    ContentProblem::PublicKeyForm => {
+                        "the key's public key is not of the canonical Ed25519 or P-256 form"
+                    }
+                    ContentProblem::KeyMismatch => {
+                        "the key is not the key of the first --cert certificate"
+                    }
+                    ContentProblem::CertificateUnreadable => {
+                        "the first certificate is not an X.509 certificate the TLS client can read"
+                    }
+                    ContentProblem::NotTrustAnchor => {
+                        "a certificate cannot be used as a trust anchor"
+                    }
                 })
             }
         }
@@ -357,6 +402,12 @@ impl ClientKey {
     #[must_use]
     pub const fn kind(&self) -> KeyKind {
         self.kind
+    }
+
+    /// The key's PKCS#8 DER, borrowed from the key's own buffer: the TLS
+    /// client lends it to its provider and makes no copy of its own.
+    pub(crate) fn der(&self) -> &[u8] {
+        &self.der[..self.length]
     }
 }
 
@@ -426,8 +477,8 @@ impl CertificateChain {
             });
         }
         // Wiped on every return: a key file given as `--cert` is read here too.
-        let mut buffer = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES + 1]);
-        let length = read_file(path, flag, false, &mut *buffer)?;
+        let mut buffer = certificate_buffer(MAX_CERTIFICATE_FILE_BYTES + 1);
+        let length = read_file(path, flag, false, &mut buffer[..])?;
         let certificates = decode_certificates(&buffer[..length])
             .map_err(|problem| CredentialError::Refused { flag, problem })?;
         Ok(Self { certificates })
@@ -454,16 +505,16 @@ fn decode_certificates(text: &[u8]) -> Result<Vec<Vec<u8>>, ContentProblem> {
     if sections.len() > MAX_CERTIFICATES {
         return Err(ContentProblem::TooManyCertificates);
     }
-    // One scratch array for every section, wiped on return (a key file given
+    // One scratch buffer for every section, wiped on return (a key file given
     // as `--cert` is decoded here before it is refused).
-    let mut scratch = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES]);
+    let mut scratch = certificate_buffer(MAX_CERTIFICATE_FILE_BYTES);
     sections
         .iter()
         .map(|section| {
             if section.label != b"CERTIFICATE" {
                 return Err(ContentProblem::OtherSection);
             }
-            let length = pem::decode(section.body, &mut *scratch).map_err(content_problem)?;
+            let length = pem::decode(section.body, &mut scratch[..]).map_err(content_problem)?;
             let der = &scratch[..length];
             if der::is_one_sequence(der) {
                 Ok(der.to_vec())

@@ -1,16 +1,19 @@
 //! `remote status` (docs/proposals/operator-cli-remote.md, S9a), run as a
 //! process: its connection flags (CONN) and, on Unix, the reading of its
 //! credential files, with the TLS fixture's certificates and keys
-//! (`tests/conformance/fixtures/_tls/tls.test-key.json`). This build has
-//! no TLS client: a command whose flags and files pass ends with exit 6,
-//! no connection made.
+//! (`tests/conformance/fixtures/_tls/tls.test-key.json`), and its read of
+//! the instance identity from an in-process TLS server on 127.0.0.1
+//! (`crate::remote::exchange`'s), the binary on the system clock.
 //!
 //! Portable: every usage error (exit 2, before any file is read: the files
 //! named do not exist, and a read would be exit 3). Unix (the first release
-//! is Linux only): each credential outcome, exit 6, 3 or 1. Every run is
-//! checked as `super::run` checks one (exit codes 0 to 6 here) and for what
-//! it must never print: the endpoint, the server name, a path, or a byte of
-//! a key file. Each test names, in a comment, the mutants it kills.
+//! is Linux only): each credential outcome, exit 3 or 1 (a key that is not
+//! the certificate's before any connection); the read's outcomes, exit 0
+//! (its output, `--json`, `--verbose`), 1 and 6. Every run is checked as
+//! `super::run` checks one (exit codes 0 to 6 here) and for what it must
+//! never print: the endpoint, the server name, a path, another instance ID,
+//! or a byte of a key file. Each test names, in a comment, the mutants it
+//! kills.
 
 use std::ffi::{OsStr, OsString};
 
@@ -26,12 +29,6 @@ const INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
 /// The line after the message of exit 6.
 #[cfg(unix)]
 const UNCHANGED_NEXT: &str = "Nothing was changed by this command: it may be run again.\n";
-
-/// The message of the exit 6 that ends a `remote status` whose credential
-/// was taken.
-#[cfg(unix)]
-const NOT_SENT: &str = "skyoauth-operator: remote status: the credential was read and checked, \
-                        but this build has no TLS client yet: no connection was made\n";
 
 /// Runs the binary with `arguments`, checks it as [`super::run`] does with
 /// the exit codes 0 to 6, and that it prints none of `hidden`, the
@@ -235,8 +232,58 @@ fn remote_status_refuses_a_bad_value_before_any_file_is_read() {
     }
 }
 
+// Mutants: the range check dropped (a wait under the read's 51 s minimum,
+// or over `MAX_WAIT`, taken, then exit 3 on the missing files, or a panic
+// on the clock); a bound off by one; the check made after the files are
+// read.
+#[test]
+fn remote_status_refuses_a_wait_out_of_range_before_any_file_is_read() {
+    let none = OsStr::new("no-such-file");
+    for flag in ["--total-wait", "--idle-wait"] {
+        for value in ["1", "50", "1000000001", "9223372036854775807"] {
+            assert_eq!(
+                remote(&status(none, none, none, &[flag, value]), &[]),
+                usage(&format!(
+                    "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                )),
+                "{flag} {value}"
+            );
+        }
+        // Past what a whole number of seconds is parsed as.
+        assert_eq!(
+            remote(
+                &status(none, none, none, &[flag, "9223372036854775808"]),
+                &[]
+            ),
+            usage(&format!(
+                "{flag} is not a whole number of seconds over zero in its shortest decimal form"
+            )),
+            "{flag}"
+        );
+        // Each bound is taken: the files are then read, and the first is
+        // missing (off Unix, the fixed refusal comes first).
+        for value in ["51", "1000000000"] {
+            let run = remote(&status(none, none, none, &[flag, value]), &[]);
+            #[cfg(unix)]
+            assert_eq!(
+                run,
+                Run {
+                    code: 3,
+                    stdout: String::new(),
+                    stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                        .to_owned(),
+                },
+                "{flag} {value}"
+            );
+            #[cfg(not(unix))]
+            assert_eq!(run.code, 2, "{flag} {value}");
+        }
+    }
+}
+
 // Mutants: the remote command's help or usage arms dropped; `remote`
-// alone taken.
+// alone taken; the help's wipe claim widened past the buffers the client
+// owns, or its revocation residual dropped.
 #[test]
 fn remote_takes_a_command_and_the_help_where_one_is_expected() {
     let help = remote(&["--help"], &[]);
@@ -246,11 +293,24 @@ fn remote_takes_a_command_and_the_help_where_one_is_expected() {
         "CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE\n      --instance-id \
          UUID [--server-name NAME]\n      [--total-wait SECONDS] [--idle-wait SECONDS] [--json] \
          [--verbose]",
-        "then exits 6 with no connection made",
-        "--total-wait (default 300) and --idle-wait\n(default 60)",
+        "nothing was changed. It never exits 5.",
+        "The key is\nnever taken from the command line or the environment and never printed.\nThe \
+         buffers this client owns, the key file's bytes and the key's DER, are\nwiped before any \
+         connection is made. Not wiped by the client: the TLS\nprovider's signing key, which holds \
+         the key while the command runs, and\nthe copies the provider makes (whether it clears \
+         them is not verified);\ncopies the system makes (swap, a core dump); and what a killed \
+         process\nleaves. The client checks no CRL and no OCSP for the server's\ncertificate.",
+        "--total-wait (default 300) and --idle-wait\n(default 60) are whole seconds from 51 (over \
+         the server's 50 s deadline for\na read) to 1000000000.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
+    // The key is not claimed wiped from the whole process.
+    assert!(
+        !help
+            .stdout
+            .contains("wiped from this process's memory once read")
+    );
     for arguments in [
         vec!["remote", "--help"],
         vec!["remote", "-h"],
@@ -335,7 +395,8 @@ fn remote_status_exits_2_off_unix() {
 #[cfg(unix)]
 mod unix {
     use std::{
-        fs,
+        fs, io,
+        net::TcpListener,
         os::unix::fs::{PermissionsExt as _, symlink},
         path::PathBuf,
     };
@@ -345,6 +406,10 @@ mod unix {
     use super::*;
     use crate::{
         cli::TempDir,
+        remote::exchange::{
+            ClientAuth, OTHER_INSTANCE, Reply, Script, Server, good_server, identity, response,
+            server_config,
+        },
         support::{fixtures_dir, list, text},
     };
 
@@ -426,6 +491,20 @@ mod unix {
                 &self.hidden,
             )
         }
+
+        /// Runs `remote status` at `endpoint`, the endpoint hidden too.
+        fn run_at(&self, endpoint: &str, more: &[&str]) -> Run {
+            let mut arguments = status(
+                self.ca.as_os_str(),
+                self.cert.as_os_str(),
+                self.key.as_os_str(),
+                more,
+            );
+            arguments[3] = endpoint.into();
+            let mut hidden = self.hidden.clone();
+            hidden.push(endpoint.to_owned());
+            remote(&arguments, &hidden)
+        }
     }
 
     fn failed(code: i32, message: &str) -> Run {
@@ -436,34 +515,219 @@ mod unix {
         }
     }
 
-    // Mutants: the credential not read (exit 6 on a bad key); exit 6
-    // replaced by another code; the next line of exit 6 dropped.
+    /// The exit 6 of `message`, with its next line.
+    fn unchanged(message: &str) -> Run {
+        Run {
+            code: 6,
+            stdout: String::new(),
+            stderr: format!("skyoauth-operator: remote status: {message}\n{UNCHANGED_NEXT}"),
+        }
+    }
+
+    /// A TLS server that answers `reply` as the admin listener would.
+    fn serve(fixture: &Value, reply: Vec<u8>) -> Server {
+        Server::start(Script::Tls(good_server(fixture), Reply::Whole(reply)))
+    }
+
+    /// The good answer: the instance ID of every run here.
+    fn answer() -> Vec<u8> {
+        identity(INSTANCE)
+    }
+
+    // Mutants: the result not printed, or printed in another form;
+    // `--json` or `--verbose` ignored; a step line on standard output, or
+    // a step left out.
     #[test]
-    fn a_good_credential_ends_with_exit_6_and_nothing_sent() {
+    fn a_good_server_is_read_and_printed() {
         let fixture = tls_fixture();
+        let printed = format!("instance_id: \"{INSTANCE}\"\nresult: ok\n");
         for client in ["client_ed25519", "client_p256"] {
             let files = Files::new(&fixture, client);
-            let not_sent = Run {
-                code: 6,
-                stdout: String::new(),
-                stderr: format!("{NOT_SENT}{UNCHANGED_NEXT}"),
-            };
-            assert_eq!(files.run(&[]), not_sent, "{client}");
+            let server = serve(&fixture, answer());
             assert_eq!(
-                files.run(&[
-                    "--server-name",
-                    SERVER_NAME,
-                    "--total-wait",
-                    "7",
-                    "--idle-wait",
-                    "3",
-                    "--json",
-                    "--verbose",
-                ]),
-                not_sent,
+                files.run_at(&server.endpoint(), &[]),
+                Run {
+                    code: 0,
+                    stdout: printed.clone(),
+                    stderr: String::new(),
+                },
                 "{client}"
             );
+            assert!(server.seen().handshake, "{client}");
         }
+        let files = Files::new(&fixture, "client_ed25519");
+        let server = serve(&fixture, answer());
+        assert_eq!(
+            files.run_at(&server.endpoint(), &["--json"]),
+            Run {
+                code: 0,
+                stdout: format!("{{\"instance_id\":\"{INSTANCE}\",\"result\":\"ok\"}}\n"),
+                stderr: String::new(),
+            }
+        );
+        let server = serve(&fixture, answer());
+        let steps: String = [
+            "resolve",
+            "connect",
+            "handshake",
+            "checks",
+            "instance read",
+            "response 200",
+        ]
+        .iter()
+        .map(|step| format!("skyoauth-operator: step: {step}\n"))
+        .collect();
+        assert_eq!(
+            files.run_at(
+                &server.endpoint(),
+                &[
+                    "--verbose",
+                    "--server-name",
+                    "localhost",
+                    "--total-wait",
+                    "51",
+                    "--idle-wait",
+                    "51",
+                ]
+            ),
+            Run {
+                code: 0,
+                stdout: printed,
+                stderr: steps,
+            }
+        );
+    }
+
+    // Mutants: another instance ID taken, or printed; a catalogue error
+    // not exit 1, or its code not printed.
+    #[test]
+    fn a_refusal_of_the_server_is_exit_1() {
+        let fixture = tls_fixture();
+        let mut files = Files::new(&fixture, "client_ed25519");
+        files.hidden.push(OTHER_INSTANCE.to_owned());
+        let server = serve(&fixture, identity(OTHER_INSTANCE));
+        assert_eq!(
+            files.run_at(&server.endpoint(), &[]),
+            failed(
+                1,
+                "remote status: the server's instance_id is not --instance-id: this endpoint is \
+                 not the expected installation, or --instance-id is wrong"
+            )
+        );
+        for (status, code) in [
+            ("401 Unauthorized", "unauthenticated"),
+            ("403 Forbidden", "forbidden"),
+            ("503 Service Unavailable", "auth_unavailable"),
+        ] {
+            let server = serve(
+                &fixture,
+                response(status, &format!("{{\"error\":\"{code}\"}}")),
+            );
+            assert_eq!(
+                files.run_at(&server.endpoint(), &[]),
+                failed(1, &format!("remote status: refused by the server: {code}")),
+                "{code}"
+            );
+        }
+    }
+
+    // Mutants: a malformed or uncatalogued response, a server certificate
+    // of another name, a server offering no scheme the key signs with or a
+    // refused connection mapped to another exit than 6; the certificate's
+    // name printed.
+    #[test]
+    fn every_other_failure_is_exit_6() {
+        let fixture = tls_fixture();
+        let mut files = Files::new(&fixture, "client_ed25519");
+        files.hidden.push("teapot".to_owned());
+        let server = serve(&fixture, [answer(), b"X".to_vec()].concat());
+        assert_eq!(
+            files.run_at(&server.endpoint(), &[]),
+            unchanged(
+                "the instance read was sent, but its response is malformed: bytes follow its body"
+            )
+        );
+        let server = serve(&fixture, response("418 Teapot", "{\"error\":\"teapot\"}"));
+        assert_eq!(
+            files.run_at(&server.endpoint(), &[]),
+            unchanged(
+                "the instance read was sent, but its error response is outside the error catalogue"
+            )
+        );
+        // The redaction case: a name holding the sentinel, never printed.
+        let sentinel = server_config(
+            &fixture,
+            "server_sentinel",
+            ClientAuth::Required,
+            &[b"http/1.1"],
+        );
+        let server = Server::start(Script::Tls(sentinel, Reply::Whole(answer())));
+        assert_eq!(
+            files.run_at(&server.endpoint(), &["--verbose"]),
+            Run {
+                stderr: format!(
+                    "skyoauth-operator: step: resolve\nskyoauth-operator: step: connect\n\
+                     skyoauth-operator: step: handshake\n{}",
+                    unchanged(
+                        "nothing was sent: the server's certificate does not hold the server name"
+                    )
+                    .stderr
+                ),
+                ..unchanged("")
+            }
+        );
+        assert!(server.seen().request.is_empty());
+        // A server that takes an empty client certificate and offers no
+        // scheme the key signs with: no request, exit 6.
+        let rsa_only = server_config(
+            &fixture,
+            "server_localhost",
+            ClientAuth::RsaSchemesOnly { required: false },
+            &[b"http/1.1"],
+        );
+        let server = Server::start(Script::Tls(rsa_only, Reply::Whole(answer())));
+        assert_eq!(
+            files.run_at(&server.endpoint(), &[]),
+            unchanged(
+                "nothing was sent: the server offered no signature scheme the client's key can \
+                 sign with: the client's certificate was not sent"
+            )
+        );
+        assert!(server.seen().request.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        assert_eq!(
+            files.run_at(&closed, &[]),
+            unchanged("nothing was sent: the endpoint cannot be connected to (connection refused)")
+        );
+    }
+
+    // Mutants: the key matched with the certificate after a connection is
+    // made, or not at all; the mismatch mapped to another exit than 1.
+    #[test]
+    fn a_key_that_is_not_the_certificates_is_exit_1_before_any_connection() {
+        let fixture = tls_fixture();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut files = Files::new(&fixture, "client_ed25519");
+        files.key(entry(
+            &fixture,
+            "client_ed25519_mismatched_key",
+            "private_key",
+        ));
+        assert_eq!(
+            files.run_at(&listener.local_addr().unwrap().to_string(), &[]),
+            failed(
+                1,
+                "--key: the key is not the key of the first --cert certificate"
+            )
+        );
+        // No connection was made: none is waiting to be accepted.
+        assert_eq!(
+            listener.accept().map(drop).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     // Mutants: the mode or link check of the binary's key path dropped;

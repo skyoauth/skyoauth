@@ -412,8 +412,18 @@ const REMOTE_MODULE: &str = "remote";
 /// The remote module's one file that reads a file.
 const REMOTE_READING_FILE: &str = "remote/credential.rs";
 
-/// The remote module's unit tests, which write the files they read.
-const REMOTE_TEST_DIR: &str = "remote/credential";
+/// The remote module's one file that talks to the network: a socket and
+/// `std::io`'s traits and error kinds, no file.
+const REMOTE_NETWORK_FILE: &str = "remote/client.rs";
+
+/// The remote module's unit tests, which write the files they read, read
+/// the shared fixture or stand in for a socket.
+const REMOTE_TEST_DIRS: [&str; 4] = [
+    "remote/client",
+    "remote/credential",
+    "remote/http",
+    "remote/tls",
+];
 
 /// Whether `path` is a source of the remote module: `src/remote.rs` or a
 /// file under `src/remote/`.
@@ -584,27 +594,42 @@ fn the_local_client_never_names_the_signer() {
 /// The remote module (`src/remote/`, docs/proposals/operator-cli-remote.md)
 /// reads its credential files and nothing else:
 ///
-/// - only [`REMOTE_READING_FILE`] names a file, a reader or `std::io`, and
-///   it checks the path without following a link, then the opened file
-///   again, as the same file by device and inode, with the key file's mode
-///   compared to 0600 whole (a swap between the checks cannot be tested
-///   without a race);
+/// - only [`REMOTE_READING_FILE`] names a file, a reader or `std::io`, but
+///   [`REMOTE_NETWORK_FILE`], which may name `std::io` (a socket's reads,
+///   writes and error kinds) and no file; the reading file checks the path
+///   without following a link, then the opened file again, as the same
+///   file by device and inode, with the key file's mode compared to 0600
+///   whole (a swap between the checks cannot be tested without a race);
 /// - no source writes, creates, removes or renames a file, changes a
 ///   permission, prints, reads the environment, touches the process, uses
 ///   `unsafe` or names the signer, its request, its key or a seed in code;
-/// - its unit tests ([`REMOTE_TEST_DIR`]), which write the files they
-///   read, are held to none of this.
+/// - its unit tests ([`REMOTE_TEST_DIRS`]), which write the files they
+///   read, read the shared fixture or stand in for a socket, are held to
+///   none of this.
 ///
 /// The check fails if it does not read the module's `mod.rs`, its
-/// configuration and [`REMOTE_READING_FILE`].
+/// configuration, [`REMOTE_READING_FILE`], [`REMOTE_NETWORK_FILE`], its
+/// TLS configuration and its HTTP parser.
 #[test]
 fn the_remote_module_reads_its_credential_files_only() {
     let src = source_dir();
     let sources: Vec<(PathBuf, String)> = sources(&src)
         .into_iter()
-        .filter(|(path, _)| is_remote(path) && !path.starts_with(src.join(REMOTE_TEST_DIR)))
+        .filter(|(path, _)| {
+            is_remote(path)
+                && !REMOTE_TEST_DIRS
+                    .iter()
+                    .any(|dir| path.starts_with(src.join(dir)))
+        })
         .collect();
-    for read in ["remote/mod.rs", "remote/config.rs", REMOTE_READING_FILE] {
+    for read in [
+        "remote/mod.rs",
+        "remote/config.rs",
+        REMOTE_READING_FILE,
+        REMOTE_NETWORK_FILE,
+        "remote/tls.rs",
+        "remote/http.rs",
+    ] {
         assert!(
             sources.iter().any(|(path, _)| *path == src.join(read)),
             "{read} is read"
@@ -646,7 +671,10 @@ fn the_remote_module_reads_its_credential_files_only() {
                 "to_scalar",
             ];
             if !reads {
-                tokens.extend(["std::fs", "fs::", "File::", "std::io", "io::"]);
+                tokens.extend(["std::fs", "fs::", "File::"]);
+            }
+            if !reads && *path != src.join(REMOTE_NETWORK_FILE) {
+                tokens.extend(["std::io", "io::"]);
             }
             for token in tokens {
                 assert!(!line.contains(token), "{token} at {place}");
