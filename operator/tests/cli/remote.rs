@@ -397,7 +397,7 @@ mod unix {
     use std::{
         fs, io,
         net::TcpListener,
-        os::unix::fs::{PermissionsExt as _, symlink},
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _, lchown, symlink},
         path::PathBuf,
     };
 
@@ -787,6 +787,85 @@ mod unix {
         assert_eq!(
             missing,
             failed(3, "--key: the file cannot be read (entity not found)")
+        );
+    }
+
+    /// A key file of another owner, through the real binary: exit 3 before
+    /// any connection, nothing printed on standard output and no byte of
+    /// the key anywhere. Only root can give a file another owner, so the
+    /// other-owner half runs as root (the `service-nextest` job's root
+    /// step selects this test; its notice fails that step); it is reported
+    /// as not tried, with a NOTICE, otherwise, and as the root of a user
+    /// namespace that cannot give the file UID 65534. First the control:
+    /// the same key, untouched (mode 0600, the effective user's), reaches
+    /// the connect, so the refusal is the owner's and not a key the binary
+    /// refuses anyway. A symbolic link, owned by root, to that file is
+    /// refused as a link.
+    ///
+    /// Mutants: the expected owner taken from the file's own metadata
+    /// instead of the effective user (any file then passes); the owner
+    /// check dropped. It does not cover a real UID other than the effective
+    /// one: as root both are 0, so the effective user is not told apart
+    /// from the real user here.
+    #[test]
+    fn a_key_file_of_another_owner_is_exit_3() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        assert_eq!(
+            files.run_at(&closed, &[]),
+            unchanged("nothing was sent: the endpoint cannot be connected to (connection refused)")
+        );
+
+        // EINVAL from the change of owner: the root of a user namespace
+        // that maps no UID 65534 (a container's root, not the system's). It
+        // is reported as not root, with the same notice, so that the root
+        // step, which runs as the system's root and fails on that notice,
+        // fails on it too; the line before it says why.
+        let other_owner = fs::metadata(&files.key).unwrap().uid() == 0
+            && match lchown(&files.key, Some(65_534), None) {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    eprintln!("lchown to UID 65534: {err}: this user namespace does not map it");
+                    false
+                }
+                Err(err) => panic!("lchown to UID 65534: {err}"),
+            };
+        if !other_owner {
+            eprintln!("NOTICE: not root: the other-owner case was NOT tried");
+            return;
+        }
+        let key = fs::metadata(&files.key).unwrap();
+        assert_eq!((key.uid(), key.mode() & 0o7777), (65_534, 0o600));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            files.run_at(&listener.local_addr().unwrap().to_string(), &[]),
+            failed(3, "--key: the file is not owned by the effective user")
+        );
+        // No connection was made: none is waiting to be accepted.
+        assert_eq!(
+            listener.accept().map(drop).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // A link owned by root to that file is a link still.
+        let link = files.dir.0.join("to_owned.pem");
+        symlink(&files.key, &link).unwrap();
+        assert_eq!(fs::symlink_metadata(&link).unwrap().uid(), 0);
+        let linked = remote(
+            &status(
+                files.ca.as_os_str(),
+                files.cert.as_os_str(),
+                link.as_os_str(),
+                &[],
+            ),
+            &files.hidden,
+        );
+        assert_eq!(
+            linked,
+            failed(3, "--key: a symbolic link, not the file itself")
         );
     }
 
