@@ -85,9 +85,9 @@ impl AdminListener {
     /// `http_listeners` (their `local_addr`, so an HTTP listener on port 0
     /// is checked as the port it was given; none may overlap an admin
     /// address), then binds each address the configuration resolved to,
-    /// exactly those and in their order, none resolved again. Each bound
-    /// address is logged at INFO (`admin listener listening`, its `addr`).
-    /// `http_listeners` may be empty (a test or an embedding without the
+    /// exactly those and in their order, none resolved again. Nothing is
+    /// logged here: the addresses are logged once served
+    /// ([`BoundAdminListener::serve`]). `http_listeners` may be empty (a test or an embedding without the
     /// HTTP app).
     ///
     /// # Errors
@@ -112,12 +112,6 @@ impl AdminListener {
                 .await
                 .map_err(|err| AdminListenerError(Problem::Bind(err)))?;
             listeners.push(listener);
-        }
-        for listener in &listeners {
-            let addr = listener
-                .local_addr()
-                .map_err(|err| AdminListenerError(Problem::Bind(err)))?;
-            tracing::info!(addr = %addr, "admin listener listening");
         }
         Ok(BoundAdminListener {
             listeners,
@@ -161,8 +155,15 @@ impl BoundAdminListener {
     /// request deadline of `state`'s timeouts), aborts the connections
     /// left, and returns. The requests in flight at once are capped at the
     /// size of `state`'s pool less 2, at least 1 (the note's item 11), so
-    /// the rest of the process keeps connections.
+    /// the rest of the process keeps connections. Each address is logged
+    /// at INFO as it starts serving (`admin listener listening`, its
+    /// `addr`), as the HTTP listener's is.
     pub async fn serve(self, state: AdminState, shutdown: impl Future<Output = ()>) {
+        for listener in &self.listeners {
+            if let Ok(addr) = listener.local_addr() {
+                tracing::info!(addr = %addr, "admin listener listening");
+            }
+        }
         let pool_size =
             usize::try_from(state.pool.options().get_max_connections()).unwrap_or(usize::MAX);
         let limits = self
@@ -448,6 +449,29 @@ mod tests {
         let message = err.to_string();
         assert!(message.starts_with("the admin listener cannot listen on SKYOAUTH_ADMIN_ADDR"));
         assert!(!message.contains(&addr.port().to_string()), "{message}");
+    }
+
+    /// The bind logs nothing; each address is logged `admin listener
+    /// listening` once served, as the HTTP listener's `listening` is.
+    #[tokio::test]
+    async fn an_address_is_logged_listening_once_served_not_at_the_bind() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
+        let bound = listener("127.0.0.1:0", literal)
+            .unwrap()
+            .bind(&[])
+            .await
+            .unwrap();
+        let addr = bound.local_addrs().unwrap()[0];
+        let logs = capture.logs();
+        assert!(!logs.contains("listening"), "{logs}");
+        bound.serve(state(), std::future::ready(())).await;
+        let logs = capture.logs();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("admin listener listening"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert!(lines[0].contains(&format!("addr={addr}")), "{logs}");
     }
 
     /// The serve future is `Send` (`main` spawns it), and the listener's

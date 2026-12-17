@@ -209,16 +209,21 @@ async fn run() -> ExitCode {
 /// no admin listener; a partial or invalid configuration (a file that
 /// cannot be read or parsed, a server key that does not match its
 /// certificate, request timeouts out of bounds among them) refuses the
-/// start naming the variable, never its value or a file's content; a
-/// wildcard address is a WARN. It is bound right after the HTTP listener,
-/// checked against that listener's bound address (an HTTP port 0 as the
-/// port it was given), so an address in use or overlapping refuses the
-/// start before the mirror writes, and served after the socket, before
-/// HTTP. The stop signal stops it with the others: it stops accepting,
-/// answers the requests in flight within its drain's grace (10 s, at most
-/// its longest request deadline), aborts the rest, and the server waits for
-/// it before the pool closes. Its task ends early only by a panic, which
-/// stops the server as the socket's does (exit 1).
+/// start naming the variable, never its value or a file's content, and so
+/// does a pool of fewer than 3 connections (naming
+/// `SKYOAUTH_DATABASE_MAX_CONNECTIONS`); a wildcard address is a WARN. It
+/// is bound right after the HTTP listener, checked against that
+/// listener's bound address (an HTTP port 0 as the port it was given), so
+/// an address in use or overlapping refuses the start before the mirror
+/// writes, and served after the socket, before HTTP. The stop signal stops
+/// it with the others: it stops accepting, answers the requests in flight
+/// within its drain's grace (10 s, at most its longest request deadline),
+/// aborts the rest, and the server joins its task before the pool closes.
+/// The join is needed: closing the pool waits only for connections checked
+/// out, and a request whose head or body is still arriving, or one between
+/// its phases, holds none, so without the join the process would exit
+/// under it. Its task ends early only by a panic, which stops the server
+/// as the socket's does (exit 1).
 ///
 /// The signal handlers are installed first, so a stop signal that arrives
 /// while the server connects, runs the checks (which can wait on a lock,
@@ -249,7 +254,7 @@ async fn serve() -> Result<(), String> {
         acknowledge_widening: persistence::acknowledge_algorithms_widening_from_env(),
     };
     let addr = listen_addr().await?;
-    let admin = admin_listener().await?;
+    let admin = admin_listener(config.max_connections()).await?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -518,7 +523,10 @@ async fn serve() -> Result<(), String> {
     };
     // The socket's open requests, the admin listener's drain and the sink
     // task, at once, before the pool closes: no request of the socket or
-    // the admin listener loses its connection to it.
+    // the admin listener loses its connection to it. The admin task's join
+    // also keeps the process alive for a request holding no pool connection
+    // (its head or body still arriving), which the pool's close does not
+    // wait for.
     let local_done = async {
         if !local_joined {
             let _ = (&mut local_task).await;
@@ -558,9 +566,13 @@ async fn early_end(
 /// `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`), or `None` when no admin listener
 /// variable is set (one INFO line). Read off the runtime's workers: the
 /// address is resolved and the files are read. A refusal names the
-/// variable, never its value or a file's content.
+/// variable, never its value or a file's content; a configured listener
+/// with a pool of fewer than [`ADMIN_MIN_POOL_SIZE`] connections
+/// (`max_connections`) is refused naming `SKYOAUTH_DATABASE_MAX_CONNECTIONS`.
 #[cfg(unix)]
-async fn admin_listener() -> Result<Option<(AdminListener, AdminTimeouts)>, String> {
+async fn admin_listener(
+    max_connections: u32,
+) -> Result<Option<(AdminListener, AdminTimeouts)>, String> {
     let refused = |err: &dyn std::fmt::Display| format!("the server refuses to start: {err}");
     let listener =
         tokio::task::spawn_blocking(|| AdminListener::from_lookup(|var| std::env::var_os(var)))
@@ -572,8 +584,25 @@ async fn admin_listener() -> Result<Option<(AdminListener, AdminTimeouts)>, Stri
     };
     let timeouts =
         AdminTimeouts::from_lookup(|var| std::env::var_os(var)).map_err(|err| refused(&err))?;
+    if max_connections < ADMIN_MIN_POOL_SIZE {
+        return Err(refused(&format_args!(
+            "the admin listener needs {} of at least {ADMIN_MIN_POOL_SIZE}: its requests in \
+             flight take the pool's connections less 2, so a smaller pool would leave the \
+             deployment-local socket and the audit sink one connection or none",
+            persistence::MAX_CONNECTIONS_VAR
+        )));
+    }
     Ok(Some((listener, timeouts)))
 }
+
+/// The smallest pool (`SKYOAUTH_DATABASE_MAX_CONNECTIONS`) the server
+/// serves the admin listener with: its in-flight cap is the pool's size
+/// less 2 (`docs/proposals/s7-admin-listener.md`, 7.5 item 11; the lead's
+/// default of 2026-12-17, for the owner to confirm), and a pool of 1 or 2
+/// would leave the deployment-local socket's recovery path and the audit
+/// sink one connection or none.
+#[cfg(unix)]
+const ADMIN_MIN_POOL_SIZE: u32 = 3;
 
 /// What ended serving first.
 #[cfg(unix)]

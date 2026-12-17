@@ -10,11 +10,20 @@
 //!   content (no database needed: these run in every build);
 //! - no admin variable is one INFO line, and no admin listener;
 //! - a wildcard address is a WARN naming the variable;
-//! - an address in use exits 1 before the mirror writes (no policy row);
+//! - an address in use exits 1 before the mirror writes (no policy row), and
+//!   so does an address overlapping the HTTP listener's bound one, refused
+//!   as the overlap, and a pool of fewer than 3 connections (naming
+//!   `SKYOAUTH_DATABASE_MAX_CONNECTIONS`);
+//! - the in-flight request cap follows the pool (its size less 2): with a
+//!   pool of 3, a second request while the first waits on a lock is the
+//!   cap's 503 with one `Retry-After: 1`, at once;
 //! - SIGTERM drains at the grace of 7.3 (G2: 10 s, at most the longest
 //!   request deadline): a request in flight answered within the grace is
 //!   answered, one still in flight at the grace is not, its connection
 //!   closed; the pool then closes and the exit is 0;
+//! - a request whose head or body is still arriving at SIGTERM, which holds
+//!   no pool connection, is answered once it is complete, and the exit is
+//!   0: `main` joins the admin listener's task before the pool closes;
 //! - the logs hold no certificate, key, file content, file name or client
 //!   identity.
 //!
@@ -72,6 +81,11 @@ const KEY: &str = "SKYOAUTH_ADMIN_TLS_KEY_FILE";
 const ANCHORS: &str = "SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE";
 const LOCK_TIMEOUT: &str = "SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS";
 const STATEMENT_TIMEOUT: &str = "SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS";
+/// The pool's size, which the in-flight cap follows.
+const POOL_SIZE: &str = "SKYOAUTH_DATABASE_MAX_CONNECTIONS";
+
+/// The route whose anchored check reads `admin_credential` (a read).
+const INSTANCE_IDENTITY: &str = "/admin/v1/instance-identity";
 
 /// The INFO line of a start without an admin listener.
 const NOT_CONFIGURED: &str = "no admin listener is configured";
@@ -573,6 +587,12 @@ impl AdminClient {
         Self(stream)
     }
 
+    /// Writes `bytes` as they are (a request in parts), then flushes.
+    async fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(bytes).await?;
+        self.0.flush().await
+    }
+
     /// Sends `GET target`, keeping the connection open.
     async fn send(&mut self, target: &str) {
         let request = format!("GET {target} HTTP/1.1\r\nhost: localhost\r\n\r\n");
@@ -642,9 +662,12 @@ async fn wait_for_waiters(pool: &PgPool, login: &str, count: usize) -> Vec<i32> 
 /// at DEBUG too (an anonymous client's refused handshake is logged there,
 /// by its reason class only).
 ///
-/// Mutants this kills (run by hand, S7b-4): a drain grace of 30 s
-/// (`ServeLimits::default`), and `main` closing the pool without waiting
-/// for the admin listener's task (A then closed at once).
+/// A is closed within [9 s, 13 s) of the signal, so a grace of 15 s or more
+/// fails it (a mutant of 30 s, `ServeLimits::default`, was run by hand,
+/// S7b-4). It does not test `main`'s join of the admin listener's task:
+/// A and B each hold a pool connection while they wait on the lock, and
+/// the pool's close waits for those, so the process outlives the drain
+/// without the join too. The partial-request tests below do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn sigterm_drains_the_admin_listener_at_the_grace() {
@@ -723,7 +746,7 @@ async fn sigterm_drains_the_admin_listener_at_the_grace() {
         String::from_utf8_lossy(&a_read)
     );
     assert!(
-        a_closed >= Duration::from_secs(9) && a_closed < Duration::from_secs(20),
+        a_closed >= Duration::from_secs(9) && a_closed < Duration::from_secs(13),
         "A is closed at the grace: {a_closed:?}"
     );
 
@@ -766,4 +789,212 @@ async fn sigterm_drains_the_admin_listener_at_the_grace() {
     );
     lock.close().await.unwrap();
     runtime.drop().await;
+}
+
+/// A server with the admin listener of `files` on `127.0.0.1:0` and the
+/// variables `extra`, once both listeners serve; the admin address.
+fn probe_server(
+    runtime: &RuntimeDb,
+    files: &AdminFiles,
+    extra: &[(&'static str, &str)],
+) -> (Running, SocketAddr) {
+    let mut vars = files.vars("127.0.0.1:0");
+    vars.extend(
+        extra
+            .iter()
+            .map(|(var, value)| (*var, OsString::from(value))),
+    );
+    let server = Running::spawn(with_vars(server_command(Some(&runtime.url)), &vars));
+    let admin = server.addr_of(ADMIN_LISTENING, Duration::from_secs(60));
+    server.http_listening();
+    (server, admin)
+}
+
+/// A free port of `127.0.0.1` (bound, then released).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The values of the `Retry-After` fields of `answer`'s head, in order.
+fn retry_after(answer: &str) -> Vec<&str> {
+    let head = answer.split("\r\n\r\n").next().unwrap_or_default();
+    head.lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.trim())
+        .collect()
+}
+
+/// An admin address overlapping the HTTP listener's (the wildcard on the
+/// HTTP listener's port) exits 1, refused as the overlap with the HTTP
+/// listener's bound address (not a bind error), before the mirror writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn an_admin_address_overlapping_the_http_listener_exits_1_as_the_overlap() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let files = AdminFiles::new(&fixture);
+    let port = free_port();
+    let mut command = with_vars(
+        server_command(Some(&runtime.url)),
+        &files.vars(&format!("0.0.0.0:{port}")),
+    );
+    command.env("SKYOAUTH_ADDR", format!("127.0.0.1:{port}"));
+    let text = refused(command);
+    let refusal = text
+        .lines()
+        .find(|line| line.contains("the server refuses to start"))
+        .unwrap();
+    assert!(
+        refusal.contains("SKYOAUTH_ADMIN_ADDR must not be the HTTP listener's address"),
+        "{text}"
+    );
+    assert!(!refusal.contains("cannot listen"), "{text}");
+    assert!(!refusal.contains(&port.to_string()), "{text}");
+    assert!(text.contains("start checks passed"), "{text}");
+    assert!(!text.contains("listening"), "{text}");
+    assert!(!policy_row(&runtime.pool).await, "the mirror wrote nothing");
+    files.assert_absent_from(&text);
+    runtime.drop().await;
+}
+
+/// A pool of fewer than 3 connections refuses the admin listener's start
+/// (`docs/proposals/s7-admin-listener.md`, 7.5 item 11, the lead's default
+/// of 2026-12-17): exit 1 naming `SKYOAUTH_DATABASE_MAX_CONNECTIONS`,
+/// before the server connects, so nothing is bound and the mirror writes
+/// nothing. A pool of 3 serves (the in-flight cap's test below).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_pool_below_3_refuses_the_admin_listener() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let files = AdminFiles::new(&fixture);
+    for size in ["1", "2"] {
+        let mut command = with_vars(
+            server_command(Some(&runtime.url)),
+            &files.vars("127.0.0.1:0"),
+        );
+        command.env(POOL_SIZE, size);
+        let text = refused(command);
+        let refusal = text
+            .lines()
+            .find(|line| line.contains("the server refuses to start"))
+            .unwrap();
+        assert!(refusal.contains(POOL_SIZE), "{size}: {text}");
+        assert!(refusal.contains("at least 3"), "{size}: {text}");
+        assert!(!text.contains("connecting"), "{size}: {text}");
+        assert!(!text.contains("listening"), "{size}: {text}");
+        files.assert_absent_from(&text);
+    }
+    assert!(!policy_row(&runtime.pool).await, "the mirror wrote nothing");
+    runtime.drop().await;
+}
+
+/// The in-flight request cap follows the pool, its size less 2: with a
+/// pool of 3 it is 1, so while a first request waits on a lock of
+/// `admin_credential` a second is answered at once 503 with exactly one
+/// `Retry-After: 1` (a cap of the default 8 would queue it on the lock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn the_in_flight_cap_follows_the_pool() {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let files = AdminFiles::new(&fixture);
+    let (mut server, admin) = probe_server(&runtime, &files, &[(POOL_SIZE, "3")]);
+    let mut lock = PgConnection::connect(&runtime.db.database_url())
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE admin_credential IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut lock)
+        .await
+        .unwrap();
+    let mut a = AdminClient::connect(admin).await;
+    a.send(INSTANCE_IDENTITY).await;
+    wait_for_waiters(&runtime.pool, &runtime.login, 1).await;
+    let mut b = AdminClient::connect(admin).await;
+    let answer = tokio::time::timeout(Duration::from_secs(5), b.get(INSTANCE_IDENTITY))
+        .await
+        .expect("B is answered at once, not queued behind A");
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert_eq!(retry_after(&answer), ["1"], "{answer}");
+    sqlx::raw_sql("COMMIT").execute(&mut lock).await.unwrap();
+    drop(a);
+    server.sigterm();
+    assert_eq!(
+        server.exit_within(EXIT_DEADLINE),
+        Some(0),
+        "{}",
+        server.logs()
+    );
+    files.assert_absent_from(&server.logs());
+    lock.close().await.unwrap();
+    runtime.drop().await;
+}
+
+/// Sends `first` on a new admin connection, signals SIGTERM 300 ms later,
+/// sends `rest` 1 s after the signal and asserts that the request is then
+/// answered and the exit is 0. The request holds no pool connection at the
+/// signal (its head or body is still arriving), so the pool's close does
+/// not wait for it: only `main`'s join of the admin listener's task keeps
+/// the process alive until it is answered.
+async fn partial_request_at_sigterm_is_answered(first: &[u8], rest: &[u8]) {
+    let runtime = RuntimeDb::create().await;
+    let fixture = Fixture::load();
+    let files = AdminFiles::new(&fixture);
+    let (mut server, admin) = probe_server(&runtime, &files, &[]);
+    let mut client = AdminClient::connect(admin).await;
+    client.write_raw(first).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.sigterm();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Under a `main` that does not join the task, the process is gone: the
+    // write may fail, and the read below finds no answer.
+    let _ = client.write_raw(rest).await;
+    let answer = tokio::time::timeout(Duration::from_secs(30), client.read_until_closed())
+        .await
+        .expect("the connection ends within the grace");
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert!(
+        answer.starts_with("HTTP/1.1 "),
+        "the request is answered: {answer:?}\n{}",
+        server.logs()
+    );
+    assert_eq!(
+        server.exit_within(EXIT_DEADLINE),
+        Some(0),
+        "{}",
+        server.logs()
+    );
+    files.assert_absent_from(&server.logs());
+    runtime.drop().await;
+}
+
+/// A request head partly sent at SIGTERM and completed 1 s later is
+/// answered, and the exit is 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_request_head_partly_sent_at_sigterm_is_answered() {
+    partial_request_at_sigterm_is_answered(
+        b"GET /admin/v1/instance-identity HTTP/1.1\r\nhost: localhost\r\n",
+        b"connection: close\r\n\r\n",
+    )
+    .await;
+}
+
+/// A request body partly sent at SIGTERM and completed 1 s later is
+/// answered, and the exit is 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_request_body_partly_sent_at_sigterm_is_answered() {
+    partial_request_at_sigterm_is_answered(
+        b"POST /admin/v1/operators HTTP/1.1\r\nhost: localhost\r\n\
+          content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{",
+        b"}",
+    )
+    .await;
 }

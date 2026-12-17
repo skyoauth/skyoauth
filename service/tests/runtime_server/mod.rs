@@ -188,7 +188,8 @@ impl Drop for Server {
 
 /// Spawns `command` with its stdout piped and reads its log lines up to and
 /// including the HTTP listener's `listening` line (not the admin listener's
-/// `admin listener listening` lines, which come before it). Returns the
+/// `admin listener listening` lines, logged as it starts serving, before or
+/// after the HTTP listener's). Returns the
 /// server, still running, and the lines read.
 ///
 /// # Panics

@@ -1368,7 +1368,10 @@ Done in S7b-1, where above: the cap is a `ServeLimits` field,
 `with_requests_in_flight`, 8 by default, 1 to 1024; it is not derived
 from `SKYOAUTH_DATABASE_MAX_CONNECTIONS` in this PR (the default is that
 formula's value at the pool's default size), and the wiring of S7b-4 sets
-it from the configuration if it should follow the pool. The 503 is
+it from the configuration if it should follow the pool. Done in S7b-4:
+it follows the pool (`BoundAdminListener::serve`), and a pool of fewer
+than 3 refuses the admin listener's start (7.6 item 11; both the lead's
+defaults for the owner to confirm). The 503 is
 answered by the serve loop itself (`in_flight_cap_full`), before the
 router: the field is set with `insert`, so exactly once. The refusals are
 logged in aggregate (lead, 2026-12-12): one WARN with their count at most
@@ -1732,7 +1735,13 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    tests through the real acceptor, including the anchored check of a
    credential stored under either reference of the cross-certified chain
    (S7b-4, as `service/tests` integration tests); and the Q15 WARN (the
-   policy slice). The RSA size bound (review of #393): the pin of the 19
+   policy slice). S7b-4 status: those database tests through the real
+   acceptor (reference A against B, and the cross-certified chain under
+   either reference) moved to the A22/A49 TLS stages (TEST,
+   over `tests/harness/admin_tls.rs`, which drives the public entry
+   `admin_http::AdminListener` in process), tracked in the tasks row
+   "S7b-3 follow-ups for S7b-4 and the policy slice", (b); no S7b-4 PR
+   carries them. The RSA size bound (review of #393): the pin of the 19
    pairs cannot see a key size, since no algorithm identifier carries
    one; the 2048 to 8192 bit bound is the provider's, whose table
    (`rustls`'s `SUPPORTED_SIG_ALGS`, `crypto/aws_lc_rs/mod.rs`) holds
@@ -1813,6 +1822,13 @@ The instance-identity route (section 6, step 5) is independent of these.
     never replays a write automatically; its waits need cover only the
     class's D (7.3).
     The cap's size is `max(1, pool max connections - 2)` (S7b-4b): the
+    lead's default (2026-12-17) for the owner to confirm. With it, the
+    server refuses to start the admin listener on a pool of fewer than 3
+    connections (`SKYOAUTH_DATABASE_MAX_CONNECTIONS` of 1 or 2): exit 1
+    naming that variable, before it connects, so nothing is bound and the
+    mirror writes nothing, since a pool of 1 or 2 would leave the local
+    socket's recovery path and the audit sink one connection or none
+    (`main`'s check; the embedding entry's cap stays at least 1). Also the
     lead's default (2026-12-17) for the owner to confirm.
 12. **ML-DSA and the chain algorithms on the listener.** **Ruled (lead,
     2026-12-12; wording corrected the same day):** leaf identity keys

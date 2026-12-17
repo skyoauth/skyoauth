@@ -3923,6 +3923,38 @@ mod tests {
         served.shutdown().await.unwrap();
     }
 
+    /// The accept rotates across the listeners: with streams waiting on
+    /// both, a busy first listener (three streams queued) does not starve
+    /// the second, whose one stream is the second accepted, and the third
+    /// accept is the first listener's again.
+    #[tokio::test]
+    async fn the_accept_rotates_across_the_listeners() {
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect();
+        let mut clients = Vec::new();
+        for addr in [addrs[0], addrs[0], addrs[0], addrs[1]] {
+            clients.push(TcpStream::connect(addr).await.unwrap());
+        }
+        // Every stream reaches its listener's queue before the first accept.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let source = Listeners {
+            listeners,
+            next: AtomicUsize::new(0),
+        };
+        let mut sources = Vec::new();
+        for _ in 0..4 {
+            let (stream, _) = source.accept().await.unwrap();
+            sources.push(stream.local_addr().unwrap());
+        }
+        assert_eq!(sources, [addrs[0], addrs[1], addrs[0], addrs[0]]);
+    }
+
     /// The (virtual, in a paused test) times of a [`Scripted`] listener's
     /// accept calls.
     type Calls = Arc<Mutex<Vec<tokio::time::Instant>>>;
