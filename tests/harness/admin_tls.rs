@@ -48,7 +48,8 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
 };
 use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
+    StreamOwned,
     client::ResolvesClientCert,
     crypto::aws_lc_rs,
     pki_types::{
@@ -340,6 +341,22 @@ pub(crate) const ENTRIES: &[Entry] = &[
 pub(crate) const SERVER_NAME: &str = "localhost";
 /// The one ALPN protocol the client offers.
 pub(crate) const HTTP_1_1: &[u8] = b"http/1.1";
+/// The signature schemes the admin listener's `CertificateRequest` lists
+/// (`VERIFY_SCHEMES` in `service/src/admin_http/serve/tls.rs`, a private
+/// constant of the service, copied here): a client key with none of them
+/// sends an empty Certificate. The stages check what reaches the server.
+pub(crate) const LISTENER_SCHEMES: [SignatureScheme; 10] = [
+    SignatureScheme::ED25519,
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::ECDSA_NISTP521_SHA512,
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA512,
+    SignatureScheme::RSA_PKCS1_SHA256,
+    SignatureScheme::RSA_PKCS1_SHA384,
+    SignatureScheme::RSA_PKCS1_SHA512,
+];
 /// The bound of every connect, read and write of the stages.
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -366,9 +383,15 @@ impl Presentation {
     }
 }
 
-/// The client's certificate, presented as given: the key is not checked
-/// against the leaf, so the mismatched key and the ML-DSA leaf reach the
-/// server, whose checks are what refuse them.
+/// The client's certificate, offered as given: the key is not checked
+/// against the leaf, so the mismatched key reaches the server, whose checks
+/// refuse it. What reaches the server is the resolver's answer only where
+/// `rustls` then finds a signing scheme the server's `CertificateRequest`
+/// lists: the listener's list has no ML-DSA scheme ([`LISTENER_SCHEMES`]),
+/// so a client whose key is ML-DSA (`client_mldsa65`) sends an EMPTY
+/// Certificate. A stage on that leaf shows the missing-certificate path,
+/// not the leaf rule; the leaf rule is tested directly in the service
+/// (`admin_http::serve::tls`).
 #[derive(Debug)]
 struct Presenting(Option<Arc<CertifiedKey>>);
 
@@ -529,10 +552,16 @@ impl Request {
 pub(crate) enum HttpError {
     /// The connection failed or ended before any byte of an answer: a TLS
     /// alert, a reset or an end of stream. A refused handshake shows here,
-    /// on the write of the request or on the first read.
+    /// on the write of the request or on the first read. A failure of the
+    /// client's own validation of the server is [`HttpError::LocalCertificate`].
     Refused(io::Error),
     /// A read or write timed out: the peer hung. Never a refusal.
     TimedOut(io::Error),
+    /// The client refused the SERVER's certificate (an untrusted issuer, an
+    /// expired or unfit certificate): a local failure that says nothing
+    /// about the server's checks of the client, so no stage may count it
+    /// as a refusal of the client.
+    LocalCertificate(io::Error),
     /// The connection failed after part of an answer arrived.
     Broken(io::Error),
     /// Bytes arrived that are no answer the harness reads.
@@ -541,6 +570,13 @@ pub(crate) enum HttpError {
 
 impl HttpError {
     fn of(error: io::Error, answer_started: bool) -> Self {
+        let local = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_)));
+        if local {
+            return Self::LocalCertificate(error);
+        }
         match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Self::TimedOut(error),
             _ if answer_started => Self::Broken(error),
@@ -1137,11 +1173,24 @@ fn the_client_config_presents_each_client_leaf_as_given() {
         let name = presentation.key;
         let config = client_config(&fixture, Some(&presentation));
         assert_eq!(config.alpn_protocols, [HTTP_1_1.to_vec()], "{name}");
+        assert_eq!(
+            config.time_provider.current_time(),
+            Some(at(fixture.clock_unix())),
+            "{name}: the configured clock is the fixture's"
+        );
         let resolver = &config.client_auth_cert_resolver;
         assert!(resolver.has_certs(), "{name}");
         let presented = resolver.resolve(&[], &[]).expect("a certificate");
         assert_eq!(presented.cert, fixture.chain(&presentation.chain), "{name}");
         // The key is presented whether or not it matches the leaf.
+        // Whether `rustls` would then send it to the listener: no listed
+        // scheme for an ML-DSA key means an empty Certificate on the wire.
+        let sent = presented.key.choose_scheme(&LISTENER_SCHEMES).is_some();
+        assert_eq!(
+            sent,
+            name != "client_mldsa65",
+            "{name}: sent to the listener"
+        );
         let matched = presented.keys_match();
         if name == "client_ed25519_mismatched_key" {
             assert!(
@@ -1451,4 +1500,51 @@ fn a_peer_that_never_answers_times_out_and_is_no_refusal() {
     let (_held, _) = listener.accept().expect("the connection");
     let result = tls.exchange(&Request::get("/v1/admin/operators"));
     assert!(matches!(result, Err(HttpError::TimedOut(_))), "{result:?}");
+}
+
+#[test]
+fn a_client_that_distrusts_the_server_is_no_refusal_of_the_client() {
+    let fixture = Fixture::load();
+    // A server that presents a certificate `server_ca` did not issue
+    // (`client_unrelated_ca`'s leaf, from `unrelated_ca`).
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let server = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&version::TLS13])
+            .expect("the default provider speaks TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(
+                fixture.chain(&["client_unrelated_ca"]),
+                fixture.private_key("client_unrelated_ca"),
+            )
+            .expect("a server certificate"),
+    );
+    let (listener, address) = listener();
+    let handle = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("the connection");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("a timeout");
+        socket
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .expect("a timeout");
+        let mut connection = ServerConnection::new(server).expect("a server connection");
+        // The client aborts the handshake; the outcome here is not checked.
+        while connection.is_handshaking() && connection.complete_io(&mut socket).is_ok() {}
+    });
+    let mut tls =
+        open_tls(address, client_config(&fixture, None), IO_TIMEOUT).expect("a connection");
+    let result = tls.exchange(&Request::get("/v1/admin/operators"));
+    let Err(HttpError::LocalCertificate(error)) = &result else {
+        panic!("{result:?}");
+    };
+    let inner = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    assert!(
+        matches!(inner, Some(rustls::Error::InvalidCertificate(_))),
+        "{error:?}"
+    );
+    drop(tls);
+    handle.join().expect("the server thread");
 }
