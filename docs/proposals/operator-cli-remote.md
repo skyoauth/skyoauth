@@ -113,7 +113,34 @@ A `remote` command family in the existing binary, built on a library
    reads and checks the credential, then exits 6 with no connection made.
    PR B: the `rustls` edge, the key steps 4 to 6 of
    [key loading](#client-credential-and-key-loading), the TLS and HTTP/1.1 clients and the
-   instance binding.
+   instance binding. **PR B built:** `operator/src/remote/tls.rs`,
+   `http.rs` and `client.rs`; `remote status` now reads the instance
+   identity, and PR A's placeholder exit 6 ("no TLS client yet: no
+   connection was made") is gone. Its decisions where this note was
+   silent: no `tls12` feature (below); the client offers X25519MLKEM768
+   then X25519, exactly; the key is loaded by the kind its PKCS#8
+   algorithm gave (`any_eddsa_type` for Ed25519, `any_ecdsa_type` for
+   P-256), and a `keys_match` mismatch is a refused `--key` (exit 1),
+   any other `keys_match` error a refused `--cert`; step 6 is met by
+   never making an owned `PrivateKeyDer`: the provider reads the DER
+   borrowed from the key's own buffer, wiped on drop once the
+   configuration is built (the residuals below stand); the certificates
+   after the first in `--cert` are not validated by the client, only sent
+   as given, in order (the server's chain check decides on them); the
+   header caps include each line's CRLF; a `Content-Length` with leading
+   zeros is taken (digits only, as the grammar says); a 200 alone is the
+   instance read's success (another 2xx, a body that is not exactly
+   `{"instance_id":"<lowercase UUID>"}`, is exit 6); a refused client
+   certificate, which TLS 1.3 reports after the client's last flight,
+   is exit 6, nothing changed; `remote status` never exits 5, a read
+   changing nothing; `--verbose` writes its step lines
+   (`skyoauth-operator: step: <name>`) to standard error, so standard
+   output holds the result alone, `--json`'s included. Tested against
+   in-process `rustls` servers on 127.0.0.1 at the fixture's clock; a
+   TLS 1.2 and a TLS 1.1 server are canned ServerHello records (the
+   `rustls` server here has no TLS 1.2), each answered by one
+   `protocol_version` alert; a hung system resolver (waited for on a
+   helper thread for at most the time left) is not tested.
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
    (S7, with S6 folded into S7b, then puts them on the wire), each a thin command over one
    route. **Blocked** (lead, 2026-12-03) on: the

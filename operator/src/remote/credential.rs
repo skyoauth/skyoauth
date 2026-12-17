@@ -222,6 +222,18 @@ pub enum ContentProblem {
     KeyKind,
     /// A certificate's DER is not one whole `SEQUENCE`.
     NotCertificate,
+    /// The TLS provider cannot load the key (key loading step 4).
+    KeyNotLoadable,
+    /// The key's public key, as the TLS provider derives it, is not one of
+    /// the two canonical forms (step 4).
+    PublicKeyForm,
+    /// The key is not the key of the first `--cert` certificate (step 5).
+    KeyMismatch,
+    /// The first `--cert` certificate cannot be read as an X.509
+    /// certificate (step 5 reads its public key).
+    CertificateUnreadable,
+    /// A `--ca` certificate cannot be a trust anchor.
+    NotTrustAnchor,
 }
 
 /// Why a credential file is refused, named by its flag. Carries no path,
@@ -313,6 +325,19 @@ impl fmt::Display for CredentialError {
                     ContentProblem::NotCertificate => {
                         "a CERTIFICATE section is not one DER certificate"
                     }
+                    ContentProblem::KeyNotLoadable => "the TLS provider cannot load the key",
+                    ContentProblem::PublicKeyForm => {
+                        "the key's public key is not of the canonical Ed25519 or P-256 form"
+                    }
+                    ContentProblem::KeyMismatch => {
+                        "the key is not the key of the first --cert certificate"
+                    }
+                    ContentProblem::CertificateUnreadable => {
+                        "the first certificate is not an X.509 certificate the TLS client can read"
+                    }
+                    ContentProblem::NotTrustAnchor => {
+                        "a certificate cannot be used as a trust anchor"
+                    }
                 })
             }
         }
@@ -375,6 +400,12 @@ impl ClientKey {
     #[must_use]
     pub const fn kind(&self) -> KeyKind {
         self.kind
+    }
+
+    /// The key's PKCS#8 DER, borrowed from the key's own buffer: the TLS
+    /// client lends it to its provider and makes no copy of its own.
+    pub(crate) fn der(&self) -> &[u8] {
+        &self.der[..self.length]
     }
 }
 

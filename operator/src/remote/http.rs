@@ -1,0 +1,387 @@
+//! The remote client's HTTP/1.1, by hand and bounded
+//! (`docs/proposals/operator-cli-remote.md`, "HTTP"): the bytes of a
+//! request, and a strict parser of one response, on bytes the caller
+//! received. No I/O here.
+//!
+//! # The request
+//!
+//! `GET <path> HTTP/1.1`, then `Host` (the server name and the port),
+//! `Accept: application/json` and, on the connection's last request,
+//! `Connection: close`; no `Expect`, no `Transfer-Encoding`, no
+//! `Accept-Encoding`, no cookie, no proxy. The path is a constant of the
+//! client's ([`INSTANCE_IDENTITY_PATH`]), never a value of the command line.
+//!
+//! # The response
+//!
+//! Anything but the grammar below is [`Malformed`]:
+//!
+//! - the status line `HTTP/1.1 SP 3DIGIT SP reason CRLF`, the reason
+//!   printable ASCII, SP or HTAB (it may be empty), the line at most
+//!   [`MAX_STATUS_LINE_BYTES`] with its CRLF; every other version is
+//!   refused, and so are a status below 200 (1xx included), every 3xx (no
+//!   redirect is followed) and 204;
+//! - header fields `name ":" OWS value OWS CRLF`, the name a token compared
+//!   case-insensitively, the value visible ASCII, SP and HTAB; no obs-fold
+//!   (a line that begins with SP or HTAB), no bare LF or CR, no NUL; at most
+//!   [`MAX_HEADER_FIELDS`] fields, each line at most
+//!   [`MAX_HEADER_LINE_BYTES`] with its CRLF, the whole block, status line
+//!   and final empty line included, at most [`MAX_HEADER_BLOCK_BYTES`];
+//! - `Content-Length` exactly once, ASCII digits only (no sign, no list, no
+//!   whitespace inside), at most the body cap: the route's for a 2xx, else
+//!   [`MAX_ERROR_BODY_BYTES`]; `Content-Type` exactly once,
+//!   `application/json` with no parameter, compared case-insensitively;
+//! - no `Transfer-Encoding` (so no chunked framing) and no
+//!   `Content-Encoding`;
+//! - the body: exactly `Content-Length` bytes. The parser says how many
+//!   bytes the response took, and the caller refuses any byte it already
+//!   received after them.
+//!
+//! `Connection` and `Retry-After` are kept (whether a `Connection: close`
+//! came, and every `Retry-After` value), for the commands whose exit code
+//! they decide; they decide nothing for a read. Other fields are ignored.
+//! An error carries no byte of the response.
+
+use std::fmt;
+
+/// The instance-identity read's path (public-api §7.1, OQ-API-16).
+pub const INSTANCE_IDENTITY_PATH: &str = "/admin/v1/instance-identity";
+
+/// The longest status line, its CRLF included.
+pub const MAX_STATUS_LINE_BYTES: usize = 256;
+
+/// The longest header field line, its CRLF included.
+pub const MAX_HEADER_LINE_BYTES: usize = 1024;
+
+/// The most header fields.
+pub const MAX_HEADER_FIELDS: usize = 32;
+
+/// The largest header block: the status line, the fields and the empty
+/// line that ends them, with their CRLFs.
+pub const MAX_HEADER_BLOCK_BYTES: usize = 8 * 1024;
+
+/// The largest body of a response that is not a 2xx (an error body; the
+/// longest of the catalogue is under 50 bytes).
+pub const MAX_ERROR_BODY_BYTES: usize = 256;
+
+/// The largest body of the instance-identity read's 2xx.
+pub const MAX_INSTANCE_IDENTITY_BODY_BYTES: usize = 1024;
+
+/// The admin API's error catalogue
+/// (`tests/conformance/fixtures/_wire/errors.v1.json`): each code with its
+/// one HTTP status.
+pub const ERROR_CODES: [(&str, u16); 11] = [
+    ("unauthenticated", 401),
+    ("forbidden", 403),
+    ("not_found", 404),
+    ("invalid_request", 400),
+    ("stale_revision", 409),
+    ("conflict", 409),
+    ("not_approvable", 409),
+    ("tenant_disabled", 409),
+    ("widening_not_acknowledged", 422),
+    ("server_error", 500),
+    ("auth_unavailable", 503),
+];
+
+/// Why a response is not the response it must be. Carries no byte of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Malformed {
+    /// The status line is not `HTTP/1.1 SP 3DIGIT SP reason`.
+    StatusLine,
+    /// Another HTTP version than 1.1.
+    Version,
+    /// A status the client never takes: 1xx, 3xx (a redirect) or 204.
+    Status,
+    /// A header line is not `name ":" OWS value OWS` of the allowed bytes.
+    HeaderLine,
+    /// A header line begins with SP or HTAB (obs-fold).
+    ObsFold,
+    /// A line ends with a bare LF, or holds a bare CR.
+    LineEnding,
+    /// A line, or the header block, is over its cap; or there are more
+    /// header fields than the cap.
+    HeaderTooLarge,
+    /// No `Content-Length`, a second one, or one that is not digits.
+    ContentLength,
+    /// `Content-Length` over the body's cap.
+    BodyTooLarge,
+    /// No `Content-Type`, a second one, or another type than
+    /// `application/json`.
+    ContentType,
+    /// A `Transfer-Encoding` field.
+    TransferEncoding,
+    /// A `Content-Encoding` field.
+    ContentEncoding,
+    /// Bytes after the body.
+    TrailingBytes,
+}
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::StatusLine => "its status line is not HTTP/1.1 with a three-digit status",
+            Self::Version => "it is not HTTP/1.1",
+            Self::Status => "its status is 1xx, 3xx or 204, which the client never takes",
+            Self::HeaderLine => "a header field is not well formed",
+            Self::ObsFold => "a header field is folded over lines",
+            Self::LineEnding => "a line does not end with CRLF",
+            Self::HeaderTooLarge => "its header is over the client's caps",
+            Self::ContentLength => "it has no single Content-Length of digits",
+            Self::BodyTooLarge => "its body is over the client's cap",
+            Self::ContentType => "it has no single Content-Type of application/json",
+            Self::TransferEncoding => "it has a Transfer-Encoding",
+            Self::ContentEncoding => "it has a Content-Encoding",
+            Self::TrailingBytes => "bytes follow its body",
+        })
+    }
+}
+
+/// A complete response.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Response<'a> {
+    /// The status, 200 to 999 but 204 and 3xx.
+    pub(crate) status: u16,
+    /// The body.
+    pub(crate) body: &'a [u8],
+    /// How many bytes of the input the response took.
+    pub(crate) length: usize,
+    /// Whether a `Connection` field said `close`.
+    #[allow(dead_code)]
+    pub(crate) close: bool,
+    /// Every `Retry-After` value, as given, its OWS removed.
+    #[allow(dead_code)]
+    pub(crate) retry_after: Vec<&'a [u8]>,
+}
+
+/// The bytes of a `GET` of `path` on `host` (the server name and the port,
+/// as `Host` takes them), with `Connection: close` when `last`.
+pub(crate) fn get_request(host: &str, path: &str, last: bool) -> Vec<u8> {
+    let mut request =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n");
+    if last {
+        request.push_str("Connection: close\r\n");
+    }
+    request.push_str("\r\n");
+    request.into_bytes()
+}
+
+/// The fields the parser keeps.
+#[derive(Default)]
+struct Fields<'a> {
+    content_length: Option<usize>,
+    content_type: bool,
+    close: bool,
+    retry_after: Vec<&'a [u8]>,
+}
+
+/// Parses the response at the start of `input`, whose 2xx body is at most
+/// `success_cap` bytes: `None` while it is not complete. A response that
+/// cannot become valid is refused as soon as it can be told: a line or the
+/// header block over its cap without waiting for its end, a body over its
+/// cap without waiting for it.
+///
+/// # Errors
+///
+/// [`Malformed`] for anything outside the grammar of the module docs but
+/// [`Malformed::TrailingBytes`], which is the caller's to tell.
+pub(crate) fn parse_response(
+    input: &[u8],
+    success_cap: usize,
+) -> Result<Option<Response<'_>>, Malformed> {
+    let mut at = 0;
+    let mut status = None;
+    let mut count = 0;
+    let mut fields = Fields::default();
+    loop {
+        let rest = &input[at..];
+        let cap = if status.is_none() {
+            MAX_STATUS_LINE_BYTES
+        } else {
+            MAX_HEADER_LINE_BYTES
+        };
+        let Some(lf) = rest.iter().position(|byte| *byte == b'\n') else {
+            // An incomplete line: over its cap, or over the block's, already.
+            if rest.len() >= cap || input.len() >= MAX_HEADER_BLOCK_BYTES {
+                return Err(Malformed::HeaderTooLarge);
+            }
+            return Ok(None);
+        };
+        if lf + 1 > cap || at + lf + 1 > MAX_HEADER_BLOCK_BYTES {
+            return Err(Malformed::HeaderTooLarge);
+        }
+        let line = rest[..lf]
+            .strip_suffix(b"\r")
+            .ok_or(Malformed::LineEnding)?;
+        if line.contains(&b'\r') {
+            return Err(Malformed::LineEnding);
+        }
+        at += lf + 1;
+        match status {
+            None => status = Some(status_line(line)?),
+            Some(_) if line.is_empty() => break,
+            Some(_) => {
+                count += 1;
+                if count > MAX_HEADER_FIELDS {
+                    return Err(Malformed::HeaderTooLarge);
+                }
+                field(line, &mut fields)?;
+            }
+        }
+    }
+    let status = status.unwrap_or_default();
+    let length = fields.content_length.ok_or(Malformed::ContentLength)?;
+    if !fields.content_type {
+        return Err(Malformed::ContentType);
+    }
+    let cap = if (200..300).contains(&status) {
+        success_cap
+    } else {
+        MAX_ERROR_BODY_BYTES
+    };
+    if length > cap {
+        return Err(Malformed::BodyTooLarge);
+    }
+    let end = at + length;
+    if input.len() < end {
+        return Ok(None);
+    }
+    Ok(Some(Response {
+        status,
+        body: &input[at..end],
+        length: end,
+        close: fields.close,
+        retry_after: fields.retry_after,
+    }))
+}
+
+/// The status of a status line, without its CRLF.
+fn status_line(line: &[u8]) -> Result<u16, Malformed> {
+    let Some(rest) = line.strip_prefix(b"HTTP/1.1 ") else {
+        return Err(if line.starts_with(b"HTTP/") {
+            Malformed::Version
+        } else {
+            Malformed::StatusLine
+        });
+    };
+    let [
+        a @ b'1'..=b'9',
+        b @ b'0'..=b'9',
+        c @ b'0'..=b'9',
+        b' ',
+        reason @ ..,
+    ] = rest
+    else {
+        return Err(Malformed::StatusLine);
+    };
+    if !reason
+        .iter()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'!'..=b'~'))
+    {
+        return Err(Malformed::StatusLine);
+    }
+    let status = u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
+    if status < 200 || (300..400).contains(&status) || status == 204 {
+        return Err(Malformed::Status);
+    }
+    Ok(status)
+}
+
+/// Whether `byte` may be in a token (RFC 9110 section 5.6.2).
+const fn is_tchar(byte: u8) -> bool {
+    matches!(byte,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+        | b'`' | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
+}
+
+/// Reads one header field line, without its CRLF, into `fields`.
+fn field<'a>(line: &'a [u8], fields: &mut Fields<'a>) -> Result<(), Malformed> {
+    if matches!(line.first(), Some(b' ' | b'\t')) {
+        return Err(Malformed::ObsFold);
+    }
+    let colon = line
+        .iter()
+        .position(|byte| *byte == b':')
+        .ok_or(Malformed::HeaderLine)?;
+    let (name, value) = (&line[..colon], &line[colon + 1..]);
+    if name.is_empty() || !name.iter().copied().all(is_tchar) {
+        return Err(Malformed::HeaderLine);
+    }
+    if !value
+        .iter()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'!'..=b'~'))
+    {
+        return Err(Malformed::HeaderLine);
+    }
+    let value = value.trim_ascii();
+    let is = |known: &str| name.eq_ignore_ascii_case(known.as_bytes());
+    if is("content-length") {
+        if fields.content_length.is_some() || value.is_empty() {
+            return Err(Malformed::ContentLength);
+        }
+        let length = value.iter().try_fold(0_usize, |length, byte| {
+            let digit = usize::from(byte.checked_sub(b'0').filter(|digit| *digit <= 9)?);
+            length.checked_mul(10)?.checked_add(digit)
+        });
+        fields.content_length = Some(length.ok_or(Malformed::ContentLength)?);
+    } else if is("content-type") {
+        if fields.content_type || !value.eq_ignore_ascii_case(b"application/json") {
+            return Err(Malformed::ContentType);
+        }
+        fields.content_type = true;
+    } else if is("transfer-encoding") {
+        return Err(Malformed::TransferEncoding);
+    } else if is("content-encoding") {
+        return Err(Malformed::ContentEncoding);
+    } else if is("connection") {
+        fields.close |= value.eq_ignore_ascii_case(b"close");
+    } else if is("retry-after") {
+        fields.retry_after.push(value);
+    }
+    Ok(())
+}
+
+/// The value of a body that is exactly `{"<member>":"<value>"}`, `value`
+/// holding no `"` or `\`.
+pub(crate) fn single_string_member<'a>(body: &'a [u8], member: &str) -> Option<&'a [u8]> {
+    let value = body
+        .strip_prefix(b"{\"")?
+        .strip_prefix(member.as_bytes())?
+        .strip_prefix(b"\":\"")?
+        .strip_suffix(b"\"}")?;
+    (!value.iter().any(|byte| matches!(byte, b'"' | b'\\'))).then_some(value)
+}
+
+/// The catalogue code of an error response: its body is exactly
+/// `{"error":"<code>"}` with a code of [`ERROR_CODES`] whose status is
+/// `status`.
+///
+/// # Errors
+///
+/// [`ErrorBody::Shape`] when the body is not that shape or names no code
+/// of the catalogue, [`ErrorBody::Status`] when its code's status is not
+/// `status`.
+pub(crate) fn catalogue_error(status: u16, body: &[u8]) -> Result<&'static str, ErrorBody> {
+    let code = single_string_member(body, "error").ok_or(ErrorBody::Shape)?;
+    let (code, expected) = ERROR_CODES
+        .iter()
+        .find(|(known, _)| known.as_bytes() == code)
+        .ok_or(ErrorBody::Shape)?;
+    if *expected == status {
+        Ok(code)
+    } else {
+        Err(ErrorBody::Status)
+    }
+}
+
+/// Why an error response is not one of the catalogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorBody {
+    /// Not `{"error":"<code>"}` with a code of the catalogue.
+    Shape,
+    /// A code of the catalogue with another status than its own.
+    Status,
+}
+
+#[cfg(test)]
+mod tests;

@@ -64,6 +64,9 @@ const NOW: i64 = EXPIRES_AT - 300_000_000;
 /// The usage hint after every usage error.
 const HINT: &str = "Run `skyoauth-operator --help` for the usage.\n";
 
+/// The start of a `remote status --verbose` step line on standard error.
+const STEP_PREFIX: &str = "skyoauth-operator: step: ";
+
 /// A fresh directory under the system's temporary directory, removed when
 /// dropped.
 struct TempDir(PathBuf);
@@ -167,7 +170,14 @@ fn run_up_to<S: AsRef<OsStr>>(dir: Option<&Path>, arguments: &[S], highest: i32)
         stdout: String::from_utf8(output.stdout).unwrap(),
         stderr: String::from_utf8(output.stderr).unwrap(),
     };
-    assert_eq!(run.code == 0, run.stderr.is_empty(), "{run:?}");
+    // `remote status --verbose` writes its step lines to standard error
+    // whatever its result: they are not an error.
+    let errors = run
+        .stderr
+        .lines()
+        .filter(|line| !line.starts_with(STEP_PREFIX))
+        .count();
+    assert_eq!(run.code == 0, errors == 0, "{run:?}");
     if run.code != 0 {
         assert!(run.stderr.starts_with("skyoauth-operator: "), "{run:?}");
     }

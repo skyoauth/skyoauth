@@ -585,10 +585,12 @@ trust anchor reference from the trust anchors file.
   (`h2` and `http/1.1`, say, negotiates `http/1.1`); a client that offers
   no ALPN, or a list without `http/1.1`, is not served.
 - The client must present a certificate chain that verifies under one of
-  the bundles, with at most 3 intermediates; each certificate of the
-  verified path (the leaf and its intermediates) that has an extended key
-  usage extension must list `clientAuth`; other certificates it sends
-  alongside are ignored. Its leaf's key must
+  the bundles. It may send at most 3 certificates after the leaf,
+  including any it does not need: the verifier counts every certificate
+  after the leaf toward the cap, used on the verified path or not. Only
+  the leaf and the intermediates on the verified path are checked for
+  `clientAuth`: each of them that has an extended key usage extension
+  must list it. Its leaf's key must
   be Ed25519 or ECDSA P-256 (any other leaf key is refused at the
   handshake); the CAs of its chain may sign with Ed25519, ECDSA P-256,
   P-384 or P-521, or RSA (PKCS#1 or PSS) of 2048 to 8192 bits. ML-DSA is
@@ -630,6 +632,14 @@ command that reconciles it (for `issue-challenge`, which cannot be
 reconciled: issue again); `preview` and `status` only read and change
 nothing. They are in
 [the online commands proposal](docs/proposals/operator-cli-online.md).
+One remote command (Unix only), `remote status`, reads the admin
+listener's instance identity over mutual TLS (TLS 1.3 only, `--ca` alone
+as trust, the client's `--cert` chain and its PKCS#8 `--key`, a key
+matched with the first `--cert` certificate before any connection) and
+compares it byte for byte with `--instance-id`: exit 0 when it matches, 1
+for another instance or an error of the admin catalogue, 6 for every
+other failure (nothing is changed; it never exits 5). It is in
+[the remote client proposal](docs/proposals/operator-cli-remote.md).
 
 ```bash
 cargo test -p skyoauth-operator --all-features

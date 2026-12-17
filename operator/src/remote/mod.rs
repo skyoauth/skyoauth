@@ -1,9 +1,9 @@
-//! The D3 provisioning client's configuration and client credential
-//! (`docs/proposals/operator-cli-remote.md`, S9a): the first part of the
-//! `remote` command family, which will call the admin API over mutual TLS
-//! with the workstation operator's credential. This part opens no socket
-//! and has no TLS code: it parses the connection flags' values and reads
-//! the client's credential files, every check made before any connection.
+//! The D3 provisioning client (`docs/proposals/operator-cli-remote.md`,
+//! S9a): the `remote` command family's connection to the admin API over
+//! mutual TLS with the workstation operator's credential, and its first
+//! read, `remote status`. The connection flags' values are parsed and the
+//! client's credential files read, every check made, before any
+//! connection.
 //!
 //! - [`config`]: `--endpoint HOST:PORT` ([`Endpoint`]), `--server-name`
 //!   ([`ServerName`], the endpoint's host by default) and `--instance-id`
@@ -23,20 +23,34 @@
 //! implements `Display`, and an error names its flag and the kind of its
 //! failure, never a value given on the command line or a byte of a file.
 //!
-//! Not yet here (the next part of S9a): the TLS client (`rustls`, TLS 1.3
-//! only, the `--ca` alone as trust), the provider's load of the key with
-//! its byte comparison against the two canonical public key forms and
-//! `keys_match` (key loading steps 4 to 6), the HTTP/1.1 client, the
-//! instance binding and `remote status` itself.
+//! - Unix only: the TLS client ([`ClientTls`]: `rustls`, TLS 1.3 only, the
+//!   `--ca` alone as trust, the key loaded by the provider and checked
+//!   against the two canonical public key forms and the first `--cert`
+//!   certificate, key loading steps 4 to 6), the bounded HTTP/1.1 client
+//!   ([`http`]'s limits, [`MAX_INSTANCE_IDENTITY_BODY_BYTES`]) and the
+//!   instance binding ([`read_instance_identity`], its errors
+//!   [`RemoteError`]: exit 1 for a refusal, exit 6 for every other failure,
+//!   never exit 5, a read changing nothing).
 
+#[cfg(unix)]
+mod client;
 pub mod config;
 #[cfg(unix)]
 mod credential;
 #[cfg(unix)]
 mod der;
 #[cfg(unix)]
+pub mod http;
+#[cfg(unix)]
 mod pem;
+#[cfg(unix)]
+mod tls;
 
+#[cfg(unix)]
+pub use client::{
+    Handshake, InstanceIdentity, NotSent, ReadFailure, RemoteError, Step, Waits,
+    read_instance_identity,
+};
 pub use config::{
     DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, READ_IDLE_WAIT, ServerName, ValueError,
 };
@@ -47,3 +61,7 @@ pub use credential::{
 };
 #[cfg(unix)]
 pub use der::KeyKind;
+#[cfg(unix)]
+pub use http::{MAX_INSTANCE_IDENTITY_BODY_BYTES, Malformed};
+#[cfg(unix)]
+pub use tls::{ALPN_HTTP_1_1, ClientTls, KX_GROUPS};

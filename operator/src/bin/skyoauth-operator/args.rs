@@ -181,10 +181,15 @@ verdict: line and a next: line, the step to take after a restore or a
 bootstrap whose outcome is unknown; it exits 0 whatever the verdict. On a
 platform without Unix sockets, the online commands exit 2.
 
-remote status is the first remote command, which will read the instance
-identity of the admin listener over mutual TLS. This build has no TLS
-client yet: remote status checks its flags, reads and checks --ca, --cert
-and --key, then exits 6 with no connection made. --endpoint is HOST:PORT
+remote status is the first remote command: it reads the instance identity
+of the admin listener over mutual TLS (TLS 1.3 only, ALPN http/1.1, --ca
+alone as trust, the --cert chain sent as given) and compares it byte for
+byte with --instance-id; it prints instance_id: and result: ok, or with
+--json one JSON object, and with --verbose the name of each step (resolve,
+connect, handshake, checks, instance read, response and its status) on
+standard error. Every check of its flags and of --ca, --cert and --key, the
+key matched with the first --cert certificate, comes before any
+connection. --endpoint is HOST:PORT
 (a DNS name, an IPv4 address or an IPv6 address in brackets, then a port
 from 1 to 65535; there is no default), --server-name the name the server's
 certificate must hold (default: the endpoint's host), --instance-id the
@@ -206,12 +211,18 @@ endpoint or the server name. --total-wait (default 300) and --idle-wait
 error, 3 when a credential file cannot be read as required (missing,
 unreadable, too large, a symbolic link, not a regular file, or the key not
 owned by the effective user or not of mode 0600), 1 when a credential
-file's contents are refused, and otherwise 6: nothing was sent.
+file's contents are refused (the key not the first --cert certificate's
+included), when the server answers an error of its catalogue (printed as
+its code) or another instance ID (never printed), and 6 for every other
+failure, before or after the read was sent (the connection, the handshake,
+the client's checks, a wait run out, a response that is malformed or
+outside the catalogue): nothing was changed. It never exits 5.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
-answered), or the help was printed; 1 refused (sign: also a seed file of at
+answered; remote status: the instance ID read is --instance-id), or the
+help was printed; 1 refused (sign: also a seed file of at
 most 128 bytes that is not a seed; online: also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
 anything is sent); 2 usage error; 3 a file, the clock or the output could
@@ -224,8 +235,9 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore)
 is unknown: do not repeat a bootstrap or a restore, reconcile first as the
 message says; an issue-challenge cannot be reconciled: issue again;
-6 nothing was changed: the request was not sent, or the reply of preview
-or status cannot be believed; the same command may be run again.
+6 nothing was changed: the request was not sent, or the reply of preview,
+status or remote status cannot be believed; the same command may be run
+again.
 ";
 
 /// A command and its flags.
@@ -394,19 +406,15 @@ pub struct Status {
     pub query: StatusQuery,
 }
 
-/// The connection flags of every remote command (CONN). This build reads
-/// the credential files' paths only: the other values are the TLS
-/// client's, which is not built yet (S9a's next part).
+/// The connection flags of every remote command (CONN), unread off Unix,
+/// where the command ends once they are parsed.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct Conn {
     /// `--endpoint HOST:PORT`, required.
-    #[allow(dead_code)]
     pub endpoint: Endpoint,
     /// `--server-name`, the endpoint's host when not given.
-    #[allow(dead_code)]
     pub server_name: ServerName,
     /// `--instance-id`, required.
-    #[allow(dead_code)]
     pub instance_id: InstanceId,
     /// `--ca`, required: the PEM certificates that anchor the server's
     /// chain.
@@ -417,17 +425,13 @@ pub struct Conn {
     pub key: PathBuf,
     /// `--total-wait`, whole seconds over zero, default 300: the whole
     /// command's deadline.
-    #[allow(dead_code)]
     pub total_wait: Duration,
     /// `--idle-wait`, whole seconds over zero, default the command class's
     /// (60 for a read).
-    #[allow(dead_code)]
     pub idle_wait: Duration,
     /// `--json`.
-    #[allow(dead_code)]
     pub json: bool,
     /// `--verbose`.
-    #[allow(dead_code)]
     pub verbose: bool,
 }
 

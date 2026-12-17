@@ -1,7 +1,11 @@
 //! The remote client's library (`operator/src/remote/`,
 //! docs/proposals/operator-cli-remote.md, S9a): its one new dependency
 //! edge, pinned in the manifest and the lock file ("TLS stack and the new
-//! dependency", "Pin test").
+//! dependency", "Pin test"), and (Unix only, `exchange`) its instance read
+//! against in-process TLS servers.
+
+#[cfg(unix)]
+pub(crate) mod exchange;
 
 use std::{fs, path::Path};
 
