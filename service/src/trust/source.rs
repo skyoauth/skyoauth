@@ -2166,6 +2166,7 @@ mod tests {
             "https://issuer.example/a%2Fb",
             "https://issuer.example/a%2fb",
             "https://issuer.example/a%20b",
+            "https://issuer.example/a%5Eb",
             "https://issuer.example./x",
         ] {
             assert!(check(DISCOVERY_URL, value).is_ok(), "{value}");
@@ -2187,6 +2188,7 @@ mod tests {
             ("soft hyphen", "https://iss\u{AD}uer.example/x"),
             ("U-label", "https://bücher.example/x"),
             ("upper-case U-label", "https://BÜCHER.example/x"),
+            ("literal caret in the path", "https://issuer.example/a^b"),
             ("hex IPv4", "https://0x7f.0.0.1/x"),
             ("hex IPv4 number", "https://0x7f000001/x"),
             ("octal IPv4", "https://0177.0.0.1/x"),
