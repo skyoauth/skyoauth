@@ -3,10 +3,14 @@
 //! one and of every error; the traits `SoftwareSigner` and `SigningRequest`
 //! must not have; and source checks that every top-level module is
 //! classified, that nothing under `operator/src` but the deployment-local
-//! client and the binary writes a file or prints, that the signer's key and
-//! request have no way out, that the deployment-local client, once it
-//! exists, never names the signer, and that the binary signs and writes a
-//! file only where `sign` does, never overwriting one. And the wiping of
+//! client, the remote module and the binary writes a file or prints, that
+//! the signer's key and request have no way out, that the deployment-local
+//! client, once it exists, never names the signer, that the remote module
+//! reads its credential files and does nothing else with a file, and that
+//! the binary signs and writes a file only where `sign` does, never
+//! overwriting one. The remote module's configuration shows none of its
+//! values (its credential types are checked by its unit tests, which own
+//! the key files they read). And the wiping of
 //! the seed: compile-time checks that its holders are wiped on drop, the
 //! wipe observed on values still alive, and source checks of each wipe
 //! where nothing can be observed.
@@ -400,6 +404,24 @@ const FORMAT_MODULES: [&str; 3] = ["identity", "recovery", "text"];
 /// to [`the_local_client_never_names_the_signer`] instead.
 const LOCAL_MODULE: &str = "local";
 
+/// The remote client's module (docs/proposals/operator-cli-remote.md),
+/// which reads its credential files, held to
+/// [`the_remote_module_reads_its_credential_files_only`] instead.
+const REMOTE_MODULE: &str = "remote";
+
+/// The remote module's one file that reads a file.
+const REMOTE_READING_FILE: &str = "remote/credential.rs";
+
+/// The remote module's unit tests, which write the files they read.
+const REMOTE_TEST_DIR: &str = "remote/credential";
+
+/// Whether `path` is a source of the remote module: `src/remote.rs` or a
+/// file under `src/remote/`.
+fn is_remote(path: &Path) -> bool {
+    let src = source_dir();
+    path == src.join("remote.rs") || path.starts_with(src.join(REMOTE_MODULE))
+}
+
 /// The modules `lib.rs` declares (`mod x;`, with or without a visibility
 /// or an attribute on the line).
 fn declared_modules() -> BTreeSet<String> {
@@ -420,8 +442,9 @@ fn declared_modules() -> BTreeSet<String> {
         .collect()
 }
 
-/// Every top-level module is classified: each is a format module or the
-/// local client, every format module is declared, and every file or
+/// Every top-level module is classified: each is a format module, the
+/// local client or the remote module, every format module is declared and
+/// so is the remote module, and every file or
 /// directory in `src/` is `lib.rs`, `bin/` or names a declared module (a
 /// `local.rs` or `local/` is checked as the local client whether declared
 /// or not). `bin/` holds the one binary's directory and nothing else. So a
@@ -430,7 +453,7 @@ fn declared_modules() -> BTreeSet<String> {
 #[test]
 fn every_top_level_module_is_classified() {
     let declared = declared_modules();
-    for module in FORMAT_MODULES {
+    for module in FORMAT_MODULES.into_iter().chain([REMOTE_MODULE]) {
         assert!(
             declared.contains(module),
             "lib.rs does not declare {module}"
@@ -438,7 +461,9 @@ fn every_top_level_module_is_classified() {
     }
     for module in &declared {
         assert!(
-            FORMAT_MODULES.contains(&module.as_str()) || module == LOCAL_MODULE,
+            FORMAT_MODULES.contains(&module.as_str())
+                || module == LOCAL_MODULE
+                || module == REMOTE_MODULE,
             "module {module} is not classified"
         );
     }
@@ -470,7 +495,10 @@ fn every_top_level_module_is_classified() {
 
 /// Nothing under `operator/src` but the deployment-local client
 /// (`src/local.rs` or `src/local/`, which talks to a socket and is held to
-/// its own check below) and the binary (`src/bin/`, which reads files and
+/// its own check below), the remote module (`src/remote/`, which reads its
+/// credential files and is held to
+/// [`the_remote_module_reads_its_credential_files_only`]) and the binary
+/// (`src/bin/`, which reads files and
 /// prints, and writes and signs in `sign` only, held to
 /// [`the_binary_signs_and_writes_only_in_sign`])
 /// touches a file, a writer, the console, the process or its environment,
@@ -484,7 +512,7 @@ fn no_source_writes_a_file() {
     let src = source_dir();
     let sources: Vec<(PathBuf, String)> = sources(&src)
         .into_iter()
-        .filter(|(path, _)| !is_local(path) && !is_bin(path))
+        .filter(|(path, _)| !is_local(path) && !is_bin(path) && !is_remote(path))
         .collect();
     for read in [
         "lib.rs",
@@ -549,6 +577,136 @@ fn the_local_client_never_names_the_signer() {
             "to_scalar",
         ] {
             assert!(!text.contains(name), "{name} in {}", path.display());
+        }
+    }
+}
+
+/// The remote module (`src/remote/`, docs/proposals/operator-cli-remote.md)
+/// reads its credential files and nothing else:
+///
+/// - only [`REMOTE_READING_FILE`] names a file, a reader or `std::io`, and
+///   it checks the path without following a link, then the opened file
+///   again, as the same file by device and inode, with the key file's mode
+///   compared to 0600 whole (a swap between the checks cannot be tested
+///   without a race);
+/// - no source writes, creates, removes or renames a file, changes a
+///   permission, prints, reads the environment, touches the process, uses
+///   `unsafe` or names the signer, its request, its key or a seed in code;
+/// - its unit tests ([`REMOTE_TEST_DIR`]), which write the files they
+///   read, are held to none of this.
+///
+/// The check fails if it does not read the module's `mod.rs`, its
+/// configuration and [`REMOTE_READING_FILE`].
+#[test]
+fn the_remote_module_reads_its_credential_files_only() {
+    let src = source_dir();
+    let sources: Vec<(PathBuf, String)> = sources(&src)
+        .into_iter()
+        .filter(|(path, _)| is_remote(path) && !path.starts_with(src.join(REMOTE_TEST_DIR)))
+        .collect();
+    for read in ["remote/mod.rs", "remote/config.rs", REMOTE_READING_FILE] {
+        assert!(
+            sources.iter().any(|(path, _)| *path == src.join(read)),
+            "{read} is read"
+        );
+    }
+    for (path, text) in &sources {
+        let reads = *path == src.join(REMOTE_READING_FILE);
+        for name in [
+            "SigningKey",
+            "SoftwareSigner",
+            "RecoverySigner",
+            "SigningRequest",
+            "signing_key",
+            "sign_challenge",
+        ] {
+            assert!(!text.contains(name), "{name} in {}", path.display());
+        }
+        for (number, line) in code_lines(text) {
+            let place = format!("{}:{number}: {line}", path.display());
+            let mut tokens = vec![
+                "seed",
+                "fs::write",
+                "File::create",
+                "OpenOptions",
+                "create_dir",
+                "remove_",
+                "rename",
+                "set_permissions",
+                "std::env",
+                "env::",
+                "std::process",
+                "process::",
+                "unsafe ",
+                "unsafe{",
+                "print!",
+                "println!",
+                "eprint",
+                "dbg!",
+                "to_scalar",
+            ];
+            if !reads {
+                tokens.extend(["std::fs", "fs::", "File::", "std::io", "io::"]);
+            }
+            for token in tokens {
+                assert!(!line.contains(token), "{token} at {place}");
+            }
+        }
+        if reads {
+            let code = joined_code(text);
+            for token in [
+                "fs::symlink_metadata(path)",
+                "check(&checked,owner,cap)",
+                "check(&opened,owner,cap)",
+                "same_file(&checked,&opened)",
+                "checked.dev()==opened.dev()&&checked.ino()==opened.ino()",
+                "metadata.mode()&0o7777!=KEY_FILE_MODE",
+            ] {
+                assert!(code.contains(token), "{token} not in {}", path.display());
+            }
+        }
+    }
+}
+
+/// The remote module's configuration values show nothing of what they
+/// hold in their `Debug` (they have no `Display`), and its value errors
+/// none of the value refused.
+// Mutant: a derived `Debug` on `Endpoint`, `Host`, `ServerName` or
+// `InstanceId`; a `ValueError` message that repeats the value.
+#[test]
+fn no_remote_configuration_value_is_shown() {
+    use skyoauth_operator::remote::{Endpoint, InstanceId, ServerName};
+    let endpoint = Endpoint::parse("sentinel-7f3a.example:8443").unwrap();
+    let v6 = Endpoint::parse("[fd00::7f3a]:8443").unwrap();
+    let v4 = Endpoint::parse("192.0.2.173:8443").unwrap();
+    let name = ServerName::parse("name-sentinel.example").unwrap();
+    let instance = InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-00000007f3a1").unwrap();
+    let mut shown = Vec::new();
+    for value in [
+        &endpoint as &dyn Debug,
+        &v6,
+        &v4,
+        endpoint.host(),
+        v6.host(),
+        &ServerName::of_host(v4.host()),
+        &name,
+        &instance,
+    ] {
+        shown.extend(debugs(value));
+    }
+    for refused in [
+        Endpoint::parse("sentinel-7f3a.example").unwrap_err(),
+        Endpoint::parse("sentinel-7f3a.example:98443").unwrap_err(),
+        ServerName::parse("sentinel_7f3a.example").unwrap_err(),
+        InstanceId::parse("SENTINEL-7f3a").unwrap_err(),
+    ] {
+        shown.extend(shown_error(&refused));
+    }
+    for text in &shown {
+        for needle in [
+            "sentinel", "SENTINEL", "7f3a", "8443", "173", "fd00", "019a9f3c",
+        ] {
+            assert!(!text.contains(needle), "{needle} in {text:?}");
         }
     }
 }

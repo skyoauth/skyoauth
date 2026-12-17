@@ -12,7 +12,9 @@
 //! `--socket` given wins over it; `--service-uid` stays required. Portable:
 //! the parse is the same on every platform, Windows included, where the
 //! online commands then exit 2 before any file is read
-//! (`online_commands_exit_2_without_unix_sockets`).
+//! (`online_commands_exit_2_without_unix_sockets`). And `remote status`'s
+//! connection flags, as given and at their defaults, which no run of the
+//! binary shows yet.
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
@@ -213,4 +215,83 @@ fn the_service_uid_stays_required() {
             "{arguments:?}"
         );
     }
+}
+
+/// `remote status`'s connection flags (CONN,
+/// docs/proposals/operator-cli-remote.md) as parsed, which no run of the
+/// binary shows before its TLS client is built: each value as given, in
+/// any order, and without the optional ones their defaults: the server
+/// name the endpoint's host, a total wait of 300 seconds, an idle wait of
+/// 60 (a read's), no `--json`, no `--verbose`.
+// Mutants: a default wait changed or swapped; the server name not
+// defaulted to the endpoint's host, or a given one ignored; a switch read
+// as always on or off; two flags' values swapped.
+#[test]
+fn remote_status_parses_conn_with_its_defaults() {
+    use skyoauth_operator::remote::{Endpoint, InstanceId, ServerName};
+    let conn = |arguments: &[&str]| {
+        let mut all = vec!["remote", "status"];
+        all.extend(arguments);
+        match parse(all.iter().map(OsString::from)) {
+            Ok(Command::RemoteStatus(command)) => command.conn,
+            Ok(_) => panic!("not remote status: {all:?}"),
+            Err(failure) => panic!("{failure:?}: {all:?}"),
+        }
+    };
+    let required = [
+        "--endpoint",
+        "admin.example:8443",
+        "--ca",
+        "ca.pem",
+        "--cert",
+        "cert.pem",
+        "--key",
+        "key.pem",
+        "--instance-id",
+        "019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+    ];
+    let defaults = conn(&required);
+    assert!(defaults.endpoint == Endpoint::parse("admin.example:8443").unwrap());
+    assert!(defaults.server_name == ServerName::parse("admin.example").unwrap());
+    assert!(
+        defaults.instance_id == InstanceId::parse("019a9f3c-5b2e-7c41-9d8e-0000000c1001").unwrap()
+    );
+    assert_eq!(
+        [defaults.ca, defaults.cert, defaults.key],
+        ["ca.pem", "cert.pem", "key.pem"].map(PathBuf::from)
+    );
+    assert_eq!(
+        (defaults.total_wait, defaults.idle_wait),
+        (Duration::from_secs(300), Duration::from_secs(60))
+    );
+    assert_eq!((defaults.json, defaults.verbose), (false, false));
+    let v6 = conn(&[
+        "--verbose",
+        "--idle-wait",
+        "7",
+        "--key",
+        "k",
+        "--instance-id",
+        "019a9f3c-5b2e-7c41-9d8e-0000000c1002",
+        "--cert",
+        "c",
+        "--endpoint",
+        "[::1]:443",
+        "--total-wait",
+        "11",
+        "--ca",
+        "a",
+    ]);
+    assert!(v6.server_name == ServerName::parse("::1").unwrap());
+    assert_eq!([v6.ca, v6.cert, v6.key], ["a", "c", "k"].map(PathBuf::from));
+    assert_eq!(
+        (v6.total_wait, v6.idle_wait),
+        (Duration::from_secs(11), Duration::from_secs(7))
+    );
+    assert_eq!((v6.json, v6.verbose), (false, true));
+    let mut given = required.to_vec();
+    given.extend(["--json", "--server-name", "192.0.2.1"]);
+    let given = conn(&given);
+    assert!(given.server_name == ServerName::parse("192.0.2.1").unwrap());
+    assert_eq!((given.json, given.verbose), (true, false));
 }

@@ -13,6 +13,13 @@
 //! parsed on every platform; only a Unix system runs them
 //! (`docs/proposals/operator-cli-online.md`, "Platforms").
 //!
+//! The remote commands (`remote status`, the first of them) take the
+//! connection flags ([`Conn`]; `docs/proposals/operator-cli-remote.md`,
+//! "Commands"): the same rules, every one of their values UTF-8 (a path
+//! included), and two switches that take no value, `--json` and
+//! `--verbose`, each given at most once. Every remote command requires
+//! `--instance-id`; there is no default endpoint.
+//!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
 //! `Failure` as its parent's and nothing else of the binary: the parse of
@@ -20,7 +27,10 @@
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-use skyoauth_operator::recovery::RecoveryPublicKey;
+use skyoauth_operator::{
+    recovery::RecoveryPublicKey,
+    remote::{DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, READ_IDLE_WAIT, ServerName},
+};
 
 use super::Failure;
 
@@ -51,11 +61,15 @@ Usage:
       (--challenge FILE | --response FILE)                         (Unix only)
   skyoauth-operator status SOCKET --reconcile bootstrap --instance-id ID
       --credential-spki FILE --trust-anchor REF --recovery-key HEX (Unix only)
+  skyoauth-operator remote status CONN                             (Unix only)
   skyoauth-operator --help
 
   SOCKET is: [--socket PATH] --service-uid UID
       [--trust-ancestors service-or-root|root-only]
       [--total-wait SECONDS] [--idle-wait SECONDS]
+  CONN is: --endpoint HOST:PORT --ca FILE --cert FILE --key FILE
+      --instance-id UUID [--server-name NAME]
+      [--total-wait SECONDS] [--idle-wait SECONDS] [--json] [--verbose]
 
 verify-challenge reads the challenge artifact (the issue_challenge reply
 line, verbatim), checks it against the given values and the clock, and
@@ -167,6 +181,33 @@ verdict: line and a next: line, the step to take after a restore or a
 bootstrap whose outcome is unknown; it exits 0 whatever the verdict. On a
 platform without Unix sockets, the online commands exit 2.
 
+remote status is the first remote command, which will read the instance
+identity of the admin listener over mutual TLS. This build has no TLS
+client yet: remote status checks its flags, reads and checks --ca, --cert
+and --key, then exits 6 with no connection made. --endpoint is HOST:PORT
+(a DNS name, an IPv4 address or an IPv6 address in brackets, then a port
+from 1 to 65535; there is no default), --server-name the name the server's
+certificate must hold (default: the endpoint's host), --instance-id the
+installation's instance ID as a lowercase hyphenated UUID, required and
+never learnt from the server. --cert is the client's PEM certificate chain
+and --ca the PEM certificates that anchor the server's: each 1 to 8
+CERTIFICATE sections and nothing else, at most 64 KiB. --key is the
+client's private key: one PKCS#8 PEM section (BEGIN PRIVATE KEY) and
+nothing else, at most 4 KiB, of an Ed25519 or ECDSA P-256 key, in a
+regular file, not a symbolic link, owned by the effective user, of mode
+0600 exactly (no ACL is read). Any other key kind (P-384, P-521, RSA,
+ML-DSA) or PEM form (EC PRIVATE KEY, RSA PRIVATE KEY, ENCRYPTED PRIVATE
+KEY, a second section, text outside the section) is refused. The key is
+never taken from the command line or the environment, never printed, and
+wiped from this process's memory once read; that is a best effort: copies
+the system makes (swap, a core dump) are not. No message names a path, the
+endpoint or the server name. --total-wait (default 300) and --idle-wait
+(default 60) are whole seconds over zero. remote status exits 2 on a usage
+error, 3 when a credential file cannot be read as required (missing,
+unreadable, too large, a symbolic link, not a regular file, or the key not
+owned by the effective user or not of mode 0600), 1 when a credential
+file's contents are refused, and otherwise 6: nothing was sent.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
@@ -213,6 +254,9 @@ pub enum Command {
     /// `status` (its flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     Status(Status),
+    /// `remote status` (its flags are read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteStatus(RemoteStatus),
 }
 
 /// The flags of `verify-challenge`.
@@ -350,6 +394,49 @@ pub struct Status {
     pub query: StatusQuery,
 }
 
+/// The connection flags of every remote command (CONN). This build reads
+/// the credential files' paths only: the other values are the TLS
+/// client's, which is not built yet (S9a's next part).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct Conn {
+    /// `--endpoint HOST:PORT`, required.
+    #[allow(dead_code)]
+    pub endpoint: Endpoint,
+    /// `--server-name`, the endpoint's host when not given.
+    #[allow(dead_code)]
+    pub server_name: ServerName,
+    /// `--instance-id`, required.
+    #[allow(dead_code)]
+    pub instance_id: InstanceId,
+    /// `--ca`, required: the PEM certificates that anchor the server's
+    /// chain.
+    pub ca: PathBuf,
+    /// `--cert`, required: the client's PEM certificate chain.
+    pub cert: PathBuf,
+    /// `--key`, required: the client's PKCS#8 PEM private key file.
+    pub key: PathBuf,
+    /// `--total-wait`, whole seconds over zero, default 300: the whole
+    /// command's deadline.
+    #[allow(dead_code)]
+    pub total_wait: Duration,
+    /// `--idle-wait`, whole seconds over zero, default the command class's
+    /// (60 for a read).
+    #[allow(dead_code)]
+    pub idle_wait: Duration,
+    /// `--json`.
+    #[allow(dead_code)]
+    pub json: bool,
+    /// `--verbose`.
+    #[allow(dead_code)]
+    pub verbose: bool,
+}
+
+/// The flags of `remote status`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteStatus {
+    pub conn: Conn,
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -360,7 +447,11 @@ impl Command {
             Self::Preview(_) => Some(PREVIEW),
             Self::Restore(_) => Some(RESTORE),
             Self::Status(_) => Some(STATUS),
-            Self::Help | Self::VerifyChallenge(_) | Self::Sign(_) | Self::VerifyResponse(_) => None,
+            Self::Help
+            | Self::VerifyChallenge(_)
+            | Self::Sign(_)
+            | Self::VerifyResponse(_)
+            | Self::RemoteStatus(_) => None,
         }
     }
 }
@@ -373,6 +464,9 @@ const ISSUE_CHALLENGE: &str = "issue-challenge";
 const PREVIEW: &str = "preview";
 const RESTORE: &str = "restore";
 const STATUS: &str = "status";
+const REMOTE: &str = "remote";
+/// `remote status`, as messages name it.
+const REMOTE_STATUS: &str = "remote status";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -393,6 +487,12 @@ const IDLE_WAIT: &str = "--idle-wait";
 const CREDENTIAL_SPKI: &str = "--credential-spki";
 const RECONCILE: &str = "--reconcile";
 const RECOVERY_KEY: &str = "--recovery-key";
+const ENDPOINT: &str = "--endpoint";
+const CA: &str = "--ca";
+const CERT: &str = "--cert";
+const SERVER_NAME: &str = "--server-name";
+const JSON: &str = "--json";
+const VERBOSE: &str = "--verbose";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -486,6 +586,23 @@ const STATUS_FLAGS: [&str; 12] = [
     TRUST_ANCHOR,
     RECOVERY_KEY,
 ];
+/// The connection flags of every remote command that take a value (CONN).
+const CONN_FLAGS: [&str; 8] = [
+    ENDPOINT,
+    CA,
+    CERT,
+    KEY,
+    INSTANCE_ID,
+    SERVER_NAME,
+    TOTAL_WAIT,
+    IDLE_WAIT,
+];
+/// The connection switches of every remote command, which take no value.
+const CONN_SWITCHES: [&str; 2] = [JSON, VERBOSE];
+
+/// The position of a remote command's first flag: after `remote` and its
+/// command.
+const REMOTE_FIRST_POSITION: usize = 3;
 
 fn usage(message: impl Into<String>) -> Failure {
     Failure::Usage(message.into())
@@ -622,7 +739,41 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, F
             let query = status_query(&mut given)?;
             Ok(Command::Status(Status { socket, query }))
         }
+        Some(REMOTE) => remote(flags),
         _ => Err(usage("unknown command (argument 1)")),
+    }
+}
+
+/// A remote command, from the arguments after `remote`: its command (where
+/// the help may also be asked for), then its flags.
+fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
+    let Some((command, flags)) = arguments.split_first() else {
+        return Err(usage("remote needs a command (argument 2)"));
+    };
+    if is_help(command) || command == "help" {
+        return if flags.is_empty() {
+            Ok(Command::Help)
+        } else {
+            Err(usage("the help takes no other argument"))
+        };
+    }
+    match command.to_str() {
+        Some(STATUS) => {
+            let Some(mut given) = Given::read_at(
+                REMOTE_STATUS,
+                &CONN_FLAGS,
+                &CONN_SWITCHES,
+                flags,
+                REMOTE_FIRST_POSITION,
+            )?
+            else {
+                return Ok(Command::Help);
+            };
+            Ok(Command::RemoteStatus(RemoteStatus {
+                conn: given.conn(READ_IDLE_WAIT)?,
+            }))
+        }
+        _ => Err(usage("unknown remote command (argument 2)")),
     }
 }
 
@@ -700,15 +851,33 @@ impl Given {
         allowed: &[&'static str],
         arguments: &[OsString],
     ) -> Result<Option<Self>, Failure> {
+        Self::read_at(command, allowed, &[], arguments, 2)
+    }
+
+    /// [`Given::read`], with `switches`, flags that take no value (each
+    /// given at most once too), and the position of the first argument,
+    /// counted from 1 at the first command.
+    fn read_at(
+        command: &str,
+        allowed: &[&'static str],
+        switches: &[&'static str],
+        arguments: &[OsString],
+        first_position: usize,
+    ) -> Result<Option<Self>, Failure> {
         let mut values: Vec<(&'static str, OsString)> = Vec::new();
         let mut rest = arguments.iter().enumerate();
         while let Some((index, argument)) = rest.next() {
-            // Positions count from 1 at the command.
-            let position = index + 2;
+            let position = index + first_position;
             if is_help(argument) {
                 return Ok(None);
             }
-            let Some(flag) = allowed.iter().copied().find(|flag| argument == *flag) else {
+            let switch = switches.iter().copied().find(|flag| argument == *flag);
+            let Some(flag) = allowed
+                .iter()
+                .copied()
+                .find(|flag| argument == *flag)
+                .or(switch)
+            else {
                 return Err(usage(match argument.to_str() {
                     Some(text) if text.starts_with("--") && is_flag_shaped(text) => {
                         format!("{command} has no flag {text}")
@@ -718,6 +887,10 @@ impl Given {
             };
             if values.iter().any(|(given, _)| *given == flag) {
                 return Err(usage(format!("{flag} is given more than once")));
+            }
+            if switch.is_some() {
+                values.push((flag, OsString::new()));
+                continue;
             }
             let value = match rest.next() {
                 None => return Err(usage(format!("{flag} needs a value"))),
@@ -819,6 +992,39 @@ impl Given {
             trust_ancestors,
             total_wait: self.seconds(TOTAL_WAIT, DEFAULT_TOTAL_WAIT_SECONDS)?,
             idle_wait: self.seconds(IDLE_WAIT, DEFAULT_IDLE_WAIT_SECONDS)?,
+        })
+    }
+
+    /// The connection flags of a remote command, `--idle-wait`
+    /// `idle_default` when not given (the command class's). Every value
+    /// must be UTF-8, the paths' included
+    /// (`docs/proposals/operator-cli-remote.md`, "HTTP", "Arguments"). The
+    /// flags are read in a fixed order, so the first one missing or refused
+    /// in that order is the one named.
+    fn conn(&mut self, idle_default: Duration) -> Result<Conn, Failure> {
+        let endpoint = Endpoint::parse(&self.required_text(ENDPOINT)?)
+            .map_err(|err| usage(format!("{ENDPOINT} is refused: {err}")))?;
+        let ca = self.required_text(CA)?.into();
+        let cert = self.required_text(CERT)?.into();
+        let key = self.required_text(KEY)?.into();
+        let instance_id = InstanceId::parse(&self.required_text(INSTANCE_ID)?)
+            .map_err(|err| usage(format!("{INSTANCE_ID} is refused: {err}")))?;
+        let server_name = match self.text(SERVER_NAME)? {
+            Some(text) => ServerName::parse(&text)
+                .map_err(|err| usage(format!("{SERVER_NAME} is refused: {err}")))?,
+            None => ServerName::of_host(endpoint.host()),
+        };
+        Ok(Conn {
+            total_wait: self.seconds(TOTAL_WAIT, DEFAULT_TOTAL_WAIT.as_secs())?,
+            idle_wait: self.seconds(IDLE_WAIT, idle_default.as_secs())?,
+            json: self.take(JSON).is_some(),
+            verbose: self.take(VERBOSE).is_some(),
+            endpoint,
+            server_name,
+            instance_id,
+            ca,
+            cert,
+            key,
         })
     }
 

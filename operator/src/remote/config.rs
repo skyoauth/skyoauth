@@ -1,0 +1,540 @@
+//! The values of the connection flags of a `remote` command
+//! (`docs/proposals/operator-cli-remote.md`, "Commands", "HTTP" and
+//! "Timeouts"): `--endpoint HOST:PORT`, `--server-name NAME` and
+//! `--instance-id UUID`, and the default waits. Each is parsed from the
+//! text of its flag alone: no name is resolved, nothing is read.
+//!
+//! No type here shows its value: `Debug` prints the type's name only, and
+//! no type implements `Display`, so the endpoint, the server name and the
+//! instance ID given on the command line never reach a message by these
+//! types. An error ([`ValueError`]) names the kind of the failure, never
+//! the value.
+
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
+
+/// The default of `--total-wait`: the whole command's deadline, 300 s, the
+/// lead's ruling of 2026-12-12 ("Total wait, derived"), sized for the
+/// longest command, an approve.
+pub const DEFAULT_TOTAL_WAIT: Duration = Duration::from_secs(300);
+
+/// The default of `--idle-wait` for a read command (`remote status`
+/// included): the read class's request deadline at the listener's default
+/// bounds, 50 s, plus a 10 s margin ("Idle wait per command class").
+pub const READ_IDLE_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest DNS name, in bytes (RFC 1035 section 2.3.4, without the
+/// root's trailing dot).
+const MAX_DNS_NAME_BYTES: usize = 253;
+
+/// The longest DNS label, in bytes.
+const MAX_DNS_LABEL_BYTES: usize = 63;
+
+/// The bytes of a lowercase hyphenated UUID.
+const UUID_BYTES: usize = 36;
+
+/// The positions of a UUID's hyphens.
+const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
+
+/// Why a flag's value is refused: a usage error (exit 2). Carries no byte of
+/// the value: `Debug` names the variant, `Display` is a fixed text, which
+/// the caller prefixes with the flag's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ValueError {
+    /// `--endpoint` is not `HOST:PORT`, or its host is not a DNS name, an
+    /// IPv4 address or a bracketed IPv6 address.
+    Endpoint,
+    /// `--endpoint`'s port is not 1 to 65535 in its shortest decimal form.
+    Port,
+    /// `--server-name` is not a DNS name or an IP address.
+    ServerName,
+    /// `--instance-id` is not a lowercase hyphenated UUID.
+    InstanceId,
+}
+
+impl fmt::Display for ValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Endpoint => {
+                "not HOST:PORT, HOST a DNS name, an IPv4 address or an IPv6 address in brackets"
+            }
+            Self::Port => "the port is not from 1 to 65535 in its shortest decimal form",
+            Self::ServerName => "not a DNS name or an IP address",
+            Self::InstanceId => "not a UUID in lowercase hexadecimal with its four hyphens",
+        })
+    }
+}
+
+impl std::error::Error for ValueError {}
+
+/// The host of an endpoint.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Host {
+    /// A DNS name, as given (letters in either case; compared
+    /// case-insensitively by the TLS client).
+    Dns(String),
+    /// An IPv4 address in dotted decimal.
+    Ipv4(Ipv4Addr),
+    /// An IPv6 address, given in brackets.
+    Ipv6(Ipv6Addr),
+}
+
+impl fmt::Debug for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Host(..)")
+    }
+}
+
+/// `--endpoint HOST:PORT`: where the admin listener is. `HOST` is a DNS name
+/// (labels of letters, digits and inner hyphens, the last not all digits),
+/// an IPv4 address in dotted decimal, or an IPv6 address in brackets
+/// (`[::1]:8443`), with no zone; `PORT` is 1 to 65535 in its shortest
+/// decimal form. There is no default endpoint.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    host: Host,
+    port: u16,
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Endpoint(..)")
+    }
+}
+
+impl Endpoint {
+    /// The endpoint of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::Port`] when the port is not 1 to 65535 in its shortest
+    /// decimal form, [`ValueError::Endpoint`] for anything else that is not
+    /// `HOST:PORT`.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (inside, after) = rest.split_once(']').ok_or(ValueError::Endpoint)?;
+            let port = after.strip_prefix(':').ok_or(ValueError::Endpoint)?;
+            let address = inside
+                .parse::<Ipv6Addr>()
+                .map_err(|_| ValueError::Endpoint)?;
+            (Host::Ipv6(address), port)
+        } else {
+            let (host, port) = text.rsplit_once(':').ok_or(ValueError::Endpoint)?;
+            // An IPv6 address must be in brackets: a colon left in the host
+            // is refused, never split at a guess.
+            if host.contains(':') {
+                return Err(ValueError::Endpoint);
+            }
+            let host = match host.parse::<Ipv4Addr>() {
+                Ok(address) => Host::Ipv4(address),
+                Err(_) if is_dns_name(host) => Host::Dns(host.to_owned()),
+                Err(_) => return Err(ValueError::Endpoint),
+            };
+            (host, port)
+        };
+        Ok(Self {
+            host,
+            port: parse_port(port).ok_or(ValueError::Port)?,
+        })
+    }
+
+    /// The host.
+    #[must_use]
+    pub const fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// The port.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// `--server-name NAME`: the name the server's certificate must hold, a DNS
+/// name or an IP address (an IPv6 address without brackets). Without the
+/// flag, the endpoint's host ([`ServerName::of_host`]).
+#[derive(Clone, PartialEq, Eq)]
+pub enum ServerName {
+    /// A DNS name, as given.
+    Dns(String),
+    /// An IP address.
+    Ip(IpAddr),
+}
+
+impl fmt::Debug for ServerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServerName(..)")
+    }
+}
+
+impl ServerName {
+    /// The server name of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::ServerName`] when `text` is not a DNS name (as an
+    /// endpoint's host) or an IP address.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if let Ok(address) = text.parse::<IpAddr>() {
+            return Ok(Self::Ip(address));
+        }
+        if is_dns_name(text) {
+            return Ok(Self::Dns(text.to_owned()));
+        }
+        Err(ValueError::ServerName)
+    }
+
+    /// The default server name: the endpoint's host.
+    #[must_use]
+    pub fn of_host(host: &Host) -> Self {
+        match host {
+            Host::Dns(name) => Self::Dns(name.clone()),
+            Host::Ipv4(address) => Self::Ip(IpAddr::V4(*address)),
+            Host::Ipv6(address) => Self::Ip(IpAddr::V6(*address)),
+        }
+    }
+}
+
+/// `--instance-id UUID`: the expected `instance_id` of the installation, a
+/// lowercase hyphenated UUID (identity-registry IR-057), compared byte for
+/// byte with the server's, never parsed further: its version and variant
+/// are not checked.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstanceId(String);
+
+impl fmt::Debug for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InstanceId(..)")
+    }
+}
+
+impl InstanceId {
+    /// The instance ID of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::InstanceId`] when `text` is not 32 lowercase
+    /// hexadecimal digits in the groups 8-4-4-4-12, joined by hyphens.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        let bytes = text.as_bytes();
+        let valid = bytes.len() == UUID_BYTES
+            && bytes.iter().enumerate().all(|(at, byte)| {
+                if UUID_HYPHENS.contains(&at) {
+                    *byte == b'-'
+                } else {
+                    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+                }
+            });
+        if valid {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::InstanceId)
+        }
+    }
+
+    /// The instance ID's text, to compare byte for byte.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Whether `text` is a DNS name: 1 to 253 bytes of labels joined by dots,
+/// each 1 to 63 ASCII letters, digits or hyphens, not beginning or ending
+/// with a hyphen, the last not all digits (so that a malformed IPv4 address
+/// is not taken for a name); no trailing dot, no underscore.
+fn is_dns_name(text: &str) -> bool {
+    if text.is_empty() || text.len() > MAX_DNS_NAME_BYTES {
+        return false;
+    }
+    let labels_valid = text.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= MAX_DNS_LABEL_BYTES
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            && bytes.first() != Some(&b'-')
+            && bytes.last() != Some(&b'-')
+    });
+    labels_valid
+        && text
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// A port, 1 to 65535 in its shortest decimal form: no sign, no leading
+/// zero, no whitespace.
+fn parse_port(text: &str) -> Option<u16> {
+    match text.as_bytes() {
+        [b'1'..=b'9', rest @ ..] if rest.len() <= 4 && rest.iter().all(u8::is_ascii_digit) => {
+            text.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Mutants: the bracket branch dropped (an IPv6 endpoint refused); the
+    // colon check of an unbracketed host removed (`::1:443` split at its
+    // last colon); `rsplit_once` replaced by `split_once`.
+    #[test]
+    fn an_endpoint_is_host_colon_port() {
+        let cases: [(&str, Host, u16); 9] = [
+            (
+                "admin.example:8443",
+                Host::Dns("admin.example".into()),
+                8443,
+            ),
+            ("localhost:1", Host::Dns("localhost".into()), 1),
+            (
+                "Admin-1.Example.COM:65535",
+                Host::Dns("Admin-1.Example.COM".into()),
+                65535,
+            ),
+            ("127.0.0.1:443", Host::Ipv4(Ipv4Addr::LOCALHOST), 443),
+            ("[::1]:443", Host::Ipv6(Ipv6Addr::LOCALHOST), 443),
+            (
+                "[2001:db8::7]:8443",
+                Host::Ipv6("2001:db8::7".parse().unwrap()),
+                8443,
+            ),
+            (
+                "[::ffff:192.0.2.1]:443",
+                Host::Ipv6("::ffff:192.0.2.1".parse().unwrap()),
+                443,
+            ),
+            ("a:443", Host::Dns("a".into()), 443),
+            (
+                "xn--bcher-kva.example:443",
+                Host::Dns("xn--bcher-kva.example".into()),
+                443,
+            ),
+        ];
+        for (text, host, port) in cases {
+            let endpoint = Endpoint::parse(text).unwrap_or_else(|err| panic!("{text}: {err}"));
+            assert_eq!(endpoint.host(), &host, "{text}");
+            assert_eq!(endpoint.port(), port, "{text}");
+        }
+    }
+
+    // Mutants: the IPv6 parse inside the brackets replaced by any text;
+    // `is_dns_name` returning true; each of its label checks dropped.
+    #[test]
+    fn a_host_that_is_no_name_or_address_is_refused() {
+        let long_label = format!("{}.example:443", "a".repeat(64));
+        let long_name = format!("{}a:443", "a.".repeat(127));
+        for text in [
+            "",
+            ":443",
+            "admin.example",
+            // IPv6 without brackets, or not closed, or with a zone.
+            "::1:443",
+            "::1",
+            "2001:db8::7:8443",
+            "[::1:443",
+            "[::1]443",
+            "[::1]",
+            "[fe80::1%eth0]:443",
+            "[]:443",
+            "[127.0.0.1]:443",
+            "[admin.example]:443",
+            // Names that are not DNS names.
+            "admin..example:443",
+            ".admin.example:443",
+            "admin.example.:443",
+            "-admin.example:443",
+            "admin-.example:443",
+            "admin_1.example:443",
+            "admin example:443",
+            "admin.example/x:443",
+            "admin@example:443",
+            "user:pass@admin.example:443",
+            "https://admin.example:443",
+            "\u{e9}t\u{e9}.example:443",
+            long_label.as_str(),
+            long_name.as_str(),
+            // Malformed IPv4, refused as names: the last label is all
+            // digits.
+            "127.0.0.256:443",
+            "127.1:443",
+            "0127.0.0.1:443",
+            "1.2.3.4.5:443",
+        ] {
+            assert_eq!(Endpoint::parse(text), Err(ValueError::Endpoint), "{text:?}");
+        }
+        // 63 bytes a label, 253 bytes a name: the longest taken.
+        let label = format!("{}.example:443", "a".repeat(63));
+        assert!(Endpoint::parse(&label).is_ok());
+        let name = format!("{}a:443", "a.".repeat(126));
+        assert_eq!(name.len() - 4, 253);
+        assert!(Endpoint::parse(&name).is_ok());
+    }
+
+    // Mutants: the port's lower bound (0 taken), its leading-zero rule, its
+    // length bound and its digit check.
+    #[test]
+    fn the_port_is_1_to_65535_in_its_shortest_form() {
+        for (text, port) in [("h:1", 1), ("h:80", 80), ("h:65535", 65535), ("[::1]:9", 9)] {
+            assert_eq!(Endpoint::parse(text).map(|e| e.port()), Ok(port), "{text}");
+        }
+        for text in [
+            "h:",
+            "h:0",
+            "h:00",
+            "h:080",
+            "h:65536",
+            "h:99999",
+            "h:100000",
+            "h:-1",
+            "h:+1",
+            "h: 1",
+            "h:1 ",
+            "h:1a",
+            "h:0x10",
+            "[::1]:0",
+            "[::1]:65536",
+            "h:18446744073709551617",
+        ] {
+            assert_eq!(Endpoint::parse(text), Err(ValueError::Port), "{text:?}");
+        }
+    }
+
+    // Mutants: the IP branch removed (an address refused); the DNS check
+    // replaced by `true`; `of_host` mapping IPv6 to another address.
+    #[test]
+    fn a_server_name_is_a_dns_name_or_an_ip_address() {
+        assert_eq!(
+            ServerName::parse("admin.example"),
+            Ok(ServerName::Dns("admin.example".into()))
+        );
+        assert_eq!(
+            ServerName::parse("192.0.2.1"),
+            Ok(ServerName::Ip("192.0.2.1".parse().unwrap()))
+        );
+        assert_eq!(
+            ServerName::parse("2001:db8::7"),
+            Ok(ServerName::Ip("2001:db8::7".parse().unwrap()))
+        );
+        for text in [
+            "",
+            "[::1]",
+            "admin.example:443",
+            "admin..example",
+            "admin_x.example",
+            "1.2.3.256",
+            "fe80::1%eth0",
+            "admin.example.",
+        ] {
+            assert_eq!(
+                ServerName::parse(text),
+                Err(ValueError::ServerName),
+                "{text:?}"
+            );
+        }
+        for (endpoint, name) in [
+            ("admin.example:443", ServerName::Dns("admin.example".into())),
+            (
+                "192.0.2.1:443",
+                ServerName::Ip("192.0.2.1".parse().unwrap()),
+            ),
+            (
+                "[2001:db8::7]:443",
+                ServerName::Ip("2001:db8::7".parse().unwrap()),
+            ),
+        ] {
+            let endpoint = Endpoint::parse(endpoint).unwrap();
+            assert_eq!(ServerName::of_host(endpoint.host()), name);
+        }
+    }
+
+    // Mutants: the length check, the hyphen positions, the lowercase rule
+    // (upper case taken), the hexadecimal rule.
+    #[test]
+    fn an_instance_id_is_a_lowercase_hyphenated_uuid() {
+        for text in [
+            "019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            // Any version and variant: never parsed further.
+            "019a9f3c-5b2e-1c41-0d8e-0000000c1001",
+        ] {
+            assert_eq!(InstanceId::parse(text).unwrap().as_str(), text);
+        }
+        for text in [
+            "",
+            "019A9F3C-5B2E-7C41-9D8E-0000000C1001",
+            "019a9f3c-5b2e-7c41-9d8e-0000000C1001",
+            "019a9f3c5b2e7c419d8e0000000c1001",
+            "{019a9f3c-5b2e-7c41-9d8e-0000000c1001}",
+            "urn:uuid:019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+            "019a9f3c-5b2e-7c41-9d8e-0000000c100",
+            "019a9f3c-5b2e-7c41-9d8e-0000000c10011",
+            "019a9f3c-5b2e-7c41-9d8e0-000000c1001",
+            "019a9f3c-5b2e-7c41-9d8e-0000000c100g",
+            "019a9f3c_5b2e_7c41_9d8e_0000000c1001",
+            " 019a9f3c-5b2e-7c41-9d8e-0000000c1001",
+            "019a9f3c-5b2e-7c41-9d8e-0000000c1001\n",
+            "adm_019a9f3c5b2e7c419d8e0000000c1001",
+        ] {
+            assert_eq!(
+                InstanceId::parse(text),
+                Err(ValueError::InstanceId),
+                "{text:?}"
+            );
+        }
+    }
+
+    // Mutant: a `Debug` that prints the value (a derived one).
+    #[test]
+    fn no_value_is_shown() {
+        let endpoint = Endpoint::parse("sentinel-7f3a.example:8443").unwrap();
+        let v6 = Endpoint::parse("[2001:db8::7f3a]:8443").unwrap();
+        let name = ServerName::parse("sentinel-7f3a.example").unwrap();
+        let address = ServerName::parse("2001:db8::7f3a").unwrap();
+        let instance = InstanceId::parse("7f3a7f3a-5b2e-7c41-9d8e-0000000c1001").unwrap();
+        let shown = [
+            format!("{endpoint:?}"),
+            format!("{endpoint:#?}"),
+            format!("{v6:?}"),
+            format!("{:?}", endpoint.host()),
+            format!("{:?}", v6.host()),
+            format!("{name:?}"),
+            format!("{address:#?}"),
+            format!("{instance:?}"),
+            format!("{instance:#?}"),
+        ];
+        for text in &shown {
+            for needle in ["7f3a", "sentinel", "8443", "2001"] {
+                assert!(!text.contains(needle), "{text}");
+            }
+        }
+        assert_eq!(shown[0], "Endpoint(..)");
+        assert_eq!(shown[3], "Host(..)");
+        assert_eq!(shown[5], "ServerName(..)");
+        assert_eq!(shown[7], "InstanceId(..)");
+        for error in [
+            ValueError::Endpoint,
+            ValueError::Port,
+            ValueError::ServerName,
+            ValueError::InstanceId,
+        ] {
+            assert!(!error.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_default_waits_are_the_rulings() {
+        assert_eq!(DEFAULT_TOTAL_WAIT, Duration::from_secs(300));
+        assert_eq!(READ_IDLE_WAIT, Duration::from_secs(60));
+    }
+}
