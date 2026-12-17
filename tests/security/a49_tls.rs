@@ -10,8 +10,9 @@
 //! check of the credential's `trust_anchor_ref` (D5).
 //!
 //! **The fixture** ([`stage`]), one fresh database per test, the wire
-//! tests' (`a49_wire`'s `fixture`, whose helpers are private to it, so the
-//! rows are copied here: [`OPS`], [`plan`], [`READERS`]): the instance
+//! tests' (`a49_wire`'s `fixture`; its operations [`OPS`] and their [`plan`]
+//! are shared from it, its readers copied here as [`READERS`], whose rows
+//! differ by a leaf in place of a key's seed): the instance
 //! bootstrapped with `adm_first`, the instance `security_admin`; tenants
 //! `ten_a` and `ten_b`; `ten_a`'s two `trust_admin`s and `auditor` and
 //! `ten_b`'s `trust_admin` and `auditor`, with the wire tests' operator,
@@ -54,19 +55,16 @@ use serde_json::{Value, json};
 use skyoauth_scenarios::pg::TestDb;
 use skyoauth_service::persistence::{
     PgPool,
-    registry::{
-        self, AdminRole, BootstrapRequest, JsonObject, NewTenant, Status, bootstrap_instance,
-    },
+    registry::{self, AdminRole, BootstrapRequest, NewTenant, Status, bootstrap_instance},
 };
 
+use super::a49_wire::{OPS, Op, plan, seed_op};
 use super::ledger::{assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, oneshot_router,
     same_answer_modulo_date,
 };
-use super::wire_fixture::{
-    Answer, SeededOperation, assert_wire_error, at, get_with, seed_operation, wire_error,
-};
+use super::wire_fixture::{Answer, assert_wire_error, at, get_with, wire_error};
 use crate::harness::admin_tls::{
     Fixture as TlsFixture, Presentation, Request, client_config, credential_identity,
 };
@@ -97,100 +95,10 @@ fn instance_op_uri(operation: &str) -> String {
 // ---------------------------------------------------------------------------
 // The fixture
 
-/// One seeded operation.
-struct Op {
-    id: &'static str,
-    tenant: Option<&'static str>,
-    actor: &'static str,
-    kind: &'static str,
-}
-
-/// The wire tests' seeded operations (`a49_wire`'s `OPS`), every one
-/// pending and expiring a day after bootstrap, but `op_a9`:
-///
-/// - `op_i1`: an instance toggle by `adm_first`;
-/// - `op_ix`: an instance row of a tenant kind, which no path shows;
-/// - `op_a1`, `op_c1`: `ten_a`'s, by `adm_trust_a`; `op_c1` sorts after
-///   `ten_b`'s IDs;
-/// - `op_a2`: `ten_a`'s, by `adm_second_a`;
-/// - `op_a9`: an `approve` of `op_a1` in `ten_a`, by `adm_first`, consumed
-///   with no expiry (a kind outside the flow, which no path shows);
-/// - `op_b1`, `op_b2`: `ten_b`'s, by `adm_trust_b`.
-const OPS: [Op; 8] = [
-    Op {
-        id: "op_i1",
-        tenant: None,
-        actor: "adm_first",
-        kind: "instance_security_policy_update",
-    },
-    Op {
-        id: "op_ix",
-        tenant: None,
-        actor: "adm_first",
-        kind: "trust_source_create",
-    },
-    Op {
-        id: "op_a1",
-        tenant: Some("ten_a"),
-        actor: "adm_trust_a",
-        kind: "trust_source_create",
-    },
-    Op {
-        id: "op_a2",
-        tenant: Some("ten_a"),
-        actor: "adm_second_a",
-        kind: "trust_keyset_version_create",
-    },
-    Op {
-        id: "op_c1",
-        tenant: Some("ten_a"),
-        actor: "adm_trust_a",
-        kind: "trust_source_update",
-    },
-    Op {
-        id: "op_a9",
-        tenant: Some("ten_a"),
-        actor: "adm_first",
-        kind: "approve",
-    },
-    Op {
-        id: "op_b1",
-        tenant: Some("ten_b"),
-        actor: "adm_trust_b",
-        kind: "trust_source_create",
-    },
-    Op {
-        id: "op_b2",
-        tenant: Some("ten_b"),
-        actor: "adm_trust_b",
-        kind: "trust_keyset_version_create",
-    },
-];
-
 fn op(id: &str) -> &'static Op {
     OPS.iter()
         .find(|op| op.id == id)
         .unwrap_or_else(|| panic!("no operation {id}"))
-}
-
-/// The marker in the plan of every operation of `tenant` (`None`: the
-/// instance).
-fn plan_marker(tenant: Option<&str>) -> String {
-    match tenant {
-        Some(tenant) => format!("plan-of-{tenant}-only"),
-        None => "plan-of-the-instance-only".to_owned(),
-    }
-}
-
-/// The plan of `op`: its requester's credential and its tenant's marker.
-fn plan(op: &Op) -> JsonObject {
-    let Value::Object(plan) = json!({
-        "requester_credential_id": op.actor.replace("adm_", "crd_"),
-        "note": plan_marker(op.tenant),
-    }) else {
-        unreachable!()
-    };
-    plan
 }
 
 /// The instance ID [`stage`] bootstraps (`a49_wire`'s).
@@ -375,18 +283,7 @@ async fn stage() -> Stage {
         .await;
     }
     for op in &OPS {
-        seed_operation(
-            &pool,
-            &SeededOperation {
-                id: op.id,
-                tenant: op.tenant,
-                actor: op.actor,
-                kind: op.kind,
-                plan: plan(op),
-                approves: (op.kind == "approve").then_some("op_a1"),
-            },
-        )
-        .await;
+        seed_op(&pool, op).await;
     }
     let served_pool = db.pool_with_max_connections(SERVED_CONNECTIONS).await;
     let listener = ServedListener::start(&served_pool, BUNDLES).await;
