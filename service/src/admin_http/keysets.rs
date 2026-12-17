@@ -428,10 +428,10 @@ pub(super) async fn update(
 
 /// One page of a keyset's versions: each the object a write answers, and
 /// the cursor of the next page (the last ID) when a version follows the
-/// last one listed, else `null`. Unlike the operation lists, a full page
-/// with nothing behind it has `next` `null`, and a short page is not the
-/// last unless `next` is `null` (the page is also cut by
-/// [`VERSIONS_PAGE_BUDGET`]).
+/// last one listed, else `null`. As the operation lists, and unlike the
+/// operator lists, a full page with nothing behind it has `next` `null`,
+/// and a short page is not the last unless `next` is `null` (the page is
+/// also cut by [`VERSIONS_PAGE_BUDGET`]).
 #[derive(Debug, Serialize)]
 pub(super) struct VersionsPage {
     versions: Vec<KeysetVersionObject>,

@@ -1456,7 +1456,7 @@ async fn a49_neg_own_list_shows_nothing_of_the_other_tenant() {
                     reader.seed,
                     &list_uri(reader.tenant, &query),
                     &[*id],
-                    Some(*id),
+                    (index + 1 < reader.reads.len()).then_some(*id),
                     &format!("{} page {index}", reader.who),
                 )
                 .await;
