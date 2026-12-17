@@ -819,18 +819,18 @@ async fn each_operation_state_reaches_the_client_through_the_transport() {
 /// absolute path. Cargo sets `CARGO_BIN_EXE_<name>` only for the tests of
 /// the binary's own package, so the job that runs this target builds the
 /// binary (`cargo build -p skyoauth-operator --locked`) and sets this.
-const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
+pub(crate) const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
 
 /// The coreutils `timeout` every run of the binary goes through (this
 /// module is compiled on Linux only).
-const TIMEOUT: &str = "/usr/bin/timeout";
+pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 /// How long a run may take before `timeout` stops it with `SIGTERM`, and
 /// then how long until it sends `SIGKILL`: a hung binary ends the run
 /// with exit 124, outside 0 to 6, or, if it ignores `SIGTERM`, with
 /// `timeout` itself killed by `SIGKILL` (no exit code), so the test fails
 /// instead of hanging.
-const RUN_LIMIT: &str = "120s";
-const KILL_AFTER: &str = "10s";
+pub(crate) const RUN_LIMIT: &str = "120s";
+pub(crate) const KILL_AFTER: &str = "10s";
 
 /// The end of every `status` that succeeded.
 const STATUS_OK: &str = "result: ok; the service answered; status changes nothing\n";
@@ -843,7 +843,7 @@ const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 /// this first, and fails here when the variable is unset, empty or not an
 /// absolute path, or names no file: it never passes without running the
 /// binary.
-fn operator_bin() -> PathBuf {
+pub(crate) fn operator_bin() -> PathBuf {
     let how = "build it with `cargo build -p skyoauth-operator --locked` and set \
                SKYOAUTH_OPERATOR_BIN to the absolute path of target/debug/skyoauth-operator";
     let value = std::env::var_os(OPERATOR_BIN).unwrap_or_else(|| {
@@ -894,6 +894,48 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// Runs the binary `bin` with `arguments` under [`TIMEOUT`] with an empty
+/// environment, on this worker thread (a server on the test's runtime
+/// serves meanwhile), and checks it as every run of the binary is checked:
+/// an exit code from 0 to 6, and standard output and error that are
+/// printable ASCII only. Its exit code and both outputs; `command` names
+/// the run in a failure.
+pub(crate) fn run_checked(
+    bin: &Path,
+    arguments: &[OsString],
+    command: &str,
+) -> (i32, String, String) {
+    let output = call(|| {
+        Command::new(TIMEOUT)
+            .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
+            .arg(bin)
+            .args(arguments)
+            .env_clear()
+            .output()
+    })
+    .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
+    let code = output.status.code().unwrap_or_else(|| {
+        panic!(
+            "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
+                 and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
+            output.status
+        )
+    });
+    assert!(
+        (0..=6).contains(&code),
+        "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
+         it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
+         {:?}, stderr {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        code,
+        printable(output.stdout, "standard output", command),
+        printable(output.stderr, "standard error", command),
+    )
 }
 
 /// One run of the binary: its command, exit code and outputs.
@@ -978,35 +1020,11 @@ impl Workstation {
     /// ASCII only, and keeps the run.
     fn run(&mut self, arguments: Vec<OsString>) -> Run {
         let command = arguments[0].to_string_lossy().into_owned();
-        let bin = &self.bin;
-        let output = call(|| {
-            Command::new(TIMEOUT)
-                .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
-                .arg(bin)
-                .args(&arguments)
-                .env_clear()
-                .output()
-        })
-        .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
-        let code = output.status.code().unwrap_or_else(|| {
-            panic!(
-                "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
-                     and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
-                output.status
-            )
-        });
-        assert!(
-            (0..=6).contains(&code),
-            "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
-             it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
-             {:?}, stderr {:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let (code, stdout, stderr) = run_checked(&self.bin, &arguments, &command);
         let run = Run {
             code,
-            stdout: printable(output.stdout, "standard output", &command),
-            stderr: printable(output.stderr, "standard error", &command),
+            stdout,
+            stderr,
             command,
         };
         self.runs.push(run.clone());
