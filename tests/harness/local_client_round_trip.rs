@@ -819,18 +819,18 @@ async fn each_operation_state_reaches_the_client_through_the_transport() {
 /// absolute path. Cargo sets `CARGO_BIN_EXE_<name>` only for the tests of
 /// the binary's own package, so the job that runs this target builds the
 /// binary (`cargo build -p skyoauth-operator --locked`) and sets this.
-const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
+pub(crate) const OPERATOR_BIN: &str = "SKYOAUTH_OPERATOR_BIN";
 
 /// The coreutils `timeout` every run of the binary goes through (this
 /// module is compiled on Linux only).
-const TIMEOUT: &str = "/usr/bin/timeout";
+pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 /// How long a run may take before `timeout` stops it with `SIGTERM`, and
 /// then how long until it sends `SIGKILL`: a hung binary ends the run
 /// with exit 124, outside 0 to 6, or, if it ignores `SIGTERM`, with
 /// `timeout` itself killed by `SIGKILL` (no exit code), so the test fails
 /// instead of hanging.
-const RUN_LIMIT: &str = "120s";
-const KILL_AFTER: &str = "10s";
+pub(crate) const RUN_LIMIT: &str = "120s";
+pub(crate) const KILL_AFTER: &str = "10s";
 
 /// The end of every `status` that succeeded.
 const STATUS_OK: &str = "result: ok; the service answered; status changes nothing\n";
@@ -843,7 +843,7 @@ const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 /// this first, and fails here when the variable is unset, empty or not an
 /// absolute path, or names no file: it never passes without running the
 /// binary.
-fn operator_bin() -> PathBuf {
+pub(crate) fn operator_bin() -> PathBuf {
     let how = "build it with `cargo build -p skyoauth-operator --locked` and set \
                SKYOAUTH_OPERATOR_BIN to the absolute path of target/debug/skyoauth-operator";
     let value = std::env::var_os(OPERATOR_BIN).unwrap_or_else(|| {

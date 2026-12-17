@@ -94,10 +94,10 @@ pub(crate) const MIN_SERVED_CONNECTIONS: u32 = 3;
 
 /// A directory only this process's user can enter, removed with what it
 /// holds when dropped.
-struct PrivateDir(PathBuf);
+pub(crate) struct PrivateDir(PathBuf);
 
 impl PrivateDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "skyoauth-admin-tls-{}-{}",
@@ -114,7 +114,7 @@ impl PrivateDir {
     }
 
     /// Writes `text` into the file `name` of the directory: its path.
-    fn file(&self, name: &str, text: &str) -> PathBuf {
+    pub(crate) fn file(&self, name: &str, text: &str) -> PathBuf {
         let path = self.0.join(name);
         std::fs::write(&path, text)
             .unwrap_or_else(|err| panic!("the file {}: {err}", path.display()));
