@@ -37,7 +37,7 @@ const sh = (args, opts = {}) => spawnSync('sh', [SCRIPT, ...args], { encoding: '
 
 // The listing `summarize` reads by default: the stdout of `cargo nextest
 // list --message-format oneline --verbose` (nextest 0.9) for a run of the
-// five selections, shortened: the selected tests, then tests of the same
+// six selections, shortened: the selected tests, then tests of the same
 // binaries that the filterset leaves out, which end in ` (skipped)`. The
 // selected tests are the script's REQUIRED ones, one more of each
 // selection of a prefix (EXTRA, which no check requires by name), and as
@@ -137,7 +137,7 @@ function summarize(text, userns = '0', status = '0', list = LISTING, listStatus 
 }
 
 // What nextest 0.9 prints with --no-capture and CARGO_TERM_COLOR=never
-// (the lines the script reads, as in a real run of the five selections
+// (the lines the script reads, as in a real run of the six selections
 // as root): START and PASS lines (the counter padded as nextest pads it),
 // and the summary line, whose skipped count is the tests the filterset
 // leaves out.
@@ -174,11 +174,18 @@ const appended = (r) => {
 // holds `##[` anywhere (TryParse, the old syntax).
 const commands = (stdout) => stdout.split(/\r\n|\r|\n/).filter((l) => l.trimStart().startsWith('::') || l.includes('##['));
 const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const HEADING = '### Root-only tests: `local_transport`, operator `local_path` and `cli::sign::seed_file_protection_on_unix`, `harness::socket_path_fixture`, `serve_local_socket`\'s wrong-owner test';
+const HEADING = '### Root-only tests: `local_transport`, operator `local_path`, `cli::sign::seed_file_protection_on_unix` and `cli::remote::unix::a_key_file_of_another_owner_is_exit_3`, `harness::socket_path_fixture`, `serve_local_socket`\'s wrong-owner test';
 const SIGN_TEST = 'skyoauth-operator::operator cli::sign::seed_file_protection_on_unix';
+// The operator's other selection of one test: its file, its function, its
+// name as the listing prints it, and as a test `BINARY-ID NAME`.
+const REMOTE_FILE = 'operator/tests/cli/remote.rs';
+const REMOTE_FN = 'a_key_file_of_another_owner_is_exit_3';
+const REMOTE_NAME = `cli::remote::unix::${REMOTE_FN}`;
+const REMOTE_TEST = `skyoauth-operator::operator ${REMOTE_NAME}`;
 const LT = inSelection(selectionIndex('skyoauth-service::local_transport', ''));
 const OP = inSelection(selectionIndex('skyoauth-operator::operator', 'local_path::'));
 const SIGN = inSelection(selectionIndex('skyoauth-operator::operator', 'cli::sign::seed_file_protection_on_unix'));
+const REMOTE = inSelection(selectionIndex('skyoauth-operator::operator', REMOTE_NAME));
 const PG = inSelection(selectionIndex('skyoauth-scenarios::pg', 'harness::socket_path_fixture::'));
 const SLS_TEST = 'a_socket_directory_of_another_uid_refuses_the_start';
 const SLS = inSelection(selectionIndex('skyoauth-service::serve_local_socket', SLS_TEST));
@@ -186,6 +193,7 @@ const COUNTS =
   `- \`skyoauth-service::local_transport\`: ${LT} of ${LT} selected tests ran and passed (MIN_TESTS: ${minOf('skyoauth-service::local_transport', '')})\n` +
   `- \`skyoauth-operator::operator\` \`local_path::*\`: ${OP} of ${OP} selected tests ran and passed (MIN_TESTS: ${minOf('skyoauth-operator::operator', 'local_path::')})\n` +
   `- \`skyoauth-operator::operator\` \`cli::sign::seed_file_protection_on_unix\`: ${SIGN} of ${SIGN} selected tests ran and passed (MIN_TESTS: ${minOf('skyoauth-operator::operator', 'cli::sign::seed_file_protection_on_unix')})\n` +
+  `- \`skyoauth-operator::operator\` \`${REMOTE_NAME}\`: ${REMOTE} of ${REMOTE} selected tests ran and passed (MIN_TESTS: ${minOf('skyoauth-operator::operator', REMOTE_NAME)})\n` +
   `- \`skyoauth-scenarios::pg\` \`harness::socket_path_fixture::*\`: ${PG} of ${PG} selected tests ran and passed (MIN_TESTS: ${minOf('skyoauth-scenarios::pg', 'harness::socket_path_fixture::')})\n` +
   `- \`skyoauth-service::serve_local_socket\` \`${SLS_TEST}\`: ${SLS} of ${SLS} selected tests ran and passed (MIN_TESTS: ${minOf('skyoauth-service::serve_local_socket', SLS_TEST)})\n` +
   `- Required root-only tests (REQUIRED in scripts/ci/root-transport-run.sh): ${REQUIRED.length} of ${REQUIRED.length} ran and passed\n`;
@@ -1377,7 +1385,7 @@ describe('summarize', () => {
         `- nextest: ${SUMMARY} (the listing selects ${N} tests and leaves out 3 of the same binaries)\n` +
         COUNTS +
         '- User namespaces for the runner user (not root; `unshare --user --map-root-user --mount true`): allowed (exit 0)\n' +
-        '- Every selected test ran as root and passed, and none printed a notice: each root-only check of the `local_transport` integration target, of operator `local_path` and `cli::sign::seed_file_protection_on_unix`, of `harness::socket_path_fixture` and of `serve_local_socket`\'s wrong-owner test ran.\n',
+        '- Every selected test ran as root and passed, and none printed a notice: each root-only check of the `local_transport` integration target, of operator `local_path`, `cli::sign::seed_file_protection_on_unix` and `cli::remote::unix::a_key_file_of_another_owner_is_exit_3`, of `harness::socket_path_fixture` and of `serve_local_socket`\'s wrong-owner test ran.\n',
     );
   });
 
@@ -1575,7 +1583,7 @@ describe('summarize', () => {
     assert.equal(r.status, 0, r.stdout);
     assert.deepEqual(countNotices(r), [
       `::notice::Root-only tests: nextest ran ${N} (all passed: yes) and skipped 3; the listing selects ${N} and leaves out 3; passed per selection: ` +
-        `skyoauth-service::local_transport ${LT}/${LT}, skyoauth-operator::operator local_path::* ${OP}/${OP}, skyoauth-operator::operator cli::sign::seed_file_protection_on_unix ${SIGN}/${SIGN}, skyoauth-scenarios::pg harness::socket_path_fixture::* ${PG}/${PG}, skyoauth-service::serve_local_socket ${SLS_TEST} ${SLS}/${SLS}; ` +
+        `skyoauth-service::local_transport ${LT}/${LT}, skyoauth-operator::operator local_path::* ${OP}/${OP}, skyoauth-operator::operator cli::sign::seed_file_protection_on_unix ${SIGN}/${SIGN}, ${REMOTE_TEST} ${REMOTE}/${REMOTE}, skyoauth-scenarios::pg harness::socket_path_fixture::* ${PG}/${PG}, skyoauth-service::serve_local_socket ${SLS_TEST} ${SLS}/${SLS}; ` +
         `required root-only tests that ran and passed: ${REQUIRED.length} of ${REQUIRED.length}`,
     ]);
     assert.equal(r.lines.at(-1), countNotices(r)[0]);
@@ -1683,6 +1691,7 @@ describe('summarize', () => {
         `::error::\`skyoauth-service::local_transport\`: 0 of its ${LT} selected tests passed`,
         `::error::\`skyoauth-operator::operator\` \`local_path::*\`: 0 of its ${OP} selected tests passed`,
         `::error::\`skyoauth-operator::operator\` \`cli::sign::seed_file_protection_on_unix\`: 0 of its ${SIGN} selected tests passed`,
+        `::error::\`skyoauth-operator::operator\` \`${REMOTE_NAME}\`: 0 of its ${REMOTE} selected tests passed`,
         `::error::\`skyoauth-scenarios::pg\` \`harness::socket_path_fixture::*\`: 0 of its ${PG} selected tests passed`,
         `::error::\`skyoauth-service::serve_local_socket\` \`${SLS_TEST}\`: 0 of its ${SLS} selected tests passed`,
         ...REQUIRED.map((t) => requiredError(t, 'no PASS line')),
@@ -1762,6 +1771,7 @@ describe('summarize', () => {
       ['skyoauth-scenarios::pg', 'harness::socket_path_fixture::', '`skyoauth-scenarios::pg` `harness::socket_path_fixture::*`'],
       ['skyoauth-operator::operator', 'local_path::', '`skyoauth-operator::operator` `local_path::*`'],
       ['skyoauth-operator::operator', 'cli::sign::seed_file_protection_on_unix', '`skyoauth-operator::operator` `cli::sign::seed_file_protection_on_unix`'],
+      ['skyoauth-operator::operator', REMOTE_NAME, `\`skyoauth-operator::operator\` \`${REMOTE_NAME}\``],
       ['skyoauth-service::local_transport', '', '`skyoauth-service::local_transport`'],
     ]) {
       const i = selectionIndex(bin, prefix);
@@ -1821,7 +1831,7 @@ describe('summarize', () => {
     assert.deepEqual(errors(failed), [`::error::\`skyoauth-operator::operator\` \`local_path::*\`: ${OP - 1} of its ${OP} selected tests passed`]);
   });
 
-  test('a listing that selects a test outside the five selections fails', () => {
+  test('a listing that selects a test outside the six selections fails', () => {
     const outside = [
       'skyoauth-scenarios::pg a01_a_scenario_that_needs_the_database',
       'skyoauth-operator::operator local_path_other::a_test',
@@ -1829,6 +1839,8 @@ describe('summarize', () => {
       // that test's name starts.
       'skyoauth-operator::operator cli::sign::an_out_write_that_fails_is_exit_3',
       'skyoauth-operator::operator cli::sign::seed_file_protection_on_unix_too',
+      'skyoauth-operator::operator cli::remote::unix::a_key_file_not_read_as_required_is_exit_3',
+      `${REMOTE_TEST}_too`,
       'skyoauth-scenarios::pg harness::socket_path_fixture_other::a_test',
       'skyoauth-service::local_wire a_test',
     ];
@@ -1836,11 +1848,11 @@ describe('summarize', () => {
       const selected = [...SELECTED, t];
       const r = summarize(`${START}${passLines(selected)}     Summary [   1.000s] ${N + 1} tests run: ${N + 1} passed, 3 skipped\n`, '0', '0', listing(selected));
       assert.equal(r.status, 1, t);
-      assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the five selections: 1 (${t})`]);
+      assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the six selections: 1 (${t})`]);
     }
     const many = Array.from({ length: 7 }, (_, i) => `skyoauth-scenarios::pg a0${i}_x`);
     const r = summarize(`${START}${passLines([...SELECTED, ...many])}     Summary [   1.000s] ${N + many.length} tests run: ${N + many.length} passed, 3 skipped\n`, '0', '0', listing([...SELECTED, ...many]));
-    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the five selections: 7 (${many.slice(0, 5).join(', ')}, ...)`]);
+    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the six selections: 7 (${many.slice(0, 5).join(', ')}, ...)`]);
   });
 
   // A profile or filterset change that leaves out a test of a selection:
@@ -1853,6 +1865,7 @@ describe('summarize', () => {
       'skyoauth-scenarios::pg harness::socket_path_fixture::socket_path_fixture_cases_match_the_services_bind',
       'skyoauth-service::local_transport the_service_uid_cannot_redirect_a_bind',
       SIGN_TEST,
+      REMOTE_TEST,
     ]) {
       // A sibling that runs takes its place, so that its selection still
       // lists MIN_TESTS tests and the skipped mark is what fails; the one
@@ -1892,6 +1905,8 @@ describe('summarize', () => {
       'skyoauth-scenarios::pg harness::socket_path_fixture_more::z',
       'skyoauth-operator::operator cli::sign::an_out_write_that_fails_is_exit_3',
       'skyoauth-operator::operator cli::sign::seed_file_protection_on_unix_too',
+      'skyoauth-operator::operator cli::remote::unix::a_key_file_not_read_as_required_is_exit_3',
+      `${REMOTE_TEST}_too`,
     ];
     const line = `Summary [   1.000s] ${SELECTED.length} tests run: ${SELECTED.length} passed, ${leftOut.length} skipped`;
     const r = summarize(`${START}${passLines()}     ${line}\n`, '0', '0', listing(SELECTED, leftOut));
@@ -1936,7 +1951,7 @@ describe('summarize', () => {
     assert.equal(errors(r).length, 3, r.stdout);
   });
 
-  // Every NOTICE the five selections' sources print, through `summarize`:
+  // Every NOTICE the six selections' sources print, through `summarize`:
   // each is one of the two kinds the script's comment lists, so that a
   // notice added or reworded there is classified here before it can pass
   // as a warning where it should fail the step (or the reverse). The
@@ -1963,6 +1978,7 @@ describe('summarize', () => {
         'skyoauth-service::serve_local_socket service/tests/serve_local_socket.rs  only a_socket_directory_of_another_uid_refuses_the_start',
         'skyoauth-service::serve_local_socket service/tests/common/mod.rs common::',
         'skyoauth-operator::operator operator/tests/operator.rs ',
+        'skyoauth-operator::operator operator/tests/cli/remote.rs cli::remote:: only cli::remote::unix::a_key_file_of_another_owner_is_exit_3',
         'skyoauth-operator::operator operator/tests/cli/sign.rs cli::sign:: only cli::sign::seed_file_protection_on_unix',
         'skyoauth-operator::operator operator/tests/local_path/mod.rs local_path::',
         'skyoauth-operator::operator operator/tests/support/mod.rs support::',
@@ -2003,6 +2019,7 @@ describe('summarize', () => {
     for (const t of REQUIRED) assert.ok(selectionOfTest(t) >= 0, `${t} is in no selection`);
     // The one test a selection names is required: its notice fails the step.
     assert.ok(REQUIRED.includes(SIGN_TEST));
+    assert.ok(REQUIRED.includes(REMOTE_TEST));
   });
 
   test('a required test that is not listed and did not run fails, by name, though every count agrees', () => {
@@ -2065,22 +2082,32 @@ describe('summarize', () => {
     return { ...r, lines: r.stdout.split('\n').filter(Boolean) };
   };
 
-  test('the selection of the one test the operator\'s second selection names: dropped from SELECTIONS, the step fails', () => {
-    // Out of SELECTIONS, MIN_TESTS and REQUIRED: the listing's test is
-    // outside every selection.
-    const r = withScript((t) =>
-      t
-        .replace(`\n${SIGN_TEST}\n`, '\n')
-        .replace(`\n${SIGN_TEST} 1\n`, '\n')
-        .replace(`REQUIRED='${SIGN_TEST}\n`, "REQUIRED='"),
-    );
-    assert.equal(r.status, 1, r.stdout);
-    assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the five selections: 1 (${SIGN_TEST})`]);
-    // Out of SELECTIONS only: its MIN_TESTS entry has no selection, and
-    // REQUIRED still names it.
-    const only = withScript((t) => t.replace(`\n${SIGN_TEST}\n`, '\n'));
-    assert.equal(only.status, 1, only.stdout);
-    assert.deepEqual(errors(only), [`::error::the filterset selects tests outside the five selections: 1 (${SIGN_TEST})`]);
+  // The script's list NAME (SELECTIONS, MIN_TESTS, REQUIRED) without its
+  // line `line`, which it must hold.
+  const dropLine = (text, name, line) => {
+    const re = new RegExp(`^${name}='([^']*)'$`, 'm');
+    const lines = re.exec(text)[1].split('\n');
+    assert.ok(lines.includes(line), `${name} has no line ${line}`);
+    return text.replace(re, () => `${name}='${lines.filter((l) => l !== line).join('\n')}'`);
+  };
+
+  test('the selection of each one test the operator\'s second and third selections name: dropped from SELECTIONS, the step fails', () => {
+    for (const t of [SIGN_TEST, REMOTE_TEST]) {
+      // Out of SELECTIONS, MIN_TESTS and REQUIRED: the listing's test is
+      // outside every selection.
+      const r = withScript((s) => dropLine(dropLine(dropLine(s, 'SELECTIONS', t), 'MIN_TESTS', `${t} 1`), 'REQUIRED', t));
+      assert.equal(r.status, 1, r.stdout);
+      assert.deepEqual(errors(r), [`::error::the filterset selects tests outside the six selections: 1 (${t})`]);
+      // Out of SELECTIONS only: its MIN_TESTS entry has no selection, and
+      // REQUIRED still names it.
+      const only = withScript((s) => dropLine(s, 'SELECTIONS', t));
+      assert.equal(only.status, 1, only.stdout);
+      assert.deepEqual(errors(only), [`::error::the filterset selects tests outside the six selections: 1 (${t})`]);
+      // Out of REQUIRED only: every count still agrees, and the step passes
+      // (the REQUIRED test above keeps it in the list).
+      const unrequired = withScript((s) => dropLine(s, 'REQUIRED', t));
+      assert.equal(unrequired.status, 0, unrequired.stdout);
+    }
   });
 
   test('the not-root notice of `cli::sign::seed_file_protection_on_unix` fails the step through NOTICE_FAILS, and the mkfifo one warns', () => {
@@ -2096,6 +2123,32 @@ describe('summarize', () => {
     assert.equal(fifo.status, 0, fifo.stdout);
     assert.deepEqual(errors(fifo), []);
     assert.doesNotMatch(fifo.summary, COMPLETE);
+  });
+
+  // `remote status --key` of a file of another owner: the one notice of
+  // operator/tests/cli/remote.rs is that test's, in its selection, and
+  // fails the step (the same NOTICE_FAILS string as the seed file's).
+  test('the not-root notice of `cli::remote::unix::a_key_file_of_another_owner_is_exit_3` is that test\'s and fails the step through NOTICE_FAILS', () => {
+    const notices = sourceNotices().filter((n) => n.file === REMOTE_FILE);
+    assert.deepEqual(
+      notices.map(({ bin, path, fn, test: isTest, selected, text }) => `${bin} ${path}${fn} ${isTest} ${selected}: ${text}`),
+      [`${REMOTE_TEST} true true: NOTICE: not root: the other-owner case was NOT tried`],
+    );
+    const r = summarize(log(notices[0].text));
+    assert.equal(r.status, 1, r.stdout);
+    assert.deepEqual(errors(r), ['::error::a test printed a notice that its root-only cases did not run (not root: the other-owner case was NOT tried) although the step runs as root with SKYOAUTH_IT_PEER_USER set']);
+    assert.deepEqual(warnings(r), [`::warning::${notices[0].text}`]);
+    assert.doesNotMatch(r.summary, COMPLETE);
+    // A notice in a sibling test of that file does not run as root: it is
+    // not one of the selection's (the root-only scan catches a root-only
+    // one there).
+    withSources({ [REMOTE_FILE]: withLineIn(REMOTE_FILE, 'a_key_file_not_read_as_required_is_exit_3', '        eprintln!("NOTICE: no mkfifo: the named pipe case was NOT tried");') }, () =>
+      assert.deepEqual(sourceNotices().filter((n) => n.file === REMOTE_FILE).map((n) => n.fn), [REMOTE_FN]),
+    );
+    // In a helper of that file, which the selected test calls, it is.
+    withSources({ [REMOTE_FILE]: withLineIn(REMOTE_FILE, 'tls_fixture', '        eprintln!("NOTICE: no mkfifo: the named pipe case was NOT tried");') }, () =>
+      assert.deepEqual(sourceNotices().filter((n) => n.file === REMOTE_FILE).map((n) => n.fn).sort(), [REMOTE_FN, 'tls_fixture'].sort()),
+    );
   });
 });
 
@@ -2113,7 +2166,7 @@ const rootOnlyText = (t) => NOTICE_FAILS.some((f) => t.includes(f)) || /\bPEER_U
 // with or without a notice.
 const ROOT_BRANCH = /\b\w*uid\w*\b[\w().:]*\s*(?:==|!=)\s*(?:0|ROOT_UID)\b|\b(?:0|ROOT_UID)\s*(?:==|!=)\s*[\w().:&]*uid|\bis_root\s*\(/;
 
-// What is root-only outside the five selections, by the test function it
+// What is root-only outside the six selections, by the test function it
 // is in: each entry's `lines` are the source lines found there (trimmed),
 // and its reason says why it need not run in the root step. A finding
 // outside the selections that is not listed here, or listed with other
@@ -2198,7 +2251,7 @@ function rootOnlyProblems(findings = rootOnlyFindings()) {
   for (const [key, found] of groups) {
     const entry = ROOT_ALLOWLIST.find((e) => `${e.file} ${e.fn}` === key);
     if (!entry) {
-      for (const f of found) out.push(`${f.file}:${f.line}: ${f.kind} outside the five selections (${f.fn ? `fn ${f.fn}` : 'no function'}): ${f.source}: run it in a selection of the root step, or add it to ROOT_ALLOWLIST with the reason it need not run there`);
+      for (const f of found) out.push(`${f.file}:${f.line}: ${f.kind} outside the six selections (${f.fn ? `fn ${f.fn}` : 'no function'}): ${f.source}: run it in a selection of the root step, or add it to ROOT_ALLOWLIST with the reason it need not run there`);
     } else if (JSON.stringify(found.map((f) => f.source).sort()) !== JSON.stringify([...entry.lines].sort())) {
       out.push(`ROOT_ALLOWLIST: ${key}: it lists ${JSON.stringify(entry.lines)}, the source has ${JSON.stringify(found.map((f) => f.source))}`);
     }
@@ -2455,10 +2508,10 @@ describe('the workspace\'s Rust sources', () => {
     });
   });
 
-  // A test outside the five selections that says root-only cases
+  // A test outside the six selections that says root-only cases
   // did not run, or branches on root, never runs as root in CI: each one is
   // listed with its reason, so that a new one is a decision.
-  test('every root-only notice or branch outside the five selections is on ROOT_ALLOWLIST, with a reason', (t) => {
+  test('every root-only notice or branch outside the six selections is on ROOT_ALLOWLIST, with a reason', (t) => {
     const findings = rootOnlyFindings();
     assert.deepEqual(rootOnlyProblems(findings), []);
     for (const e of ROOT_ALLOWLIST) assert.ok(e.reason.length > 20, `${e.file} ${e.fn}: no reason`);
@@ -2477,20 +2530,31 @@ describe('the workspace\'s Rust sources', () => {
       findings.filter((f) => f.file === SIGN_FILE).map(({ kind, fn, selected }) => `${kind} ${fn} ${selected}`),
       [`a branch on root ${SIGN_FN} true`, `root-only text ${SIGN_FN} true`],
     );
+    assert.deepEqual(
+      findings.filter((f) => f.file === REMOTE_FILE).map(({ kind, fn, selected }) => `${kind} ${fn} ${selected}`),
+      [`a branch on root ${REMOTE_FN} true`, `root-only text ${REMOTE_FN} true`],
+    );
   });
 
   test('a new root-only notice or branch outside the selections fails, and so does a stale entry', () => {
     const swapped = 'service/src/local_transport/socket.rs';
     for (const [texts, re] of [
       // A NOTICE_FAILS notice in another target's test.
-      [{ [OTHER_TARGET]: withLineIn(OTHER_TARGET, firstTest(OTHER_TARGET), '    eprintln!("NOTICE: the owner check needs root: it was NOT tried");') }, /service\/tests\/jwk\.rs:\d+: root-only text outside the five selections .*the owner check needs root/],
+      [{ [OTHER_TARGET]: withLineIn(OTHER_TARGET, firstTest(OTHER_TARGET), '    eprintln!("NOTICE: the owner check needs root: it was NOT tried");') }, /service\/tests\/jwk\.rs:\d+: root-only text outside the six selections .*the owner check needs root/],
       // Beside the one test a selection names: in a sibling test, or in a
       // helper of its file, which other tests call too; and that test
       // renamed, so that no selection names it any more.
-      [{ [SIGN_FILE]: withLineIn(SIGN_FILE, 'an_out_write_that_fails_is_exit_3', '    eprintln!("NOTICE: not root: the other-owner case was NOT tried");') }, /operator\/tests\/cli\/sign\.rs:\d+: root-only text outside the five selections \(fn an_out_write_that_fails_is_exit_3\)/],
-      [{ [SIGN_FILE]: withLineIn(SIGN_FILE, 'an_out_write_that_fails_is_exit_3', '    if rustix::process::geteuid().as_raw() != 0 { return; }') }, /operator\/tests\/cli\/sign\.rs:\d+: a branch on root outside the five selections \(fn an_out_write_that_fails_is_exit_3\)/],
-      [{ [SIGN_FILE]: withLineIn(SIGN_FILE, 'seed_hex', '    eprintln!("NOTICE: running as root: x was NOT run");') }, /operator\/tests\/cli\/sign\.rs:\d+: root-only text outside the five selections \(fn seed_hex\)/],
-      [{ [SIGN_FILE]: edited(SIGN_FILE, `fn ${SIGN_FN}() {`, `fn ${SIGN_FN}_renamed() {`) }, new RegExp(`a branch on root outside the five selections \\(fn ${SIGN_FN}_renamed\\)`)],
+      [{ [SIGN_FILE]: withLineIn(SIGN_FILE, 'an_out_write_that_fails_is_exit_3', '    eprintln!("NOTICE: not root: the other-owner case was NOT tried");') }, /operator\/tests\/cli\/sign\.rs:\d+: root-only text outside the six selections \(fn an_out_write_that_fails_is_exit_3\)/],
+      [{ [SIGN_FILE]: withLineIn(SIGN_FILE, 'an_out_write_that_fails_is_exit_3', '    if rustix::process::geteuid().as_raw() != 0 { return; }') }, /operator\/tests\/cli\/sign\.rs:\d+: a branch on root outside the six selections \(fn an_out_write_that_fails_is_exit_3\)/],
+      [{ [SIGN_FILE]: withLineIn(SIGN_FILE, 'seed_hex', '    eprintln!("NOTICE: running as root: x was NOT run");') }, /operator\/tests\/cli\/sign\.rs:\d+: root-only text outside the six selections \(fn seed_hex\)/],
+      [{ [SIGN_FILE]: edited(SIGN_FILE, `fn ${SIGN_FN}() {`, `fn ${SIGN_FN}_renamed() {`) }, new RegExp(`a branch on root outside the six selections \\(fn ${SIGN_FN}_renamed\\)`)],
+      // The same beside the operator's other one test, in its inline
+      // `unix` module.
+      [{ [REMOTE_FILE]: withLineIn(REMOTE_FILE, 'a_key_file_not_read_as_required_is_exit_3', '        eprintln!("NOTICE: not root: the other-owner case was NOT tried");') }, /operator\/tests\/cli\/remote\.rs:\d+: root-only text outside the six selections \(fn a_key_file_not_read_as_required_is_exit_3\)/],
+      [{ [REMOTE_FILE]: withLineIn(REMOTE_FILE, 'a_key_file_not_read_as_required_is_exit_3', '        if rustix::process::geteuid().as_raw() != 0 { return; }') }, /operator\/tests\/cli\/remote\.rs:\d+: a branch on root outside the six selections \(fn a_key_file_not_read_as_required_is_exit_3\)/],
+      [{ [REMOTE_FILE]: withLineIn(REMOTE_FILE, 'remote_status_takes_each_conn_flag_once', '    eprintln!("NOTICE: not root: the other-owner case was NOT tried");') }, /operator\/tests\/cli\/remote\.rs:\d+: root-only text outside the six selections \(fn remote_status_takes_each_conn_flag_once\)/],
+      [{ [REMOTE_FILE]: withLineIn(REMOTE_FILE, 'remote', '    eprintln!("NOTICE: running as root: x was NOT run");') }, /operator\/tests\/cli\/remote\.rs:\d+: root-only text outside the six selections \(fn remote\)/],
+      [{ [REMOTE_FILE]: edited(REMOTE_FILE, `fn ${REMOTE_FN}() {`, `fn ${REMOTE_FN}_renamed() {`) }, new RegExp(`a branch on root outside the six selections \\(fn ${REMOTE_FN}_renamed\\)`)],
       [{ [OTHER_TARGET]: withLineIn(OTHER_TARGET, firstTest(OTHER_TARGET), '    eprintln!("skipped: this needs root");') }, /root-only text outside/],
       [{ [OPERATOR_OTHER]: withLineIn(OPERATOR_OTHER, firstTest(OPERATOR_OTHER), '    if std::env::var("SKYOAUTH_IT_PEER_USER").is_err() { return; }') }, /operator\/tests\/challenge\/mod\.rs:\d+: root-only text outside/],
       [{ [OPERATOR_OTHER]: withLineIn(OPERATOR_OTHER, firstTest(OPERATOR_OTHER), '    let _ = PEER_USER_VAR;') }, /the peer user variable outside/],
@@ -2512,6 +2576,7 @@ describe('the workspace\'s Rust sources', () => {
     const lt = 'service/tests/local_transport.rs';
     withSources({ [lt]: withLineIn(lt, firstTest(lt), '    eprintln!("NOTICE: the owner check needs root: it was NOT tried");') }, () => assert.deepEqual(rootOnlyProblems(), []));
     withSources({ [SIGN_FILE]: withLineIn(SIGN_FILE, SIGN_FN, '    if rustix::process::geteuid().as_raw() != 0 { return; }') }, () => assert.deepEqual(rootOnlyProblems(), []));
+    withSources({ [REMOTE_FILE]: withLineIn(REMOTE_FILE, REMOTE_FN, '        if rustix::process::geteuid().as_raw() != 0 { return; }') }, () => assert.deepEqual(rootOnlyProblems(), []));
   });
 
   test('no notice is built where the literal scan cannot see it; the macros that could are allowlisted', () => {
@@ -2543,7 +2608,7 @@ describe('the workspace\'s Rust sources', () => {
     }
     // An included file's notices are scanned like a module's.
     withSources({ [OTHER_TARGET]: `${read(OTHER_TARGET)}\ninclude!("extra.rs");\n`, 'service/tests/extra.rs': '#[test]\nfn extra() {\n    eprintln!("NOTICE: the owner check needs root: it was NOT tried");\n}\n' }, () =>
-      assert.match(rootOnlyProblems().join('\n'), /service\/tests\/extra\.rs:3: root-only text outside the five selections \(fn extra\)/),
+      assert.match(rootOnlyProblems().join('\n'), /service\/tests\/extra\.rs:3: root-only text outside the six selections \(fn extra\)/),
     );
   });
 
@@ -2566,16 +2631,16 @@ describe('the workspace\'s Rust sources', () => {
     for (const [texts, re] of [
       // In a test target outside the selections: a helper of its own, a
       // shared support module's, or code outside any function.
-      [{ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\n${helper()}\n` }, /operator\/tests\/challenge\/mod\.rs:\d+: a branch on root outside the five selections \(fn as_root_helper\)/],
-      [{ 'operator/tests/support/mod.rs': `${read('operator/tests/support/mod.rs')}\n${helper('pub ')}\n` }, /operator\/tests\/support\/mod\.rs:\d+: a branch on root outside the five selections \(fn as_root_helper\)/],
-      [{ [OTHER_TARGET]: `${read(OTHER_TARGET)}\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| rustix::process::geteuid().is_root());\n` }, /service\/tests\/jwk\.rs:\d+: a branch on root outside the five selections \(no function\)/],
+      [{ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\n${helper()}\n` }, /operator\/tests\/challenge\/mod\.rs:\d+: a branch on root outside the six selections \(fn as_root_helper\)/],
+      [{ 'operator/tests/support/mod.rs': `${read('operator/tests/support/mod.rs')}\n${helper('pub ')}\n` }, /operator\/tests\/support\/mod\.rs:\d+: a branch on root outside the six selections \(fn as_root_helper\)/],
+      [{ [OTHER_TARGET]: `${read(OTHER_TARGET)}\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| rustix::process::geteuid().is_root());\n` }, /service\/tests\/jwk\.rs:\d+: a branch on root outside the six selections \(no function\)/],
       // A helper of the file of the one test a selection names, which
       // other tests of that file call too.
-      [{ [SIGN_FILE]: `${read(SIGN_FILE)}\n${helper()}\n` }, /operator\/tests\/cli\/sign\.rs:\d+: a branch on root outside the five selections \(fn as_root_helper\)/],
+      [{ [SIGN_FILE]: `${read(SIGN_FILE)}\n${helper()}\n` }, /operator\/tests\/cli\/sign\.rs:\d+: a branch on root outside the six selections \(fn as_root_helper\)/],
       // A helper in a library's unit test module.
-      [{ [socket]: after(socket, 'a_leftover_directory_keeps_what_a_bind_did_not_put_there', helper('    ')) }, /local_transport\/socket\.rs:\d+: a branch on root outside the five selections \(fn as_root_helper\)/],
+      [{ [socket]: after(socket, 'a_leftover_directory_keeps_what_a_bind_did_not_put_there', helper('    ')) }, /local_transport\/socket\.rs:\d+: a branch on root outside the six selections \(fn as_root_helper\)/],
       // A helper that prints a root-only notice.
-      [{ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\nfn skip_note() {\n    eprintln!("NOTICE: running as root: x was NOT run");\n}\n` }, /operator\/tests\/challenge\/mod\.rs:\d+: root-only text outside the five selections \(fn skip_note\)/],
+      [{ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\nfn skip_note() {\n    eprintln!("NOTICE: running as root: x was NOT run");\n}\n` }, /operator\/tests\/challenge\/mod\.rs:\d+: root-only text outside the six selections \(fn skip_note\)/],
     ]) {
       withSources(texts, () => assert.match(rootOnlyProblems().join('\n'), re));
     }
@@ -2589,9 +2654,9 @@ describe('the workspace\'s Rust sources', () => {
     // A helper of a selection's module visible outside it is in no
     // selection: a test outside them (here `support`'s callers) can call it.
     for (const vis of ['pub ', 'pub(crate) ', 'pub(super) ', 'pub(in crate) ', 'pub(in super) ']) {
-      withSources({ [lp]: `${read(lp)}\n${helper(vis)}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /operator\/tests\/local_path\/mod\.rs:\d+: a branch on root outside the five selections \(fn as_root_helper\)/, vis));
+      withSources({ [lp]: `${read(lp)}\n${helper(vis)}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /operator\/tests\/local_path\/mod\.rs:\d+: a branch on root outside the six selections \(fn as_root_helper\)/, vis));
     }
-    withSources({ [lp]: `${read(lp)}\nimpl Roles {\n    pub(crate) fn as_root(uid: u32) -> bool {\n        uid == 0\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /a branch on root outside the five selections \(fn as_root\)/));
+    withSources({ [lp]: `${read(lp)}\nimpl Roles {\n    pub(crate) fn as_root(uid: u32) -> bool {\n        uid == 0\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /a branch on root outside the six selections \(fn as_root\)/));
     withSources({ [socket]: `${read(socket)}\npub fn as_root_in_the_library() -> bool { rustix::process::geteuid().as_raw() == 0 }\n` }, () => assert.deepEqual(rootOnlyProblems(), []));
   });
 
@@ -2608,7 +2673,7 @@ describe('the workspace\'s Rust sources', () => {
     const lt = 'service/tests/local_transport.rs';
     const branch = 'rustix::process::geteuid().as_raw() == 0';
     const plus = (file, text) => ({ [file]: `${read(file)}\n${text}` });
-    const outside = (name) => new RegExp(`operator/tests/local_path/mod\\.rs:\\d+: a branch on root outside the five selections \\(${name}\\)`);
+    const outside = (name) => new RegExp(`operator/tests/local_path/mod\\.rs:\\d+: a branch on root outside the six selections \\(${name}\\)`);
     for (const [texts, re] of [
       // A trait impl's method (no visibility of its own) of a type visible
       // in the whole crate, or of a type not declared in the file; a
@@ -2627,7 +2692,7 @@ describe('the workspace\'s Rust sources', () => {
       [plus(lp, `fn as_root_helper() -> bool {\n    ${branch}\n}\nfn middle() -> bool {\n    as_root_helper()\n}\npub(crate) fn wrapper() -> bool {\n    middle()\n}\n`), outside('fn as_root_helper')],
       [plus(lp, `fn as_root_helper() -> bool {\n    ${branch}\n}\npub static WRAPPED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(as_root_helper);\n`), outside('fn as_root_helper')],
       // A helper of the pg target's selected module visible in the target.
-      [plus('tests/harness/socket_path_fixture.rs', `pub(crate) fn as_root_helper() -> bool {\n    ${branch}\n}\n`), /tests\/harness\/socket_path_fixture\.rs:\d+: a branch on root outside the five selections \(fn as_root_helper\)/],
+      [plus('tests/harness/socket_path_fixture.rs', `pub(crate) fn as_root_helper() -> bool {\n    ${branch}\n}\n`), /tests\/harness\/socket_path_fixture\.rs:\d+: a branch on root outside the six selections \(fn as_root_helper\)/],
     ]) {
       withSources(texts, () => assert.match(rootOnlyProblems().join('\n'), re, Object.values(texts)[0].slice(-160)));
     }
@@ -2714,8 +2779,8 @@ describe('the workspace\'s Rust sources', () => {
     ]) {
       withSources({ [bin]: `${read(bin)}\n${text}` }, () => assert.match(notInATargetProblems().join('\n'), re, text));
     }
-    withSources({ [socket]: `${read(socket)}\n#[cfg(test)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the five selections \(no function\)/));
-    withSources({ [socket]: `${read(socket)}\n#[cfg(all(unix, test))]\nmod more {\n    fn as_root() -> bool {\n        ${branch}\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the five selections \(fn as_root\)/));
+    withSources({ [socket]: `${read(socket)}\n#[cfg(test)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the six selections \(no function\)/));
+    withSources({ [socket]: `${read(socket)}\n#[cfg(all(unix, test))]\nmod more {\n    fn as_root() -> bool {\n        ${branch}\n    }\n}\n` }, () => assert.match(rootOnlyProblems().join('\n'), /socket\.rs:\d+: a branch on root outside the six selections \(fn as_root\)/));
     for (const attr of ['#[cfg_attr(unix, allow(dead_code), test)]', '#[cfg_attr(unix, cfg_attr(unix, test))]']) {
       withSources({ [lp]: `${read(lp)}\n${attr}\nfn c() {}\n` }, () => assert.throws(() => minProblems(), /applies a test attribute under a condition/, attr));
     }
@@ -2971,7 +3036,7 @@ describe('the workspace\'s Rust sources', () => {
       [chain('pub(in crate::local_path) ', 'pub(crate) '), 'hidden'],
       [guard('pub '), 'drop'],
     ]) {
-      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the five selections \\(fn ${name}\\)`), text));
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the six selections \\(fn ${name}\\)`), text));
     }
     // An inherent method runs only where it is called: naming its type is
     // no call.
@@ -3004,7 +3069,7 @@ describe('the workspace\'s Rust sources', () => {
       `mod a {\n${indented(`pub(super) struct Guard;\n${drop}`)}}\nmod b {\n${indented(`type Guard = super::a::Guard;\n${armedIn()}`)}}\n`,
       `mod a {\n${indented(`pub(super) struct Guard;\n${armedIn()}`)}}\nmod b {\n${indented(`type Guard = super::a::Guard;\n${drop}`)}}\n`,
     ]) {
-      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the five selections \(fn drop\)/, text));
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the six selections \(fn drop\)/, text));
     }
     // The same with the other `Guard` in a module file of its own.
     withSources({ [lp]: `${read(lp)}\nmod extra;\nstruct Guard;\n${drop}`, 'operator/tests/local_path/extra.rs': `struct Guard;\n${armedIn()}` }, () => assert.deepEqual(rootOnlyProblems(), []));
@@ -3023,12 +3088,12 @@ describe('the workspace\'s Rust sources', () => {
       [`mod mac {\n    #![cfg(target_os = "macos")]\n    fn helper() -> bool {\n        ${branch}\n    }\n}\n`, 'fn helper'],
       [`#[cfg(windows)]\nstatic AS_ROOT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| ${branch});\n`, 'no function'],
     ]) {
-      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the five selections \\(${name}\\)`), text));
+      withSources({ [lp]: `${read(lp)}\n${text}` }, () => assert.match(rootOnlyProblems().join('\n'), new RegExp(`local_path/mod\\.rs:\\d+: a branch on root outside the six selections \\(${name}\\)`), text));
     }
     withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "linux")]\n#[test]\nfn linux_only() {\n    if ${branch} {}\n}\n` }, () => assert.deepEqual(rootOnlyProblems(), []));
     // The module file's own cfg: `local_path` compiled out.
     const root = 'operator/tests/operator.rs';
-    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(windows)]\nmod local_path;') }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the five selections \(fn of\)/));
+    withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(windows)]\nmod local_path;') }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the six selections \(fn of\)/));
   });
 
   // Review of #241, R3: `#[cfg_attr(P, cfg(Q))]` is `#[cfg(Q)]` where P
@@ -3109,7 +3174,7 @@ describe('the workspace\'s Rust sources', () => {
     }
     withSources({ [root]: edited(root, '#[cfg(unix)]\nmod local_path;', '#[cfg(false)]\nmod local_path;') }, () => assert.equal(count(), 0));
     const helper = (attr) => `${attr}\nfn helper() -> bool {\n    rustix::process::geteuid().as_raw() == 0\n}\n`;
-    withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(unix, cfg(windows))]')}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the five selections \(fn helper\)/));
+    withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(unix, cfg(windows))]')}` }, () => assert.match(rootOnlyProblems().join('\n'), /local_path\/mod\.rs:\d+: a branch on root outside the six selections \(fn helper\)/));
     withSources({ [lp]: `${read(lp)}\n${helper('#[cfg_attr(windows, cfg(windows))]')}` }, () => assert.deepEqual(rootOnlyProblems(), []));
   });
 
@@ -3122,14 +3187,14 @@ describe('the workspace\'s Rust sources', () => {
     const branch = 'rustix::process::geteuid().as_raw() == 0';
     const extra = 'service/src/root_extra.rs';
     const helper = `pub fn as_root() -> bool {\n    ${branch}\n}\n`;
-    withSources({ [lib]: `${read(lib)}\n#[cfg(test)]\nmod root_extra;\n`, [extra]: helper }, () => assert.match(rootOnlyProblems().join('\n'), /service\/src\/root_extra\.rs:2: a branch on root outside the five selections \(fn as_root\)/));
+    withSources({ [lib]: `${read(lib)}\n#[cfg(test)]\nmod root_extra;\n`, [extra]: helper }, () => assert.match(rootOnlyProblems().join('\n'), /service\/src\/root_extra\.rs:2: a branch on root outside the six selections \(fn as_root\)/));
     withSources({ [lib]: `${read(lib)}\n#[cfg(not(test))]\nmod root_extra;\n`, [extra]: helper }, () => assert.deepEqual(rootOnlyProblems(), []));
-    withSources({ [lib]: `${read(lib)}\nmod root_extra;\n`, [extra]: `#![cfg(test)]\n${helper}` }, () => assert.match(rootOnlyProblems().join('\n'), /root_extra\.rs:3: a branch on root outside the five selections/));
+    withSources({ [lib]: `${read(lib)}\nmod root_extra;\n`, [extra]: `#![cfg(test)]\n${helper}` }, () => assert.match(rootOnlyProblems().join('\n'), /root_extra\.rs:3: a branch on root outside the six selections/));
     // A macro_rules! body: in no unit, by its module.
     const lp = 'operator/tests/local_path/mod.rs';
     const macro = `macro_rules! as_root {\n    () => {\n        ${branch}\n    };\n}\n`;
     withSources({ [lp]: `${read(lp)}\n${macro}` }, () => assert.deepEqual(rootOnlyProblems(), []));
-    withSources({ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\n${macro}` }, () => assert.match(rootOnlyProblems().join('\n'), /challenge\/mod\.rs:\d+: a branch on root outside the five selections \(no function\)/));
+    withSources({ [OPERATOR_OTHER]: `${read(OPERATOR_OTHER)}\n${macro}` }, () => assert.match(rootOnlyProblems().join('\n'), /challenge\/mod\.rs:\d+: a branch on root outside the six selections \(no function\)/));
     // The cfg of a one-line item does not reach the next item at its
     // indentation: the generator after it is still read.
     withSources({ [lp]: `${read(lp)}\n#[cfg(target_os = "macos")]\nconst MAC: u8 = 1;\n#[rstest]\nfn r() {}\n` }, () => assert.throws(() => minProblems(), /#\[rstest\] generates tests/));
@@ -3406,6 +3471,8 @@ describe('the workspace\'s Rust sources', () => {
     // `#[cfg(unix)]` (above its `#[test]`).
     assert.deepEqual(sourceTests('skyoauth-operator::operator', `cli::sign::${SIGN_FN}`), [`cli::sign::${SIGN_FN}`]);
     assert.deepEqual(functions(SIGN_FILE).find((f) => f.name === SIGN_FN).cfgs, ['unix']);
+    // The other, in the `#[cfg(unix)]` module `unix` of its file.
+    assert.deepEqual(sourceTests('skyoauth-operator::operator', REMOTE_NAME), [REMOTE_NAME]);
     // `local_transport` has one test that does not compile on Linux.
     assert.ok(!sourceTests('skyoauth-service::local_transport', '').includes('a_socket_path_over_the_limit_is_refused'));
   });
@@ -3435,19 +3502,22 @@ describe('the workspace\'s Rust sources', () => {
     // The one test a selection names: deleted, compiled out or renamed,
     // its selection has no test in the sources (MIN_TESTS 1); the other
     // selection of its binary is unchanged.
-    {
-      const g = functions(SIGN_FILE).find((x) => x.name === SIGN_FN);
-      const own = read(SIGN_FILE).split('\n');
+    for (const [one, fn, name] of [
+      [SIGN_FILE, SIGN_FN, `cli::sign::${SIGN_FN}`],
+      [REMOTE_FILE, REMOTE_FN, REMOTE_NAME],
+    ]) {
+      const g = functions(one).find((x) => x.name === fn);
+      const own = read(one).split('\n');
       const at = own.slice(0, g.start).findLastIndex((l) => /^\s*#\[test\]$/.test(l));
-      assert.ok(at >= 0 && at >= g.start - 3, 'no #[test] right above it');
-      const none = `skyoauth-operator::operator cli::sign::${SIGN_FN}: 0 tests in the sources, MIN_TESTS says 1: set it to 0`;
+      assert.ok(at >= 0 && at >= g.start - 3, `${one}: no #[test] right above ${fn}`);
+      const none = `skyoauth-operator::operator ${name}: 0 tests in the sources, MIN_TESTS says 1: set it to 0`;
       for (const text of [
         [...own.slice(0, at), ...own.slice(at + 1)].join('\n'),
         [...own.slice(0, at), '#[cfg(any())]', ...own.slice(at)].join('\n'),
         [...own.slice(0, at), '#[cfg(windows)]', ...own.slice(at)].join('\n'),
-        edited(SIGN_FILE, `fn ${SIGN_FN}() {`, `fn ${SIGN_FN}_renamed() {`),
+        edited(one, `fn ${fn}() {`, `fn ${fn}_renamed() {`),
       ]) {
-        withSources({ [SIGN_FILE]: text }, () => assert.deepEqual(minProblems(), [none]));
+        withSources({ [one]: text }, () => assert.deepEqual(minProblems(), [none]));
       }
     }
     // A cfg it cannot evaluate, or a test attribute it does not see on a
@@ -3881,7 +3951,12 @@ describe('the service-nextest job in ci.yml', () => {
       [(b) => b.replace(' | (package(skyoauth-operator) & binary(operator) & test(/^cli::sign::seed_file_protection_on_unix$/))', ''), /is not the script's SELECTIONS/],
       [(b) => b.replace('test(/^cli::sign::seed_file_protection_on_unix$/)', 'test(/^cli::sign::/)'), /is not the script's SELECTIONS/],
       [(b) => b.replace('test(/^cli::sign::seed_file_protection_on_unix$/)', 'test(/^cli::sign::seed_file_protection_on_unix/)'), /is not the script's SELECTIONS/],
-      // The one test of `serve_local_socket` the fifth selection names:
+      // The operator's other one test: dropped, widened to its module or
+      // to the names it starts.
+      [(b) => b.replace(` | (package(skyoauth-operator) & binary(operator) & test(/^${REMOTE_NAME}$/))`, ''), /is not the script's SELECTIONS/],
+      [(b) => b.replace(`test(/^${REMOTE_NAME}$/)`, 'test(/^cli::remote::/)'), /is not the script's SELECTIONS/],
+      [(b) => b.replace(`test(/^${REMOTE_NAME}$/)`, `test(/^${REMOTE_NAME}/)`), /is not the script's SELECTIONS/],
+      // The one test of `serve_local_socket` the sixth selection names:
       // dropped, or widened to its whole target (database tests that need
       // no root); its target not built; its package named twice.
       [(b) => b.replace(' | (package(skyoauth-service) & binary(serve_local_socket) & test(/^a_socket_directory_of_another_uid_refuses_the_start$/))', ''), /is not the script's SELECTIONS/],
@@ -3927,11 +4002,12 @@ describe('the service-nextest job in ci.yml', () => {
       assert.match(problems(changed).join('\n'), re);
     }
     // SELECTIONS without a selection the filterset has (the one test the
-    // operator's second selection names, its `local_path`, or the one test
-    // of `serve_local_socket`), or with one
+    // operator's second or third selection names, its `local_path`, or the
+    // one test of `serve_local_socket`), or with one
     // more, are out of step with the step too.
     for (const selections of [
       SELECTIONS.filter(([, prefix]) => prefix !== 'cli::sign::seed_file_protection_on_unix'),
+      SELECTIONS.filter(([, prefix]) => prefix !== REMOTE_NAME),
       SELECTIONS.filter(([, prefix]) => prefix !== 'local_path::'),
       SELECTIONS.filter(([, prefix]) => prefix !== SLS_TEST),
       [...SELECTIONS, ['skyoauth-operator::operator', 'cli::sign::out_is_created_new_or_not_at_all']],

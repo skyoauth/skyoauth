@@ -59,7 +59,7 @@
 #       or has no `PASS` (or `LEAK`) line (one error each, naming it); or
 #       when a notice holds one of the NOTICE_FAILS strings below; else
 #       0. Only a run with none of these and no notice at all is summarized
-#       as complete, and only for what it ran: the five selections (not,
+#       as complete, and only for what it ran: the six selections (not,
 #       say, the service library's own root-only tests). Last, it prints
 #       one `::notice::` annotation with the counts (nextest's, the
 #       listing's, each selection's and REQUIRED's), built from numbers and
@@ -73,12 +73,15 @@
 # (.github/workflows/ci.yml) selects exactly these (`test(/^PREFIX/)`, or
 # `test(/^NAME$/)` for one test); the self-test checks that the two agree.
 # The operator's `cli::sign::seed_file_protection_on_unix` is one test of
-# its `cli::sign` module: only it, not its siblings, is run as root (its
-# other-owner case needs root; the operator's normal run, not root, runs
-# the rest of it).
+# its `cli::sign` module, and `cli::remote::unix::a_key_file_of_another_owner_is_exit_3`
+# one test of its `cli::remote` module: only they, not their siblings, are
+# run as root (the other-owner case of each, a `--seed-file` of `sign` and a
+# `--key` of `remote status`, needs root; the operator's normal run, not
+# root, runs the rest of them).
 SELECTIONS='skyoauth-service::local_transport
 skyoauth-operator::operator local_path::
 skyoauth-operator::operator cli::sign::seed_file_protection_on_unix
+skyoauth-operator::operator cli::remote::unix::a_key_file_of_another_owner_is_exit_3
 skyoauth-scenarios::pg harness::socket_path_fixture::
 skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start'
 #
@@ -96,6 +99,7 @@ skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_t
 MIN_TESTS='skyoauth-service::local_transport 73
 skyoauth-operator::operator local_path:: 11
 skyoauth-operator::operator cli::sign::seed_file_protection_on_unix 1
+skyoauth-operator::operator cli::remote::unix::a_key_file_of_another_owner_is_exit_3 1
 skyoauth-scenarios::pg harness::socket_path_fixture:: 5
 skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_the_start 1'
 #
@@ -106,7 +110,8 @@ skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_t
 # derives this list from the selections' sources: the test around each
 # notice that holds a NOTICE_FAILS string or the peer user variable, or
 # that says it needs root.
-REQUIRED='skyoauth-operator::operator cli::sign::seed_file_protection_on_unix
+REQUIRED='skyoauth-operator::operator cli::remote::unix::a_key_file_of_another_owner_is_exit_3
+skyoauth-operator::operator cli::sign::seed_file_protection_on_unix
 skyoauth-operator::operator local_path::socket_path_cases_match_check_socket
 skyoauth-operator::operator local_path::the_socket_must_be_the_expected_owners
 skyoauth-scenarios::pg harness::socket_path_fixture::socket_path_fixture_cases_match_the_services_bind
@@ -144,8 +149,11 @@ skyoauth-service::serve_local_socket a_socket_directory_of_another_uid_refuses_t
 #     service does not bind at all; the runner is one where it does, so
 #     here it means none of the cases ran.
 #   - `not root: the other-owner case was NOT tried`: operator
-#     `cli::sign::seed_file_protection_on_unix` ("not root: the
-#     other-owner case was NOT tried"); never printed as root.
+#     `cli::sign::seed_file_protection_on_unix` and
+#     `cli::remote::unix::a_key_file_of_another_owner_is_exit_3` (each
+#     "not root: the other-owner case was NOT tried"); never printed as
+#     root (but as the root of a user namespace that maps no UID 65534,
+#     after a line that says so).
 NOTICE_FAILS='SKYOAUTH_IT_PEER_USER
 socket path cases were NOT run: they need root
 the owner check needs root
@@ -401,7 +409,7 @@ summarize() {
         fi
         outside=$(awk '/^outside\|/ { n++; if (n <= 5) names = names (n > 1 ? ", " : "") substr($0, 9) } END { if (n) print n " (" names (n > 5 ? ", ..." : "") ")" }' "$tmp/listing")
         if [ -n "$outside" ]; then
-            fail "the filterset selects tests outside the five selections: $outside"
+            fail "the filterset selects tests outside the six selections: $outside"
         fi
         skippedmatch=$(awk '/^skippedmatch\|/ { n++; if (n <= 5) names = names (n > 1 ? ", " : "") substr($0, 14) } END { if (n) print n " tests of the selections as skipped (" names (n > 5 ? ", ..." : "") ")" }' "$tmp/listing")
         if [ -n "$skippedmatch" ]; then
@@ -462,7 +470,7 @@ summarize() {
         probe="denied (exit $userns)"
     fi
     {
-        echo "### Root-only tests: \`local_transport\`, operator \`local_path\` and \`cli::sign::seed_file_protection_on_unix\`, \`harness::socket_path_fixture\`, \`serve_local_socket\`'s wrong-owner test"
+        echo "### Root-only tests: \`local_transport\`, operator \`local_path\`, \`cli::sign::seed_file_protection_on_unix\` and \`cli::remote::unix::a_key_file_of_another_owner_is_exit_3\`, \`harness::socket_path_fixture\`, \`serve_local_socket\`'s wrong-owner test"
         echo
         if [ -n "$line" ]; then
             if [ -n "$selected" ]; then
@@ -485,7 +493,7 @@ summarize() {
             echo
             sed 's/^/- /' "$tmp/notices"
         elif [ "$failed" -eq 0 ]; then
-            echo "- Every selected test ran as root and passed, and none printed a notice: each root-only check of the \`local_transport\` integration target, of operator \`local_path\` and \`cli::sign::seed_file_protection_on_unix\`, of \`harness::socket_path_fixture\` and of \`serve_local_socket\`'s wrong-owner test ran."
+            echo "- Every selected test ran as root and passed, and none printed a notice: each root-only check of the \`local_transport\` integration target, of operator \`local_path\`, \`cli::sign::seed_file_protection_on_unix\` and \`cli::remote::unix::a_key_file_of_another_owner_is_exit_3\`, of \`harness::socket_path_fixture\` and of \`serve_local_socket\`'s wrong-owner test ran."
         fi
     } > "$tmp/section"
     cat "$tmp/section" >> "$summary"
