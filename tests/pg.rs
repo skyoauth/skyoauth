@@ -165,6 +165,18 @@ mod security {
     mod a22;
     #[path = "a22_tls.rs"]
     mod a22_tls;
+    // Runs the built operator binary: the same targets as
+    // `harness::local_client_round_trip`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a22_binary.rs"]
+    mod a22_binary;
     #[path = "a22_tls_write_refusals.rs"]
     mod a22_tls_write_refusals;
     #[path = "a22_tls_writes.rs"]
@@ -262,7 +274,7 @@ mod harness {
         )
     ))]
     #[path = "local_client_round_trip.rs"]
-    mod local_client_round_trip;
+    pub(crate) mod local_client_round_trip;
     #[cfg(unix)]
     #[path = "local_transport_wire.rs"]
     mod local_transport_wire;
