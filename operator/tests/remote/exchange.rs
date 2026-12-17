@@ -48,10 +48,15 @@ use std::{
 };
 
 use rustls::{
-    AlertDescription, RootCertStore, ServerConfig, ServerConnection,
+    AlertDescription, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
+    ServerConnection, SignatureScheme,
+    client::danger::HandshakeSignatureValid,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject as _},
-    server::WebPkiClientVerifier,
+    server::{
+        WebPkiClientVerifier,
+        danger::{ClientCertVerified, ClientCertVerifier},
+    },
     time_provider::TimeProvider,
     version::TLS13,
 };
@@ -176,6 +181,68 @@ pub(crate) enum ClientAuth {
     Required,
     /// Not asked for.
     None,
+    /// Asked for, chaining to the client CA, with only RSA signature
+    /// schemes offered (none an Ed25519 or P-256 key signs with); required
+    /// or optional (an empty certificate taken).
+    RsaSchemesOnly { required: bool },
+}
+
+/// A client certificate verifier that offers only RSA signature schemes,
+/// otherwise `inner`'s.
+#[derive(Debug)]
+struct RsaSchemesOnly {
+    inner: Arc<dyn ClientCertVerifier>,
+    required: bool,
+}
+
+impl ClientCertVerifier for RsaSchemesOnly {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.required
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA256,
+        ]
+    }
 }
 
 /// A TLS 1.3 server's configuration: `leaf` and its key, the client
@@ -201,6 +268,15 @@ pub(crate) fn server_config(
             )
         }
         ClientAuth::None => builder.with_no_client_auth(),
+        ClientAuth::RsaSchemesOnly { required } => {
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate(fixture, "client_ca")).unwrap();
+            let inner = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .allow_unauthenticated()
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(Arc::new(RsaSchemesOnly { inner, required }))
+        }
     };
     let key =
         PrivateKeyDer::from_pem_slice(entry(fixture, leaf, "private_key").as_bytes()).unwrap();
@@ -746,6 +822,39 @@ fn a_server_that_fails_a_check_gets_no_request() {
     );
     assert!(run3.seen.handshake);
     assert!(run3.seen.request.is_empty());
+}
+
+// Mutants: the resolver's `choose_scheme` check skipped (an empty
+// certificate sent, and the request with it, to a server that takes one);
+// the scheme check of the client left out or after the request.
+#[test]
+fn a_request_offering_no_scheme_the_key_signs_with_gets_no_request() {
+    let fixture = fixture();
+    for name in ["client_ed25519", "client_p256"] {
+        let tls = client(&fixture, name);
+        for required in [false, true] {
+            let config = server_config(
+                &fixture,
+                "server_localhost",
+                ClientAuth::RsaSchemesOnly { required },
+                &[b"http/1.1"],
+            );
+            let run = run(&tls, Script::Tls(config, Reply::Whole(identity(INSTANCE))));
+            assert_eq!(
+                run.result.unwrap_err(),
+                RemoteError::NotSent(NotSent::NoUsableScheme),
+                "{name} {required}"
+            );
+            assert_eq!(run.steps, steps_to(0)[..4], "{name} {required}");
+            assert!(run.seen.peer_certificates.is_empty(), "{name} {required}");
+            assert!(run.seen.request.is_empty(), "{name} {required}");
+            if !required {
+                // The server took the empty certificate: only the client's
+                // check kept the request back.
+                assert!(run.seen.handshake, "{name}");
+            }
+        }
+    }
 }
 
 // Mutants: a server's alert after the handshake taken as a refusal or a

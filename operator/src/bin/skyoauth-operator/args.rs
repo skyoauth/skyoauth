@@ -206,10 +206,15 @@ regular file, not a symbolic link, owned by the effective user, of mode
 0600 exactly (no ACL is read). Any other key kind (P-384, P-521, RSA,
 ML-DSA) or PEM form (EC PRIVATE KEY, RSA PRIVATE KEY, ENCRYPTED PRIVATE
 KEY, a second section, text outside the section) is refused. The key is
-never taken from the command line or the environment, never printed, and
-wiped from this process's memory once read; that is a best effort: copies
-the system makes (swap, a core dump) are not. No message names a path, the
-endpoint or the server name. --total-wait (default 300) and --idle-wait
+never taken from the command line or the environment and never printed.
+The buffers this client owns, the key file's bytes and the key's DER, are
+wiped before any connection is made. Not wiped by the client: the TLS
+provider's signing key, which holds the key while the command runs, and
+the copies the provider makes (whether it clears them is not verified);
+copies the system makes (swap, a core dump); and what a killed process
+leaves. The client checks no CRL and no OCSP for the server's
+certificate. No message names a path, the endpoint or the server name.
+--total-wait (default 300) and --idle-wait
 (default 60) are whole seconds from 51 (over the server's 50 s deadline for
 a read) to 1000000000. remote status exits 2 on a usage error (a wait out
 of range included, before any file is read), 3 when a credential file

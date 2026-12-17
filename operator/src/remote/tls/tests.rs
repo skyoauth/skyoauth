@@ -212,7 +212,10 @@ fn the_chain_is_kept_verbatim_after_the_first_certificate() {
     )
     .unwrap();
     let (config, _) = tls.connection_config();
-    let certified = config.client_auth_cert_resolver.resolve(&[], &[]).unwrap();
+    let certified = config
+        .client_auth_cert_resolver
+        .resolve(&[], &[SignatureScheme::ED25519])
+        .unwrap();
     assert_eq!(certified.cert.len(), 3);
     assert_eq!(certified.cert[1].as_ref(), [0x30, 0x03, 0x02, 0x01, 0x00]);
 }
@@ -233,8 +236,61 @@ fn a_connection_config_has_no_resumption_and_records_the_request() {
     );
     assert!(!requested.asked());
     assert!(config.client_auth_cert_resolver.has_certs());
-    assert!(config.client_auth_cert_resolver.resolve(&[], &[]).is_some());
+    assert!(
+        config
+            .client_auth_cert_resolver
+            .resolve(&[], &[SignatureScheme::ED25519])
+            .is_some()
+    );
     assert!(requested.asked());
+    assert!(requested.usable());
     assert!(!tls.connection_config().1.asked());
+    assert!(!tls.connection_config().1.usable());
     assert_eq!(format!("{requested:?}"), "CertificateRequest(..)");
+}
+
+// Mutants: the resolver giving the certificate, or recording it usable,
+// whatever schemes the server offers (`choose_scheme` not asked): rustls
+// would then send an empty certificate and the client its request.
+#[test]
+fn a_request_offering_no_scheme_the_key_signs_with_is_not_usable() {
+    let fixture = fixture();
+    let rsa_only = [
+        SignatureScheme::RSA_PSS_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::RSA_PSS_SHA512,
+    ];
+    for (client, own, other) in [
+        (
+            "client_ed25519",
+            SignatureScheme::ED25519,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ),
+        (
+            "client_p256",
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ED25519,
+        ),
+    ] {
+        let tls = fixture_tls(&fixture, client).unwrap();
+        for offered in [&rsa_only[..], &[other], &[]] {
+            let (config, requested) = tls.connection_config();
+            let resolver = &config.client_auth_cert_resolver;
+            assert!(
+                resolver.resolve(&[], offered).is_none(),
+                "{client} {offered:?}"
+            );
+            assert!(requested.asked(), "{client} {offered:?}");
+            assert!(!requested.usable(), "{client} {offered:?}");
+        }
+        let (config, requested) = tls.connection_config();
+        let offered = [rsa_only[0], other, own];
+        assert!(
+            config
+                .client_auth_cert_resolver
+                .resolve(&[], &offered)
+                .is_some()
+        );
+        assert!(requested.asked() && requested.usable(), "{client}");
+    }
 }

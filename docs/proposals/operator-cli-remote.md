@@ -416,6 +416,11 @@ never ships `ring`. Still without `logging` and without
   ALPN as above; the server asked for a client certificate (the client's
   certificate resolver records that it was asked; a handshake without a
   certificate request is a failure for a credentialed command, **(pick)**);
+  the request offered a signature scheme the client's key can sign with
+  (S9a PR B: the resolver asks the key's `choose_scheme`; with none,
+  `rustls` would send an empty certificate, and a listener whose client
+  authentication is optional could answer without the credential, so the
+  resolver gives nothing and the client sends no request, exit 6);
   the server's end-entity certificate is recorded (DER) for the
   same-certificate check below (deferred to S9b: S9a's one command makes
   one connection, so PR B records nothing). A failure of any check is

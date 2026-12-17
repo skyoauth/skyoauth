@@ -18,7 +18,9 @@
 //!   server name (`--server-name`, else the endpoint's host): a DNS name,
 //!   sent as SNI, or an IP address, sent as no SNI.
 //! - The client's certificate: the `--cert` chain and the `--key` key, given
-//!   by a resolver that records that the server asked for it.
+//!   by a resolver that records that the server asked for it and whether
+//!   it offered a signature scheme the key can sign with (if none, the
+//!   certificate is not sent and the client sends no request).
 //! - ALPN `http/1.1` alone; no resumption: no PSK, no ticket (a random
 //!   legacy session ID only); no early data: each connection is a full
 //!   handshake with a full check.
@@ -218,6 +220,7 @@ impl ClientTls {
         let requested = Arc::new(CertificateRequest {
             certified: Arc::clone(&self.certified),
             asked: AtomicBool::new(false),
+            usable: AtomicBool::new(false),
         });
         let mut config =
             ClientConfig::builder_with_details(Arc::clone(&self.provider), Arc::clone(&self.time))
@@ -265,16 +268,27 @@ fn certified_key(
 }
 
 /// The client's certificate resolver for one connection: gives the
-/// client's chain and key when the server asks, and records that it asked.
+/// client's chain and key when the server asks and offers a signature
+/// scheme the key can sign with, and records both. When the key can sign
+/// with none of the schemes offered, it gives nothing (`rustls` would send
+/// an empty certificate either way), and the client refuses the connection
+/// before any request byte (`NotSent::NoUsableScheme`).
 pub(crate) struct CertificateRequest {
     certified: Arc<CertifiedKey>,
     asked: AtomicBool,
+    usable: AtomicBool,
 }
 
 impl CertificateRequest {
     /// Whether the server asked for the client's certificate.
     pub(crate) fn asked(&self) -> bool {
         self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Whether, when the server last asked, it offered a signature scheme
+    /// the client's key can sign with: the certificate was then sent.
+    pub(crate) fn usable(&self) -> bool {
+        self.usable.load(Ordering::SeqCst)
     }
 }
 
@@ -288,10 +302,12 @@ impl ResolvesClientCert for CertificateRequest {
     fn resolve(
         &self,
         _root_hint_subjects: &[&[u8]],
-        _schemes: &[SignatureScheme],
+        schemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
         self.asked.store(true, Ordering::SeqCst);
-        Some(Arc::clone(&self.certified))
+        let usable = self.certified.key.choose_scheme(schemes).is_some();
+        self.usable.store(usable, Ordering::SeqCst);
+        usable.then(|| Arc::clone(&self.certified))
     }
 
     fn has_certs(&self) -> bool {

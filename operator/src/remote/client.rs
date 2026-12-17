@@ -24,7 +24,10 @@
 //!
 //! The handshake is driven to its end before any request byte is handed to
 //! the TLS writer. Then the client checks that the server asked for the
-//! client's certificate, that TLS 1.3 was negotiated and that the ALPN
+//! client's certificate, that it offered a signature scheme the client's
+//! key can sign with (else the TLS stack sends an empty certificate, and a
+//! server whose client authentication is optional would answer without
+//! the credential), that TLS 1.3 was negotiated and that the ALPN
 //! protocol is exactly `http/1.1` (none, or another, is refused). A refusal
 //! of the client's certificate by the server arrives, in TLS 1.3, as an
 //! alert after the client's last handshake flight: as a failure of the
@@ -156,6 +159,10 @@ pub enum NotSent {
     Handshake(Handshake),
     /// The server did not ask for the client's certificate.
     NoCertificateRequest,
+    /// The server asked for the client's certificate, but offered no
+    /// signature scheme the client's key can sign with: the TLS stack then
+    /// sends an empty certificate, so the credential was not used.
+    NoUsableScheme,
     /// Another protocol than TLS 1.3 was negotiated.
     NotTls13,
     /// The server selected no ALPN protocol, or another than `http/1.1`.
@@ -289,6 +296,10 @@ impl fmt::Display for RemoteError {
                     NotSent::NoCertificateRequest => {
                         f.write_str("the server did not ask for the client's certificate")
                     }
+                    NotSent::NoUsableScheme => f.write_str(
+                        "the server offered no signature scheme the client's key can sign with: \
+                         the client's certificate was not sent",
+                    ),
                     NotSent::NotTls13 => f.write_str("the connection is not TLS 1.3"),
                     NotSent::Alpn => f.write_str("the server did not select ALPN http/1.1"),
                     NotSent::Io(kind) => write!(f, "the connection failed ({kind})"),
@@ -429,6 +440,9 @@ pub fn read_instance_identity(
     progress(Step::Checks);
     if !requested.asked() {
         return Err(RemoteError::NotSent(NotSent::NoCertificateRequest));
+    }
+    if !requested.usable() {
+        return Err(RemoteError::NotSent(NotSent::NoUsableScheme));
     }
     if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
         return Err(RemoteError::NotSent(NotSent::NotTls13));

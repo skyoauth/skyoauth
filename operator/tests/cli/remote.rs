@@ -282,7 +282,8 @@ fn remote_status_refuses_a_wait_out_of_range_before_any_file_is_read() {
 }
 
 // Mutants: the remote command's help or usage arms dropped; `remote`
-// alone taken.
+// alone taken; the help's wipe claim widened past the buffers the client
+// owns, or its revocation residual dropped.
 #[test]
 fn remote_takes_a_command_and_the_help_where_one_is_expected() {
     let help = remote(&["--help"], &[]);
@@ -293,11 +294,23 @@ fn remote_takes_a_command_and_the_help_where_one_is_expected() {
          UUID [--server-name NAME]\n      [--total-wait SECONDS] [--idle-wait SECONDS] [--json] \
          [--verbose]",
         "nothing was changed. It never exits 5.",
+        "The key is\nnever taken from the command line or the environment and never printed.\nThe \
+         buffers this client owns, the key file's bytes and the key's DER, are\nwiped before any \
+         connection is made. Not wiped by the client: the TLS\nprovider's signing key, which holds \
+         the key while the command runs, and\nthe copies the provider makes (whether it clears \
+         them is not verified);\ncopies the system makes (swap, a core dump); and what a killed \
+         process\nleaves. The client checks no CRL and no OCSP for the server's\ncertificate.",
         "--total-wait (default 300) and --idle-wait\n(default 60) are whole seconds from 51 (over \
          the server's 50 s deadline for\na read) to 1000000000.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
+    // The key is not claimed wiped from the whole process.
+    assert!(
+        !help
+            .stdout
+            .contains("wiped from this process's memory once read")
+    );
     for arguments in [
         vec!["remote", "--help"],
         vec!["remote", "-h"],
@@ -619,8 +632,9 @@ mod unix {
     }
 
     // Mutants: a malformed or uncatalogued response, a server certificate
-    // of another name or a refused connection mapped to another exit than
-    // 6; the certificate's name printed.
+    // of another name, a server offering no scheme the key signs with or a
+    // refused connection mapped to another exit than 6; the certificate's
+    // name printed.
     #[test]
     fn every_other_failure_is_exit_6() {
         let fixture = tls_fixture();
@@ -661,6 +675,23 @@ mod unix {
                 ),
                 ..unchanged("")
             }
+        );
+        assert!(server.seen().request.is_empty());
+        // A server that takes an empty client certificate and offers no
+        // scheme the key signs with: no request, exit 6.
+        let rsa_only = server_config(
+            &fixture,
+            "server_localhost",
+            ClientAuth::RsaSchemesOnly { required: false },
+            &[b"http/1.1"],
+        );
+        let server = Server::start(Script::Tls(rsa_only, Reply::Whole(answer())));
+        assert_eq!(
+            files.run_at(&server.endpoint(), &[]),
+            unchanged(
+                "nothing was sent: the server offered no signature scheme the client's key can \
+                 sign with: the client's certificate was not sent"
+            )
         );
         assert!(server.seen().request.is_empty());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
