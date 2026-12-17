@@ -1808,7 +1808,8 @@ async fn the_versions_read_lists_each_version_as_its_writes_answer_it() {
 /// The versions read pages by ID with the lists' query: `limit` (clamped
 /// to `1..=500`) and the cursor `after`, `next` the last ID of the page
 /// when a version follows it and `null` otherwise, a full last page
-/// included (unlike the other lists); a malformed query is 400, also with a
+/// included (as the trust sources list and the operation lists); a
+/// malformed query is 400, also with a
 /// peer that authenticates no one (the request's bytes first).
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
