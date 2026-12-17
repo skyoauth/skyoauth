@@ -2,11 +2,24 @@
 
 use std::process::{Command, Output};
 
+mod database_env;
+
+/// Runs the binary with `args` and `env`, and with none of the test
+/// process's database settings (`database_env::DATABASE_SETTINGS`).
 fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
-    command
+    run_from(
+        Command::new(env!("CARGO_BIN_EXE_skyoauth-service")),
+        args,
+        env,
+    )
+}
+
+/// [`run`] with `command` as the starting point, so a test can set what an
+/// inherited environment would hold: every database setting is removed
+/// from it first, and `env` is applied after.
+fn run_from(mut command: Command, args: &[&str], env: &[(&str, &str)]) -> Output {
+    database_env::remove_database_settings(&mut command)
         .args(args)
-        .env_remove("SKYOAUTH_DATABASE_URL")
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "info");
     for (key, value) in env {
@@ -77,6 +90,39 @@ fn migrate_without_database_url_fails_clearly() {
     let output = run(&["migrate"], &[]);
     assert_eq!(output.status.code(), Some(1));
     assert!(all_output(&output).contains("SKYOAUTH_DATABASE_URL is not set"));
+}
+
+/// The database settings of the test process never reach the child: both
+/// URLs (which here name a listener of this test), a runtime role and a
+/// `PGHOSTADDR` are set on the command before [`run_from`] runs, as an
+/// inherited environment would hold them, and `migrate` still finds no URL
+/// and connects nowhere.
+#[test]
+fn migrate_ignores_inherited_database_settings() {
+    use std::{io::ErrorKind, net::TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("postgres://skyoauth:s3cr3t-pw@127.0.0.1:{port}/skyoauth");
+    let mut inherited = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
+    inherited
+        .env("SKYOAUTH_DATABASE_URL", &url)
+        .env("SKYOAUTH_DATABASE_MIGRATE_URL", &url)
+        .env("SKYOAUTH_DATABASE_RUNTIME_ROLE", "skyoauth_runtime")
+        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
+        .env("PGHOSTADDR", "127.0.0.1");
+    let output = run_from(inherited, &["migrate"], &[]);
+    let text = all_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("SKYOAUTH_DATABASE_URL is not set"), "{text}");
+    assert!(
+        listener
+            .accept()
+            .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
+        "the child connected to an inherited URL: {text}"
+    );
+    assert!(!text.contains("s3cr3t-pw"), "{text}");
 }
 
 #[test]
@@ -237,15 +283,11 @@ fn migrate_rejects_a_fragment_without_printing_it() {
 const MIGRATE_SECRET: &str = "Mg-pxqzw";
 const RUNTIME_SECRET: &str = "Rt-kvjnh";
 
-/// [`run`] with none of the split's variables, nor `PGHOSTADDR`, inherited.
+/// [`run`] with a 1-second acquire timeout.
 fn run_split(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
-    command
+    database_env::remove_database_settings(&mut command)
         .args(args)
-        .env_remove("SKYOAUTH_DATABASE_URL")
-        .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
-        .env_remove("SKYOAUTH_DATABASE_RUNTIME_ROLE")
-        .env_remove("PGHOSTADDR")
         .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "info");
@@ -430,10 +472,7 @@ fn server_start_lines(env: &[(&str, &str)]) -> String {
 
     const DEADLINE: Duration = Duration::from_secs(60);
     let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
-    command
-        .env_remove("SKYOAUTH_DATABASE_MIGRATE_URL")
-        .env_remove("SKYOAUTH_DATABASE_URL")
-        .env_remove("PGHOSTADDR")
+    database_env::remove_database_settings(&mut command)
         .env("SKYOAUTH_ADDR", "127.0.0.1:0")
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
