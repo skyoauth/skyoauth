@@ -27,15 +27,25 @@
 //! **A22 partial: no claim.** Like the TLS tests, these are registered on
 //! A22's planned M1a stage and count for nothing until it says otherwise.
 //! Reads only: the write commands are not tested here.
+//!
+//! **No request count.** No test counts the requests the listener saw
+//! during a refused handshake: `ServedListener` has no counter (a
+//! production hook would be needed), the reads write nothing to the ledger
+//! or the audit chain, and a relay sees only ciphertext. A handshake
+//! refusal ends before any HTTP, so the evidence is the operator's exact
+//! alert message with an empty standard output, the unchanged ledger and
+//! audit head, and a control read by a good leaf afterwards.
 
-use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{collections::BTreeSet, ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 use serde_json::Value;
 use skyoauth_service::persistence::registry::AdminRole;
 
 use super::{
     a22_tls::{INSTANCE_ID, READS, Stage, stage},
+    ledger::{assert_unchanged, ledger},
     tls_fixture::{CLIENT_CA_REF, PrivateDir},
+    wire_fixture::{SeededOperation, seed_operation},
 };
 use crate::harness::local_client_round_trip::{operator_bin, run_checked};
 
@@ -94,12 +104,17 @@ impl Workstation {
     /// `remote FAMILY COMMAND` of the binary with every connection flag,
     /// then `more`: the run, checked as the module's header says.
     fn run(&self, words: &[&str], more: &[&str]) -> Run {
+        self.run_as_instance(INSTANCE_ID, words, more)
+    }
+
+    /// [`Workstation::run`] with `--instance-id` `instance`.
+    fn run_as_instance(&self, instance: &str, words: &[&str], more: &[&str]) -> Run {
         let mut arguments: Vec<OsString> = ["remote"].iter().map(OsString::from).collect();
         arguments.extend(words.iter().map(OsString::from));
         for (flag, value) in [
             ("--endpoint", self.endpoint.as_str()),
             ("--server-name", SERVER_NAME),
-            ("--instance-id", INSTANCE_ID),
+            ("--instance-id", instance),
         ] {
             arguments.extend([flag.into(), value.into()]);
         }
@@ -171,5 +186,218 @@ async fn a22_pos_the_binary_reads_the_instance_operation_the_listener_serves() {
             stderr: String::new(),
         }
     );
+    stage.finish().await;
+}
+
+/// The next line of every run that exits 6 (`UNCHANGED_NEXT`).
+const UNCHANGED_NEXT: &str = "Nothing was changed by this command: it may be run again.\n";
+
+/// A refusal of the server's catalogue is exit 1 with its code, nothing on
+/// standard output.
+fn refused(command: &str, code: &str) -> Run {
+    Run {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("skyoauth-operator: remote {command}: refused by the server: {code}\n"),
+    }
+}
+
+/// `remote operations list --json` pages of the real listener, followed
+/// through `next` and `--after` as the operator sends them (`after` alone,
+/// never a `limit`): 101 more instance operations than the default page of
+/// 100 hold, so the list takes at least two pages. Every page is one line
+/// of exactly `{operations, next, result}`; the pages together hold each
+/// seeded operation (`op_i1` and the 101) once and nothing else; the last
+/// page's `next` is `null`, and every other page's names its last
+/// operation, which the binary sends back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_pos_the_binary_pages_through_the_operations_the_listener_serves() {
+    const EXTRA: usize = 101;
+    let (stage, workstation) = enrolled().await;
+    for n in 0..EXTRA {
+        let id = format!("op_p{n:03}");
+        let Value::Object(plan) = serde_json::json!({"requester_credential_id": "crd_first"})
+        else {
+            unreachable!()
+        };
+        seed_operation(
+            &stage.pool,
+            &SeededOperation {
+                id: &id,
+                tenant: None,
+                actor: "adm_first",
+                kind: "instance_security_policy_update",
+                plan,
+                approves: None,
+            },
+        )
+        .await;
+    }
+    let mut seen = BTreeSet::new();
+    let mut pages = 0;
+    let mut after: Option<String> = None;
+    loop {
+        let mut more = vec!["--json"];
+        if let Some(after) = &after {
+            more.extend(["--after", after]);
+        }
+        let run = workstation.run(&["operations", "list"], &more);
+        assert_eq!(run.code, 0, "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        assert_eq!(run.stdout.matches('\n').count(), 1, "one line: {run:?}");
+        let page: Value = serde_json::from_str(&run.stdout).unwrap();
+        let members: BTreeSet<&str> = page
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            members,
+            BTreeSet::from(["next", "operations", "result"]),
+            "{run:?}"
+        );
+        assert_eq!(page["result"], "ok");
+        let ids: Vec<String> = page["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|operation| operation["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!ids.is_empty(), "an empty page: {run:?}");
+        for id in &ids {
+            assert!(seen.insert(id.clone()), "{id} is listed twice");
+        }
+        pages += 1;
+        assert!(pages <= EXTRA + 1, "the pages do not end");
+        match page["next"].as_str() {
+            Some(next) => {
+                assert_eq!(next, ids.last().unwrap(), "{run:?}");
+                after = Some(next.to_owned());
+            }
+            None => {
+                assert!(page["next"].is_null(), "{run:?}");
+                break;
+            }
+        }
+    }
+    assert!(pages >= 2, "{pages} page(s) of {} operations", seen.len());
+    let mut expected: BTreeSet<String> = (0..EXTRA).map(|n| format!("op_p{n:03}")).collect();
+    expected.insert("op_i1".to_owned());
+    assert_eq!(seen, expected);
+    stage.finish().await;
+}
+
+/// A chain no credential names is the server's 401: the instance read is
+/// answered `unauthenticated`, so the command is exit 1 with that code
+/// and nothing on standard output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_an_unenrolled_certificate_is_refused_unauthenticated() {
+    let stage = stage().await;
+    let workstation = Workstation::new(&stage, "client_ed25519");
+    let before = ledger(&stage.pool).await;
+    let run = workstation.run(&["operations", "list"], &[]);
+    assert_eq!(run, refused("operations list", "unauthenticated"));
+    let run = workstation.run(&["operations", "get"], &["--operation", "op_i1"]);
+    assert_eq!(run, refused("operations get", "unauthenticated"));
+    assert_unchanged("the refused reads", &before, &ledger(&stage.pool).await);
+    stage.finish().await;
+}
+
+/// Another installation's instance ID is exit 1 before any operation is
+/// asked: the server's `instance_id` is not `--instance-id`, and neither
+/// ID is printed (the run's checks cover the workstation's own strings;
+/// the stage's ID is checked here).
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_another_instance_id_stops_at_the_identity() {
+    const OTHER: &str = "019a9f3c-5b2e-7c41-9d8e-0000000b33f2";
+    let (stage, workstation) = enrolled().await;
+    let before = ledger(&stage.pool).await;
+    for (words, more) in [
+        (vec!["operations", "list"], vec![]),
+        (vec!["operations", "get"], vec!["--operation", "op_i1"]),
+    ] {
+        let run = workstation.run_as_instance(OTHER, &words, &more);
+        assert_eq!(
+            run,
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "skyoauth-operator: remote {} {}: the server's instance_id is not \
+                     --instance-id: this endpoint is not the expected installation, or \
+                     --instance-id is wrong\n",
+                    words[0], words[1]
+                ),
+            }
+        );
+        assert!(!run.stderr.contains(INSTANCE_ID) && !run.stderr.contains(OTHER));
+    }
+    assert_unchanged("the mismatches", &before, &ledger(&stage.pool).await);
+    stage.finish().await;
+}
+
+/// A leaf of another CA, enrolled as an instance `security_admin` all the
+/// same, is refused in the handshake: the binary is exit 6 with the
+/// operator's documented message naming the alert `UnknownCA`, its
+/// next line, and nothing on standard output; the ledger is unchanged.
+/// The control, `client_ed25519`, reads on the same listener afterwards.
+/// (No request counter: the harness's own `a22_tls` refusals assert the
+/// handshake's end, and nothing the binary prints is an answer.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_with_a_certificate_of_another_ca_ends_in_the_handshake() {
+    let (stage, good) = enrolled().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage
+        .enroll("client_unrelated_ca", CLIENT_CA_REF, sec)
+        .await;
+    let other = Workstation::new(&stage, "client_unrelated_ca");
+    let before = ledger(&stage.pool).await;
+    for words in [["operations", "list"], ["operations", "get"]] {
+        let more: &[&str] = if words[1] == "get" {
+            &["--operation", "op_i1"]
+        } else {
+            &[]
+        };
+        let run = other.run(&words, more);
+        assert_eq!(
+            run,
+            Run {
+                code: 6,
+                stdout: String::new(),
+                stderr: format!(
+                    "skyoauth-operator: remote {} {}: the instance read was sent, but the \
+                     server ended the connection with the TLS alert UnknownCA (a refused \
+                     client certificate ends so)\n{UNCHANGED_NEXT}",
+                    words[0], words[1]
+                ),
+            }
+        );
+    }
+    assert_unchanged(
+        "the refused handshakes",
+        &before,
+        &ledger(&stage.pool).await,
+    );
+    let run = good.run(&["operations", "list"], &["--json"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    stage.finish().await;
+}
+
+/// A tenant the instance does not hold is the 403 of any tenant that does
+/// not exist (A49): an instance `security_admin` reading `ten_zzz`'s trust
+/// sources, list and single, is exit 1 `forbidden`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a22_neg_the_binary_on_a_tenant_that_does_not_exist_is_forbidden() {
+    let (stage, workstation) = enrolled().await;
+    let before = ledger(&stage.pool).await;
+    let run = workstation.run(&["trust-sources", "list"], &["--tenant", "ten_zzz"]);
+    assert_eq!(run, refused("trust-sources list", "forbidden"));
+    let run = workstation.run(
+        &["trust-sources", "get"],
+        &["--tenant", "ten_zzz", "--source", "tsrc_1"],
+    );
+    assert_eq!(run, refused("trust-sources get", "forbidden"));
+    assert_unchanged("the refused reads", &before, &ledger(&stage.pool).await);
     stage.finish().await;
 }

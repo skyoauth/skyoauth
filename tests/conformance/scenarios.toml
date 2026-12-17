@@ -624,6 +624,11 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_each_write_route_is_one_403_for_a_usable_credential_without_its_role_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_tls_write_refusals::a22_neg_a_write_the_server_cannot_frame_writes_nothing_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_pos_the_binary_reads_the_instance_operation_the_listener_serves",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_on_a_tenant_that_does_not_exist_is_forbidden",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_a_certificate_of_another_ca_ends_in_the_handshake",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_an_unenrolled_certificate_is_refused_unauthenticated",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_neg_the_binary_with_another_instance_id_stops_at_the_identity",
+  "nextest:skyoauth-scenarios/pg/security::a22_binary::a22_pos_the_binary_pages_through_the_operations_the_listener_serves",
 ]
 
 [[scenario.stage]]
