@@ -1,9 +1,14 @@
-//! The remote client's connection and its one read so far, the instance
-//! identity (`docs/proposals/operator-cli-remote.md`, "Instance binding",
-//! "Timeouts" and "Exit codes"): resolve, connect, handshake, the client's
-//! checks, then `GET /admin/v1/instance-identity` with `Connection: close`,
-//! its response read whole and bounded, and its `instance_id` compared byte
-//! for byte with `--instance-id`.
+//! The remote client's connection and its reads
+//! (`docs/proposals/operator-cli-remote.md`, "Instance binding", "HTTP",
+//! "Timeouts" and "Exit codes"): a [`Session`] resolves, connects, shakes
+//! hands and makes the client's checks, then sends its requests one after
+//! the other on that one connection, each response read whole and bounded
+//! before the next request: first `GET /admin/v1/instance-identity`, its
+//! `instance_id` compared byte for byte with `--instance-id`, then the
+//! command's own request, the last with `Connection: close`.
+//! [`read_instance_identity`] (`remote status`) sends the instance read
+//! alone; [`read_route`] (the `list` and `get` commands) the instance read
+//! and then one `GET`.
 //!
 //! # Waits
 //!
@@ -35,27 +40,35 @@
 //!
 //! # The response
 //!
-//! Read as [`http`](super::http) parses it, its 2xx body at most
-//! [`MAX_INSTANCE_IDENTITY_BODY_BYTES`]. The client looks only at bytes it
-//! has already received: a byte after the body is malformed, and it does
-//! not wait for the end of the stream once the body is complete. A 200
-//! must be exactly `{"instance_id":"<UUID>"}`, the UUID lowercase and
-//! hyphenated; an error must be exactly `{"error":"<code>"}` with a code of
-//! the catalogue and that code's status.
+//! Read as [`http`](super::http) parses it, its 2xx body at most its
+//! request's cap ([`MAX_INSTANCE_IDENTITY_BODY_BYTES`](super::MAX_INSTANCE_IDENTITY_BODY_BYTES)
+//! for the instance read). The client looks only at bytes it has already
+//! received: a byte after the body is malformed, and it does not wait for
+//! the end of the stream once the body is complete. A response to a
+//! request that is not the connection's last must not say
+//! `Connection: close` (a token of the field's list), and the stream must
+//! not have ended after it ([`ReadFailure::Closed`]). A 200 of the instance
+//! read must be exactly `{"instance_id":"<UUID>"}`, the UUID lowercase and
+//! hyphenated; a 200 of a later request is returned as its [`Body`], whose
+//! shape the caller checks, and another 2xx is [`ReadFailure::Shape`]; an
+//! error must be exactly `{"error":"<code>"}` with a code of the catalogue
+//! and that code's status.
 //!
 //! # Outcomes
 //!
 //! A read changes nothing, so no outcome is unknown (never exit 5):
 //!
-//! - the instance read answered, its `instance_id` equal to
-//!   `--instance-id`: [`InstanceIdentity`], exit 0;
+//! - the reads answered, the `instance_id` equal to `--instance-id`:
+//!   [`InstanceIdentity`] or the [`Body`], exit 0;
 //! - a catalogue error with its status ([`RemoteError::Refused`], every
 //!   catalogue error after a read, `server_error` 500 and
 //!   `auth_unavailable` 503 included, whatever their `Retry-After`) or an
 //!   `instance_id` that is not `--instance-id`
 //!   ([`RemoteError::InstanceMismatch`]): exit 1;
-//! - every other failure, before the request ([`RemoteError::NotSent`]) or
-//!   after it ([`RemoteError::ReadFailed`]): exit 6, nothing changed.
+//! - every other failure, before the instance read
+//!   ([`RemoteError::NotSent`]) or after it ([`RemoteError::ReadFailed`],
+//!   [`RemoteError::RequestFailed`], the total waits): exit 6, nothing
+//!   changed.
 //!
 //! No error holds a byte of the response, a certificate, a name, an
 //! address or a value of the command line: each names the kind of its
@@ -74,10 +87,7 @@ use rustls::{AlertDescription, CertificateError, ClientConnection, Error as TlsE
 
 use super::{
     config::{Endpoint, Host, InstanceId, ServerName},
-    http::{
-        self, ErrorBody, INSTANCE_IDENTITY_PATH, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES,
-        MAX_INSTANCE_IDENTITY_BODY_BYTES, Malformed,
-    },
+    http::{self, ErrorBody, MAX_ERROR_BODY_BYTES, MAX_HEADER_BLOCK_BYTES, Malformed, Request},
     tls::{ALPN_HTTP_1_1, ClientTls},
 };
 
@@ -104,6 +114,8 @@ pub enum Step {
     Checks,
     /// The instance read's request.
     InstanceRead,
+    /// The command's own request, after the instance read.
+    Request,
     /// The response, of this status.
     Response(u16),
 }
@@ -116,6 +128,7 @@ impl fmt::Display for Step {
             Self::Handshake => f.write_str("handshake"),
             Self::Checks => f.write_str("checks"),
             Self::InstanceRead => f.write_str("instance read"),
+            Self::Request => f.write_str("request"),
             Self::Response(status) => write!(f, "response {status}"),
         }
     }
@@ -194,8 +207,8 @@ pub enum Handshake {
     Other,
 }
 
-/// Why the instance read failed after its request was sent (a read
-/// changes nothing: exit 6).
+/// Why a read failed after its request was sent (a read changes nothing:
+/// exit 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReadFailure {
@@ -211,30 +224,39 @@ pub enum ReadFailure {
     Tls,
     /// The socket failed (an I/O error of this kind).
     Io(io::ErrorKind),
-    /// A 2xx other than 200, or a 200 that is not exactly
-    /// `{"instance_id":"<UUID>"}`.
+    /// A 2xx other than 200, or a 200 that is not of the route's shape
+    /// (for the instance read, exactly `{"instance_id":"<UUID>"}`).
     Shape,
     /// An error body that is not `{"error":"<code>"}` with a code of the
     /// catalogue.
     OutsideCatalogue,
     /// A catalogue code with another status than its own.
     MismatchedPair,
+    /// A response to a request that is not the connection's last said
+    /// `Connection: close`, or the stream ended after it: the next request
+    /// could not follow on the connection.
+    Closed,
 }
 
-/// Why `remote status` did not answer the instance identity.
+/// Why a remote read did not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RemoteError {
-    /// `--total-wait` ran out, before the request was sent (`sent` false)
-    /// or after: exit 6.
+    /// `--total-wait` ran out, before the instance read was sent (`sent`
+    /// false) or after: exit 6.
     TotalWait {
-        /// Whether the request was sent.
+        /// Whether the instance read was sent.
         sent: bool,
     },
     /// Nothing was sent: exit 6.
     NotSent(NotSent),
-    /// The read was sent and failed: exit 6.
+    /// The instance read was sent and failed: exit 6.
     ReadFailed(ReadFailure),
+    /// `--total-wait` ran out once the command's own request, after the
+    /// instance read, may have been sent: exit 6.
+    RequestTotalWait,
+    /// The command's own request, after the instance read, failed: exit 6.
+    RequestFailed(ReadFailure),
     /// The server answered a catalogue error, its code: exit 1.
     Refused(&'static str),
     /// The server's `instance_id` is not `--instance-id`: exit 1.
@@ -307,31 +329,14 @@ impl fmt::Display for RemoteError {
             }
             Self::ReadFailed(failure) => {
                 f.write_str("the instance read was sent, but ")?;
-                match failure {
-                    ReadFailure::Malformed(malformed) => {
-                        write!(f, "its response is malformed: {malformed}")
-                    }
-                    ReadFailure::CutOff => {
-                        f.write_str("the connection ended before its response was complete")
-                    }
-                    ReadFailure::IdleWait => f.write_str("its response waited --idle-wait in vain"),
-                    ReadFailure::Alert(alert) => write!(
-                        f,
-                        "the server ended the connection with the TLS alert {alert:?} (a refused \
-                         client certificate ends so)"
-                    ),
-                    ReadFailure::Tls => f.write_str("the connection's TLS failed"),
-                    ReadFailure::Io(kind) => write!(f, "the connection failed ({kind})"),
-                    ReadFailure::Shape => {
-                        f.write_str("its response is not the instance identity's shape")
-                    }
-                    ReadFailure::OutsideCatalogue => {
-                        f.write_str("its error response is outside the error catalogue")
-                    }
-                    ReadFailure::MismatchedPair => {
-                        f.write_str("its error code does not go with its status")
-                    }
-                }
+                failure.describe(f, "the instance identity's shape")
+            }
+            Self::RequestTotalWait => {
+                f.write_str("--total-wait ran out before the request was answered")
+            }
+            Self::RequestFailed(failure) => {
+                f.write_str("the request was sent, but ")?;
+                failure.describe(f, "of the route's shape")
             }
             Self::Refused(code) => write!(f, "refused by the server: {code}"),
             Self::InstanceMismatch => f.write_str(
@@ -343,6 +348,34 @@ impl fmt::Display for RemoteError {
 }
 
 impl std::error::Error for RemoteError {}
+
+impl ReadFailure {
+    /// The failure's text after "... was sent, but ", `shape` naming what
+    /// a 200 must be.
+    fn describe(self, f: &mut fmt::Formatter<'_>, shape: &str) -> fmt::Result {
+        match self {
+            Self::Malformed(malformed) => write!(f, "its response is malformed: {malformed}"),
+            Self::CutOff => f.write_str("the connection ended before its response was complete"),
+            Self::IdleWait => f.write_str("its response waited --idle-wait in vain"),
+            Self::Alert(alert) => write!(
+                f,
+                "the server ended the connection with the TLS alert {alert:?} (a refused client \
+                 certificate ends so)"
+            ),
+            Self::Tls => f.write_str("the connection's TLS failed"),
+            Self::Io(kind) => write!(f, "the connection failed ({kind})"),
+            Self::Shape => write!(f, "its response is not {shape}"),
+            Self::OutsideCatalogue => {
+                f.write_str("its error response is outside the error catalogue")
+            }
+            Self::MismatchedPair => f.write_str("its error code does not go with its status"),
+            Self::Closed => f.write_str(
+                "the server closed the connection, or said it would, after a response that was \
+                 not the connection's last",
+            ),
+        }
+    }
+}
 
 /// The command's deadline, and its idle wait.
 struct Deadline {
@@ -412,8 +445,9 @@ enum Blocked {
 
 /// Reads the instance identity at `endpoint` with `tls`, the server's
 /// certificate checked for `server_name`, within `waits`, and compares its
-/// `instance_id` with `instance_id`. `progress` is told each step as it
-/// starts (`--verbose`).
+/// `instance_id` with `instance_id`: one connection, one request, with
+/// `Connection: close`. `progress` is told each step as it starts
+/// (`--verbose`).
 ///
 /// # Errors
 ///
@@ -426,58 +460,281 @@ pub fn read_instance_identity(
     waits: Waits,
     progress: &mut dyn FnMut(Step),
 ) -> Result<InstanceIdentity, RemoteError> {
-    let deadline = Deadline::new(waits);
-    let other = RemoteError::NotSent(NotSent::Handshake(Handshake::Other));
-    let name = tls_server_name(server_name).ok_or(other)?;
-    progress(Step::Resolve);
-    let addresses = resolve(endpoint, &deadline)?;
-    progress(Step::Connect);
-    let mut socket = connect(&addresses, &deadline)?;
-    progress(Step::Handshake);
-    let (config, requested) = tls.connection_config();
-    let mut connection = ClientConnection::new(config, name).map_err(|_| other)?;
-    handshake(&mut connection, &mut socket, &deadline)?;
-    progress(Step::Checks);
-    if !requested.asked() {
-        return Err(RemoteError::NotSent(NotSent::NoCertificateRequest));
+    let mut session = Session::connect(tls, endpoint, server_name, waits, progress)?;
+    session.read_instance(instance_id, true, progress)
+}
+
+/// Reads `request` at `endpoint` as a read command does: one connection,
+/// the instance read first (its `instance_id` compared with
+/// `instance_id`), then `request` with `Connection: close`. Its 200's body,
+/// at most the request's cap: the caller checks its shape.
+///
+/// # Errors
+///
+/// [`RemoteError`]: see the module docs for each outcome's exit code; a
+/// 2xx other than 200 is [`ReadFailure::Shape`] of the request.
+pub fn read_route(
+    tls: &ClientTls,
+    endpoint: &Endpoint,
+    server_name: &ServerName,
+    instance_id: &InstanceId,
+    request: &Request,
+    waits: Waits,
+    progress: &mut dyn FnMut(Step),
+) -> Result<Body, RemoteError> {
+    let mut session = Session::connect(tls, endpoint, server_name, waits, progress)?;
+    session.read_instance(instance_id, false, progress)?;
+    session.read(request, true, progress)
+}
+
+/// A 200's body, as received. `Debug` prints its length only.
+pub struct Body(Vec<u8>);
+
+impl Body {
+    /// The body's bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
-    if !requested.usable() {
-        return Err(RemoteError::NotSent(NotSent::NoUsableScheme));
+}
+
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Body({} bytes)", self.0.len())
     }
-    if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
-        return Err(RemoteError::NotSent(NotSent::NotTls13));
+}
+
+/// One connection to the admin listener, its handshake done and the
+/// client's checks passed: requests are sent on it one after the other,
+/// never pipelined (no byte of a request is handed to the TLS writer
+/// before the previous response was read whole and parsed), the
+/// connection's last with `Connection: close`. A response to a request
+/// that is not the last must not say `Connection: close`, and the stream
+/// must not end after it. `--total-wait` is one deadline for the whole
+/// session. `Debug` prints the type's name only.
+pub struct Session {
+    connection: ClientConnection,
+    socket: TcpStream,
+    deadline: Deadline,
+    /// The `Host` field's value.
+    host: String,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Session(..)")
     }
-    if connection.alpn_protocol() != Some(ALPN_HTTP_1_1) {
-        return Err(RemoteError::NotSent(NotSent::Alpn));
+}
+
+impl Session {
+    /// Resolves `endpoint`, connects, completes the handshake with `tls`
+    /// (the server's certificate checked for `server_name`) and makes the
+    /// client's checks, within `waits`; nothing is sent yet. `progress` is
+    /// told each step as it starts.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::NotSent`] or [`RemoteError::TotalWait`] (not sent):
+    /// exit 6.
+    pub fn connect(
+        tls: &ClientTls,
+        endpoint: &Endpoint,
+        server_name: &ServerName,
+        waits: Waits,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Self, RemoteError> {
+        let deadline = Deadline::new(waits);
+        let other = RemoteError::NotSent(NotSent::Handshake(Handshake::Other));
+        let name = tls_server_name(server_name).ok_or(other)?;
+        progress(Step::Resolve);
+        let addresses = resolve(endpoint, &deadline)?;
+        progress(Step::Connect);
+        let mut socket = connect(&addresses, &deadline)?;
+        progress(Step::Handshake);
+        let (config, requested) = tls.connection_config();
+        let mut connection = ClientConnection::new(config, name).map_err(|_| other)?;
+        handshake(&mut connection, &mut socket, &deadline)?;
+        progress(Step::Checks);
+        if !requested.asked() {
+            return Err(RemoteError::NotSent(NotSent::NoCertificateRequest));
+        }
+        if !requested.usable() {
+            return Err(RemoteError::NotSent(NotSent::NoUsableScheme));
+        }
+        if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+            return Err(RemoteError::NotSent(NotSent::NotTls13));
+        }
+        if connection.alpn_protocol() != Some(ALPN_HTTP_1_1) {
+            return Err(RemoteError::NotSent(NotSent::Alpn));
+        }
+        Ok(Self {
+            connection,
+            socket,
+            deadline,
+            host: host_field(server_name, endpoint.port()),
+        })
     }
-    progress(Step::InstanceRead);
-    let request = http::get_request(
-        &host_field(server_name, endpoint.port()),
-        INSTANCE_IDENTITY_PATH,
-        true,
-    );
-    send_request(&mut connection, &mut socket, &deadline, &request)?;
-    let mut received = Vec::new();
-    let (status, body) = receive(
-        &mut connection,
-        &mut socket,
-        &deadline,
-        &mut received,
-        MAX_INSTANCE_IDENTITY_BODY_BYTES,
-    )?;
-    progress(Step::Response(status));
-    let identity = answer(status, body)?;
-    // Best effort: the response is complete, whatever happens to the close.
-    connection.send_close_notify();
-    if let Some(wait) = deadline.wait()
-        && socket.set_write_timeout(Some(wait)).is_ok()
-    {
-        let _ = connection.write_tls(&mut socket);
+
+    /// Sends the instance read, the connection's last request when `last`,
+    /// and compares its `instance_id` with `instance_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`] of the instance read: a refusal or
+    /// [`RemoteError::InstanceMismatch`] (exit 1), else exit 6.
+    pub fn read_instance(
+        &mut self,
+        instance_id: &InstanceId,
+        last: bool,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<InstanceIdentity, RemoteError> {
+        let phase = Phase::InstanceRead;
+        progress(Step::InstanceRead);
+        let request = Request::instance_identity();
+        let mut received = Vec::new();
+        let response = self.exchange(phase, &request, last, &mut received)?;
+        progress(Step::Response(response.status));
+        let identity = answer(response.status, response.body)?;
+        if last {
+            self.close();
+        }
+        if identity.as_bytes() == instance_id.as_str().as_bytes() {
+            Ok(InstanceIdentity(identity))
+        } else {
+            Err(RemoteError::InstanceMismatch)
+        }
     }
-    if identity.as_bytes() == instance_id.as_str().as_bytes() {
-        Ok(InstanceIdentity(identity))
-    } else {
-        Err(RemoteError::InstanceMismatch)
+
+    /// Sends `request`, the connection's last when `last`: its 200's body,
+    /// at most the request's cap.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`] of the request: a catalogue error (exit 1), else
+    /// exit 6 (a 2xx other than 200 is [`ReadFailure::Shape`]).
+    pub fn read(
+        &mut self,
+        request: &Request,
+        last: bool,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Body, RemoteError> {
+        let phase = Phase::Request;
+        progress(Step::Request);
+        let mut received = Vec::new();
+        let response = self.exchange(phase, request, last, &mut received)?;
+        progress(Step::Response(response.status));
+        match response.status {
+            200 => {}
+            201..=299 => return Err(phase.failed(ReadFailure::Shape)),
+            status => return Err(refusal(phase, status, response.body)),
+        }
+        let body = Body(response.body.to_vec());
+        if last {
+            self.close();
+        }
+        Ok(body)
+    }
+
+    /// Sends `request` and reads its response whole into `received`. A
+    /// response to a request that is not the last must not say
+    /// `Connection: close`, and the stream must not have ended after it.
+    fn exchange<'a>(
+        &mut self,
+        phase: Phase,
+        request: &Request,
+        last: bool,
+        received: &'a mut Vec<u8>,
+    ) -> Result<Received<'a>, RemoteError> {
+        send_request(
+            phase,
+            &mut self.connection,
+            &mut self.socket,
+            &self.deadline,
+            &request.bytes(&self.host, last),
+        )?;
+        let response = receive(
+            phase,
+            &mut self.connection,
+            &mut self.socket,
+            &self.deadline,
+            received,
+            request.success_cap(),
+        )?;
+        if !last && (response.close || response.ended) {
+            return Err(phase.failed(ReadFailure::Closed));
+        }
+        Ok(response)
+    }
+
+    /// Best effort: the last response is complete, whatever happens to the
+    /// close.
+    fn close(&mut self) {
+        self.connection.send_close_notify();
+        if let Some(wait) = self.deadline.wait()
+            && self.socket.set_write_timeout(Some(wait)).is_ok()
+        {
+            let _ = self.connection.write_tls(&mut self.socket);
+        }
+    }
+}
+
+/// The request whose failure an error reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The instance read.
+    InstanceRead,
+    /// The command's own request, after the instance read.
+    Request,
+}
+
+impl Phase {
+    /// The phase's failure after its request may have been sent.
+    const fn failed(self, failure: ReadFailure) -> RemoteError {
+        match self {
+            Self::InstanceRead => RemoteError::ReadFailed(failure),
+            Self::Request => RemoteError::RequestFailed(failure),
+        }
+    }
+
+    /// The total wait run out once the phase's request may have been
+    /// sent.
+    const fn total(self) -> RemoteError {
+        match self {
+            Self::InstanceRead => RemoteError::TotalWait { sent: true },
+            Self::Request => RemoteError::RequestTotalWait,
+        }
+    }
+
+    /// The TLS writer refused the request: for the instance read, nothing
+    /// was sent; for a later request, the instance read was.
+    const fn not_handed(self, kind: io::ErrorKind) -> RemoteError {
+        match self {
+            Self::InstanceRead => RemoteError::NotSent(NotSent::Io(kind)),
+            Self::Request => RemoteError::RequestFailed(ReadFailure::Io(kind)),
+        }
+    }
+
+    /// The failure of the phase, of a blocked operation after its request
+    /// may have been sent.
+    fn blocked(self, blocked: Blocked) -> RemoteError {
+        match blocked {
+            Blocked::Total => self.total(),
+            Blocked::Idle => self.failed(ReadFailure::IdleWait),
+            Blocked::Eof => self.failed(ReadFailure::CutOff),
+            Blocked::Tls(TlsError::AlertReceived(alert)) => self.failed(ReadFailure::Alert(alert)),
+            Blocked::Tls(_) => self.failed(ReadFailure::Tls),
+            Blocked::Io(kind) => self.failed(ReadFailure::Io(kind)),
+        }
+    }
+}
+
+/// The error of a complete response of `status`, not a 2xx, with `body`:
+/// a catalogue error with its status is a refusal.
+fn refusal(phase: Phase, status: u16, body: &[u8]) -> RemoteError {
+    match http::catalogue_error(status, body) {
+        Ok(code) => RemoteError::Refused(code),
+        Err(ErrorBody::Shape) => phase.failed(ReadFailure::OutsideCatalogue),
+        Err(ErrorBody::Status) => phase.failed(ReadFailure::MismatchedPair),
     }
 }
 
@@ -494,11 +751,7 @@ fn answer(status: u16, body: &[u8]) -> Result<String, RemoteError> {
             Ok(value.to_owned())
         }
         201..=299 => Err(failed(ReadFailure::Shape)),
-        _ => match http::catalogue_error(status, body) {
-            Ok(code) => Err(RemoteError::Refused(code)),
-            Err(ErrorBody::Shape) => Err(failed(ReadFailure::OutsideCatalogue)),
-            Err(ErrorBody::Status) => Err(failed(ReadFailure::MismatchedPair)),
-        },
+        _ => Err(refusal(Phase::InstanceRead, status, body)),
     }
 }
 
@@ -583,8 +836,9 @@ fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, R
 
 /// Hands `request` to the TLS writer, then sends it. From the moment it is
 /// handed on, the request may be on the wire: every failure after that,
-/// a write that fails or stalls included, is the read's (sent).
+/// a write that fails or stalls included, is the `phase`'s (sent).
 fn send_request<S: Transport>(
+    phase: Phase,
     connection: &mut ClientConnection,
     socket: &mut S,
     deadline: &Deadline,
@@ -593,8 +847,8 @@ fn send_request<S: Transport>(
     connection
         .writer()
         .write_all(request)
-        .map_err(|err| RemoteError::NotSent(NotSent::Io(err.kind())))?;
-    flush(connection, socket, deadline).map_err(read_failure)
+        .map_err(|err| phase.not_handed(err.kind()))?;
+    flush(connection, socket, deadline).map_err(|blocked| phase.blocked(blocked))
 }
 
 /// Drives the handshake to its end and sends the client's last flight.
@@ -639,21 +893,6 @@ fn handshake_class(error: &TlsError) -> Handshake {
         TlsError::PeerIncompatible(_) => Handshake::Incompatible,
         TlsError::AlertReceived(alert) => Handshake::Alert(*alert),
         _ => Handshake::Other,
-    }
-}
-
-/// The failure of the read, of a blocked operation after the request may
-/// have been sent.
-fn read_failure(blocked: Blocked) -> RemoteError {
-    match blocked {
-        Blocked::Total => RemoteError::TotalWait { sent: true },
-        Blocked::Idle => RemoteError::ReadFailed(ReadFailure::IdleWait),
-        Blocked::Eof => RemoteError::ReadFailed(ReadFailure::CutOff),
-        Blocked::Tls(TlsError::AlertReceived(alert)) => {
-            RemoteError::ReadFailed(ReadFailure::Alert(alert))
-        }
-        Blocked::Tls(_) => RemoteError::ReadFailed(ReadFailure::Tls),
-        Blocked::Io(kind) => RemoteError::ReadFailed(ReadFailure::Io(kind)),
     }
 }
 
@@ -725,16 +964,28 @@ fn read_some<S: Transport>(
     Ok(())
 }
 
+/// A complete response, as [`receive`] read it.
+struct Received<'a> {
+    status: u16,
+    body: &'a [u8],
+    /// Whether a `Connection` field said `close`.
+    close: bool,
+    /// Whether the stream had ended (`close_notify` or the end of TCP)
+    /// once the response was read.
+    ended: bool,
+}
+
 /// Reads the response into `received`, bounded, until it is complete: its
-/// status and body.
+/// status, body, `Connection: close` and whether the stream had ended.
 fn receive<'a, S: Transport>(
+    phase: Phase,
     connection: &mut ClientConnection,
     socket: &mut S,
     deadline: &Deadline,
     received: &'a mut Vec<u8>,
     success_cap: usize,
-) -> Result<(u16, &'a [u8]), RemoteError> {
-    let malformed = |malformed| RemoteError::ReadFailed(ReadFailure::Malformed(malformed));
+) -> Result<Received<'a>, RemoteError> {
+    let malformed = |malformed| phase.failed(ReadFailure::Malformed(malformed));
     // The most a valid response can be (the whole header block, then the
     // larger body cap), and one byte more to tell: what is buffered is
     // never more than this and one chunk. The parser decides on any input
@@ -762,7 +1013,7 @@ fn receive<'a, S: Transport>(
                     ended = true;
                     break;
                 }
-                Err(err) => return Err(RemoteError::ReadFailed(ReadFailure::Io(err.kind()))),
+                Err(err) => return Err(phase.failed(ReadFailure::Io(err.kind()))),
             }
         }
         match http::parse_response(received, success_cap).map_err(malformed)? {
@@ -770,18 +1021,23 @@ fn receive<'a, S: Transport>(
                 return Err(malformed(Malformed::TrailingBytes));
             }
             Some(_) => break,
-            None if ended => return Err(RemoteError::ReadFailed(ReadFailure::CutOff)),
+            None if ended => return Err(phase.failed(ReadFailure::CutOff)),
             None => match read_some(connection, socket, deadline) {
                 Ok(()) => {}
                 Err(Blocked::Eof) => ended = true,
-                Err(blocked) => return Err(read_failure(blocked)),
+                Err(blocked) => return Err(phase.blocked(blocked)),
             },
         }
     }
     let response = http::parse_response(received, success_cap)
         .map_err(malformed)?
-        .ok_or(RemoteError::ReadFailed(ReadFailure::CutOff))?;
-    Ok((response.status, response.body))
+        .ok_or(phase.failed(ReadFailure::CutOff))?;
+    Ok(Received {
+        status: response.status,
+        body: response.body,
+        close: response.close,
+        ended,
+    })
 }
 
 #[cfg(test)]

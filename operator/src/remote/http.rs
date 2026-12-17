@@ -5,11 +5,15 @@
 //!
 //! # The request
 //!
-//! `GET <path> HTTP/1.1`, then `Host` (the server name and the port),
+//! `GET <target> HTTP/1.1`, then `Host` (the server name and the port),
 //! `Accept: application/json` and, on the connection's last request,
 //! `Connection: close`; no `Expect`, no `Transfer-Encoding`, no
-//! `Accept-Encoding`, no cookie, no proxy. The path is a constant of the
-//! client's ([`INSTANCE_IDENTITY_PATH`]), never a value of the command line.
+//! `Accept-Encoding`, no cookie, no proxy. The target ([`Request`]) is
+//! built from the client's constants ([`INSTANCE_IDENTITY_PATH`], the
+//! route's segments, a query's names) and path values that passed their
+//! allowlist ([`PathValue`]), never from raw text of the command line or
+//! of a response. A list sends no `limit`: its query is `after` alone, or
+//! none.
 //!
 //! # The response
 //!
@@ -36,12 +40,16 @@
 //!   bytes the response took, and the caller refuses any byte it already
 //!   received after them.
 //!
-//! `Connection` and `Retry-After` are kept (whether a `Connection: close`
-//! came, and every `Retry-After` value), for the commands whose exit code
-//! they decide; they decide nothing for a read. Other fields are ignored.
-//! An error carries no byte of the response.
+//! `Connection` and `Retry-After` are kept: whether a `Connection` field's
+//! token list held `close` (`keep-alive, close` does), which refuses a
+//! response that is not its connection's last, and every `Retry-After`
+//! value, for the writes whose exit code it decides (it decides nothing
+//! for a read). Other fields are ignored. An error carries no byte of the
+//! response.
 
 use std::fmt;
+
+use super::config::PathValue;
 
 /// The instance-identity read's path (public-api §7.1, OQ-API-16).
 pub const INSTANCE_IDENTITY_PATH: &str = "/admin/v1/instance-identity";
@@ -65,6 +73,113 @@ pub const MAX_ERROR_BODY_BYTES: usize = 256;
 
 /// The largest body of the instance-identity read's 2xx.
 pub const MAX_INSTANCE_IDENTITY_BODY_BYTES: usize = 1024;
+
+/// The largest 2xx body of a single object read (an operation's, a trust
+/// source's): 1 MiB (the lead's ruling of 2026-12-17, "Caps per route": a
+/// source written from a 64 KiB body can read back longer, and an
+/// operation's `plan` is a JSON string whose escapes can double it).
+pub const MAX_OBJECT_BODY_BYTES: usize = 1024 * 1024;
+
+/// The largest 2xx body of a list page, of every list: 1 MiB, the server's
+/// page budget (a page over it, a single element larger than the budget
+/// listed alone, is refused).
+pub const MAX_PAGE_BODY_BYTES: usize = 1024 * 1024;
+
+/// The prefix of every admin path.
+const ADMIN_PREFIX: &str = "/admin/v1";
+
+/// A request's method. Only `GET` so far: the reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Method {
+    /// `GET`.
+    Get,
+}
+
+/// A segment of a path under `/admin/v1`.
+pub(crate) enum Segment<'a> {
+    /// A constant of the client's.
+    Fixed(&'static str),
+    /// A path value, checked by its allowlist.
+    Value(&'a PathValue),
+}
+
+/// One request: its method, its target (the path, built only from the
+/// client's constants and [`PathValue`]s, never from raw text, then the
+/// query, whose names are constants and whose values are path values, so
+/// nothing in it needs percent-encoding), and the cap of its 2xx body.
+/// `Debug` prints the method alone: never the target, which holds the
+/// command line's IDs.
+pub struct Request {
+    method: Method,
+    target: String,
+    success_cap: usize,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Request({:?} ..)", self.method)
+    }
+}
+
+impl Request {
+    /// A `GET` of `/admin/v1` and `segments`, with `query` (each name and
+    /// its value, in order; none: no `?`), whose 2xx body is at most
+    /// `success_cap` bytes.
+    pub(crate) fn get(
+        segments: &[Segment<'_>],
+        query: &[(&'static str, &PathValue)],
+        success_cap: usize,
+    ) -> Self {
+        let mut target = ADMIN_PREFIX.to_owned();
+        for segment in segments {
+            target.push('/');
+            target.push_str(match segment {
+                Segment::Fixed(text) => text,
+                Segment::Value(value) => value.as_str(),
+            });
+        }
+        for (at, (name, value)) in query.iter().enumerate() {
+            target.push(if at == 0 { '?' } else { '&' });
+            target.push_str(name);
+            target.push('=');
+            target.push_str(value.as_str());
+        }
+        Self {
+            method: Method::Get,
+            target,
+            success_cap,
+        }
+    }
+
+    /// The instance-identity read.
+    pub(crate) fn instance_identity() -> Self {
+        Self {
+            method: Method::Get,
+            target: INSTANCE_IDENTITY_PATH.to_owned(),
+            success_cap: MAX_INSTANCE_IDENTITY_BODY_BYTES,
+        }
+    }
+
+    /// The request's method.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        self.method
+    }
+
+    /// The cap of the 2xx body.
+    pub(crate) const fn success_cap(&self) -> usize {
+        self.success_cap
+    }
+
+    /// The request's bytes on `host` (the server name and the port, as
+    /// `Host` takes them), with `Connection: close` when `last`.
+    pub(crate) fn bytes(&self, host: &str, last: bool) -> Vec<u8> {
+        match self.method {
+            Method::Get => get_request(host, &self.target, last),
+        }
+    }
+}
 
 /// The admin API's error catalogue
 /// (`tests/conformance/fixtures/_wire/errors.v1.json`): each code with its
@@ -147,8 +262,7 @@ pub(crate) struct Response<'a> {
     pub(crate) body: &'a [u8],
     /// How many bytes of the input the response took.
     pub(crate) length: usize,
-    /// Whether a `Connection` field said `close`.
-    #[allow(dead_code)]
+    /// Whether a `Connection` field's token list held `close`.
     pub(crate) close: bool,
     /// Every `Retry-After` value, as given, its OWS removed.
     #[allow(dead_code)]
@@ -346,11 +460,21 @@ fn field<'a>(line: &'a [u8], fields: &mut Fields<'a>) -> Result<(), Malformed> {
     } else if is("content-encoding") {
         return Err(Malformed::ContentEncoding);
     } else if is("connection") {
-        fields.close |= value.eq_ignore_ascii_case(b"close");
+        fields.close |= says_close(value);
     } else if is("retry-after") {
         fields.retry_after.push(value);
     }
     Ok(())
+}
+
+/// Whether a `Connection` field's value, a comma-separated list of tokens
+/// (RFC 9110 section 7.6.1, empty elements and the OWS around each
+/// allowed), holds `close`, compared case-insensitively: `keep-alive,
+/// close` does, `closed` and `x-close` do not.
+fn says_close(value: &[u8]) -> bool {
+    value
+        .split(|byte| *byte == b',')
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
 }
 
 /// The value of a body that is exactly `{"<member>":"<value>"}`, `value`

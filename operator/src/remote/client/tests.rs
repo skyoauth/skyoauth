@@ -170,9 +170,15 @@ fn deadline(total: Duration, idle: Duration) -> Deadline {
     Deadline::new(Waits { total, idle })
 }
 
-/// Sends `request` over `socket` within `deadline`.
+/// Sends `request`, the instance read's, over `socket` within `deadline`.
 fn send(socket: &mut Socket, deadline: &Deadline, request: &[u8]) -> Result<(), RemoteError> {
-    send_request(&mut connection(), socket, deadline, request)
+    send_request(
+        Phase::InstanceRead,
+        &mut connection(),
+        socket,
+        deadline,
+        request,
+    )
 }
 
 // Mutants: `checked_add` replaced by `+` (a panic on a total wait the
@@ -285,7 +291,13 @@ fn a_whole_send_writes_every_byte_waiting() {
     let mut connection = connection();
     let request = large_request();
     assert_eq!(
-        send_request(&mut connection, &mut socket, &wait, &request),
+        send_request(
+            Phase::InstanceRead,
+            &mut connection,
+            &mut socket,
+            &wait,
+            &request
+        ),
         Ok(())
     );
     assert!(!connection.wants_write());

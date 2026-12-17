@@ -81,6 +81,76 @@ fn a_well_formed_response_is_read_whole() {
     assert_eq!(parsed.retry_after, [&b"1"[..], b"2"]);
 }
 
+// Mutants: the `Connection` value compared whole (`keep-alive, close`
+// missed); compared case-sensitively; a token taken by its prefix or
+// suffix (`closed`, `x-close`); the OWS around a token not removed.
+#[test]
+fn a_connection_field_is_a_token_list() {
+    for (value, close) in [
+        ("close", true),
+        ("Close", true),
+        ("CLOSE", true),
+        ("keep-alive, close", true),
+        ("keep-alive,close", true),
+        ("close, keep-alive", true),
+        ("keep-alive ,\tclose\t, upgrade", true),
+        (",close,", true),
+        ("keep-alive", false),
+        ("closed", false),
+        ("x-close", false),
+        ("close-x", false),
+        ("keep-alive, upgrade", false),
+        ("", false),
+        ("c lose", false),
+    ] {
+        let input = response("200 OK", &[&format!("Connection: {value}")], BODY);
+        assert_eq!(parse(&input).unwrap().unwrap().close, close, "{value:?}");
+    }
+    // Every field is read: a second `Connection` field's `close` counts.
+    let input = response(
+        "200 OK",
+        &["Connection: keep-alive", "Connection: close"],
+        BODY,
+    );
+    assert!(parse(&input).unwrap().unwrap().close);
+}
+
+// Mutants: the prefix, a segment's `/`, a value's text, the query's `?`
+// and `&` or a name's `=` built otherwise; the cap not the one given.
+#[test]
+fn a_request_target_is_built_from_its_segments_and_query() {
+    let tenant = PathValue::parse("ten_a").unwrap();
+    let after = PathValue::parse("op-9").unwrap();
+    let request = Request::get(
+        &[
+            Segment::Fixed("tenants"),
+            Segment::Value(&tenant),
+            Segment::Fixed("x"),
+        ],
+        &[("after", &after), ("b", &tenant)],
+        77,
+    );
+    assert_eq!(
+        request.target,
+        "/admin/v1/tenants/ten_a/x?after=op-9&b=ten_a"
+    );
+    assert_eq!(request.success_cap(), 77);
+    assert_eq!(request.method(), Method::Get);
+    assert_eq!(
+        request.bytes("h:1", false),
+        b"GET /admin/v1/tenants/ten_a/x?after=op-9&b=ten_a HTTP/1.1\r\nHost: h:1\r\nAccept: \
+          application/json\r\n\r\n"
+    );
+    assert_eq!(Request::get(&[], &[], 1).target, "/admin/v1");
+    let identity = Request::instance_identity();
+    assert_eq!(identity.target, INSTANCE_IDENTITY_PATH);
+    assert_eq!(identity.success_cap(), MAX_INSTANCE_IDENTITY_BODY_BYTES);
+    assert_eq!(
+        identity.bytes("localhost:8443", true),
+        get_request("localhost:8443", INSTANCE_IDENTITY_PATH, true)
+    );
+}
+
 // Mutant: a response taken, or refused, before it is complete.
 #[test]
 fn every_prefix_of_a_response_is_incomplete() {
