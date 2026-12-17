@@ -616,8 +616,11 @@ fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SinkConfigError> {
 /// The audit sink client's TLS provider: `rustls`'s `aws-lc-rs` provider
 /// with its default cipher suites, signature verification and key
 /// exchange groups, the hybrid post-quantum group X25519MLKEM768 moved to
-/// the front (docs/proposals/aws-lc-rs-migration-plan.md, PR 1). The
-/// provider's own order offers it last; first, the client sends its key
+/// the front (docs/proposals/aws-lc-rs-migration-plan.md, PR 1). Without
+/// `rustls`'s `prefer-post-quantum` feature the provider's own order offers
+/// it last; this crate turns that feature on for the database client
+/// (`service/Cargo.toml`), but this order is set here and does not depend
+/// on it. First, the client sends its key
 /// share with one for X25519, so a sink with X25519 but without the hybrid
 /// group completes a fresh handshake without a retry when it selects
 /// X25519 (a sink that prefers P-256 can still ask for a P-256 share and

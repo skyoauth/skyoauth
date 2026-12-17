@@ -44,6 +44,16 @@ sqlx = { version = "=0.9.1", default-features = false, features = ["json", "macr
 # (`audit_sink`, D6); the admin listener's acceptor (D5) is wired at S7.
 # `skyoauth-operator` must not depend on it (ADR-013 item 6).
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+# The rustls that sqlx and tokio-rustls use, named only for its
+# `prefer-post-quantum` feature: sqlx builds the database client from
+# `aws_lc_rs::default_provider()` and takes no provider from this crate, so
+# this feature is what makes it offer the hybrid post-quantum group
+# X25519MLKEM768 first (pinned by a `persistence::config` test and by
+# `tests/tls_entry.rs`). It flips `DEFAULT_KX_GROUPS` for every
+# `default_provider()` caller in the process: the audit sink pins its order
+# in code today; the admin listener's pin is S7b-3's work (it parses
+# configuration only so far).
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # `time`: the bounded wait of the in-transaction parse permit (`trust::keyset`)
 # and the audit sink's deadlines. `io-util`: the audit sink's reads and its
 # `close_notify` (`audit_sink`).
