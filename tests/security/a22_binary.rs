@@ -38,8 +38,11 @@
 
 use std::{collections::BTreeSet, ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-use serde_json::Value;
-use skyoauth_service::persistence::registry::AdminRole;
+use serde_json::{Value, json};
+use skyoauth_service::persistence::registry::{
+    self, AdminRole, AssertionProfile, EgressPurpose, JsonObject, NewEgressAllowlistEntry,
+    NewTenant, NewTrustSource, ReplayMode, Status, TrustSourceKind,
+};
 
 use super::{
     a22_tls::{INSTANCE_ID, READS, Stage, stage},
@@ -204,12 +207,11 @@ fn refused(command: &str, code: &str) -> Run {
 
 /// `remote operations list --json` pages of the real listener, followed
 /// through `next` and `--after` as the operator sends them (`after` alone,
-/// never a `limit`): 101 more instance operations than the default page of
-/// 100 hold, so the list takes at least two pages. Every page is one line
-/// of exactly `{operations, next, result}`; the pages together hold each
-/// seeded operation (`op_i1` and the 101) once and nothing else; the last
-/// page's `next` is `null`, and every other page's names its last
-/// operation, which the binary sends back.
+/// never a `limit`): 101 more instance operations than the stage's `op_i1`,
+/// 102 in all, so the list is a first page of the default 100 and a second
+/// of 2, in ID byte-wise order. Every page is one line of exactly
+/// `{operations, next, result}`; the first page's `next` is its last ID,
+/// which the binary sends back, and the second's is `null`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a22_pos_the_binary_pages_through_the_operations_the_listener_serves() {
     const EXTRA: usize = 101;
@@ -233,8 +235,14 @@ async fn a22_pos_the_binary_pages_through_the_operations_the_listener_serves() {
         )
         .await;
     }
-    let mut seen = BTreeSet::new();
-    let mut pages = 0;
+    // The pages, in order: the instance operations by ID byte-wise (the
+    // lists' order, `docs/contracts/public-api.md`), a default page of
+    // 100, then the 2 behind it.
+    let mut expected: Vec<String> = (0..EXTRA).map(|n| format!("op_p{n:03}")).collect();
+    expected.push("op_i1".to_owned());
+    expected.sort();
+    let mut pages: Vec<Vec<String>> = Vec::new();
+    let mut nexts: Vec<Value> = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let mut more = vec!["--json"];
@@ -258,33 +266,27 @@ async fn a22_pos_the_binary_pages_through_the_operations_the_listener_serves() {
             "{run:?}"
         );
         assert_eq!(page["result"], "ok");
-        let ids: Vec<String> = page["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|operation| operation["id"].as_str().unwrap().to_owned())
-            .collect();
-        assert!(!ids.is_empty(), "an empty page: {run:?}");
-        for id in &ids {
-            assert!(seen.insert(id.clone()), "{id} is listed twice");
-        }
-        pages += 1;
-        assert!(pages <= EXTRA + 1, "the pages do not end");
+        pages.push(
+            page["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|operation| operation["id"].as_str().unwrap().to_owned())
+                .collect(),
+        );
+        nexts.push(page["next"].clone());
+        assert!(pages.len() <= 3, "the pages do not end: {nexts:?}");
         match page["next"].as_str() {
-            Some(next) => {
-                assert_eq!(next, ids.last().unwrap(), "{run:?}");
-                after = Some(next.to_owned());
-            }
-            None => {
-                assert!(page["next"].is_null(), "{run:?}");
-                break;
-            }
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
         }
     }
-    assert!(pages >= 2, "{pages} page(s) of {} operations", seen.len());
-    let mut expected: BTreeSet<String> = (0..EXTRA).map(|n| format!("op_p{n:03}")).collect();
-    expected.insert("op_i1".to_owned());
-    assert_eq!(seen, expected);
+    assert_eq!(
+        pages,
+        [expected[..100].to_vec(), expected[100..].to_vec()],
+        "{nexts:?}"
+    );
+    assert_eq!(nexts, [json!(expected[99]), Value::Null]);
     stage.finish().await;
 }
 
@@ -384,20 +386,96 @@ async fn a22_neg_the_binary_with_a_certificate_of_another_ca_ends_in_the_handsha
     stage.finish().await;
 }
 
-/// A tenant the instance does not hold is the 403 of any tenant that does
-/// not exist (A49): an instance `security_admin` reading `ten_zzz`'s trust
-/// sources, list and single, is exit 1 `forbidden`.
+/// A tenant's `trust_admin` reads its own tenant's trust sources through
+/// the binary, and the same command with only `--tenant` changed is the
+/// 403 of a tenant it does not hold (A49): `ten_zzz`, which does not
+/// exist, and `ten_b`, which does, are each exit 1 `forbidden` for the list
+/// and for the single read, with the ledger unchanged. The controls come
+/// first: list and get of `ten_a`'s seeded source are exit 0 with that
+/// source, so the refusal is the tenant's and not the role's or the
+/// route's.
 #[tokio::test(flavor = "multi_thread")]
-async fn a22_neg_the_binary_on_a_tenant_that_does_not_exist_is_forbidden() {
-    let (stage, workstation) = enrolled().await;
-    let before = ledger(&stage.pool).await;
-    let run = workstation.run(&["trust-sources", "list"], &["--tenant", "ten_zzz"]);
-    assert_eq!(run, refused("trust-sources list", "forbidden"));
+async fn a22_neg_the_binary_of_a_tenant_trust_admin_on_another_tenant_is_forbidden() {
+    let stage = stage().await;
+    for tenant in ["ten_a", "ten_b"] {
+        registry::test_support::create_tenant(
+            &stage.pool,
+            &NewTenant {
+                id: tenant.into(),
+                name: format!("Tenant {tenant}"),
+                secret_namespace: tenant.replace("ten_", "ns_"),
+                status: Status::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    registry::test_support::create_egress_allowlist_entry(
+        &stage.pool,
+        &NewEgressAllowlistEntry {
+            id: "egr_a22_sources".into(),
+            purpose: EgressPurpose::OidcDiscovery,
+            exact_destination: "https://issuer.example/.well-known/openid-configuration".into(),
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    registry::test_support::create_trust_source(
+        &stage.pool,
+        &NewTrustSource {
+            id: "tsrc_a22".into(),
+            tenant_id: "ten_a".into(),
+            name: "a22-source-of-ten_a".into(),
+            kind: TrustSourceKind::OidcDiscovery,
+            exact_issuer: "https://issuer.example".into(),
+            discovery_url: Some("https://issuer.example/.well-known/openid-configuration".into()),
+            jwks_keyset_id: None,
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["https://identity.example.com".into()],
+            algorithms: Some(vec!["ES256".into()]),
+            proof_bounds: JsonObject::new(),
+            assertion_profile: AssertionProfile::OnDemandJwt,
+            stale_revocation_acknowledged: None,
+            replay_mode: ReplayMode::SingleUse,
+            status: Status::Enabled,
+        },
+    )
+    .await
+    .unwrap();
+    let trust = Some((AdminRole::TrustAdmin, Some("ten_a")));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, trust).await;
+    let workstation = Workstation::new(&stage, "client_ed25519");
+
+    let run = workstation.run(&["trust-sources", "list"], &["--tenant", "ten_a", "--json"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let page: Value = serde_json::from_str(&run.stdout).unwrap();
+    let sources = page["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{run:?}");
+    assert_eq!(sources[0]["id"], "tsrc_a22", "{run:?}");
     let run = workstation.run(
         &["trust-sources", "get"],
-        &["--tenant", "ten_zzz", "--source", "tsrc_1"],
+        &["--tenant", "ten_a", "--source", "tsrc_a22", "--json"],
     );
-    assert_eq!(run, refused("trust-sources get", "forbidden"));
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    let source: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(source["id"], "tsrc_a22", "{run:?}");
+
+    let before = ledger(&stage.pool).await;
+    for tenant in ["ten_zzz", "ten_b"] {
+        let run = workstation.run(&["trust-sources", "list"], &["--tenant", tenant]);
+        assert_eq!(run, refused("trust-sources list", "forbidden"), "{tenant}");
+        let run = workstation.run(
+            &["trust-sources", "get"],
+            &["--tenant", tenant, "--source", "tsrc_a22"],
+        );
+        assert_eq!(run, refused("trust-sources get", "forbidden"), "{tenant}");
+    }
     assert_unchanged("the refused reads", &before, &ledger(&stage.pool).await);
     stage.finish().await;
 }
