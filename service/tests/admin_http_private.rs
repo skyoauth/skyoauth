@@ -1,14 +1,18 @@
-//! The admin router is served nowhere, and nothing but the rustls acceptor
-//! (`admin_http/serve/tls.rs`, not yet wired) and, under `test-support`,
-//! the tests' fake acceptor can make the peer identity it trusts
-//! (`crate::admin_http`, D5).
+//! The admin router is served only by the admin listener, and nothing but
+//! the rustls acceptor (`admin_http/serve/tls.rs`, which the listener's
+//! entry `admin_http::AdminListener` serves through) and, under
+//! `test-support`, the tests' fake acceptor can make the peer identity it
+//! trusts (`crate::admin_http`, D5).
 //!
 //! The source checks read the library's code, comments and string and
 //! character literals blanked:
 //!
 //! - `admin_router` is named only under `src/admin_http/`, in the service
 //!   and in the scenario crate's library; `lib.rs` names `admin_http` only
-//!   in its `pub mod`, `main.rs` names neither, and `app()` merges, nests
+//!   in its `pub mod`, `main.rs` names neither the router nor `AdminPeer`
+//!   (it starts the admin listener through its entry, `AdminListener`, on
+//!   an `AdminState` it builds, in one `use` of `admin_http`), and `app()`
+//!   merges, nests
 //!   and falls back to nothing (the plaintext `app()` answering 404 on every
 //!   `/admin` path is the unit test
 //!   `the_plaintext_app_answers_404_for_every_admin_path`);
@@ -25,10 +29,8 @@
 //!   inherent `impl`, the `references` accessor, which the count leaves
 //!   out with the rest of that module); `from_peer_spki` is
 //!   `pub(in crate::admin_http)`, named outside `peer.rs` once, by the
-//!   rustls acceptor (`serve/tls.rs`), and carries the `expect(dead_code)`
-//!   that a build without `cfg(test)` turns into a warning once anything
-//!   live calls it (the acceptor is under `mod serve`'s own until the
-//!   wiring calls it);
+//!   rustls acceptor (`serve/tls.rs`), and carries no `expect(dead_code)`
+//!   any more: the admin listener's wiring (S7b-4) made the acceptor live;
 //!   `with_admin_peer` sits in the `cfg(feature = "test-support")` module;
 //!   and no file of `admin_http` reads a request header or uses `#[path]`
 //!   or `include!`;
@@ -49,7 +51,7 @@
 //! The compile probes check the library as a dependent crate sees it,
 //! without features, as `ungated_writes_private.rs` does (and in its target
 //! directory, to build the workspace once): the build emits no diagnostic
-//! (so `from_peer_spki` has no live caller outside tests), the public items of
+//! (so no dead code is left behind a guard), the public items of
 //! `admin_http` resolve, `admin_http::test_support` and its two functions do
 //! not, and naming the
 //! private fields (E0451), calling `from_peer_spki` (E0624) or asking for a
@@ -60,8 +62,7 @@
 //!
 //! The source reader is the shared `source_scan` module's. The library
 //! sources it lists leave the unit tests out: they are in no build but
-//! `cfg(test)`, where `from_peer_spki` may be called (its
-//! `expect(dead_code)` holds only outside `cfg(test)`).
+//! `cfg(test)`, where `from_peer_spki` may be called.
 
 mod source_scan;
 
@@ -83,13 +84,15 @@ fn the_admin_router_is_wired_nowhere() {
     for (name, code) in &sources {
         let in_admin_http = name.starts_with("service/src/admin_http/");
         for word in ["admin_router", "AdminState", "ADMIN_ROUTES"] {
+            // `main` builds the admin listener's state (checked below).
+            let allowed = in_admin_http || (word == "AdminState" && name == "service/src/main.rs");
             assert!(
-                in_admin_http || identifier_count(code, word) == 0,
-                "{name} names `{word}`: the admin router is served nowhere until the \
-                 rustls acceptor lands (D5)"
+                allowed || identifier_count(code, word) == 0,
+                "{name} names `{word}`: the admin router is served only by the admin \
+                 listener, behind the rustls acceptor (D5)"
             );
         }
-        if !in_admin_http && name != "service/src/lib.rs" {
+        if !in_admin_http && name != "service/src/lib.rs" && name != "service/src/main.rs" {
             assert_eq!(
                 identifier_count(code, "admin_http"),
                 0,
@@ -105,9 +108,17 @@ fn the_admin_router_is_wired_nowhere() {
         squeezed(&main).contains("skyoauth_service::app()"),
         "{main}"
     );
-    for word in ["admin_http", "admin_router", "AdminState", "AdminPeer"] {
+    for word in ["admin_router", "ADMIN_ROUTES", "AdminPeer"] {
         assert_eq!(identifier_count(&main, word), 0, "main.rs names `{word}`");
     }
+    // `main` starts the admin listener through its entry, on a state it
+    // builds: one `use` of `admin_http`, of the entry, the state and the
+    // timeouts, and nothing else of it.
+    assert_eq!(identifier_count(&main, "admin_http"), 1, "{main}");
+    assert!(
+        squeezed(&main).contains("admin_http::{AdminListener,AdminState,AdminTimeouts},"),
+        "{main}"
+    );
 
     // `app()` routes `/healthz` only: no merge, nest or fallback service
     // could pull another router in.
@@ -195,7 +206,8 @@ fn the_pre_transaction_phases_are_the_tabled_ones() {
 /// before its caller reads anything, by construction: outside unit tests,
 /// the library's `admin_http` code uses the state's pool only to begin a
 /// transaction in `begin_bounded` (and to read the pool's acquire timeout
-/// in `serve.rs`), `begin_bounded` is called only by `bounded_read`, the
+/// in `serve.rs` and its size, for the in-flight cap, in `listen.rs`),
+/// `begin_bounded` is called only by `bounded_read`, the
 /// one transaction of every read path (the reads, the approval reads,
 /// `authenticate`), and by `run_write`, a write's, and those two are the
 /// only callers of `check_anchor`; in each, the check comes after the
@@ -250,6 +262,7 @@ fn every_admin_transaction_begins_with_the_anchored_check() {
     }
     sites.sort();
     let expected = [
+        ("listen.rs", "serve", "pool.options"),
         ("operations.rs", "bounded_read", "begin_bounded"),
         ("operations.rs", "bounded_read", "check_anchor"),
         ("serve.rs", "of_state", "pool.options"),
@@ -618,11 +631,12 @@ fn the_admin_peer_is_built_only_by_the_acceptor_and_the_fake_one() {
         "the third `Unchecked` is the fake acceptor's, in `test_support`"
     );
     assert!(
-        squeezed_code.contains(
-            "#[cfg_attr(not(test),expect(dead_code,reason=))]\
-             pub(incrate::admin_http)fnfrom_peer_spki("
-        ),
-        "`from_peer_spki` keeps its visibility and its dead-code guard"
+        squeezed_code.contains("implAdminPeer{pub(incrate::admin_http)fnfrom_peer_spki("),
+        "`from_peer_spki` keeps its visibility, first in its `impl`, and no guard"
+    );
+    assert!(
+        !squeezed_code.contains("expect(dead_code"),
+        "the wiring removed `peer.rs`'s dead-code guards"
     );
     let spki = squeezed_code.find("fnfrom_peer_spki(").unwrap();
     let self_at = squeezed_code.find("Self{").unwrap();
@@ -745,8 +759,8 @@ fn check_plain_library(target_dir: &Path) -> PlainLibrary {
     }
     assert!(
         diagnostics.is_empty(),
-        "the library without `test-support` emitted diagnostics (an unfulfilled \
-         `expect(dead_code)` means `from_peer_spki` has a live caller):\n{}",
+        "the library without `test-support` emitted diagnostics (dead code or an \
+         unfulfilled `expect`):\n{}",
         diagnostics.join("\n")
     );
     let rmeta = found.expect("cargo reported the library's artifact");

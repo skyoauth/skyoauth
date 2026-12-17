@@ -49,13 +49,6 @@ enum Anchors {
     /// bundle in the listener's deployment configuration) whose bundle the
     /// client certificate's chain verified under: the acceptor's. An empty
     /// set holds no credential's reference, so it refuses every one.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "the rustls acceptor (serve::tls, unwired until S7b-4) makes it through from_peer_spki"
-        )
-    )]
     Verified(BTreeSet<String>),
     /// No anchor check: the peer of the tests' fake acceptor
     /// (`test_support::with_admin_peer`), whose requests answer as before
@@ -97,15 +90,8 @@ impl AdminPeer {
     /// leaf's `SubjectPublicKeyInfo` once its chain verified, and the
     /// references of the bundles the chain verified under (never an empty
     /// set); the edge then requires the credential's `trust_anchor_ref` to
-    /// be one of them (D5). The acceptor is not wired yet (S7b-4), so this
-    /// stays dead code outside `cfg(test)`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the rustls acceptor (serve::tls) is its caller, unwired until S7b-4"
-        )
-    )]
+    /// be one of them (D5). The admin listener (`admin_http::listen`,
+    /// S7b-4) serves through that acceptor.
     pub(in crate::admin_http) fn from_peer_spki(
         spki_der: &[u8],
         refs: impl IntoIterator<Item = String>,

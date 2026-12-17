@@ -147,8 +147,8 @@ operators' writes needs code today.
 | Part | What it does | Needs | Policy proposal |
 | --- | --- | --- | --- |
 | The state | `blocked`: `refused`, and existing objects on it stop verifying; a move out of it is a widening, `refused` included | the parse, the `0002` `CHECK`, W1 | :383-388, :584-592 |
-| mTLS handshake | a new handshake by an operator credential or checker on a blocked algorithm ends with a TLS alert | S6 (not built) | :476, :781 |
-| Established connections | each request checks the peer's stored `key_algorithm` at the lookup it already makes; refused with 403 (pick there) | S6, the S4 router | :813-825, L7 |
+| mTLS handshake | a new handshake by an operator credential or checker on a blocked algorithm ends with a TLS alert | S7b (the acceptor is built; this refusal is not) | :476, :781 |
+| Established connections | each request checks the peer's stored `key_algorithm` at the lookup it already makes; refused with 403 (pick there) | S7b, the S4 router | :813-825, L7 |
 | Verifier | the T11.7 verifier drops blocked keys from `live_keys` | T11.7 (not built) | :443-446, :473 |
 | Fetcher | an `oidc_discovery` cache drops blocked keys at once | T11.2, T11.8 (not built) | :446 |
 | Audit and logs | WARN `signature_algorithm.blocked` with the credential's or checker's ID | — | :781 |
@@ -185,9 +185,9 @@ operators' writes needs code today.
 
 | Option | How | Migration after the first release | Against |
 | --- | --- | --- | --- |
-| **E1** (pick) | `blocked` becomes a fourth state of `SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored like the others; moving into it is a narrowing (no acknowledgement), out of it a widening (W1) | none, if the `0002` `CHECK` admits `blocked` before the first release (amended in place, pre-beta; done) | the enforcement parts wait for S6 and T11.7. Proposed (pick), once slice 4's enforcement lands: where a part of it (the S6 or T11.7 part) is still missing, `blocked` acts as `refused` there and the start says so. Not today's behaviour: see below |
+| **E1** (pick) | `blocked` becomes a fourth state of `SKYOAUTH_SIGNATURE_ALGORITHMS`, mirrored like the others; moving into it is a narrowing (no acknowledgement), out of it a widening (W1) | none, if the `0002` `CHECK` admits `blocked` before the first release (amended in place, pre-beta; done) | the enforcement parts wait for S7b and T11.7. Proposed (pick), once slice 4's enforcement lands: where a part of it (the S7b or T11.7 part) is still missing, `blocked` acts as `refused` there and the start says so. Not today's behaviour: see below |
 | E2 | a separate variable, `SKYOAUTH_SIGNATURE_ALGORITHMS_FLOOR`, read by the process only, never mirrored; each process enforces the stricter of the row and its floor | none, ever (no column) | departs from L3 (the row, not the process's variable); replicas differ until each restarts; no event records it (the closed action list) unless one is added |
-| E3 | a narrowing-only online write (W3's floor without the online widening) | the endpoint and a contract change | reverses U3 for the online half; needs S6 |
+| E3 | a narrowing-only online write (W3's floor without the online widening) | the endpoint and a contract change | reverses U3 for the online half; needs S7b |
 
 Recommendation (pick): **E1**, and land the state's text in the
 vocabulary and the `0002` `CHECK` before the first release even if its
@@ -361,7 +361,7 @@ session's; this spike edits none of them.
 | O2 | O1, and promote slice 4 (`blocked`) to release scope with E1 | yes, at a restart, new and existing | cut off: handshakes, requests, verifier, fetcher | U2 (reverses the deferral) | **recommended**, if the user accepts reversing U2's deferral |
 | O3 | O1, and only the `blocked` text in the vocabulary and the `0002` `CHECK` before the first release, its enforcement left deferred | restart only; existing objects keep working until slice 4 | as O1 | U2's deferral kept; adds an unknown state's text | fallback if O2 is declined: it removes the later migration |
 | O4 | The algorithm registry, `CHECK`s generated with a drift test (C1), forward-compatible policy text | — (adding an algorithm still needs code) | — | none, if the introduction state is `allowed` | **recommended**, lead scope |
-| O5 | An online narrowing write (E3) | yes, live | per O2 | U3 | not recommended now: needs S6 and a contract change |
+| O5 | An online narrowing write (E3) | yes, live | per O2 | U3 | not recommended now: needs S7b and a contract change |
 | O6 | A process-only floor (E2) | yes, at a restart | per O2 | departs from L3 (lead pick) | not recommended: replicas differ, no event |
 | O7 | Bring TLS or the recovery key under the policy | — | — | U4, U1 | not proposed; the recovery key is T13.11's |
 

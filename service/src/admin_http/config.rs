@@ -4,34 +4,23 @@
 //! [`STATEMENT_TIMEOUT_VAR`], parsed by [`AdminTimeouts::from_lookup`], and
 //! the request deadline D derived from them ([`request_deadline`]).
 //!
-//! A library only: nothing reads the process environment here, and no
-//! listener reads these yet (the S7a-4 serve loop does, and S7b runs it). The
-//! other admin listener variables of the note (the address, the TLS files,
-//! the trust anchors, the connection limit) are parsed by the `listener`
-//! child module (S7b-2), the server key's kinds checked by `server_key`.
+//! A library only: nothing reads the process environment here. `main`
+//! passes its lookup to [`AdminTimeouts::from_lookup`] when an admin
+//! listener is configured and sets them on the `AdminState` it hands to
+//! the admin listener (S7b-4), whose serve loop (S7a-4) derives D from
+//! them. The other admin listener variables of the note (the
+//! address, the TLS files, the trust anchors, the connection limit) are
+//! parsed by the `listener` child module (S7b-2), the server key's kinds
+//! checked by `server_key`.
 
 use std::{ffi::OsString, fmt, ops::RangeInclusive, time::Duration};
 
 use super::write::{DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT};
 
 // The listener's configuration (S7b-2): the rustls acceptor
-// (`serve::tls`, S7b-3) builds its TLS configuration from it, and nothing
-// calls either until `serve()` (the wiring PR) does.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the rustls acceptor and serve() of S7b read the listener's configuration"
-    )
-)]
+// (`serve::tls`, S7b-3) builds its TLS configuration from it, and the
+// admin listener's entry (`admin_http::listen`, S7b-4) binds its addresses.
 pub(in crate::admin_http) mod listener;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the listener's configuration, read by S7b's acceptor, checks the key's kind"
-    )
-)]
 mod server_key;
 
 /// Environment variable holding the `lock_timeout` of every admin

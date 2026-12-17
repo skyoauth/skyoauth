@@ -522,7 +522,7 @@ statement "no new crate" holds only for this PR. Implementing the plan needs:
 does health, `migrate` and the deployment-local socket (served by `serve()`
 since slice 1 of [the binding slice](local-socket-binding.md)) and nothing
 else, the admin router is served nowhere
-until S6 (tasks §13, D5). The operator binary has its online commands (D2:
+until S7b (into which S6 is folded; tasks §13, D5). The operator binary has its online commands (D2:
 `bootstrap`, `issue-challenge`, `preview`, `restore` and `status`, which reach
 only that socket; `--socket` defaults to the service's path since slice 2 of
 the binding slice) and its offline `verify-challenge`, `sign` and

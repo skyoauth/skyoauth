@@ -70,8 +70,8 @@
 //! identity this function derives (lead decision, 2026-11-25); so do the
 //! deployment-local transport ([`crate::local_transport`]) for the operator
 //! key of a bootstrap or a recovery, and the admin peer of a verified client
-//! certificate (`admin_http`'s `AdminPeer`, whose acceptor is a later
-//! slice, S6). So do `bootstrap_instance` and the registry's operator
+//! certificate (`admin_http`'s `AdminPeer`, made by the admin listener's
+//! rustls acceptor, S7b). So do `bootstrap_instance` and the registry's operator
 //! credential writer `create_admin_credential`: they take the key's DER and
 //! derive the identity themselves, so no caller passes an identity string
 //! (S5). A restoration's replacement is the exception at the registry: its

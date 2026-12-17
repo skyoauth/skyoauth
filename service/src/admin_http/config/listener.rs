@@ -3,14 +3,18 @@
 //! section 2(b), 7.2 and 7.3), parsed and validated by
 //! [`AdminListenerConfig::from_lookup`].
 //!
-//! Parse only: nothing binds or serves from it yet. The parse loads the
-//! server key with the listener's provider (`serve::tls::provider`); the
-//! acceptor (`serve::tls::AdminTls::new`, S7b-3) builds the `ServerConfig`
-//! and the client verifier from it, and refuses a key that does not match
-//! the chain's first certificate ([`ListenerConfigError::ServerKeyMismatch`]).
-//! The wiring PR calls both at start, logs the [`ListenerNotice`]s as WARN
-//! lines and the unset address as one INFO line, and refuses the start,
-//! exit 1, on an error.
+//! The parse loads the server key with the listener's provider
+//! (`serve::tls::provider`); the acceptor (`serve::tls::AdminTls::new`,
+//! S7b-3) builds the `ServerConfig` and the client verifier from it, and
+//! refuses a key that does not match the chain's first certificate
+//! ([`ListenerConfigError::ServerKeyMismatch`]). The wiring (S7b-4,
+//! `admin_http::listen`, which `main` calls) calls both at start, before
+//! the server connects, logs the [`ListenerNotice`]s as WARN lines and the
+//! unset address as one INFO line, and refuses the start, exit 1, on an
+//! error; once the HTTP listener is bound it checks the admin addresses
+//! against that listener's bound address
+//! ([`AdminListenerConfig::check_http_listener`]) and binds exactly
+//! [`AdminListenerConfig::addrs`].
 //!
 //! Every error names the variable, never its value or anything read from a
 //! file; an error about one trust anchor bundle also names its reference
@@ -46,9 +50,11 @@ use crate::persistence::registry::is_valid_trust_anchor_ref;
 /// (the deployment-local socket stays the bootstrap and recovery path), and
 /// then no other variable of this module may be set. Set, it needs
 /// [`TLS_CERT_FILE_VAR`], [`TLS_KEY_FILE_VAR`] and
-/// [`TRUST_ANCHORS_FILE_VAR`]; it must not overlap the HTTP listener's
-/// address (`SKYOAUTH_ADDR`), and a wildcard address is a
-/// [`ListenerNotice::WildcardAddress`].
+/// [`TRUST_ANCHORS_FILE_VAR`]; the addresses it resolves to must not
+/// overlap each other (a name resolving to an address and a wildcard on
+/// one port, say) nor the HTTP listener's bound address (`SKYOAUTH_ADDR`),
+/// and a wildcard address is a [`ListenerNotice::WildcardAddress`]. Each
+/// address it resolves to is bound, and no other.
 pub(crate) const ADDR_VAR: &str = "SKYOAUTH_ADMIN_ADDR";
 /// Environment variable holding the path of a PEM file with the admin
 /// listener's certificate chain, leaf first: `CERTIFICATE` sections only,
@@ -67,14 +73,28 @@ pub(crate) const TLS_KEY_FILE_VAR: &str = "SKYOAUTH_ADMIN_TLS_KEY_FILE";
 /// key) in two references' bundles; the same trust anchor (name constraints
 /// included) twice in one bundle counts once, and the same CA twice in one
 /// bundle with different name constraints is refused.
+///
+/// Advice, not a requirement: prefer client CAs (the anchors of these
+/// bundles) with a P-256 or Ed25519 key. A client that knows an anchor's
+/// name can send a crafted chain at the intermediate cap (3) that costs a
+/// signature check against that anchor for each partial path, before it
+/// is authenticated. Measured in #398 (release build, 4 vCPUs, 16 bundles
+/// each holding one anchor of the name, the chain at the cap; medians, not
+/// a bound): the handshake's pass costs a median of about 20 ms per call
+/// with P-256 anchors, 10 ms with Ed25519, 54 ms with P-384, 90 ms with
+/// P-521 and 77 ms with RSA-8192, and the pass after the handshake about
+/// the same again (`docs/proposals/s7-admin-listener.md`, 7.3, "Cost").
+/// These are medians of one measurement, not a latency ceiling: the
+/// earlier measurement's worst case per crafted handshake, both passes,
+/// was about 175 ms (P-521), and a slower or busier host costs more.
 pub(crate) const TRUST_ANCHORS_FILE_VAR: &str = "SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE";
 /// Environment variable holding the admin listener's connection limit, TCP
 /// connections at once, handshakes included: 1 to 1024; unset or empty is
 /// 64 (`ServeLimits`' default).
 pub(crate) const MAX_CONNECTIONS_VAR: &str = "SKYOAUTH_ADMIN_MAX_CONNECTIONS";
-/// The HTTP listener's address variable, which the admin address must not
-/// overlap (read by `main`).
-const HTTP_ADDR_VAR: &str = "SKYOAUTH_ADDR";
+/// The HTTP listener's address variable, whose bound address the admin
+/// address must not overlap (read by `main`).
+pub(crate) const HTTP_ADDR_VAR: &str = "SKYOAUTH_ADDR";
 
 /// The most trust anchor references [`TRUST_ANCHORS_FILE_VAR`] may name
 /// (the note, 7.3: each handshake runs one verifier per reference).
@@ -130,8 +150,12 @@ pub(crate) enum ListenerConfigError {
     NotUtf8(&'static str),
     /// [`ADDR_VAR`] does not resolve to an address.
     UnresolvableAddress,
-    /// [`ADDR_VAR`] resolves to an address on the HTTP listener's port that
-    /// is, or overlaps, one of its addresses.
+    /// [`ADDR_VAR`] resolves to two addresses that overlap each other (the
+    /// same port on the same address, or a wildcard among them on that
+    /// port), so binding them all would fail or depend on `IPV6_V6ONLY`.
+    OverlappingAddresses,
+    /// [`ADDR_VAR`] resolves to an address on the HTTP listener's bound
+    /// port that is, or overlaps, its bound address.
     HttpListenerAddress,
     /// [`MAX_CONNECTIONS_VAR`] is not a decimal integer.
     NotANumber,
@@ -185,11 +209,17 @@ impl fmt::Display for ListenerConfigError {
                 f,
                 "{ADDR_VAR} must be host:port and resolve to an address to listen on"
             ),
+            Self::OverlappingAddresses => write!(
+                f,
+                "{ADDR_VAR} resolves to addresses that overlap each other (the same port \
+                 on the same address, or a wildcard address among them on that port): \
+                 each address it resolves to is bound, so they must be distinct"
+            ),
             Self::HttpListenerAddress => write!(
                 f,
                 "{ADDR_VAR} must not be the HTTP listener's address ({HTTP_ADDR_VAR}): it \
-                 resolves to an address on the same port that is, or overlaps, one of its \
-                 addresses"
+                 resolves to an address on the same port that is, or overlaps, one of the \
+                 addresses that listener is bound to"
             ),
             Self::NotANumber => write!(
                 f,
@@ -263,7 +293,9 @@ impl ListenerConfigError {
     pub(crate) fn variable(&self) -> &'static str {
         match self {
             Self::Missing(var) | Self::NotUtf8(var) | Self::File(var, _) => var,
-            Self::UnresolvableAddress | Self::HttpListenerAddress => ADDR_VAR,
+            Self::UnresolvableAddress | Self::OverlappingAddresses | Self::HttpListenerAddress => {
+                ADDR_VAR
+            }
             Self::NotANumber | Self::MaxConnectionsOutOfRange => MAX_CONNECTIONS_VAR,
             Self::UnsupportedServerKey | Self::ServerKeyMismatch => TLS_KEY_FILE_VAR,
             Self::InvalidTrustAnchors
@@ -349,10 +381,12 @@ impl fmt::Debug for AdminListenerConfig {
 impl AdminListenerConfig {
     /// Reads the configuration through `lookup`, which maps a variable name
     /// to its value (an empty value counts as unset), and the files it
-    /// names from the file system, once each. `http_addrs` are the HTTP
-    /// listener's resolved addresses (`SKYOAUTH_ADDR`'s, as `main` resolves
-    /// them). [`ADDR_VAR`] is resolved with the system resolver, which
-    /// blocks: call it before serving, or off the runtime's workers.
+    /// names from the file system, once each. [`ADDR_VAR`] is resolved with
+    /// the system resolver, which blocks: call it before serving, or off
+    /// the runtime's workers. The addresses it resolves to are checked
+    /// against each other here and against the HTTP listener's bound
+    /// address later, once that listener is bound
+    /// ([`AdminListenerConfig::check_http_listener`]).
     ///
     /// `Ok(None)`: no admin listener variable is set, and the admin
     /// listener is not served.
@@ -360,16 +394,15 @@ impl AdminListenerConfig {
     /// # Errors
     ///
     /// A [`ListenerConfigError`] naming the variable, never its value: a
-    /// partial configuration, an address that does not resolve or overlaps
-    /// the HTTP listener's, a connection limit outside its bounds, a file
-    /// that cannot be read or parsed, a server key of a kind outside
-    /// [`ServerKeyKind`], or trust anchors that break the rules of
+    /// partial configuration, an address that does not resolve or resolves
+    /// to addresses that overlap each other, a connection limit outside its
+    /// bounds, a file that cannot be read or parsed, a server key of a kind
+    /// outside [`ServerKeyKind`], or trust anchors that break the rules of
     /// [`TRUST_ANCHORS_FILE_VAR`].
     pub(crate) fn from_lookup(
         lookup: impl Fn(&str) -> Option<OsString>,
-        http_addrs: &[SocketAddr],
     ) -> Result<Option<Self>, ListenerConfigError> {
-        Self::from_lookup_with(lookup, http_addrs, read_regular_file, |addr| {
+        Self::from_lookup_with(lookup, read_regular_file, |addr| {
             addr.to_socket_addrs().ok().map(Iterator::collect)
         })
     }
@@ -379,9 +412,8 @@ impl AdminListenerConfig {
     /// (a reader returns at most one byte more than 1 MiB; more is refused
     /// as too large), and `None` from `resolve` that the address does not
     /// resolve.
-    fn from_lookup_with(
+    pub(in crate::admin_http) fn from_lookup_with(
         lookup: impl Fn(&str) -> Option<OsString>,
-        http_addrs: &[SocketAddr],
         read: impl Fn(&Path) -> Option<Vec<u8>>,
         resolve: impl Fn(&str) -> Option<Vec<SocketAddr>>,
     ) -> Result<Option<Self>, ListenerConfigError> {
@@ -410,11 +442,16 @@ impl AdminListenerConfig {
         let addrs = resolve(addr)
             .filter(|addrs| !addrs.is_empty())
             .ok_or(ListenerConfigError::UnresolvableAddress)?;
+        // Each resolved address is bound (none resolved again), so two of
+        // them that overlap would fail at the second bind or, for a
+        // wildcard of one family beside an address of the other, depend on
+        // `IPV6_V6ONLY` (the note's 7.5 item 5).
         if addrs
             .iter()
-            .any(|admin| http_addrs.iter().any(|http| overlap(admin, http)))
+            .enumerate()
+            .any(|(at, one)| addrs[at + 1..].iter().any(|other| overlap(one, other)))
         {
-            return Err(ListenerConfigError::HttpListenerAddress);
+            return Err(ListenerConfigError::OverlappingAddresses);
         }
         let mut notices = Vec::new();
         if addrs
@@ -475,9 +512,32 @@ impl AdminListenerConfig {
         }))
     }
 
-    /// The resolved addresses to bind.
+    /// The resolved addresses to bind, each of them and no other, in the
+    /// resolver's order; no two overlap.
     pub(crate) fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
+    }
+
+    /// Checks the addresses to bind against `http_addrs`, the HTTP
+    /// listener's **bound** addresses (its `local_addr`, never its
+    /// configured `SKYOAUTH_ADDR`, so an HTTP port 0 is compared as the
+    /// port it was given): none may overlap one of them (the note's 2(b)).
+    ///
+    /// # Errors
+    ///
+    /// [`ListenerConfigError::HttpListenerAddress`], naming [`ADDR_VAR`].
+    pub(crate) fn check_http_listener(
+        &self,
+        http_addrs: &[SocketAddr],
+    ) -> Result<(), ListenerConfigError> {
+        if self
+            .addrs
+            .iter()
+            .any(|admin| http_addrs.iter().any(|http| overlap(admin, http)))
+        {
+            return Err(ListenerConfigError::HttpListenerAddress);
+        }
+        Ok(())
     }
 
     /// The server's certificate chain, leaf first, each certificate parsed
@@ -491,7 +551,9 @@ impl AdminListenerConfig {
         &self.server_key
     }
 
-    /// The kind of [`AdminListenerConfig::server_key`].
+    /// The kind of [`AdminListenerConfig::server_key`] (the unit tests';
+    /// the acceptor loads the key whatever its kind).
+    #[cfg(test)]
     pub(crate) fn server_key_kind(&self) -> ServerKeyKind {
         self.server_key_kind
     }
@@ -514,16 +576,17 @@ impl AdminListenerConfig {
     }
 }
 
-/// Whether the admin address `admin` would take the HTTP listener's
-/// address `http`: the same port, not 0 (an ephemeral port, never shared),
-/// and the same address (an IPv4-mapped IPv6 address read as IPv4) or
-/// either a wildcard of any family (`[::]` can take IPv4 too). The
-/// conservative reading of the note's "not `SKYOAUTH_ADDR`'s address".
-fn overlap(admin: &SocketAddr, http: &SocketAddr) -> bool {
-    let (admin_ip, http_ip) = (admin.ip().to_canonical(), http.ip().to_canonical());
+/// Whether the admin address `admin` would take the address `other` (the
+/// HTTP listener's, or another admin address): the same port, not 0 (an
+/// ephemeral port, never shared), and the same address (an IPv4-mapped
+/// IPv6 address read as IPv4) or either a wildcard of any family (`[::]`
+/// can take IPv4 too). The conservative reading of the note's "not
+/// `SKYOAUTH_ADDR`'s address".
+fn overlap(admin: &SocketAddr, other: &SocketAddr) -> bool {
+    let (admin_ip, other_ip) = (admin.ip().to_canonical(), other.ip().to_canonical());
     admin.port() != 0
-        && admin.port() == http.port()
-        && (admin_ip == http_ip || admin_ip.is_unspecified() || http_ip.is_unspecified())
+        && admin.port() == other.port()
+        && (admin_ip == other_ip || admin_ip.is_unspecified() || other_ip.is_unspecified())
 }
 
 /// [`MAX_CONNECTIONS_VAR`] as the serve loop's limits, within the bounds of
@@ -744,18 +807,23 @@ mod tests {
             self.file(ANCHORS_FILE, format!("{{{}}}", members.join(",")))
         }
 
+        /// The parse, then, of a configuration, the check against the
+        /// HTTP listener's addresses.
         fn parse(&self) -> Result<Option<AdminListenerConfig>, ListenerConfigError> {
-            AdminListenerConfig::from_lookup_with(
+            let config = AdminListenerConfig::from_lookup_with(
                 |var| {
                     self.vars
                         .iter()
                         .find(|(name, _)| *name == var)
                         .map(|(_, value)| value.clone())
                 },
-                &self.http,
                 |file| self.files.get(file.to_str()?).cloned(),
                 resolve,
-            )
+            )?;
+            if let Some(config) = &config {
+                config.check_http_listener(&self.http)?;
+            }
+            Ok(config)
         }
 
         fn config(&self) -> AdminListenerConfig {
@@ -793,13 +861,17 @@ mod tests {
         }
     }
 
-    /// The tests' resolver: two names, a name that resolves to nothing,
-    /// and socket address literals.
+    /// The tests' resolver: names of several addresses, a name that
+    /// resolves to nothing, and socket address literals.
     fn resolve(addr: &str) -> Option<Vec<SocketAddr>> {
         let addrs = |list: &[&str]| Some(list.iter().map(|addr| addr.parse().unwrap()).collect());
         match addr {
             "admin.internal:9443" => addrs(&["10.0.0.5:9443", "[fd00::5]:9443"]),
             "wildcard.internal:9443" => addrs(&["10.0.0.5:9443", "[::]:9443"]),
+            "wildcard.internal:0" => addrs(&["10.0.0.5:0", "[::]:0"]),
+            "twice.internal:9443" => addrs(&["10.0.0.5:9443", "10.0.0.5:9443"]),
+            "mapped.internal:9443" => addrs(&["10.0.0.5:9443", "[::ffff:10.0.0.5]:9443"]),
+            "twice.internal:0" => addrs(&["127.0.0.1:0", "127.0.0.1:0"]),
             "nothing.internal:9443" => Some(Vec::new()),
             _ => addr.parse().ok().map(|addr| vec![addr]),
         }
@@ -1094,7 +1166,7 @@ mod tests {
             "0.0.0.0:9443",
             "[::]:9443",
             "[::ffff:0.0.0.0]:9443",
-            "wildcard.internal:9443",
+            "wildcard.internal:0",
         ] {
             let config = Setup::full().set(ADDR_VAR, addr).config();
             assert_eq!(
@@ -1106,6 +1178,39 @@ mod tests {
         let notice = ListenerNotice::WildcardAddress.to_string();
         assert!(notice.starts_with(ADDR_VAR), "{notice}");
         assert!(!notice.contains("9443"), "{notice}");
+    }
+
+    /// The resolved addresses are checked against each other: each is
+    /// bound, so none may overlap another (the same port on the same
+    /// address, an IPv4-mapped one read as IPv4, or a wildcard among them);
+    /// the ephemeral port overlaps nothing, and the addresses are kept, in
+    /// the resolver's order, none dropped.
+    #[test]
+    fn the_addresses_do_not_overlap_each_other() {
+        for addr in [
+            "wildcard.internal:9443",
+            "twice.internal:9443",
+            "mapped.internal:9443",
+        ] {
+            assert_eq!(
+                Setup::full().set(ADDR_VAR, addr).refused(),
+                ListenerConfigError::OverlappingAddresses,
+                "{addr}"
+            );
+        }
+        for (addr, resolved) in [
+            (
+                "admin.internal:9443",
+                &["10.0.0.5:9443", "[fd00::5]:9443"][..],
+            ),
+            ("twice.internal:0", &["127.0.0.1:0", "127.0.0.1:0"]),
+            ("wildcard.internal:0", &["10.0.0.5:0", "[::]:0"]),
+        ] {
+            let config = Setup::full().set(ADDR_VAR, addr).config();
+            let resolved: Vec<SocketAddr> =
+                resolved.iter().map(|addr| addr.parse().unwrap()).collect();
+            assert_eq!(config.addrs(), resolved, "{addr}");
+        }
     }
 
     /// The connection limit: unset or empty is 64; 1 to 1024, digits only.
@@ -1974,10 +2079,7 @@ mod tests {
                 .find(|(name, _)| *name == var)
                 .map(|(_, value)| value.clone())
         };
-        let http = ["127.0.0.1:8080".parse().unwrap()];
-        let config = AdminListenerConfig::from_lookup(lookup, &http)
-            .unwrap()
-            .unwrap();
+        let config = AdminListenerConfig::from_lookup(lookup).unwrap().unwrap();
         assert_eq!(
             config.addrs(),
             ["127.0.0.1:9443".parse::<SocketAddr>().unwrap()]
@@ -1990,9 +2092,13 @@ mod tests {
         );
         // The production resolver's addresses go through the overlap check
         // (a non-zero port, so the check is not skipped).
-        let same = ["127.0.0.1:9443".parse().unwrap()];
+        config
+            .check_http_listener(&["127.0.0.1:8080".parse().unwrap()])
+            .unwrap();
         assert_eq!(
-            AdminListenerConfig::from_lookup(lookup, &same).unwrap_err(),
+            config
+                .check_http_listener(&["127.0.0.1:9443".parse().unwrap()])
+                .unwrap_err(),
             ListenerConfigError::HttpListenerAddress
         );
         // A value the system resolver does not take.
@@ -2001,7 +2107,7 @@ mod tests {
             _ => lookup(var),
         };
         assert_eq!(
-            AdminListenerConfig::from_lookup(unresolvable, &http).unwrap_err(),
+            AdminListenerConfig::from_lookup(unresolvable).unwrap_err(),
             ListenerConfigError::UnresolvableAddress
         );
         // A directory is not a regular file.
@@ -2011,15 +2117,12 @@ mod tests {
             (TLS_KEY_FILE_VAR, OsString::from("unused")),
             (TRUST_ANCHORS_FILE_VAR, OsString::from("unused")),
         ];
-        let error = AdminListenerConfig::from_lookup(
-            |var: &str| {
-                directory_vars
-                    .iter()
-                    .find(|(name, _)| *name == var)
-                    .map(|(_, value)| value.clone())
-            },
-            &http,
-        )
+        let error = AdminListenerConfig::from_lookup(|var: &str| {
+            directory_vars
+                .iter()
+                .find(|(name, _)| *name == var)
+                .map(|(_, value)| value.clone())
+        })
         .unwrap_err();
         assert_eq!(
             error,

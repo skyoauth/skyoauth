@@ -25,13 +25,14 @@
 //! service layer and lets a source check say where the router may be named
 //! (only here).
 //!
-//! # Served nowhere (D5)
+//! # Served only by the admin listener (D5)
 //!
 //! [`admin_router`] is never merged into the plaintext app
-//! ([`crate::app`], `127.0.0.1:8080`, API-001) and, until the listener that
-//! wraps the rustls acceptor is wired (S7; S6 is the handshake and chain
-//! library), nothing serves it: `main` does not name it,
-//! and the plaintext app answers 404 for every `/admin` path. Even served by
+//! ([`crate::app`], `127.0.0.1:8080`, API-001), which answers 404 for every
+//! `/admin` path. Only the admin listener serves it, behind the rustls
+//! acceptor and its chain check (S7b): [`AdminListener`], which `main`
+//! builds from `SKYOAUTH_ADMIN_*` and starts when `SKYOAUTH_ADMIN_ADDR` is
+//! set; `main` does not name the router. Even served by
 //! mistake on a plaintext listener it authorizes no one: every handler
 //! first extracts the [`AdminPeer`] extension, which only the acceptor sets
 //! (and, under `test-support`, the tests' fake acceptor), so every request
@@ -1075,6 +1076,7 @@ mod egress;
 mod error;
 mod identity;
 mod keysets;
+mod listen;
 mod objects;
 mod operations;
 mod operators;
@@ -1082,15 +1084,7 @@ mod page_body;
 mod peer;
 mod policy;
 // The serve loop of the admin listener (S7a-4) and its rustls acceptor
-// (`serve::tls`, S7b-3, the one production `Accepted`): only their unit
-// tests run them until `serve()` (S7b-4) calls them.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the rustls acceptor and serve() of S7b are the serve loop's callers"
-    )
-)]
+// (`serve::tls`, S7b-3, the one production `Accepted`), run by `listen`.
 mod serve;
 mod sources;
 mod write;
@@ -1117,11 +1111,14 @@ pub use error::{
     AdminHttpError, ErrorCode, RETRY_AFTER_SECONDS, from_admin_write, from_approval, from_id,
     from_identity, from_keyset_write, from_operation_read, from_registry, from_source_write,
 };
+pub use listen::{AdminListener, AdminListenerError, BoundAdminListener};
 pub use operations::DEFAULT_PAGE_SIZE;
 pub use peer::AdminPeer;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use peer::test_support;
+#[doc(hidden)]
+pub use serve::tls::verify_scheme_codes_for_tests;
 pub use write::{
     DEFAULT_LOCK_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT, KEYSET_UPLOAD_BODY_LIMIT, MAX_TIMEOUT_MILLIS,
     WRITE_BODY_LIMIT, effective_bound,
@@ -1292,9 +1289,9 @@ impl AdminState {
     /// The state of the production router: [`RandomIds`],
     /// [`DEFAULT_ALLOWED_ALGORITHMS`] as the allowed set (interim, until
     /// the deployment configures it; OQ-TP-3), and the timeouts of the
-    /// writes and the reads [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`] (the
-    /// parser of their variables exists, [`AdminTimeouts`], but no listener
-    /// reads it until the S7 listener's configuration does).
+    /// writes and the reads [`DEFAULT_LOCK_TIMEOUT`] and [`DEFAULT_STATEMENT_TIMEOUT`]
+    /// (`main` sets the configured ones, [`AdminTimeouts`], with
+    /// [`AdminState::with_timeouts`] before it serves the admin listener).
     pub fn new(pool: PgPool, clock: Arc<dyn Clock + Send>) -> Self {
         Self {
             pool,
@@ -1341,8 +1338,8 @@ impl AdminState {
 
 /// The admin router (see the module docs): the operation reads of D4, the
 /// other reads (the instance-identity read among them) and the writes of
-/// [`ADMIN_WRITE_ROUTES`]. Never merged into [`crate::app`];
-/// served nowhere until the rustls acceptor lands (D5). A route's `HEAD` is
+/// [`ADMIN_WRITE_ROUTES`]. Never merged into [`crate::app`]; served only
+/// by the admin listener ([`AdminListener`], D5). A route's `HEAD` is
 /// the fallback's, not its `GET` handler's.
 pub fn admin_router(state: AdminState) -> Router {
     // Later slices add their write routes to `registered()`, each with the
@@ -1486,13 +1483,6 @@ fn routes() -> Router<AdminState> {
 /// may be empty unless it is the path's last. `None` when no route matches
 /// (the router's fallback answers it), a route's `HEAD` included (a read
 /// is registered on `GET`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the serve loop, called by nothing until S7b, is the classifier's caller"
-    )
-)]
 pub(crate) fn route_class(method: &Method, target: &str) -> Option<RouteClass> {
     /// The method, path and class of every route of [`registered`],
     /// without its method router: built once.
@@ -1510,13 +1500,6 @@ pub(crate) fn route_class(method: &Method, target: &str) -> Option<RouteClass> {
 
 /// Whether `target` matches the route pattern `pattern`, as the router
 /// (`matchit`) matches it (see [`route_class`]).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the serve loop, called by nothing until S7b, is the classifier's caller"
-    )
-)]
 fn matches_pattern(pattern: &str, target: &str) -> bool {
     let mut templates = pattern.split('/');
     let mut segments = target.split('/');

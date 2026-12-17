@@ -6,10 +6,10 @@
 //! ([`AdminTls::new`]), and the handshake that turns an accepted TCP stream
 //! into a [`TlsAccepted`] connection carrying its verified [`AdminPeer`].
 //!
-//! Nothing serves it yet: the wiring (S7b-4) builds an [`AdminTls`] from the
-//! listener's configuration at start and passes [`AdminTls::handshake`] to
-//! the serve loop, so this module sits under `mod serve`'s
-//! `expect(dead_code)`. It is a child of `serve` so that [`TlsAccepted`] can
+//! The admin listener's entry (`admin_http::listen`, S7b-4) builds an
+//! [`AdminTls`] from the listener's configuration at start, before it
+//! connects to the database, and passes [`AdminTls::handshake`] to the
+//! serve loop. It is a child of `serve` so that [`TlsAccepted`] can
 //! implement the loop's sealed `Accepted`, and it is the one caller of
 //! [`AdminPeer::from_peer_spki`].
 //!
@@ -97,7 +97,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        CertificateError, DigitallySignedStruct, DistinguishedName, Error, NamedGroup, OtherError,
+        CertificateError, DigitallySignedStruct, DistinguishedName, Error, OtherError,
         PeerIncompatible, RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
         client::danger::HandshakeSignatureValid,
         crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls13_signature},
@@ -115,13 +115,18 @@ use tokio_rustls::{
     server::TlsStream,
 };
 
+#[cfg(test)]
+use tokio_rustls::rustls::NamedGroup;
+
 use super::super::config::listener::{AdminListenerConfig, ListenerConfigError};
 use super::{Accepted, AdminPeer, sealed};
 use crate::identity::{IdentityError, canonical_public_identity_with_algorithm};
 
 /// The listener's key exchange groups, exactly: the hybrid post-quantum
 /// group and X25519 (listed hybrid first for completeness only; the
-/// client's order picks between them).
+/// client's order picks between them). The unit tests' statement of
+/// [`provider`]'s groups, which a test compares with them.
+#[cfg(test)]
 pub(in crate::admin_http) const KX_GROUPS: [NamedGroup; 2] =
     [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
 
@@ -248,6 +253,7 @@ pub(in crate::admin_http) const CHAIN_ALGORITHMS: [(AlgorithmIdentifier, Algorit
 /// CertificateVerify. A family on neither this list nor
 /// [`CHAIN_ALGORITHMS`] fails the unit test that reads the provider's
 /// table.
+#[cfg(test)]
 pub(in crate::admin_http) const REFUSED_ALGORITHMS: [(AlgorithmIdentifier, AlgorithmIdentifier);
     3] = [
     (alg_id::ML_DSA_44, alg_id::ML_DSA_44),
@@ -274,7 +280,24 @@ pub(in crate::admin_http) const VERIFY_SCHEMES: [SignatureScheme; 10] = [
     SignatureScheme::RSA_PKCS1_SHA512,
 ];
 
+/// The listener's `VERIFY_SCHEMES` as their TLS wire codes (`u16`, the
+/// `SignatureScheme` code points of RFC 8446 section 4.2.3), in order: the
+/// list the listener's client certificate verifier hands `rustls`
+/// (`supported_verify_schemes`), all ten, the three RSA PKCS#1 schemes
+/// included. A read-only accessor for the scenario tests (`tests/`), which
+/// compare their own copy with it; wire codes, so no `rustls` type is part
+/// of the public API. Re-exported, hidden, as
+/// `admin_http::verify_scheme_codes_for_tests`.
+#[must_use]
+pub fn verify_scheme_codes_for_tests() -> Vec<u16> {
+    VERIFY_SCHEMES
+        .iter()
+        .map(|scheme| u16::from(*scheme))
+        .collect()
+}
+
 /// The provider's schemes the listener refuses by name (Q12).
+#[cfg(test)]
 pub(in crate::admin_http) const REFUSED_SCHEMES: [SignatureScheme; 3] = [
     SignatureScheme::ML_DSA_44,
     SignatureScheme::ML_DSA_65,
@@ -1240,6 +1263,31 @@ mod tests {
         assert!(verifier.client_auth_mandatory());
         assert!(verifier.root_hint_subjects().is_empty());
         assert_eq!(verifier.supported_verify_schemes(), VERIFY_SCHEMES);
+    }
+
+    /// The public accessor of the scenario tests is the list the verifier
+    /// hands `rustls`, as wire codes, in its order: all ten, the three RSA
+    /// PKCS#1 schemes included, no ML-DSA.
+    #[test]
+    fn the_scheme_accessor_is_the_verifiers_list() {
+        let handed: Vec<u16> = server()
+            .verifier
+            .supported_verify_schemes()
+            .into_iter()
+            .map(u16::from)
+            .collect();
+        assert_eq!(crate::admin_http::verify_scheme_codes_for_tests(), handed);
+        assert_eq!(handed.len(), 10);
+        for scheme in [
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+        ] {
+            assert!(handed.contains(&u16::from(scheme)), "{scheme:?}");
+        }
+        for scheme in REFUSED_SCHEMES {
+            assert!(!handed.contains(&u16::from(scheme)), "{scheme:?}");
+        }
     }
 
     // Fixed RSA vectors: no RSA key outside 2048 to 8192 bits can be made
@@ -2733,6 +2781,10 @@ mod tests {
         signer: &'static str,
         scheme: SignatureScheme,
         algorithm: AlgorithmIdentifier,
+        /// The signature checks of the `refs` column: 1, then 16 per
+        /// bundle of the 15 (241), or 15 per bundle (226) where the leaf's
+        /// ECDSA P-256 signature cannot be checked under the key type.
+        refs_checks: usize,
     }
 
     /// The CA key types of the fixtures, each with a signature algorithm
@@ -2753,6 +2805,7 @@ mod tests {
             signer: "client_p256",
             scheme: SignatureScheme::ECDSA_NISTP256_SHA256,
             algorithm: alg_id::ECDSA_SHA256,
+            refs_checks: 241,
         },
         KeyType {
             label: "P-384",
@@ -2760,6 +2813,7 @@ mod tests {
             signer: "client_p384",
             scheme: SignatureScheme::ECDSA_NISTP384_SHA384,
             algorithm: alg_id::ECDSA_SHA384,
+            refs_checks: 241,
         },
         KeyType {
             label: "P-521",
@@ -2767,6 +2821,7 @@ mod tests {
             signer: "client_p521",
             scheme: SignatureScheme::ECDSA_NISTP521_SHA512,
             algorithm: alg_id::ECDSA_SHA512,
+            refs_checks: 241,
         },
         KeyType {
             label: "RSA-2048",
@@ -2774,6 +2829,7 @@ mod tests {
             signer: "client_rsa2048",
             scheme: SignatureScheme::RSA_PKCS1_SHA256,
             algorithm: alg_id::RSA_PKCS1_SHA256,
+            refs_checks: 226,
         },
         KeyType {
             label: "RSA-8192",
@@ -2781,6 +2837,7 @@ mod tests {
             signer: "client_rsa8192",
             scheme: SignatureScheme::RSA_PKCS1_SHA256,
             algorithm: alg_id::RSA_PKCS1_SHA256,
+            refs_checks: 226,
         },
         KeyType {
             label: "Ed25519",
@@ -2797,6 +2854,7 @@ mod tests {
             signer: "client_ed25519",
             scheme: SignatureScheme::ED25519,
             algorithm: alg_id::ED25519,
+            refs_checks: 226,
         },
     ];
 
@@ -2909,22 +2967,23 @@ mod tests {
     }
 
     /// A verifier of `stores` (references `ops-00`, `ops-01` and on, in
-    /// order) with the listener's provider, and the same with a counting
-    /// one.
+    /// order) with the listener's provider, and the same with `counting`, a
+    /// counting one ([`counting`], made once per measurement: it leaks its
+    /// table).
     struct Measured {
         timed: AdminClientVerifier,
         counted: AdminClientVerifier,
     }
 
     impl Measured {
-        fn of(stores: &[RootCertStore], checks: &'static AtomicUsize) -> Self {
+        fn of(stores: &[RootCertStore], counting: &Arc<CryptoProvider>) -> Self {
             let names: Vec<String> = (0..stores.len())
                 .map(|index| format!("ops-{index:02}"))
                 .collect();
             let bundles = || names.iter().map(String::as_str).zip(stores);
             Self {
                 timed: AdminClientVerifier::new(bundles(), &provider()),
-                counted: AdminClientVerifier::new(bundles(), &counting(checks)),
+                counted: AdminClientVerifier::new(bundles(), counting),
             }
         }
 
@@ -3027,7 +3086,8 @@ mod tests {
             assert_eq!((added, ignored), (1, 0));
             store
         };
-        let baseline = Measured::of(&[roots(&fixture, "client_ca")], &CHECKS);
+        let counting = counting(&CHECKS);
+        let baseline = Measured::of(&[roots(&fixture, "client_ca")], &counting);
         let alone = [leaf.clone()];
         let (outcome, checks, baseline_ms) = baseline.cost(&CHECKS, runs, verify_at(&alone, now));
         assert_eq!((outcome, checks), (Ok(()), 1), "the baseline");
@@ -3084,7 +3144,7 @@ mod tests {
             after_client_ca.extend(named.iter().take(15).cloned());
 
             let (outcome, checks16, verify16) =
-                Measured::of(&named, &CHECKS).cost(&CHECKS, runs, verify_at(&chain, now));
+                Measured::of(&named, &counting).cost(&CHECKS, runs, verify_at(&chain, now));
             let error = outcome.expect_err("no bundle verifies the crafted chain");
             assert!(!is_budget(&error), "{error:?}");
             assert_eq!(
@@ -3093,10 +3153,10 @@ mod tests {
                 key_type.label
             );
             let (outcome, checks1, verify1) =
-                Measured::of(&named[..1], &CHECKS).cost(&CHECKS, runs, verify_at(&chain, now));
+                Measured::of(&named[..1], &counting).cost(&CHECKS, runs, verify_at(&chain, now));
             assert!(outcome.is_err());
             assert_eq!(checks1, 16, "{}: 16 partial paths", key_type.label);
-            let (outcome, checks_refs, refs) = Measured::of(&after_client_ca, &CHECKS).cost(
+            let (outcome, checks_refs, refs) = Measured::of(&after_client_ca, &counting).cost(
                 &CHECKS,
                 runs,
                 |verifier: &AdminClientVerifier| {
@@ -3104,8 +3164,13 @@ mod tests {
                 },
             );
             assert_eq!(outcome.expect("no budget error"), references(&["ops-00"]));
+            assert_eq!(
+                checks_refs, key_type.refs_checks,
+                "{}: the references pass",
+                key_type.label
+            );
             let (outcome, checks_none, noname) =
-                Measured::of(&other_named, &CHECKS).cost(&CHECKS, runs, verify_at(&chain, now));
+                Measured::of(&other_named, &counting).cost(&CHECKS, runs, verify_at(&chain, now));
             assert!(outcome.is_err());
             assert_eq!(checks_none, 0, "{}: no anchor of the name", key_type.label);
             println!(

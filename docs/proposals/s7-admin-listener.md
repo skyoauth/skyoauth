@@ -80,7 +80,7 @@ a stricter role or database setting "unless S7 takes the minimum".
 | --- | --- | --- | --- |
 | `SKYOAUTH_ADMIN_ADDR` | bind address; unset: not served (one INFO line) | none (**ruled (lead, 2026-12-12)**) | resolves; not `SKYOAUTH_ADDR`'s address; WARN on a wildcard (10) |
 | `SKYOAUTH_ADMIN_TLS_CERT_FILE`, `..._KEY_FILE` | server chain and key, PEM | required with the address | PEM read as `audit_sink/config.rs` reads it |
-| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` | JSON object: each `trust_anchor_ref` to one CA bundle file (12) | required with the address | refs pass `is_valid_trust_anchor_ref`; no CA in two refs' bundles |
+| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` | JSON object: each `trust_anchor_ref` to one CA bundle file (12) | required with the address | refs pass `is_valid_trust_anchor_ref`; no CA in two refs' bundles; advice (S7b-4): prefer P-256 or Ed25519 CA keys (pre-auth cost: measured medians, not a ceiling, 7.3 "Cost") |
 | `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` | `lock_timeout` of writes and reads | 5000 | 1..=60000, at most the statement bound |
 | `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of writes and reads | 30000 | 1..=300000 |
 | `SKYOAUTH_ADMIN_MAX_CONNECTIONS` | TCP connections at once, handshakes included | 64 | 1..=1024 (`local_transport/mod.rs`:645) |
@@ -477,7 +477,9 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   mirror; serve after the mirror and the sink task's start, as the socket's
   decided order ([binding slice](local-socket-binding.md), "Order in
   `serve()`"); an early end stops the server as the HTTP listener's does
-  (`Ended`, main.rs:464-472).
+  (`Ended`, main.rs:464-472); an admin task that ends early (a panic)
+  stops the server and exits 1, like the local socket's (the lead's default,
+  2026-12-17, for the owner to confirm).
 - **Limits** (proposed): `max_buf_size` set explicitly (64 KiB) to bound a
   request head; bodies are bounded on raw bytes after the peer check
   (write.rs:42-49).
@@ -1251,6 +1253,19 @@ with P-521, 5.4 ms with RSA-2048, 77 ms with RSA-8192 and 9.6 ms with
 Ed25519 (one bundle, 16 checks: 0.34 to 5.5 ms; the reference
 collection after the handshake: 4.8 to 81 ms; a normal verification
 0.064 ms; a chain matching no anchor name 0.30 ms over 16 bundles).
+S7b-4 (as built) keeps the verification on the runtime and does not
+limit same-name anchors; it gives operators advice instead, in the docs
+of `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` (`admin_http/config/listener.rs`):
+prefer P-256 or Ed25519 keys for the client CA anchors. It quotes the
+medians above for the handshake's pass of a crafted chain at the cap
+(release build, 4 vCPUs, 16 bundles each holding one anchor of the name,
+the chain at the 3-intermediate cap): about 20 ms (P-256), 10 ms
+(Ed25519), 54 ms (P-384), 90 ms (P-521) and 77 ms (RSA-8192) per call,
+and the pass after the handshake about the same again. They are medians
+of a measurement, not a latency ceiling: the earlier measurement's worst
+case per crafted handshake, both passes, was about 175 ms (P-521), and a
+slower or busier host costs more. Advice, not a requirement: every key
+type the chain algorithms take is still accepted.
 
 The collection of the references after the handshake stops at a budget
 error as well (review of PR #393, second round), so
@@ -1356,7 +1371,10 @@ Done in S7b-1, where above: the cap is a `ServeLimits` field,
 `with_requests_in_flight`, 8 by default, 1 to 1024; it is not derived
 from `SKYOAUTH_DATABASE_MAX_CONNECTIONS` in this PR (the default is that
 formula's value at the pool's default size), and the wiring of S7b-4 sets
-it from the configuration if it should follow the pool. The 503 is
+it from the configuration if it should follow the pool. Done in S7b-4:
+it follows the pool (`BoundAdminListener::serve`), and a pool of fewer
+than 3 refuses the admin listener's start (7.6 item 11; both the lead's
+defaults for the owner to confirm). The 503 is
 answered by the serve loop itself (`in_flight_cap_full`), before the
 router: the field is set with `insert`, so exactly once. The refusals are
 logged in aggregate (lead, 2026-12-12): one WARN with their count at most
@@ -1720,7 +1738,13 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    tests through the real acceptor, including the anchored check of a
    credential stored under either reference of the cross-certified chain
    (S7b-4, as `service/tests` integration tests); and the Q15 WARN (the
-   policy slice). The RSA size bound (review of #393): the pin of the 19
+   policy slice). S7b-4 status: those database tests through the real
+   acceptor (reference A against B, and the cross-certified chain under
+   either reference) moved to the A22/A49 TLS stages (TEST,
+   over `tests/harness/admin_tls.rs`, which drives the public entry
+   `admin_http::AdminListener` in process), tracked in the tasks row
+   "S7b-3 follow-ups for S7b-4 and the policy slice", (b); no S7b-4 PR
+   carries them. The RSA size bound (review of #393): the pin of the 19
    pairs cannot see a key size, since no algorithm identifier carries
    one; the 2048 to 8192 bit bound is the provider's, whose table
    (`rustls`'s `SUPPORTED_SIG_ALGS`, `crypto/aws_lc_rs/mod.rs`) holds
@@ -1800,6 +1824,15 @@ The instance-identity route (section 6, step 5) is independent of these.
     store) is an unknown outcome, exit 5 (lead, 2026-12-12); the client
     never replays a write automatically; its waits need cover only the
     class's D (7.3).
+    The cap's size is `max(1, pool max connections - 2)` (S7b-4b): the
+    lead's default (2026-12-17) for the owner to confirm. With it, the
+    server refuses to start the admin listener on a pool of fewer than 3
+    connections (`SKYOAUTH_DATABASE_MAX_CONNECTIONS` of 1 or 2): exit 1
+    naming that variable, before it connects, so nothing is bound and the
+    mirror writes nothing, since a pool of 1 or 2 would leave the local
+    socket's recovery path and the audit sink one connection or none
+    (`main`'s check; the embedding entry's cap stays at least 1). Also the
+    lead's default (2026-12-17) for the owner to confirm.
 12. **ML-DSA and the chain algorithms on the listener.** **Ruled (lead,
     2026-12-12; wording corrected the same day):** leaf identity keys
     Ed25519 and ECDSA P-256 only; P-384, P-521 and RSA (2048 to 8192

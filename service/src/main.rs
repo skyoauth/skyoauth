@@ -7,6 +7,12 @@ use std::{net::SocketAddr, process::ExitCode, time::SystemTime};
 #[cfg(unix)]
 use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
+#[cfg(unix)]
+use skyoauth_service::{
+    admin_http::{AdminListener, AdminState, AdminTimeouts},
+    local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
+    operation::SystemClock,
+};
 use skyoauth_service::{
     algorithm_policy::{AlgorithmPolicy, AlgorithmState, PolicyKey},
     audit_sink::{self, MirroredDigest, SinkConfig, SinkTask},
@@ -23,11 +29,6 @@ use skyoauth_service::{
         },
     },
     runtime::server_runtime,
-};
-#[cfg(unix)]
-use skyoauth_service::{
-    local_transport::{self, LocalListener, LocalTransport, SOCKET_PATH_VAR},
-    operation::SystemClock,
 };
 use tokio::{net::TcpListener, signal, sync::watch};
 use tracing_subscriber::EnvFilter;
@@ -88,7 +89,14 @@ const USAGE: &str = "usage: skyoauth-service [migrate]
                 path, default /run/skyoauth/local.sock, in a directory
                 the deployment creates, owned by the service's user or
                 root and writable by no group or other) and refuses to
-                start when it cannot
+                start when it cannot; with $SKYOAUTH_ADMIN_ADDR set, serves
+                the admin API over TLS with client certificates
+                ($SKYOAUTH_ADMIN_TLS_CERT_FILE,
+                $SKYOAUTH_ADMIN_TLS_KEY_FILE,
+                $SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE, all three required;
+                $SKYOAUTH_ADMIN_MAX_CONNECTIONS, default 64) and refuses
+                to start when that configuration is partial or invalid or
+                the address cannot be listened on
   migrate       apply pending database migrations, then exit: with
                 $SKYOAUTH_DATABASE_MIGRATE_URL, and then grant the runtime
                 role $SKYOAUTH_DATABASE_RUNTIME_ROLE its privileges; without
@@ -195,6 +203,28 @@ async fn run() -> ExitCode {
 /// by a panic: that is logged, stops the server as a signal would, and
 /// exits 1, since a server without its socket does not keep serving.
 ///
+/// The admin listener ([`AdminListener`], `docs/proposals/s7-admin-listener.md`,
+/// 7.5 item 5) is read with the rest of the configuration, before the
+/// server connects: no `SKYOAUTH_ADMIN_*` variable set is one INFO line and
+/// no admin listener; a partial or invalid configuration (a file that
+/// cannot be read or parsed, a server key that does not match its
+/// certificate, request timeouts out of bounds among them) refuses the
+/// start naming the variable, never its value or a file's content, and so
+/// does a pool of fewer than 3 connections (naming
+/// `SKYOAUTH_DATABASE_MAX_CONNECTIONS`); a wildcard address is a WARN. It
+/// is bound right after the HTTP listener, checked against that
+/// listener's bound address (an HTTP port 0 as the port it was given), so
+/// an address in use or overlapping refuses the start before the mirror
+/// writes, and served after the socket, before HTTP. The stop signal stops
+/// it with the others: it stops accepting, answers the requests in flight
+/// within its drain's grace (10 s, at most its longest request deadline),
+/// aborts the rest, and the server joins its task before the pool closes.
+/// The join is needed: closing the pool waits only for connections checked
+/// out, and a request whose head or body is still arriving, or one between
+/// its phases, holds none, so without the join the process would exit
+/// under it. Its task ends early only by a panic, which stops the server
+/// as the socket's does (exit 1).
+///
 /// The signal handlers are installed first, so a stop signal that arrives
 /// while the server connects, runs the checks (which can wait on a lock,
 /// up to the acquire timeout) or binds the socket is not lost, also when
@@ -224,6 +254,7 @@ async fn serve() -> Result<(), String> {
         acknowledge_widening: persistence::acknowledge_algorithms_widening_from_env(),
     };
     let addr = listen_addr().await?;
+    let admin = admin_listener(config.max_connections()).await?;
     tracing::info!(database = ?config, "connecting");
     let refused = |err: persistence::StartError| format!("the server refuses to start: {err}");
     let runtime = tokio::select! {
@@ -287,8 +318,22 @@ async fn serve() -> Result<(), String> {
             ));
         }
     };
+    // Checked against the HTTP listener's bound address, then bound: before
+    // the mirror, so an address in use writes nothing.
+    let admin = match admin {
+        None => None,
+        Some((admin, timeouts)) => match admin.bind(&[&listener]).await {
+            Ok(bound) => Some((bound, timeouts)),
+            Err(err) => {
+                // Removes the socket before the pool closes.
+                drop((local, listener));
+                pool.close().await;
+                return Err(format!("the server refuses to start: {err}"));
+            }
+        },
+    };
     // Dropped together on every refusal below, which removes the socket.
-    let listeners = (local, listener);
+    let listeners = (local, listener, admin);
     // Read once: the mirror and the sink task see the same configuration.
     let sink_config = SinkConfig::from_env();
     let deployment = Deployment {
@@ -342,7 +387,7 @@ async fn serve() -> Result<(), String> {
             return Ok(());
         }
     };
-    let (local, listener) = listeners;
+    let (local, listener, admin) = listeners;
     log_mirror(&outcome, &deployment, &algorithms.policy);
     log_algorithm_policy(&outcome, &algorithms.policy);
     // Logs only (U6): a count that fails or runs out of time is a WARN,
@@ -378,7 +423,7 @@ async fn serve() -> Result<(), String> {
             }
             None => {
                 tracing::info!("stop signal received while counting the flagged keys; not serving");
-                drop((local, listener));
+                drop((local, listener, admin));
                 pool.close().await;
                 return Ok(());
             }
@@ -428,9 +473,13 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
-    // The socket first, then HTTP: nothing is served before the checks,
-    // the mirror and the sink task's start.
+    // The socket first, then the admin listener, then HTTP: nothing is
+    // served before the checks, the mirror and the sink task's start.
     let mut local_task = tokio::spawn(local.serve(stopped(&stop)));
+    let mut admin_task = admin.map(|(admin, timeouts)| {
+        let state = AdminState::new(pool.clone(), Arc::new(SystemClock)).with_timeouts(timeouts);
+        tokio::spawn(admin.serve(state, stopped(&stop)))
+    });
     // The pool stays open while serving; the app takes no state yet.
     let http = listen(listener, stopped(&stop));
     tokio::pin!(http);
@@ -438,11 +487,12 @@ async fn serve() -> Result<(), String> {
         result = &mut http => Ended::Http(result),
         () = &mut shutdown => Ended::Signal,
         joined = &mut local_task => Ended::Local(joined),
+        joined = early_end(&mut admin_task) => Ended::Admin(joined),
     };
     drop(stop);
-    let (result, local_joined) = match ended {
-        Ended::Http(result) => (result.map_err(|err| err.to_string()), false),
-        Ended::Signal => (http.await.map_err(|err| err.to_string()), false),
+    let (result, local_joined, admin_joined) = match ended {
+        Ended::Http(result) => (result.map_err(|err| err.to_string()), false, false),
+        Ended::Signal => (http.await.map_err(|err| err.to_string()), false, false),
         Ended::Local(joined) => {
             let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
             tracing::error!(
@@ -454,14 +504,39 @@ async fn serve() -> Result<(), String> {
             (
                 Err("the server stopped: the deployment-local socket stopped serving".to_owned()),
                 true,
+                false,
+            )
+        }
+        Ended::Admin(joined) => {
+            let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
+            tracing::error!(
+                panicked,
+                "the admin listener stopped serving before the stop signal; stopping the server"
+            );
+            let _ = http.await;
+            (
+                Err("the server stopped: the admin listener stopped serving".to_owned()),
+                false,
+                true,
             )
         }
     };
-    // The socket's open requests and the sink task, at once, before the
-    // pool closes: no request of the socket loses its connection to it.
+    // The socket's open requests, the admin listener's drain and the sink
+    // task, at once, before the pool closes: no request of the socket or
+    // the admin listener loses its connection to it. The admin task's join
+    // also keeps the process alive for a request holding no pool connection
+    // (its head or body still arriving), which the pool's close does not
+    // wait for.
     let local_done = async {
         if !local_joined {
             let _ = (&mut local_task).await;
+        }
+    };
+    let admin_done = async {
+        if let Some(task) = admin_task.as_mut()
+            && !admin_joined
+        {
+            let _ = task.await;
         }
     };
     let sink_done = async {
@@ -469,10 +544,65 @@ async fn serve() -> Result<(), String> {
             task.wait().await;
         }
     };
-    tokio::join!(local_done, sink_done);
+    tokio::join!(local_done, admin_done, sink_done);
     pool.close().await;
     result
 }
+
+/// The end of the admin listener's task, if there is one; never, if there
+/// is none.
+#[cfg(unix)]
+async fn early_end(
+    task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> Result<(), tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The admin listener of the `SKYOAUTH_ADMIN_*` variables and the request
+/// timeouts of its state (`SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS`,
+/// `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS`), or `None` when no admin listener
+/// variable is set (one INFO line). Read off the runtime's workers: the
+/// address is resolved and the files are read. A refusal names the
+/// variable, never its value or a file's content; a configured listener
+/// with a pool of fewer than [`ADMIN_MIN_POOL_SIZE`] connections
+/// (`max_connections`) is refused naming `SKYOAUTH_DATABASE_MAX_CONNECTIONS`.
+#[cfg(unix)]
+async fn admin_listener(
+    max_connections: u32,
+) -> Result<Option<(AdminListener, AdminTimeouts)>, String> {
+    let refused = |err: &dyn std::fmt::Display| format!("the server refuses to start: {err}");
+    let listener =
+        tokio::task::spawn_blocking(|| AdminListener::from_lookup(|var| std::env::var_os(var)))
+            .await
+            .map_err(|err| refused(&err))?
+            .map_err(|err| refused(&err))?;
+    let Some(listener) = listener else {
+        return Ok(None);
+    };
+    let timeouts =
+        AdminTimeouts::from_lookup(|var| std::env::var_os(var)).map_err(|err| refused(&err))?;
+    if max_connections < ADMIN_MIN_POOL_SIZE {
+        return Err(refused(&format_args!(
+            "the admin listener needs {} of at least {ADMIN_MIN_POOL_SIZE}: its requests in \
+             flight take the pool's connections less 2, so a smaller pool would leave the \
+             deployment-local socket and the audit sink one connection or none",
+            persistence::MAX_CONNECTIONS_VAR
+        )));
+    }
+    Ok(Some((listener, timeouts)))
+}
+
+/// The smallest pool (`SKYOAUTH_DATABASE_MAX_CONNECTIONS`) the server
+/// serves the admin listener with: its in-flight cap is the pool's size
+/// less 2 (`docs/proposals/s7-admin-listener.md`, 7.5 item 11; the lead's
+/// default of 2026-12-17, for the owner to confirm), and a pool of 1 or 2
+/// would leave the deployment-local socket's recovery path and the audit
+/// sink one connection or none.
+#[cfg(unix)]
+const ADMIN_MIN_POOL_SIZE: u32 = 3;
 
 /// What ended serving first.
 #[cfg(unix)]
@@ -484,6 +614,8 @@ enum Ended {
     /// The deployment-local socket's task, which ends early only by a
     /// panic.
     Local(Result<(), tokio::task::JoinError>),
+    /// The admin listener's task, which ends early only by a panic.
+    Admin(Result<(), tokio::task::JoinError>),
 }
 
 /// Without Unix sockets there is no deployment-local transport, and the
