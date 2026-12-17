@@ -33,7 +33,8 @@
 //! reader, requests through the admin router, the keys and the operation
 //! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
 //! of the A48 and A65 tests, of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
-//! which reads the audit head only) with their helpers, and of
+//! which reads the audit head only) with their helpers, of the A32 tests over
+//! the local socket (`security::a32_local`) and of
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. `security::tls_fixture`
 //! is a helper module of the A22 and A49 tests over real mutual TLS
@@ -41,6 +42,12 @@
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
 //! connection, and the comparison of a TLS answer with the oneshot one.
+//! `security::local_fixture` (Linux on x86_64, aarch64 and riscv64 only) is
+//! a helper module of the A32 tests over the real local socket
+//! (`security::a32_local`): the service's `LocalTransport` served on a Unix
+//! socket in a private directory on a test's database, and the
+//! `skyoauth-operator` library's checked `LocalClient` of it; a copy, not a
+//! move, of the socket-server fixture of `harness::local_client_round_trip`.
 //! None of them is a scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
@@ -165,6 +172,18 @@ mod security {
     mod a29;
     #[path = "a32.rs"]
     mod a32;
+    // Binds the service's local transport on a socket: the same targets as
+    // `harness::local_client_round_trip`, below.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "a32_local.rs"]
+    mod a32_local;
     #[path = "a37.rs"]
     mod a37;
     #[path = "a38.rs"]
@@ -195,6 +214,17 @@ mod security {
     mod grant_fixture;
     #[path = "ledger.rs"]
     pub(crate) mod ledger;
+    // The transport `security::a32_local` binds: the same targets.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[path = "local_fixture.rs"]
+    mod local_fixture;
     #[path = "selection_fixture.rs"]
     mod selection_fixture;
     #[path = "source_rows.rs"]
