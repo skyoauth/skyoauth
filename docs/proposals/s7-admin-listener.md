@@ -16,10 +16,12 @@ facts were read in the local Cargo registry cache at the locked versions
 Revised again the same day (section 7, the S7b proposal, on the S7a-4
 serve loop of PR #361): there **(pick)** is a choice proposed to the lead,
 not decided; **(inferred)** as above; **(to verify)** is a claim the S7b
-PR must check by building or running; **after #356** marks text that
-holds only once the provider switch (the [aws-lc-rs
-plan](aws-lc-rs-migration-plan.md)'s PR 1, open as PR #356 and not yet
-approved by the owner) has merged. The lead's rulings on section 7's
+PR must check by building or running. **after #356** marked text that
+held only once the provider switch (the [aws-lc-rs
+plan](aws-lc-rs-migration-plan.md)'s PR 1, PR #356) had merged; #356
+merged on 2026-12-13 (`8a26088`), so those markers now state the fact
+(the service builds `aws-lc-rs` since #356), and where the text still
+waits on later work they name that work instead (S7b-3, O13). The lead's rulings on section 7's
 questions 8 to 15 (2026-12-12) are marked there **ruled (lead,
 2026-12-12)** with the question's number; question 16 stays the
 owner's.
@@ -268,11 +270,14 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   listener (both ends are ours); the `tls12` feature stays for the audit
   sink's client. Client authentication mandatory; ALPN `http/1.1` only; no
   tickets, no stateful resumption, no early data; the provider's default
-  suites. Owner-informational, not decided here: after PR 1 the
-  `aws-lc-rs` defaults offer X25519MLKEM768 last ([aws-lc-rs
-  plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes"); the
-  listener could prefer it, since TLS is outside the algorithm policy (U4,
-  `docs/proposals/signature-algorithm-policy.md`). These meet "What S7
+  suites. Owner-informational, not decided here: the `aws-lc-rs`
+  defaults offer X25519MLKEM768 last ([aws-lc-rs
+  plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes");
+  TLS is outside the algorithm policy (U4,
+  `docs/proposals/signature-algorithm-policy.md`). What the listener's
+  group list can and cannot do is in 7.1 item 3 and question 16 (O13):
+  a `rustls` server takes the first group in the client's order that it
+  supports, so its own order does not make the hybrid group win. These meet "What S7
   must guarantee" in [the remote client proposal](operator-cli-remote.md).
 - **Item 1, ruled (lead, 2026-12-12):** a refused key fails the handshake.
   S7 wraps `WebPkiClientVerifier`: after its chain check, the wrapper runs
@@ -532,12 +537,12 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
 
 **Ruled:** "Option A, one crypto provider" ([aws-lc-rs
 plan](aws-lc-rs-migration-plan.md), ruling 1); its PR 1 switches every TLS
-line at once and is shown to the owner before merge (plan D1). PR 1 is
-open as PR #356 and approved to merge (the owner, 2026-12-12 to start,
-2026-12-13 to merge, relayed by the lead); until it merges the service
-builds `ring` (tasks §13 "TLS dependency"; `service/Cargo.toml`), and
-every S7b text that names the `aws-lc-rs` provider is marked **after
-#356** (section 7).
+line at once and is shown to the owner before merge (plan D1). PR 1 was
+approved (the owner, 2026-12-12 to start, 2026-12-13 to merge, relayed
+by the lead) and merged as PR #356 (`8a26088`, 2026-12-13): the service
+builds the `aws-lc-rs` provider since then, and `ring` is out of its
+build graph (tasks §13 "TLS dependency"; `service/Cargo.toml`). The S7b
+texts that were marked **after #356** state it as a fact (section 7).
 
 | S7 part | Depends on the TLS stack? |
 | --- | --- |
@@ -731,6 +736,12 @@ section 2 and 4. Still open, each with a recommendation:
    Recommended: `Retry-After: 1` for reads, since a read writes nothing.
 7. **Prefer X25519MLKEM768 on the admin listener after PR 1?** For the
    owner, informational (item 13); recommended: decide with PR 1.
+   Default accepted with PR 1 (#356; see question 16, O13, in 7.6):
+   the listener enables X25519MLKEM768 and X25519 and does not refuse a
+   classical client that offers X25519; hybrid-only stays open. The
+   refusal of a NIST-only client (P-256 and P-384 only) that follows
+   from the two-group list is the lead's default for the owner to
+   confirm: the owner's O11-13 default did not name NIST-only clients.
 
 Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
 (2026-12-12), 16 the owner's.
@@ -795,7 +806,9 @@ Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
    wait has no bound of its own: only the class's deadline limits it
    (accepted, lead, 2026-12-12).
 5. **Instance-identity route** (small). Done (2(g)3).
-6. **PR 1 of the aws-lc-rs plan** (parked until the user has seen it).
+6. **PR 1 of the aws-lc-rs plan.** Done: merged as #356 (`8a26088`,
+   2026-12-13), after the owner's go-ahead; the service builds
+   `aws-lc-rs` (section 3).
 7. **S7b, rustls acceptor and wiring, S6 folded in** (large: TLS 1.3-only
    `ServerConfig`, the verifier wrapper, bundles, configuration in
    `serve()`, the doc edits of 2(g)7, real-TLS tests, the fixtures TEST
@@ -811,8 +824,9 @@ Docs only, checked against the S7a-4 serve loop as merged (PR #361;
 (`service/src/admin_http/peer.rs`). Ruled inputs: section 3's split,
 items 1, 6, 11, 12, 13 and 15 of section 2. The lead ruled questions 8
 to 15 (2026-12-12; 7.6), marked **ruled (lead, 2026-12-12, Qn)** where
-they apply; every other choice is still **(pick)**. The S7b code starts
-after #356 (section 3); 7.3's two caps do not need it, and the drain
+they apply; every other choice is still **(pick)**. The S7b code that
+names the provider builds on `aws-lc-rs`, in the tree since #356
+(section 3); 7.3's two caps do not need it, and the drain
 grace (G2, Q9) is implemented in #361 (7.3).
 
 ### 7.1 The handshake
@@ -837,7 +851,7 @@ The acceptor's flow, in order:
    default, 100 ms to 60 s) and returns at the stop. A failure, a refusal
    or the timeout is `None`: no HTTP byte, the slot freed, one DEBUG line
    with a reason class only (2(f), Logging).
-3. **`ServerConfig`** (after #356 for the provider): built once at start
+3. **`ServerConfig`** (S7b-3; the provider is in the tree since #356): built once at start
    by `ServerConfig::builder_with_provider` with the listener's provider
    (below), `with_protocol_versions(&[&rustls::version::TLS13])` (item 13,
    ruled: TLS 1.3 only; the `tls12` feature stays for the audit sink's
@@ -849,13 +863,60 @@ The acceptor's flow, in order:
    stateful resumption, no early data: item 13). Whether the default
    `ticketer` produces no tickets and early data is off by default: (to
    verify) in the PR, by a test that no ticket is sent. The provider:
-   `rustls::crypto::aws_lc_rs::default_provider()` (after #356) with its
+   `rustls::crypto::aws_lc_rs::default_provider()` with its
    default cipher suites (item 13) and 7.2's narrowed signature
-   verification (7.2); its key exchange order stays open, the owner's
-   (questions 7 and 16, tracked as O13, after #356): #356 moves
-   X25519MLKEM768 first for the audit sink's client (`tls_provider` in
-   `audit_sink/config.rs` on that branch), and the listener could do the
-   same.
+   verification (7.2). Its key exchange groups (questions 7 and 16, O13;
+   the default accepted by the owner with #356, 7.6): exactly
+   X25519MLKEM768 and X25519, the hybrid group first in the listener's
+   own list, and no other group (no P-256, P-384 or other NIST group:
+   the decision below). That order does not decide the group: a
+   `rustls` 0.23.46 server builds the candidate list in the
+   **client's** order and takes the first group it also supports (read
+   in `server/hs.rs`, `choose_suite_and_kx_group`: the loop over the
+   client's groups, then the first supported one;
+   `ignore_client_order` applies to cipher suites only). So, by the
+   client's list:
+   - **hybrid first** (X25519MLKEM768 before X25519): negotiates
+     X25519MLKEM768;
+   - **classical first** (X25519 listed before X25519MLKEM768, or
+     X25519 without it): negotiates X25519, even when the client also
+     lists the hybrid group second; it is not refused;
+   - a client that lists a group outside the two first (P-256, say)
+     and then one of the two gets that one, after a HelloRetryRequest
+     if it sent no key share for it;
+   - **classical NIST-only** (a client that omits **both**
+     X25519MLKEM768 and X25519, such as one offering only P-256 and
+     P-384): no group in common, the handshake is refused
+     (`PeerIncompatible::NoKxGroupsInCommon`). Only such a client lacks
+     a common group.
+
+   S7b-3's test `the_client_order_picks_between_the_two_groups`
+   (`service/src/admin_http/serve/tls.rs`) pins each case: a
+   hybrid-first client gets X25519MLKEM768, `[X25519, X25519MLKEM768]`
+   gets X25519, `[P-256, X25519]` gets X25519 after a
+   HelloRetryRequest, and `[P-256, P-384]` is refused with
+   `NoKxGroupsInCommon`.
+
+   **NIST-only clients are refused** (the lead's default for the owner to
+   confirm: the owner's O11-13 default did not name NIST-only clients;
+   owner-visible, O13, 7.6 question 16). The admin listener serves operator clients
+   only: the remote operator client (S9a) and other `rustls` clients on
+   the `aws-lc-rs` defaults, which all offer X25519. This is about key
+   exchange, not identities: the rule that every algorithm is allowed
+   by default concerns enrolled identities (the signature algorithm
+   policy) and does not apply to TLS groups (TLS is outside the policy,
+   U4). It is a compatibility choice for the owner, reversible by adding
+   P-256 and P-384 after the two groups (S7b-3's test changes with it).
+
+   Moving the hybrid group first in the listener's list, as #356's
+   `tls_provider` does for the audit sink's client
+   (`service/src/audit_sink/config.rs`), changes nothing against a
+   classical-first client. Only a hybrid-only listener (X25519MLKEM768
+   alone) would: it would refuse every client that does not offer
+   X25519MLKEM768 at all (X25519 without it, or NIST groups only), and
+   a client listing X25519 first and the hybrid group second would then
+   get X25519MLKEM768 after a HelloRetryRequest (inferred from the same
+   code, not tested). Not decided (O13, 7.6).
 4. **ALPN.** `rustls` refuses a client that offers ALPN without
    `http/1.1` (`NoApplicationProtocol` alert, read in `server/hs.rs`) and
    accepts a client that offers no ALPN at all. **Ruled (lead,
@@ -994,7 +1055,8 @@ The acceptor's flow, in order:
   in the registry, which `authenticate_operator` reads per request; a CA
   leaves its bundle at a restart.
 
-**The narrowed provider for the verifier** (after #356). With
+**The narrowed provider for the verifier** (S7b-3; the provider is the
+service's since #356). With
 `aws-lc-rs`, `rustls`' `SUPPORTED_SIG_ALGS` (`crypto/aws_lc_rs/mod.rs`)
 lists ECDSA P-256, P-384 and P-521, Ed25519, RSA PKCS#1 and PSS of 2048
 to 8192 bits, and **ML-DSA-44, -65 and -87** in both `all` (chain
@@ -1019,7 +1081,7 @@ until the owner decides otherwise, three sets, kept apart:
   the CA keys that make them): the identity pair plus ECDSA P-384 and
   P-521 and RSA PKCS#1 and PSS of 2048 to 8192 bits, accepted as issuer
   algorithms only, never as a leaf's key.
-- **The audit sink's kinds** (its own certificates and CAs, after
+- **The audit sink's kinds** (its own certificates and CAs, since
   #356) are a separate list, not identities; the listener's server key
   loader takes the same kinds (below).
 
@@ -1050,11 +1112,12 @@ either selected or on a named refused list (ML-DSA today), so it fails
 when the provider's table gains a family and a reviewer decides (7.5,
 S7b-3).
 
-**ML-DSA as an unadvertised provider consequence** (after #356). #356
+**ML-DSA as an unadvertised provider consequence** (of the provider
+since #356; on the listener, S7b-3). #356
 records it for the audit sink's client (its tasks row "Audit sink:
 refuse or pin ML-DSA client keys", ruled by the lead, 2026-12-12: kept as
-documented, not a supported kind, no code now; the row exists on #356's
-branch only). On the listener it would appear three times: (1) the
+documented, not a supported kind, no code now; the row is in tasks §13
+since #356 merged). On the listener it would appear three times: (1) the
 server's own key, since `any_supported_type` of
 `rustls::crypto::aws_lc_rs::sign` loads ML-DSA keys (`sign.rs`); (2)
 ML-DSA signatures
@@ -1063,7 +1126,7 @@ on the client's chain; (3) an ML-DSA CertificateVerify. (3) is closed by
 fails `canonical_public_identity`); (2) by V1 (ruled, Q12). For (1)
 (**ruled (lead, 2026-12-12, Q12)**): the server key loader refuses at
 start every kind but Ed25519, ECDSA P-256, P-384 and P-521 and RSA of
-2048 to 8192 bits (the README's list for the sink after #356: the
+2048 to 8192 bits (the README's list for the sink since #356: the
 audit sink's kinds for its own certificates, not identity kinds), ML-DSA
 included, naming `SKYOAUTH_ADMIN_TLS_KEY_FILE`, never the value; not
 pinned, refused. The listener's line joins #356's tasks row (or a row of
@@ -1307,7 +1370,7 @@ Line numbers are those of `d52f44f` (`main` with #361). Found by a search for "S
 | `docs/skyoauth-design.md` | §14 (:806) | the same phrase as tasks D5 | docs |
 | `docs/testing/conformance-layout.md` | :210 | "(S6: handshake and chain; S7: canonicalization; ...)" | TEST (protected) |
 | `docs/proposals/runtime-role-split.md` | :41; "Neighbouring note: S6 trust-anchor enforcement" (:1110-1138, the lead's picks :1135-1138); :1226 | the anchor duty is done at the edge (S7a-3), the chain check and canonicalization in S7b (item 1); a pointer here rather than a rewrite (pick) | docs |
-| `docs/proposals/operator-cli-remote.md` | :77-80, :106, :159, :205, :942; :270 ("The `ring` provider and TLS 1.3 and 1.2 only, as the service") | S7b; the listener is TLS 1.3 only (item 13); the provider after #356, which rewrites much of this file (rebase on it) | docs |
+| `docs/proposals/operator-cli-remote.md` | :77-80, :106, :159, :205, :942; :270 ("The `ring` provider and TLS 1.3 and 1.2 only, as the service") | S7b; the listener is TLS 1.3 only (item 13); the provider is `aws-lc-rs` since #356, which rewrote much of this file (the lines named here are `d52f44f`'s; read it as merged) | docs |
 | `docs/proposals/signature-algorithm-policy.md` | :144, :231, :292, :503, :513, :633, :812, :1015, :1016, :1018, :1024, :1328 | S7b; "which TLS alert": 7.2 | docs |
 | `docs/proposals/crypto-agility.md` | :150, :151, :188, :190, :364 | S7b | docs |
 | `docs/proposals/demo-walkthroughs.md` | :74-77, :333, :344-347, :1139 | S7b | docs |
@@ -1331,7 +1394,7 @@ tests green.
 The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
 7.3); no S7b PR carries a drain part.
 
-1. **S7b-1, the caps** (code; TLS-independent, may precede #356; done,
+1. **S7b-1, the caps** (code; TLS-independent, landed before #356; done,
    as 7.3 records). The
    per-source handshake cap (over it, the stream closed at once, Q10)
    with the handshake sub-budget of item 11, which sits at the same place
@@ -1367,8 +1430,8 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    bounds in `the_limits_are_bounded`.
 2. **TEST: the fixtures** (protected: `tests/conformance/fixtures/_tls`,
    `docs/testing/conformance-layout.md`; with
-   `scripts/ci/gen-tls-fixtures.mjs`): after #356's own additions
-   (`client_p521`, `server_localhost_p521`), an expired client leaf, a
+   `scripts/ci/gen-tls-fixtures.mjs`): besides #356's own additions
+   (`client_p521`, `server_localhost_p521`, in the fixtures since #356), an expired client leaf, a
    client leaf under `unrelated_ca` (none today), a second client CA and
    a leaf under it (a reference whose bundle holds two CAs, and a
    mismatch case), a cross-certified chain (an intermediate certified by
@@ -1379,7 +1442,8 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    and, for the refusals ruled by Q12, a client chain
    with an ML-DSA CA signature and an ML-DSA server key (whether the
    generator can make ML-DSA material: to verify).
-3. **S7b-2, configuration** (code; after #356 for the key kinds).
+3. **S7b-2, configuration** (code; landed before #356, so its key kind
+   check uses no provider; loading the key with the provider is S7b-3's).
    `admin_http/config.rs` gains the address, the TLS files, the trust
    anchors file and the connection limit (2(b)); parse only, nothing
    served. Unit tests: each variable's table (unset, partial, bounds,
@@ -1400,9 +1464,9 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    review of PR 365). The server key's kind is read from
    its own DER, an allowlist (Ed25519, ECDSA P-256, P-384 and P-521, RSA
    `rsaEncryption` of 2048 to 8192 bits, in PKCS#8, SEC 1 with its curve,
-   or PKCS#1; an RSA-PSS-only key is refused), with no provider: the
-   service still has `ring`, which loads no P-521 key, and #356 is not
-   merged. Deferred to S7b-3: loading the key with the listener's provider
+   or PKCS#1; an RSA-PSS-only key is refused), with no provider: when
+   S7b-2 landed the service still had `ring`, which loads no P-521 key
+   (#356 merged after it). Deferred to S7b-3: loading the key with the listener's provider
    and checking it matches the chain's first certificate
    (`with_single_cert`), and the tests of a real P-521 and a real ML-DSA
    key, which need the fixtures of item 2 (today the P-521 and ML-DSA keys
@@ -1415,7 +1479,7 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    makes optional, and `rustls` turns SEC 1 into PKCS#8 for it). So the
    S7b-3 test that each listed kind loads needs a real RSA key above 4096
    bits (8192, the bound), loaded with the listener's provider
-   (`aws-lc-rs` after #356), not `ring`'s. Also in S7b-3 (vicaya's
+   (`aws-lc-rs`, the service's provider since #356), not `ring`'s. Also in S7b-3 (vicaya's
    finding; a row of tasks §13, "Admin listener: what S7b-2 left to
    S7b-3"): the kind check takes a PKCS#8 key of version 0 or 1 and then
    an optional `[0] attributes` and an optional primitive `[1] publicKey`
@@ -1443,8 +1507,8 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    (`each_fixture_key_is_of_its_kind`, `each_listed_kind_is_taken`,
    `ml_dsa_and_every_other_kind_are_refused`, `each_form_is_read_whole`,
    `the_der_reader_is_strict`).
-4. **S7b-3, the verifier and the acceptor** (code; after #356 and the
-   fixtures). `admin_http/serve/tls.rs`: the narrowed provider, the inner
+4. **S7b-3, the verifier and the acceptor** (code; after the fixtures
+   of item 2; the provider is in the tree since #356). `admin_http/serve/tls.rs`: the narrowed provider, the inner
    verifiers, `AdminClientVerifier`, the `ServerConfig`, `TlsAccepted`,
    the set of references. Unit tests over loopback with an in-process
    `rustls` client and the fixed clock (as `audit_sink/test_acceptor.rs`):
@@ -1467,7 +1531,14 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    of each; the cross-certified chain carries both references, and a
    credential stored under either one passes the anchored check (Q13;
    always run, the fixture is required); TLS 1.2-only, ALPN `h2`-only
-   and no-ALPN clients fail (Q14);
+   and no-ALPN clients fail (Q14); the key exchange (O13, 7.6 question
+   16): a client that offers X25519 first, then X25519MLKEM768,
+   completes the handshake on X25519, and a client that offers
+   X25519MLKEM768 first completes it on X25519MLKEM768 (each asserted
+   on the negotiated group, as `audit_sink/validate.rs` does for the
+   sink), and a client offering only P-256 and P-384 is refused with
+   `NoKxGroupsInCommon` (S7b-3's `the_client_order_picks_between_the_two_groups`,
+   7.1 item 3);
    the CertificateRequest carries no CA names (Q14) and its
    `signature_algorithms` is exactly the full advertised list of 7.2, all
    10 schemes (ruled, Q12), in the issuer-chain handshakes above too. The
@@ -1574,9 +1645,32 @@ The instance-identity route (section 6, step 5) is independent of these.
     same CA by subject and SPKI (7.1, 7.2, 7.3).
 15. **The `flagged` WARN.** **Ruled (lead, 2026-12-12):** logged at the
     anchored check, with the credential's ID (7.2).
-16. **Open, the owner's** (tracked as O13; after #356; question 7):
-    X25519MLKEM768 first on the listener, as #356 does for the audit
-    sink's client.
+16. **The listener's key exchange groups** (the owner's; tracked as O13;
+    question 7). **Accepted:** the owner answered "Go ahead with default
+    for O11-13" on 2026-12-13 (recorded on #356), and X25519MLKEM768
+    preferred is the owner's earlier ruling (relayed by the lead). What
+    that default means, given that a `rustls` server follows the
+    client's group order (7.1 item 3): the listener enables exactly
+    X25519MLKEM768 and X25519, the hybrid group first in its own list
+    (which only matters for completeness, not for what is negotiated); a
+    client that offers the hybrid group first negotiates it (the remote
+    operator client is meant to, S9a; [the client
+    note](operator-cli-remote.md) leaves its order to S9a); a client that
+    lists X25519 first negotiates X25519, even if it also lists the
+    hybrid group second; the listener does **not** refuse classical
+    clients that offer X25519. **The lead's default for the
+    owner to confirm (the owner's O11-13 default did not name NIST-only
+    clients; owner-visible):** classical NIST-only clients (offering neither
+    X25519MLKEM768 nor X25519, such as P-256 and P-384 only) are
+    refused, since the listener serves operator clients only, which
+    offer X25519 (7.1 item 3). A key exchange choice, not an identity
+    one: the "every algorithm allowed by default" rule is about enrolled
+    identities. Reversible by adding the NIST groups. **Not decided:**
+    hybrid-only (enabling X25519MLKEM768 alone), which would refuse every
+    client that does not offer it. An explicit open choice for the
+    owner; the default is not hybrid-only. S7b-3's test
+    `the_client_order_picks_between_the_two_groups` pins the hybrid-first,
+    classical-first and NIST-only outcomes (7.1 item 3, 7.5 item 4).
 
 ## Not verified
 
@@ -1591,4 +1685,7 @@ The instance-identity route (section 6, step 5) is independent of these.
 - Section 7 (S7b): the `rustls` 0.23.46, `tokio-rustls` 0.26.6, `hyper`
   1.12.0 and `rustls-pki-types` 1.16.0 facts were read in the registry
   cache, the `aws-lc-rs` provider's tables included, not built against;
-  #356's texts were read on its head branch, not merged. Every **(to verify)** there is open.
+  #356's texts were read on its head branch before it merged; the
+  2026-12-13 revision of the **after #356** markers checked the merged
+  tree (`8a26088`) for the audit sink's `tls_provider()`, the tasks §13
+  rows and the P-521 fixtures only. Every **(to verify)** there is open.
