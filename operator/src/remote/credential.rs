@@ -65,7 +65,12 @@
 //! return, refusals and errors included. Both array types are checked at
 //! compile time to be wiped on drop; the key's own drop calls the same
 //! in-place wipe the tests check on a live key (what the compiler does not
-//! check is that the heap array is the one wiped, which the tests do). Not covered (the residuals of the
+//! check is that the heap array is the one wiped, which the tests do). A
+//! certificate file is read into a heap buffer wiped on drop, allocated
+//! once at its cap plus one byte, and its sections are decoded one at a
+//! time into a second one, wiped on drop too, on every return: a key file
+//! given as `--cert` or `--ca` is read and decoded there before it is
+//! refused. Not covered (the residuals of the
 //! proposal): the copies the system keeps (the page cache of the file,
 //! swap, a core dump, a hibernation image), registers and stack
 //! temporaries of the decoding, a process killed before the wipes run, and,
@@ -111,15 +116,28 @@ type KeyFileBuffer = Zeroizing<[u8; MAX_KEY_FILE_BYTES + 1]>;
 /// The key's DER: wiped on drop.
 type KeyDer = Zeroizing<[u8; MAX_KEY_DER_BYTES]>;
 
+/// A certificate file's bytes, and the DER of one of its sections while it
+/// is checked: on the heap (each up to 64 KiB, too large for the stack),
+/// allocated once at its full length and never grown, so never moved, and
+/// wiped on drop, its whole allocation included.
+type CertificateBuffer = Zeroizing<Vec<u8>>;
+
 /// Compiles only for a type that is wiped on drop.
 const fn assert_wiped_on_drop<T: ZeroizeOnDrop>() {}
 
-// The buffers that hold the key are wiped on drop, or the crate does not
-// build.
+// The buffers that hold the key, and the certificate files' buffers (a key
+// file given as `--cert` or `--ca` is read there), are wiped on drop, or
+// the crate does not build.
 const _: () = {
     assert_wiped_on_drop::<KeyFileBuffer>();
     assert_wiped_on_drop::<KeyDer>();
+    assert_wiped_on_drop::<CertificateBuffer>();
 };
+
+/// A [`CertificateBuffer`] of `length` zero bytes.
+fn certificate_buffer(length: usize) -> CertificateBuffer {
+    Zeroizing::new(vec![0_u8; length])
+}
 
 /// The flag that names a credential file, in every message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,8 +444,8 @@ impl CertificateChain {
             });
         }
         // Wiped on every return: a key file given as `--cert` is read here too.
-        let mut buffer = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES + 1]);
-        let length = read_file(path, flag, false, &mut *buffer)?;
+        let mut buffer = certificate_buffer(MAX_CERTIFICATE_FILE_BYTES + 1);
+        let length = read_file(path, flag, false, &mut buffer[..])?;
         let certificates = decode_certificates(&buffer[..length])
             .map_err(|problem| CredentialError::Refused { flag, problem })?;
         Ok(Self { certificates })
@@ -454,16 +472,16 @@ fn decode_certificates(text: &[u8]) -> Result<Vec<Vec<u8>>, ContentProblem> {
     if sections.len() > MAX_CERTIFICATES {
         return Err(ContentProblem::TooManyCertificates);
     }
-    // One scratch array for every section, wiped on return (a key file given
+    // One scratch buffer for every section, wiped on return (a key file given
     // as `--cert` is decoded here before it is refused).
-    let mut scratch = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES]);
+    let mut scratch = certificate_buffer(MAX_CERTIFICATE_FILE_BYTES);
     sections
         .iter()
         .map(|section| {
             if section.label != b"CERTIFICATE" {
                 return Err(ContentProblem::OtherSection);
             }
-            let length = pem::decode(section.body, &mut *scratch).map_err(content_problem)?;
+            let length = pem::decode(section.body, &mut scratch[..]).map_err(content_problem)?;
             let der = &scratch[..length];
             if der::is_one_sequence(der) {
                 Ok(der.to_vec())
