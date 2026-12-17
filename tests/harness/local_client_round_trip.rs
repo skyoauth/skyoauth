@@ -896,6 +896,48 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+/// Runs the binary `bin` with `arguments` under [`TIMEOUT`] with an empty
+/// environment, on this worker thread (a server on the test's runtime
+/// serves meanwhile), and checks it as every run of the binary is checked:
+/// an exit code from 0 to 6, and standard output and error that are
+/// printable ASCII only. Its exit code and both outputs; `command` names
+/// the run in a failure.
+pub(crate) fn run_checked(
+    bin: &Path,
+    arguments: &[OsString],
+    command: &str,
+) -> (i32, String, String) {
+    let output = call(|| {
+        Command::new(TIMEOUT)
+            .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
+            .arg(bin)
+            .args(arguments)
+            .env_clear()
+            .output()
+    })
+    .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
+    let code = output.status.code().unwrap_or_else(|| {
+        panic!(
+            "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
+                 and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
+            output.status
+        )
+    });
+    assert!(
+        (0..=6).contains(&code),
+        "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
+         it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
+         {:?}, stderr {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        code,
+        printable(output.stdout, "standard output", command),
+        printable(output.stderr, "standard error", command),
+    )
+}
+
 /// One run of the binary: its command, exit code and outputs.
 #[derive(Debug, Clone)]
 struct Run {
@@ -978,35 +1020,11 @@ impl Workstation {
     /// ASCII only, and keeps the run.
     fn run(&mut self, arguments: Vec<OsString>) -> Run {
         let command = arguments[0].to_string_lossy().into_owned();
-        let bin = &self.bin;
-        let output = call(|| {
-            Command::new(TIMEOUT)
-                .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
-                .arg(bin)
-                .args(&arguments)
-                .env_clear()
-                .output()
-        })
-        .unwrap_or_else(|err| panic!("{command}: {TIMEOUT} could not run the binary: {err}"));
-        let code = output.status.code().unwrap_or_else(|| {
-            panic!(
-                "{command}: ended without an exit code: {} (SIGKILL: it ran past {RUN_LIMIT} \
-                     and then {KILL_AFTER} more, and {TIMEOUT} killed it)",
-                output.status
-            )
-        });
-        assert!(
-            (0..=6).contains(&code),
-            "{command}: exit code {code} (124: it ran past {RUN_LIMIT} and {TIMEOUT} stopped \
-             it; 125 to 127: {TIMEOUT} could not run it; 128 + N: signal N ended it); stdout \
-             {:?}, stderr {:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let (code, stdout, stderr) = run_checked(&self.bin, &arguments, &command);
         let run = Run {
             code,
-            stdout: printable(output.stdout, "standard output", &command),
-            stderr: printable(output.stderr, "standard error", &command),
+            stdout,
+            stderr,
             command,
         };
         self.runs.push(run.clone());

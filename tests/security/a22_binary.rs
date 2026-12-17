@@ -28,7 +28,7 @@
 //! A22's planned M1a stage and count for nothing until it says otherwise.
 //! Reads only: the write commands are not tested here.
 
-use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 use serde_json::Value;
 use skyoauth_service::persistence::registry::AdminRole;
@@ -37,7 +37,7 @@ use super::{
     a22_tls::{INSTANCE_ID, READS, Stage, stage},
     tls_fixture::{CLIENT_CA_REF, PrivateDir},
 };
-use crate::harness::local_client_round_trip::{KILL_AFTER, RUN_LIMIT, TIMEOUT, operator_bin};
+use crate::harness::local_client_round_trip::{operator_bin, run_checked};
 
 /// The server name the binary checks the listener's certificate for.
 const SERVER_NAME: &str = "localhost";
@@ -122,49 +122,14 @@ impl Workstation {
     }
 }
 
-/// Runs the binary with `arguments`, under `timeout` with an empty
-/// environment, on this worker thread (the listener serves on the test's
-/// runtime meanwhile): the exit code is 0 to 6 and both outputs are
-/// printable ASCII.
+/// Runs the binary with `arguments`: [`run_checked`] (under `timeout` with
+/// an empty environment, an exit code of 0 to 6, printable ASCII only).
 fn run_binary(arguments: &[OsString]) -> Run {
-    let bin = operator_bin();
-    let output = tokio::task::block_in_place(|| {
-        Command::new(TIMEOUT)
-            .args(["-k", KILL_AFTER, "--", RUN_LIMIT])
-            .arg(&bin)
-            .args(arguments)
-            .env_clear()
-            .output()
-    })
-    .unwrap_or_else(|err| panic!("{TIMEOUT} could not run the binary: {err}"));
-    let code = output.status.code().unwrap_or_else(|| {
-        panic!(
-            "the binary ended without an exit code: {} ({TIMEOUT} killed it after {RUN_LIMIT} \
-             and {KILL_AFTER})",
-            output.status
-        )
-    });
-    assert!(
-        (0..=6).contains(&code),
-        "exit code {code} (124: it ran past {RUN_LIMIT}; 125 to 127: {TIMEOUT} could not run \
-         it; 128 + N: signal N): stdout {:?}, stderr {:?}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let printable = |bytes: Vec<u8>, what: &str| {
-        assert!(
-            bytes
-                .iter()
-                .all(|byte| *byte == b'\n' || (b' '..=b'~').contains(byte)),
-            "its {what} is not printable ASCII: {:?}",
-            String::from_utf8_lossy(&bytes)
-        );
-        String::from_utf8(bytes).unwrap()
-    };
+    let (code, stdout, stderr) = run_checked(&operator_bin(), arguments, "remote");
     Run {
         code,
-        stdout: printable(output.stdout, "standard output"),
-        stderr: printable(output.stderr, "standard error"),
+        stdout,
+        stderr,
     }
 }
 
