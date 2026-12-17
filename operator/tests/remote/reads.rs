@@ -17,15 +17,18 @@
 //! - the page cap, 1 MiB, taken and one byte over refused (exit 6);
 //! - the catalogue's errors after the request are refusals (exit 1),
 //!   `server_error` and `auth_unavailable` included; another 2xx, an
-//!   uncatalogued error and bytes after the body are exit 6.
+//!   uncatalogued error and bytes after the body are exit 6;
+//! - the service's own bodies (`tests/fixtures/admin_bodies.v1.json`, which
+//!   the service's serializer writes byte for byte) are read, each value as
+//!   written.
 //!
 //! Each test names, in a comment, the mutants it kills.
 
 use std::time::Instant;
 
 use skyoauth_operator::remote::{
-    Body, Endpoint, InstanceId, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed, PathValue,
-    ReadFailure, RemoteError, Request, ServerName, Step, read_route,
+    Body, Endpoint, InstanceId, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed, Object,
+    PathValue, ReadFailure, RemoteError, Request, ServerName, Step, Value, read_route,
 };
 
 use super::exchange::{
@@ -375,4 +378,88 @@ fn each_answer_to_the_request_has_its_outcome() {
         vec![kept_identity(INSTANCE), kept("200 OK", PAGE)],
     );
     assert!(run.result.is_ok());
+}
+
+/// The body `name` of the shared fixture, the exact text the service's
+/// serializer writes (its unit test in `service/src/admin_http/
+/// operations.rs` compares it byte for byte).
+pub(super) fn shared_body(name: &str) -> String {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/admin_bodies.v1.json"
+    ))
+    .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(fixture["fixture_version"], 1);
+    fixture["bodies"][name].as_str().unwrap().to_owned()
+}
+
+/// The member `name` of `object`.
+fn member<'a>(object: &'a Object, name: &str) -> &'a Value {
+    &object
+        .members()
+        .iter()
+        .find(|(member, _)| member == name)
+        .unwrap()
+        .1
+}
+
+fn text(value: &str) -> Value {
+    Value::String(value.to_owned())
+}
+
+// Mutants: the client's reader or shapes drifting from what the service
+// writes (a member renamed, reordered or of another type, a string escape
+// read wrong, an integer past 2^53 refused); the tenant's operation taken
+// on the instance's routes or the other way round.
+#[test]
+fn the_services_own_bodies_are_read() {
+    let tenant = id("ten_a");
+    let body = shared_body("operation_instance");
+    let run = read(
+        &Request::operation(None, &id("op_instance_1")),
+        vec![kept_identity(INSTANCE), response("200 OK", &body)],
+    );
+    let received = run.result.unwrap();
+    let instance = Object::operation(received.as_bytes(), None, &id("op_instance_1")).unwrap();
+    assert_eq!(
+        *member(&instance, "plan"),
+        text(r#"{"requester_credential_id":"crd_1","widening_second_approver":true}"#)
+    );
+    assert_eq!(*member(&instance, "tenant_id"), Value::Null);
+    assert!(Object::operation(body.as_bytes(), Some(&tenant), &id("op_instance_1")).is_err());
+
+    let body = shared_body("operation_tenant");
+    let operation = Object::operation(body.as_bytes(), Some(&tenant), &id("op_tenant_1")).unwrap();
+    assert_eq!(operation.members().len(), 10);
+    assert_eq!(
+        *member(&operation, "plan"),
+        text(
+            "{\"list\":[1,-2,null,false,{\"a\":[],\"z\":\"\"}],\"max\":9223372036854775807,\
+             \"name\":\"a\\\"b\\\\c\\u0001\u{e9}\\n/\",\"source_id\":\"tsrc_1\"}"
+        )
+    );
+    assert_eq!(*member(&operation, "outcome"), text("pending"));
+    assert_eq!(
+        *member(&operation, "expires_at"),
+        Value::Number("1790086400123456".to_owned())
+    );
+    assert!(Object::operation(body.as_bytes(), None, &id("op_tenant_1")).is_err());
+
+    let body = shared_body("trust_source");
+    let source = Object::trust_source(body.as_bytes(), &tenant, &id("tsrc_1")).unwrap();
+    assert_eq!(source.members().len(), 21);
+    assert_eq!(*member(&source, "name"), text("jwks \u{e9}\t\"q\""));
+    assert_eq!(
+        *member(&source, "audiences"),
+        Value::Array(vec![text("aud_a"), text("aud\u{1f}b")])
+    );
+    assert_eq!(
+        *member(&source, "proof_bounds"),
+        Value::Object(vec![
+            ("max_age_s".to_owned(), Value::Number("60".to_owned())),
+            ("n".to_owned(), Value::Array(vec![Value::Bool(true)])),
+            ("ratio".to_owned(), Value::Number("1.5".to_owned())),
+        ])
+    );
 }

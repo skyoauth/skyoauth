@@ -590,4 +590,124 @@ mod tests {
             assert!(serde_json::to_vec(&page).unwrap().len() > OPERATIONS_PAGE_BUDGET);
         }
     }
+
+    /// The shared bodies of the remote operator client
+    /// (`operator/tests/fixtures/admin_bodies.v1.json`), parsed.
+    pub(in crate::admin_http) fn shared_bodies() -> serde_json::Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../operator/tests/fixtures/admin_bodies.v1.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// The shared body `name`, the exact text the client parses.
+    pub(in crate::admin_http) fn shared_body(name: &str) -> String {
+        shared_bodies()["bodies"][name]
+            .as_str()
+            .unwrap_or_else(|| panic!("no shared body {name}"))
+            .to_owned()
+    }
+
+    /// The operation `id` of `tenant_id` (the instance's when `None`) with
+    /// `plan`, its `request_digest` the real digest of its envelope and its
+    /// `plan` the plan's canonical text, as the reads write it.
+    fn shared_operation(
+        id: &str,
+        tenant_id: Option<&str>,
+        kind: crate::operation::OperationKind,
+        plan: &serde_json::Value,
+    ) -> OperationBody {
+        let serde_json::Value::Object(plan) = plan else {
+            panic!("a plan is an object");
+        };
+        let envelope = crate::operation::DigestEnvelope {
+            id,
+            tenant_id,
+            actor_id: "adm_requester",
+            kind: kind.as_str(),
+            expected_revision: 7,
+            expires_at_us: 1_790_086_400_123_456,
+            plan,
+        };
+        OperationBody::from(OperationRecord {
+            id: id.to_owned(),
+            tenant_id: tenant_id.map(str::to_owned),
+            actor_id: "adm_requester".to_owned(),
+            kind,
+            request_digest: envelope.digest().unwrap(),
+            expected_revision: 7,
+            expires_at_us: 1_790_086_400_123_456,
+            plan: canonical_plan(plan).unwrap(),
+            outcome: "pending".to_owned(),
+            revision: 1,
+        })
+    }
+
+    /// The remote operator client's shared bodies are, byte for byte, what
+    /// the reads write: an instance operation, a tenant's (its plan with
+    /// characters the writer escapes, a non-ASCII one and an integer past
+    /// 2^53), each with the real digest of its envelope, and a trust
+    /// source (`operator/tests/remote/reads.rs` parses the same text).
+    #[test]
+    fn the_shared_bodies_are_the_serializers_output() {
+        use crate::admin_http::objects::SourceObject;
+        use crate::operation::OperationKind;
+        use crate::persistence::registry::{
+            AssertionProfile, ReplayMode, Status, TrustSource, TrustSourceKind,
+        };
+        let instance = shared_operation(
+            "op_instance_1",
+            None,
+            OperationKind::InstanceSecurityPolicyUpdate,
+            &serde_json::json!({
+                "widening_second_approver": true,
+                "requester_credential_id": "crd_1",
+            }),
+        );
+        let tenant = shared_operation(
+            "op_tenant_1",
+            Some("ten_a"),
+            OperationKind::TrustSourceUpdate,
+            &serde_json::json!({
+                "source_id": "tsrc_1",
+                "name": "a\"b\\c\u{1}\u{e9}\n/",
+                "max": 9_223_372_036_854_775_807_i64,
+                "list": [1, -2, null, false, {"z": "", "a": []}],
+            }),
+        );
+        let source = SourceObject::from(TrustSource {
+            id: "tsrc_1".into(),
+            tenant_id: "ten_a".into(),
+            name: "jwks \u{e9}\t\"q\"".into(),
+            kind: TrustSourceKind::UploadedJwks,
+            exact_issuer: "https://issuer.example/a".into(),
+            discovery_url: None,
+            jwks_keyset_id: Some("tks_1".into()),
+            cluster_id: None,
+            token_review_endpoint: None,
+            ca_bundle_ref: None,
+            ca_fingerprint: None,
+            reviewer_credential_ref: None,
+            review_timeout_ms: None,
+            audiences: vec!["aud_a".into(), "aud\u{1f}b".into()],
+            algorithms: Some(vec!["EdDSA".into(), "ES256".into()]),
+            proof_bounds: match serde_json::json!({"max_age_s": 60, "ratio": 1.5, "n": [true]}) {
+                serde_json::Value::Object(members) => members,
+                _ => unreachable!(),
+            },
+            assertion_profile: AssertionProfile::ReusableJwt,
+            stale_revocation_acknowledged: Some(false),
+            replay_mode: ReplayMode::SingleUse,
+            status: Status::Disabled,
+            revision: 4,
+        });
+        for (name, written) in [
+            ("operation_instance", serde_json::to_string(&instance)),
+            ("operation_tenant", serde_json::to_string(&tenant)),
+            ("trust_source", serde_json::to_string(&source)),
+        ] {
+            assert_eq!(written.unwrap(), shared_body(name), "{name}");
+        }
+    }
 }

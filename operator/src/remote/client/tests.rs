@@ -504,6 +504,41 @@ fn a_close_read_after_the_request_was_sent_is_the_requests_failure() {
     }
 }
 
+// Mutant: the close check dropped from `Session::read` (`open` not called
+// after a 200): a request that is not the connection's last, answered with
+// `Connection: close` or with the stream's end, taken for an open
+// connection.
+#[test]
+fn a_request_not_the_last_answered_with_a_close_is_its_failure() {
+    for end in ["Connection: close", "close_notify"] {
+        let (connection, mut server) = pair();
+        let mut deliveries = vec![Delivery::Bytes(records(&mut server, &kept_identity()))];
+        let mut answer = records(
+            &mut server,
+            &http_response("200 OK", PAGE, end == "Connection: close"),
+        );
+        if end == "close_notify" {
+            answer.extend(close_notify(&mut server));
+        }
+        deliveries.push(Delivery::Bytes(answer));
+        let mut session = Session {
+            connection,
+            socket: Scripted::new(deliveries),
+            deadline: deadline(Duration::from_secs(60), Duration::from_secs(5)),
+            host: "localhost:8443".to_owned(),
+        };
+        session
+            .read_instance(&InstanceId::parse(INSTANCE).unwrap(), false, &mut |_| {})
+            .unwrap();
+        let result = session.read(&Request::operations_list(None, None), false, &mut |_| {});
+        assert_eq!(
+            result.unwrap_err(),
+            RemoteError::RequestFailed(ReadFailure::Closed),
+            "{end}"
+        );
+    }
+}
+
 // Mutant: the request not sent, or no `close_notify` after its answer,
 // on a connection that stays open.
 #[test]
