@@ -711,7 +711,6 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
             ![StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED].contains(&plain.status),
             "{what}: {plain:?}"
         );
-        eprintln!("{what}: {} {:?}", plain.status, plain.body);
         if case.route == INSTANCE_SECURITY_POLICY {
             assert_eq!(plain.status, StatusCode::ACCEPTED, "{what}");
             assert_eq!(plain.json()["result"], "pending", "{what}");
