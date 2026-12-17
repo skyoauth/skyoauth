@@ -6017,7 +6017,7 @@ const POLICY_MEMBERS: [&str; 6] = [
 /// ([`POLICY_MEMBERS`]): none left out (the audit sink's two included,
 /// `null` or not), none more.
 #[track_caller]
-pub(super) fn assert_policy_members(policy: &Value, what: &str) {
+pub(crate) fn assert_policy_members(policy: &Value, what: &str) {
     assert_eq!(
         members_of(policy),
         POLICY_MEMBERS,
@@ -6028,7 +6028,7 @@ pub(super) fn assert_policy_members(policy: &Value, what: &str) {
 /// `policy`'s audit sink members are present and `null`: no sink is
 /// configured (the bootstrapped policy).
 #[track_caller]
-pub(super) fn assert_no_audit_sink(policy: &Value, what: &str) {
+pub(crate) fn assert_no_audit_sink(policy: &Value, what: &str) {
     let members = policy.as_object().expect("an object");
     for member in ["audit_sink_config_digest", "audit_sink_validated_at"] {
         assert_eq!(
