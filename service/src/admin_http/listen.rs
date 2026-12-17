@@ -27,6 +27,19 @@ use super::serve::{self, ServeLimits, tls::AdminTls};
 const NOT_CONFIGURED: &str =
     "no admin listener is configured (SKYOAUTH_ADMIN_ADDR is not set): the admin API is not served";
 
+/// The smallest pool the in-flight cap is derived from without a WARN:
+/// the cap is the pool's size less 2, so a smaller pool leaves the rest of
+/// the process one connection or none. `main` refuses such a pool before
+/// it serves (its `ADMIN_MIN_POOL_SIZE`, the same 3); an embedding that
+/// calls [`BoundAdminListener::serve`] is not refused, and is warned.
+const MIN_POOL_SIZE: u32 = 3;
+
+/// The WARN line of a serve on a pool below [`MIN_POOL_SIZE`].
+const SMALL_POOL: &str = "the admin listener serves on a pool of fewer than 3 connections: its \
+     requests in flight are capped at 1, which leaves the rest of the process (the \
+     deployment-local socket, the audit sink) one pool connection or none; the server \
+     refuses such a pool (SKYOAUTH_DATABASE_MAX_CONNECTIONS)";
+
 /// The admin listener, configured and its TLS built, not bound yet.
 ///
 /// Its configuration is the `SKYOAUTH_ADMIN_*` variables of the note's
@@ -157,18 +170,25 @@ impl BoundAdminListener {
     /// size of `state`'s pool less 2, at least 1 (the note's item 11), so
     /// the rest of the process keeps connections. Each address is logged
     /// at INFO as it starts serving (`admin listener listening`, its
-    /// `addr`), as the HTTP listener's is.
+    /// `addr`), as the HTTP listener's is. A pool of fewer than 3
+    /// connections, which `main` refuses but an embedding may pass, is
+    /// served with a cap of 1 and logged as one WARN line at the start,
+    /// with the pool's size and the cap.
     pub async fn serve(self, state: AdminState, shutdown: impl Future<Output = ()>) {
         for listener in &self.listeners {
             if let Ok(addr) = listener.local_addr() {
                 tracing::info!(addr = %addr, "admin listener listening");
             }
         }
-        let pool_size =
-            usize::try_from(state.pool.options().get_max_connections()).unwrap_or(usize::MAX);
+        let max_connections = state.pool.options().get_max_connections();
+        let pool_size = usize::try_from(max_connections).unwrap_or(usize::MAX);
+        let requests_in_flight = pool_size.saturating_sub(2).clamp(1, 1_024);
+        if max_connections < MIN_POOL_SIZE {
+            tracing::warn!(max_connections, requests_in_flight, "{SMALL_POOL}");
+        }
         let limits = self
             .limits
-            .with_requests_in_flight(pool_size.saturating_sub(2).clamp(1, 1_024))
+            .with_requests_in_flight(requests_in_flight)
             .expect("the cap is within its bounds");
         serve::serve(
             self.listeners,
@@ -315,10 +335,17 @@ mod tests {
         addr.parse().ok().map(|addr| vec![addr])
     }
 
-    /// A state on a pool that never connects (port 1).
+    /// A state on a pool that never connects (port 1), of the default size
+    /// (10).
     fn state() -> AdminState {
+        state_with_pool_of(10)
+    }
+
+    /// A state on a pool of `max_connections` that never connects (port 1).
+    fn state_with_pool_of(max_connections: u32) -> AdminState {
         let options = PgConnectOptions::new().host("127.0.0.1").port(1);
         let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(1))
             .connect_lazy_with(options);
         AdminState::new(pool, Arc::new(SystemClock))
@@ -472,6 +499,42 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 1, "{logs}");
         assert!(lines[0].contains(&format!("addr={addr}")), "{logs}");
+    }
+
+    /// A pool below 3 connections, which `main` refuses but an embedding
+    /// may pass, is served with one WARN line at the start (its size, the
+    /// cap of 1, no address or secret); a pool of 3 or more logs no WARN.
+    /// Mutants killed: the WARN always (the pools of 3 and 10 fail), never
+    /// (1 and 2 fail), and the threshold at 2 (`< 2`: 2 fails) or at 4
+    /// (`< 4`: 3 fails).
+    #[tokio::test]
+    async fn a_pool_below_3_is_served_with_one_warn() {
+        for (max_connections, warned) in [(1, true), (2, true), (3, false), (10, false)] {
+            let capture = crate::audit_sink::test_logs::Capture::start();
+            let bound = listener("127.0.0.1:0", literal)
+                .unwrap()
+                .bind(&[])
+                .await
+                .unwrap();
+            let addr = bound.local_addrs().unwrap()[0];
+            bound
+                .serve(state_with_pool_of(max_connections), std::future::ready(()))
+                .await;
+            let logs = capture.logs();
+            let lines: Vec<&str> = logs.lines().filter(|line| line.contains("WARN")).collect();
+            if warned {
+                assert_eq!(lines.len(), 1, "{max_connections}: {logs}");
+                assert!(lines[0].contains(SMALL_POOL), "{logs}");
+                assert!(
+                    lines[0].contains(&format!("max_connections={max_connections}")),
+                    "{logs}"
+                );
+                assert!(lines[0].contains("requests_in_flight=1"), "{logs}");
+                assert!(!lines[0].contains(&addr.to_string()), "{logs}");
+            } else {
+                assert!(lines.is_empty(), "{max_connections}: {logs}");
+            }
+        }
     }
 
     /// The serve future is `Send` (`main` spawns it), and the listener's

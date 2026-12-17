@@ -1374,7 +1374,10 @@ formula's value at the pool's default size), and the wiring of S7b-4 sets
 it from the configuration if it should follow the pool. Done in S7b-4:
 it follows the pool (`BoundAdminListener::serve`), and a pool of fewer
 than 3 refuses the admin listener's start (7.6 item 11; both the lead's
-defaults for the owner to confirm). The 503 is
+defaults for the owner to confirm). The entry itself does not refuse
+one: an embedding that serves on a pool of fewer than 3 gets a cap of 1
+and one WARN line at the serve's start, with the pool's size and the
+cap (`a_pool_below_3_is_served_with_one_warn`). The 503 is
 answered by the serve loop itself (`in_flight_cap_full`), before the
 router: the field is set with `insert`, so exactly once. The refusals are
 logged in aggregate (lead, 2026-12-12): one WARN with their count at most
@@ -1781,11 +1784,11 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    step: the `main.rs names neither` pin
    (`service/tests/admin_http_private.rs`), the "listening" wait of
    `service/tests/runtime_server/mod.rs` (owners unverified).
-6. **TEST: scenario evidence** (protected; the `conformance-layout.md`
-   :210 wording edit of the S6 fold rides in this PR, which follows
-   S7b-4, not S7b-4 itself): `tests/security/a22_wire.rs`
-   and `a49_wire.rs` (their S6 comments, and stages over a real TLS
-   connection if TEST adds them), `tests/conformance/scenarios.toml`,
+6. **TEST: scenario evidence** (protected; done in #400, which followed
+   S7b-4: the `conformance-layout.md` stage wording of the S6 fold now
+   names the real mTLS leg, and the stages over a real TLS connection are
+   `tests/security/a22_tls.rs` and `a49_tls.rs`): `tests/security/a22_wire.rs`
+   and `a49_wire.rs` (their S6 comments), `tests/conformance/scenarios.toml`,
    `docs/testing/conformance-layout.md` :210; the `hyper` and
    `hyper-util` line pin in `service/tests/ungated_writes_private.rs`
    (section 4; already a TEST row of tasks §13 "S7 router hardening",
