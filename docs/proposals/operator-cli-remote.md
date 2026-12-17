@@ -106,7 +106,14 @@ A `remote` command family in the existing binary, built on a library
    `remote status` (the instance-identity read), as the vertical slice.
    Ready with the conditions of this revision (lead, 2026-12-03); the
    user approved the `rustls` edge for it (2026-12-04, relayed by the
-   lead).
+   lead). **Built in two PRs.** PR A, with no network, no TLS code and no
+   dependency change: the library `remote` module (CONN's values, the
+   reading of `--ca`, `--cert` and `--key` with the key checked by its
+   PKCS#8 algorithm only, redaction) and `remote status`'s flags, which
+   reads and checks the credential, then exits 6 with no connection made.
+   PR B: the `rustls` edge, the key steps 4 to 6 of
+   [key loading](#client-credential-and-key-loading), the TLS and HTTP/1.1 clients and the
+   instance binding.
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
    (S7, with S6 folded into S7b, then puts them on the wire), each a thin command over one
    route. **Blocked** (lead, 2026-12-03) on: the

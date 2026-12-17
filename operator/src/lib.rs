@@ -21,7 +21,11 @@
 //! - `local`: the wire codec of the service's deployment-local transport,
 //!   its request lines and its replies, pinned by
 //!   `tests/conformance/fixtures/_wire/local_transport.v1.json`, on every
-//!   platform; and, Unix only, its client.
+//!   platform; and, Unix only, its client;
+//! - `remote`: the first part of the D3 provisioning client (S9a of
+//!   `docs/proposals/operator-cli-remote.md`): the values of its connection
+//!   flags and, Unix only, the checked reading of its client key and
+//!   certificate files. No socket and no TLS code yet.
 //!
 //! The package's binary, `skyoauth-operator` (`src/bin/`), checks a
 //! challenge artifact and a signed response offline, reading no socket
@@ -38,14 +42,16 @@
 //! `operator` test target checks every case, and the `pg` target of
 //! `skyoauth-scenarios` feeds the same cases to the service.
 //!
-//! Outside `local`'s client, no I/O, clock or random source is used: a
-//! time is always the caller's, and Ed25519 signing is deterministic. The
-//! client connects to a socket and bounds its waits with the monotonic
-//! clock.
+//! Outside `local`'s client and `remote`'s credential files, no I/O, clock
+//! or random source is used: a time is always the caller's, and Ed25519
+//! signing is deterministic. The client connects to a socket and bounds its
+//! waits with the monotonic clock; `remote` reads the files it is named,
+//! and writes none.
 
 #![forbid(unsafe_code)]
 
 pub mod identity;
 pub mod local;
 pub mod recovery;
+pub mod remote;
 mod text;

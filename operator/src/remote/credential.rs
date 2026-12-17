@@ -1,0 +1,559 @@
+//! The client credential's files, read before any connection
+//! (`docs/proposals/operator-cli-remote.md`, "Client credential and key
+//! loading"): the client key (`--key`), the client certificate chain
+//! (`--cert`) and the CA that anchors the server's chain (`--ca`). Unix
+//! only: the first release is Linux only, and S9a writes no other
+//! platform's `--key` branch (D6 of
+//! `docs/proposals/linux-only-first-release.md`).
+//!
+//! # The files
+//!
+//! Each file is read as the operator binary reads its seed file (D1):
+//!
+//! - it must be a regular file, not a symbolic link: its path is checked
+//!   with `symlink_metadata` before it is opened, so a link, a directory, a
+//!   device or a named pipe is refused without being opened, and the
+//!   opened file is checked again and must be the same file (device and
+//!   inode) as the path checked;
+//! - its size is checked on the path and on the opened file, then at most
+//!   one byte more than its cap is read into a fixed buffer, so a file
+//!   that grows while it is read is refused all the same;
+//! - the key file (`--key`) must also be owned by the process's effective
+//!   user (read as D1 reads it: the owner of a pipe the process creates)
+//!   and of mode 0600 exactly (no other permission bit, no special bit),
+//!   on the path and on the opened file.
+//!
+//! A failure there is an I/O failure ([`CredentialError::Io`], exit 3).
+//! No access control list is read (the standard library cannot); Linux
+//! shows a POSIX ACL's grants in the group bits, so a key file an ACL lets
+//! others read is not of mode 0600.
+//!
+//! # The contents
+//!
+//! - `--key` ([`ClientKey`], at most [`MAX_KEY_FILE_BYTES`]): exactly one
+//!   PEM section, `-----BEGIN PRIVATE KEY-----` (PKCS#8), and no other
+//!   text; the `-----BEGIN ` lines are counted on every line first, so a
+//!   second section is refused as such; an `RSA PRIVATE KEY`,
+//!   `EC PRIVATE KEY` or `ENCRYPTED PRIVATE KEY` section is refused; its
+//!   DER must be an Ed25519 or ECDSA P-256 key ([`KeyKind`]): P-384, P-521,
+//!   RSA, ML-DSA and every other kind are refused by the key's own
+//!   algorithm identifier and curve.
+//! - `--cert` and `--ca` ([`CertificateChain`], at most
+//!   [`MAX_CERTIFICATE_FILE_BYTES`]): one to [`MAX_CERTIFICATES`]
+//!   `CERTIFICATE` sections and no other text, each one whole DER
+//!   `SEQUENCE` (the certificate's content is the TLS client's to check).
+//!
+//! A refused content is [`CredentialError::Refused`], exit 1. The TLS
+//! client (the next part of S9a) then loads the key with its provider,
+//! compares its public key byte for byte with the two canonical forms and
+//! checks that it matches the certificate (steps 4 and 5).
+//!
+//! # Redaction
+//!
+//! No error holds a path, a byte of a file or any key material: an error
+//! names its flag and the kind of its failure, with the I/O error's kind at
+//! most. [`ClientKey`] and [`CertificateChain`] print their type's name
+//! only, and implement no `Display`, `Clone` or comparison.
+//!
+//! # Wiping
+//!
+//! The key file's bytes are read into a fixed array wiped on drop
+//! (`Zeroizing`), with no buffer in between, and decoded straight into a
+//! second one, the key's DER, held on the heap by the [`ClientKey`] so that
+//! moving the key moves a pointer, not the bytes, and wiped when the key is
+//! dropped or wiped by hand ([`zeroize::Zeroize`]); both are wiped on every
+//! return, refusals and errors included. Both array types are checked at
+//! compile time to be wiped on drop; the key's own drop calls the same
+//! in-place wipe the tests check on a live key (what the compiler does not
+//! check is that the heap array is the one wiped, which the tests do). Not covered (the residuals of the
+//! proposal): the copies the system keeps (the page cache of the file,
+//! swap, a core dump, a hibernation image), registers and stack
+//! temporaries of the decoding, a process killed before the wipes run, and,
+//! from the next part of S9a, the copies the TLS client's provider makes.
+//! The key never comes from the command line, the environment or standard
+//! input.
+
+use std::{
+    fmt,
+    fs::{self, File, Metadata},
+    io::{self, Read as _},
+    path::Path,
+};
+
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use super::{
+    der::{self, KeyKind, KeyRefusal},
+    pem::{self, PemError},
+};
+
+/// The largest key file, in bytes (a pick of the proposal: an Ed25519
+/// key's PEM is about 120 bytes, a P-256 key's about 240).
+pub const MAX_KEY_FILE_BYTES: usize = 4096;
+
+/// The largest certificate file (`--cert`, `--ca`), in bytes.
+pub const MAX_CERTIFICATE_FILE_BYTES: usize = 64 * 1024;
+
+/// The most certificates a certificate file holds.
+pub const MAX_CERTIFICATES: usize = 8;
+
+/// The largest DER a key file can decode to: three bytes per four symbols.
+const MAX_KEY_DER_BYTES: usize = MAX_KEY_FILE_BYTES / 4 * 3;
+
+/// The required mode of the key file: read and write for its owner,
+/// nothing else, no special bit.
+const KEY_FILE_MODE: u32 = 0o600;
+
+/// The key file's bytes, at most one more than [`MAX_KEY_FILE_BYTES`]:
+/// wiped on drop.
+type KeyFileBuffer = Zeroizing<[u8; MAX_KEY_FILE_BYTES + 1]>;
+
+/// The key's DER: wiped on drop.
+type KeyDer = Zeroizing<[u8; MAX_KEY_DER_BYTES]>;
+
+/// Compiles only for a type that is wiped on drop.
+const fn assert_wiped_on_drop<T: ZeroizeOnDrop>() {}
+
+// The buffers that hold the key are wiped on drop, or the crate does not
+// build.
+const _: () = {
+    assert_wiped_on_drop::<KeyFileBuffer>();
+    assert_wiped_on_drop::<KeyDer>();
+};
+
+/// The flag that names a credential file, in every message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CredentialFlag {
+    /// `--ca`.
+    Ca,
+    /// `--cert`.
+    Cert,
+    /// `--key`.
+    Key,
+}
+
+impl CredentialFlag {
+    /// The flag, as given on the command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ca => "--ca",
+            Self::Cert => "--cert",
+            Self::Key => "--key",
+        }
+    }
+
+    /// The largest file the flag takes, in bytes.
+    const fn cap(self) -> usize {
+        match self {
+            Self::Ca | Self::Cert => MAX_CERTIFICATE_FILE_BYTES,
+            Self::Key => MAX_KEY_FILE_BYTES,
+        }
+    }
+}
+
+/// Why a file could not be read as the flag requires (exit 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileProblem {
+    /// The file cannot be read (missing, unreadable), of this kind.
+    Unreadable(io::ErrorKind),
+    /// The process's effective user cannot be read, of this kind.
+    OwnerUnknown(io::ErrorKind),
+    /// A symbolic link, not the file itself.
+    SymbolicLink,
+    /// Not a regular file.
+    NotRegularFile,
+    /// Not owned by the effective user (the key file).
+    NotOwned,
+    /// Of another mode than 0600 (the key file).
+    Mode,
+    /// Not the same file once opened as the path checked.
+    Changed,
+    /// Larger than the flag's cap.
+    TooLarge,
+}
+
+/// Why a file's contents are refused (exit 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContentProblem {
+    /// Text outside the PEM section(s), an empty line, or a section not
+    /// closed by its own `END` line.
+    Framing,
+    /// No PEM section.
+    NoSection,
+    /// More than one PEM section in the key file.
+    SecondSection,
+    /// An `RSA PRIVATE KEY` (PKCS#1) section.
+    RsaPrivateKey,
+    /// An `EC PRIVATE KEY` (SEC 1) section.
+    EcPrivateKey,
+    /// An `ENCRYPTED PRIVATE KEY` section.
+    EncryptedPrivateKey,
+    /// A section of another label than the file takes.
+    OtherSection,
+    /// More than [`MAX_CERTIFICATES`] certificates.
+    TooManyCertificates,
+    /// A section's body is not canonical padded base64.
+    Base64,
+    /// The key is not PKCS#8 DER of the form its algorithm says.
+    NotPkcs8,
+    /// The key is of another kind than Ed25519 or ECDSA P-256.
+    KeyKind,
+    /// A certificate's DER is not one whole `SEQUENCE`.
+    NotCertificate,
+}
+
+/// Why a credential file is refused, named by its flag. Carries no path,
+/// no byte of the file and no key material. Its two variants are its two
+/// exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialError {
+    /// The file could not be read as required: exit 3.
+    Io {
+        /// The file's flag.
+        flag: CredentialFlag,
+        /// What is wrong with the file.
+        problem: FileProblem,
+    },
+    /// The file's contents are refused: exit 1.
+    Refused {
+        /// The file's flag.
+        flag: CredentialFlag,
+        /// What is wrong with the contents.
+        problem: ContentProblem,
+    },
+}
+
+impl fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Io { flag, problem } => {
+                f.write_str(flag.as_str())?;
+                f.write_str(": ")?;
+                match problem {
+                    FileProblem::Unreadable(kind) => {
+                        write!(f, "the file cannot be read ({kind})")
+                    }
+                    FileProblem::OwnerUnknown(kind) => {
+                        write!(f, "the effective user cannot be read ({kind})")
+                    }
+                    FileProblem::SymbolicLink => {
+                        f.write_str("a symbolic link, not the file itself")
+                    }
+                    FileProblem::NotRegularFile => f.write_str("not a regular file"),
+                    FileProblem::NotOwned => {
+                        f.write_str("the file is not owned by the effective user")
+                    }
+                    FileProblem::Mode => f.write_str("the file's mode is not exactly 0600"),
+                    FileProblem::Changed => {
+                        f.write_str("the file changed between its check and its opening")
+                    }
+                    FileProblem::TooLarge => {
+                        write!(f, "the file is larger than {} bytes", flag.cap())
+                    }
+                }
+            }
+            Self::Refused { flag, problem } => {
+                f.write_str(flag.as_str())?;
+                f.write_str(": ")?;
+                f.write_str(match problem {
+                    ContentProblem::Framing => {
+                        "text outside the PEM section, or a section that is not well formed"
+                    }
+                    ContentProblem::NoSection => "no PEM section",
+                    ContentProblem::SecondSection => {
+                        "more than one PEM section: the key file holds one PRIVATE KEY section"
+                    }
+                    ContentProblem::RsaPrivateKey => {
+                        "an RSA PRIVATE KEY section: only PKCS#8 (BEGIN PRIVATE KEY) is taken"
+                    }
+                    ContentProblem::EcPrivateKey => {
+                        "an EC PRIVATE KEY section: only PKCS#8 (BEGIN PRIVATE KEY) is taken"
+                    }
+                    ContentProblem::EncryptedPrivateKey => {
+                        "an ENCRYPTED PRIVATE KEY section: only an unencrypted PKCS#8 key \
+                         (BEGIN PRIVATE KEY) is taken"
+                    }
+                    ContentProblem::OtherSection => match flag {
+                        CredentialFlag::Key => {
+                            "a section other than PRIVATE KEY: only PKCS#8 is taken"
+                        }
+                        CredentialFlag::Ca | CredentialFlag::Cert => {
+                            "a section other than CERTIFICATE"
+                        }
+                    },
+                    ContentProblem::TooManyCertificates => "more than 8 certificates in the file",
+                    ContentProblem::Base64 => "a PEM section's body is not valid base64",
+                    ContentProblem::NotPkcs8 => "the PRIVATE KEY section is not a PKCS#8 key",
+                    ContentProblem::KeyKind => {
+                        "the key is not Ed25519 or ECDSA P-256 (every other kind, P-384, P-521, \
+                         RSA and ML-DSA included, is refused)"
+                    }
+                    ContentProblem::NotCertificate => {
+                        "a CERTIFICATE section is not one DER certificate"
+                    }
+                })
+            }
+        }
+    }
+}
+
+impl std::error::Error for CredentialError {}
+
+/// The client key of `--key`: its PKCS#8 DER, held on the heap in an array
+/// wiped on drop, and its kind. `Debug` prints the type's name only.
+pub struct ClientKey {
+    der: Box<KeyDer>,
+    length: usize,
+    kind: KeyKind,
+}
+
+impl fmt::Debug for ClientKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientKey(..)")
+    }
+}
+
+impl Zeroize for ClientKey {
+    /// Wipes the key's DER, in place, and empties the key.
+    fn zeroize(&mut self) {
+        Zeroize::zeroize(&mut *self.der);
+        self.length = 0;
+    }
+}
+
+// Dropping the key runs the same in-place wipe the tests check on a live key.
+impl Drop for ClientKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ClientKey {
+    /// Reads and checks the client key file at `path` (`--key`).
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialError::Io`] when the file cannot be read, is a symbolic
+    /// link or not a regular file, is not owned by the effective user or
+    /// not of mode 0600, changed between its check and its opening, or is
+    /// larger than [`MAX_KEY_FILE_BYTES`]; [`CredentialError::Refused`]
+    /// when it is not one PKCS#8 PEM section and nothing else, or its key
+    /// is not Ed25519 or ECDSA P-256.
+    pub fn load(path: &Path) -> Result<Self, CredentialError> {
+        let flag = CredentialFlag::Key;
+        let mut buffer = KeyFileBuffer::new([0_u8; MAX_KEY_FILE_BYTES + 1]);
+        let length = read_file(path, flag, true, &mut buffer[..])?;
+        let mut der = Box::new(KeyDer::new([0_u8; MAX_KEY_DER_BYTES]));
+        let (length, kind) = decode_key(&buffer[..length], &mut der[..])
+            .map_err(|problem| CredentialError::Refused { flag, problem })?;
+        Ok(Self { der, length, kind })
+    }
+
+    /// The key's kind.
+    #[must_use]
+    pub const fn kind(&self) -> KeyKind {
+        self.kind
+    }
+}
+
+/// Decodes the key file's text into `der`: the DER's length and the key's
+/// kind. `der` may hold part of the key on a refusal, wiped by its owner.
+fn decode_key(text: &[u8], der: &mut [u8]) -> Result<(usize, KeyKind), ContentProblem> {
+    if pem::begin_lines(text) > 1 {
+        return Err(ContentProblem::SecondSection);
+    }
+    let sections = pem::sections(text).map_err(content_problem)?;
+    let [section] = sections.as_slice() else {
+        return Err(ContentProblem::NoSection);
+    };
+    match section.label {
+        b"PRIVATE KEY" => {}
+        b"RSA PRIVATE KEY" => return Err(ContentProblem::RsaPrivateKey),
+        b"EC PRIVATE KEY" => return Err(ContentProblem::EcPrivateKey),
+        b"ENCRYPTED PRIVATE KEY" => return Err(ContentProblem::EncryptedPrivateKey),
+        _ => return Err(ContentProblem::OtherSection),
+    }
+    let length = pem::decode(section.body, der).map_err(content_problem)?;
+    let kind = der::pkcs8_kind(&der[..length]).map_err(|refusal| match refusal {
+        KeyRefusal::Malformed => ContentProblem::NotPkcs8,
+        KeyRefusal::Kind => ContentProblem::KeyKind,
+    })?;
+    Ok((length, kind))
+}
+
+const fn content_problem(error: PemError) -> ContentProblem {
+    match error {
+        PemError::Framing => ContentProblem::Framing,
+        PemError::Base64 => ContentProblem::Base64,
+    }
+}
+
+/// The certificates of `--cert` (the client's chain, its end-entity
+/// certificate first) or of `--ca` (the trust anchor of the server's
+/// chain), as DER. Public material, but `Debug` prints the type's name
+/// only all the same, as for every type that holds a certificate.
+pub struct CertificateChain {
+    certificates: Vec<Vec<u8>>,
+}
+
+impl fmt::Debug for CertificateChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CertificateChain(..)")
+    }
+}
+
+impl CertificateChain {
+    /// Reads and checks the certificate file at `path`, of `flag`
+    /// (`--cert` or `--ca`; `--key` is never a certificate file).
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialError::Io`] when the file cannot be read, is a symbolic
+    /// link or not a regular file, changed between its check and its
+    /// opening, or is larger than [`MAX_CERTIFICATE_FILE_BYTES`];
+    /// [`CredentialError::Refused`] when it is not one to
+    /// [`MAX_CERTIFICATES`] `CERTIFICATE` sections and nothing else, each
+    /// one DER `SEQUENCE`, or when `flag` is `--key`.
+    pub fn load(path: &Path, flag: CredentialFlag) -> Result<Self, CredentialError> {
+        if flag == CredentialFlag::Key {
+            return Err(CredentialError::Refused {
+                flag,
+                problem: ContentProblem::OtherSection,
+            });
+        }
+        // Wiped on every return: a key file given as `--cert` is read here too.
+        let mut buffer = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES + 1]);
+        let length = read_file(path, flag, false, &mut *buffer)?;
+        let certificates = decode_certificates(&buffer[..length])
+            .map_err(|problem| CredentialError::Refused { flag, problem })?;
+        Ok(Self { certificates })
+    }
+
+    /// How many certificates the file holds: 1 to [`MAX_CERTIFICATES`].
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.certificates.len()
+    }
+
+    /// The certificates' DER, in the file's order.
+    pub fn certificates(&self) -> impl Iterator<Item = &[u8]> {
+        self.certificates.iter().map(Vec::as_slice)
+    }
+}
+
+/// The DER of each `CERTIFICATE` section of `text`.
+fn decode_certificates(text: &[u8]) -> Result<Vec<Vec<u8>>, ContentProblem> {
+    let sections = pem::sections(text).map_err(content_problem)?;
+    if sections.is_empty() {
+        return Err(ContentProblem::NoSection);
+    }
+    if sections.len() > MAX_CERTIFICATES {
+        return Err(ContentProblem::TooManyCertificates);
+    }
+    // One scratch array for every section, wiped on return (a key file given
+    // as `--cert` is decoded here before it is refused).
+    let mut scratch = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES]);
+    sections
+        .iter()
+        .map(|section| {
+            if section.label != b"CERTIFICATE" {
+                return Err(ContentProblem::OtherSection);
+            }
+            let length = pem::decode(section.body, &mut *scratch).map_err(content_problem)?;
+            let der = &scratch[..length];
+            if der::is_one_sequence(der) {
+                Ok(der.to_vec())
+            } else {
+                Err(ContentProblem::NotCertificate)
+            }
+        })
+        .collect()
+}
+
+/// Reads the file at `path` into `buffer`, whose length is the flag's cap
+/// plus one, and returns the number of bytes read; `private` asks for the
+/// key file's owner and mode.
+fn read_file(
+    path: &Path,
+    flag: CredentialFlag,
+    private: bool,
+    buffer: &mut [u8],
+) -> Result<usize, CredentialError> {
+    let failure = |problem| CredentialError::Io { flag, problem };
+    let unreadable = |err: io::Error| failure(FileProblem::Unreadable(err.kind()));
+    let cap = buffer.len() - 1;
+    let owner = if private {
+        Some(effective_owner().map_err(|err| failure(FileProblem::OwnerUnknown(err.kind())))?)
+    } else {
+        None
+    };
+    let checked = fs::symlink_metadata(path).map_err(unreadable)?;
+    if checked.file_type().is_symlink() {
+        return Err(failure(FileProblem::SymbolicLink));
+    }
+    check(&checked, owner, cap).map_err(failure)?;
+    let mut file = File::open(path).map_err(unreadable)?;
+    let opened = file.metadata().map_err(unreadable)?;
+    check(&opened, owner, cap).map_err(failure)?;
+    if !same_file(&checked, &opened) {
+        return Err(failure(FileProblem::Changed));
+    }
+    let mut length = 0;
+    while length < buffer.len() {
+        match file.read(&mut buffer[length..]) {
+            Ok(0) => break,
+            Ok(read) => length += read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(unreadable(err)),
+        }
+    }
+    if length > cap {
+        return Err(failure(FileProblem::TooLarge));
+    }
+    Ok(length)
+}
+
+/// The checks of a file's metadata, on its path and again once opened: a
+/// regular file, owned by `owner` with mode 0600 when given, of at most
+/// `cap` bytes.
+fn check(metadata: &Metadata, owner: Option<u32>, cap: usize) -> Result<(), FileProblem> {
+    use std::os::unix::fs::MetadataExt as _;
+    if !metadata.is_file() {
+        return Err(FileProblem::NotRegularFile);
+    }
+    if let Some(owner) = owner {
+        if metadata.uid() != owner {
+            return Err(FileProblem::NotOwned);
+        }
+        if metadata.mode() & 0o7777 != KEY_FILE_MODE {
+            return Err(FileProblem::Mode);
+        }
+    }
+    if usize::try_from(metadata.len()).map_or(true, |len| len > cap) {
+        return Err(FileProblem::TooLarge);
+    }
+    Ok(())
+}
+
+/// The same device and inode.
+fn same_file(checked: &Metadata, opened: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    checked.dev() == opened.dev() && checked.ino() == opened.ino()
+}
+
+/// The process's effective UID, as the kernel reports it for a pipe the
+/// process creates (as D1's seed file reader reads it: no file is created
+/// and no `unsafe` call made).
+fn effective_owner() -> io::Result<u32> {
+    use std::os::{fd::OwnedFd, unix::fs::MetadataExt as _};
+    let (reader, _writer) = io::pipe()?;
+    let pipe = File::from(OwnedFd::from(reader));
+    Ok(pipe.metadata()?.uid())
+}
+
+#[cfg(test)]
+mod tests;

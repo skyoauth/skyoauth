@@ -41,12 +41,20 @@
 //!   enrollment, and, to reconcile a restore or a bootstrap of unknown
 //!   outcome, the verdict and the next step.
 //!
+//! One remote command, `remote status` (Unix only), is the first part of
+//! the D3 provisioning client (`docs/proposals/operator-cli-remote.md`,
+//! S9a): it checks its connection flags and reads and checks the client
+//! credential's files (`--ca`, `--cert`, and `--key`, a private key read
+//! from that file only, never shown), then, with no TLS client built yet,
+//! ends with exit 6, no connection made.
+//!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
 //! which `--now` replaces, and the service's answers). Nothing reads the
 //! environment. The only files written are the `--out` of `sign` and of
-//! `issue-challenge`, each created new; the only private key is the seed of
-//! `sign`'s `--seed-file`, read from that file only, never shown. No
+//! `issue-challenge`, each created new; the only private keys are the seed
+//! of `sign`'s `--seed-file` and the client key of `remote status`'s
+//! `--key`, each read from its file only, never shown. No
 //! signature is shown: `sign` writes it to `--out` only, and `preview` and
 //! `restore` send it to the socket only. No message names a path, the
 //! socket's included.
@@ -64,6 +72,8 @@ mod cmd_bootstrap;
 mod cmd_issue_challenge;
 #[cfg(unix)]
 mod cmd_preview;
+#[cfg(unix)]
+mod cmd_remote_status;
 #[cfg(unix)]
 mod cmd_restore;
 mod cmd_sign;
@@ -238,6 +248,17 @@ fn run(command: Command) -> Outcome {
         | Command::Preview(_)
         | Command::Restore(_)
         | Command::Status(_)) => no_socket(&online),
+        #[cfg(unix)]
+        Command::RemoteStatus(flags) => cmd_remote_status::run(&flags),
+        // The first release is Linux only, and S9a writes no other
+        // platform's `--key` branch (D6 of
+        // `docs/proposals/linux-only-first-release.md`): refused before
+        // any file is read.
+        #[cfg(not(unix))]
+        Command::RemoteStatus(_) => Failure::Usage(
+            "remote status needs a Unix system: the first release is Linux only".to_owned(),
+        )
+        .into(),
     }
 }
 
@@ -262,7 +283,8 @@ const fn committed(command: &Command) -> Option<&'static str> {
         | Command::Sign(_)
         | Command::VerifyResponse(_)
         | Command::Preview(_)
-        | Command::Status(_) => None,
+        | Command::Status(_)
+        | Command::RemoteStatus(_) => None,
     }
 }
 
