@@ -974,7 +974,10 @@ mod tests {
     /// no other. The sink's own use of such a key is the next test.
     #[test]
     fn an_ml_dsa_seed_form_key_loads_into_a_signing_key_of_its_scheme() {
-        use tokio_rustls::rustls::{SignatureScheme, crypto::aws_lc_rs::default_provider};
+        use tokio_rustls::rustls::{
+            SignatureScheme, crypto::aws_lc_rs::default_provider, pki_types::pem::PemObject,
+            sign::CertifiedKey,
+        };
         let fixture = Fixture::load();
         for (name, scheme) in [
             ("client_mldsa44", SignatureScheme::ML_DSA_44),
@@ -990,6 +993,13 @@ mod tests {
                 .load_private_key(der)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(key.choose_scheme(&[scheme]).is_some(), "{name}: {scheme:?}");
+            // The key belongs to its own certificate (the server key too,
+            // which the sink's leaf match does not reach).
+            let leaf =
+                CertificateDer::from_pem_slice(fixture.certificate(name).as_bytes()).expect(name);
+            CertifiedKey::new(vec![leaf], key.clone())
+                .keys_match()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
             for other in [
                 SignatureScheme::ED25519,
                 SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -1038,7 +1048,7 @@ mod tests {
         use tokio_rustls::rustls::{
             RootCertStore,
             crypto::aws_lc_rs::default_provider,
-            pki_types::{CertificateDer, UnixTime, pem::PemObject},
+            pki_types::{CertificateDer, pem::PemObject},
             server::WebPkiClientVerifier,
         };
         let fixture = Fixture::load();
@@ -1053,7 +1063,7 @@ mod tests {
         )
         .build()
         .unwrap();
-        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_780_272_000));
+        let now = fixture.clock().current_time().expect("the fixture time");
         verifier
             .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
             .expect("the ML-DSA-65 CA signature verifies");
