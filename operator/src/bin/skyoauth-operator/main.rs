@@ -46,8 +46,11 @@
 //! checks its connection flags and reads and checks the client credential's
 //! files (`--ca`, `--cert`, and `--key`, a private key read from that file
 //! only, never shown), then reads the admin listener's instance identity
-//! over mutual TLS and compares it with `--instance-id`. A read changes
-//! nothing: it never exits 5.
+//! over mutual TLS and compares it with `--instance-id`. Four more remote
+//! commands read (S9b, PR 1a): `remote operations list` and `get`,
+//! `remote trust-sources list` and `get`, each the instance read and then
+//! its one `GET` on the same connection, its response checked against the
+//! route's exact shape and printed. A read changes nothing: none exits 5.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -103,8 +106,8 @@ const EXIT_OK: u8 = 0;
 
 /// An artifact was refused: a check failed, an artifact is not what it
 /// must be, `sign` refused to sign, or a seed file's bytes are not a seed;
-/// for `remote status`, a credential's contents, a catalogue error of the
-/// server, or another instance ID.
+/// for `remote status` and the remote reads, a credential's contents, a
+/// catalogue error of the server, or another instance ID.
 const EXIT_REFUSED: u8 = 1;
 
 /// The command line is wrong: an unknown command or flag, a flag missing,
@@ -133,12 +136,13 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// to issue again. Also a write that committed but that no channel could
 /// say so: its output and error output both could not be written, or an
 /// issue whose `--out` could not be written and whose error output could
-/// not be either. `preview`, `status` and `remote status` never exit 5.
+/// not be either. `preview`, `status`, `remote status` and the remote
+/// reads never exit 5.
 const EXIT_UNKNOWN: u8 = 5;
 
 /// Nothing was changed by this command: the request was not sent, or the
-/// reply of a `preview`, a `status` or a `remote status` cannot be believed
-/// (they change no row). The same command may be run again.
+/// reply of a `preview`, a `status`, a `remote status` or a remote read
+/// cannot be believed (they change no row). The same command may be run again.
 const EXIT_UNCHANGED: u8 = 6;
 
 /// The line after the message of [`EXIT_UNCHANGED`]: what to do next.
@@ -262,6 +266,14 @@ fn run(command: Command) -> Outcome {
             "remote status needs a Unix system: the first release is Linux only".to_owned(),
         )
         .into(),
+        #[cfg(unix)]
+        Command::RemoteRead(flags) => cmd_remote_status::run_read(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteRead(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.read.name()
+        ))
+        .into(),
     }
 }
 
@@ -287,7 +299,8 @@ const fn committed(command: &Command) -> Option<&'static str> {
         | Command::VerifyResponse(_)
         | Command::Preview(_)
         | Command::Status(_)
-        | Command::RemoteStatus(_) => None,
+        | Command::RemoteStatus(_)
+        | Command::RemoteRead(_) => None,
     }
 }
 

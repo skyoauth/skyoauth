@@ -25,43 +25,41 @@
 //! one line `skyoauth-operator: step: <name>` each (`response` with the
 //! HTTP status), never a header or a body; standard output holds the
 //! result alone.
+//!
+//! The remote reads (S9b, PR 1a: `remote operations list` and `get`,
+//! `remote trust-sources list` and `get`) share this file, its credential
+//! checks, its step lines and its exit codes: [`run_read`] sends the
+//! read's one `GET` after the instance read on the same connection
+//! ([`read_route`]), checks the 200's body against the route's shape
+//! ([`Object`], [`Page`]: anything else is exit 6) and prints its members,
+//! in the response's order, then `result: ok`.
 
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Step, Waits,
-    read_instance_identity,
+    CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Object, Page,
+    RemoteError, Request, Step, Waits, read_instance_identity, read_route,
 };
 
-use crate::{Failure, Outcome, args::RemoteStatus, show::quoted};
+use crate::{
+    Failure, Outcome,
+    args::{Conn, Read, RemoteRead, RemoteStatus},
+    show::{json_string, quoted, value_json, value_text},
+};
 
 pub fn run(flags: &RemoteStatus) -> Outcome {
     let conn = &flags.conn;
-    let tls = match client(flags) {
+    let tls = match client(conn) {
         Ok(tls) => tls,
         Err(failure) => return failure.into(),
-    };
-    let waits = Waits {
-        total: conn.total_wait,
-        idle: conn.idle_wait,
-    };
-    let mut progress = |step: Step| {
-        if conn.verbose {
-            // Best effort: a step line that cannot be written changes
-            // nothing; the result is reported on its own.
-            let mut stderr = io::stderr().lock();
-            let _ = stderr
-                .write_all(format!("skyoauth-operator: step: {step}\n").as_bytes())
-                .and_then(|()| stderr.flush());
-        }
     };
     match read_instance_identity(
         &tls,
         &conn.endpoint,
         &conn.server_name,
         &conn.instance_id,
-        waits,
-        &mut progress,
+        waits(conn),
+        &mut |step| progress(conn, step),
     ) {
         Ok(identity) => Outcome {
             output: if conn.json {
@@ -78,21 +76,155 @@ pub fn run(flags: &RemoteStatus) -> Outcome {
             },
             result: Ok(()),
         },
-        Err(error) => {
-            let message = format!("remote status: {error}");
-            if error.is_refusal() {
-                Failure::Refused(message).into()
-            } else {
-                Failure::Unchanged(message).into()
+        Err(error) => refused("remote status", error).into(),
+    }
+}
+
+/// A remote read: its one `GET` after the instance read, its body checked
+/// against the route's shape, then printed.
+pub fn run_read(flags: &RemoteRead) -> Outcome {
+    let conn = &flags.conn;
+    let read = &flags.read;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let request = match read {
+        Read::Operations { tenant, after } => {
+            Request::operations_list(tenant.as_ref(), after.as_ref())
+        }
+        Read::Operation { tenant, operation } => Request::operation(tenant.as_ref(), operation),
+        Read::TrustSources { tenant, after } => Request::trust_sources_list(tenant, after.as_ref()),
+        Read::TrustSource { tenant, source } => Request::trust_source(tenant, source),
+    };
+    let shown = read_route(
+        &tls,
+        &conn.endpoint,
+        &conn.server_name,
+        &conn.instance_id,
+        &request,
+        waits(conn),
+        &mut |step| progress(conn, step),
+    )
+    .and_then(|body| {
+        let body = body.as_bytes();
+        Ok(match read {
+            Read::Operations { tenant, .. } => {
+                page(&Page::operations(body, tenant.as_ref())?, conn.json)
+            }
+            Read::Operation { tenant, operation } => object(
+                &Object::operation(body, tenant.as_ref(), operation)?,
+                conn.json,
+            ),
+            Read::TrustSources { tenant, .. } => {
+                page(&Page::trust_sources(body, tenant)?, conn.json)
+            }
+            Read::TrustSource { tenant, source } => {
+                object(&Object::trust_source(body, tenant, source)?, conn.json)
+            }
+        })
+    });
+    match shown {
+        Ok(output) => Outcome {
+            output,
+            result: Ok(()),
+        },
+        Err(error) => refused(read.name(), error).into(),
+    }
+}
+
+/// A get's object: `NAME: value` per member, then `result: ok`; with
+/// `json`, one object of its members and `"result":"ok"`.
+fn object(object: &Object, json: bool) -> String {
+    let mut out = String::new();
+    if json {
+        out.push('{');
+        for (name, value) in object.members() {
+            out.push_str(&format!("{}:{},", json_string(name), value_json(value)));
+        }
+        out.push_str("\"result\":\"ok\"}\n");
+    } else {
+        for (name, value) in object.members() {
+            out.push_str(&format!("{name}: {}\n", value_text(value)));
+        }
+        out.push_str("result: ok\n");
+    }
+    out
+}
+
+/// A list's page: `NAME: N`, each element's members as `NAME[I].MEMBER:
+/// value`, `next:` and `result: ok`; with `json`, one object of the page's
+/// array, its `next` and `"result":"ok"`.
+fn page(page: &Page, json: bool) -> String {
+    let name = page.name();
+    let mut out = String::new();
+    if json {
+        out.push_str(&format!("{}:[", json_string(name)));
+        for (index, object) in page.objects().iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            for (member, (key, value)) in object.members().iter().enumerate() {
+                if member > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{}:{}", json_string(key), value_json(value)));
+            }
+            out.push('}');
+        }
+        let next = page
+            .next()
+            .map_or_else(|| "null".to_owned(), |next| json_string(next.as_str()));
+        format!("{{{out}],\"next\":{next},\"result\":\"ok\"}}\n")
+    } else {
+        out.push_str(&format!("{name}: {}\n", page.objects().len()));
+        for (index, object) in page.objects().iter().enumerate() {
+            for (key, value) in object.members() {
+                out.push_str(&format!("{name}[{index}].{key}: {}\n", value_text(value)));
             }
         }
+        let next = page
+            .next()
+            .map_or_else(|| "null".to_owned(), |next| quoted(next.as_str()));
+        out.push_str(&format!("next: {next}\nresult: ok\n"));
+        out
+    }
+}
+
+/// The failure of a remote command named `command`: exit 1 for a refusal,
+/// else 6, nothing changed.
+fn refused(command: &str, error: RemoteError) -> Failure {
+    let message = format!("{command}: {error}");
+    if error.is_refusal() {
+        Failure::Refused(message)
+    } else {
+        Failure::Unchanged(message)
+    }
+}
+
+const fn waits(conn: &Conn) -> Waits {
+    Waits {
+        total: conn.total_wait,
+        idle: conn.idle_wait,
+    }
+}
+
+/// With `--verbose`, `step`'s line on standard error.
+fn progress(conn: &Conn, step: Step) {
+    if conn.verbose {
+        // Best effort: a step line that cannot be written changes
+        // nothing; the result is reported on its own.
+        let mut stderr = io::stderr().lock();
+        let _ = stderr
+            .write_all(format!("skyoauth-operator: step: {step}\n").as_bytes())
+            .and_then(|()| stderr.flush());
     }
 }
 
 /// Reads and checks `--ca`, `--cert` and `--key`, in that order, and
 /// builds the client's TLS configuration of them.
-fn client(flags: &RemoteStatus) -> Result<ClientTls, Failure> {
-    let conn = &flags.conn;
+fn client(conn: &Conn) -> Result<ClientTls, Failure> {
     let ca = CertificateChain::load(&conn.ca, CredentialFlag::Ca).map_err(failure)?;
     let cert = CertificateChain::load(&conn.cert, CredentialFlag::Cert).map_err(failure)?;
     let key = ClientKey::load(&conn.key).map_err(failure)?;

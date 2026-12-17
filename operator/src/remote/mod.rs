@@ -35,7 +35,12 @@
 //!   the other on one connection, the instance read first;
 //!   [`read_route`]; the routes of the operations and the trust sources
 //!   ([`Request`], each built from checked [`PathValue`]s, with its 2xx
-//!   cap, [`MAX_OBJECT_BODY_BYTES`] or [`MAX_PAGE_BODY_BYTES`]).
+//!   cap, [`MAX_OBJECT_BODY_BYTES`] or [`MAX_PAGE_BODY_BYTES`]); and their
+//!   200 bodies, each checked against its route's exact shape before
+//!   anything of it is shown ([`Object`], [`Page`], their values a
+//!   [`Value`] of the service's compact JSON): a body of another shape,
+//!   or a page whose `next` is not an ID the client can send back, is
+//!   exit 6.
 
 #[cfg(unix)]
 mod client;
@@ -47,7 +52,11 @@ mod der;
 #[cfg(unix)]
 pub mod http;
 #[cfg(unix)]
+mod json;
+#[cfg(unix)]
 mod pem;
+#[cfg(unix)]
+mod reads;
 #[cfg(unix)]
 mod route;
 #[cfg(unix)]
@@ -74,5 +83,9 @@ pub use http::{
     MAX_INSTANCE_IDENTITY_BODY_BYTES, MAX_OBJECT_BODY_BYTES, MAX_PAGE_BODY_BYTES, Malformed,
     Method, Request,
 };
+#[cfg(unix)]
+pub use json::{MAX_DEPTH, Value};
+#[cfg(unix)]
+pub use reads::{Object, Page};
 #[cfg(unix)]
 pub use tls::{ALPN_HTTP_1_1, ClientTls, KX_GROUPS};

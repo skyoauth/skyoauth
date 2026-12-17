@@ -6,8 +6,14 @@
 //! override could make one value look like another. So a string is printed
 //! quoted, with only printable ASCII as is and every other character
 //! escaped.
+//!
+//! A remote read's values are the server's: shown the same way in text,
+//! and with `--json` as JSON whose strings escape the same characters.
 
 use std::fmt::Write as _;
+
+#[cfg(unix)]
+use skyoauth_operator::remote::Value;
 
 /// `text` in double quotes: printable ASCII but `"` and `\` as is, those
 /// two after a backslash, and every other character as `\u{X}` with its
@@ -28,4 +34,84 @@ pub fn quoted(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A remote read's value, as a line of text shows it: a string
+/// [`quoted`], a number as the server wrote it (the parse took only the
+/// JSON grammar's ASCII), `null`, `true` or `false`, and an array or an
+/// object on one line, compact, its strings and names quoted.
+#[cfg(unix)]
+pub fn value_text(value: &Value) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value, &quoted);
+    out
+}
+
+/// A remote read's value as JSON (`--json`): compact, each string with
+/// printable ASCII but `"` and `\` as is, those two after a backslash, and
+/// every other character as `\u` and its UTF-16 code units, four lowercase
+/// hexadecimal digits each, so that nothing but printable ASCII reaches the
+/// terminal.
+#[cfg(unix)]
+pub fn value_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value, &json_string);
+    out
+}
+
+/// `text` as a JSON string of [`value_json`]'s escapes.
+#[cfg(unix)]
+pub fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(character),
+            other => {
+                for unit in other.encode_utf16(&mut [0; 2]) {
+                    // Writing to a `String` cannot fail.
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `value` written to `out`, each string and member name as `string`
+/// gives it.
+#[cfg(unix)]
+fn write_value(out: &mut String, value: &Value, string: &dyn Fn(&str) -> String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(text) => out.push_str(text),
+        Value::String(text) => out.push_str(&string(text)),
+        Value::Array(elements) => {
+            out.push('[');
+            for (index, element) in elements.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_value(out, element, string);
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            out.push('{');
+            for (index, (name, member)) in members.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&string(name));
+                out.push(':');
+                write_value(out, member, string);
+            }
+            out.push('}');
+        }
+    }
 }

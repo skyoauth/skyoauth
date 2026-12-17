@@ -1,0 +1,333 @@
+use super::{Object, Page};
+use crate::remote::{PathValue, ReadFailure, RemoteError, Value};
+
+const SHAPE: RemoteError = RemoteError::RequestFailed(ReadFailure::Shape);
+
+fn id(value: &str) -> PathValue {
+    PathValue::parse(value).unwrap()
+}
+
+/// An operation object, `tenant_id` as given (JSON).
+fn operation(id: &str, tenant: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":{tenant},"actor_id":"op_actor","kind":"operator_enroll","request_digest":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expected_revision":3,"expires_at":1767225600000000,"plan":"{{\"a\":1}}","outcome":"pending","revision":1}}"#
+    )
+}
+
+/// The `proof_bounds` of [`source`]: numbers as the service reads them
+/// back, with a fraction and with an exponent.
+const BOUNDS: &str = r#"{"max_age":1000000000000000.0,"big":1.8446744073709552e+19,"n":[{},null]}"#;
+
+/// A trust source object of `ten_a`.
+fn source(id: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","tenant_id":"ten_a","name":"ci","kind":"oidc_discovery","exact_issuer":"https://issuer.example","discovery_url":"https://issuer.example/.well-known/openid-configuration","jwks_keyset_id":null,"cluster_id":null,"token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["skyoauth"],"algorithms":["ES256","EdDSA"],"proof_bounds":{BOUNDS},"assertion_profile":"on_demand_jwt","stale_revocation_acknowledged":null,"replay_mode":"single_use","status":"enabled","revision":2}}"#
+    )
+}
+
+/// `body` with its first `from` replaced by `to`.
+fn with(body: &str, from: &str, to: &str) -> String {
+    assert!(body.contains(from), "{from}");
+    body.replacen(from, to, 1)
+}
+
+/// An operation is read on its route: `tenant_id` `null` on the instance
+/// routes and the `--tenant` on the tenant's, the `id` the one asked for.
+// Mutant: the `tenant_id` or the `id` not compared.
+#[test]
+fn an_operation_is_the_one_asked_for() {
+    let instance = operation("op_1", "null");
+    let tenant = operation("op_1", r#""ten_a""#);
+    let object = Object::operation(instance.as_bytes(), None, &id("op_1")).unwrap();
+    assert_eq!(object.members().len(), 10);
+    assert_eq!(
+        object.members()[0],
+        ("id".to_owned(), Value::String("op_1".to_owned()))
+    );
+    assert_eq!(object.members()[1], ("tenant_id".to_owned(), Value::Null));
+    assert_eq!(object.members()[7].1, Value::String("{\"a\":1}".to_owned()));
+    assert!(Object::operation(tenant.as_bytes(), Some(&id("ten_a")), &id("op_1")).is_ok());
+    for (body, tenant, operation) in [
+        (&instance, Some("ten_a"), "op_1"),
+        (&tenant, None, "op_1"),
+        (&tenant, Some("ten_b"), "op_1"),
+        (&instance, None, "op_2"),
+        (&tenant, Some("ten_a"), "op_10"),
+    ] {
+        assert_eq!(
+            Object::operation(body.as_bytes(), tenant.map(id).as_ref(), &id(operation))
+                .unwrap_err(),
+            SHAPE
+        );
+    }
+    assert_eq!(format!("{object:?}"), "Object(..)");
+}
+
+/// Each member of the operation object is checked: its name, its place and
+/// its type; `outcome` one of its four values; the integers whole and in
+/// a 64-bit signed integer.
+// Mutant: a member's type or name not checked; the order not checked; an
+// extra or a missing member taken; `outcome` not checked.
+#[test]
+fn an_operation_is_exactly_its_shape() {
+    let good = operation("op_1", "null");
+    for outcome in ["applied", "cancelled", "rejected"] {
+        let body = with(&good, r#""pending""#, &format!(r#""{outcome}""#));
+        assert!(Object::operation(body.as_bytes(), None, &id("op_1")).is_ok());
+    }
+    for revision in ["0", "-1", "9223372036854775807", "-9223372036854775808"] {
+        let body = with(
+            &good,
+            r#""revision":1"#,
+            &format!(r#""revision":{revision}"#),
+        );
+        assert!(
+            Object::operation(body.as_bytes(), None, &id("op_1")).is_ok(),
+            "{revision}"
+        );
+    }
+    let bad = [
+        with(&good, r#""pending""#, r#""expired""#),
+        with(&good, r#""pending""#, r#""Pending""#),
+        with(&good, r#""pending""#, "null"),
+        with(&good, r#""revision":1"#, r#""revision":1.0"#),
+        with(&good, r#""revision":1"#, r#""revision":1e0"#),
+        with(&good, r#""revision":1"#, r#""revision":-0"#),
+        with(
+            &good,
+            r#""revision":1"#,
+            r#""revision":9223372036854775808"#,
+        ),
+        with(&good, r#""revision":1"#, r#""revision":"1""#),
+        with(&good, r#""revision":1"#, r#""revision":null"#),
+        with(
+            &good,
+            r#""expected_revision":3"#,
+            r#""expected_revision":true"#,
+        ),
+        with(
+            &good,
+            r#""expires_at":1767225600000000"#,
+            r#""expires_at":"1767225600000000""#,
+        ),
+        with(&good, r#""plan":"{\"a\":1}""#, r#""plan":{"a":1}"#),
+        with(&good, r#""actor_id":"op_actor""#, r#""actor_id":null"#),
+        with(&good, r#""kind":"operator_enroll""#, r#""kind":7"#),
+        with(
+            &good,
+            r#""request_digest":"#,
+            r#""request_digest":null,"x":"#,
+        ),
+        with(&good, r#""tenant_id":null"#, r#""tenant_id":7"#),
+        with(&good, r#","revision":1}"#, "}"),
+        with(&good, r#","revision":1}"#, r#","revision":1,"extra":1}"#),
+        with(&good, r#""revision":1"#, r#""revision":1,"revision":1"#),
+        with(
+            &good,
+            r#""actor_id":"op_actor","kind":"operator_enroll""#,
+            r#""kind":"operator_enroll","actor_id":"op_actor""#,
+        ),
+        with(&good, r#""actor_id""#, r#""actor""#),
+        format!("[{good}]"),
+        format!("{good} "),
+        format!(r#"{{"operation":{good}}}"#),
+        String::new(),
+    ];
+    for body in &bad {
+        assert_eq!(
+            Object::operation(body.as_bytes(), None, &id("op_1")).unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+}
+
+/// A trust source is exactly its 21 members: its closed sets, its arrays
+/// of strings and its `proof_bounds` of any members (numbers with a
+/// fraction or an exponent included), of the `--tenant` and the `--source`.
+// Mutant: a closed set not checked; an array's elements not checked;
+// `proof_bounds` refused as a number; the `tenant_id` or the `id` not
+// compared.
+#[test]
+fn a_trust_source_is_exactly_its_shape() {
+    let good = source("src_1");
+    let object = Object::trust_source(good.as_bytes(), &id("ten_a"), &id("src_1")).unwrap();
+    assert_eq!(object.members().len(), 21);
+    assert_eq!(object.members()[20].0, "revision");
+    let also_good = [
+        with(&good, "oidc_discovery", "uploaded_jwks"),
+        with(&good, "oidc_discovery", "kubernetes_token_review"),
+        with(&good, "on_demand_jwt", "reusable_jwt"),
+        with(&good, "on_demand_jwt", "projected_service_account"),
+        with(&good, "single_use", "reusable"),
+        with(&good, r#""enabled""#, r#""disabled""#),
+        with(
+            &good,
+            r#""algorithms":["ES256","EdDSA"]"#,
+            r#""algorithms":null"#,
+        ),
+        with(&good, r#""audiences":["skyoauth"]"#, r#""audiences":[]"#),
+        with(
+            &good,
+            r#""review_timeout_ms":null"#,
+            r#""review_timeout_ms":5000"#,
+        ),
+        with(
+            &good,
+            r#""stale_revocation_acknowledged":null"#,
+            r#""stale_revocation_acknowledged":false"#,
+        ),
+        with(
+            &good,
+            r#""jwks_keyset_id":null"#,
+            r#""jwks_keyset_id":"ks_1""#,
+        ),
+        with(&good, BOUNDS, "null"),
+        with(&good, BOUNDS, "{}"),
+    ];
+    for body in &also_good {
+        assert!(
+            Object::trust_source(body.as_bytes(), &id("ten_a"), &id("src_1")).is_ok(),
+            "{body}"
+        );
+    }
+    let bad = [
+        with(&good, "oidc_discovery", "oidc"),
+        with(&good, "on_demand_jwt", "jwt"),
+        with(&good, "single_use", "once"),
+        with(&good, r#""enabled""#, r#""Enabled""#),
+        with(&good, r#""audiences":["skyoauth"]"#, r#""audiences":null"#),
+        with(
+            &good,
+            r#""audiences":["skyoauth"]"#,
+            r#""audiences":["skyoauth",1]"#,
+        ),
+        with(
+            &good,
+            r#""algorithms":["ES256","EdDSA"]"#,
+            r#""algorithms":"ES256""#,
+        ),
+        with(&good, BOUNDS, "[{}]"),
+        with(&good, BOUNDS, "1"),
+        with(
+            &good,
+            r#""review_timeout_ms":null"#,
+            r#""review_timeout_ms":5e3"#,
+        ),
+        with(
+            &good,
+            r#""stale_revocation_acknowledged":null"#,
+            r#""stale_revocation_acknowledged":"no""#,
+        ),
+        with(&good, r#""discovery_url":"#, r#""discovery":"#),
+        with(&good, r#""name":"ci""#, r#""name":null"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":null"#),
+        with(&good, r#""tenant_id":"ten_a""#, r#""tenant_id":"ten_b""#),
+        with(&good, r#","revision":2}"#, "}"),
+    ];
+    for body in &bad {
+        assert_eq!(
+            Object::trust_source(body.as_bytes(), &id("ten_a"), &id("src_1")).unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        Object::trust_source(good.as_bytes(), &id("ten_a"), &id("src_2")).unwrap_err(),
+        SHAPE
+    );
+    assert_eq!(
+        Object::trust_source(good.as_bytes(), &id("ten_b"), &id("src_1")).unwrap_err(),
+        SHAPE
+    );
+}
+
+/// A page is its array and `next`, in that order and nothing else; each
+/// element of its shape and of the routes' tenant; `next` `null` or an ID
+/// the client can send back. An empty page may have a `next`.
+// Mutant: `next` taken whatever it holds; an element not checked; the
+// array's name or the members' order not checked.
+#[test]
+fn a_page_is_its_objects_and_its_cursor() {
+    let instance = operation("op_1", "null");
+    let tenant = operation("op_2", r#""ten_a""#);
+    let page = |objects: &str, next: &str| format!(r#"{{"operations":[{objects}],"next":{next}}}"#);
+
+    let read = Page::operations(page(&instance, "null").as_bytes(), None).unwrap();
+    assert_eq!(read.name(), "operations");
+    assert_eq!(read.objects().len(), 1);
+    assert!(read.next().is_none());
+    assert_eq!(format!("{read:?}"), "Page(..)");
+
+    let two = format!("{tenant},{}", operation("op_3", r#""ten_a""#));
+    let read = Page::operations(page(&two, r#""op_3""#).as_bytes(), Some(&id("ten_a"))).unwrap();
+    assert_eq!(read.objects().len(), 2);
+    assert_eq!(read.next().map(PathValue::as_str), Some("op_3"));
+
+    let empty = Page::operations(page("", r#""op_9""#).as_bytes(), None).unwrap();
+    assert!(empty.objects().is_empty());
+    assert_eq!(empty.next().map(PathValue::as_str), Some("op_9"));
+    assert!(Page::operations(page("", "null").as_bytes(), Some(&id("ten_a"))).is_ok());
+
+    let long = format!(r#""{}""#, "a".repeat(128));
+    assert!(Page::operations(page("", &long).as_bytes(), None).is_ok());
+    let too_long = format!(r#""{}""#, "a".repeat(129));
+    let bad = [
+        page(&instance, r#""Op_1""#),
+        page(&instance, r#""op 1""#),
+        page(&instance, r#""op/1""#),
+        page(&instance, r#""""#),
+        page(&instance, &too_long),
+        page(&instance, "1"),
+        page(&instance, "false"),
+        page(&instance, "[]"),
+        page(&tenant, "null"),
+        page(&format!("{instance},{tenant}"), "null"),
+        page(&format!("{instance},7"), "null"),
+        format!(r#"{{"next":null,"operations":[{instance}]}}"#),
+        format!(r#"{{"operations":[{instance}]}}"#),
+        format!(r#"{{"operations":[{instance}],"next":null,"x":1}}"#),
+        format!(r#"{{"sources":[{instance}],"next":null}}"#),
+        format!(r#"{{"operations":{instance},"next":null}}"#),
+        format!("[{instance}]"),
+    ];
+    for body in &bad {
+        assert_eq!(
+            Page::operations(body.as_bytes(), None).unwrap_err(),
+            SHAPE,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        Page::operations(page(&instance, "null").as_bytes(), Some(&id("ten_a"))).unwrap_err(),
+        SHAPE
+    );
+}
+
+/// The trust sources page: `sources`, each of the `--tenant`.
+#[test]
+fn a_trust_sources_page_is_of_its_tenant() {
+    let page = format!(
+        r#"{{"sources":[{},{}],"next":"src_2"}}"#,
+        source("src_1"),
+        source("src_2")
+    );
+    let read = Page::trust_sources(page.as_bytes(), &id("ten_a")).unwrap();
+    assert_eq!(read.name(), "sources");
+    assert_eq!(read.objects().len(), 2);
+    assert_eq!(
+        read.objects()[1].members()[0].1,
+        Value::String("src_2".to_owned())
+    );
+    assert_eq!(read.next().map(PathValue::as_str), Some("src_2"));
+    assert_eq!(
+        Page::trust_sources(page.as_bytes(), &id("ten_b")).unwrap_err(),
+        SHAPE
+    );
+    let operations = page.replacen("sources", "operations", 1);
+    assert_eq!(
+        Page::trust_sources(operations.as_bytes(), &id("ten_a")).unwrap_err(),
+        SHAPE
+    );
+    assert!(Page::trust_sources(br#"{"sources":[],"next":null}"#, &id("ten_a")).is_ok());
+}

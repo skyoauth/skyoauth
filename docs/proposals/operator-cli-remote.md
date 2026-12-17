@@ -975,6 +975,87 @@ and role-grant gating, tasks §13)
   (resolve, connect, handshake, checks, instance read, request, response)
   and the HTTP status, never a header or a body.
 
+### S9b PR 1a, the reads, as built
+
+Built: `remote operations list` and `get`, `remote trust-sources list`
+and `get`, over a session that sends the instance read and then the
+command's one `GET` on the same connection. Where the note was silent,
+PR 1a decided **(pick)**:
+
+- **Requests**: a request is its method (`GET` only in 1a), a target
+  built from constant segments and checked path values alone (1 to 128
+  bytes of `0-9`, `a-z`, `_` and `-`, the flags' and the query's), and
+  its 2xx cap. A list's query is `after=<ID>` when `--after` is given and
+  nothing otherwise. The ID flags are checked by the parse: a value that
+  is not a path value is exit 2 before any file is read
+  (`--tenant is refused: ...`). `remote operations` and
+  `remote trust-sources` without a command, or with another than `list`
+  and `get`, are exit 2 too, argument 3 named.
+- **One connection**: the instance read carries no `Connection: close`;
+  its response must not say `close` (the field's value read as a
+  comma-separated token list, each token compared case-insensitively)
+  and the stream must not end after it, else exit 6 ("the server closed
+  the connection, or said it would, after a response that was not the
+  connection's last") and the command's request is never sent
+  (`keep-alive, close` says `close`; `closed` does not). The command's
+  request carries `Connection: close`;
+  after its 200 the client sends `close_notify`, best effort, as
+  `remote status` does. The connect budget per address and the recording
+  of the server's end-entity certificate are left to PR 1b, which has
+  the first command with a second connection.
+- **Bodies**: a 200 is parsed as the service's writer writes it:
+  compact, no whitespace, only the escapes `\"`, `\\`, `\b`, `\f`, `\n`,
+  `\r`, `\t` and `\u00XX` (lowercase, for the other control characters),
+  every other character as its own UTF-8, numbers in the JSON grammar
+  kept as their text (a `proof_bounds` number may be `1000000000000000.0`
+  or `1.8446744073709552e+19`), no member name twice in an object, at
+  most 160 arrays and objects nested (the service's reader takes 128 in a
+  `proof_bounds`), no byte after the value. The members are exactly the
+  route's, in the service's order, each of its type: a string, a string
+  or `null`, an integer in its shortest form that a 64-bit signed integer
+  holds (or `null` where the column is nullable), an array of strings,
+  a boolean or `null`, `proof_bounds` an object of any members or `null`.
+  The closed sets are checked: an operation's `outcome`, a source's
+  `kind`, `assertion_profile`, `replay_mode` and `status`. An operation's
+  `kind`, `plan` (a string) and `request_digest` are not parsed further.
+- **The object asked for**: an operation's `tenant_id` is `null` on the
+  instance routes and the `--tenant` on the tenant's, a source's
+  `tenant_id` the `--tenant`, in a page's every element as in a `get`; a
+  `get`'s `id` is the `--operation` or the `--source`. Anything else is
+  exit 6, as a body of another shape.
+- **`next`**: `null`, or a string that is a path value, which the next
+  invocation can send back as `--after`; anything else is exit 6. It is
+  not compared with the page's last ID: an empty page with a `next` is
+  taken.
+- **Output**: text as D2's `status` pages, `operations: N` (or
+  `sources: N`), then each element's members as
+  `operations[I].NAME: value`, then `next: "<ID>"` or `next: null`, then
+  `result: ok`; a `get` prints `NAME: value` per member then
+  `result: ok`. A string is quoted with D1's `quoted`, a number printed
+  as the server wrote it, an array or an object on one line, compact,
+  its strings and member names quoted. `--json` prints one compact JSON
+  object, the response's members in its order and `"result":"ok"` last,
+  each string with printable ASCII as is (but `"` and `\` escaped) and
+  every other character as `\u` and its UTF-16 code units, four lowercase
+  hexadecimal digits each.
+- **Errors**: each message names the command (`remote operations list:
+  ...`). A 200 not of its route's shape is "the request was sent, but its
+  response is not of the route's shape", a body over 1 MiB "its body is
+  over the client's cap", both exit 6. A catalogue error after either
+  request, `server_error` 500 and `auth_unavailable` 503 included, and
+  another instance ID are exit 1. The `--verbose` steps add `request`
+  before the command's request.
+- **Where the code is**: the session, the requests, the JSON parser and
+  the shapes are in the library (`operator/src/remote/`: `client.rs`,
+  `http.rs`, `route.rs`, `json.rs`, `reads.rs`); the commands share
+  `remote status`'s binary file, so no new binary file is added.
+- **Also in PR 1a**, from the review of S9a PR B: a key's public key BIT
+  STRING whose unused bits are not zero is refused (DER, X.690 11.2), in
+  the PKCS#8 and the SEC1 wrapper alike; and a test reads the error
+  catalogue's fixture (`tests/conformance/fixtures/_wire/errors.v1.json`)
+  and fails when the client's table of codes and statuses differs from
+  it.
+
 ## S9c, the signer seam
 
 (lead, 2026-12-03, item 15) A real OS or hardware signer needs a foreign
