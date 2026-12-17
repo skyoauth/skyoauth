@@ -18,13 +18,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   deny:
-    # On workflow_dispatch the name reads "licenses bans sources" although both checks run.
-    name: cargo-deny (${{ github.event_name == 'schedule' && 'advisories' || 'licenses bans sources' }})
+    name: cargo-deny (licenses bans sources)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,9 +37,23 @@ jobs:
           tool: cargo-deny@0.22.3
 
       - name: Check licenses, bans and sources
-        if: github.event_name != 'schedule'
         run: cargo deny --locked check licenses bans sources
 
+  # A separate job, so that a manual run reports advisories even when the
+  # job above fails, and the other way round.
+  advisories:
+    name: cargo-deny (advisories)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
       - name: Check advisories
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo deny --locked check advisories
