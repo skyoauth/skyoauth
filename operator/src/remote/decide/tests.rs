@@ -123,6 +123,8 @@ fn an_approve_is_checked_against_its_review() {
         (SECOND, "3", pending(), Mismatch::RequestDigest),
         // The flag is the read's `revision`, not its `expected_revision`.
         (FIRST, "1", pending(), Mismatch::ExpectedRevision),
+        // Another revision altogether.
+        (FIRST, "4", pending(), Mismatch::ExpectedRevision),
         (FIRST, "3", first(FIRST, "3", "applied"), Mismatch::Outcome),
         (FIRST, "3", first(FIRST, "3", "rejected"), Mismatch::Outcome),
     ];

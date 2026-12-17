@@ -267,6 +267,9 @@ pub fn decide(
     review(&operation);
     decision.check(&operation)?;
     let certificate = first.end_entity().map(<[u8]>::to_vec);
+    // The first connection ends (its `close_notify` was sent after the
+    // operation read) before the second is made.
+    drop(first);
     let mut second = Session::connect_within(
         remote.tls,
         remote.endpoint,

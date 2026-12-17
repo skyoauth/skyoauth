@@ -19,11 +19,28 @@
 //! helper thread (the system's resolver has no timeout), waited for at most
 //! the time left; on expiry the command gives up and leaves the thread to
 //! end with the process. Each address is tried in order, each connect for
-//! the time left. A total wait too long for the clock to add is no deadline
+//! its share of the time left (the time left over the addresses not yet
+//! tried, at least 1 ms), so one address that never answers leaves time
+//! for the next. A total wait too long for the clock to add is no deadline
 //! at all (the command line takes none over [`MAX_WAIT`](super::MAX_WAIT)).
 //! Once the request is handed to the TLS writer it may be on the wire:
 //! a write that then fails, stalls past the idle wait or is taken by none
 //! of the socket is a failure of the read, not "nothing was sent".
+//!
+//! # Writes
+//!
+//! [`Session::write`] sends a decision, the connection's last request: a
+//! `POST` with its `Content-Type` and `Content-Length`. It is sent only
+//! when the time left covers the idle wait and nothing has arrived on the
+//! connection since the last response (a byte, an end or an error is
+//! [`NotSent::EarlyBytes`]). The request is handed to the TLS writer in
+//! turns, as much as its buffer takes, each turn flushed to the socket
+//! before the next; it counts as sent once the first TLS record byte is
+//! taken by the socket. A failure before that is
+//! [`RemoteError::WriteNotSent`] (exit 6); after it, the client first reads
+//! what the server may already have answered (a refusal sent before the
+//! body was read), and only when no complete answer is there is it
+//! [`RemoteError::WriteFailed`] or [`RemoteError::WriteTotalWait`] (exit 5).
 //!
 //! # The handshake and the checks
 //!
@@ -74,6 +91,13 @@
 //!   ([`RemoteError::NotSent`]) or after it ([`RemoteError::ReadFailed`],
 //!   [`RemoteError::RequestFailed`], the total waits): exit 6, nothing
 //!   changed.
+//!
+//! A write's answer is classified as such: a catalogue error is
+//! [`RemoteError::Refused`] (exit 1), except `auth_unavailable` 503 with
+//! exactly one `Retry-After: 1` ([`RemoteError::NotApplied`], exit 1), any
+//! other `auth_unavailable` and `server_error`
+//! ([`RemoteError::WriteAnswered`], exit 5); an answer outside the
+//! catalogue or of the wrong shape is [`RemoteError::WriteFailed`] (exit 5).
 //!
 //! No error holds a byte of the response, a certificate, a name, an
 //! address or a value of the command line: each names the kind of its

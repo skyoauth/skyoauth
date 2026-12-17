@@ -22,7 +22,10 @@
 //! (`remote operations list` and `get`, `remote trust-sources list` and
 //! `get`) take CONN and their IDs (`--tenant`, `--operation`, `--source`,
 //! `--after`), each a path value (`PathValue`), refused here when it is
-//! not one.
+//! not one. The decisions (`remote operations approve`, `cancel` and
+//! `reject`) take CONN, `--tenant` and `--operation`, approve also
+//! `--request-digest` and `--expected-revision`, each refused here when it
+//! is not canonical; their waits have the minimums of their classes.
 //!
 //! The `operator` test target compiles this file too, as a module beside
 //! its own `Failure` (`operator/tests/cli/online/parse/mod.rs`), so it names
@@ -73,6 +76,11 @@ Usage:
   skyoauth-operator remote operations list CONN [--tenant ID]
       [--after ID]                                                 (Unix only)
   skyoauth-operator remote operations get CONN [--tenant ID]
+      --operation ID                                               (Unix only)
+  skyoauth-operator remote operations approve CONN [--tenant ID]
+      --operation ID --request-digest DIGEST
+      --expected-revision N                                        (Unix only)
+  skyoauth-operator remote operations cancel|reject CONN [--tenant ID]
       --operation ID                                               (Unix only)
   skyoauth-operator remote trust-sources list CONN --tenant ID
       [--after ID]                                                 (Unix only)
@@ -266,11 +274,38 @@ of the server's catalogue or another instance ID, 6 for every other
 failure, never 5; a usage error or a local credential failure has its own
 exit, as for remote status.
 
+remote operations approve, cancel and reject decide a pending operation
+(--operation, of the instance or with --tenant of the tenant) over two
+connections. The first reads the instance identity, then the operation,
+and prints its members on standard error as review: NAME: VALUE lines; for
+approve, the operation's request_digest recomputed from its members must
+equal both its own and --request-digest (43 characters of unpadded
+base64url), its expected_revision must equal --expected-revision (an
+integer from 0, in its shortest form), and its outcome must be pending,
+else the command exits 1 and sends nothing. The second connection must show
+the server's same end-entity certificate, byte for byte, else exit 6 and
+nothing is sent; it reads the instance identity again, then sends the
+decision, its last request (Connection: close): approve sends the digest
+and the expected revision, cancel and reject an empty JSON object. The
+answer is printed as a read's, then result: applied. The waits are whole
+seconds from 51 (cancel, reject; --idle-wait default 60) or from 131
+(approve; --idle-wait default 140) to 1000000000, and the time left must
+cover --idle-wait before the decision is sent (else exit 6). Exit 1:
+another instance ID, a review that does not match, an error of the
+catalogue (not_approvable:
+the operation is no longer pending; stale_revision: read it again), or
+auth_unavailable answered with Retry-After: 1 (nothing was applied).
+Exit 6: nothing was sent. Exit 5: the decision was sent and its outcome is
+unknown (another 503, a 500, an answer outside the catalogue or not of
+its shape, a wait run out after the send): read the operation with remote
+operations get before running the command again.
+
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
 answered; remote status: the instance ID read is --instance-id; a remote
-read: also its response of its shape), or the help was printed; 1 refused
+read: also its response of its shape; a remote decision: applied), or the
+help was printed; 1 refused
 (sign: also a seed file of at most 128 bytes that is not a seed; online:
 also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
@@ -286,7 +321,8 @@ is unknown: do not repeat a bootstrap or a restore, reconcile first as the
 message says; an issue-challenge cannot be reconciled: issue again;
 6 nothing was changed: the request was not sent, or the reply of preview,
 status, remote status or a remote read cannot be believed; the same command
-may be run again.
+may be run again. A remote decision's 5 and 6 are as its paragraph above
+says: after a 5, read the operation before running it again.
 ";
 
 /// A command and its flags.

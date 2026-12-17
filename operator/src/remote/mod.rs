@@ -42,6 +42,15 @@
 //!   [`Value`] of the service's compact JSON): a body of another shape,
 //!   or a page whose `next` is not an ID the client can send back, is
 //!   exit 6.
+//! - S9b, PR 1b-a, the decisions: [`decide`] (`remote operations
+//!   approve`, `cancel` and `reject`, a [`Decision`]): the operation read
+//!   and its review on a first connection (an approve's
+//!   [`RequestDigest`] and [`ExpectedRevision`] checked against it, the
+//!   digest recomputed by [`recomputed_digest`]; a [`Mismatch`] is exit 1
+//!   and nothing is sent), then the write on a second connection to the
+//!   same server certificate, after its instance read. A write sent and
+//!   then failed, or answered outside its route's 200 and the
+//!   catalogue's refusals, is exit 5 ([`RemoteError::is_unknown`]).
 
 #[cfg(unix)]
 mod client;

@@ -555,3 +555,345 @@ fn an_open_connection_carries_the_request_then_the_clients_close() {
     // The client's `close_notify`, after the request's answer was read.
     assert!(socket.written.len() > socket.read_at[1]);
 }
+
+/// A socket for a write: its writes take `accept` bytes in all, then fail
+/// with `then`; its reads find nothing until a byte was taken, then give
+/// `answer` (the server's TLS bytes), then nothing.
+struct Answering {
+    accept: usize,
+    then: io::ErrorKind,
+    answer: Vec<u8>,
+    written: Vec<u8>,
+    /// Whether a read found the server's first byte before any write.
+    early: bool,
+}
+
+impl Answering {
+    fn new(accept: usize, then: io::ErrorKind, answer: Vec<u8>) -> Self {
+        Self {
+            accept,
+            then,
+            answer,
+            written: Vec::new(),
+            early: false,
+        }
+    }
+}
+
+impl io::Read for Answering {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.written.is_empty() && !self.early) || self.answer.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let count = buffer.len().min(self.answer.len());
+        buffer[..count].copy_from_slice(&self.answer[..count]);
+        self.answer.drain(..count);
+        Ok(count)
+    }
+}
+
+impl io::Write for Answering {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.accept == 0 {
+            return Err(self.then.into());
+        }
+        let count = bytes.len().min(self.accept);
+        self.accept -= count;
+        self.written.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Transport for Answering {
+    fn set_read_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        check_wait(wait)
+    }
+
+    fn set_write_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        check_wait(wait)
+    }
+}
+
+/// A write of `body` (`POST /admin/v1/operations/op_1/cancel`).
+fn write_request(body: Vec<u8>) -> Request {
+    Request::post(
+        &[
+            http::Segment::Fixed("operations"),
+            http::Segment::Fixed("op_1"),
+            http::Segment::Fixed("cancel"),
+        ],
+        body,
+        1024,
+    )
+}
+
+/// A write's result, its socket and its TLS server.
+type Written = (
+    Result<(u16, Body), RemoteError>,
+    Answering,
+    ServerConnection,
+);
+
+/// Writes `request` over `socket` within `deadline`, on a connection whose
+/// server is returned: the write's result, the socket and the server.
+fn write_over(
+    socket: Answering,
+    deadline: Deadline,
+    request: &Request,
+    server: impl FnOnce(&mut ServerConnection) -> Vec<u8>,
+) -> Written {
+    let (connection, mut tls_server) = pair();
+    let mut socket = socket;
+    socket.answer = server(&mut tls_server);
+    let mut session = Session {
+        connection,
+        socket,
+        deadline,
+        host: "localhost:8443".to_owned(),
+    };
+    let result = session.write(request, &mut |_| {});
+    (result, session.socket, tls_server)
+}
+
+/// The plaintext the server reads from the client's TLS `bytes`, taken as
+/// it is decrypted (the server buffers a bounded amount).
+fn plaintext(server: &mut ServerConnection, bytes: &[u8]) -> Vec<u8> {
+    let mut rest = bytes;
+    let mut read = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    while !rest.is_empty() {
+        server.read_tls(&mut rest).unwrap();
+        server.process_new_packets().unwrap();
+        while let Ok(count) = server.reader().read(&mut chunk) {
+            if count == 0 {
+                break;
+            }
+            read.extend_from_slice(&chunk[..count]);
+        }
+    }
+    read
+}
+
+const CANCELLED: &str = r#"{"id":"op_1","outcome":"cancelled"}"#;
+
+fn waits() -> Deadline {
+    deadline(Duration::from_secs(60), Duration::from_secs(5))
+}
+
+// Mutants: the write handed over once (`rustls` takes 64 KiB of plaintext
+// at a time, so the rest is never sent), or with `write_all` (refused once
+// the buffer is full); a turn not flushed before the next; `Content-Length`
+// or `Content-Type` left out; the answer not read.
+#[test]
+fn a_write_over_64_kib_goes_in_turns_and_is_answered() {
+    for size in [0, 2, 64 * 1024 - 1, 64 * 1024 + 1, 300 * 1024] {
+        let body: Vec<u8> = (0..size).map(|at| b"{}x"[at % 3]).collect();
+        let request = write_request(body.clone());
+        let (result, socket, mut server) = write_over(
+            Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new()),
+            waits(),
+            &request,
+            |server| records(server, &http_response("200 OK", CANCELLED, true)),
+        );
+        let (status, answer) = result.unwrap();
+        assert_eq!((status, answer.as_bytes()), (200, CANCELLED.as_bytes()));
+        let mut expected = format!(
+            "POST /admin/v1/operations/op_1/cancel HTTP/1.1\r\nHost: localhost:8443\r\n\
+             Accept: application/json\r\nContent-Type: application/json\r\n\
+             Content-Length: {size}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        expected.extend_from_slice(&body);
+        let mut received = plaintext(&mut server, &socket.written);
+        // The client's `close_notify` ends the stream after the answer.
+        assert!(received.len() >= expected.len(), "{size}");
+        received.truncate(expected.len());
+        assert!(received == expected, "{size}");
+    }
+}
+
+// Mutants: the sent boundary moved (sent from the hand-over to the TLS
+// writer, or never), so a socket that takes no byte is exit 5, or one
+// that took some is exit 6; a stall before the first byte taken for the
+// total wait.
+#[test]
+fn a_write_is_sent_from_its_first_byte_taken() {
+    let request = write_request(vec![b'x'; 100 * 1024]);
+    for (accept, kind, outcome) in [
+        (
+            0,
+            io::ErrorKind::BrokenPipe,
+            RemoteError::WriteNotSent(NotSent::Io(io::ErrorKind::BrokenPipe)),
+        ),
+        (
+            0,
+            io::ErrorKind::WouldBlock,
+            RemoteError::WriteNotSent(NotSent::Stalled),
+        ),
+        (
+            1,
+            io::ErrorKind::BrokenPipe,
+            RemoteError::WriteFailed(ReadFailure::Io(io::ErrorKind::BrokenPipe)),
+        ),
+        (
+            70 * 1024,
+            io::ErrorKind::ConnectionReset,
+            RemoteError::WriteFailed(ReadFailure::Io(io::ErrorKind::ConnectionReset)),
+        ),
+        (
+            1,
+            io::ErrorKind::TimedOut,
+            RemoteError::WriteFailed(ReadFailure::IdleWait),
+        ),
+    ] {
+        let (result, socket, _) = write_over(
+            Answering::new(accept, kind, Vec::new()),
+            waits(),
+            &request,
+            |_| Vec::new(),
+        );
+        assert_eq!(result.unwrap_err(), outcome, "{accept} {kind:?}");
+        assert_eq!(socket.written.len(), accept);
+        let unknown = matches!(outcome, RemoteError::WriteFailed(_));
+        assert_eq!(outcome.is_unknown(), unknown);
+        assert!(!outcome.is_refusal());
+    }
+}
+
+// Mutants: the answer the server sent before it read the whole write (an
+// early 503 or 400) not read after the write failed; such an answer read
+// as exit 6; `auth_unavailable` with `Retry-After: 1` taken for unknown,
+// or with another `Retry-After` (or none, or two) for not applied.
+#[test]
+fn an_early_answer_during_the_send_is_read_first() {
+    let request = write_request(vec![b'x'; 100 * 1024]);
+    let unavailable = |retry: &str| {
+        format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+             Content-Length: 28\r\n{retry}Connection: close\r\n\r\n\
+             {{\"error\":\"auth_unavailable\"}}"
+        )
+        .into_bytes()
+    };
+    for (answer, outcome) in [
+        (unavailable("Retry-After: 1\r\n"), RemoteError::NotApplied),
+        (
+            unavailable(""),
+            RemoteError::WriteAnswered("auth_unavailable"),
+        ),
+        (
+            unavailable("Retry-After: 2\r\n"),
+            RemoteError::WriteAnswered("auth_unavailable"),
+        ),
+        (
+            unavailable("Retry-After: 1\r\nRetry-After: 1\r\n"),
+            RemoteError::WriteAnswered("auth_unavailable"),
+        ),
+        (
+            http_response("400 Bad Request", r#"{"error":"invalid_request"}"#, true),
+            RemoteError::Refused("invalid_request"),
+        ),
+        (
+            http_response(
+                "500 Internal Server Error",
+                r#"{"error":"server_error"}"#,
+                true,
+            ),
+            RemoteError::WriteAnswered("server_error"),
+        ),
+        (
+            http_response("400 Bad Request", r#"{"error":"teapot"}"#, true),
+            RemoteError::WriteFailed(ReadFailure::OutsideCatalogue),
+        ),
+    ] {
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::WouldBlock] {
+            let (result, _, _) = write_over(
+                Answering::new(20 * 1024, kind, Vec::new()),
+                waits(),
+                &request,
+                |server| records(server, &answer),
+            );
+            assert_eq!(result.unwrap_err(), outcome, "{kind:?}");
+        }
+        // The same answer to a write sent whole.
+        let (result, _, _) = write_over(
+            Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new()),
+            waits(),
+            &request,
+            |server| records(server, &answer),
+        );
+        assert_eq!(result.unwrap_err(), outcome);
+        let exit_1 = matches!(outcome, RemoteError::NotApplied | RemoteError::Refused(_));
+        assert_eq!(outcome.is_refusal(), exit_1);
+        assert_eq!(outcome.is_unknown(), !exit_1);
+    }
+    // A partial answer is no answer: the failure of the send stands.
+    let (result, _, _) = write_over(
+        Answering::new(20 * 1024, io::ErrorKind::ConnectionReset, Vec::new()),
+        waits(),
+        &request,
+        |server| records(server, &unavailable("Retry-After: 1\r\n")[..40]),
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        RemoteError::WriteFailed(ReadFailure::Io(io::ErrorKind::ConnectionReset))
+    );
+}
+
+// Mutants: the write sent with less time left than the idle wait, or
+// after the server sent something since the last response.
+#[test]
+fn a_write_is_not_sent_without_its_wait_or_after_early_bytes() {
+    let request = write_request(b"{}".to_vec());
+    let (result, socket, _) = write_over(
+        Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new()),
+        deadline(Duration::from_secs(4), Duration::from_secs(5)),
+        &request,
+        |server| records(server, &http_response("200 OK", CANCELLED, true)),
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        RemoteError::WriteNotSent(NotSent::TimeLeft)
+    );
+    assert!(socket.written.is_empty());
+    let mut early = Answering::new(usize::MAX, io::ErrorKind::BrokenPipe, Vec::new());
+    early.early = true;
+    let (result, socket, _) = write_over(early, waits(), &request, |server| {
+        records(server, &http_response("200 OK", CANCELLED, true))
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        RemoteError::WriteNotSent(NotSent::EarlyBytes)
+    );
+    assert!(socket.written.is_empty());
+    // An end of the stream since the last response is early too.
+    let (connection, _) = pair();
+    let mut session = Session {
+        connection,
+        socket: Scripted::new(vec![Delivery::End]),
+        deadline: waits(),
+        host: "localhost:8443".to_owned(),
+    };
+    assert_eq!(
+        session.write(&request, &mut |_| {}).unwrap_err(),
+        RemoteError::WriteNotSent(NotSent::EarlyBytes)
+    );
+    assert!(session.socket.written.is_empty());
+}
+
+// Mutant: each address given the whole time left, or none.
+#[test]
+fn each_address_connects_within_its_share_of_the_time_left() {
+    let left = Duration::from_secs(12);
+    assert_eq!(connect_budget(left, 3), Duration::from_secs(4));
+    assert_eq!(connect_budget(left, 1), left);
+    assert_eq!(connect_budget(left, 0), left);
+    assert_eq!(
+        connect_budget(Duration::from_micros(10), 2),
+        Duration::from_millis(1)
+    );
+}

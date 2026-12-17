@@ -1256,6 +1256,94 @@ PR 1a decided **(pick)**:
   and fails when the client's table of codes and statuses differs from
   it.
 
+### S9b PR 1b-a, the writes, as built
+
+Built: the client's writes and `remote operations approve`, `cancel` and
+`reject` over two connections. Not built here, left to PR 1b-b: the
+operation-creating writes (`remote trust-sources create`, `update` and
+`disable`, with their `202 pending` result) and the `--body` file and its
+syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
+
+- **The flow**: the first connection sends the instance read, then the
+  operation read (`GET .../operations/{op}`, the instance's or with
+  `--tenant` the tenant's, its last request), checked as `remote
+  operations get` checks it. Every member of the operation is printed on
+  standard error, `skyoauth-operator: review: NAME: value` in the
+  response's order (as a `get` prints them), before any check, for the
+  three decisions. For an approve, then, in this order: the
+  `request_digest` recomputed from the read (OQ-API-14) must equal the
+  read's own, then `--request-digest`, the read's `expected_revision`
+  must equal `--expected-revision` (its text, compared with the flag's
+  shortest form), and its `outcome` must be `pending`; the first that
+  does not is exit 1 ("nothing was sent: the operation is not pending",
+  say), and nothing more is sent. A cancel and a reject check nothing
+  of the read: the server decides. The first connection is ended (its
+  `close_notify` sent after the operation read, then the socket closed)
+  before the second is made, within the same `--total-wait`.
+- **The second connection**: its server end-entity certificate must be
+  byte for byte the first's (`peer_certificates`' first, taken after the
+  handshake and the client checks), else exit 6 ("the server's
+  certificate on the second connection is not the first connection's"),
+  nothing sent on it; then the instance read, then the write, its last
+  request, with `Connection: close`. A failure of the second connection
+  before the write is exit 6 whatever its phase.
+- **The bodies**: an approve sends exactly
+  `{"request_digest":"<flag>","expected_revision":<flag>}`, no
+  `acknowledge_widening`; a cancel and a reject send exactly `{}`; each
+  with `Content-Type: application/json` and its `Content-Length`. The
+  answer must be the route's exact 200 (approve `result`, `operation_id`
+  the `--operation`, `object` an object; cancel and reject `id` the
+  `--operation`, `outcome` `cancelled` or `rejected`), else exit 5. The
+  write's 2xx cap is 1 MiB.
+- **The waits**: cancel and reject are of the write class, approve of the
+  approve class ([Timeouts](#timeouts)): `--idle-wait` defaults 60 and
+  140, both waits from 51 and from 131 to 1,000,000,000. "No write the
+  client cannot wait out" is checked once, just before the write: the
+  time left must be at least the command's `--idle-wait`, else exit 6
+  ("less of --total-wait is left than --idle-wait, so its answer might
+  not be waited for").
+- **Bytes before the write**: the check is one `read_tls` of the socket
+  with a read timeout of 1 ms (a standard socket refuses a zero
+  timeout); a byte, an end of stream or any error but a timeout is exit
+  6. A close that arrives after it can still meet the write: that is the
+  race the note names, and the write's failure (exit 5).
+- **Sent**: counted as the note says, the first `write_tls` of the
+  write that returns more than zero; the request is handed over in turns
+  (the writer's `write` of what is left, then `write_tls` until nothing
+  waits). After a socket error or a stall once sent, the client reads
+  what the server may already have answered (an early 503 or 400 before
+  it read the body); a complete answer decides as any answer does (a
+  catalogue 4xx is 1, `auth_unavailable` 503 with one `Retry-After: 1` is
+  1), and only without one is it exit 5. An end of stream or a TLS alert
+  while sending is exit 5 without that read.
+- **The connect budget**: each address is given the time left divided by
+  the addresses not yet tried, at least 1 ms, so one that hangs leaves
+  the others their time (reads and writes alike).
+- **Output**: as a `get`, the answer's members then `result: applied`
+  (an approve's `result` member is not repeated: `operation_id`, then
+  `object` on one line); `--json` one compact object, the members and
+  `"result":"applied"` last.
+- **Messages**: exit 5 adds `Reconcile first: read the operation with
+  remote operations get (the same --operation and --tenant) before
+  running this command again: an outcome of <applied, cancelled or
+  rejected> means the <decision> committed; pending means it did not, and
+  it may be run again.` The `not_approvable` hint is added after a cancel
+  and a reject too (an earlier one may have committed as well), the
+  `stale_revision` hint as the note words it. A decision that committed
+  but whose output cannot be written is exit 3, the message saying it
+  committed and to read the operation's outcome, as D2.
+- **Test fixture**: `operator/tests/fixtures/admin_bodies.v1.json` holds
+  an instance and a tenant operation and a trust source as the service's
+  serializer writes them, checked byte for byte by a service unit test
+  (`the_shared_bodies_are_the_serializers_output`, no database) and read
+  by the client's tests: the reads, the digest recomputation and the
+  decisions run on the service's own bytes. The operator crate gains no
+  dependency on the service.
+- **Where the code is**: the write in `client.rs`, the bodies in
+  `route.rs`, the flags' values in `config.rs`, the flow, the review's
+  checks, the digest and the answers in `decide.rs`; the commands share
+  `remote status`'s binary file.
+
 ## S9c, the signer seam
 
 (lead, 2026-12-03, item 15) A real OS or hardware signer needs a foreign

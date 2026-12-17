@@ -9,7 +9,8 @@
 //! online commands, against a fake service on a Unix socket, in [`online`]
 //! (docs/proposals/operator-cli-online.md); `remote status`, its
 //! connection flags and its credential files, in [`remote`]
-//! (docs/proposals/operator-cli-remote.md, S9a).
+//! (docs/proposals/operator-cli-remote.md, S9a); the remote reads in
+//! [`remote_reads`] and the decisions in [`remote_decisions`] (S9b).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -21,6 +22,7 @@
 
 mod online;
 mod remote;
+mod remote_decisions;
 mod remote_reads;
 mod sign;
 
@@ -68,6 +70,11 @@ const HINT: &str = "Run `skyoauth-operator --help` for the usage.\n";
 /// The start of a remote command's `--verbose` step line on standard
 /// error.
 const STEP_PREFIX: &str = "skyoauth-operator: step: ";
+
+/// The start of a decision's review line on standard error (`remote
+/// operations approve`, `cancel` or `reject`): a member of the operation
+/// read, shown before any check.
+const REVIEW_PREFIX: &str = "skyoauth-operator: review: ";
 
 /// The steps a step line may name.
 const STEPS: [&str; 6] = [
@@ -223,13 +230,24 @@ fn run_up_to<S: AsRef<OsStr>>(dir: Option<&Path>, arguments: &[S], highest: i32)
         stderr: String::from_utf8(output.stderr).unwrap(),
     };
     // A remote command with `--verbose` writes its step lines to standard
-    // error, first, whatever its result: they are not an error. No other
-    // run writes one.
+    // error, first, whatever its result, and a decision its review lines
+    // among them: they are not an error. No other run writes one.
     let arguments: Vec<&OsStr> = arguments.iter().map(AsRef::as_ref).collect();
-    let verbose_remote = arguments.first() == Some(&OsStr::new("remote"))
-        && arguments.contains(&OsStr::new("--verbose"));
+    let remote = arguments.first() == Some(&OsStr::new("remote"));
+    let verbose_remote = remote && arguments.contains(&OsStr::new("--verbose"));
+    let decisions = ["approve", "cancel", "reject"].map(OsStr::new);
+    let decision = remote
+        && arguments.get(1) == Some(&OsStr::new("operations"))
+        && arguments
+            .get(2)
+            .is_some_and(|command| decisions.contains(command));
     let mut lines = run.stderr.lines().peekable();
-    while verbose_remote && lines.next_if(|line| is_step_line(line)).is_some() {}
+    while lines
+        .next_if(|line| {
+            (verbose_remote && is_step_line(line)) || (decision && line.starts_with(REVIEW_PREFIX))
+        })
+        .is_some()
+    {}
     let errors: Vec<&str> = lines.collect();
     assert_eq!(run.code == 0, errors.is_empty(), "{run:?}");
     if let Some(first) = errors.first() {

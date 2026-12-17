@@ -652,7 +652,14 @@ instance check, then send their one `GET` on it: the instance's
 operations, or a tenant's with `--tenant`, and a tenant's trust sources.
 A list prints one page and its `next`, the `--after` of the following
 page (`null` after the last); each response must be exactly its route's
-shape, at most 1 MiB. Their exit codes are those of `remote status`. They
+shape, at most 1 MiB. Their exit codes are those of `remote status`.
+Three remote decisions (Unix only), `remote operations approve`, `cancel`
+and `reject`, read and print the operation for review on one connection
+(an approve's `--request-digest` and `--expected-revision` must match it,
+else exit 1 and nothing is sent), then send the decision on a second
+connection to the same server certificate: exit 0 applied, 1 refused, 6
+nothing sent, and 5 when it was sent and its outcome is unknown (read the
+operation with `remote operations get` before running it again). They
 are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 
