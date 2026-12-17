@@ -255,6 +255,20 @@ mod tests {
     const ED25519_IDENTITY: &str =
         "spki-sha256:280292eab9838fde657039d990410c3525af3bcf2882b2cbee438d905d6e877f";
 
+    /// The unit tests' view of a peer's references, in a test build only:
+    /// the acceptor's tests (`serve::tls`) assert them on the peer the
+    /// acceptor built, not on a set computed again beside it.
+    impl AdminPeer {
+        /// The references of an acceptor's peer, `None` for the fake
+        /// acceptor's unchecked one.
+        pub(in crate::admin_http) fn references(&self) -> Option<&BTreeSet<String>> {
+            match &self.anchors {
+                Anchors::Verified(refs) => Some(refs),
+                Anchors::Unchecked => None,
+            }
+        }
+    }
+
     async fn extract(request: Request<()>) -> Result<AdminPeer, AdminHttpError> {
         let (mut parts, ()) = request.into_parts();
         AdminPeer::from_request_parts(&mut parts, &()).await

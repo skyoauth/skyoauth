@@ -852,8 +852,13 @@ The acceptor's flow, in order:
 2. **Handshake under its timeout** (done in S7a-4): `connection` runs the
    handshake future under `ServeLimits`' handshake timeout (10 s by
    default, 100 ms to 60 s) and returns at the stop. A failure, a refusal
-   or the timeout is `None`: no HTTP byte, the slot freed, one DEBUG line
-   with a reason class only (2(f), Logging).
+   (the acceptor's `None`) or the timeout: no HTTP byte, the slot freed,
+   one DEBUG line with a reason class only (2(f), Logging). The line of a
+   failure or a refusal is the acceptor's, with its class (S7b-3's
+   `AdminTls::handshake`); the loop logs only the timeout, so a refused
+   handshake is never logged twice (S7b-3's
+   `the_serve_loop_serves_the_verified_peer` and S7a-4's
+   `a_stalled_handshake_closes_at_its_bound` count the lines).
 3. **`ServerConfig`** (S7b-3; the provider is in the tree since #356): built once at start
    by `ServerConfig::builder_with_provider` with the listener's provider
    (below), `with_protocol_versions(&[&rustls::version::TLS13])` (item 13,
@@ -1544,15 +1549,18 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    7.1 item 3);
    the CertificateRequest carries no CA names (Q14) and its
    `signature_algorithms` is exactly the full advertised list of 7.2, all
-   10 schemes (ruled, Q12), in the issuer-chain handshakes above too. The
-   test reads that list from the CertificateRequest itself (the server
-   config or a recorded handshake message), before the client filters it:
-   `rustls` drops the three RSA PKCS#1 schemes (TLS 1.3 does not allow them
-   for handshake signatures) before it calls the client's resolver, so the
-   resolver sees only the TLS 1.3 subset, 7 schemes. The test client's
-   certificate resolver therefore records the `root_hint_subjects` and
-   `sigschemes` passed to `ResolvesClientCert::resolve` and asserts the
-   subset of 7 and the empty CA hints there, nothing more. The
+   10 schemes (ruled, Q12), in the issuer-chain handshakes above too.
+   The server sends all 10: the verifier's `supported_verify_schemes`,
+   which `rustls` puts unchanged in the CertificateRequest (a unit test
+   asserts the verifier's list is the 10). The client's `rustls` then
+   drops the three RSA PKCS#1 schemes (TLS 1.3 does not allow them for
+   handshake signatures) before it calls the client's resolver, so the
+   resolver sees 7 of the 10. The test client's certificate resolver
+   records the `root_hint_subjects` and `sigschemes` passed to
+   `ResolvesClientCert::resolve`, and the loopback tests assert there the
+   empty CA hints and that filtered list of 7, which is the 10 less the
+   three PKCS#1 schemes; no test records the CertificateRequest message
+   itself. The
    single-certificate resolver the other tests use ignores the offered
    list, so an interop test alone would pass with a wrong list (review of
    PR #362, head 889f3ad); no ticket is sent, a
@@ -1600,8 +1608,10 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    each with its exact error and no HTTP byte (the dedicated
    `client_expired` and `client_unrelated_ca` fixtures among them); the
    selection and the provider's table; `client_ed25519` and `client_p256`
-   accepted with their identity and reference, and through the serve
-   loop; a bundle of two CAs (`client_ca`, `client_ca_2`) accepting a
+   accepted with their identity and reference (each reference asserted on
+   the peer the acceptor built, which the anchored check reads), and
+   through the serve loop, where a refused handshake logs one DEBUG line;
+   a bundle of two CAs (`client_ca`, `client_ca_2`) accepting a
    client of each under its one reference; the cross-certified chain
    (`client_cross_leaf` with `client_cross_ca` and
    `client_cross_ca_by_b`) carrying both references, and one reference
@@ -1609,8 +1619,9 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    RSA issuer chain and under the P-384 issuer chain accepted, with the
    same CertificateRequest; X25519MLKEM768 with a hybrid-first client and
    X25519 with a classical-first one (X25519 offered first), a client
-   offering neither refused; the CertificateRequest's empty CA names and
-   the 7 schemes the resolver sees (the 10 from the verifier); no ticket;
+   offering neither refused; the CertificateRequest's empty CA names, its
+   10 schemes (the verifier's list) and the 7 of them the client's
+   resolver sees once its `rustls` drops the PKCS#1 ones; no ticket;
    the server key's match, with real P-521 and RSA-8192 keys (an RSA-8192
    server key serves). Not yet: the real ML-DSA fixtures (an ML-DSA
    server key refusing the start, an ML-DSA chain signature from a real

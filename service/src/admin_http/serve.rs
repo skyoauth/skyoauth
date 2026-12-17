@@ -176,7 +176,8 @@
 //! and not yet joined, is logged at WARN; a task aborted at the grace is
 //! not, the abort having its own WARN line.
 //!
-//! Logging: a connection's end, a refused or failed handshake, a stream
+//! Logging: a connection's end, a handshake past its timeout (a refused
+//! or failed one is the acceptor's line, one per handshake), a stream
 //! closed over a cap or a body not read within its bound at DEBUG, a
 //! deadline passed at WARN, with its class only, and the requests over the
 //! in-flight cap at WARN, in aggregate (one line with their count at most
@@ -1186,9 +1187,15 @@ async fn connection<A: Accepted>(
         () = stopping(&mut stop) => return,
     };
     drop(ticket);
-    let Ok(Some(accepted)) = accepted else {
-        tracing::debug!("an admin handshake failed or timed out");
-        return;
+    let accepted = match accepted {
+        Ok(Some(accepted)) => accepted,
+        // The acceptor logged its refusal, with its reason class: one line
+        // per refused handshake, never a second one here.
+        Ok(None) => return,
+        Err(_) => {
+            tracing::debug!("an admin handshake timed out");
+            return;
+        }
     };
     let service = Arc::new(ConnectionService {
         router,
@@ -1244,8 +1251,10 @@ async fn connection<A: Accepted>(
 /// Serves the admin router of `state` on `listener` until `shutdown`
 /// resolves, then drains (see the module docs). `handshake` is the
 /// acceptor's: it turns an accepted TCP stream into an [`Accepted`]
-/// connection, or `None` for a refused one; it is called only once the
-/// stream has a connection slot. The deadlines are `state`'s
+/// connection, or `None` for a refused one, whose one DEBUG line (its
+/// reason class) it has logged itself (the loop logs only a handshake past
+/// its timeout); it is called only once the stream has a connection slot.
+/// The deadlines are `state`'s
 /// ([`Deadlines::of_state`]).
 pub(crate) async fn serve<A, H, F>(
     listener: TcpListener,
@@ -2511,9 +2520,12 @@ mod tests {
     }
 
     /// A handshake that does not finish within its timeout closes the
-    /// connection and frees its slot; one that names no peer is refused.
+    /// connection and frees its slot, with the loop's one DEBUG line; one
+    /// that names no peer is refused, and its line is the acceptor's (the
+    /// stub's: none), never the loop's.
     #[tokio::test]
     async fn a_stalled_handshake_closes_at_its_bound() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
         let limits = limits()
             .with_max_connections(1)
             .and_then(|limits| limits.with_handshake_timeout(Duration::from_millis(300)))
@@ -2539,6 +2551,23 @@ mod tests {
         );
         assert_eq!(first_answer(served.addr, "alpha").await.status, 200);
         served.shutdown().await.unwrap();
+        let logs = capture.logs();
+        let handshakes: Vec<&str> = logs
+            .lines()
+            .filter(|line| {
+                line.contains("an admin handshake") || line.contains("an admin TLS handshake")
+            })
+            .collect();
+        assert_eq!(
+            handshakes.len(),
+            1,
+            "the stalled handshake's line only: {logs}"
+        );
+        assert!(handshakes[0].contains("DEBUG"), "{logs}");
+        assert!(
+            handshakes[0].contains("an admin handshake timed out"),
+            "{logs}"
+        );
     }
 
     /// `header_read_timeout` closes a connection whose head does not

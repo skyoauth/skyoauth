@@ -75,7 +75,8 @@
 //! connection is a full handshake.
 //!
 //! Logging: a refused handshake at DEBUG with a reason class only, never a
-//! certificate, a name, a reference or an address.
+//! certificate, a name, a reference or an address: its one line (the serve
+//! loop logs a handshake past its timeout only).
 
 use std::{
     collections::BTreeSet,
@@ -554,7 +555,8 @@ impl AdminTls {
     }
 
     /// The serve loop's handshake: [`AdminTls::accept`], a refusal logged
-    /// at DEBUG with its reason class and given as `None`.
+    /// at DEBUG with its reason class and given as `None` (the loop logs
+    /// nothing more for it).
     pub(in crate::admin_http) fn handshake(
         &self,
     ) -> impl Fn(TcpStream) -> Handshaking + Clone + use<> {
@@ -676,9 +678,10 @@ mod tests {
     /// The `notAfter` of `client_expired`, 2026-02-01.
     const EXPIRED_NOT_AFTER: u64 = 1_769_904_000;
 
-    /// The CertificateRequest's schemes as a client's resolver sees them:
-    /// [`VERIFY_SCHEMES`] without the RSA PKCS#1 ones, which `rustls` drops
-    /// (TLS 1.3 allows them in no CertificateVerify).
+    /// The CertificateRequest's schemes as a client's resolver sees them.
+    /// The server sends all ten of [`VERIFY_SCHEMES`]; the client's
+    /// `rustls` drops the three RSA PKCS#1 ones (TLS 1.3 allows them in no
+    /// CertificateVerify) before it calls the resolver, leaving these.
     const TLS13_SCHEMES: [SignatureScheme; 7] = [
         SignatureScheme::ED25519,
         SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -1128,10 +1131,10 @@ mod tests {
                     .map(|group| group.name()),
                 Some(NamedGroup::X25519MLKEM768)
             );
-            let (spki, references) = tls.verified(connection, at(CLOCK)).unwrap();
+            let (spki, _) = tls.verified(connection, at(CLOCK)).unwrap();
             let leaf = &certificates(&Fixture::load(), &[name])[0];
             assert_eq!(spki, spki_of(leaf));
-            assert_eq!(references, BTreeSet::from(["ops-a".to_owned()]));
+            assert_eq!(references_of(&accepted), references(&["ops-a"]));
         }
     }
 
@@ -1159,21 +1162,27 @@ mod tests {
             CLOCK,
         );
         let (accepted, _client) = accepted(&tls, Client::of("client_ed25519")).await;
-        let (_, connection) = accepted.stream.get_ref();
-        let (_, references) = tls.verified(connection, at(CLOCK)).unwrap();
-        assert_eq!(
-            references,
-            BTreeSet::from(["ops-a".to_owned(), "ops-c".to_owned()])
-        );
+        assert_eq!(references_of(&accepted), references(&["ops-a", "ops-c"]));
     }
 
-    /// The identity and the set of references of the connection of
-    /// `client` to `tls`, which must accept it.
+    /// The set of references of the peer `accepted` carries: the one the
+    /// acceptor built, which the anchored check reads.
+    fn references_of(accepted: &TlsAccepted) -> BTreeSet<String> {
+        accepted
+            .peer()
+            .references()
+            .expect("the acceptor's peer is checked")
+            .clone()
+    }
+
+    /// The identity and the set of references of the peer of the
+    /// connection of `client` to `tls`, which must accept it.
     async fn peer_and_references(tls: &AdminTls, client: Client) -> (String, BTreeSet<String>) {
         let (accepted, _client) = accepted(tls, client).await;
-        let (_, connection) = accepted.stream.get_ref();
-        let (_, references) = tls.verified(connection, at(CLOCK)).unwrap();
-        (accepted.peer().public_identity().to_owned(), references)
+        (
+            accepted.peer().public_identity().to_owned(),
+            references_of(&accepted),
+        )
     }
 
     fn references(names: &[&str]) -> BTreeSet<String> {
@@ -1287,8 +1296,9 @@ mod tests {
     /// An Ed25519 and a P-256 leaf under the RSA issuer chain and under
     /// the P-384 issuer chain complete the handshake (P2-1 of the review of
     /// PR #362), carry their reference, and see the same CertificateRequest
-    /// as under the P-256 CA: no CA names, the TLS 1.3 subset of the ten
-    /// schemes.
+    /// as under the P-256 CA, as the client's resolver sees it: no CA
+    /// names, and the ten schemes the server sent less the three the client
+    /// drops ([`TLS13_SCHEMES`]).
     #[tokio::test]
     async fn identity_leaves_under_rsa_and_p384_issuers_are_accepted() {
         for (ca, leaves) in [
@@ -1310,9 +1320,7 @@ mod tests {
                     Err(refusal) => panic!("{name} refused: {refusal:?}"),
                 };
                 assert_eq!(accepted.peer().public_identity(), identity_of(name));
-                let (_, connection) = accepted.stream.get_ref();
-                let (_, found) = tls.verified(connection, at(CLOCK)).unwrap();
-                assert_eq!(found, references(&["ops-i"]), "{name}");
+                assert_eq!(references_of(&accepted), references(&["ops-i"]), "{name}");
                 assert_eq!(
                     *presenting.requested.lock().unwrap(),
                     vec![(Vec::new(), TLS13_SCHEMES.to_vec())],
@@ -1348,8 +1356,10 @@ mod tests {
     }
 
     /// The CertificateRequest names no CA and asks for the schemes of the
-    /// approved families (the client sees those TLS 1.3 allows in a
-    /// CertificateVerify).
+    /// approved families: the server sends the ten of [`VERIFY_SCHEMES`]
+    /// (the verifier's list, `the_verification_algorithms_are_the_list`),
+    /// and the client's resolver sees the seven of them TLS 1.3 allows in a
+    /// CertificateVerify ([`TLS13_SCHEMES`]).
     #[tokio::test]
     async fn the_certificate_request_names_no_ca() {
         let (config, presenting) = Client::of("client_ed25519").config();
@@ -1819,9 +1829,12 @@ mod tests {
     }
 
     /// The serve loop over the acceptor: each request carries the peer of
-    /// its connection's verified leaf.
+    /// its connection's verified leaf; a refused handshake is logged once,
+    /// by the acceptor at DEBUG with its reason class, not again by the
+    /// loop.
     #[tokio::test]
     async fn the_serve_loop_serves_the_verified_peer() {
+        let capture = crate::audit_sink::test_logs::Capture::start();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = Router::new().route(
@@ -1870,5 +1883,20 @@ mod tests {
             (200, identity_of("client_ed25519"))
         );
         served.shutdown().await.unwrap();
+        let logs = capture.logs();
+        let handshakes: Vec<&str> = logs
+            .lines()
+            .filter(|line| {
+                line.contains("an admin handshake") || line.contains("an admin TLS handshake")
+            })
+            .collect();
+        assert_eq!(handshakes.len(), 1, "one line for the refusal: {logs}");
+        assert!(handshakes[0].contains("DEBUG"), "{logs}");
+        assert!(
+            handshakes[0].contains(
+                "an admin TLS handshake was refused class=\"client certificate refused\""
+            ),
+            "{logs}"
+        );
     }
 }
