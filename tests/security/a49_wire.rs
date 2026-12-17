@@ -913,7 +913,11 @@ impl Fixture {
 pub(crate) fn assert_operation(json: &Value, id: &str, what: &str) {
     let op = op(id);
     assert_eq!(json["id"], op.id, "{what}");
-    assert_eq!(json["tenant_id"], json!(op.tenant), "{what}");
+    assert_eq!(
+        json.get("tenant_id"),
+        Some(&json!(op.tenant)),
+        "{what}: tenant_id is present"
+    );
     assert_eq!(json["actor_id"], op.actor, "{what}");
     assert_eq!(json["kind"], op.kind, "{what}");
     assert_eq!(json["outcome"], "pending", "{what}");
@@ -1576,7 +1580,7 @@ fn readable_ops() -> Vec<&'static Op> {
 
 /// The write route `route` with `tenant` and `operation` filled in (the
 /// toggle's has neither).
-fn write_uri(route: &str, tenant: &str, operation: &str) -> String {
+pub(crate) fn write_uri(route: &str, tenant: &str, operation: &str) -> String {
     route
         .replace("{tenant}", tenant)
         .replace("{operation}", operation)
@@ -1600,7 +1604,7 @@ fn operation_write_routes() -> Vec<(Method, &'static str)> {
 /// A well-formed body for `route`: an approve's echo of `digest` at
 /// revision 1 (every seeded row's), exactly `{}` for a cancel or a reject,
 /// and the toggle's widening request, which needs no acknowledgement.
-fn write_body(route: &str, digest: &str) -> String {
+pub(crate) fn write_body(route: &str, digest: &str) -> String {
     if route.ends_with("/approve") {
         json!({"request_digest": digest, "expected_revision": 1}).to_string()
     } else if route.ends_with("/cancel") || route.ends_with("/reject") {
@@ -2178,7 +2182,11 @@ fn status_body(status: &str, revision: i64) -> String {
 /// The three keyset writes on `tenant`'s path naming `keyset` and
 /// `version`, each with a well-formed body: the create, and the disable and
 /// the enable at revision 1 (every seeded version's).
-fn keyset_writes(tenant: &str, keyset: &str, version: &str) -> [(Method, String, String); 3] {
+pub(crate) fn keyset_writes(
+    tenant: &str,
+    keyset: &str,
+    version: &str,
+) -> [(Method, String, String); 3] {
     [
         (
             Method::POST,
@@ -3007,7 +3015,7 @@ async fn a49_neg_the_keyset_versions_read_without_a_usable_peer_is_one_401() {
 /// The two trust source writes (S4-2) on `tenant`'s path naming `source`,
 /// each with a well-formed body: the create (an enabled `oidc_discovery`
 /// source, acknowledged) and the disable-only update at revision 1.
-fn source_writes(tenant: &str, source: &str) -> [(Method, String, String); 2] {
+pub(crate) fn source_writes(tenant: &str, source: &str) -> [(Method, String, String); 2] {
     let mut members = json!({
         "name": "a49-source",
         "exact_issuer": "https://issuer.example",
@@ -3812,7 +3820,11 @@ fn key_body() -> String {
 /// the revocation, the create of a `ten_a` `trust_admin` binding of
 /// `admin`, and the binding's disable and enable at revision 1 (every
 /// seeded binding's).
-fn operator_writes(admin: &str, credential: &str, binding: &str) -> Vec<(Method, String, String)> {
+pub(crate) fn operator_writes(
+    admin: &str,
+    credential: &str,
+    binding: &str,
+) -> Vec<(Method, String, String)> {
     let disabled = json!({"status": "disabled"}).to_string();
     let create = json!({
         "admin_id": admin,
