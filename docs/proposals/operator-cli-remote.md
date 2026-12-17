@@ -238,8 +238,14 @@ needs no `tokio` and no `tokio-rustls`. The change to `operator/Cargo.toml`
 is exactly this line:
 
 ```toml
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 ```
+
+Without `tls12` (S9a PR B): the line first proposed carried it, but the
+client is TLS 1.3 only (ruled below, [TLS configuration](#tls-configuration))
+and the operator builds without it, with the same one-edge lock change;
+`tls12` stays on in a `--workspace` build all the same, through the
+service's lines.
 
 The provider is `aws-lc-rs`, not the `ring` of the line approved on
 2026-12-04: the owner's ruling 1 (2026-12-11, "Option A, one crypto
@@ -268,8 +274,9 @@ never ships `ring`. Still without `logging` and without
   build's features do not change except that the service's direct `rustls`
   line turns on `prefer-post-quantum` (the database client's key exchange
   order), which a `--workspace` build then also gives the operator; a build
-  of the operator alone gets exactly `aws-lc-rs`, `std` and `tls12` (no
-  `logging`, no `prefer-post-quantum`, no `ring`). It also turns on `zeroize`'s `alloc`
+  of the operator alone gets exactly `aws-lc-rs` and `std` (no `tls12`, no
+  `logging`, no `prefer-post-quantum`, no `ring`; checked in S9a PR B with
+  `cargo tree -p skyoauth-operator -e features`). It also turns on `zeroize`'s `alloc`
   feature in that build (through `rustls-pki-types`, and `aws-lc-rs`
   depends on `zeroize` with its defaults), so the operator manifest's
   comment that its `zeroize` is "Without `alloc`" must be amended with the
@@ -281,7 +288,11 @@ never ships `ring`. Still without `logging` and without
   line and no `tokio-rustls`, `tokio`, `hyper` or `ureq` line; the lock
   file has one `name = "rustls"` package and the `skyoauth-operator` entry
   lists `"rustls"` and not `"tokio-rustls"`. The service's own pin test
-  keeps passing (the operator still has no `tokio-rustls` line).
+  keeps passing (the operator still has no `tokio-rustls` line). Built in
+  S9a PR B as the `operator` target's
+  `remote::the_tls_dependency_is_pinned_in_the_operator_manifest`
+  (`operator/tests/remote/mod.rs`), which also pins the operator's lock
+  entry to its five edges.
 - **User decision** (lead, 2026-12-03): a new direct dependency edge of
   `operator/` widens the workstation client's trust surface (then `ring`'s
   C and assembly, a TLS stack, the PEM decoder), so it goes to the user.

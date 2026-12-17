@@ -25,6 +25,10 @@
 //! servers: `std` Unix listeners on threads, each in a fresh temporary
 //! directory, with bounded waits.
 //!
+//! `remote` pins the remote client's `rustls` edge in the manifest and the
+//! lock file (docs/proposals/operator-cli-remote.md, "TLS stack and the
+//! new dependency").
+//!
 //! `local_path` (Unix only) checks the client's checks of the socket path
 //! against `tests/conformance/fixtures/_wire/socket_path.v1.json`, trees
 //! built in fresh temporary directories, whose cases the `pg` target of
@@ -61,6 +65,7 @@ mod local_exchange;
 mod local_path;
 mod local_wire;
 mod redaction;
+mod remote;
 mod signature;
 mod support;
 

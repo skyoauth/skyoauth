@@ -29,10 +29,22 @@ ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zero
 # service's.
 sha2 = { version = "0.11.1", default-features = false }
 # Wipes the seed: the array `SoftwareSigner::from_seed` borrows, and the
-# binary's seed file buffer and decoded seed. Without `alloc` and
-# `derive` (so no `zeroize_derive`): the version `ed25519-dalek` already
-# brings in.
+# binary's seed file buffer and decoded seed; and the remote client's key
+# file buffer, key DER and certificate file buffers. Without `derive` (so
+# no `zeroize_derive`): the version `ed25519-dalek` already brings in. Its
+# `alloc` feature (the wipe of a `Vec`) is not asked for here but is on in
+# every build of this crate: `rustls-pki-types` turns it on, and
+# `aws-lc-rs` takes `zeroize` with its defaults
+# (docs/proposals/operator-cli-remote.md, "TLS stack and the new
+# dependency").
 zeroize = { version = "1.9.2", default-features = false }
+# The remote client's TLS 1.3 client (docs/proposals/operator-cli-remote.md,
+# "TLS stack and the new dependency"; the user's approval of 2026-12-04,
+# with the `aws-lc-rs` provider of the owner's ruling 1): synchronous, over
+# a `std` socket, no async runtime. Without `logging` and without
+# `prefer-post-quantum` (the client sets its own key exchange order), and
+# without `tls12`: the client offers TLS 1.3 alone. No new locked package.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [dev-dependencies]
 # Reads the fixture files.
