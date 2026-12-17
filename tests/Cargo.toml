@@ -65,6 +65,13 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 # as a dev-dependency (its manifest), so it still builds and tests with no
 # server or database.
 skyoauth-operator = { path = "../operator" }
+# The admin TLS harness (`harness/admin_tls.rs`): a blocking `rustls` client
+# that presents the fixture leaves of `_tls/tls.test-key.json` to the admin
+# listener, and its certificate checks. The same version and features as
+# the service's line (aws-lc-rs default provider), so this edge changes no
+# build. Not `tokio-rustls`: the service manifest is its only dependant
+# (`service/tests/ungated_writes_private.rs`).
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde_json = "1.0.154"
 # `rt-multi-thread` so replica races run in parallel
 # (`#[tokio::test(flavor = "multi_thread")]`).

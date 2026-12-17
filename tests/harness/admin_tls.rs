@@ -1,0 +1,1453 @@
+//! The admin TLS harness: the client side of the A22 and A49 stages over
+//! real mutual TLS (docs/proposals/s7-admin-listener.md, 7.5 step 6).
+//!
+//! What it holds, and what its tests check (no server and no database):
+//!
+//! - [`Fixture`], a reader of the committed TLS test set
+//!   `tests/conformance/fixtures/_tls/tls.test-key.json` (layout §1.3) that
+//!   finds an entry by its `name`, across `certificates` and `key_files`,
+//!   only when exactly one entry has that name, never by position;
+//! - [`ENTRIES`], every certificate entry the stages use, with its role,
+//!   issuer and validity window;
+//! - [`client_config`], a blocking `rustls` client of `aws-lc-rs`'s default
+//!   provider, TLS 1.3, offering `http/1.1`, trusting `server_ca`, at the
+//!   fixture's clock, presenting a fixture chain and key as given (or
+//!   nothing);
+//! - [`connect`] and [`open_tls`], whose sockets carry a read and a write
+//!   timeout, so a hung peer fails a test instead of hanging it;
+//! - [`HttpConnection`], a minimal HTTP/1.1 client written by hand over a
+//!   blocking stream: [`Request`] out, [`Answer`] in, framed by
+//!   `Content-Length` only, keep-alive across exchanges;
+//! - [`credential_identity`], the canonical public identity of a fixture
+//!   leaf, the `public_identity` a stage enrolls for it.
+//!
+//! The client is blocking: a stage whose server runs on the test's tokio
+//! runtime calls it inside `tokio::task::spawn_blocking`. The server's TLS
+//! (`AdminTls`) uses the system clock while the client uses the fixture's;
+//! every outcome agrees at both because every entry the stages use is valid
+//! from 2026-01-01 to 2126-01-01 and `client_expired` ended on 2026-02-01,
+//! which `the_windows_the_stages_rely_on_are_in_the_certificates` and
+//! `the_entries_verify_inside_their_windows_only` pin (both at fixed
+//! instants, so neither depends on the day it runs).
+//!
+//! Scaffold only: the stages and the in-process server they talk to need
+//! the service's public serve entry point (S7b-4), which does not exist
+//! yet. These tests test the harness, not the service: no name here matches
+//! `a\d\d_`, and no stage of `tests/conformance/scenarios.toml` lists them
+//! (layout §3).
+
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    client::ResolvesClientCert,
+    crypto::aws_lc_rs,
+    pki_types::{
+        CertificateDer, PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
+        pem::PemObject,
+    },
+    server::ParsedCertificate,
+    sign::CertifiedKey,
+    time_provider::TimeProvider,
+    version,
+};
+use serde_json::Value;
+use skyoauth_service::identity::canonical_public_identity;
+
+use crate::security::wire_fixture::Answer;
+
+// ---------------------------------------------------------------------------
+// The fixture reader
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/conformance/fixtures/_tls/tls.test-key.json"
+);
+
+/// The committed TLS test set. Panic messages name an entry and a member,
+/// never PEM text.
+pub(crate) struct Fixture {
+    json: Value,
+}
+
+/// Why no single entry was found for a name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    Missing,
+    /// This many entries have the name.
+    Ambiguous(usize),
+}
+
+impl Fixture {
+    pub(crate) fn load() -> Self {
+        let text = std::fs::read_to_string(FIXTURE)
+            .unwrap_or_else(|err| panic!("the TLS fixture {FIXTURE}: {err}"));
+        let json = serde_json::from_str(&text)
+            .unwrap_or_else(|err| panic!("the TLS fixture is no JSON: {err}"));
+        Self::from_json(json)
+    }
+
+    /// A fixture of `json`, after checking its envelope.
+    fn from_json(json: Value) -> Self {
+        assert_eq!(json["fixture_version"], 1, "the TLS fixture's version");
+        assert_eq!(
+            json["kind"], "tls_test_certificates",
+            "the TLS fixture's kind"
+        );
+        Self { json }
+    }
+
+    fn list(&self, list: &str) -> &[Value] {
+        self.json[list]
+            .as_array()
+            .unwrap_or_else(|| panic!("the TLS fixture has no list {list}"))
+    }
+
+    /// The one entry named `name`, in `certificates` or `key_files`.
+    pub(crate) fn find(&self, name: &str) -> Result<&Value, Lookup> {
+        let found: Vec<&Value> = ["certificates", "key_files"]
+            .iter()
+            .flat_map(|list| self.list(list))
+            .filter(|entry| entry["name"] == name)
+            .collect();
+        match found[..] {
+            [entry] => Ok(entry),
+            [] => Err(Lookup::Missing),
+            _ => Err(Lookup::Ambiguous(found.len())),
+        }
+    }
+
+    /// [`Fixture::find`], panicking when no single entry has the name.
+    pub(crate) fn entry(&self, name: &str) -> &Value {
+        self.find(name)
+            .unwrap_or_else(|lookup| panic!("TLS fixture entry {name}: {lookup:?}"))
+    }
+
+    /// The string member `member` of the entry `name`.
+    pub(crate) fn text(&self, name: &str, member: &str) -> &str {
+        self.entry(name)[member]
+            .as_str()
+            .unwrap_or_else(|| panic!("TLS fixture entry {name}: no string {member}"))
+    }
+
+    pub(crate) fn role(&self, name: &str) -> &str {
+        self.text(name, "role")
+    }
+
+    pub(crate) fn issuer(&self, name: &str) -> &str {
+        self.text(name, "issuer")
+    }
+
+    /// The PEM text of the entry's certificate.
+    pub(crate) fn certificate_pem(&self, name: &str) -> &str {
+        self.text(name, "certificate")
+    }
+
+    /// The PEM text of the entry's private key (or the key file's whole
+    /// text).
+    pub(crate) fn private_key_pem(&self, name: &str) -> &str {
+        self.text(name, "private_key")
+    }
+
+    /// The entry's certificate, which must be exactly one PEM section.
+    pub(crate) fn certificate(&self, name: &str) -> CertificateDer<'static> {
+        let sections: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(self.certificate_pem(name).as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|_| panic!("TLS fixture entry {name}: unreadable certificate"));
+        match <[_; 1]>::try_from(sections) {
+            Ok([certificate]) => certificate,
+            Err(sections) => panic!(
+                "TLS fixture entry {name}: {} certificate sections",
+                sections.len()
+            ),
+        }
+    }
+
+    /// The certificates of `names`, in that order: a chain to present.
+    pub(crate) fn chain(&self, names: &[&str]) -> Vec<CertificateDer<'static>> {
+        names.iter().map(|name| self.certificate(name)).collect()
+    }
+
+    /// The entry's private key (the first PEM key section).
+    pub(crate) fn private_key(&self, name: &str) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::from_pem_slice(self.private_key_pem(name).as_bytes())
+            .unwrap_or_else(|_| panic!("TLS fixture entry {name}: unreadable private key"))
+    }
+
+    /// A trust store of the CA entries `names`, each parsed as an anchor.
+    pub(crate) fn roots(&self, names: &[&str]) -> RootCertStore {
+        for name in names {
+            assert_eq!(self.role(name), "ca", "TLS fixture entry {name}: no CA");
+        }
+        let mut roots = RootCertStore::empty();
+        let (added, ignored) = roots.add_parsable_certificates(self.chain(names));
+        assert_eq!((added, ignored), (names.len(), 0), "the anchors {names:?}");
+        roots
+    }
+
+    /// A top-level string member of the envelope, such as `clock`.
+    pub(crate) fn envelope_text(&self, member: &str) -> &str {
+        self.json[member]
+            .as_str()
+            .unwrap_or_else(|| panic!("the TLS fixture has no string {member}"))
+    }
+
+    /// The fixture's `clock_unix`, in seconds.
+    pub(crate) fn clock_unix(&self) -> u64 {
+        self.json["clock_unix"]
+            .as_u64()
+            .expect("the TLS fixture's clock_unix")
+    }
+
+    /// The fixture's clock as `rustls` takes it.
+    pub(crate) fn clock(&self) -> Arc<dyn TimeProvider> {
+        Arc::new(FixedClock(at(self.clock_unix())))
+    }
+}
+
+#[derive(Debug)]
+struct FixedClock(UnixTime);
+
+impl TimeProvider for FixedClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(self.0)
+    }
+}
+
+fn at(seconds: u64) -> UnixTime {
+    UnixTime::since_unix_epoch(Duration::from_secs(seconds))
+}
+
+// ---------------------------------------------------------------------------
+// The entries the stages use
+
+/// An entry's `role` in the fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Ca,
+    Server,
+    Client,
+}
+
+impl Role {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ca => "ca",
+            Self::Server => "server",
+            Self::Client => "client",
+        }
+    }
+}
+
+/// The start of the window of every CA and good leaf.
+pub(crate) const VALID_FROM: &str = "2026-01-01T00:00:00Z";
+/// Its end: every outcome of a stage is the same at the fixture's clock and
+/// on any day before this one.
+pub(crate) const VALID_UNTIL: &str = "2126-01-01T00:00:00Z";
+/// The end of `client_expired`'s window: it is expired at the fixture's
+/// clock and on every later day.
+pub(crate) const EXPIRED_AFTER: &str = "2026-02-01T00:00:00Z";
+
+/// The validity windows the stages rely on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// [`VALID_FROM`] to [`VALID_UNTIL`].
+    Century,
+    /// [`VALID_FROM`] to [`EXPIRED_AFTER`].
+    Expired,
+}
+
+impl Window {
+    /// `not_before` and `not_after`.
+    pub(crate) fn bounds(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Century => (VALID_FROM, VALID_UNTIL),
+            Self::Expired => (VALID_FROM, EXPIRED_AFTER),
+        }
+    }
+}
+
+/// A certificate entry the stages use.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Entry {
+    pub(crate) name: &'static str,
+    pub(crate) role: Role,
+    pub(crate) issuer: &'static str,
+    pub(crate) window: Window,
+}
+
+const fn entry(name: &'static str, role: Role, issuer: &'static str) -> Entry {
+    Entry {
+        name,
+        role,
+        issuer,
+        window: Window::Century,
+    }
+}
+
+/// Every certificate entry the admin TLS stages use: the server's chain,
+/// the CAs of its references (and `unrelated_ca`, in none), and every
+/// client leaf a stage presents. `server_localhost_mldsa65` and the other
+/// server leaves are start refusals, tested by S7b-4's own binary tests.
+pub(crate) const ENTRIES: &[Entry] = &[
+    entry("server_ca", Role::Ca, "server_ca"),
+    entry("server_localhost", Role::Server, "server_ca"),
+    entry("client_ca", Role::Ca, "client_ca"),
+    entry("client_ca_2", Role::Ca, "client_ca_2"),
+    entry("unrelated_ca", Role::Ca, "unrelated_ca"),
+    entry("cross_root_a", Role::Ca, "cross_root_a"),
+    entry("cross_root_b", Role::Ca, "cross_root_b"),
+    entry("client_cross_ca", Role::Ca, "cross_root_a"),
+    entry("client_cross_ca_by_b", Role::Ca, "cross_root_b"),
+    entry("client_ca_mldsa65", Role::Ca, "client_ca_mldsa65"),
+    entry("client_ca_rsa", Role::Ca, "client_ca_rsa"),
+    entry("client_ca_p384", Role::Ca, "client_ca_p384"),
+    entry("client_ed25519", Role::Client, "client_ca"),
+    entry("client_p256", Role::Client, "client_ca"),
+    entry("client_unrelated_ca", Role::Client, "unrelated_ca"),
+    Entry {
+        window: Window::Expired,
+        ..entry("client_expired", Role::Client, "client_ca")
+    },
+    entry("client_p384", Role::Client, "client_ca"),
+    entry("client_rsa2048", Role::Client, "client_ca"),
+    entry("client_p521", Role::Client, "client_ca"),
+    entry("client_rsa8192", Role::Client, "client_ca"),
+    entry("client_mldsa65", Role::Client, "client_ca"),
+    entry("client_ed25519_mldsa_ca", Role::Client, "client_ca_mldsa65"),
+    entry("client_ed25519_mismatched_key", Role::Client, "client_ca"),
+    entry("client_ca2_ed25519", Role::Client, "client_ca_2"),
+    entry("client_cross_leaf", Role::Client, "client_cross_ca"),
+    entry("client_rsa_ca_ed25519", Role::Client, "client_ca_rsa"),
+    entry("client_p384_ca_p256", Role::Client, "client_ca_p384"),
+];
+
+// ---------------------------------------------------------------------------
+// The client
+
+/// The name the client connects to (a SAN of `server_localhost`).
+pub(crate) const SERVER_NAME: &str = "localhost";
+/// The one ALPN protocol the client offers.
+pub(crate) const HTTP_1_1: &[u8] = b"http/1.1";
+/// The bound of every connect, read and write of the stages.
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A chain and key to present, by fixture entry names.
+#[derive(Debug, Clone)]
+pub(crate) struct Presentation {
+    pub(crate) chain: Vec<&'static str>,
+    pub(crate) key: &'static str,
+}
+
+impl Presentation {
+    /// The leaf `name`'s certificate alone, with its key.
+    pub(crate) fn leaf(name: &'static str) -> Self {
+        Self {
+            chain: vec![name],
+            key: name,
+        }
+    }
+
+    /// The chain with `name` appended (an intermediate).
+    pub(crate) fn with_intermediate(mut self, name: &'static str) -> Self {
+        self.chain.push(name);
+        self
+    }
+}
+
+/// The client's certificate, presented as given: the key is not checked
+/// against the leaf, so the mismatched key and the ML-DSA leaf reach the
+/// server, whose checks are what refuse them.
+#[derive(Debug)]
+struct Presenting(Option<Arc<CertifiedKey>>);
+
+impl ResolvesClientCert for Presenting {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        self.0.clone()
+    }
+
+    fn has_certs(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// A TLS 1.3 client of `aws-lc-rs`'s default provider at the fixture's
+/// clock, trusting `server_ca`, offering `http/1.1`, presenting
+/// `presentation` (or no certificate).
+pub(crate) fn client_config(
+    fixture: &Fixture,
+    presentation: Option<&Presentation>,
+) -> Arc<ClientConfig> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let key = presentation.map(|presentation| {
+        let signing = provider
+            .key_provider
+            .load_private_key(fixture.private_key(presentation.key))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "TLS fixture entry {}: the provider loads no key",
+                    presentation.key
+                )
+            });
+        Arc::new(CertifiedKey::new(
+            fixture.chain(&presentation.chain),
+            signing,
+        ))
+    });
+    let mut config = ClientConfig::builder_with_details(provider, fixture.clock())
+        .with_protocol_versions(&[&version::TLS13])
+        .expect("the default provider speaks TLS 1.3")
+        .with_root_certificates(fixture.roots(&["server_ca"]))
+        .with_client_cert_resolver(Arc::new(Presenting(key)));
+    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    Arc::new(config)
+}
+
+/// A TCP connection to `address` whose connect, and every read and write,
+/// are bounded by `timeout`.
+pub(crate) fn connect(address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// The client's TLS stream: the handshake runs on the first exchange.
+pub(crate) type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+
+/// An HTTP connection over TLS to `address` with `config`, its socket
+/// bounded by `timeout` ([`connect`]).
+pub(crate) fn open_tls(
+    address: SocketAddr,
+    config: Arc<ClientConfig>,
+    timeout: Duration,
+) -> io::Result<HttpConnection<TlsStream>> {
+    let socket = connect(address, timeout)?;
+    let name = ServerName::try_from(SERVER_NAME).expect("a DNS name");
+    let connection = ClientConnection::new(config, name).map_err(io::Error::other)?;
+    Ok(HttpConnection::new(StreamOwned::new(connection, socket)))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1, by hand
+
+/// The bound of a response's status line and headers.
+const MAX_HEAD: u64 = 64 * 1024;
+/// The bound of a response body.
+const MAX_BODY: u64 = 1024 * 1024;
+
+/// A request: `Host: localhost` and, for a body, `Content-Length` are
+/// written by the harness, so a stage cannot frame one differently.
+#[derive(Debug, Clone)]
+pub(crate) struct Request {
+    method: &'static str,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+}
+
+impl Request {
+    pub(crate) fn get(target: &str) -> Self {
+        Self {
+            method: "GET",
+            target: target.to_owned(),
+            headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    pub(crate) fn post(target: &str, body: Vec<u8>) -> Self {
+        Self {
+            method: "POST",
+            body: Some(body),
+            ..Self::get(target)
+        }
+    }
+
+    pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// The request's bytes.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        assert!(
+            self.target.starts_with('/') && self.target.bytes().all(|b| b.is_ascii_graphic()),
+            "request target {:?}",
+            self.target
+        );
+        let mut out = format!(
+            "{} {} HTTP/1.1\r\nHost: {SERVER_NAME}\r\n",
+            self.method, self.target
+        );
+        for (name, value) in &self.headers {
+            let parsed = HeaderName::from_bytes(name.as_bytes())
+                .unwrap_or_else(|_| panic!("header name {name:?}"));
+            assert!(
+                ![
+                    header::HOST,
+                    header::CONTENT_LENGTH,
+                    header::TRANSFER_ENCODING
+                ]
+                .contains(&parsed),
+                "the harness frames the request: {name}"
+            );
+            assert!(
+                HeaderValue::from_str(value).is_ok() && !value.contains(['\r', '\n']),
+                "header value of {name}"
+            );
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if let Some(body) = &self.body {
+            out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        out.push_str("\r\n");
+        let mut out = out.into_bytes();
+        out.extend_from_slice(self.body.as_deref().unwrap_or_default());
+        out
+    }
+}
+
+/// Why an exchange gave no answer.
+#[derive(Debug)]
+pub(crate) enum HttpError {
+    /// The connection failed or ended before any byte of an answer: a TLS
+    /// alert, a reset or an end of stream. A refused handshake shows here,
+    /// on the write of the request or on the first read.
+    Refused(io::Error),
+    /// A read or write timed out: the peer hung. Never a refusal.
+    TimedOut(io::Error),
+    /// The connection failed after part of an answer arrived.
+    Broken(io::Error),
+    /// Bytes arrived that are no answer the harness reads.
+    Malformed(String),
+}
+
+impl HttpError {
+    fn of(error: io::Error, answer_started: bool) -> Self {
+        match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Self::TimedOut(error),
+            _ if answer_started => Self::Broken(error),
+            _ => Self::Refused(error),
+        }
+    }
+}
+
+fn malformed(what: impl Into<String>) -> HttpError {
+    HttpError::Malformed(what.into())
+}
+
+/// HTTP/1.1 over a blocking stream, one exchange after another on the same
+/// connection (keep-alive).
+pub(crate) struct HttpConnection<S> {
+    reader: BufReader<S>,
+}
+
+impl<S: Read + Write> HttpConnection<S> {
+    pub(crate) fn new(stream: S) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+        }
+    }
+
+    /// The underlying stream.
+    pub(crate) fn stream(&self) -> &S {
+        self.reader.get_ref()
+    }
+
+    /// Sends `request` and reads its answer.
+    pub(crate) fn exchange(&mut self, request: &Request) -> Result<Answer, HttpError> {
+        self.send(request)?;
+        self.receive()
+    }
+
+    pub(crate) fn send(&mut self, request: &Request) -> Result<(), HttpError> {
+        let stream = self.reader.get_mut();
+        stream
+            .write_all(&request.encode())
+            .and_then(|()| stream.flush())
+            .map_err(|error| HttpError::of(error, false))
+    }
+
+    /// Reads one answer framed by `Content-Length` (none for 204 and 304).
+    /// A `Transfer-Encoding` is refused, not decoded.
+    pub(crate) fn receive(&mut self) -> Result<Answer, HttpError> {
+        let mut budget = MAX_HEAD;
+        let status_line = self.line(&mut budget, false)?;
+        let status = parse_status_line(&status_line)?;
+        let mut headers = HeaderMap::new();
+        loop {
+            let line = self.line(&mut budget, true)?;
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = parse_header_line(&line)?;
+            headers.append(name, value);
+        }
+        if headers.contains_key(header::TRANSFER_ENCODING) {
+            return Err(malformed(
+                "a Transfer-Encoding: Content-Length framing only",
+            ));
+        }
+        let length = content_length(status, &headers)?;
+        let mut body = vec![0; usize::try_from(length).expect("a bounded length")];
+        self.reader
+            .read_exact(&mut body)
+            .map_err(|error| HttpError::of(error, true))?;
+        Ok(Answer {
+            status,
+            headers,
+            body: Bytes::from(body),
+        })
+    }
+
+    /// One line without its CRLF, within `budget` bytes of the head.
+    fn line(&mut self, budget: &mut u64, answer_started: bool) -> Result<Vec<u8>, HttpError> {
+        let mut line = Vec::new();
+        let read = (&mut self.reader)
+            .take(*budget)
+            .read_until(b'\n', &mut line)
+            .map_err(|error| HttpError::of(error, answer_started || !line.is_empty()))?;
+        *budget -= u64::try_from(read).expect("a bounded read");
+        if read == 0 && !answer_started {
+            return Err(HttpError::Refused(io::ErrorKind::UnexpectedEof.into()));
+        }
+        match line.strip_suffix(b"\r\n") {
+            Some(content) => Ok(content.to_vec()),
+            None if *budget == 0 => Err(malformed("the head is too long")),
+            None => Err(malformed("the head ends before its CRLF")),
+        }
+    }
+}
+
+/// `HTTP/1.1 DDD reason`.
+fn parse_status_line(line: &[u8]) -> Result<StatusCode, HttpError> {
+    let rest = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .ok_or_else(|| malformed("no HTTP/1.1 status line"))?;
+    let (code, reason) = rest.split_at_checked(3).unwrap_or((rest, b""));
+    if code.len() != 3
+        || !code.iter().all(u8::is_ascii_digit)
+        || !(reason.is_empty() || reason.starts_with(b" "))
+    {
+        return Err(malformed("no status code"));
+    }
+    let status = StatusCode::from_bytes(code).map_err(|_| malformed("no status code"))?;
+    if status.is_informational() {
+        return Err(malformed("an informational answer"));
+    }
+    Ok(status)
+}
+
+/// `name: value`, the value without surrounding blanks; no folding.
+fn parse_header_line(line: &[u8]) -> Result<(HeaderName, HeaderValue), HttpError> {
+    let colon = line
+        .iter()
+        .position(|b| *b == b':')
+        .ok_or_else(|| malformed("a header line without a colon"))?;
+    let name = HeaderName::from_bytes(&line[..colon])
+        .map_err(|_| malformed("a header name that is no token"))?;
+    let value = line[colon + 1..].trim_ascii();
+    let value = HeaderValue::from_bytes(value).map_err(|_| malformed("a header value"))?;
+    Ok((name, value))
+}
+
+/// The body length: exactly one `Content-Length` of digits, at most
+/// [`MAX_BODY`]; for 204 and 304 none, or zero.
+fn content_length(status: StatusCode, headers: &HeaderMap) -> Result<u64, HttpError> {
+    let values: Vec<&HeaderValue> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
+    let bodiless = matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+    let length = match values[..] {
+        [] if bodiless => return Ok(0),
+        [] => return Err(malformed("no Content-Length")),
+        [value] if !value.is_empty() && value.as_bytes().iter().all(u8::is_ascii_digit) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| malformed("a Content-Length out of range"))?,
+        [_] => return Err(malformed("a Content-Length that is no number")),
+        _ => return Err(malformed("more than one Content-Length")),
+    };
+    if bodiless && length != 0 {
+        return Err(malformed("a body on a bodiless status"));
+    }
+    if length > MAX_BODY {
+        return Err(malformed("a body over the bound"));
+    }
+    Ok(length)
+}
+
+// ---------------------------------------------------------------------------
+// Credential identities
+
+/// The DER `SubjectPublicKeyInfo` of the entry's certificate.
+pub(crate) fn spki(fixture: &Fixture, name: &str) -> SubjectPublicKeyInfoDer<'static> {
+    ParsedCertificate::try_from(&fixture.certificate(name))
+        .unwrap_or_else(|_| panic!("TLS fixture entry {name}: unparsable certificate"))
+        .subject_public_key_info()
+}
+
+/// The canonical public identity of the leaf `name`'s key, as the server
+/// derives it from the presented certificate: what a stage enrolls as the
+/// credential's `public_identity`.
+pub(crate) fn credential_identity(fixture: &Fixture, name: &str) -> String {
+    canonical_public_identity(spki(fixture, name).as_ref())
+        .unwrap_or_else(|err| panic!("TLS fixture entry {name}: no credential identity: {err}"))
+}
+
+// ---------------------------------------------------------------------------
+// Instants and certificate validity
+
+/// The Unix time of a proleptic Gregorian date and time (UTC).
+fn unix_seconds(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> u64 {
+    // Days from civil (H. Hinnant): March-based years.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_from_march = i64::from((month + 9) % 12);
+    let day_of_year = (153 * month_from_march + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
+    u64::try_from(seconds).expect("an instant after 1970")
+}
+
+/// The decimal number of `digits` (ASCII digits only).
+fn number(digits: &[u8]) -> u32 {
+    assert!(
+        !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        "not digits: {digits:?}"
+    );
+    digits
+        .iter()
+        .fold(0, |sum, digit| sum * 10 + u32::from(digit - b'0'))
+}
+
+/// The Unix time of `YYYY-MM-DDTHH:MM:SSZ`.
+fn rfc3339_seconds(text: &str) -> u64 {
+    let b = text.as_bytes();
+    assert!(
+        b.len() == 20 && [b[4], b[7], b[10], b[13], b[16], b[19]] == *b"--T::Z",
+        "not YYYY-MM-DDTHH:MM:SSZ: {text}"
+    );
+    unix_seconds(
+        i64::from(number(&b[0..4])),
+        number(&b[5..7]),
+        number(&b[8..10]),
+        number(&b[11..13]),
+        number(&b[14..16]),
+        number(&b[17..19]),
+    )
+}
+
+/// The first DER element of `der`: its tag, its contents and what follows.
+fn tlv(der: &[u8]) -> (u8, &[u8], &[u8]) {
+    let [tag, first, rest @ ..] = der else {
+        panic!("a truncated DER element");
+    };
+    let (length, rest) = match *first {
+        short @ 0..=0x7f => (usize::from(short), rest),
+        long @ 0x81..=0x84 => {
+            let octets = usize::from(long & 0x7f);
+            assert!(rest.len() >= octets, "a truncated DER length");
+            let length = rest[..octets]
+                .iter()
+                .fold(0, |sum, octet| (sum << 8) | usize::from(*octet));
+            (length, &rest[octets..])
+        }
+        _ => panic!("an unsupported DER length"),
+    };
+    assert!(rest.len() >= length, "a truncated DER element");
+    (*tag, &rest[..length], &rest[length..])
+}
+
+/// An X.509 `Time`: UTCTime `YYMMDDHHMMSSZ` (RFC 5280: 1950 to 2049) or
+/// GeneralizedTime `YYYYMMDDHHMMSSZ`.
+fn der_time(tag: u8, time: &[u8]) -> u64 {
+    let (year, rest) = match (tag, time.len()) {
+        (0x17, 13) => {
+            let two = i64::from(number(&time[..2]));
+            (if two < 50 { 2000 + two } else { 1900 + two }, &time[2..])
+        }
+        (0x18, 15) => (i64::from(number(&time[..4])), &time[4..]),
+        _ => panic!("an X.509 time of tag {tag:#04x} and length {}", time.len()),
+    };
+    assert_eq!(rest[10], b'Z', "an X.509 time in UTC");
+    unix_seconds(
+        year,
+        number(&rest[0..2]),
+        number(&rest[2..4]),
+        number(&rest[4..6]),
+        number(&rest[6..8]),
+        number(&rest[8..10]),
+    )
+}
+
+/// The `notBefore` and `notAfter` of a DER certificate, in Unix seconds.
+fn validity(certificate: &[u8]) -> (u64, u64) {
+    let (_, certificate, _) = tlv(certificate);
+    let (_, tbs, _) = tlv(certificate);
+    let mut rest = tbs;
+    if rest.first() == Some(&0xa0) {
+        rest = tlv(rest).2; // version
+    }
+    let rest = tlv(rest).2; // serialNumber
+    let rest = tlv(rest).2; // signature
+    let rest = tlv(rest).2; // issuer
+    let (tag, window, _) = tlv(rest);
+    assert_eq!(tag, 0x30, "the validity SEQUENCE");
+    let (before_tag, before, rest) = tlv(window);
+    let (after_tag, after, rest) = tlv(rest);
+    assert!(rest.is_empty(), "two times in the validity");
+    (der_time(before_tag, before), der_time(after_tag, after))
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the fixture and the entries
+
+#[test]
+fn every_entry_the_stages_use_is_one_fixture_entry_of_its_role_and_issuer() {
+    let fixture = Fixture::load();
+    for (index, entry) in ENTRIES.iter().enumerate() {
+        let name = entry.name;
+        assert!(
+            ENTRIES[..index].iter().all(|other| other.name != name),
+            "{name} is listed twice"
+        );
+        assert!(
+            fixture.find(name).is_ok(),
+            "{name}: {:?}",
+            fixture.find(name)
+        );
+        assert_eq!(fixture.role(name), entry.role.as_str(), "{name}: role");
+        assert_eq!(fixture.issuer(name), entry.issuer, "{name}: issuer");
+        assert_eq!(
+            fixture.entry(name)["is_ca"],
+            entry.role == Role::Ca,
+            "{name}: is_ca"
+        );
+        // Its issuer is a CA the stages use, so its chain can be anchored.
+        assert!(
+            ENTRIES
+                .iter()
+                .any(|ca| ca.name == entry.issuer && ca.role == Role::Ca),
+            "{name}: issuer {} is not a CA of ENTRIES",
+            entry.issuer
+        );
+        fixture.certificate(name);
+        if entry.role == Role::Ca {
+            assert!(
+                fixture.entry(name).get("private_key").is_none(),
+                "{name}: no CA key is kept"
+            );
+            fixture.roots(&[name]);
+        } else {
+            fixture.private_key(name);
+            assert!(
+                fixture
+                    .private_key_pem(name)
+                    .starts_with("-----BEGIN PRIVATE KEY-----\n"),
+                "{name}: one PKCS#8 section"
+            );
+        }
+    }
+    // Every name in the file is unique across both lists, so no lookup of
+    // any entry (used here or not) is ambiguous.
+    for list in ["certificates", "key_files"] {
+        for listed in fixture.list(list) {
+            let name = listed["name"].as_str().expect("a name");
+            assert!(
+                fixture.find(name).is_ok(),
+                "{name}: {:?}",
+                fixture.find(name)
+            );
+        }
+    }
+}
+
+#[test]
+fn the_fixture_clock_is_its_clock_unix() {
+    let fixture = Fixture::load();
+    // Known answers for the date arithmetic the checks below use.
+    assert_eq!(rfc3339_seconds("1970-01-01T00:00:00Z"), 0);
+    assert_eq!(rfc3339_seconds("2000-03-01T00:00:00Z"), 951_868_800);
+    assert_eq!(rfc3339_seconds(VALID_FROM), 1_767_225_600);
+    assert_eq!(rfc3339_seconds(EXPIRED_AFTER), 1_769_904_000);
+    assert_eq!(rfc3339_seconds(VALID_UNTIL), 4_922_899_200);
+    assert_eq!(fixture.clock_unix(), 1_780_272_000);
+    assert_eq!(
+        rfc3339_seconds(fixture.envelope_text("clock")),
+        fixture.clock_unix()
+    );
+    assert_eq!(
+        fixture.clock().current_time(),
+        Some(at(fixture.clock_unix()))
+    );
+}
+
+/// The message of the panic `run` raises.
+fn panic_message(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let payload = std::panic::catch_unwind(run).expect_err("a panic");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .expect("a text panic")
+}
+
+#[test]
+fn a_lookup_needs_exactly_one_entry_of_the_name() {
+    let fixture = Fixture::from_json(serde_json::json!({
+        "fixture_version": 1,
+        "kind": "tls_test_certificates",
+        "certificates": [
+            {"name": "once", "certificate": "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"},
+            {"name": "twice"},
+            {"name": "twice"},
+            {"name": "across"},
+        ],
+        "key_files": [{"name": "across"}, {"name": "key_only"}],
+    }));
+    assert_eq!(
+        fixture.find("once").map(|entry| &entry["name"]),
+        Ok(&Value::from("once"))
+    );
+    assert!(fixture.find("key_only").is_ok());
+    assert_eq!(fixture.find("absent"), Err(Lookup::Missing));
+    assert_eq!(fixture.find("twice"), Err(Lookup::Ambiguous(2)));
+    assert_eq!(fixture.find("across"), Err(Lookup::Ambiguous(2)));
+    // No accessor picks one of several, and a message names the entry, not
+    // its PEM text.
+    assert_eq!(
+        panic_message(|| {
+            fixture.certificate("twice");
+        }),
+        "TLS fixture entry twice: Ambiguous(2)"
+    );
+    assert_eq!(
+        panic_message(|| {
+            fixture.role("absent");
+        }),
+        "TLS fixture entry absent: Missing"
+    );
+    let message = panic_message(|| {
+        fixture.certificate("once");
+    });
+    assert_eq!(message, "TLS fixture entry once: unreadable certificate");
+    // The envelope is checked before any lookup.
+    let message = panic_message(|| {
+        Fixture::from_json(serde_json::json!({"fixture_version": 1, "kind": "other"}));
+    });
+    assert!(message.contains("the TLS fixture's kind"), "{message}");
+}
+
+#[test]
+fn the_windows_the_stages_rely_on_are_in_the_certificates() {
+    let fixture = Fixture::load();
+    for entry in ENTRIES {
+        let name = entry.name;
+        let (from, until) = entry.window.bounds();
+        assert_eq!(fixture.text(name, "not_before"), from, "{name}: not_before");
+        assert_eq!(fixture.text(name, "not_after"), until, "{name}: not_after");
+        assert_eq!(
+            validity(fixture.certificate(name).as_ref()),
+            (rfc3339_seconds(from), rfc3339_seconds(until)),
+            "{name}: the certificate's own validity"
+        );
+    }
+    let expired: Vec<&str> = ENTRIES
+        .iter()
+        .filter(|entry| entry.window == Window::Expired)
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(expired, ["client_expired"]);
+    assert!(
+        rfc3339_seconds(EXPIRED_AFTER) < Fixture::load().clock_unix(),
+        "client_expired is expired at the fixture's clock"
+    );
+}
+
+/// What a verifier said of a chain at an instant.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Valid,
+    NotYetValid,
+    Expired,
+    Other(String),
+}
+
+fn verdict(result: Result<(), rustls::Error>) -> Verdict {
+    use rustls::CertificateError as E;
+    match result {
+        Ok(()) => Verdict::Valid,
+        Err(rustls::Error::InvalidCertificate(E::NotValidYet | E::NotValidYetContext { .. })) => {
+            Verdict::NotYetValid
+        }
+        Err(rustls::Error::InvalidCertificate(E::Expired | E::ExpiredContext { .. })) => {
+            Verdict::Expired
+        }
+        Err(other) => Verdict::Other(format!("{other:?}")),
+    }
+}
+
+/// The verdict on the client chain `presentation` under the CA `root` at
+/// `seconds`, by the default provider's WebPKI client verifier.
+fn client_verdict(
+    fixture: &Fixture,
+    presentation: &Presentation,
+    root: &str,
+    seconds: u64,
+) -> Verdict {
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(fixture.roots(&[root])),
+        Arc::new(aws_lc_rs::default_provider()),
+    )
+    .build()
+    .expect("a client verifier");
+    let chain = fixture.chain(&presentation.chain);
+    verdict(
+        rustls::server::danger::ClientCertVerifier::verify_client_cert(
+            verifier.as_ref(),
+            &chain[0],
+            &chain[1..],
+            at(seconds),
+        )
+        .map(|_| ()),
+    )
+}
+
+fn server_verdict(fixture: &Fixture, seconds: u64) -> Verdict {
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(fixture.roots(&["server_ca"])),
+        Arc::new(aws_lc_rs::default_provider()),
+    )
+    .build()
+    .expect("a server verifier");
+    verdict(
+        rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            verifier.as_ref(),
+            &fixture.certificate("server_localhost"),
+            &[],
+            &ServerName::try_from(SERVER_NAME).expect("a DNS name"),
+            &[],
+            at(seconds),
+        )
+        .map(|_| ()),
+    )
+}
+
+/// How each client leaf of [`ENTRIES`] is presented, and under which CA
+/// it verifies (the cross leaf once through each intermediate).
+fn client_chains() -> Vec<(Presentation, &'static str)> {
+    let mut chains = Vec::new();
+    for entry in ENTRIES.iter().filter(|entry| entry.role == Role::Client) {
+        if entry.name == "client_cross_leaf" {
+            chains.push((
+                Presentation::leaf(entry.name).with_intermediate("client_cross_ca"),
+                "cross_root_a",
+            ));
+            chains.push((
+                Presentation::leaf(entry.name).with_intermediate("client_cross_ca_by_b"),
+                "cross_root_b",
+            ));
+        } else {
+            chains.push((Presentation::leaf(entry.name), entry.issuer));
+        }
+    }
+    chains
+}
+
+#[test]
+fn the_entries_verify_inside_their_windows_only() {
+    let fixture = Fixture::load();
+    let clock = fixture.clock_unix();
+    let from = rfc3339_seconds(VALID_FROM);
+    let until = rfc3339_seconds(VALID_UNTIL);
+    let expired_after = rfc3339_seconds(EXPIRED_AFTER);
+    let century = [
+        (from - 1, Verdict::NotYetValid),
+        (from, Verdict::Valid),
+        (clock, Verdict::Valid),
+        (until, Verdict::Valid),
+        (until + 1, Verdict::Expired),
+    ];
+    let expired = [
+        (from - 1, Verdict::NotYetValid),
+        (from, Verdict::Valid),
+        (expired_after, Verdict::Valid),
+        (expired_after + 1, Verdict::Expired),
+        (clock, Verdict::Expired),
+    ];
+    for (presentation, root) in client_chains() {
+        let name = presentation.key;
+        let window = ENTRIES
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("an entry")
+            .window;
+        let expected = match window {
+            Window::Century => &century,
+            Window::Expired => &expired,
+        };
+        for (seconds, verdict) in expected {
+            assert_eq!(
+                &client_verdict(&fixture, &presentation, root, *seconds),
+                verdict,
+                "{:?} under {root} at {seconds}",
+                presentation.chain
+            );
+        }
+    }
+    for (seconds, verdict) in &century {
+        assert_eq!(
+            &server_verdict(&fixture, *seconds),
+            verdict,
+            "server_localhost at {seconds}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the client and the identities
+
+#[test]
+fn the_client_config_presents_each_client_leaf_as_given() {
+    let fixture = Fixture::load();
+    for (presentation, _) in client_chains() {
+        let name = presentation.key;
+        let config = client_config(&fixture, Some(&presentation));
+        assert_eq!(config.alpn_protocols, [HTTP_1_1.to_vec()], "{name}");
+        let resolver = &config.client_auth_cert_resolver;
+        assert!(resolver.has_certs(), "{name}");
+        let presented = resolver.resolve(&[], &[]).expect("a certificate");
+        assert_eq!(presented.cert, fixture.chain(&presentation.chain), "{name}");
+        // The key is presented whether or not it matches the leaf.
+        let matched = presented.keys_match();
+        if name == "client_ed25519_mismatched_key" {
+            assert!(
+                matches!(
+                    matched,
+                    Err(rustls::Error::InconsistentKeys(
+                        rustls::InconsistentKeys::KeyMismatch
+                    ))
+                ),
+                "{name}: {matched:?}"
+            );
+        } else {
+            assert!(matched.is_ok(), "{name}: {matched:?}");
+        }
+    }
+    let anonymous = client_config(&fixture, None);
+    assert!(!anonymous.client_auth_cert_resolver.has_certs());
+    assert!(
+        anonymous
+            .client_auth_cert_resolver
+            .resolve(&[], &[])
+            .is_none()
+    );
+}
+
+#[test]
+fn the_credential_identity_is_the_leaf_keys_canonical_identity() {
+    let fixture = Fixture::load();
+    // Every leaf a stage enrolls, checked against the workstation's own
+    // copy of the derivation.
+    let enrolled = [
+        "client_ed25519",
+        "client_p256",
+        "client_ca2_ed25519",
+        "client_cross_leaf",
+        "client_rsa_ca_ed25519",
+        "client_p384_ca_p256",
+    ];
+    let mut identities = Vec::new();
+    for name in enrolled {
+        let identity = credential_identity(&fixture, name);
+        assert_eq!(
+            Ok(identity.clone()),
+            skyoauth_operator::identity::public_identity_of_spki(spki(&fixture, name).as_ref())
+                .map_err(|err| err.to_string()),
+            "{name}"
+        );
+        assert!(!identities.contains(&identity), "{name}: a repeated key");
+        identities.push(identity);
+    }
+    // The identity is the certificate's key, not the key file's: the
+    // mismatched entry carries `client_ed25519`'s certificate.
+    assert_eq!(
+        credential_identity(&fixture, "client_ed25519_mismatched_key"),
+        credential_identity(&fixture, "client_ed25519")
+    );
+    // The leaves whose key is no identity form have none.
+    for name in [
+        "client_p384",
+        "client_rsa2048",
+        "client_p521",
+        "client_rsa8192",
+        "client_mldsa65",
+    ] {
+        assert!(
+            canonical_public_identity(spki(&fixture, name).as_ref()).is_err(),
+            "{name}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: HTTP/1.1
+
+/// A stream that reads `input` and records what is written.
+struct Scripted {
+    input: io::Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl Scripted {
+    fn connection(input: &[u8]) -> HttpConnection<Self> {
+        HttpConnection::new(Self {
+            input: io::Cursor::new(input.to_vec()),
+            output: Vec::new(),
+        })
+    }
+}
+
+impl Read for Scripted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.input.read(buf)
+    }
+}
+
+impl Write for Scripted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.output.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream whose every read and write fails with `kind`.
+struct Failing(io::ErrorKind);
+
+impl Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(self.0.into())
+    }
+}
+
+impl Write for Failing {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(self.0.into())
+    }
+}
+
+#[test]
+fn requests_are_framed_by_the_harness() {
+    let get = Request::get("/v1/admin/operators?limit=2")
+        .header("Authorization", "Bearer adm_first")
+        .header("X-Client-Cert", "forged");
+    assert_eq!(
+        get.encode(),
+        b"GET /v1/admin/operators?limit=2 HTTP/1.1\r\nHost: localhost\r\n\
+          Authorization: Bearer adm_first\r\nX-Client-Cert: forged\r\n\r\n"
+    );
+    let post = Request::post("/v1/admin/tenants", b"{}".to_vec())
+        .header("Content-Type", "application/json");
+    assert_eq!(
+        post.encode(),
+        b"POST /v1/admin/tenants HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    );
+    for (name, value) in [
+        ("Host", "elsewhere"),
+        ("content-length", "0"),
+        ("Transfer-Encoding", "chunked"),
+        ("X-Split", "a\r\nX-Smuggled: b"),
+        ("Bad Name", "v"),
+    ] {
+        let request = Request::get("/").header(name, value);
+        let message = panic_message(move || {
+            request.encode();
+        });
+        assert!(message.contains(name), "{name}: {message}");
+    }
+}
+
+#[test]
+fn answers_are_read_by_content_length_on_a_kept_alive_connection() {
+    let mut connection = Scripted::connection(
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}\
+          HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nX-Two: a\r\nx-two:  b \r\n\r\n{}",
+    );
+    let first = connection
+        .exchange(&Request::get("/one"))
+        .expect("an answer");
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(
+        first.header(header::CONTENT_TYPE).as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(first.header(header::CONTENT_LENGTH).as_deref(), Some("7"));
+    assert_eq!(&first.body[..], b"{\"a\":1}");
+    let second = connection
+        .exchange(&Request::get("/two"))
+        .expect("an answer");
+    assert_eq!(second.status, StatusCode::UNAUTHORIZED);
+    let two: Vec<&HeaderValue> = second.headers.get_all("x-two").iter().collect();
+    assert_eq!(two, ["a", "b"]);
+    assert_eq!(&second.body[..], b"{}");
+    assert_eq!(
+        connection.stream().output,
+        b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    );
+    // Nothing more: the next read ends before an answer.
+    assert!(matches!(connection.receive(), Err(HttpError::Refused(_))));
+    let mut no_content = Scripted::connection(b"HTTP/1.1 204 No Content\r\n\r\n");
+    let answer = no_content.receive().expect("an answer");
+    assert_eq!(
+        (answer.status, answer.body.len()),
+        (StatusCode::NO_CONTENT, 0)
+    );
+}
+
+#[test]
+fn answers_the_harness_cannot_frame_are_malformed() {
+    for input in [
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n{}",
+        b"HTTP/1.1 100 Continue\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n folded: value\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
+        b"HTTP/1.1 200 OK\nContent-Length: 0\n\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
+        b"HTTP/1.1 2",
+    ] {
+        let result = Scripted::connection(input).receive();
+        assert!(
+            matches!(result, Err(HttpError::Malformed(_))),
+            "{:?}: {result:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+    let mut long = b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec();
+    long.resize(usize::try_from(MAX_HEAD).unwrap() + 10, b'a');
+    assert!(matches!(
+        Scripted::connection(&long).receive(),
+        Err(HttpError::Malformed(message)) if message == "the head is too long"
+    ));
+}
+
+#[test]
+fn a_failure_is_a_refusal_only_before_any_byte_of_an_answer() {
+    assert!(matches!(
+        Scripted::connection(b"").receive(),
+        Err(HttpError::Refused(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+    ));
+    for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::InvalidData] {
+        let mut connection = HttpConnection::new(Failing(kind));
+        assert!(matches!(
+            connection.send(&Request::get("/")),
+            Err(HttpError::Refused(_))
+        ));
+        assert!(matches!(connection.receive(), Err(HttpError::Refused(_))));
+    }
+    // A timeout is a hung peer, never a refusal.
+    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+        let mut connection = HttpConnection::new(Failing(kind));
+        assert!(matches!(
+            connection.send(&Request::get("/")),
+            Err(HttpError::TimedOut(error)) if error.kind() == kind
+        ));
+        assert!(matches!(
+            connection.receive(),
+            Err(HttpError::TimedOut(error)) if error.kind() == kind
+        ));
+    }
+    // An answer cut in its body broke the connection after it started.
+    assert!(matches!(
+        Scripted::connection(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}").receive(),
+        Err(HttpError::Broken(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: sockets (a loopback listener in the test, no server)
+
+fn listener() -> (std::net::TcpListener, SocketAddr) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let address = listener.local_addr().expect("its address");
+    (listener, address)
+}
+
+#[test]
+fn every_socket_has_a_read_and_a_write_timeout() {
+    let (_listener, address) = listener();
+    let socket = connect(address, IO_TIMEOUT).expect("a connection");
+    assert_eq!(socket.read_timeout().unwrap(), Some(IO_TIMEOUT));
+    assert_eq!(socket.write_timeout().unwrap(), Some(IO_TIMEOUT));
+    let fixture = Fixture::load();
+    let tls = open_tls(address, client_config(&fixture, None), IO_TIMEOUT).expect("a connection");
+    assert_eq!(tls.stream().sock.read_timeout().unwrap(), Some(IO_TIMEOUT));
+    assert_eq!(tls.stream().sock.write_timeout().unwrap(), Some(IO_TIMEOUT));
+}
+
+#[test]
+fn a_peer_that_closes_before_the_handshake_is_a_refusal() {
+    let (listener, address) = listener();
+    let fixture = Fixture::load();
+    let presentation = Presentation::leaf("client_ed25519");
+    let mut tls = open_tls(
+        address,
+        client_config(&fixture, Some(&presentation)),
+        IO_TIMEOUT,
+    )
+    .expect("a connection");
+    // The kernel completed the connection; accepting and dropping it
+    // closes it before the client's first byte is read.
+    drop(listener.accept().expect("the connection"));
+    let result = tls.exchange(&Request::get("/v1/admin/operators"));
+    assert!(matches!(result, Err(HttpError::Refused(_))), "{result:?}");
+}
+
+#[test]
+fn a_peer_that_never_answers_times_out_and_is_no_refusal() {
+    let (listener, address) = listener();
+    let fixture = Fixture::load();
+    // A short bound: the read below must end by it, not by any reply.
+    let bound = Duration::from_millis(200);
+    let mut tls = open_tls(address, client_config(&fixture, None), bound).expect("a connection");
+    let (_held, _) = listener.accept().expect("the connection");
+    let result = tls.exchange(&Request::get("/v1/admin/operators"));
+    assert!(matches!(result, Err(HttpError::TimedOut(_))), "{result:?}");
+}
