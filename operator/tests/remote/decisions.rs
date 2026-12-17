@@ -14,7 +14,7 @@
 //!   the flags not the read's, the operation not pending) never makes the
 //!   second connection, nor does another instance, a `Connection: close`
 //!   on the instance read or an operation read of another shape on the
-//!   first;
+//!   first, nor does a review that cannot be shown (exit 3);
 //! - on the second connection: another end-entity certificate, a silent
 //!   server or one without ALPN is exit 6, nothing sent; its instance
 //!   read's refusal or another instance is exit 1, its `Connection: close`
@@ -29,12 +29,15 @@
 //!
 //! Each test names, in a comment, the mutants it kills.
 
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use skyoauth_operator::remote::{
     Decision, DecisionKind, Endpoint, ExpectedRevision, InstanceId, Mismatch, NotSent, Object,
-    PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step, Value, Waits,
-    decide, recomputed_digest,
+    PathValue, ReadFailure, Remote, RemoteError, RequestDigest, ServerName, Step,
+    TRUST_SOURCE_KINDS, Value, Waits, decide, recomputed_digest,
 };
 
 use super::{
@@ -115,6 +118,17 @@ struct Decided {
 /// Runs `decision` within `waits` against a server whose connections are
 /// served by `scripts` in turn.
 fn decide_with(decision: &Decision, waits: Waits, scripts: Vec<Script>) -> Decided {
+    decide_reviewing(decision, waits, scripts, None)
+}
+
+/// As [`decide_with`], the review failing with `review_error` when given
+/// (after it was recorded).
+fn decide_reviewing(
+    decision: &Decision,
+    waits: Waits,
+    scripts: Vec<Script>,
+    review_error: Option<io::ErrorKind>,
+) -> Decided {
     let fixture = fixture();
     let tls = client(&fixture, "client_ed25519");
     let server = Server::start_each(scripts);
@@ -135,7 +149,10 @@ fn decide_with(decision: &Decision, waits: Waits, scripts: Vec<Script>) -> Decid
     let result = decide(
         &remote,
         decision,
-        &mut |operation| reviewed.push(text_of(operation)),
+        &mut |operation| {
+            reviewed.push(text_of(operation));
+            review_error.map_or(Ok(()), |kind| Err(RemoteError::NotReviewed(kind)))
+        },
         &mut |step| steps.push(step),
     );
     assert!(start.elapsed() < TEST_WAIT);
@@ -546,6 +563,15 @@ fn unchanged(error: &RemoteError) {
 fn an_approves_answer_is_checked_by_the_operations_kind() {
     let shape = RemoteError::WriteFailed(ReadFailure::Shape);
     let source = shared_body("trust_source");
+    // The cases follow the code's list of the kinds with a read: the
+    // tenant operation's kind is one, the instance operation's is not.
+    let of_kinds = |operation: String| {
+        TRUST_SOURCE_KINDS
+            .iter()
+            .any(|kind| operation.contains(&format!(r#""kind":"{kind}""#)))
+    };
+    assert!(of_kinds(tenant_operation()));
+    assert!(!of_kinds(instance_operation()));
     for (decision, operation, answer, outcome) in [
         // A policy change: not the approve's answer at all.
         (
@@ -645,6 +671,47 @@ fn a_first_connection_that_fails_never_makes_the_second() {
         assert!(!error.is_unknown());
         assert!(decided.reviewed.is_empty(), "{outcome:?}");
         assert!(!decided.seen[1].handshake, "{outcome:?}");
+    }
+}
+
+// Mutants: the review's error ignored (the second connection made, the
+// decision sent), or taken as another error than the review's.
+#[test]
+fn a_review_that_cannot_be_shown_never_makes_the_second() {
+    let fixture = fixture();
+    let cancel = Decision {
+        tenant: None,
+        operation: value("op_instance_1"),
+        kind: DecisionKind::Cancel,
+    };
+    for decision in [good_approve(), cancel] {
+        let decided = decide_reviewing(
+            &decision,
+            WAITS,
+            vec![
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![
+                        kept_identity(INSTANCE),
+                        response("200 OK", &instance_operation()),
+                    ]),
+                ),
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![kept_identity(INSTANCE), response("200 OK", "{}")]),
+                ),
+            ],
+            Some(io::ErrorKind::BrokenPipe),
+        );
+        let error = decided.result.unwrap_err();
+        assert_eq!(error, RemoteError::NotReviewed(io::ErrorKind::BrokenPipe));
+        assert!(!error.is_refusal() && !error.is_unknown());
+        assert_eq!(
+            error.to_string(),
+            "the decision was not sent: its review cannot be written (broken pipe)"
+        );
+        assert_eq!(decided.reviewed.len(), 1);
+        assert!(!decided.seen[1].handshake);
     }
 }
 

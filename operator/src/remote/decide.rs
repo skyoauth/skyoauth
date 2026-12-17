@@ -7,7 +7,9 @@
 //!    (`GET .../operations/{operation}`, its 200 of the operation's exact
 //!    shape, [`Object::operation`], else exit 6), the connection's last,
 //!    so its answer may close the connection. The operation
-//!    is shown for review (the caller's `review`, before any check), then
+//!    is shown for review (the caller's `review`, before any check; if it
+//!    cannot be shown, [`RemoteError::NotReviewed`], exit 3, and the
+//!    decision is not sent), then
 //!    an approve checks it: the digest recomputed from its envelope
 //!    ([`recomputed_digest`], the preimage of public-api OQ-API-14) must
 //!    equal both its `request_digest` and `--request-digest`, its
@@ -262,18 +264,21 @@ impl Decision {
 /// the operation read and its review and checks on the first, the
 /// decision after the instance read on the second, whose server
 /// certificate must be the first's. `review` is shown the operation as
-/// read, before any check; `progress` is told each step as it starts.
-/// The checked answer's members ([`Decision::answer`]).
+/// read, before any check; its error (the caller's
+/// [`RemoteError::NotReviewed`] when the review cannot be shown) ends the
+/// decision before the second connection. `progress` is told each step
+/// as it starts. The checked answer's members ([`Decision::answer`]).
 ///
 /// # Errors
 ///
 /// [`RemoteError`]: a refusal (exit 1, the review's mismatches included),
-/// a write's unknown outcome ([`RemoteError::is_unknown`], exit 5), else
-/// exit 6: nothing was changed.
+/// a review that could not be shown ([`RemoteError::NotReviewed`], exit
+/// 3), a write's unknown outcome ([`RemoteError::is_unknown`], exit 5),
+/// else exit 6: nothing was changed.
 pub fn decide(
     remote: &Remote<'_>,
     decision: &Decision,
-    review: &mut dyn FnMut(&Object),
+    review: &mut dyn FnMut(&Object) -> Result<(), RemoteError>,
     progress: &mut dyn FnMut(Step),
 ) -> Result<Object, RemoteError> {
     let deadline = Deadline::new(remote.waits);
@@ -292,7 +297,8 @@ pub fn decide(
         progress,
     )?;
     let operation = Object::operation(body.as_bytes(), tenant, &decision.operation)?;
-    review(&operation);
+    // The review must be shown before the decision can be sent.
+    review(&operation)?;
     decision.check(&operation)?;
     let kind = text(&operation, "kind").unwrap_or_default().to_owned();
     let certificate = first.end_entity().map(<[u8]>::to_vec);

@@ -130,7 +130,9 @@ const EXIT_USAGE: u8 = 2;
 /// be read, `--out` exists or could not be created or written, or the
 /// output could not be written (whatever the command's result was but 5;
 /// after a write that succeeded, the message says what was committed: also
-/// after an issue whose `--out` cannot then be written).
+/// after an issue whose `--out` cannot then be written). A remote decision
+/// whose review cannot be written on standard error stops there: the
+/// decision is not sent, and its message does not say it committed.
 const EXIT_IO: u8 = 3;
 
 /// `verify-challenge`: every given check passed, but the replacement is not

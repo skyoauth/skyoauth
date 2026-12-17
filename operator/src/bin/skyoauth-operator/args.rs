@@ -282,7 +282,8 @@ approve, the operation's request_digest recomputed from its members must
 equal both its own and --request-digest (43 characters of unpadded
 base64url), its expected_revision must equal --expected-revision (an
 integer from 0, in its shortest form), and its outcome must be pending,
-else the command exits 1 and the decision is not sent. The second
+else the command exits 1 and the decision is not sent; a review that
+cannot be written is exit 3, the decision not sent. The second
 connection must show the server's same end-entity certificate, byte for
 byte, else exit 6 and nothing is sent on it; it reads the instance
 identity again (another instance ID or an error of the catalogue: exit 1;

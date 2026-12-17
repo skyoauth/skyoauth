@@ -914,7 +914,7 @@ or any other 503 (no `Retry-After`, a duplicate, another value) is 5
 | `instance_id` mismatch; the write is never sent | 1 |
 | a read command's request, sent or not | 6 |
 | a write, before any of its bytes is handed to the socket | 6 |
-| a write, once any of its bytes was handed to the socket (`write_tls` returned more than zero for a record that carries it), until its response is parsed | 5 |
+| a write, once any of its bytes was handed to the socket (`write_tls` returned more than zero for a record that carries it), until its response is parsed; as built, also once a `write_tls` took part of a `KeyUpdate` reply queued ahead of its first record (a conservative exception: [S9b PR 1b-a, the writes, as built](#s9b-pr-1b-a-the-writes-as-built), "Sent") | 5 |
 | after a complete, parsed response to the write: nothing more is awaited | (the write's result) |
 
 **S9b: sending a write in turns** (lead, 2026-12-17; PR 1b). `rustls`
@@ -996,7 +996,7 @@ and [Exit codes](#exit-codes), applied):
 | 0 | A read answered; a write applied (a 2xx of the exact applied shape); a gated write left pending (lead interim, below); an operator disable or a credential revocation that finds the row already disabled or revoked ([Reconcile first](#reconcile-first), Updates). |
 | 1 | Refused. A 4xx of the closed catalogue with its own status (`unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_request` 400, `stale_revision`, `conflict`, `not_approvable`, `tenant_disabled` 409, `widening_not_acknowledged` 422), after a read or a write (except a `stale_revision` on an operator disable or a credential revocation that finds the row already disabled or revoked: 0, above); after a read also `server_error` 500 and `auth_unavailable` 503, as D2 does for `preview` and `status`; after a write `auth_unavailable` 503 with exactly one `Retry-After` field of value `1` ([HTTP](#http)), "not applied, retry later" (lead, 2026-12-12: the server sends it only when nothing was applied, [Timeouts](#timeouts); never replayed automatically). An `instance_id` mismatch, a key refused (algorithm, PEM form, `keys_match`), an approve whose digest does not match, or whose operation read's `expected_revision` or `outcome` does not ([D3 gated writes](#d3-gated-writes)), a `--body` file that fails the client's syntax check ([HTTP](#http), JSON bodies). An operator disable or a credential revocation answered 409 `stale_revision` whose re-read still shows the row enabled: the message `unexpected state: still enabled after stale_revision`, the row printed, no retry ([Reconcile first](#reconcile-first), Updates). Nothing was written. |
 | 2 | Usage: as D1; also a path value outside the path-value allowlist, an `--instance-id` that is not a UUID, a non-UTF-8 argument, a wait out of range, a `--request-digest` that is not canonical unpadded base64url of 32 bytes (43 characters) **(pick)**, an `--expected-revision` that is not a decimal integer from 0 to 2^63 - 1 in its shortest form **(pick)**, a flag the command does not take ([Commands](#commands)), and a key source not supported in M1a, before any file is read, as D2's Q7. Once the `--body` file is read, a file whose object already names `expected_revision` or `acknowledge_widening` given by its flag, or that names `acknowledge_widening` at all (lead ruling, 2026-12-17; [Commands](#commands)), nothing sent. Deferred with macOS and Windows support (Who decided what), kept for when it returns: the file key source is accepted on Windows (option (b), decided: the user, 2026-12-11, relayed by the lead), so no `remote` command exits 2 for its platform. |
-| 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2). |
+| 3 | I/O: as D1; `--ca`, `--cert`, `--key` or `--body` missing, unreadable, over its limit, a symbolic link, or (the key on Unix) not owned by the effective user or not of mode 0600 exactly; the output cannot be written (after a success the message says what succeeded, as D2; a decision's review that cannot be written is exit 3 before the decision is sent, its message never saying it committed: [as built](#s9b-pr-1b-a-the-writes-as-built), "The flow"). |
 | 4 | Not used: `verify-challenge` only. |
 | 5 | The outcome of a write is unknown: the write was sent and then the connection failed, timed out or ended before a complete response; or the response was `server_error` 500 (conservative, lead 2026-12-03, though the catalogue says nothing was written) or `auth_unavailable` 503 without exactly one `Retry-After: 1` (none, a duplicate or another value; a write 503 with exactly one `Retry-After: 1` is 1, lead 2026-12-12, superseding the 2026-12-03 "503 is 5" for it); or a status or code outside `_wire/errors.v1.json`, a status and code that do not match, a malformed response or a 2xx of an unknown shape. Reconcile first (below). Also, as D2, a write that committed but that no channel could report. |
 | 6 | Nothing was changed: no request byte was sent (resolve, connect, handshake, a client check, the total wait), or a read before the write failed so the write was never sent, or a read command's response failed after it was sent (malformed, cut off, outside the catalogue, a mismatched pair). Not a catalogue error after a read: that, 500 and 503 included, is 1. The same command may be run again. |
@@ -1276,9 +1276,14 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   operations get` checks it. Every member of the operation is printed on
   standard error, `skyoauth-operator: review: NAME: value` in the
   response's order (as a `get` prints them), before any check, for the
-  three decisions. For an approve, then, in this order: the
-  `request_digest` recomputed from the read (OQ-API-14) must equal the
-  read's own, then `--request-digest`, the read's `expected_revision`
+  three decisions, then flushed. The review is required before the
+  decision: if its write or flush fails, the command exits 3 (the output
+  that cannot be written) before the second connection is made, nothing
+  sent, and its message says "the decision was not sent: its review
+  cannot be written (KIND)", never that anything committed (lead,
+  2026-12-17, second review of PR #417). For an approve, then, in this
+  order: the `request_digest` recomputed from the read (OQ-API-14) must
+  equal the read's own, then `--request-digest`, the read's `expected_revision`
   must equal `--expected-revision` (its text, compared with the flag's
   shortest form), and its `outcome` must be `pending`; the first that
   does not is exit 1 ("the decision was not sent: the operation is not
@@ -1352,7 +1357,15 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   stream or a TLS alert while sending is exit 5 without that read" was
   wrong and is dropped: a send sees neither, only the socket's error,
   which that read follows.) A write interrupted by a signal is written
-  again.
+  again. **A conservative exception** (lead, 2026-12-17, review of PR
+  #417): when the server sent a `KeyUpdate` asking for one, `rustls`
+  queues the client's reply ahead of the request's first record, and the
+  first `write_tls` that returns more than zero counts as sent even when
+  it took only bytes of that reply: a failure then is exit 5 where the
+  phase table's "a record that carries it" says 6. The client does not
+  tell control traffic apart: 5 is the safe side (reconcile, never
+  repeat blindly). The test
+  `a_write_that_sent_only_a_key_update_reply_is_sent` pins it.
 - **The connect budget**: each address is given the time left divided by
   the addresses not yet tried, at least 1 ms, so one that hangs leaves
   the others their time (reads and writes alike).
@@ -1402,7 +1415,11 @@ syntax check. Where the note was silent, PR 1b-a decided **(pick)**:
   failure before the write exit 6 (above, and [Exit codes](#exit-codes)
   as built); the approve's `object` is checked by the operation's kind;
   the time left is checked just before the first write; the false
-  sentence on an end of stream while sending is dropped.
+  sentence on an end of stream while sending is dropped. From the
+  second review of the PR: a review that cannot be written is exit 3,
+  the decision not sent ("The flow", above); a write whose first bytes
+  were only a `KeyUpdate` reply counts as sent, a conservative exception
+  ("Sent", above, and the phase table of [Timeouts](#timeouts)).
 
 ## S9c, the signer seam
 

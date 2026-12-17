@@ -275,6 +275,7 @@ fn an_approves_object_is_checked_by_the_operations_kind() {
         "egress_allowlist_entry_create",
         "a_kind_not_known",
     ] {
+        assert!(!TRUST_SOURCE_KINDS.contains(&kind), "{kind}");
         for object in ["{}", r#"{"a":1}"#, source.as_str()] {
             let shown = tenant_approve.answer(kind, 200, &answer(object)).unwrap();
             assert_eq!(

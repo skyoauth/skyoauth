@@ -790,6 +790,36 @@ fn a_write_is_sent_from_its_first_byte_taken() {
     }
 }
 
+// The conservative exception of the as-built "Sent" (lead, 2026-12-17,
+// review of PR #417): the client's reply to the server's `KeyUpdate` is
+// queued ahead of the request's first record, and a `write_tls` that took
+// only part of that reply already counts as sent: a failure then is exit
+// 5, not 6. No control traffic is told apart. Pins the documented
+// behaviour; a mutant that tells it apart would fail here.
+#[test]
+fn a_write_that_sent_only_a_key_update_reply_is_sent() {
+    let (mut connection, mut server) = pair();
+    server.refresh_traffic_keys().unwrap();
+    assert!(pass(server.deref_mut(), connection.deref_mut()));
+    let mut session = Session {
+        connection,
+        socket: Answering::new(5, io::ErrorKind::BrokenPipe, Vec::new()),
+        deadline: waits(),
+        host: "localhost:8443".to_owned(),
+    };
+    let result = session.write(&write_request(b"{}".to_vec()), &mut |_| {});
+    // The five bytes are the header of the reply's record (application
+    // data, TLS 1.2 on the wire, 22 bytes: the `KeyUpdate` and its tag),
+    // not of the request's.
+    assert_eq!(session.socket.written, [0x17, 0x03, 0x03, 0x00, 0x16]);
+    let error = result.unwrap_err();
+    assert_eq!(
+        error,
+        RemoteError::WriteFailed(ReadFailure::Io(io::ErrorKind::BrokenPipe))
+    );
+    assert!(error.is_unknown());
+}
+
 // Mutants: the answer the server sent before it read the whole write (an
 // early 503 or 400) not read after the write failed; such an answer read
 // as exit 6; `auth_unavailable` with `Retry-After: 1` taken for unknown,

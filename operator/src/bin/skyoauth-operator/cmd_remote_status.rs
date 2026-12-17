@@ -45,7 +45,9 @@
 //! ([`decide`]) and prints the answer's members then `result: applied`.
 //! Exit 5 when the
 //! decision was sent and its outcome is unknown, with the read that
-//! reconciles it.
+//! reconciles it. A review that cannot be written (standard error, its
+//! write or its flush) is exit 3 before the second connection: the
+//! decision is not sent, and the message does not say it committed.
 
 use std::io::{self, Write as _};
 
@@ -191,9 +193,10 @@ pub fn run_decide(flags: &RemoteDecide) -> Outcome {
 
 /// The operation read before a decision, on standard error, one line per
 /// member in the response's order, its strings quoted (the plan's
-/// canonical text included). Best effort: a line that cannot be written
-/// changes nothing; the result is reported on its own.
-fn review(operation: &Object) {
+/// canonical text included), flushed. Its error, of the write or of the
+/// flush, stops the decision before the second connection: the review is
+/// required before the decision is sent (exit 3).
+fn review(operation: &Object) -> Result<(), RemoteError> {
     let mut lines = String::new();
     for (name, value) in operation.members() {
         lines.push_str(&format!(
@@ -202,14 +205,17 @@ fn review(operation: &Object) {
         ));
     }
     let mut stderr = io::stderr().lock();
-    let _ = stderr
+    stderr
         .write_all(lines.as_bytes())
-        .and_then(|()| stderr.flush());
+        .and_then(|()| stderr.flush())
+        .map_err(|err| RemoteError::NotReviewed(err.kind()))
 }
 
 /// The failure of a decision: exit 1 for a refusal, with the hint of a
 /// `not_approvable` or a `stale_revision`; exit 5 when it was sent and its
-/// outcome is unknown, with the read that reconciles it; else 6.
+/// outcome is unknown, with the read that reconciles it; exit 3 when its
+/// review could not be written (nothing was sent, so nothing committed);
+/// else 6.
 fn decided(decide: &Decide, error: RemoteError) -> Failure {
     let name = decide.name();
     let action = name.rsplit(' ').next().unwrap_or(name);
@@ -229,6 +235,7 @@ fn decided(decide: &Decide, error: RemoteError) -> Failure {
         ));
     }
     match error {
+        RemoteError::NotReviewed(_) => Failure::Io(message),
         RemoteError::Refused("not_approvable") => Failure::Refused(message).with_line(&format!(
             "if an earlier {action} of this operation may have committed, read the operation's \
              outcome (remote operations get)"

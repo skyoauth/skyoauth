@@ -308,6 +308,10 @@ pub enum RemoteError {
     /// decision requires (an approve's digest, revision or outcome): the
     /// decision is never sent, exit 1.
     Mismatch(Mismatch),
+    /// The operation read before a decision could not be shown for review
+    /// (its output failed, of this kind): the decision is never sent, exit
+    /// 3, as an output that cannot be written.
+    NotReviewed(io::ErrorKind),
     /// A write was not sent (no `write_tls` of it returned more than
     /// zero): exit 6.
     WriteNotSent(NotSent),
@@ -327,7 +331,8 @@ pub enum RemoteError {
 
 impl RemoteError {
     /// Whether the error is a refusal (exit 1); else, unless the outcome of
-    /// a write is unknown ([`RemoteError::is_unknown`], exit 5), nothing
+    /// a write is unknown ([`RemoteError::is_unknown`], exit 5) or a review
+    /// could not be shown ([`RemoteError::NotReviewed`], exit 3), nothing
     /// was changed (exit 6).
     #[must_use]
     pub const fn is_refusal(&self) -> bool {
@@ -395,6 +400,10 @@ impl fmt::Display for RemoteError {
             ),
             // The first connection's reads were sent: the decision was not.
             Self::Mismatch(mismatch) => write!(f, "the decision was not sent: {mismatch}"),
+            Self::NotReviewed(kind) => write!(
+                f,
+                "the decision was not sent: its review cannot be written ({kind})"
+            ),
             Self::WriteNotSent(not_sent) => write!(f, "the write was not sent: {not_sent}"),
             Self::WriteFailed(failure) => {
                 f.write_str("the write was sent, but ")?;

@@ -10,9 +10,11 @@
 //! lines: 1 with its hint (`not_approvable`, `stale_revision`), 1 for a
 //! review that does not match ("the decision was not sent"), 5 with the
 //! read that reconciles it, 6 for another certificate on the second
-//! connection, and 3 with the line that it committed when its output
-//! cannot be written. Every run is checked as `super::remote::remote`
-//! checks one: the endpoint, a path and the key file never printed.
+//! connection, 3 with the line that it committed when its output cannot be
+//! written, and 3 with nothing sent when its review cannot be written on
+//! standard error (standard output working). Every run is checked as
+//! `super::remote::remote` checks one: the endpoint, a path and the key
+//! file never printed.
 
 use std::ffi::OsString;
 
@@ -208,6 +210,7 @@ fn the_help_shows_the_decisions() {
         "another instance ID or an error of the catalogue: exit 1;\nany other failure: exit 6, \
          the decision not sent",
         "for a trust\nsource operation, a trust source of the tenant",
+        "a review that\ncannot be written is exit 3, the decision not sent.",
         "6 nothing was changed: the request was not sent (a remote decision: the\ndecision was \
          not sent)",
     ] {
@@ -512,5 +515,50 @@ mod unix {
                 std::io::ErrorKind::BrokenPipe
             )
         );
+    }
+
+    // Mutants: the review's write or flush error ignored (the decision sent
+    // without its review shown, exit 0), or taken as exit 6 or 5.
+    #[test]
+    fn a_decision_whose_review_fails_is_exit_3_and_not_sent() {
+        for (command, flags) in DECISIONS {
+            let fixture = tls_fixture();
+            let files = Files::new(&fixture, "client_ed25519");
+            let server = Server::start_each(vec![
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![
+                        kept_identity(INSTANCE),
+                        response("200 OK", &operation()),
+                    ]),
+                ),
+                Script::Tls(
+                    good_server(&fixture),
+                    Reply::Exchanges(vec![
+                        kept_identity(INSTANCE),
+                        response("200 OK", r#"{"id":"op_instance_1","outcome":"cancelled"}"#),
+                    ]),
+                ),
+            ]);
+            let host = server.endpoint();
+            let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+            let arguments = decision(command, &host, [&paths[0], &paths[1], &paths[2]], flags);
+            // Standard error a pipe whose reading end is closed; standard
+            // output works.
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_skyoauth-operator"))
+                .args(&arguments)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(writer)
+                .output()
+                .unwrap();
+            let seen = server.seen_each();
+            assert_eq!(output.status.code(), Some(3), "{command}");
+            assert!(output.stdout.is_empty(), "{command}");
+            assert!(!seen[1].handshake, "{command}");
+            assert!(seen[1].requests.is_empty(), "{command}");
+        }
     }
 }
