@@ -970,17 +970,12 @@ mod tests {
 
     /// The committed ML-DSA keys are PKCS#8 version 0 in the seed form (the
     /// `[0]` seed of 32 octets, no public key, 54 bytes of DER, RFC 9881):
-    /// `aws-lc-rs` loads them into a signing key of the matching scheme, and
-    /// today the audit sink takes such a client key (the tasks row "Audit
-    /// sink: refuse or pin ML-DSA client keys" decides whether it should).
-    /// This pins what is true now: if a dependency upgrade stops loading
-    /// the seed form, or the sink starts refusing the key, this fails and
-    /// the row is the place to decide.
+    /// `aws-lc-rs` loads each into a signing key of the matching scheme and
+    /// no other. The sink's own use of such a key is the next test.
     #[test]
-    fn an_ml_dsa_seed_form_key_loads_and_the_sink_takes_it_today() {
+    fn an_ml_dsa_seed_form_key_loads_into_a_signing_key_of_its_scheme() {
         use tokio_rustls::rustls::{SignatureScheme, crypto::aws_lc_rs::default_provider};
         let fixture = Fixture::load();
-        let ca = fixture.certificate("server_ca");
         for (name, scheme) in [
             ("client_mldsa44", SignatureScheme::ML_DSA_44),
             ("client_mldsa65", SignatureScheme::ML_DSA_65),
@@ -1001,13 +996,25 @@ mod tests {
             ] {
                 assert!(key.choose_scheme(&[other]).is_none(), "{name}: {other:?}");
             }
-            // The sink's client configuration takes it, with a chain whose
-            // leaf matches the key.
+        }
+    }
+
+    /// Today the audit sink takes an ML-DSA client key (the three client
+    /// leaves; `server_localhost_mldsa65` is a server key, issued by
+    /// `server_ca`, and is not a client chain): the tasks row "Audit sink:
+    /// refuse or pin ML-DSA client keys" decides whether it should. This
+    /// pins what is true now: if the sink starts refusing the key, this
+    /// fails and the row is the place to decide.
+    #[test]
+    fn the_sink_takes_an_ml_dsa_client_key_today() {
+        let fixture = Fixture::load();
+        let ca = fixture.certificate("server_ca");
+        for name in ["client_mldsa44", "client_mldsa65", "client_mldsa87"] {
             let chain = fixture.certificate(name) + &fixture.certificate("client_ca");
             let config = with_files(
                 Some(ca.as_bytes()),
                 Some(chain.as_bytes()),
-                Some(pem.as_bytes()),
+                Some(fixture.private_key(name).as_bytes()),
             )
             .unwrap()
             .unwrap();
@@ -1017,6 +1024,53 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A positive control for the ML-DSA refusals: the committed chain of
+    /// `client_ed25519_mldsa_ca` (an Ed25519 leaf signed by the ML-DSA-65
+    /// CA `client_ca_mldsa65`) verifies at the fixture clock with the
+    /// default provider's verifier, so a refusal elsewhere (the admin
+    /// listener's narrowed provider) cannot come from a damaged signature
+    /// in the fixture.
+    #[test]
+    fn the_ml_dsa_ca_signature_verifies_with_the_default_provider() {
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{
+            RootCertStore,
+            crypto::aws_lc_rs::default_provider,
+            pki_types::{CertificateDer, UnixTime, pem::PemObject},
+            server::WebPkiClientVerifier,
+        };
+        let fixture = Fixture::load();
+        let der = |name: &str| {
+            CertificateDer::from_pem_slice(fixture.certificate(name).as_bytes()).unwrap()
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(der("client_ca_mldsa65")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .unwrap();
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_780_272_000));
+        verifier
+            .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
+            .expect("the ML-DSA-65 CA signature verifies");
+        // And not under the unrelated CA: the control can fail.
+        let mut other = RootCertStore::empty();
+        other.add(der("client_ca")).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(other),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .unwrap();
+        assert!(
+            verifier
+                .verify_client_cert(&der("client_ed25519_mldsa_ca"), &[], now)
+                .is_err()
+        );
     }
 
     #[test]
