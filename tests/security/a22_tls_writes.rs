@@ -52,7 +52,7 @@ use skyoauth_service::{
 };
 
 use super::a49_wire::{assert_no_audit_sink, assert_policy_members};
-use super::ledger::{Ledger, assert_unchanged, ledger};
+use super::ledger::{assert_unchanged, changed_tables, ledger};
 use super::tls_fixture::{
     CLIENT_CA_2_REF, CLIENT_CA_REF, DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, ServedListener,
     enroll, exchanges, exchanges_across,
@@ -268,30 +268,6 @@ fn assert_gate_on(policy: &Value, what: &str) {
     assert_eq!(policy["widening_second_approver"], true, "{what}");
     assert_eq!(policy["single_actor_mode"], false, "{what}");
     assert_eq!(policy["revision"], 2, "{what}");
-}
-
-/// The tables whose rows differ between two ledgers, by name.
-fn changed_tables(before: &Ledger, after: &Ledger) -> Vec<String> {
-    assert_eq!(
-        before
-            .tables
-            .iter()
-            .map(|table| &table.0)
-            .collect::<Vec<_>>(),
-        after
-            .tables
-            .iter()
-            .map(|table| &table.0)
-            .collect::<Vec<_>>(),
-        "the schema changed"
-    );
-    before
-        .tables
-        .iter()
-        .zip(&after.tables)
-        .filter(|(before, after)| before != after)
-        .map(|(before, _)| before.0.clone())
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
