@@ -7,7 +7,9 @@
 //! artifacts that must be refused without a panic
 //! (docs/proposals/operator-cli-artifacts.md). `sign` is in [`sign`]; the
 //! online commands, against a fake service on a Unix socket, in [`online`]
-//! (docs/proposals/operator-cli-online.md).
+//! (docs/proposals/operator-cli-online.md); `remote status`, its
+//! connection flags and its credential files, in [`remote`]
+//! (docs/proposals/operator-cli-remote.md, S9a).
 //!
 //! Every run is checked for what it must never do: end in another exit
 //! code than 0 to 4 (0 to 6 for the online commands; a panic is 101),
@@ -18,6 +20,7 @@
 //! Portable: the Unix-only cases are gated.
 
 mod online;
+mod remote;
 mod sign;
 
 use std::{
