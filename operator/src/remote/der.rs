@@ -14,7 +14,9 @@
 //! optional `attributes` and, in version 1 only, the `[1] publicKey`, and
 //! nothing else; inside, the Ed25519 key of exactly 32 octets, or the SEC 1
 //! `ECPrivateKey` of version 1 with a 32-octet scalar, its optional curve
-//! (P-256 only) and public key.
+//! (P-256 only) and public key. Each optional public key (PKCS#8's and
+//! SEC 1's) is a BIT STRING whose contents start with their count of
+//! unused bits, present and at most 7.
 //!
 //! This parse loads no key and derives no public key: the TLS client (the
 //! next part of S9a) loads the key with its provider, compares its public
@@ -81,10 +83,16 @@ pub(crate) fn pkcs8_kind(der: &[u8]) -> Result<KeyKind, KeyRefusal> {
     let (private_key, mut rest) = take(body, OCTET_STRING).ok_or(malformed)?;
     let mut public_key = false;
     for tag in [CONTEXT_0, CONTEXT_1_PRIMITIVE] {
-        if let Some((found, _, after)) = element(rest)
+        if let Some((found, contents, after)) = element(rest)
             && found == tag
         {
-            public_key = tag == CONTEXT_1_PRIMITIVE;
+            // The `[1] publicKey` is an implicitly tagged BIT STRING.
+            if tag == CONTEXT_1_PRIMITIVE {
+                if !is_bit_string_contents(contents) {
+                    return Err(malformed);
+                }
+                public_key = true;
+            }
             rest = after;
         }
     }
@@ -118,7 +126,8 @@ pub(crate) fn pkcs8_kind(der: &[u8]) -> Result<KeyKind, KeyRefusal> {
 
 /// Whether `der` is a SEC 1 (RFC 5915) `ECPrivateKey` of P-256: version 1,
 /// a 32-octet scalar, then only the optional curve (P-256) and the optional
-/// constructed `[1]` public key, which holds one BIT STRING.
+/// constructed `[1]` public key, which holds one BIT STRING whose contents
+/// start with their count of unused bits ([`is_bit_string_contents`]).
 fn p256_private_key(der: &[u8]) -> bool {
     let Some(body) = only(der, SEQUENCE) else {
         return false;
@@ -137,7 +146,15 @@ fn p256_private_key(der: &[u8]) -> bool {
     }
     scalar.len() == P256_SCALAR_OCTETS
         && (rest.is_empty()
-            || only(rest, CONTEXT_1).is_some_and(|key| only(key, BIT_STRING).is_some()))
+            || only(rest, CONTEXT_1)
+                .is_some_and(|key| only(key, BIT_STRING).is_some_and(is_bit_string_contents)))
+}
+
+/// Whether `contents` can be a BIT STRING's contents (X.690 8.6.2): a first
+/// octet, the count of unused bits in the last octet, that is present and
+/// at most 7.
+fn is_bit_string_contents(contents: &[u8]) -> bool {
+    contents.first().is_some_and(|unused| *unused <= 7)
 }
 
 /// Whether `der` is one whole DER `SEQUENCE` and nothing after it: the
@@ -464,6 +481,54 @@ mod tests {
         }
         for (name, der) in cases {
             assert_eq!(pkcs8_kind(&der), Err(KeyRefusal::Malformed), "{name}");
+        }
+    }
+
+    // Mutants: `is_bit_string_contents` dropped from the PKCS#8 `[1]
+    // publicKey` or from the SEC 1 `[1]` wrapper's BIT STRING (an empty
+    // one, or a count of unused bits over 7, taken); its bound off by one
+    // (`< 7`, or `<= 8`).
+    #[test]
+    fn a_public_key_bit_string_starts_with_its_unused_bits() {
+        let key = tlv(OCTET_STRING, &[7; 32]);
+        let attributes = tlv(CONTEXT_0, &tlv(SEQUENCE, &[]));
+        let outer = |contents: &[u8]| {
+            let public_key = tlv(CONTEXT_1_PRIMITIVE, contents);
+            [
+                pkcs8_with(&[1], ID_ED25519, &[], &key, &public_key),
+                pkcs8_with(
+                    &[1],
+                    ID_ED25519,
+                    &[],
+                    &key,
+                    &[&attributes[..], &public_key].concat(),
+                ),
+            ]
+        };
+        let sec1 = |contents: &[u8]| sec1_with_wrapper(&tlv(BIT_STRING, contents));
+        // The largest count, 7, taken in both places.
+        for der in outer(&[7, 9, 9]) {
+            assert_eq!(pkcs8_kind(&der), Ok(KeyKind::Ed25519));
+        }
+        assert_eq!(pkcs8_kind(&sec1(&[7, 4, 1])), Ok(KeyKind::EcdsaP256));
+        for (name, contents) in [
+            ("no count", &[][..]),
+            ("a count of 8", &[8, 9, 9]),
+            ("a count of 8 alone", &[8]),
+            ("a count of 255", &[0xff, 9]),
+        ] {
+            for der in outer(contents) {
+                assert_eq!(
+                    pkcs8_kind(&der),
+                    Err(KeyRefusal::Malformed),
+                    "PKCS#8 publicKey: {name}"
+                );
+            }
+            assert_eq!(
+                pkcs8_kind(&sec1(contents)),
+                Err(KeyRefusal::Malformed),
+                "SEC 1 publicKey: {name}"
+            );
         }
     }
 
