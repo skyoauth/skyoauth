@@ -37,9 +37,10 @@
 //! - [`get_administrative_operation`] reads one row of a tenant (or of the
 //!   instance) of given kinds, and of a given actor if any, without a
 //!   lock, and [`list_open_administrative_operations`]
-//!   one page of a tenant's (or the instance's) open rows of given kinds:
-//!   the reads under the operation read path of [`crate::operation`]
-//!   (OQ-API-14, D4 of the M1a lead decisions). They authorize no one.
+//!   one page of a tenant's (or the instance's) open rows of given kinds,
+//!   bounded by a fetch budget, and whether more follow: the reads under
+//!   the operation read path of [`crate::operation`] (OQ-API-14, D4 of the
+//!   M1a lead decisions). They authorize no one.
 //! - [`consume_administrative_operation`] sets `consumed_at` and the
 //!   `outcome` and advances the revision; [`revoke_administrative_operation`]
 //!   sets `revoked_at` and `revocation_operation_id` together, as the `0005`
@@ -154,7 +155,9 @@
 
 use std::time::SystemTime;
 
-use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction, postgres::PgRow, types::Json};
+use sqlx::{
+    FromRow, PgConnection, PgExecutor, Postgres, Row, Transaction, postgres::PgRow, types::Json,
+};
 
 use crate::algorithm_policy::AlgorithmPolicy;
 
@@ -164,6 +167,7 @@ use super::{
     micros,
     model::{Origin, json, optional_since_epoch, since_epoch, timestamp},
     operator::{AuthorizedOperator, OperatorRequest, OperatorScope, authorize_credential},
+    trust::within,
 };
 
 /// An `administrative_operation` row (`0005`; tasks section 3): an operator
@@ -322,20 +326,16 @@ const GET_OPERATION: &str = concat!(
      AND kind = ANY($3) AND ($4::text IS NULL OR actor_id = $4)"
 );
 
-/// The open operations of `$tenant`, one [`Page`] of them: the predicate of
-/// the `0005` index `administrative_operation_open_by_tenant`, then the
+/// The predicate of the open operations of `$tenant`: the predicate of the
+/// `0005` index `administrative_operation_open_by_tenant`, then the
 /// caller's clock, the kinds and the actor (the second-approver proposal's
 /// read query, D22). `$tenant` is `tenant_id = $1` or `tenant_id IS NULL`
-/// (a second statement for the instance, since `tenant_id = NULL` matches
-/// nothing); the other parameters are numbered from `$first`: the time
-/// (an interval from the epoch), the kinds (`text[]`), the actor or
-/// `NULL`, the cursor or `NULL`, and the limit.
+/// (a second pair of statements for the instance, since `tenant_id = NULL`
+/// matches nothing); the other parameters are the time (an interval from
+/// the epoch), the kinds (`text[]`) and the actor or `NULL`.
 macro_rules! open_operations {
-    ($tenant:literal, $time:literal, $kinds:literal, $actor:literal, $after:literal, $limit:literal) => {
+    ($tenant:literal, $time:literal, $kinds:literal, $actor:literal) => {
         concat!(
-            "SELECT ",
-            operation_columns!(),
-            " FROM administrative_operation WHERE ",
             $tenant,
             " AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at IS NOT NULL \
              AND expires_at > timestamptz 'epoch' + ",
@@ -346,18 +346,65 @@ macro_rules! open_operations {
             $actor,
             "::text IS NULL OR actor_id = ",
             $actor,
-            ") AND (",
-            $after,
-            "::text IS NULL OR id > ",
-            $after,
-            " COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT ",
-            $limit
+            ")"
         )
     };
 }
 
-const OPEN_OF_TENANT: &str = open_operations!("tenant_id = $1", "$2", "$3", "$4", "$5", "$6");
-const OPEN_OF_INSTANCE: &str = open_operations!("tenant_id IS NULL", "$1", "$2", "$3", "$4", "$5");
+/// The probe of [`list_open_administrative_operations`]: the open
+/// operations of `$tenant` ([`open_operations!`]) after the cursor
+/// `$after` (`NULL`: from the first), at most `$limit`, by ID byte-wise,
+/// each row only its ID and its size: the length in bytes of the row as
+/// PostgreSQL writes it as a JSON object (`row_to_json` of the members of
+/// the admin API's operation object, by the same names, the plan as the
+/// JSON string of its text, as that object carries it), plus the length of
+/// its ID as a JSON string. That size is an estimate of the operation's
+/// bytes in the admin API's page, not a bound: it only bounds what is
+/// fetched, and the admin API measures the page it answers itself
+/// (PostgreSQL writes the plan's `jsonb` with a space after each `:` and
+/// `,`, the digest as hex and the expiry as a timestamp, so the estimate is
+/// mostly larger). No row's `jsonb` reaches the caller.
+macro_rules! open_probe {
+    ($tenant:literal, $time:literal, $kinds:literal, $actor:literal, $after:literal, $limit:literal) => {
+        concat!(
+            "SELECT o.id, \
+             (octet_length(row_to_json(o)::text) + octet_length(to_json(o.id)::text))::bigint \
+             FROM (SELECT id, tenant_id, actor_id, kind, request_digest, expected_revision, \
+             expires_at, immutable_plan::text AS plan, outcome, revision \
+             FROM administrative_operation WHERE ",
+            open_operations!($tenant, $time, $kinds, $actor),
+            " AND (",
+            $after,
+            "::text IS NULL OR id > ",
+            $after,
+            " COLLATE \"C\") ORDER BY id COLLATE \"C\" LIMIT ",
+            $limit,
+            ") AS o ORDER BY o.id COLLATE \"C\""
+        )
+    };
+}
+
+/// The rows of [`list_open_administrative_operations`]: every column of the
+/// open operations of `$tenant` ([`open_operations!`], restated, so no row
+/// outside it is ever returned) whose IDs are in `$ids`, by ID byte-wise.
+macro_rules! open_rows {
+    ($tenant:literal, $time:literal, $kinds:literal, $actor:literal, $ids:literal) => {
+        concat!(
+            "SELECT ",
+            operation_columns!(),
+            " FROM administrative_operation WHERE ",
+            open_operations!($tenant, $time, $kinds, $actor),
+            " AND id = ANY(",
+            $ids,
+            ") ORDER BY id COLLATE \"C\""
+        )
+    };
+}
+
+const PROBE_OF_TENANT: &str = open_probe!("tenant_id = $1", "$2", "$3", "$4", "$5", "$6");
+const PROBE_OF_INSTANCE: &str = open_probe!("tenant_id IS NULL", "$1", "$2", "$3", "$4", "$5");
+const ROWS_OF_TENANT: &str = open_rows!("tenant_id = $1", "$2", "$3", "$4", "$5");
+const ROWS_OF_INSTANCE: &str = open_rows!("tenant_id IS NULL", "$1", "$2", "$3", "$4");
 
 /// The operation row, locked for the update the caller makes later.
 const LOCK_OPERATION: &str = concat!(
@@ -475,36 +522,94 @@ pub async fn get_administrative_operation<'e>(
         .ok_or(RegistryError::NotFound)
 }
 
-/// One [`Page`] of the open operations of `tenant_id` (`None`: the
-/// instance), by ID byte-wise, read without a lock: unconsumed, unrevoked,
-/// with an `expires_at` after `now` (so no `approve`, `cancel` or `reject`
-/// row, which has none, and no expired one), of one of `kinds` (byte-wise)
-/// and, when `actor_id` is given, of that actor (the second-approver
-/// proposal's read query, D22; its index is `0005`'s
-/// `administrative_operation_open_by_tenant`). `now` is floored to a whole
-/// microsecond; one outside the `0007` range is [`RegistryError::Other`]
-/// before any statement runs.
-pub async fn list_open_administrative_operations<'e>(
-    executor: impl PgExecutor<'e>,
+/// The operations [`list_open_administrative_operations`] fetched, by ID,
+/// and whether an open operation of the same predicate follows the last of
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOperations {
+    pub operations: Vec<AdministrativeOperation>,
+    /// A further open operation exists after the last one fetched: the
+    /// fetch was cut by its budget, or it is full and one follows. Never
+    /// set on an empty fetch.
+    pub more: bool,
+}
+
+/// The leading open operations of `tenant_id` (`None`: the instance), by
+/// ID byte-wise after the cursor of `page`, read without a lock:
+/// unconsumed, unrevoked, with an `expires_at` after `now` (so no
+/// `approve`, `cancel` or `reject` row, which has none, and no expired
+/// one), of one of `kinds` (byte-wise) and, when `actor_id` is given, of
+/// that actor (the second-approver proposal's read query, D22; its index is
+/// `0005`'s `administrative_operation_open_by_tenant`). At most
+/// `page.limit()`, and while the running sum of their sizes stays at most
+/// `fetch_budget`, but always the first, whatever its size: a size is
+/// PostgreSQL's estimate, the length of `row_to_json` of the admin API
+/// operation object's members (the plan as its text) plus that of the ID
+/// as a JSON string. [`OpenOperations::more`] says
+/// whether an open operation follows the last one fetched. The estimate
+/// only bounds what is fetched (a page of 500 operations whose plans run
+/// to tens of KiB would otherwise load tens of MiB); it does not bound the
+/// page: the admin API measures each operation's object as it writes it and
+/// leaves out the trailing operations that would take the page body over
+/// its budget. `now` is floored to a whole microsecond; one outside the
+/// `0007` range is [`RegistryError::Other`] before any statement runs.
+///
+/// Two statements on `connection`: the probe reads the IDs and sizes of up
+/// to `page.limit() + 1` operations (the extra one only says whether more
+/// follow), and the rows statement then the fetched operations by ID,
+/// under the same predicate, so no plan past the bound is fetched. The
+/// caller runs both in one `REPEATABLE READ` transaction to read one
+/// snapshot (the admin API's operation lists do). Takes no lock and writes
+/// nothing.
+pub async fn list_open_administrative_operations(
+    connection: &mut PgConnection,
     tenant_id: Option<&str>,
     kinds: &[&str],
     actor_id: Option<&str>,
     now: SystemTime,
     page: Page<'_>,
-) -> Result<Vec<AdministrativeOperation>, RegistryError> {
+    fetch_budget: i64,
+) -> Result<OpenOperations, RegistryError> {
     let now = since_epoch(now)?;
-    let query = match tenant_id {
-        Some(tenant_id) => sqlx::query_as(OPEN_OF_TENANT).bind(tenant_id),
-        None => sqlx::query_as(OPEN_OF_INSTANCE),
+    let probe = match tenant_id {
+        Some(tenant_id) => sqlx::query_as(PROBE_OF_TENANT).bind(tenant_id),
+        None => sqlx::query_as(PROBE_OF_INSTANCE),
     };
-    Ok(query
+    let probe: Vec<(String, i64)> = probe
         .bind(now)
         .bind(kinds)
         .bind(actor_id)
         .bind(page.after_id())
-        .bind(i64::from(page.limit()))
-        .fetch_all(executor)
-        .await?)
+        .bind(i64::from(page.limit()) + 1)
+        .fetch_all(&mut *connection)
+        .await?;
+    let taken = within(
+        probe.iter().map(|(_, size)| *size),
+        page.limit(),
+        fetch_budget,
+    );
+    if taken == 0 {
+        return Ok(OpenOperations {
+            operations: Vec::new(),
+            more: false,
+        });
+    }
+    let ids: Vec<&str> = probe[..taken].iter().map(|(id, _)| id.as_str()).collect();
+    let rows = match tenant_id {
+        Some(tenant_id) => sqlx::query_as(ROWS_OF_TENANT).bind(tenant_id),
+        None => sqlx::query_as(ROWS_OF_INSTANCE),
+    };
+    let operations = rows
+        .bind(now)
+        .bind(kinds)
+        .bind(actor_id)
+        .bind(&ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    Ok(OpenOperations {
+        operations,
+        more: taken < probe.len(),
+    })
 }
 
 /// Sets the operation's `consumed_at` to `now` and its `outcome`, advances
@@ -870,6 +975,57 @@ mod tests {
             assert!(statement.contains("revision = revision + 1"), "{statement}");
             assert!(!statement.contains("now()"), "{statement}");
         }
+    }
+
+    /// The open operations' probe returns each row's ID and size only, the
+    /// plan as its text, after the cursor and at most the limit; the rows
+    /// statement restates the whole predicate of the probe, so it returns
+    /// no row the probe could not have listed, and takes the IDs as an
+    /// array. The instance's pair is the tenant's with `tenant_id IS NULL`
+    /// and its parameters numbered one lower.
+    #[test]
+    fn the_open_operation_statements_share_their_predicate() {
+        let tenant = open_operations!("tenant_id = $1", "$2", "$3", "$4");
+        let instance = open_operations!("tenant_id IS NULL", "$1", "$2", "$3");
+        for (probe, rows, predicate, after, limit, ids) in [
+            (PROBE_OF_TENANT, ROWS_OF_TENANT, tenant, "$5", "$6", "$5"),
+            (
+                PROBE_OF_INSTANCE,
+                ROWS_OF_INSTANCE,
+                instance,
+                "$4",
+                "$5",
+                "$4",
+            ),
+        ] {
+            assert!(
+                probe.starts_with(
+                    "SELECT o.id, (octet_length(row_to_json(o)::text) \
+                     + octet_length(to_json(o.id)::text))::bigint FROM (SELECT id, tenant_id, \
+                     actor_id, kind, request_digest, expected_revision, expires_at, \
+                     immutable_plan::text AS plan, outcome, revision \
+                     FROM administrative_operation WHERE "
+                ),
+                "{probe}"
+            );
+            assert!(
+                probe.ends_with(&format!(
+                    "WHERE {predicate} AND ({after}::text IS NULL OR id > {after} COLLATE \"C\") \
+                     ORDER BY id COLLATE \"C\" LIMIT {limit}) AS o ORDER BY o.id COLLATE \"C\""
+                )),
+                "{probe}"
+            );
+            assert_eq!(
+                rows,
+                format!(
+                    "SELECT {} FROM administrative_operation WHERE {predicate} \
+                     AND id = ANY({ids}) ORDER BY id COLLATE \"C\"",
+                    operation_columns!()
+                )
+            );
+        }
+        assert!(tenant.starts_with("tenant_id = $1 AND consumed_at IS NULL"));
+        assert!(tenant.ends_with("AND ($4::text IS NULL OR actor_id = $4)"));
     }
 
     #[test]

@@ -401,8 +401,8 @@ pub(super) async fn update(
 
 /// One page of a tenant's trust sources: each the object a write answers,
 /// and the cursor of the next page (the last ID) when a source follows the
-/// last one listed, else `null`. As the keyset versions read, and unlike
-/// the operation lists, a full page with nothing behind it has `next`
+/// last one listed, else `null`. As the keyset versions read and the
+/// operation lists, a full page with nothing behind it has `next`
 /// `null`, and a short page is not the last unless `next` is `null` (the
 /// page is also cut by [`SOURCES_PAGE_BUDGET`]).
 #[derive(Debug, Serialize)]

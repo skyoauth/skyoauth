@@ -361,9 +361,10 @@ pub(crate) async fn get_trust_keyset_version_summary<'e>(
 /// while the running sum of their sizes stays at most `budget`, but always
 /// the first (a page never stops short of one row). The sizes are
 /// PostgreSQL's estimates, so this only bounds what
-/// [`list_trust_keyset_version_summaries`] and [`list_trust_source_page`]
+/// [`list_trust_keyset_version_summaries`], [`list_trust_source_page`] and
+/// [`list_open_administrative_operations`](super::list_open_administrative_operations)
 /// fetch; the admin API measures and trims each page as it writes it.
-fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
+pub(super) fn within(sizes: impl IntoIterator<Item = i64>, limit: u32, budget: i64) -> usize {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut total: i64 = 0;
     let mut taken = 0;

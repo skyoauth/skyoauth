@@ -526,7 +526,9 @@ async fn get_with(
     let status = response.status();
     let headers = response.headers().clone();
     assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{uri}");
-    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    // A page holding a single operation over its 1 MiB budget is larger
+    // than that budget.
+    let body = to_bytes(response.into_body(), 4 << 20).await.unwrap();
     Answer {
         status,
         headers,
@@ -897,8 +899,10 @@ async fn the_plan_is_returned_verbatim() {
 }
 
 /// Pages: chained by `next` through every open operation in ID order;
-/// `next` is set exactly on a full page; `limit` is clamped to
-/// `1..=500`; a cursor past the end is an empty page.
+/// `next` is set exactly when an open operation the caller may read
+/// follows the page's last, so a full page with nothing behind it has
+/// none; `limit` is clamped to `1..=500`; a cursor past the end is an
+/// empty page.
 #[tokio::test]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn lists_come_in_bounded_pages() {
@@ -979,8 +983,16 @@ async fn lists_come_in_bounded_pages() {
     assert_eq!(pages, 3);
     assert_eq!(seen, expected);
 
-    // A page that ends exactly at the end: `next` is set, and the page
-    // after it is empty with no `next`.
+    // A full page that ends exactly at the end has no `next`, on the
+    // instance path (the last 100) and on a tenant's; one more behind it
+    // sets it.
+    let last_100 = format!("/admin/v1/operations?after={}&limit=100", expected[402]);
+    let (ids, next) = page(&get(&router, KEY_SEC, &last_100).await);
+    assert_eq!((ids, next), (expected[403..].to_vec(), None));
+    let last_99 = format!("/admin/v1/operations?after={}&limit=99", expected[402]);
+    let (ids, next) = page(&get(&router, KEY_SEC, &last_99).await);
+    assert_eq!(ids, expected[403..502]);
+    assert_eq!(next.as_deref(), Some(expected[501].as_str()));
     let (ids, next) = page(
         &get(
             &router,
@@ -990,7 +1002,20 @@ async fn lists_come_in_bounded_pages() {
         .await,
     );
     assert_eq!(ids, ["op_a1", "op_a2"]);
-    assert_eq!(next.as_deref(), Some("op_a2"));
+    assert_eq!(next, None);
+    let (ids, next) = page(
+        &get(
+            &router,
+            KEY_SEC,
+            "/admin/v1/tenants/ten_a/operations?limit=1",
+        )
+        .await,
+    );
+    assert_eq!(
+        (ids, next.as_deref()),
+        (vec!["op_a1".to_owned()], Some("op_a1"))
+    );
+    // A cursor past the end: an empty page with no `next`.
     let (ids, next) = page(
         &get(
             &router,
@@ -1022,7 +1047,8 @@ async fn lists_come_in_bounded_pages() {
         .await,
     );
     assert_eq!(ids, ["op_a2"]);
-    // A requester's pages hold its own operations only.
+    // A requester's pages hold its own operations only, and only its own
+    // set `next`: another requester's `op_a2` follows `op_a1` unseen.
     let (ids, next) = page(
         &get(
             &router,
@@ -1031,10 +1057,7 @@ async fn lists_come_in_bounded_pages() {
         )
         .await,
     );
-    assert_eq!(
-        (ids, next.as_deref()),
-        (vec!["op_a1".to_owned()], Some("op_a1"))
-    );
+    assert_eq!((ids, next), (vec!["op_a1".to_owned()], None));
     let (ids, next) = page(
         &get(
             &router,
@@ -1045,6 +1068,120 @@ async fn lists_come_in_bounded_pages() {
     );
     assert!(ids.is_empty());
     assert_eq!(next, None);
+    db.drop([pool]).await;
+}
+
+/// The page budget, 1 MiB of the page body as written: a page ends before
+/// the operation that would take its body past the budget, whatever
+/// `limit` allows, its `next` the last ID listed, and the page after that
+/// cursor starts with the operation left out, so the pages neither skip
+/// nor repeat one. A single operation larger than the budget is listed
+/// alone, its page over the budget, with `next` `null` when nothing follows
+/// it and its ID when one does. On the instance path and on a tenant's,
+/// for the instance `security_admin` and for the tenant's requester.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn a_page_ends_within_its_budget() {
+    const BUDGET: usize = 1_048_576;
+    let (db, pool) = seeded().await;
+    let padded = |credential: &str, pad: usize| {
+        object(json!({"requester_credential_id": credential, "pad": "x".repeat(pad)}))
+    };
+    // (path, readers, the seeded open operations, the requester, its kind
+    // and credential, the prefix of the inserted IDs)
+    let paths = [
+        (
+            "/admin/v1/operations",
+            &[KEY_SEC][..],
+            &["op_i1", "op_i2"][..],
+            (None, "adm_sec", "instance_security_policy_update"),
+            "crd_adm_sec",
+            "op_j",
+        ),
+        (
+            "/admin/v1/tenants/ten_b/operations",
+            &[KEY_SEC, KEY_TRUST_B][..],
+            &["op_b1"][..],
+            (Some("ten_b"), "adm_trust_b", "trust_source_update"),
+            "crd_adm_trust_b",
+            "op_bj",
+        ),
+    ];
+    // Three of about 400 KiB each: two fit behind the small ones, the
+    // third does not.
+    for (_, _, _, (tenant, actor, kind), credential, prefix) in paths {
+        for n in 1..=3 {
+            let id = format!("{prefix}{n}");
+            let plan = padded(credential, 400_000);
+            insert(&pool, &operation(&id, tenant, actor, kind, DAY, plan, None)).await;
+        }
+    }
+    let router = router(&pool);
+    for (path, readers, open, _, _, prefix) in paths {
+        let large: Vec<String> = (1..=3).map(|n| format!("{prefix}{n}")).collect();
+        for key in readers {
+            for query in ["", "?limit=500"] {
+                let uri = format!("{path}{query}");
+                let first = get(&router, key, &uri).await;
+                assert!(first.body.len() <= BUDGET, "{uri}: {}", first.body.len());
+                let (ids, next) = page(&first);
+                let mut expected: Vec<String> = open.iter().map(|id| (*id).to_owned()).collect();
+                expected.extend(large[..2].iter().cloned());
+                assert_eq!(ids, expected, "{key} {uri}");
+                assert_eq!(next.as_deref(), Some(large[1].as_str()), "{key} {uri}");
+                let uri = format!("{path}?after={}", large[1]);
+                let (ids, next) = page(&get(&router, key, &uri).await);
+                assert_eq!((ids, next), (vec![large[2].clone()], None), "{key} {uri}");
+            }
+        }
+    }
+
+    // One over the budget alone, at the end of each path: listed alone,
+    // with nothing behind it.
+    for (_, _, _, (tenant, actor, kind), credential, prefix) in paths {
+        let id = format!("{prefix}z1");
+        let plan = padded(credential, BUDGET);
+        insert(&pool, &operation(&id, tenant, actor, kind, DAY, plan, None)).await;
+    }
+    for (path, readers, _, _, _, prefix) in paths {
+        let (third, big) = (format!("{prefix}3"), format!("{prefix}z1"));
+        for key in readers {
+            let uri = format!("{path}?after={prefix}3");
+            let alone = get(&router, key, &uri).await;
+            assert!(alone.body.len() > BUDGET, "{uri}: {}", alone.body.len());
+            assert_eq!(page(&alone), (vec![big.clone()], None), "{key} {uri}");
+            // The one before it now has it behind: it is left out.
+            let uri = format!("{path}?after={prefix}2");
+            let (ids, next) = page(&get(&router, key, &uri).await);
+            assert_eq!((ids, next), (vec![third.clone()], Some(third.clone())));
+        }
+    }
+    // And with one more behind it: its `next` is its own ID, and the page
+    // after it holds the one behind.
+    for (_, _, _, (tenant, actor, kind), credential, prefix) in paths {
+        let id = format!("{prefix}z2");
+        let plan = padded(credential, 10);
+        insert(&pool, &operation(&id, tenant, actor, kind, DAY, plan, None)).await;
+    }
+    for (path, readers, _, _, _, prefix) in paths {
+        let (big, small) = (format!("{prefix}z1"), format!("{prefix}z2"));
+        for key in readers {
+            let uri = format!("{path}?after={prefix}3");
+            let alone = get(&router, key, &uri).await;
+            assert!(alone.body.len() > BUDGET, "{uri}: {}", alone.body.len());
+            assert_eq!(
+                page(&alone),
+                (vec![big.clone()], Some(big.clone())),
+                "{key} {uri}"
+            );
+            let uri = format!("{path}?after={big}");
+            assert_eq!(
+                page(&get(&router, key, &uri).await),
+                (vec![small.clone()], None),
+                "{key} {uri}"
+            );
+        }
+    }
     db.drop([pool]).await;
 }
 

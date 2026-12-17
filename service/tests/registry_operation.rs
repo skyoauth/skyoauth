@@ -8,7 +8,8 @@
 //! and `authorize_roles_locked`: their hits and misses, the order of the
 //! approval's refusals, the rows they lock and in which order, that a miss
 //! locks nothing, and that a change between the lookup and its lock is
-//! caught.
+//! caught; and the open operations' fetch, bounded by `limit` and by its
+//! budget, and whether more follow.
 //!
 //! The database tests need `SKYOAUTH_IT_DATABASE_URL` (see
 //! `common/mod.rs`); each creates and drops its own database. They are
@@ -34,8 +35,8 @@ use skyoauth_service::persistence::{
         NewAdminCredential, NewAdminIdentity, NewAdminRoleBinding, NewAdministrativeOperation,
         NewAuditEvent, NewTenant, OperatorScope, RegistryError, RolesHeld, Status,
         authorize_approval_locked, authorize_roles_locked, bootstrap_instance,
-        lock_administrative_operation, lock_instance_security_policy,
-        lock_instance_security_policy_shared,
+        list_open_administrative_operations, lock_administrative_operation,
+        lock_instance_security_policy, lock_instance_security_policy_shared,
         test_support::{
             append_audit_event, consume_administrative_operation, insert_administrative_operation,
             revoke_administrative_operation,
@@ -1471,5 +1472,156 @@ async fn a_change_between_the_requesters_lookup_and_its_lock_is_caught() {
             changer.close().await.unwrap();
         }
     }
+    db.drop([pool]).await;
+}
+
+/// The open operations of a tenant as [`list_open_administrative_operations`]
+/// fetches them at `at(20)`, of the kind `trust_source_create` and of
+/// `actor`: their IDs, and `more`.
+async fn open_ids(
+    pool: &PgPool,
+    tenant: Option<&str>,
+    actor: Option<&str>,
+    page: registry::Page<'_>,
+    fetch_budget: i64,
+) -> (Vec<String>, bool) {
+    let mut connection = pool.acquire().await.unwrap();
+    let open = list_open_administrative_operations(
+        &mut connection,
+        tenant,
+        &["trust_source_create"],
+        actor,
+        at(20),
+        page,
+        fetch_budget,
+    )
+    .await
+    .unwrap();
+    let ids = open.operations.into_iter().map(|op| op.id).collect();
+    (ids, open.more)
+}
+
+/// A fetch of open operations stops before the one whose size, by
+/// PostgreSQL's estimate (the plan dominates it here), would take the sum
+/// over the budget, takes its first whatever its size, and holds at most
+/// `limit`; `more` is set exactly when an open operation of the same
+/// predicate follows the last one fetched, a full page with none behind it
+/// included: an operation of another actor (when one is named), an expired
+/// or consumed one, one of another kind, tenant or scope neither shows nor
+/// counts. Each fetched operation is its whole row.
+#[tokio::test]
+#[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
+async fn open_operations_are_fetched_within_their_budget() {
+    let (db, pool) = seeded().await;
+    let padded = |id: &str, tenant: Option<&str>, actor: &str, kind: &str, pad: usize| {
+        let mut new = new_operation(id, tenant, actor, kind, None);
+        new.immutable_plan = object(json!({"id": id, "pad": "x".repeat(pad)}));
+        new
+    };
+    let a = Some("ten_a");
+    let kind = "trust_source_create";
+    let mut expired = padded("op_6", a, "adm_req", kind, 10);
+    expired.expires_at = Some(at(15));
+    let ops = [
+        padded("op_1", a, "adm_req", kind, 10_000),
+        padded("op_2", a, "adm_req", kind, 10_000),
+        padded("op_3", a, "adm_req", kind, 50_000),
+        padded("op_4", a, "adm_req", kind, 10),
+        padded("op_5", a, "adm_multi", kind, 10),
+        expired,
+        padded("op_7", a, "adm_req", kind, 10),
+        padded("op_8", a, "adm_req", "trust_source_update", 10),
+        padded("op_9", Some("ten_b"), "adm_req", kind, 10),
+        padded("op_0", None, "adm_sec1", kind, 10),
+    ];
+    for op in &ops {
+        create(&pool, op, "administrative_operation.create", &op.id)
+            .await
+            .unwrap();
+    }
+    assert_eq!(consume(&pool, "op_7", at(10)).await.unwrap(), 2);
+    let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let page_first = registry::Page::first;
+    let page_after = registry::Page::after;
+    let req = Some("adm_req");
+
+    // 25,000 bytes: the first two (about 10 KiB each) fit, the third
+    // (about 50 KiB) does not, and is then fetched alone.
+    let budget = 25_000;
+    assert_eq!(
+        open_ids(&pool, a, req, page_first(10), budget).await,
+        (owned(&["op_1", "op_2"]), true)
+    );
+    assert_eq!(
+        open_ids(&pool, a, req, page_after("op_2", 10), budget).await,
+        (owned(&["op_3"]), true)
+    );
+    // The last page: nothing open of the predicate behind `op_4`.
+    assert_eq!(
+        open_ids(&pool, a, req, page_after("op_3", 10), budget).await,
+        (owned(&["op_4"]), false)
+    );
+    // `limit`: full pages with and without one behind them.
+    let all = i64::MAX;
+    assert_eq!(
+        open_ids(&pool, a, req, page_first(1), all).await,
+        (owned(&["op_1"]), true)
+    );
+    assert_eq!(
+        open_ids(&pool, a, req, page_first(3), all).await,
+        (owned(&["op_1", "op_2", "op_3"]), true)
+    );
+    assert_eq!(
+        open_ids(&pool, a, req, page_first(4), all).await,
+        (owned(&["op_1", "op_2", "op_3", "op_4"]), false)
+    );
+    assert_eq!(
+        open_ids(&pool, a, req, page_after("op_3", 1), all).await,
+        (owned(&["op_4"]), false)
+    );
+    assert_eq!(
+        open_ids(&pool, a, req, page_after("op_4", 1), all).await,
+        (Vec::new(), false)
+    );
+    // Every actor: `op_5` shows, and follows `op_4`.
+    assert_eq!(
+        open_ids(&pool, a, None, page_first(10), all).await,
+        (owned(&["op_1", "op_2", "op_3", "op_4", "op_5"]), false)
+    );
+    assert_eq!(
+        open_ids(&pool, a, None, page_after("op_3", 1), all).await,
+        (owned(&["op_4"]), true)
+    );
+    // A budget of nothing still fetches the first.
+    assert_eq!(
+        open_ids(&pool, a, None, page_after("op_4", 10), 0).await,
+        (owned(&["op_5"]), false)
+    );
+    // The other tenant and the instance hold their own only.
+    assert_eq!(
+        open_ids(&pool, Some("ten_b"), None, page_first(10), all).await,
+        (owned(&["op_9"]), false)
+    );
+    assert_eq!(
+        open_ids(&pool, None, None, page_first(10), all).await,
+        (owned(&["op_0"]), false)
+    );
+
+    // Each fetched operation is its whole row.
+    let mut connection = pool.acquire().await.unwrap();
+    let open = list_open_administrative_operations(
+        &mut connection,
+        a,
+        &[kind],
+        req,
+        at(20),
+        page_first(2),
+        budget,
+    )
+    .await
+    .unwrap();
+    drop(connection);
+    assert_eq!(open.operations, [row_of(&ops[0]), row_of(&ops[1])]);
+    assert!(open.more);
     db.drop([pool]).await;
 }
