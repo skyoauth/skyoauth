@@ -633,11 +633,11 @@ const TRUST_B: u8 = 0x45;
 const AUD_B: u8 = 0x46;
 
 /// One seeded operation.
-struct Op {
-    id: &'static str,
-    tenant: Option<&'static str>,
-    actor: &'static str,
-    kind: &'static str,
+pub(crate) struct Op {
+    pub(crate) id: &'static str,
+    pub(crate) tenant: Option<&'static str>,
+    pub(crate) actor: &'static str,
+    pub(crate) kind: &'static str,
 }
 
 /// The seeded operations, every one pending and expiring a day after
@@ -653,7 +653,7 @@ struct Op {
 /// - `op_a9`: an `approve` of `op_a1` in `ten_a`, by `adm_first`, consumed
 ///   with no expiry (a kind outside the flow, which no path shows);
 /// - `op_b1`, `op_b2`: `ten_b`'s, by `adm_trust_b`.
-const OPS: [Op; 8] = [
+pub(crate) const OPS: [Op; 8] = [
     Op {
         id: "op_i1",
         tenant: None,
@@ -724,7 +724,7 @@ fn plan_marker(tenant: Option<&str>) -> String {
 /// for an operator kind ([`OPERATOR_OPS`]), the operator kinds' marker,
 /// a public key and the tenant of the binding it names, if any
 /// ([`operator_plan_tenant`]).
-fn plan(op: &Op) -> JsonObject {
+pub(crate) fn plan(op: &Op) -> JsonObject {
     let plan = if op.kind.starts_with("operator_") {
         json!({
             "requester_credential_id": op.actor.replace("adm_", "crd_"),
@@ -966,7 +966,7 @@ async fn operator(pool: &PgPool, name: &str, seed: u8, role: AdminRole, tenant: 
 /// transaction ([`seed_operation`]): pending until a day after bootstrap,
 /// or, for an `approve`, an approval of `op_a1` with no expiry and a
 /// placeholder digest.
-async fn seed_op(pool: &PgPool, op: &Op) {
+pub(crate) async fn seed_op(pool: &PgPool, op: &Op) {
     seed_operation(
         pool,
         &SeededOperation {

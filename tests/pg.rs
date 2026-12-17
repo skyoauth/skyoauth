@@ -31,9 +31,10 @@
 //! allowlist writer. `security::wire_fixture` is a helper module of the A22
 //! and A49 wire tests and of `demo::m1a_6` and `demo::m1a_4`: the wire error catalogue
 //! reader, requests through the admin router, the keys and the operation
-//! seeding. `security::ledger` is a helper module of the A22 wire tests, of
-//! the A65 tests and of `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3`,
-//! `demo::m1a_4`, `demo::m1a_2` and `demo::m1a_1`: every table's rows and the audit chain
+//! seeding. `security::ledger` is a helper module of the A22 and A49 wire and TLS tests,
+//! of the A48 and A65 tests, of `demo::m1a_1` to `demo::m1a_6` (and `demo::m1a_9`,
+//! which reads the audit head only) with their helpers, and of
+//! `harness::local_client_round_trip`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. `security::tls_fixture`
 //! is a helper module of the A22 and A49 tests over real mutual TLS
 //! (`security::a22_tls`, `security::a49_tls`): the admin listener started
