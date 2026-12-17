@@ -58,15 +58,13 @@ use skyoauth_service::persistence::{
     registry::{self, AdminRole, BootstrapRequest, NewTenant, Status, bootstrap_instance},
 };
 
-use super::a49_wire::{OPS, Op, plan};
+use super::a49_wire::{OPS, Op, plan, seed_op};
 use super::ledger::{assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, oneshot_router,
     same_answer_modulo_date,
 };
-use super::wire_fixture::{
-    Answer, SeededOperation, assert_wire_error, at, get_with, seed_operation, wire_error,
-};
+use super::wire_fixture::{Answer, assert_wire_error, at, get_with, wire_error};
 use crate::harness::admin_tls::{
     Fixture as TlsFixture, Presentation, Request, client_config, credential_identity,
 };
@@ -285,18 +283,7 @@ async fn stage() -> Stage {
         .await;
     }
     for op in &OPS {
-        seed_operation(
-            &pool,
-            &SeededOperation {
-                id: op.id,
-                tenant: op.tenant,
-                actor: op.actor,
-                kind: op.kind,
-                plan: plan(op),
-                approves: (op.kind == "approve").then_some("op_a1"),
-            },
-        )
-        .await;
+        seed_op(&pool, op).await;
     }
     let served_pool = db.pool_with_max_connections(SERVED_CONNECTIONS).await;
     let listener = ServedListener::start(&served_pool, BUNDLES).await;

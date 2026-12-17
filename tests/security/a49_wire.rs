@@ -966,7 +966,7 @@ async fn operator(pool: &PgPool, name: &str, seed: u8, role: AdminRole, tenant: 
 /// transaction ([`seed_operation`]): pending until a day after bootstrap,
 /// or, for an `approve`, an approval of `op_a1` with no expiry and a
 /// placeholder digest.
-async fn seed_op(pool: &PgPool, op: &Op) {
+pub(crate) async fn seed_op(pool: &PgPool, op: &Op) {
     seed_operation(
         pool,
         &SeededOperation {
