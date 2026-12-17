@@ -34,7 +34,8 @@
 //! - [`exchanges`]: requests over one connection of the blocking client of
 //!   `harness::admin_tls`, on a blocking thread, the connection closed
 //!   before it returns (used by `security::a22_tls` and
-//!   `security::a49_tls`).
+//!   `security::a49_tls`); [`exchanges_across`] runs a change between two of
+//!   its batches with the connection still open (`security::a22_tls`).
 //!
 //! The server runs on the system clock (`AdminTls::new`), the client on
 //! the fixture's: `harness::admin_tls` says why no stage outcome differs.
@@ -42,6 +43,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -264,6 +266,47 @@ pub(crate) async fn exchanges(
     .expect("the client thread")
 }
 
+/// One connection to `address` with `config` across a change: the
+/// `before` requests, then `lever` (run to completion on the test's runtime
+/// from the blocking thread, the connection still open), then the `after`
+/// requests over the same connection, which is closed before this returns.
+/// The `after` requests are not sent when a `before` request failed (that
+/// error is in the first vector, the second is empty).
+pub(crate) async fn exchanges_across(
+    address: SocketAddr,
+    config: Arc<ClientConfig>,
+    before: Vec<Request>,
+    lever: impl Future<Output = ()> + Send + 'static,
+    after: Vec<Request>,
+) -> (
+    Vec<Result<Answer, HttpError>>,
+    Vec<Result<Answer, HttpError>>,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut tls = open_tls(address, config, IO_TIMEOUT).expect("a TCP connection");
+        let mut run = |requests: &[Request]| {
+            let mut results = Vec::new();
+            for request in requests {
+                let result = tls.exchange(request);
+                let failed = result.is_err();
+                results.push(result);
+                if failed {
+                    break;
+                }
+            }
+            results
+        };
+        let first = run(&before);
+        let intact = first.len() == before.len() && first.iter().all(Result::is_ok);
+        runtime.block_on(lever);
+        let second = if intact { run(&after) } else { Vec::new() };
+        (first, second)
+    })
+    .await
+    .expect("the client thread")
+}
+
 /// Enrolls the operator `adm_<name>`: an enabled identity, the enabled
 /// credential `crd_<name>` of `public_identity` under `trust_anchor_ref`,
 /// and, for `Some((role, tenant))`, the enabled binding `rb_<name>` of
@@ -274,6 +317,26 @@ pub(crate) async fn enroll(
     public_identity: &str,
     trust_anchor_ref: &str,
     binding: Option<(AdminRole, Option<&str>)>,
+) {
+    enroll_with_credential_status(
+        pool,
+        name,
+        public_identity,
+        trust_anchor_ref,
+        binding,
+        Status::Enabled,
+    )
+    .await;
+}
+
+/// [`enroll`] with the credential created with `credential_status`.
+pub(crate) async fn enroll_with_credential_status(
+    pool: &PgPool,
+    name: &str,
+    public_identity: &str,
+    trust_anchor_ref: &str,
+    binding: Option<(AdminRole, Option<&str>)>,
+    credential_status: Status,
 ) {
     let admin_id = format!("adm_{name}");
     registry::test_support::create_admin_identity(
@@ -293,7 +356,7 @@ pub(crate) async fn enroll(
             admin_id: admin_id.clone(),
             public_identity: public_identity.to_owned(),
             trust_anchor_ref: trust_anchor_ref.to_owned(),
-            status: Status::Enabled,
+            status: credential_status,
         },
     )
     .await
