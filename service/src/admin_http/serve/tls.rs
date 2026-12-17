@@ -673,6 +673,21 @@ mod tests {
     const NOT_AFTER: u64 = 4_922_899_200;
     /// Their `notBefore`, 2026-01-01.
     const NOT_BEFORE: u64 = 1_767_225_600;
+    /// The `notAfter` of `client_expired`, 2026-02-01.
+    const EXPIRED_NOT_AFTER: u64 = 1_769_904_000;
+
+    /// The CertificateRequest's schemes as a client's resolver sees them:
+    /// [`VERIFY_SCHEMES`] without the RSA PKCS#1 ones, which `rustls` drops
+    /// (TLS 1.3 allows them in no CertificateVerify).
+    const TLS13_SCHEMES: [SignatureScheme; 7] = [
+        SignatureScheme::ED25519,
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        SignatureScheme::ECDSA_NISTP521_SHA512,
+        SignatureScheme::RSA_PSS_SHA256,
+        SignatureScheme::RSA_PSS_SHA384,
+        SignatureScheme::RSA_PSS_SHA512,
+    ];
 
     #[derive(Debug)]
     struct FixedClock(UnixTime);
@@ -703,9 +718,14 @@ mod tests {
     }
 
     fn roots(fixture: &Fixture, name: &str) -> RootCertStore {
+        roots_of(fixture, &[name])
+    }
+
+    /// A bundle of the CAs `names`, each once.
+    fn roots_of(fixture: &Fixture, names: &[&str]) -> RootCertStore {
         let mut roots = RootCertStore::empty();
-        let (added, ignored) = roots.add_parsable_certificates(certificates(fixture, &[name]));
-        assert_eq!((added, ignored), (1, 0));
+        let (added, ignored) = roots.add_parsable_certificates(certificates(fixture, names));
+        assert_eq!((added, ignored), (names.len(), 0));
         roots
     }
 
@@ -713,10 +733,24 @@ mod tests {
     /// references `bundles` (each a reference and its CA's fixture name)
     /// and the clock at `seconds`.
     fn server_with(bundles: &[(&str, &str)], seconds: u64) -> AdminTls {
+        let bundles: Vec<(&str, [&str; 1])> = bundles
+            .iter()
+            .map(|(reference, ca)| (*reference, [*ca]))
+            .collect();
+        let bundles: Vec<(&str, &[&str])> = bundles
+            .iter()
+            .map(|(reference, cas)| (*reference, &cas[..]))
+            .collect();
+        server_of(&bundles, seconds)
+    }
+
+    /// [`server_with`] of bundles of any number of CAs (each a reference
+    /// and its CAs' fixture names).
+    fn server_of(bundles: &[(&str, &[&str])], seconds: u64) -> AdminTls {
         let fixture = Fixture::load();
         let stores: Vec<(&str, RootCertStore)> = bundles
             .iter()
-            .map(|(reference, ca)| (*reference, roots(&fixture, ca)))
+            .map(|(reference, cas)| (*reference, roots_of(&fixture, cas)))
             .collect();
         AdminTls::build(
             &certificates(&fixture, &["server_localhost", "server_ca"]),
@@ -1111,8 +1145,9 @@ mod tests {
     }
 
     /// The set of references holds every reference whose bundle verifies
-    /// the chain (Q13): the same CA under two references (which the
-    /// configuration refuses; cross-certified CAs await their fixtures).
+    /// the chain (Q13), here the same CA under two references (which the
+    /// configuration refuses; `the_cross_certified_chain_carries_both_references`
+    /// is the configuration's way to it).
     #[tokio::test]
     async fn the_references_are_every_bundle_that_verifies() {
         let tls = server_with(
@@ -1130,6 +1165,161 @@ mod tests {
             references,
             BTreeSet::from(["ops-a".to_owned(), "ops-c".to_owned()])
         );
+    }
+
+    /// The identity and the set of references of the connection of
+    /// `client` to `tls`, which must accept it.
+    async fn peer_and_references(tls: &AdminTls, client: Client) -> (String, BTreeSet<String>) {
+        let (accepted, _client) = accepted(tls, client).await;
+        let (_, connection) = accepted.stream.get_ref();
+        let (_, references) = tls.verified(connection, at(CLOCK)).unwrap();
+        (accepted.peer().public_identity().to_owned(), references)
+    }
+
+    fn references(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// A bundle of two CAs accepts a client of each, under its one
+    /// reference; two references, one CA each, give each client its own
+    /// reference only (the unrelated CA's client included).
+    #[tokio::test]
+    async fn a_bundle_of_two_cas_accepts_a_client_of_each() {
+        let two = server_of(
+            &[
+                ("ops-a", &["client_ca", "client_ca_2"]),
+                ("ops-b", &["unrelated_ca"]),
+            ],
+            CLOCK,
+        );
+        for name in ["client_ed25519", "client_ca2_ed25519"] {
+            assert_eq!(
+                peer_and_references(&two, Client::of(name)).await,
+                (identity_of(name), references(&["ops-a"])),
+                "{name}"
+            );
+        }
+        let apart = server_with(
+            &[
+                ("ops-a", "client_ca"),
+                ("ops-b", "unrelated_ca"),
+                ("ops-c", "client_ca_2"),
+            ],
+            CLOCK,
+        );
+        for (name, reference) in [
+            ("client_ed25519", "ops-a"),
+            ("client_unrelated_ca", "ops-b"),
+            ("client_ca2_ed25519", "ops-c"),
+        ] {
+            assert_eq!(
+                peer_and_references(&apart, Client::of(name)).await,
+                (identity_of(name), references(&[reference])),
+                "{name}"
+            );
+        }
+        // Without the second CA in the bundle, its client is refused.
+        let one = server_with(&[("ops-a", "client_ca")], CLOCK);
+        assert_eq!(
+            refused(&one, Client::of("client_ca2_ed25519")).await,
+            invalid(CertificateError::UnknownIssuer)
+        );
+    }
+
+    /// The cross-certified chain (Q13): the leaf's CA certified by root A
+    /// (`client_cross_ca`) and, with the same subject and key, by root B
+    /// (`client_cross_ca_by_b`). With both CA certificates sent, the peer
+    /// carries both references, so a credential stored under either one
+    /// passes the anchored check (which compares the stored reference with
+    /// this set: S7b-4's database tests run it through the acceptor); with
+    /// one sent, the reference of its root only; with none, no root.
+    #[tokio::test]
+    async fn the_cross_certified_chain_carries_both_references() {
+        let fixture = Fixture::load();
+        let tls = server_with(
+            &[
+                ("ref-a", "cross_root_a"),
+                ("ref-b", "cross_root_b"),
+                ("ops-a", "client_ca"),
+            ],
+            CLOCK,
+        );
+        let sent = |intermediates: &[&str]| {
+            let mut chain = certificates(&fixture, &["client_cross_leaf"]);
+            chain.extend(certificates(&fixture, intermediates));
+            Client::presenting(chain, private_key(&fixture, "client_cross_leaf"))
+        };
+        let identity = identity_of("client_cross_leaf");
+        for (intermediates, expected) in [
+            (
+                &["client_cross_ca", "client_cross_ca_by_b"][..],
+                &["ref-a", "ref-b"][..],
+            ),
+            (
+                &["client_cross_ca_by_b", "client_cross_ca"],
+                &["ref-a", "ref-b"],
+            ),
+            (&["client_cross_ca"], &["ref-a"]),
+            (&["client_cross_ca_by_b"], &["ref-b"]),
+        ] {
+            assert_eq!(
+                peer_and_references(&tls, sent(intermediates)).await,
+                (identity.clone(), references(expected)),
+                "{intermediates:?}"
+            );
+        }
+        // One root configured: its reference only, whatever is sent.
+        let only_b = server_with(&[("ref-b", "cross_root_b")], CLOCK);
+        assert_eq!(
+            peer_and_references(&only_b, sent(&["client_cross_ca", "client_cross_ca_by_b"])).await,
+            (identity, references(&["ref-b"]))
+        );
+        assert_eq!(
+            refused(&only_b, sent(&["client_cross_ca"])).await,
+            invalid(CertificateError::UnknownIssuer)
+        );
+        assert_eq!(
+            refused(&tls, sent(&[])).await,
+            invalid(CertificateError::UnknownIssuer)
+        );
+    }
+
+    /// An Ed25519 and a P-256 leaf under the RSA issuer chain and under
+    /// the P-384 issuer chain complete the handshake (P2-1 of the review of
+    /// PR #362), carry their reference, and see the same CertificateRequest
+    /// as under the P-256 CA: no CA names, the TLS 1.3 subset of the ten
+    /// schemes.
+    #[tokio::test]
+    async fn identity_leaves_under_rsa_and_p384_issuers_are_accepted() {
+        for (ca, leaves) in [
+            (
+                "client_ca_rsa",
+                ["client_rsa_ca_ed25519", "client_rsa_ca_p256"],
+            ),
+            (
+                "client_ca_p384",
+                ["client_p384_ca_ed25519", "client_p384_ca_p256"],
+            ),
+        ] {
+            let tls = server_with(&[("ops-a", "client_ca"), ("ops-i", ca)], CLOCK);
+            for name in leaves {
+                let (config, presenting) = Client::of(name).config();
+                let (server, _client) = connect(&tls, config).await;
+                let accepted = match server {
+                    Ok(accepted) => accepted,
+                    Err(refusal) => panic!("{name} refused: {refusal:?}"),
+                };
+                assert_eq!(accepted.peer().public_identity(), identity_of(name));
+                let (_, connection) = accepted.stream.get_ref();
+                let (_, found) = tls.verified(connection, at(CLOCK)).unwrap();
+                assert_eq!(found, references(&["ops-i"]), "{name}");
+                assert_eq!(
+                    *presenting.requested.lock().unwrap(),
+                    vec![(Vec::new(), TLS13_SCHEMES.to_vec())],
+                    "{name}"
+                );
+            }
+        }
     }
 
     /// The peer is built only from a chain that verifies under a
@@ -1166,20 +1356,19 @@ mod tests {
         let (server, _client) = connect(&server(), config).await;
         assert!(server.is_ok());
         let requested = presenting.requested.lock().unwrap().clone();
+        assert_eq!(requested, vec![(Vec::new(), TLS13_SCHEMES.to_vec())]);
         assert_eq!(
-            requested,
-            vec![(
-                Vec::new(),
-                vec![
-                    SignatureScheme::ED25519,
-                    SignatureScheme::ECDSA_NISTP256_SHA256,
-                    SignatureScheme::ECDSA_NISTP384_SHA384,
-                    SignatureScheme::ECDSA_NISTP521_SHA512,
-                    SignatureScheme::RSA_PSS_SHA256,
-                    SignatureScheme::RSA_PSS_SHA384,
-                    SignatureScheme::RSA_PSS_SHA512,
-                ]
-            )]
+            TLS13_SCHEMES.to_vec(),
+            VERIFY_SCHEMES
+                .iter()
+                .copied()
+                .filter(|scheme| !matches!(
+                    scheme,
+                    SignatureScheme::RSA_PKCS1_SHA256
+                        | SignatureScheme::RSA_PKCS1_SHA384
+                        | SignatureScheme::RSA_PKCS1_SHA512
+                ))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1309,7 +1498,14 @@ mod tests {
             refused(&tls, Client::anonymous()).await,
             Refusal::Tls(Error::NoCertificatesPresented)
         );
-        // A leaf whose CA is in no configured bundle.
+        // A client under a CA in no configured bundle: `client_unrelated_ca`
+        // where only the client CA is configured, and `client_ed25519`
+        // where only the unrelated CA is.
+        let only_client_ca = server_with(&[("ops-a", "client_ca")], CLOCK);
+        assert_eq!(
+            refused(&only_client_ca, Client::of("client_unrelated_ca")).await,
+            invalid(CertificateError::UnknownIssuer)
+        );
         let only_unrelated = server_with(&[("ops-b", "unrelated_ca")], CLOCK);
         assert_eq!(
             refused(&only_unrelated, Client::of("client_ed25519")).await,
@@ -1344,7 +1540,16 @@ mod tests {
                 presented: vec![ExtendedKeyPurpose::ServerAuth],
             })
         );
-        // Expired, and not yet valid, at the acceptor's time.
+        // Expired at the acceptor's time: `client_expired` at the fixture's
+        // clock (its CA in a configured bundle), and a good leaf at a
+        // clock past its `notAfter`; not yet valid, by the clock too.
+        assert_eq!(
+            refused(&tls, Client::of("client_expired")).await,
+            invalid(CertificateError::ExpiredContext {
+                time: at(CLOCK),
+                not_after: at(EXPIRED_NOT_AFTER),
+            })
+        );
         let expired = server_with(&[("ops-a", "client_ca")], NOT_AFTER + 1);
         assert_eq!(
             refused(&expired, Client::of("client_ed25519")).await,
@@ -1381,7 +1586,12 @@ mod tests {
             })
         );
         // A leaf key outside the identity keys, its chain good.
-        for name in ["client_p384", "client_rsa2048", "client_p521"] {
+        for name in [
+            "client_p384",
+            "client_rsa2048",
+            "client_rsa8192",
+            "client_p521",
+        ] {
             assert_eq!(
                 refused(&tls, Client::of(name)).await,
                 invalid(CertificateError::ApplicationVerificationFailure),
@@ -1513,6 +1723,8 @@ mod tests {
             ("server_localhost", "server_localhost_p521"),
             ("server_localhost_ed25519", "client_ed25519"),
             ("server_localhost_p521", "server_localhost"),
+            ("server_localhost_rsa8192", "client_rsa8192"),
+            ("server_localhost", "server_localhost_rsa8192"),
         ] {
             assert_eq!(
                 build(&[chain, "server_ca"], key),
@@ -1520,6 +1732,26 @@ mod tests {
                 "{chain} {key}"
             );
         }
+    }
+
+    /// An RSA server key at the 8192-bit bound loads with the listener's
+    /// provider and serves: a client verifies its chain and its
+    /// CertificateVerify, and is accepted.
+    #[tokio::test]
+    async fn an_rsa_8192_server_key_serves() {
+        let fixture = Fixture::load();
+        let store = roots(&fixture, "client_ca");
+        let tls = AdminTls::build(
+            &certificates(&fixture, &["server_localhost_rsa8192", "server_ca"]),
+            &private_key(&fixture, "server_localhost_rsa8192"),
+            [("ops-a", &store)],
+            clock(CLOCK),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            peer_and_references(&tls, Client::of("client_p256")).await,
+            (identity_of("client_p256"), references(&["ops-a"]))
+        );
     }
 
     /// The configuration of the `ServerConfig`: TLS 1.3 only, `http/1.1`,

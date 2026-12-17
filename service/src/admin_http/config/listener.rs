@@ -1279,6 +1279,8 @@ mod tests {
             ("client_rsa2048_pkcs1", ServerKeyKind::Rsa(2048)),
             ("server_localhost_p521", ServerKeyKind::EcdsaP521),
             ("client_p521", ServerKeyKind::EcdsaP521),
+            ("server_localhost_rsa8192", ServerKeyKind::Rsa(8192)),
+            ("client_rsa8192", ServerKeyKind::Rsa(8192)),
         ] {
             let config = Setup::full()
                 .file(KEY_FILE, fixture.private_key(name))
@@ -1410,13 +1412,25 @@ mod tests {
     fn the_server_key_must_match_the_chain() {
         let fixture = Fixture::load();
         assert!(tls::AdminTls::new(&Setup::full().config()).is_ok());
-        let p521 = fixture.certificate("server_localhost_p521") + &fixture.certificate("server_ca");
-        let config = Setup::full()
-            .file(CERT_FILE, p521)
-            .file(KEY_FILE, fixture.private_key("server_localhost_p521"))
-            .config();
-        assert!(tls::AdminTls::new(&config).is_ok());
-        for name in ["client_p384", "server_localhost_ed25519", "client_p521"] {
+        // A real P-521 key, and an RSA key at the 8192-bit bound.
+        for (name, kind) in [
+            ("server_localhost_p521", ServerKeyKind::EcdsaP521),
+            ("server_localhost_rsa8192", ServerKeyKind::Rsa(8192)),
+        ] {
+            let chain = fixture.certificate(name) + &fixture.certificate("server_ca");
+            let config = Setup::full()
+                .file(CERT_FILE, chain)
+                .file(KEY_FILE, fixture.private_key(name))
+                .config();
+            assert_eq!(config.server_key_kind(), kind, "{name}");
+            assert!(tls::AdminTls::new(&config).is_ok(), "{name}");
+        }
+        for name in [
+            "client_p384",
+            "server_localhost_ed25519",
+            "client_p521",
+            "client_rsa8192",
+        ] {
             let config = Setup::full()
                 .file(KEY_FILE, fixture.private_key(name))
                 .config();

@@ -1521,21 +1521,32 @@ The drain grace (G2, ruled Q9) and its tests are done in #361 (merged,
    leaf whose issuer did not sign it, a server leaf as a client's, an
    expired and a not yet valid client (by the acceptor's clock), an
    ML-DSA-44 chain signature (the fixture leaf re-encoded in the test),
-   `client_p384`, `client_rsa2048`, `client_p521`, a key that does not
-   match the leaf, TLS 1.2 only, ALPN `h2` only and no ALPN, each with its
-   exact error and no HTTP byte; the selection and the provider's table;
-   `client_ed25519` and `client_p256` accepted with their identity and
-   reference, and through the serve loop; X25519MLKEM768 with a
-   hybrid-first client and X25519 with a classical-first one (X25519
-   offered first), a client offering neither refused; the
-   CertificateRequest's empty CA names and the 7 schemes the resolver
-   sees (the 10 from the verifier); no ticket; the server key's match,
-   with real P-521 keys. Not yet: the tests that need fixtures not in
-   `tls.test-key.json` (a bundle of two CAs, the cross-certified chain,
-   the RSA and P-384 issuer chains, an RSA-8192 key, ML-DSA keys), the
-   database tests through the real acceptor (the repository's database
-   tests are `#[ignore]`d, which this slice was not to add), and the Q15
-   WARN (the policy slice).
+   `client_p384`, `client_rsa2048`, `client_rsa8192`, `client_p521`, a key
+   that does not match the leaf, TLS 1.2 only, ALPN `h2` only and no ALPN,
+   each with its exact error and no HTTP byte (the dedicated
+   `client_expired` and `client_unrelated_ca` fixtures among them); the
+   selection and the provider's table; `client_ed25519` and `client_p256`
+   accepted with their identity and reference, and through the serve
+   loop; a bundle of two CAs (`client_ca`, `client_ca_2`) accepting a
+   client of each under its one reference; the cross-certified chain
+   (`client_cross_leaf` with `client_cross_ca` and
+   `client_cross_ca_by_b`) carrying both references, and one reference
+   when one CA certificate is sent; an Ed25519 and a P-256 leaf under the
+   RSA issuer chain and under the P-384 issuer chain accepted, with the
+   same CertificateRequest; X25519MLKEM768 with a hybrid-first client and
+   X25519 with a classical-first one (X25519 offered first), a client
+   offering neither refused; the CertificateRequest's empty CA names and
+   the 7 schemes the resolver sees (the 10 from the verifier); no ticket;
+   the server key's match, with real P-521 and RSA-8192 keys (an RSA-8192
+   server key serves). Not yet: the real ML-DSA fixtures (an ML-DSA
+   server key refusing the start, an ML-DSA chain signature from a real
+   issuer; the test re-encodes a fixture leaf until then); the database
+   tests through the real acceptor, including the anchored check of a
+   credential stored under either reference of the cross-certified chain
+   (S7b-4, as `service/tests` integration tests); a test of an RSA chain
+   key outside 2048 to 8192 bits (no such fixture, and `aws-lc-rs` signs
+   with no RSA key outside those sizes, so none is built in the test; the
+   pin of the 19 pairs is the guard); and the Q15 WARN (the policy slice).
 5. **S7b-4, wiring and the S6 fold** (code and docs). `serve()` reads the
    configuration, binds, serves; the dead-code guards go; the doc and
    comment edits of 7.4 that are not TEST's. The wiring binds exactly

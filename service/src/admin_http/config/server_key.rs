@@ -404,6 +404,9 @@ mod tests {
             ("client_rsa2048", ServerKeyKind::Rsa(2048)),
             ("client_p256_sec1", ServerKeyKind::EcdsaP256),
             ("client_rsa2048_pkcs1", ServerKeyKind::Rsa(2048)),
+            ("server_localhost_p521", ServerKeyKind::EcdsaP521),
+            ("server_localhost_rsa8192", ServerKeyKind::Rsa(8192)),
+            ("client_rsa8192", ServerKeyKind::Rsa(8192)),
         ] {
             let pem = fixture.private_key(name);
             let key = PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap();
@@ -411,8 +414,9 @@ mod tests {
         }
     }
 
-    /// The kinds of the list in each form: P-521 (no fixture yet) and RSA
-    /// at both ends of its bounds.
+    /// The kinds of the list in each form, built in the test: P-521 in
+    /// PKCS#8 and SEC 1, and RSA at both ends of its bounds (the fixture
+    /// keys of P-521 and RSA-8192 are in `each_fixture_key_is_of_its_kind`).
     #[test]
     fn each_listed_kind_is_taken() {
         assert_eq!(
