@@ -11,9 +11,10 @@
 // -startdate/-enddate, `openssl x509 -dateopt`), no network.
 //
 // What is and is not reproducible. Every run makes new private keys
-// (`openssl genpkey`) and new ECDSA signatures (the CAs are P-256, whose
-// signatures use a random nonce), so no two runs give the same bytes, and
-// the encrypted key file has a random salt and IV. Fixed by this script,
+// (`openssl genpkey`) and new signatures (ECDSA signatures use a random
+// nonce; an RSA CA's are new because its key is), so no two runs give the
+// same bytes, and the encrypted key file has a random salt and IV. Fixed
+// by this script,
 // and so equal on every run: the names, subjects, serial numbers, validity
 // windows, extensions, key algorithms and sizes, the hand-made key files'
 // forms, the order of everything in the envelope, and the envelope's text
@@ -51,6 +52,7 @@ const KEYGEN = {
   'P-521': ['-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-521', '-pkeyopt', 'ec_param_enc:named_curve'],
   Ed25519: ['-algorithm', 'ED25519'],
   'RSA-2048': ['-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048'],
+  'RSA-8192': ['-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:8192'],
 };
 
 const serverOk = [{ ca: 'server_ca', purpose: 'sslserver', result: 'ok' }];
@@ -60,11 +62,31 @@ const clientVerify = [
   { ca: 'client_ca', purpose: 'sslserver', result: 'unsuitable_purpose' },
 ];
 
-// The set, in envelope order.
+// A client leaf under a CA other than client_ca: verifies under that CA
+// only.
+const underOnly = (ca) => [
+  { ca, purpose: 'sslclient', result: 'ok' },
+  { ca: 'client_ca', purpose: 'sslclient', result: 'untrusted' },
+];
+
+// The set, in envelope order. A CA is self-signed unless it names an
+// `issuer`, P-256 unless it names an `alg`, pathlen:0 unless it names a
+// `pathlen`; `key` names an earlier CA whose key it reuses (the two
+// certificates of a cross-certified intermediate); `alsoVerify` adds verify
+// rows to the one against its issuer. A leaf whose `copyOf` names an
+// earlier leaf is that leaf's certificate with a new key of the same
+// algorithm (the mismatched pair).
 const CAS = [
   { name: 'server_ca', cn: 'skyoauth TEST-ONLY server CA', serial: '1001', description: 'The CA of every server leaf but server_unrelated_ca: the trust anchor a TLS client under test is given (D6 SKYOAUTH_AUDIT_SINK_CA_FILE, #238 --ca).' },
-  { name: 'client_ca', cn: 'skyoauth TEST-ONLY client CA', serial: '1002', description: 'The CA of the client leaves: the anchor a test acceptor that requires a client certificate trusts.' },
-  { name: 'unrelated_ca', cn: 'skyoauth TEST-ONLY unrelated CA', serial: '1003', description: 'A CA no test trusts by default; it issues only server_unrelated_ca (the wrong-CA case).' },
+  { name: 'client_ca', cn: 'skyoauth TEST-ONLY client CA', serial: '1002', description: 'The CA of the client leaves but those under the other client CAs below: the anchor a test acceptor that requires a client certificate trusts.' },
+  { name: 'unrelated_ca', cn: 'skyoauth TEST-ONLY unrelated CA', serial: '1003', description: 'A CA no test trusts by default; it issues only server_unrelated_ca and client_unrelated_ca (the wrong-CA cases).' },
+  { name: 'client_ca_2', cn: 'skyoauth TEST-ONLY client CA 2', serial: '1004', description: 'A second client CA, issuing only client_ca2_ed25519: a trust anchor bundle that holds two client CAs, and the mismatch case of a client under a CA its listener does not trust (S7b admin listener).' },
+  { name: 'client_ca_rsa', cn: 'skyoauth TEST-ONLY client CA RSA', serial: '1005', alg: 'RSA-2048', description: 'A client CA with an RSA 2048 key, issuing client_rsa_ca_ed25519 and client_rsa_ca_p256: an RSA signature on an accepted client leaf (the positive interop test of S7b-3).' },
+  { name: 'client_ca_p384', cn: 'skyoauth TEST-ONLY client CA P-384', serial: '1006', alg: 'P-384', description: 'A client CA with a P-384 key, issuing client_p384_ca_ed25519 and client_p384_ca_p256: a P-384 signature on an accepted client leaf (the positive interop test of S7b-3).' },
+  { name: 'cross_root_a', cn: 'skyoauth TEST-ONLY cross root A', serial: '1007', pathlen: 1, description: 'The first root of the cross-certified chain (pathlen:1): it certifies client_cross_ca, so client_cross_leaf verifies under it through that intermediate (S7b, Q13).' },
+  { name: 'cross_root_b', cn: 'skyoauth TEST-ONLY cross root B', serial: '1008', pathlen: 1, description: 'The second root of the cross-certified chain (pathlen:1): it certifies client_cross_ca_by_b, so the same client_cross_leaf verifies under it too (S7b, Q13).' },
+  { name: 'client_cross_ca', cn: 'skyoauth TEST-ONLY client cross CA', serial: '1009', issuer: 'cross_root_a', alsoVerify: [{ ca: 'cross_root_b', purpose: 'any', result: 'untrusted' }], description: 'The cross-certified intermediate as cross_root_a certifies it (not self-signed, pathlen:0); it issues client_cross_leaf. Same subject and key as client_cross_ca_by_b, another issuer and serial (S7b, Q13: one client chain verifies under two references).' },
+  { name: 'client_cross_ca_by_b', cn: 'skyoauth TEST-ONLY client cross CA', serial: '1010', issuer: 'cross_root_b', key: 'client_cross_ca', alsoVerify: [{ ca: 'cross_root_a', purpose: 'any', result: 'untrusted' }], description: "The same intermediate as cross_root_b certifies it: client_cross_ca's subject and key, issued by cross_root_b with its own serial (not self-signed, pathlen:0). It issues nothing itself; client_cross_leaf chains through it because the key is the same (S7b, Q13)." },
 ];
 const LEAVES = [
   { name: 'server_localhost', role: 'server', cn: 'skyoauth TEST-ONLY server localhost', serial: '2001', alg: 'P-256', description: 'The good server leaf: DNS localhost and IP 127.0.0.1 and ::1, serverAuth.', verify: [...serverOk, { ca: 'unrelated_ca', purpose: 'sslserver', result: 'untrusted' }, { ca: 'server_ca', purpose: 'sslclient', result: 'unsuitable_purpose' }] },
@@ -81,6 +103,31 @@ const LEAVES = [
   { name: 'client_p384', role: 'client', cn: 'skyoauth TEST-ONLY operator client P-384', serial: '3003', alg: 'P-384', description: 'A client leaf with a P-384 key and its matching key: refused only by the byte comparison of #238 key loading step 4 (any_ecdsa_type loads it, keys_match passes).', verify: clientVerify },
   { name: 'client_rsa2048', role: 'client', cn: 'skyoauth TEST-ONLY operator client RSA', serial: '3004', alg: 'RSA-2048', description: 'A client leaf with an RSA 2048 key (PKCS#8) and its matching key: refused by #238 key loading step 4.', verify: clientVerify },
   { name: 'client_p521', role: 'client', cn: 'skyoauth TEST-ONLY operator client P-521', serial: '3005', alg: 'P-521', description: 'A client leaf with a P-521 key and its matching key: a key form the audit sink client certificate accepts under the aws-lc-rs provider.', verify: clientVerify },
+  { name: 'client_ed25519_mismatched_key', copyOf: 'client_ed25519', description: "client_ed25519's certificate with another Ed25519 key (generated alone, certified nowhere): the key that does not match its certificate (#238 key loading step 5, keys_match)." },
+  { name: 'client_expired', role: 'client', cn: 'skyoauth TEST-ONLY operator client Ed25519 (expired)', serial: '3006', alg: 'Ed25519', window: EXPIRED, description: 'client_ed25519, expired at the clock (2026-01-01 to 2026-02-01): the expired client certificate the admin listener refuses in the handshake (S7b-3).', verify: [{ ca: 'client_ca', purpose: 'sslclient', result: 'expired' }] },
+  { name: 'client_unrelated_ca', role: 'client', issuer: 'unrelated_ca', cn: 'skyoauth TEST-ONLY operator client Ed25519 (unrelated CA)', serial: '3007', alg: 'Ed25519', description: 'A good Ed25519 client leaf issued by unrelated_ca: a client under no configured bundle (S7b-3).', verify: underOnly('unrelated_ca') },
+  { name: 'client_ca2_ed25519', role: 'client', issuer: 'client_ca_2', cn: 'skyoauth TEST-ONLY operator client Ed25519 (client CA 2)', serial: '3008', alg: 'Ed25519', description: 'A good Ed25519 client leaf issued by client_ca_2: accepted under a bundle that holds client_ca_2, refused under one that holds client_ca alone (S7b admin listener, the two-CA bundle and mismatch cases).', verify: underOnly('client_ca_2') },
+  { name: 'client_rsa_ca_ed25519', role: 'client', issuer: 'client_ca_rsa', cn: 'skyoauth TEST-ONLY operator client Ed25519 (RSA CA)', serial: '3009', alg: 'Ed25519', description: 'A good Ed25519 client leaf signed by the RSA client CA client_ca_rsa (the positive interop test of S7b-3).', verify: underOnly('client_ca_rsa') },
+  { name: 'client_rsa_ca_p256', role: 'client', issuer: 'client_ca_rsa', cn: 'skyoauth TEST-ONLY operator client P-256 (RSA CA)', serial: '3010', alg: 'P-256', description: 'A good P-256 client leaf signed by the RSA client CA client_ca_rsa (the positive interop test of S7b-3).', verify: underOnly('client_ca_rsa') },
+  { name: 'client_p384_ca_ed25519', role: 'client', issuer: 'client_ca_p384', cn: 'skyoauth TEST-ONLY operator client Ed25519 (P-384 CA)', serial: '3011', alg: 'Ed25519', description: 'A good Ed25519 client leaf signed by the P-384 client CA client_ca_p384 (the positive interop test of S7b-3).', verify: underOnly('client_ca_p384') },
+  { name: 'client_p384_ca_p256', role: 'client', issuer: 'client_ca_p384', cn: 'skyoauth TEST-ONLY operator client P-256 (P-384 CA)', serial: '3012', alg: 'P-256', description: 'A good P-256 client leaf signed by the P-384 client CA client_ca_p384 (the positive interop test of S7b-3).', verify: underOnly('client_ca_p384') },
+  {
+    name: 'client_cross_leaf',
+    role: 'client',
+    issuer: 'client_cross_ca',
+    cn: 'skyoauth TEST-ONLY operator client Ed25519 (cross-certified)',
+    serial: '3013',
+    alg: 'Ed25519',
+    description: 'A good Ed25519 client leaf issued by the cross-certified intermediate: it verifies under cross_root_a through client_cross_ca and under cross_root_b through client_cross_ca_by_b, so one client chain verifies under two references (S7b, Q13); under cross_root_a alone, without the intermediate, it does not verify.',
+    verify: [
+      { ca: 'cross_root_a', via: 'client_cross_ca', purpose: 'sslclient', result: 'ok' },
+      { ca: 'cross_root_b', via: 'client_cross_ca_by_b', purpose: 'sslclient', result: 'ok' },
+      { ca: 'cross_root_a', purpose: 'sslclient', result: 'untrusted' },
+      { ca: 'client_ca', purpose: 'sslclient', result: 'untrusted' },
+    ],
+  },
+  { name: 'client_rsa8192', role: 'client', cn: 'skyoauth TEST-ONLY operator client RSA 8192', serial: '3014', alg: 'RSA-8192', description: 'A client leaf with an RSA 8192 key and its matching key: the large-key case of the admin listener (S7b), a key larger than any family it accepts.', verify: clientVerify },
+  { name: 'server_localhost_rsa8192', role: 'server', cn: 'skyoauth TEST-ONLY server localhost RSA 8192', serial: '2010', alg: 'RSA-8192', description: 'The names of server_localhost with an RSA 8192 key: the large-key server case (S7b).', verify: serverOk },
 ];
 
 function run(args, { cwd, input } = {}) {
@@ -113,9 +160,9 @@ string_mask = utf8only
 CN = unused
 `;
 
-function extensions(kind, san) {
+function extensions(kind, san, pathlen = 0) {
   const lines = [`[ext]`];
-  if (kind === 'ca') lines.push('basicConstraints = critical,CA:TRUE,pathlen:0', 'keyUsage = critical,keyCertSign,cRLSign');
+  if (kind === 'ca') lines.push(`basicConstraints = critical,CA:TRUE,pathlen:${pathlen}`, 'keyUsage = critical,keyCertSign,cRLSign');
   else {
     lines.push('basicConstraints = critical,CA:FALSE', 'keyUsage = critical,digitalSignature');
     lines.push(`extendedKeyUsage = ${kind === 'server' ? 'serverAuth' : 'clientAuth'}`);
@@ -136,16 +183,19 @@ export function generate() {
       run(['genpkey', ...KEYGEN[alg], '-out', path]);
       return path;
     };
+    // A CA's `openssl ca` directory, made before the CA is issued (a
+    // self-signed CA is issued from its own).
+    const caDir = (name) => {
+      const dir = join(tmp, name);
+      mkdirSync(dir);
+      writeFileSync(join(dir, 'index.txt'), '');
+      writeFileSync(join(dir, 'ca.cnf'), CONFIG);
+    };
     // Issues a certificate with `openssl ca`; `ca` undefined self-signs.
-    const issue = ({ name, cn, serial, window, kind, san, keyPath, ca }) => {
+    const issue = ({ name, cn, serial, window, kind, san, pathlen, keyPath, ca }) => {
       const dir = join(tmp, ca ? ca : name);
-      if (!ca) {
-        mkdirSync(dir);
-        writeFileSync(join(dir, 'index.txt'), '');
-        writeFileSync(join(dir, 'ca.cnf'), CONFIG);
-      }
       writeFileSync(join(dir, 'serial'), `${serial}\n`);
-      writeFileSync(join(dir, `${name}.ext`), extensions(kind, san));
+      writeFileSync(join(dir, `${name}.ext`), extensions(kind, san, pathlen));
       const csr = join(tmp, `${name}.csr`);
       run(['req', '-new', '-config', join(dir, 'ca.cnf'), '-key', keyPath, '-subj', `/CN=${cn}`, '-utf8', '-out', csr]);
       const out = join(tmp, `${name}.crt`);
@@ -155,28 +205,49 @@ export function generate() {
     };
     const certificates = [];
     for (const c of CAS) {
-      const keyPath = newKey(c.name, 'P-256');
-      const certificate = issue({ ...c, window: GOOD, kind: 'ca', keyPath });
+      const alg = c.alg ?? 'P-256';
+      const issuer = c.issuer ?? c.name;
+      // A reused key is the named CA's own file: the same key, not a copy.
+      const keyPath = c.key ? cas.get(c.key).keyPath : newKey(c.name, alg);
+      caDir(c.name);
+      const certificate = issue({ ...c, window: GOOD, kind: 'ca', pathlen: c.pathlen ?? 0, keyPath, ca: c.issuer });
       cas.set(c.name, { keyPath, certPath: join(tmp, `${c.name}.crt`) });
+      // A self-signed CA verifies against itself, a certified one against
+      // its issuer (and, as `alsoVerify` says, not against another root).
+      const verify = [{ ca: issuer, purpose: 'any', result: 'ok' }, ...(c.alsoVerify ?? [])];
       certificates.push({
         name: c.name,
         role: 'ca',
         description: c.description,
-        issuer: c.name,
+        issuer,
         subject: `CN=${c.cn}`,
-        key_algorithm: 'P-256',
+        key_algorithm: alg,
         serial: c.serial,
         not_before: GOOD[0],
         not_after: GOOD[1],
         is_ca: true,
         san: null,
         eku: null,
-        verify: [{ ca: c.name, purpose: 'any', result: 'ok' }],
+        verify,
         certificate,
       });
     }
     const keys = new Map();
     for (const l of LEAVES) {
+      if (l.copyOf) {
+        // The mismatched pair: client_ed25519's certificate with another
+        // Ed25519 key, so key loading step 4 passes and only keys_match
+        // fails.
+        const good = certificates.find((c) => c.name === l.copyOf);
+        certificates.push({
+          ...good,
+          name: l.name,
+          description: l.description,
+          private_key: readFileSync(newKey(`${l.copyOf}_other`, good.key_algorithm), 'utf8'),
+          key_matches_certificate: false,
+        });
+        continue;
+      }
       const issuer = l.issuer ?? (l.role === 'server' ? 'server_ca' : 'client_ca');
       const window = l.window ?? GOOD;
       const san = l.san === undefined ? (l.role === 'server' ? LOCALHOST : null) : l.san;
@@ -202,16 +273,6 @@ export function generate() {
         key_matches_certificate: true,
       });
     }
-    // The mismatched pair: client_ed25519's certificate with another
-    // Ed25519 key, so key loading step 4 passes and only keys_match fails.
-    const good = certificates.find((c) => c.name === 'client_ed25519');
-    certificates.push({
-      ...good,
-      name: 'client_ed25519_mismatched_key',
-      description: "client_ed25519's certificate with another Ed25519 key (generated alone, certified nowhere): the key that does not match its certificate (#238 key loading step 5, keys_match).",
-      private_key: readFileSync(newKey('client_ed25519_other', 'Ed25519'), 'utf8'),
-      key_matches_certificate: false,
-    });
 
     const ed = readFileSync(keys.get('client_ed25519'), 'utf8');
     const key_files = [
@@ -263,7 +324,7 @@ export function generate() {
       fixture_version: 1,
       kind: 'tls_test_certificates',
       description:
-        'TEST-ONLY TLS certificates and private keys, committed on purpose (named by the *.test-key.json convention, conformance layout section 1.3). Never trust one of these CAs or use one of these keys anywhere but a test. Generated by the openssl command line tool through scripts/ci/gen-tls-fixtures.mjs; no CA private key is kept. The committed file is authoritative: a re-run makes new keys and signatures with the same names, subjects, serials, windows and extensions, and scripts/ci/check-tls-fixtures.mjs checks those properties with openssl. Validity windows (D6 "Test certificates", #238 "Tests"): the CAs and every good leaf 2026-01-01T00:00:00Z to 2126-01-01T00:00:00Z, server_expired 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z, server_not_yet_valid 2125-01-01T00:00:00Z to 2126-01-01T00:00:00Z; tests fix the time at clock through rustls time_provider. certificates[].verify is the result of openssl verify -attime clock against that CA for that purpose. Readers: the D6 audit sink forwarder tests and the operator remote client (#238) tests.',
+        'TEST-ONLY TLS certificates and private keys, committed on purpose (named by the *.test-key.json convention, conformance layout section 1.3). Never trust one of these CAs or use one of these keys anywhere but a test. Generated by the openssl command line tool through scripts/ci/gen-tls-fixtures.mjs; no CA private key is kept. The committed file is authoritative: a re-run makes new keys and signatures with the same names, subjects, serials, windows and extensions, and scripts/ci/check-tls-fixtures.mjs checks those properties with openssl. Validity windows (D6 "Test certificates", #238 "Tests"): the CAs and every good leaf 2026-01-01T00:00:00Z to 2126-01-01T00:00:00Z, server_expired and client_expired 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z, server_not_yet_valid 2125-01-01T00:00:00Z to 2126-01-01T00:00:00Z; tests fix the time at clock through rustls time_provider. certificates[].verify is the result of openssl verify -attime clock against that CA for that purpose, through the intermediate certificate named by via (given as -untrusted) where a row names one. client_cross_ca and client_cross_ca_by_b are one cross-certified intermediate: the same subject and key, certified by cross_root_a and by cross_root_b. Readers: the D6 audit sink forwarder tests, the operator remote client (#238) tests and the admin listener (S7b) tests.',
       generator: 'scripts/ci/gen-tls-fixtures.mjs',
       openssl_version: version,
       clock: '2026-06-01T00:00:00Z',
