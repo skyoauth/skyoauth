@@ -216,8 +216,13 @@ impl Drop for AdminFiles {
 /// Variables and their values, set on a server's command.
 type Vars = Vec<(&'static str, OsString)>;
 
-/// `command` with the admin variables `vars`.
+/// `command` with the admin variables `vars`. The pool's size
+/// (`SKYOAUTH_DATABASE_MAX_CONNECTIONS`) is not inherited from the test's
+/// environment: it is the server's default (10) unless `vars` sets it, so
+/// an inherited value can neither refuse the admin listener's start (below
+/// 3) nor shrink its in-flight cap (the pool's size less 2).
 fn with_vars(mut command: Command, vars: &[(&'static str, OsString)]) -> Command {
+    command.env_remove(POOL_SIZE);
     for (var, value) in vars {
         command.env(var, value);
     }
@@ -316,10 +321,14 @@ fn a_partial_or_invalid_admin_configuration_exits_1_naming_the_variable() {
 }
 
 /// A running server whose output is read on threads of its own into
-/// [`Running::logs`]; killed when dropped while still running.
+/// [`Running::logs`]; killed when dropped while still running. Once the
+/// server has exited, [`Running::exit_within`] joins the reader threads, so
+/// the logs then hold every line it wrote.
 struct Running {
     child: Child,
     logs: Arc<Mutex<String>>,
+    /// The reader threads of stdout and stderr, until joined.
+    readers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Running {
@@ -330,21 +339,26 @@ impl Running {
             .spawn()
             .unwrap();
         let logs = Arc::new(Mutex::new(String::new()));
+        let mut readers = Vec::new();
         for pipe in [
             Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
             Box::new(child.stderr.take().unwrap()),
         ] {
             let logs = Arc::clone(&logs);
-            std::thread::spawn(move || {
+            readers.push(std::thread::spawn(move || {
                 for line in BufReader::new(pipe).lines() {
                     let Ok(line) = line else { return };
                     let mut logs = logs.lock().unwrap();
                     logs.push_str(&line);
                     logs.push('\n');
                 }
-            });
+            }));
         }
-        Self { child, logs }
+        Self {
+            child,
+            logs,
+            readers,
+        }
     }
 
     fn logs(&self) -> String {
@@ -403,13 +417,16 @@ impl Running {
         assert!(status.success());
     }
 
-    /// Waits for the exit, for at most `deadline`; returns the exit code.
+    /// Waits for the exit, for at most `deadline`, then for the reader
+    /// threads to reach the end of both pipes (the exit closed them), so
+    /// every line is in [`Running::logs`]; returns the exit code.
     fn exit_within(&mut self, deadline: Duration) -> Option<i32> {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                // Let the reader threads take the last lines.
-                std::thread::sleep(Duration::from_millis(100));
+                for reader in self.readers.drain(..) {
+                    reader.join().expect("a log reader thread");
+                }
                 return status.code();
             }
             assert!(
@@ -677,6 +694,9 @@ async fn sigterm_drains_the_admin_listener_at_the_grace() {
     let mut vars = files.vars("127.0.0.1:0");
     vars.push((LOCK_TIMEOUT, "60000".into()));
     vars.push((STATEMENT_TIMEOUT, "60000".into()));
+    // A and B are in flight at once: a pool of 4 gives an in-flight cap of
+    // 2, whatever the test's environment holds.
+    vars.push((POOL_SIZE, "4".into()));
     let mut command = with_vars(server_command(Some(&runtime.url)), &vars);
     command.env("RUST_LOG", "info,skyoauth_service=debug");
     let mut server = Running::spawn(command);
