@@ -3,9 +3,13 @@
 //! to the TLS writer, every such failure is the read's. The connection's
 //! handshake is done in memory with a TLS server of the shared fixture
 //! (`tests/conformance/fixtures/_tls/tls.test-key.json`), at its clock.
+//! A read command's session over a scripted socket, its reads given in
+//! turn whatever the timing of a real network: a close delivered with the
+//! instance read's response stops the command's request; one delivered in
+//! a later read, once that request was sent, is the request's failure.
 //! Each test names, in a comment, the mutants it kills.
 
-use std::{cell::RefCell, fs, ops::DerefMut as _, path::Path, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, fs, ops::DerefMut as _, path::Path, sync::Arc};
 
 use rustls::{
     ClientConfig, ConnectionCommon, RootCertStore, ServerConfig, ServerConnection,
@@ -132,6 +136,12 @@ fn check_wait(wait: Option<Duration>) -> io::Result<()> {
 /// server of the fixture's `server_localhost`: nothing waits to be
 /// written, so every byte a socket then takes is the request's.
 fn connection() -> ClientConnection {
+    pair().0
+}
+
+/// A client connection and its server, their handshake done in memory as
+/// [`connection`]'s.
+fn pair() -> (ClientConnection, ServerConnection) {
     let fixture = fixture();
     let clock = fixture["clock_unix"].as_u64().unwrap();
     let certificate = |name| CertificateDer::from_pem_slice(pem(&fixture, name, "certificate"));
@@ -157,8 +167,8 @@ fn connection() -> ClientConnection {
         | pass(server.deref_mut(), client.deref_mut())
     {}
     assert!(!client.is_handshaking() && !server.is_handshaking());
-    assert!(!client.wants_write());
-    client
+    assert!(!client.wants_write() && !server.wants_write());
+    (client, server)
 }
 
 /// A request of 64 KiB, the size of S9b's largest bodies.
@@ -304,4 +314,209 @@ fn a_whole_send_writes_every_byte_waiting() {
     // Application data records, the request and their overhead.
     assert_eq!(socket.written.first(), Some(&0x17));
     assert!(socket.written.len() > request.len());
+}
+
+/// What a [`Scripted`] socket's read gives.
+enum Delivery {
+    /// These TLS bytes, read whole.
+    Bytes(Vec<u8>),
+    /// The end of TCP.
+    End,
+}
+
+/// A socket whose reads give its deliveries in turn, whatever was written
+/// before, then time out as a blocking read does. It takes every write
+/// and records how much had been written when each delivery was first
+/// read.
+struct Scripted {
+    reads: VecDeque<Delivery>,
+    /// The rest of the delivery being read.
+    rest: Vec<u8>,
+    written: Vec<u8>,
+    /// `written.len()` when each delivery was first read.
+    read_at: Vec<usize>,
+}
+
+impl Scripted {
+    fn new(reads: Vec<Delivery>) -> Self {
+        Self {
+            reads: reads.into(),
+            rest: Vec::new(),
+            written: Vec::new(),
+            read_at: Vec::new(),
+        }
+    }
+}
+
+impl io::Read for Scripted {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.rest.is_empty() {
+            let Some(delivery) = self.reads.pop_front() else {
+                return Err(io::ErrorKind::WouldBlock.into());
+            };
+            self.read_at.push(self.written.len());
+            match delivery {
+                Delivery::Bytes(bytes) => self.rest = bytes,
+                Delivery::End => return Ok(0),
+            }
+        }
+        let count = buffer.len().min(self.rest.len());
+        buffer[..count].copy_from_slice(&self.rest[..count]);
+        self.rest.drain(..count);
+        Ok(count)
+    }
+}
+
+impl io::Write for Scripted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Transport for Scripted {
+    fn set_read_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        check_wait(wait)
+    }
+
+    fn set_write_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        check_wait(wait)
+    }
+}
+
+const INSTANCE: &str = "0b5c8f2e-6a41-4c1d-9e73-2f8a5d0c9b14";
+
+/// A response of `status` with a JSON `body`, and `Connection: close` when
+/// `close`.
+fn http_response(status: &str, body: &str, close: bool) -> Vec<u8> {
+    let connection = if close { "Connection: close\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         {connection}\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The TLS records of `plaintext`, as `server` sends them.
+fn records(server: &mut ServerConnection, plaintext: &[u8]) -> Vec<u8> {
+    server.writer().write_all(plaintext).unwrap();
+    let mut bytes = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut bytes).unwrap();
+    }
+    bytes
+}
+
+/// The `close_notify` alert, as `server` sends it.
+fn close_notify(server: &mut ServerConnection) -> Vec<u8> {
+    server.send_close_notify();
+    let mut bytes = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut bytes).unwrap();
+    }
+    bytes
+}
+
+/// A read command's session (`read_route`'s, past the handshake) over a
+/// socket of the deliveries `script` makes with the server: its result
+/// and the socket.
+fn read_scripted(
+    script: impl FnOnce(&mut ServerConnection) -> Vec<Delivery>,
+) -> (Result<Body, RemoteError>, Scripted) {
+    let (connection, mut server) = pair();
+    let mut session = Session {
+        connection,
+        socket: Scripted::new(script(&mut server)),
+        deadline: deadline(Duration::from_secs(60), Duration::from_secs(5)),
+        host: "localhost:8443".to_owned(),
+    };
+    let result = session.read_after_instance(
+        &InstanceId::parse(INSTANCE).unwrap(),
+        &Request::operations_list(None, None),
+        &mut |_| {},
+    );
+    (result, session.socket)
+}
+
+/// The instance read's matching 200, no `Connection` field.
+fn kept_identity() -> Vec<u8> {
+    http_response(
+        "200 OK",
+        &format!("{{\"instance_id\":\"{INSTANCE}\"}}"),
+        false,
+    )
+}
+
+const PAGE: &str = r#"{"operations":[],"next":null}"#;
+
+// Mutants: the stream's end after the instance read's response not taken
+// (`|| response.ended` dropped, or `close_notify` read at the response's
+// end, the reader's `Ok(0)`, not recorded as an end); the request sent
+// after an observed close.
+#[test]
+fn a_close_read_with_the_instance_reads_response_stops_the_request() {
+    // The response and `close_notify` in one read.
+    let (result, socket) = read_scripted(|server| {
+        let mut together = records(server, &kept_identity());
+        together.extend(close_notify(server));
+        vec![Delivery::Bytes(together)]
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        RemoteError::ReadFailed(ReadFailure::Closed)
+    );
+    // The instance read was written before the response was read, and
+    // nothing after: no request, no `close_notify`.
+    assert_eq!(socket.read_at.len(), 1);
+    assert!(socket.read_at[0] > 0);
+    assert_eq!(socket.written.len(), socket.read_at[0]);
+}
+
+// Mutants: a close read after the request was sent taken for anything but
+// that request's failure; a byte written once the close was read.
+#[test]
+fn a_close_read_after_the_request_was_sent_is_the_requests_failure() {
+    for end in ["close_notify", "end of TCP"] {
+        let (result, socket) = read_scripted(|server| {
+            let response = records(server, &kept_identity());
+            let later = if end == "close_notify" {
+                Delivery::Bytes(close_notify(server))
+            } else {
+                Delivery::End
+            };
+            vec![Delivery::Bytes(response), later]
+        });
+        // The response was complete, the stream open as far as the client
+        // had read: the request was sent; the close is its cut-off answer.
+        assert_eq!(
+            result.unwrap_err(),
+            RemoteError::RequestFailed(ReadFailure::CutOff),
+            "{end}"
+        );
+        assert_eq!(socket.read_at.len(), 2, "{end}");
+        assert!(socket.read_at[1] > socket.read_at[0], "{end}");
+        assert_eq!(socket.written.len(), socket.read_at[1], "{end}");
+    }
+}
+
+// Mutant: the request not sent, or no `close_notify` after its answer,
+// on a connection that stays open.
+#[test]
+fn an_open_connection_carries_the_request_then_the_clients_close() {
+    let (result, socket) = read_scripted(|server| {
+        let response = records(server, &kept_identity());
+        let mut answer = records(server, &http_response("200 OK", PAGE, true));
+        answer.extend(close_notify(server));
+        vec![Delivery::Bytes(response), Delivery::Bytes(answer)]
+    });
+    assert_eq!(result.unwrap().as_bytes(), PAGE.as_bytes());
+    assert_eq!(socket.read_at.len(), 2);
+    assert!(socket.read_at[1] > socket.read_at[0]);
+    // The client's `close_notify`, after the request's answer was read.
+    assert!(socket.written.len() > socket.read_at[1]);
 }

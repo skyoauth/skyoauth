@@ -49,7 +49,10 @@
 //! instance, is that outcome whatever the connection does after it. Only a
 //! success that a request follows on the connection must not say
 //! `Connection: close` (a token of the field's list), and the stream must
-//! not have ended after it ([`ReadFailure::Closed`]). A 200 of the instance
+//! not have ended after it ([`ReadFailure::Closed`]), as far as the client
+//! has observed when the response is complete (no read waits for a close):
+//! a close that arrives only after the next request was sent cannot stop
+//! that request, and is its failure. A 200 of the instance
 //! read must be exactly `{"instance_id":"<UUID>"}`, the UUID lowercase and
 //! hyphenated; a 200 of a later request is returned as its [`Body`], whose
 //! shape the caller checks, and another 2xx is [`ReadFailure::Shape`]; an
@@ -415,7 +418,7 @@ impl Deadline {
 
 /// A connected stream with blocking waits: the TCP socket, or a unit
 /// test's stand-in.
-trait Transport: io::Read + io::Write {
+pub(crate) trait Transport: io::Read + io::Write {
     fn set_read_timeout(&self, wait: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, wait: Option<Duration>) -> io::Result<()>;
 }
@@ -485,8 +488,7 @@ pub fn read_route(
     progress: &mut dyn FnMut(Step),
 ) -> Result<Body, RemoteError> {
     let mut session = Session::connect(tls, endpoint, server_name, waits, progress)?;
-    session.read_instance(instance_id, false, progress)?;
-    session.read(request, true, progress)
+    session.read_after_instance(instance_id, request, progress)
 }
 
 /// A 200's body, as received. `Debug` prints its length only.
@@ -512,27 +514,31 @@ impl fmt::Debug for Body {
 /// before the previous response was read whole and parsed), the
 /// connection's last with `Connection: close`. A response to a request
 /// that is not the last must not say `Connection: close`, and the stream
-/// must not end after it. `--total-wait` is one deadline for the whole
+/// must not have ended once the response was read whole: a close the
+/// client has observed before it reuses the connection stops the next
+/// request, while one that arrives only after that request was sent is
+/// that request's failure. `--total-wait` is one deadline for the whole
 /// session. `Debug` prints the type's name only.
 ///
 /// Not public: outside the crate, a connection is used only through
 /// [`read_instance_identity`] and [`read_route`], so no request is sent on
 /// it but after a matching instance read.
-pub(crate) struct Session {
+pub(crate) struct Session<S = TcpStream> {
     connection: ClientConnection,
-    socket: TcpStream,
+    /// The TCP socket, or a unit test's stand-in.
+    socket: S,
     deadline: Deadline,
     /// The `Host` field's value.
     host: String,
 }
 
-impl fmt::Debug for Session {
+impl<S> fmt::Debug for Session<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Session(..)")
     }
 }
 
-impl Session {
+impl Session<TcpStream> {
     /// Resolves `endpoint`, connects, completes the handshake with `tls`
     /// (the server's certificate checked for `server_name`) and makes the
     /// client's checks, within `waits`; nothing is sent yet. `progress` is
@@ -579,6 +585,25 @@ impl Session {
             deadline,
             host: host_field(server_name, endpoint.port()),
         })
+    }
+}
+
+impl<S: Transport> Session<S> {
+    /// A read command's requests ([`read_route`]): the instance read, then
+    /// `request`, the connection's last, only after a matching one whose
+    /// connection stayed open.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`] of either request.
+    fn read_after_instance(
+        &mut self,
+        instance_id: &InstanceId,
+        request: &Request,
+        progress: &mut dyn FnMut(Step),
+    ) -> Result<Body, RemoteError> {
+        self.read_instance(instance_id, false, progress)?;
+        self.read(request, true, progress)
     }
 
     /// Sends the instance read, the connection's last request when `last`,

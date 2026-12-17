@@ -20,6 +20,12 @@ use skyoauth_operator::remote::Value;
 /// code point in lowercase hexadecimal.
 pub fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
+    write_quoted(&mut out, text);
+    out
+}
+
+/// `text` as [`quoted`] shows it, written to `out`.
+fn write_quoted(out: &mut String, text: &str) {
     out.push('"');
     for character in text.chars() {
         match character {
@@ -33,7 +39,6 @@ pub fn quoted(text: &str) -> String {
         }
     }
     out.push('"');
-    out
 }
 
 /// A remote read's value, as a line of text shows it: a string
@@ -43,26 +48,16 @@ pub fn quoted(text: &str) -> String {
 #[cfg(unix)]
 pub fn value_text(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value, &quoted);
+    write_value(&mut out, value, &write_quoted);
     out
 }
 
-/// A remote read's value as JSON (`--json`): compact, each string with
-/// printable ASCII but `"` and `\` as is, those two after a backslash, and
-/// every other character as `\u` and its UTF-16 code units, four lowercase
-/// hexadecimal digits each, so that nothing but printable ASCII reaches the
-/// terminal.
+/// `text` as a JSON string (`--json`), written to `out`: printable ASCII
+/// but `"` and `\` as is, those two after a backslash, and every other
+/// character as `\u` and its UTF-16 code units, four lowercase hexadecimal
+/// digits each, so that nothing but printable ASCII reaches the terminal.
 #[cfg(unix)]
-pub fn value_json(value: &Value) -> String {
-    let mut out = String::new();
-    write_value(&mut out, value, &json_string);
-    out
-}
-
-/// `text` as a JSON string of [`value_json`]'s escapes.
-#[cfg(unix)]
-pub fn json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
+pub fn write_json_string(out: &mut String, text: &str) {
     out.push('"');
     for character in text.chars() {
         match character {
@@ -78,19 +73,54 @@ pub fn json_string(text: &str) -> String {
         }
     }
     out.push('"');
-    out
+}
+
+/// An object of `members` as JSON (`--json`), written to `out`: compact,
+/// in order, each string and member name as [`write_json_string`] writes
+/// it. A list's elements are written with it.
+#[cfg(unix)]
+pub fn write_json_object(out: &mut String, members: &[(String, Value)]) {
+    out.push('{');
+    write_json_members(out, members);
+    out.push('}');
+}
+
+/// The `members` of [`write_json_object`]'s object, `"name":value` each,
+/// comma-separated, without the braces (a get's object adds its
+/// `"result":"ok"`), written to `out`.
+#[cfg(unix)]
+pub fn write_json_members(out: &mut String, members: &[(String, Value)]) {
+    write_members(out, members, &write_json_string);
+}
+
+/// `members` written to `out` as an object's, without the braces, each
+/// string and member name as `string` writes it.
+#[cfg(unix)]
+fn write_members(
+    out: &mut String,
+    members: &[(String, Value)],
+    string: &dyn Fn(&mut String, &str),
+) {
+    for (index, (name, member)) in members.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        string(out, name);
+        out.push(':');
+        write_value(out, member, string);
+    }
 }
 
 /// `value` written to `out`, each string and member name as `string`
-/// gives it.
+/// writes it.
 #[cfg(unix)]
-fn write_value(out: &mut String, value: &Value, string: &dyn Fn(&str) -> String) {
+fn write_value(out: &mut String, value: &Value, string: &dyn Fn(&mut String, &str)) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(text) => out.push_str(text),
-        Value::String(text) => out.push_str(&string(text)),
+        Value::String(text) => string(out, text),
         Value::Array(elements) => {
             out.push('[');
             for (index, element) in elements.iter().enumerate() {
@@ -103,14 +133,7 @@ fn write_value(out: &mut String, value: &Value, string: &dyn Fn(&str) -> String)
         }
         Value::Object(members) => {
             out.push('{');
-            for (index, (name, member)) in members.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&string(name));
-                out.push(':');
-                write_value(out, member, string);
-            }
+            write_members(out, members, string);
             out.push('}');
         }
     }

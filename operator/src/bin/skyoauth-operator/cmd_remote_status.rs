@@ -44,7 +44,7 @@ use skyoauth_operator::remote::{
 use crate::{
     Failure, Outcome,
     args::{Conn, Read, RemoteRead, RemoteStatus},
-    show::{json_string, quoted, value_json, value_text},
+    show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
 
 pub fn run(flags: &RemoteStatus) -> Outcome {
@@ -108,16 +108,17 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
     )
     .and_then(|body| {
         let body = body.as_bytes();
+        let size = body.len();
         Ok(match read {
             Read::Operations { tenant, .. } => {
-                page(&Page::operations(body, tenant.as_ref())?, conn.json)
+                page(&Page::operations(body, tenant.as_ref())?, conn.json, size)
             }
             Read::Operation { tenant, operation } => object(
                 &Object::operation(body, tenant.as_ref(), operation)?,
                 conn.json,
             ),
             Read::TrustSources { tenant, .. } => {
-                page(&Page::trust_sources(body, tenant)?, conn.json)
+                page(&Page::trust_sources(body, tenant)?, conn.json, size)
             }
             Read::TrustSource { tenant, source } => {
                 object(&Object::trust_source(body, tenant, source)?, conn.json)
@@ -139,10 +140,11 @@ fn object(object: &Object, json: bool) -> String {
     let mut out = String::new();
     if json {
         out.push('{');
-        for (name, value) in object.members() {
-            out.push_str(&format!("{}:{},", json_string(name), value_json(value)));
+        write_json_members(&mut out, object.members());
+        if !object.members().is_empty() {
+            out.push(',');
         }
-        out.push_str("\"result\":\"ok\"}\n");
+        out.push_str(RESULT_JSON);
     } else {
         for (name, value) in object.members() {
             out.push_str(&format!("{name}: {}\n", value_text(value)));
@@ -154,30 +156,34 @@ fn object(object: &Object, json: bool) -> String {
 
 /// A list's page: `NAME: N`, each element's members as `NAME[I].MEMBER:
 /// value`, `next:` and `result: ok`; with `json`, one object of the page's
-/// array, its `next` and `"result":"ok"`.
-fn page(page: &Page, json: bool) -> String {
+/// array, its `next` and `"result":"ok"`, written into one buffer. The
+/// buffer is sized for the response's body of `size` bytes: the output is
+/// exactly that and `,"result":"ok"` when its strings take no more escapes
+/// than the body's, so a page of 1 MiB is written once, never copied as the
+/// buffer grows or into another string.
+fn page(page: &Page, json: bool, size: usize) -> String {
     let name = page.name();
-    let mut out = String::new();
     if json {
-        out.push_str(&format!("{}:[", json_string(name)));
+        let mut out = String::with_capacity(size + RESULT_JSON.len());
+        out.push('{');
+        write_json_string(&mut out, name);
+        out.push_str(":[");
         for (index, object) in page.objects().iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }
-            out.push('{');
-            for (member, (key, value)) in object.members().iter().enumerate() {
-                if member > 0 {
-                    out.push(',');
-                }
-                out.push_str(&format!("{}:{}", json_string(key), value_json(value)));
-            }
-            out.push('}');
+            write_json_object(&mut out, object.members());
         }
-        let next = page
-            .next()
-            .map_or_else(|| "null".to_owned(), |next| json_string(next.as_str()));
-        format!("{{{out}],\"next\":{next},\"result\":\"ok\"}}\n")
+        out.push_str("],\"next\":");
+        match page.next() {
+            Some(next) => write_json_string(&mut out, next.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push(',');
+        out.push_str(RESULT_JSON);
+        out
     } else {
+        let mut out = String::new();
         out.push_str(&format!("{name}: {}\n", page.objects().len()));
         for (index, object) in page.objects().iter().enumerate() {
             for (key, value) in object.members() {
@@ -191,6 +197,9 @@ fn page(page: &Page, json: bool) -> String {
         out
     }
 }
+
+/// The end of a `--json` read's output.
+const RESULT_JSON: &str = "\"result\":\"ok\"}\n";
 
 /// The failure of a remote command named `command`: exit 1 for a refusal,
 /// else 6, nothing changed.

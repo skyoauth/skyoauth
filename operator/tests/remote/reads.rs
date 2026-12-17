@@ -7,8 +7,9 @@
 //!   tenant's), `after` alone as its query, never a `limit`;
 //! - the steps, `request` and its response after the instance read's;
 //! - a matching instance read answered with `Connection: close` (a token
-//!   of the field's list), or after which the stream ended, is exit 6 and
-//!   the command's request is never sent; one answered for another
+//!   of the field's list) is exit 6 and the command's request is never
+//!   sent (a stream that ends after it, `client`'s unit tests, over a
+//!   scripted socket); one answered for another
 //!   instance, or refused, is exit 1 whether or not it closes, the request
 //!   never sent;
 //! - the client ends the connection with `close_notify` after the last
@@ -189,12 +190,10 @@ fn each_read_sends_the_instance_read_then_its_request() {
 }
 
 // Mutants: `Connection: close` on the instance read's response taken (the
-// request then sent on a connection the server closes); the stream's end
-// after it taken (`|| response.ended` dropped, or a clean end of the TLS
-// stream not recorded as an end); the field compared whole, not as a token
-// list; another instance taken, or the request sent before the comparison;
-// the close checked before the reply is classified (a refusal or another
-// instance that closes then reported as exit 6).
+// request then sent on a connection the server closes); the field compared
+// whole, not as a token list; another instance taken, or the request sent
+// before the comparison; the close checked before the reply is classified
+// (a refusal or another instance that closes then reported as exit 6).
 #[test]
 fn the_request_is_never_sent_after_a_closing_or_other_instance_read() {
     let request = Request::operations_list(None, None);
@@ -230,14 +229,10 @@ fn the_request_is_never_sent_after_a_closing_or_other_instance_read() {
         run.result.unwrap_err(),
         RemoteError::ReadFailed(ReadFailure::Closed)
     );
-    // The matching response, no `Connection` field, then `close_notify` in
-    // the same flush: the stream has ended, the request is never sent.
-    let run = read_from(&request, Reply::Whole(kept_identity(INSTANCE)));
-    assert_eq!(
-        run.result.unwrap_err(),
-        RemoteError::ReadFailed(ReadFailure::Closed)
-    );
-    assert_eq!(run.seen.request, instance_read(&run.host));
+    // A matching response without the field whose stream then ends is
+    // left to the scripted socket of `client`'s unit tests: here, whether
+    // `close_notify` arrives with the response or in a later read is the
+    // network's timing.
     let run = read(&request, vec![kept_identity(OTHER_INSTANCE), page.clone()]);
     assert_eq!(run.result.unwrap_err(), RemoteError::InstanceMismatch);
     assert_eq!(run.seen.requests.len(), 1);

@@ -1176,7 +1176,14 @@ PR 1a decided **(pick)**:
   and the stream must not end after it, else exit 6 ("the server closed
   the connection, or said it would, after a response that was not the
   connection's last") and the command's request is never sent
-  (`keep-alive, close` says `close`; `closed` does not). The instance
+  (`keep-alive, close` says `close`; `closed` does not). The guarantee
+  is about a close the client has observed before it reuses the
+  connection: the field, or a `close_notify` or the end of TCP that
+  arrived with the response's last bytes (the client reads until the
+  response is complete and does not wait for more). A close that
+  arrives only after the command's request was sent cannot be prevented:
+  it is that request's failure (cut off, exit 6), and a read changes
+  nothing. The instance
   read's response is classified first: a catalogue refusal (a 401
   `unauthenticated` with `Connection: close`, say) is exit 1 and another
   instance ID is exit 1 whether or not the response closes; the
