@@ -1,7 +1,8 @@
 //! The admin TLS harness: the client side of the A22 and A49 stages over
 //! real mutual TLS (docs/proposals/s7-admin-listener.md, 7.5 step 6).
 //!
-//! What it holds, and what its tests check (no server and no database):
+//! What it holds, and what its tests check (no admin listener and no
+//! database):
 //!
 //! - [`Fixture`], a reader of the committed TLS test set
 //!   `tests/conformance/fixtures/_tls/tls.test-key.json` (layout §1.3) that
@@ -12,27 +13,38 @@
 //! - [`client_config`], a blocking `rustls` client of `aws-lc-rs`'s default
 //!   provider, TLS 1.3, offering `http/1.1`, trusting `server_ca`, at the
 //!   fixture's clock, presenting a fixture chain and key as given (or
-//!   nothing);
+//!   nothing), the key always answering with a signer for a scheme the
+//!   listener lists, so every leaf reaches the server's certificate checks
+//!   (the ML-DSA leaf and the mismatched key through a signature that does
+//!   not verify: see [`Claiming`]);
 //! - [`connect`] and [`open_tls`], whose sockets carry a read and a write
 //!   timeout, so a hung peer fails a test instead of hanging it;
 //! - [`HttpConnection`], a minimal HTTP/1.1 client written by hand over a
 //!   blocking stream: [`Request`] out, [`Answer`] in, framed by
-//!   `Content-Length` only, keep-alive across exchanges;
+//!   `Content-Length` only, keep-alive across exchanges, bytes left after
+//!   an exchange's answer refused as mis-framing;
 //! - [`credential_identity`], the canonical public identity of a fixture
 //!   leaf, the `public_identity` a stage enrolls for it.
 //!
 //! The client is blocking: a stage whose server runs on the test's tokio
-//! runtime calls it inside `tokio::task::spawn_blocking`. The server's TLS
-//! (`AdminTls`) uses the system clock while the client uses the fixture's;
-//! every outcome agrees at both because every entry the stages use is valid
-//! from 2026-01-01 to 2126-01-01 and `client_expired` ended on 2026-02-01,
-//! which `the_windows_the_stages_rely_on_are_in_the_certificates` and
+//! runtime calls it inside `tokio::task::spawn_blocking`. A server a stage
+//! starts through the serve entry point uses `AdminTls::new`, whose clock
+//! is `DefaultTimeProvider`, the system clock, while the client uses the
+//! fixture's; every outcome agrees at both because every entry of
+//! [`ENTRIES`] is valid from 2026-01-01 to 2126-01-01 except
+//! `client_expired`, which ended on 2026-02-01, which
+//! `the_windows_the_stages_rely_on_are_in_the_certificates` and
 //! `the_entries_verify_inside_their_windows_only` pin (both at fixed
-//! instants, so neither depends on the day it runs).
+//! instants, so neither depends on the day it runs). The fixture's other
+//! entries (`server_expired`, `server_not_yet_valid`) are no stage's.
 //!
-//! Scaffold only: the stages and the in-process server they talk to need
-//! the service's public serve entry point (S7b-4), which does not exist
-//! yet. These tests test the harness, not the service: no name here matches
+//! Some tests run an in-process `rustls` server on a loopback thread (with
+//! socket timeouts, no sleeps) to show how the client classifies real
+//! handshakes: these are the harness's own, not the admin listener.
+//!
+//! Scaffold only: the stages and the in-process admin listener they talk
+//! to need the service's public serve entry point (S7b-4), which does not
+//! exist yet. These tests test the harness, not the service: no name here matches
 //! `a\d\d_`, and no stage of `tests/conformance/scenarios.toml` lists them
 //! (layout §3).
 
@@ -48,8 +60,8 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
 };
 use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
-    StreamOwned,
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
+    SignatureAlgorithm, SignatureScheme, StreamOwned,
     client::ResolvesClientCert,
     crypto::aws_lc_rs,
     pki_types::{
@@ -57,7 +69,7 @@ use rustls::{
         pem::PemObject,
     },
     server::ParsedCertificate,
-    sign::CertifiedKey,
+    sign::{CertifiedKey, Signer, SigningKey},
     time_provider::TimeProvider,
     version,
 };
@@ -299,8 +311,17 @@ const fn entry(name: &'static str, role: Role, issuer: &'static str) -> Entry {
 
 /// Every certificate entry the admin TLS stages use: the server's chain,
 /// the CAs of its references (and `unrelated_ca`, in none), and every
-/// client leaf a stage presents. `server_localhost_mldsa65` and the other
-/// server leaves are start refusals, tested by S7b-4's own binary tests.
+/// client leaf a stage presents. The other server leaves are no stage's:
+/// of them only `server_localhost_mldsa65` is refused at start (its key is
+/// no `ServerKeyKind`: `UnsupportedServerKey`, tested in
+/// `admin_http::config::listener`). `server_localhost_ed25519`, `_p521`
+/// and `_rsa8192` load and build (tested there and in
+/// `admin_http::serve::tls`), and the expired, not yet valid, wrong-name,
+/// CN-only, unrelated-CA and sentinel leaves start as well: nothing under
+/// `admin_http`'s configuration or serve code checks the server
+/// certificate's validity or names (only that it parses, the key's kind
+/// and that the key matches it), so what they change is what a client
+/// makes of them.
 pub(crate) const ENTRIES: &[Entry] = &[
     entry("server_ca", Role::Ca, "server_ca"),
     entry("server_localhost", Role::Server, "server_ca"),
@@ -343,8 +364,9 @@ pub(crate) const SERVER_NAME: &str = "localhost";
 pub(crate) const HTTP_1_1: &[u8] = b"http/1.1";
 /// The signature schemes the admin listener's `CertificateRequest` lists
 /// (`VERIFY_SCHEMES` in `service/src/admin_http/serve/tls.rs`, a private
-/// constant of the service, copied here): a client key with none of them
-/// sends an empty Certificate. The stages check what reaches the server.
+/// constant of the service, copied here). The client's `rustls` drops the
+/// three RSA PKCS#1 ones (no TLS 1.3 CertificateVerify uses them) before it
+/// asks for a signer, leaving [`TLS13_SCHEMES`].
 pub(crate) const LISTENER_SCHEMES: [SignatureScheme; 10] = [
     SignatureScheme::ED25519,
     SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -356,6 +378,34 @@ pub(crate) const LISTENER_SCHEMES: [SignatureScheme; 10] = [
     SignatureScheme::RSA_PKCS1_SHA256,
     SignatureScheme::RSA_PKCS1_SHA384,
     SignatureScheme::RSA_PKCS1_SHA512,
+];
+/// The schemes of [`LISTENER_SCHEMES`] a TLS 1.3 CertificateVerify can
+/// carry, in the listener's order: the ones a client signer may claim.
+pub(crate) const TLS13_SCHEMES: [SignatureScheme; 7] = [
+    SignatureScheme::ED25519,
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::ECDSA_NISTP521_SHA512,
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA512,
+];
+/// Every scheme a key of the default provider signs with: where a
+/// [`Claiming`] key finds its own signer when it has none of the offered.
+const OWN_SCHEMES: [SignatureScheme; 13] = [
+    SignatureScheme::ED25519,
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::ECDSA_NISTP521_SHA512,
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA512,
+    SignatureScheme::RSA_PKCS1_SHA256,
+    SignatureScheme::RSA_PKCS1_SHA384,
+    SignatureScheme::RSA_PKCS1_SHA512,
+    SignatureScheme::ML_DSA_44,
+    SignatureScheme::ML_DSA_65,
+    SignatureScheme::ML_DSA_87,
 ];
 /// The bound of every connect, read and write of the stages.
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -385,13 +435,12 @@ impl Presentation {
 
 /// The client's certificate, offered as given: the key is not checked
 /// against the leaf, so the mismatched key reaches the server, whose checks
-/// refuse it. What reaches the server is the resolver's answer only where
-/// `rustls` then finds a signing scheme the server's `CertificateRequest`
-/// lists: the listener's list has no ML-DSA scheme ([`LISTENER_SCHEMES`]),
-/// so a client whose key is ML-DSA (`client_mldsa65`) sends an EMPTY
-/// Certificate. A stage on that leaf shows the missing-certificate path,
-/// not the leaf rule; the leaf rule is tested directly in the service
-/// (`admin_http::serve::tls`).
+/// refuse it. `rustls` sends the chain only when the key gives it a signer
+/// for a scheme the server's `CertificateRequest` lists, and the listener's
+/// list has no ML-DSA scheme ([`LISTENER_SCHEMES`]), so the key is a
+/// [`Claiming`] one: every leaf, `client_mldsa65` included, reaches the
+/// server, which checks the certificate (the chain and the leaf rule)
+/// when it arrives, before the CertificateVerify.
 #[derive(Debug)]
 struct Presenting(Option<Arc<CertifiedKey>>);
 
@@ -406,6 +455,59 @@ impl ResolvesClientCert for Presenting {
 
     fn has_certs(&self) -> bool {
         self.0.is_some()
+    }
+}
+
+/// A client key that always gives a signer for an offered TLS 1.3 scheme
+/// ([`TLS13_SCHEMES`]): its own choice among them when it has one (a
+/// genuine signature: the identity leaves complete their handshakes),
+/// else the first of them, CLAIMED by a signer that signs with the key's
+/// own scheme (`client_mldsa65`: ML-DSA-65 bytes labelled Ed25519). Such a
+/// signature does not verify under the claimed scheme, and neither does
+/// the mismatched key's: a stage on either leaf must expect the server's
+/// refusal, never a completed handshake. The public key and algorithm are
+/// the key's own.
+#[derive(Debug)]
+struct Claiming(Arc<dyn SigningKey>);
+
+impl SigningKey for Claiming {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let offered: Vec<SignatureScheme> = offered
+            .iter()
+            .copied()
+            .filter(|scheme| TLS13_SCHEMES.contains(scheme))
+            .collect();
+        if let Some(signer) = self.0.choose_scheme(&offered) {
+            return Some(signer);
+        }
+        let scheme = *offered.first()?;
+        let own = self.0.choose_scheme(&OWN_SCHEMES)?;
+        Some(Box::new(Claimed { scheme, own }))
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        self.0.public_key()
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.0.algorithm()
+    }
+}
+
+/// A signer that names `scheme` and signs with `own`.
+#[derive(Debug)]
+struct Claimed {
+    scheme: SignatureScheme,
+    own: Box<dyn Signer>,
+}
+
+impl Signer for Claimed {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        self.own.sign(message)
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.scheme
     }
 }
 
@@ -429,7 +531,7 @@ pub(crate) fn client_config(
             });
         Arc::new(CertifiedKey::new(
             fixture.chain(&presentation.chain),
-            signing,
+            Arc::new(Claiming(signing)),
         ))
     });
     let mut config = ClientConfig::builder_with_details(provider, fixture.clock())
@@ -607,10 +709,19 @@ impl<S: Read + Write> HttpConnection<S> {
         self.reader.get_ref()
     }
 
-    /// Sends `request` and reads its answer.
+    /// Sends `request` and reads its one answer. Bytes already read past
+    /// that answer's body are a mis-framed answer (a wrong
+    /// `Content-Length`, or a second answer to one request): `Malformed`.
+    /// Only the bytes buffered when the answer ends are seen; bytes still
+    /// in transit then are not. [`Self::receive`] has no such check, so a
+    /// caller that pipelines (`send`, `send`, `receive`, `receive`) can.
     pub(crate) fn exchange(&mut self, request: &Request) -> Result<Answer, HttpError> {
         self.send(request)?;
-        self.receive()
+        let answer = self.receive()?;
+        if !self.reader.buffer().is_empty() {
+            return Err(malformed("bytes after the answer's body"));
+        }
+        Ok(answer)
     }
 
     pub(crate) fn send(&mut self, request: &Request) -> Result<(), HttpError> {
@@ -664,10 +775,17 @@ impl<S: Read + Write> HttpConnection<S> {
         if read == 0 && !answer_started {
             return Err(HttpError::Refused(io::ErrorKind::UnexpectedEof.into()));
         }
+        if !line.ends_with(b"\n") {
+            // The read stopped before a line feed: the bound, or the end of
+            // the stream inside the head (a connection cut, not bad bytes).
+            return Err(match *budget {
+                0 => malformed("the head is too long"),
+                _ => HttpError::Broken(io::ErrorKind::UnexpectedEof.into()),
+            });
+        }
         match line.strip_suffix(b"\r\n") {
             Some(content) => Ok(content.to_vec()),
-            None if *budget == 0 => Err(malformed("the head is too long")),
-            None => Err(malformed("the head ends before its CRLF")),
+            None => Err(malformed("a head line ends in a bare LF")),
         }
     }
 }
@@ -1183,14 +1301,6 @@ fn the_client_config_presents_each_client_leaf_as_given() {
         let presented = resolver.resolve(&[], &[]).expect("a certificate");
         assert_eq!(presented.cert, fixture.chain(&presentation.chain), "{name}");
         // The key is presented whether or not it matches the leaf.
-        // Whether `rustls` would then send it to the listener: no listed
-        // scheme for an ML-DSA key means an empty Certificate on the wire.
-        let sent = presented.key.choose_scheme(&LISTENER_SCHEMES).is_some();
-        assert_eq!(
-            sent,
-            name != "client_mldsa65",
-            "{name}: sent to the listener"
-        );
         let matched = presented.keys_match();
         if name == "client_ed25519_mismatched_key" {
             assert!(
@@ -1214,6 +1324,62 @@ fn the_client_config_presents_each_client_leaf_as_given() {
             .resolve(&[], &[])
             .is_none()
     );
+}
+
+/// Every presentation's key gives a signer for one of the seven TLS 1.3
+/// schemes of the listener's ten, offered as the listener offers them
+/// (all ten, and the seven `rustls` passes on), so `rustls` sends every
+/// chain: a key with a scheme of its own among them signs genuinely with
+/// it, and the ML-DSA key claims the first offered (Ed25519). Mutant "the
+/// plain key" (the provider's key in the `CertifiedKey` without
+/// [`Claiming`]): `client_mldsa65` gets no signer, which fails this test.
+#[test]
+fn every_presentation_gets_a_signer_of_a_tls13_listener_scheme() {
+    assert_eq!(
+        TLS13_SCHEMES.to_vec(),
+        LISTENER_SCHEMES
+            .iter()
+            .copied()
+            .filter(|scheme| !matches!(
+                scheme,
+                SignatureScheme::RSA_PKCS1_SHA256
+                    | SignatureScheme::RSA_PKCS1_SHA384
+                    | SignatureScheme::RSA_PKCS1_SHA512
+            ))
+            .collect::<Vec<_>>()
+    );
+    let fixture = Fixture::load();
+    let provider = aws_lc_rs::default_provider();
+    for (presentation, _) in client_chains() {
+        let name = presentation.key;
+        let config = client_config(&fixture, Some(&presentation));
+        let presented = config
+            .client_auth_cert_resolver
+            .resolve(&[], &TLS13_SCHEMES)
+            .expect("a certificate");
+        let plain = provider
+            .key_provider
+            .load_private_key(fixture.private_key(name))
+            .expect("the provider loads the key");
+        for offered in [&LISTENER_SCHEMES[..], &TLS13_SCHEMES[..]] {
+            let signer = presented
+                .key
+                .choose_scheme(offered)
+                .unwrap_or_else(|| panic!("{name}: no signer"));
+            let scheme = signer.scheme();
+            assert!(TLS13_SCHEMES.contains(&scheme), "{name}: {scheme:?}");
+            let own = plain.choose_scheme(&TLS13_SCHEMES).map(|own| own.scheme());
+            if name == "client_mldsa65" {
+                assert_eq!(own, None, "{name}: the key has none of its own");
+                assert_eq!(scheme, SignatureScheme::ED25519, "{name}: claimed");
+            } else {
+                assert_eq!(Some(scheme), own, "{name}: its own scheme");
+            }
+        }
+        // Its public key is still the key's own.
+        assert_eq!(presented.key.public_key(), plain.public_key(), "{name}");
+        assert_eq!(presented.key.algorithm(), plain.algorithm(), "{name}");
+    }
 }
 
 #[test]
@@ -1265,9 +1431,12 @@ fn the_credential_identity_is_the_leaf_keys_canonical_identity() {
 // ---------------------------------------------------------------------------
 // Tests: HTTP/1.1
 
-/// A stream that reads `input` and records what is written.
+/// A stream that reads `input` and records what is written; each flush
+/// (the end of a request) first makes the next of `answers` readable, as
+/// a server answers a request only once it has it.
 struct Scripted {
     input: io::Cursor<Vec<u8>>,
+    answers: std::collections::VecDeque<Vec<u8>>,
     output: Vec<u8>,
 }
 
@@ -1275,6 +1444,16 @@ impl Scripted {
     fn connection(input: &[u8]) -> HttpConnection<Self> {
         HttpConnection::new(Self {
             input: io::Cursor::new(input.to_vec()),
+            answers: std::collections::VecDeque::new(),
+            output: Vec::new(),
+        })
+    }
+
+    /// A connection that reads `answers[n]` after the `n`th request.
+    fn answering(answers: &[&[u8]]) -> HttpConnection<Self> {
+        HttpConnection::new(Self {
+            input: io::Cursor::new(Vec::new()),
+            answers: answers.iter().map(|answer| answer.to_vec()).collect(),
             output: Vec::new(),
         })
     }
@@ -1289,6 +1468,34 @@ impl Read for Scripted {
 impl Write for Scripted {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.output.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(answer) = self.answers.pop_front() {
+            self.input.get_mut().extend_from_slice(&answer);
+        }
+        Ok(())
+    }
+}
+
+/// A stream that reads `input`, then fails every further read with `kind`.
+struct Cut {
+    input: io::Cursor<Vec<u8>>,
+    kind: io::ErrorKind,
+}
+
+impl Read for Cut {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.input.read(buf)? {
+            0 => Err(self.kind.into()),
+            read => Ok(read),
+        }
+    }
+}
+
+impl Write for Cut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1345,14 +1552,31 @@ fn requests_are_framed_by_the_harness() {
         });
         assert!(message.contains(name), "{name}: {message}");
     }
+    // The target starts with `/` and is ASCII graphic: no blank, CR or LF
+    // can split the request line.
+    for target in [
+        "v1/admin/operators",
+        "",
+        "/v1/admin operators",
+        "/v1\r\nX-Smuggled: b",
+        "/v1\n",
+        "/v1\r",
+        "/v1/é",
+    ] {
+        let request = Request::get(target);
+        let message = panic_message(move || {
+            request.encode();
+        });
+        assert_eq!(message, format!("request target {target:?}"));
+    }
 }
 
 #[test]
 fn answers_are_read_by_content_length_on_a_kept_alive_connection() {
-    let mut connection = Scripted::connection(
-        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}\
-          HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nX-Two: a\r\nx-two:  b \r\n\r\n{}",
-    );
+    let mut connection = Scripted::answering(&[
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}",
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nX-Two: a\r\nx-two:  b \r\n\r\n{}",
+    ]);
     let first = connection
         .exchange(&Request::get("/one"))
         .expect("an answer");
@@ -1382,26 +1606,94 @@ fn answers_are_read_by_content_length_on_a_kept_alive_connection() {
         (answer.status, answer.body.len()),
         (StatusCode::NO_CONTENT, 0)
     );
+    // A body of exactly the bound is read whole.
+    let bound = usize::try_from(MAX_BODY).unwrap();
+    let mut input = format!("HTTP/1.1 200 OK\r\nContent-Length: {bound}\r\n\r\n").into_bytes();
+    input.resize(input.len() + bound, b'x');
+    let answer = Scripted::answering(&[&input])
+        .exchange(&Request::get("/"))
+        .expect("an answer");
+    assert_eq!(answer.body.len(), bound);
+    assert!(answer.body.iter().all(|byte| *byte == b'x'));
+}
+
+/// One request's answer is all an exchange may read: bytes after its body
+/// (a second answer, or a body longer than its `Content-Length`) are
+/// mis-framing. `receive` alone leaves them for the next `receive`, so a
+/// caller may pipeline. Mutant "no leftover check" (the buffer check of
+/// `exchange` deleted): both exchanges return `Ok`, which fails this test.
+#[test]
+fn bytes_after_an_exchanges_answer_are_malformed() {
+    for input in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}}"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let result = Scripted::answering(&[input]).exchange(&Request::get("/"));
+        assert!(
+            matches!(
+                &result,
+                Err(HttpError::Malformed(message)) if message == "bytes after the answer's body"
+            ),
+            "{:?}: {result:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+    // Pipelined: two requests, then their two answers, read one by one.
+    let mut pipelined = Scripted::connection(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHTTP/1.1 204 No Content\r\n\r\n",
+    );
+    pipelined.send(&Request::get("/one")).expect("sent");
+    pipelined.send(&Request::get("/two")).expect("sent");
+    assert_eq!(&pipelined.receive().expect("an answer").body[..], b"a");
+    assert_eq!(
+        pipelined.receive().expect("an answer").status,
+        StatusCode::NO_CONTENT
+    );
 }
 
 #[test]
 fn answers_the_harness_cannot_frame_are_malformed() {
+    // The message names the reason, for the inputs it is easy to mistake.
+    for (input, reason) in [
+        (
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..],
+            "a Transfer-Encoding: Content-Length framing only",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            "a Transfer-Encoding: Content-Length framing only",
+        ),
+        (b"HTTP/1.1 100 Continue\r\n\r\n", "an informational answer"),
+        (
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "an informational answer",
+        ),
+        (
+            b"HTTP/1.1 200 OK\nContent-Length: 0\n\n",
+            "a head line ends in a bare LF",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n",
+            "a head line ends in a bare LF",
+        ),
+    ] {
+        let result = Scripted::connection(input).receive();
+        assert!(
+            matches!(&result, Err(HttpError::Malformed(message)) if message == reason),
+            "{:?}: {result:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
     for input in [
-        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"[..],
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
-        b"HTTP/1.1 200 OK\r\n\r\n{}",
+        &b"HTTP/1.1 200 OK\r\n\r\n{}"[..],
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
         b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n",
         b"HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n{}",
-        b"HTTP/1.1 100 Continue\r\n\r\n",
         b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
         b"HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\n folded: value\r\nContent-Length: 0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
-        b"HTTP/1.1 200 OK\nContent-Length: 0\n\n",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
-        b"HTTP/1.1 2",
     ] {
         let result = Scripted::connection(input).receive();
         assert!(
@@ -1449,6 +1741,37 @@ fn a_failure_is_a_refusal_only_before_any_byte_of_an_answer() {
         Scripted::connection(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}").receive(),
         Err(HttpError::Broken(error)) if error.kind() == io::ErrorKind::UnexpectedEof
     ));
+    // So did one cut in its head, by an end of stream: inside the status
+    // line, inside a header line, or between lines before the blank one.
+    // Mutant "a cut head is malformed" (the `Broken` of `line` for bytes
+    // without a line feed under the bound made `Malformed`): fails here.
+    for input in [
+        &b"HTTP/1.1 2"[..],
+        b"HTTP/1.1 200 OK\r",
+        b"HTTP/1.1 200 OK\r\nContent-Len",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
+    ] {
+        let result = Scripted::connection(input).receive();
+        assert!(
+            matches!(
+                &result,
+                Err(HttpError::Broken(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+            ),
+            "{:?}: {result:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+    // Or by an I/O error after part of the status line.
+    for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::InvalidData] {
+        let mut connection = HttpConnection::new(Cut {
+            input: io::Cursor::new(b"HTTP/1.1 2".to_vec()),
+            kind,
+        });
+        assert!(matches!(
+            connection.receive(),
+            Err(HttpError::Broken(error)) if error.kind() == kind
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,4 +1870,294 @@ fn a_client_that_distrusts_the_server_is_no_refusal_of_the_client() {
     );
     drop(tls);
     handle.join().expect("the server thread");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: real handshakes (an in-process `rustls` server, not the listener)
+
+/// How an in-process server's one connection ended.
+#[derive(Debug)]
+enum Served {
+    /// The handshake completed and a request's head was answered 204.
+    Answered,
+    /// The handshake failed with this error (its alert sent).
+    Failed(rustls::Error),
+}
+
+/// A loopback server thread for one connection with `config`, its socket
+/// bounded by a read and a write timeout. After the answer, or the
+/// handshake's failure (whose alert `rustls` sends before it returns the
+/// error), it shuts its write side and reads until the client closes: the
+/// client reads all it was sent and never meets a reset.
+fn serve_one(config: Arc<ServerConfig>) -> (SocketAddr, std::thread::JoinHandle<Served>) {
+    let (listener, address) = listener();
+    let handle = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("the connection");
+        let bound = Some(Duration::from_secs(10));
+        socket.set_read_timeout(bound).expect("a timeout");
+        socket.set_write_timeout(bound).expect("a timeout");
+        let mut connection = ServerConnection::new(config).expect("a server connection");
+        let mut served = Served::Answered;
+        while connection.is_handshaking() {
+            if let Err(error) = connection.complete_io(&mut socket) {
+                served = Served::Failed(
+                    error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                        .cloned()
+                        .unwrap_or_else(|| panic!("the server's socket failed: {error}")),
+                );
+                break;
+            }
+        }
+        if let Served::Answered = served {
+            let mut stream = rustls::Stream::new(&mut connection, &mut socket);
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("the request's head");
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .and_then(|()| stream.flush())
+                .expect("the answer");
+        }
+        socket
+            .shutdown(std::net::Shutdown::Write)
+            .expect("a shutdown");
+        // The client's close ends this; its bytes are not checked.
+        let _ = socket.read_to_end(&mut Vec::new());
+        served
+    });
+    (address, handle)
+}
+
+/// The alert the server sent, from a refused exchange.
+fn alert_of(result: &Result<Answer, HttpError>) -> rustls::AlertDescription {
+    let Err(HttpError::Refused(error)) = result else {
+        panic!("no refusal: {result:?}");
+    };
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::AlertReceived(alert)) => *alert,
+        _ => panic!("no alert: {error:?}"),
+    }
+}
+
+/// A server of `server_localhost` (under `server_ca`) offering `versions`
+/// and `http/1.1`, with `client_auth`'s verifier, or none.
+fn in_process_server(
+    fixture: &Fixture,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    client_auth: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> Arc<ServerConfig> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(versions)
+        .expect("the default provider speaks these versions");
+    let builder = match client_auth {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder
+        .with_single_cert(
+            fixture.chain(&["server_localhost", "server_ca"]),
+            fixture.private_key("server_localhost"),
+        )
+        .expect("a server certificate");
+    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    Arc::new(config)
+}
+
+/// The client trusts `server_ca` (it completes a handshake with a server
+/// of `server_localhost` and reads its answer, on TLS 1.3 and `http/1.1`,
+/// though the server also speaks TLS 1.2), and speaks TLS 1.3 only: a
+/// TLS 1.2-only server refuses its ClientHello with a `protocol_version`
+/// alert, a refusal by the server.
+#[test]
+fn the_client_speaks_tls_1_3_only_and_trusts_server_ca() {
+    let fixture = Fixture::load();
+    let (address, handle) = serve_one(in_process_server(
+        &fixture,
+        &[&version::TLS13, &version::TLS12],
+        None,
+    ));
+    let mut tls =
+        open_tls(address, client_config(&fixture, None), IO_TIMEOUT).expect("a connection");
+    let answer = tls.exchange(&Request::get("/")).expect("an answer");
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        tls.stream().conn.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(tls.stream().conn.alpn_protocol(), Some(HTTP_1_1));
+    drop(tls);
+    let served = handle.join().expect("the server thread");
+    assert!(matches!(served, Served::Answered), "{served:?}");
+
+    let (address, handle) = serve_one(in_process_server(&fixture, &[&version::TLS12], None));
+    let mut tls =
+        open_tls(address, client_config(&fixture, None), IO_TIMEOUT).expect("a connection");
+    let result = tls.exchange(&Request::get("/"));
+    assert_eq!(alert_of(&result), rustls::AlertDescription::ProtocolVersion);
+    drop(tls);
+    let served = handle.join().expect("the server thread");
+    assert!(
+        matches!(served, Served::Failed(rustls::Error::PeerIncompatible(_))),
+        "{served:?}"
+    );
+}
+
+/// A WebPKI client verifier of the default provider over the stages'
+/// client CAs, client authentication required, whose CertificateRequest
+/// lists the listener's schemes ([`LISTENER_SCHEMES`], no ML-DSA) and which
+/// records every chain it is asked to verify.
+#[derive(Debug)]
+struct Recording {
+    inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    seen: std::sync::Mutex<Vec<Vec<CertificateDer<'static>>>>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for Recording {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let chain = std::iter::once(end_entity)
+            .chain(intermediates)
+            .map(|certificate| certificate.clone().into_owned())
+            .collect();
+        self.seen.lock().expect("the record").push(chain);
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        LISTENER_SCHEMES.to_vec()
+    }
+}
+
+/// Real refusals by a server that requires a client certificate under
+/// `client_ca` or `client_ca_2` reach the client as [`HttpError::Refused`]
+/// with the server's alert: an unknown issuer (`client_unrelated_ca`) as
+/// `unknown_ca`, a key that does not match the leaf as `decrypt_error`.
+/// Every leaf reaches the server's certificate check: the ML-DSA leaf too
+/// (its signer claims Ed25519), whose chain this plain WebPKI verifier
+/// accepts (it has no leaf rule; the listener's refuses the leaf here)
+/// and whose CertificateVerify, ML-DSA bytes under the Ed25519 label, it
+/// then refuses as an Ed25519 signature on an ML-DSA-65 key
+/// (`decrypt_error`). The identity leaves under either CA are answered
+/// (the signer's genuine signatures). Mutant "the plain key" (no
+/// [`Claiming`]): `client_mldsa65` sends no certificate, the server sees
+/// no chain and reports `NoCertificatesPresented` with
+/// `certificate_required`, which fails this test.
+#[test]
+fn real_refusals_of_the_client_are_refusals() {
+    use rustls::{AlertDescription as Alert, CertificateError, Error};
+    let fixture = Fixture::load();
+    let cases: [(&str, Option<(Alert, Error)>); 5] = [
+        ("client_ed25519", None),
+        ("client_ca2_ed25519", None),
+        (
+            "client_unrelated_ca",
+            Some((
+                Alert::UnknownCA,
+                Error::InvalidCertificate(CertificateError::UnknownIssuer),
+            )),
+        ),
+        (
+            "client_ed25519_mismatched_key",
+            Some((
+                Alert::DecryptError,
+                Error::InvalidCertificate(CertificateError::BadSignature),
+            )),
+        ),
+        (
+            "client_mldsa65",
+            Some((
+                Alert::DecryptError,
+                Error::InvalidCertificate(
+                    CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext {
+                        // id-Ed25519, the claimed scheme's algorithm.
+                        signature_algorithm_id: vec![0x06, 0x03, 0x2b, 0x65, 0x70],
+                        // id-ml-dsa-65, the leaf's key.
+                        public_key_algorithm_id: vec![
+                            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+                        ],
+                    },
+                ),
+            )),
+        ),
+    ];
+    for (name, refusal) in cases {
+        let recording = Arc::new(Recording {
+            inner: rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(fixture.roots(&["client_ca", "client_ca_2"])),
+                Arc::new(aws_lc_rs::default_provider()),
+            )
+            .build()
+            .expect("a client verifier"),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let (address, handle) = serve_one(in_process_server(
+            &fixture,
+            &[&version::TLS13],
+            Some(Arc::clone(&recording) as _),
+        ));
+        let presentation = Presentation::leaf(name);
+        let mut tls = open_tls(
+            address,
+            client_config(&fixture, Some(&presentation)),
+            IO_TIMEOUT,
+        )
+        .expect("a connection");
+        let result = tls.exchange(&Request::get("/v1/admin/operators"));
+        drop(tls);
+        let served = handle.join().expect("the server thread");
+        assert_eq!(
+            *recording.seen.lock().expect("the record"),
+            [fixture.chain(&[name])],
+            "{name}: the chain the server verified"
+        );
+        match refusal {
+            None => {
+                let answer = result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+                assert_eq!(answer.status, StatusCode::NO_CONTENT, "{name}");
+                assert!(matches!(served, Served::Answered), "{name}: {served:?}");
+            }
+            Some((alert, error)) => {
+                assert_eq!(alert_of(&result), alert, "{name}");
+                assert!(
+                    matches!(&served, Served::Failed(failed) if *failed == error),
+                    "{name}: {served:?}"
+                );
+            }
+        }
+    }
 }
