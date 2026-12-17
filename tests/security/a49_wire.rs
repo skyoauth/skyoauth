@@ -913,7 +913,11 @@ impl Fixture {
 pub(crate) fn assert_operation(json: &Value, id: &str, what: &str) {
     let op = op(id);
     assert_eq!(json["id"], op.id, "{what}");
-    assert_eq!(json["tenant_id"], json!(op.tenant), "{what}");
+    assert_eq!(
+        json.get("tenant_id"),
+        Some(&json!(op.tenant)),
+        "{what}: tenant_id is present"
+    );
     assert_eq!(json["actor_id"], op.actor, "{what}");
     assert_eq!(json["kind"], op.kind, "{what}");
     assert_eq!(json["outcome"], "pending", "{what}");
