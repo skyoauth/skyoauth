@@ -26,6 +26,25 @@ pub const DEFAULT_TOTAL_WAIT: Duration = Duration::from_secs(300);
 /// bounds, 50 s, plus a 10 s margin ("Idle wait per command class").
 pub const READ_IDLE_WAIT: Duration = Duration::from_secs(60);
 
+/// The read class's request deadline at the listener's default bounds,
+/// 50 s (S7's numbers, "Timeouts"): the listener may take that long to
+/// read a request and answer it.
+pub const READ_REQUEST_DEADLINE: Duration = Duration::from_secs(50);
+
+/// The shortest `--total-wait` and `--idle-wait` of a read command, 51 s:
+/// both waits must exceed the read class's request deadline (the lead's
+/// ruling of 2026-12-12, "Timeouts"; "Idle wait per command class": the
+/// client never uses an idle wait below it), so a shorter wait is a usage
+/// error ("a wait out of range"), refused before any file is read.
+pub const MIN_READ_WAIT: Duration = Duration::from_secs(READ_REQUEST_DEADLINE.as_secs() + 1);
+
+/// The longest `--total-wait` and `--idle-wait`, 1,000,000,000 s (about 31
+/// years). The proposal sets no upper bound; this cap is the client's own,
+/// far above any real wait and far below what the monotonic clock can add
+/// on every platform, so a deadline is always a point in time. A longer
+/// wait is a usage error, refused before any file is read.
+pub const MAX_WAIT: Duration = Duration::from_secs(1_000_000_000);
+
 /// The longest DNS name, in bytes (RFC 1035 section 2.3.4, without the
 /// root's trailing dot).
 const MAX_DNS_NAME_BYTES: usize = 253;
@@ -551,5 +570,10 @@ mod tests {
     fn the_default_waits_are_the_rulings() {
         assert_eq!(DEFAULT_TOTAL_WAIT, Duration::from_secs(300));
         assert_eq!(READ_IDLE_WAIT, Duration::from_secs(60));
+        assert_eq!(READ_REQUEST_DEADLINE, Duration::from_secs(50));
+        assert_eq!(MIN_READ_WAIT, Duration::from_secs(51));
+        assert_eq!(MAX_WAIT, Duration::from_secs(1_000_000_000));
+        assert!(MIN_READ_WAIT <= READ_IDLE_WAIT && READ_IDLE_WAIT <= DEFAULT_TOTAL_WAIT);
+        assert!(DEFAULT_TOTAL_WAIT <= MAX_WAIT);
     }
 }

@@ -25,6 +25,12 @@
 //! servers: `std` Unix listeners on threads, each in a fresh temporary
 //! directory, with bounded waits.
 //!
+//! `remote` pins the remote client's `rustls` edge in the manifest and the
+//! lock file (docs/proposals/operator-cli-remote.md, "TLS stack and the
+//! new dependency"); `remote::exchange` (Unix only) runs its instance read
+//! against in-process `rustls` servers on 127.0.0.1 threads, with bounded
+//! waits, and `cli::remote` runs `remote status` against the same servers.
+//!
 //! `local_path` (Unix only) checks the client's checks of the socket path
 //! against `tests/conformance/fixtures/_wire/socket_path.v1.json`, trees
 //! built in fresh temporary directories, whose cases the `pg` target of
@@ -46,8 +52,12 @@
 //! command run: without `--socket` the socket is the `default_socket_path`
 //! of `socket_path.v1.json`.
 //!
-//! Portable but for `local_exchange`, `local_path` and `cli::online::unix`:
-//! no network or database, no socket but theirs, and no clock (a time is always injected) but in
+//! Portable but for `local_exchange`, `local_path`, `cli::online::unix`,
+//! `remote::exchange` and `cli::remote::unix` (TCP on 127.0.0.1 only, and
+//! `localhost` resolved by the system once): no network or database, no
+//! socket but theirs, and no clock (a time is always injected; the binary's
+//! `remote status` runs on the system clock against certificates valid to
+//! 2126) but in
 //! `cli::without_now_the_system_clock_is_used_and_printed`, which checks
 //! the binary's default clock; it runs on Linux (macOS and Windows deferred). These are not scenario
 //! tests: no name here may match the scenario pattern `(^|::)a[0-9]{2}(_[0-9]{2})?_(pos|neg)_`, and the
@@ -61,6 +71,7 @@ mod local_exchange;
 mod local_path;
 mod local_wire;
 mod redaction;
+mod remote;
 mod signature;
 mod support;
 

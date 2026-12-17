@@ -29,7 +29,10 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use skyoauth_operator::{
     recovery::RecoveryPublicKey,
-    remote::{DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, READ_IDLE_WAIT, ServerName},
+    remote::{
+        DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, MAX_WAIT, MIN_READ_WAIT, READ_IDLE_WAIT,
+        ServerName,
+    },
 };
 
 use super::Failure;
@@ -181,10 +184,15 @@ verdict: line and a next: line, the step to take after a restore or a
 bootstrap whose outcome is unknown; it exits 0 whatever the verdict. On a
 platform without Unix sockets, the online commands exit 2.
 
-remote status is the first remote command, which will read the instance
-identity of the admin listener over mutual TLS. This build has no TLS
-client yet: remote status checks its flags, reads and checks --ca, --cert
-and --key, then exits 6 with no connection made. --endpoint is HOST:PORT
+remote status is the first remote command: it reads the instance identity
+of the admin listener over mutual TLS (TLS 1.3 only, ALPN http/1.1, --ca
+alone as trust, the --cert chain sent as given) and compares it byte for
+byte with --instance-id; it prints instance_id: and result: ok, or with
+--json one JSON object, and with --verbose the name of each step (resolve,
+connect, handshake, checks, instance read, response and its status) on
+standard error. Every check of its flags and of --ca, --cert and --key, the
+key matched with the first --cert certificate, comes before any
+connection. --endpoint is HOST:PORT
 (a DNS name, an IPv4 address or an IPv6 address in brackets, then a port
 from 1 to 65535; there is no default), --server-name the name the server's
 certificate must hold (default: the endpoint's host), --instance-id the
@@ -198,20 +206,33 @@ regular file, not a symbolic link, owned by the effective user, of mode
 0600 exactly (no ACL is read). Any other key kind (P-384, P-521, RSA,
 ML-DSA) or PEM form (EC PRIVATE KEY, RSA PRIVATE KEY, ENCRYPTED PRIVATE
 KEY, a second section, text outside the section) is refused. The key is
-never taken from the command line or the environment, never printed, and
-wiped from this process's memory once read; that is a best effort: copies
-the system makes (swap, a core dump) are not. No message names a path, the
-endpoint or the server name. --total-wait (default 300) and --idle-wait
-(default 60) are whole seconds over zero. remote status exits 2 on a usage
-error, 3 when a credential file cannot be read as required (missing,
-unreadable, too large, a symbolic link, not a regular file, or the key not
-owned by the effective user or not of mode 0600), 1 when a credential
-file's contents are refused, and otherwise 6: nothing was sent.
+never taken from the command line or the environment and never printed.
+The buffers this client owns, the key file's bytes and the key's DER, are
+wiped before any connection is made. Not wiped by the client: the TLS
+provider's signing key, which holds the key while the command runs, and
+the copies the provider makes (whether it clears them is not verified);
+copies the system makes (swap, a core dump); and what a killed process
+leaves. The client checks no CRL and no OCSP for the server's
+certificate. No message names a path, the endpoint or the server name.
+--total-wait (default 300) and --idle-wait
+(default 60) are whole seconds from 51 (over the server's 50 s deadline for
+a read) to 1000000000. remote status exits 2 on a usage error (a wait out
+of range included, before any file is read), 3 when a credential file
+cannot be read as required (missing, unreadable, too large, a symbolic
+link, not a regular file, or the key not owned by the effective user or not
+of mode 0600), 1 when a credential file's contents are refused (the key
+not the first --cert certificate's included), when the server answers an
+error of its catalogue (printed as its code) or another instance ID (never
+printed), and 6 for every other failure, before or after the read was sent
+(the connection, the handshake, the client's checks, a wait run out, a
+response that is malformed or outside the catalogue):
+nothing was changed. It never exits 5.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
 issue-challenge: issued and --out written; preview, status: the service
-answered), or the help was printed; 1 refused (sign: also a seed file of at
+answered; remote status: the instance ID read is --instance-id), or the
+help was printed; 1 refused (sign: also a seed file of at
 most 128 bytes that is not a seed; online: also refused by the service, or
 a response whose signature is not 64 bytes or a request over 64 KiB, before
 anything is sent); 2 usage error; 3 a file, the clock or the output could
@@ -224,8 +245,9 @@ committed, as does an issue whose --out cannot then be written; a 5 stays
 confirmed; 5 the outcome of a write (bootstrap, issue-challenge, restore)
 is unknown: do not repeat a bootstrap or a restore, reconcile first as the
 message says; an issue-challenge cannot be reconciled: issue again;
-6 nothing was changed: the request was not sent, or the reply of preview
-or status cannot be believed; the same command may be run again.
+6 nothing was changed: the request was not sent, or the reply of preview,
+status or remote status cannot be believed; the same command may be run
+again.
 ";
 
 /// A command and its flags.
@@ -394,19 +416,15 @@ pub struct Status {
     pub query: StatusQuery,
 }
 
-/// The connection flags of every remote command (CONN). This build reads
-/// the credential files' paths only: the other values are the TLS
-/// client's, which is not built yet (S9a's next part).
+/// The connection flags of every remote command (CONN), unread off Unix,
+/// where the command ends once they are parsed.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct Conn {
     /// `--endpoint HOST:PORT`, required.
-    #[allow(dead_code)]
     pub endpoint: Endpoint,
     /// `--server-name`, the endpoint's host when not given.
-    #[allow(dead_code)]
     pub server_name: ServerName,
     /// `--instance-id`, required.
-    #[allow(dead_code)]
     pub instance_id: InstanceId,
     /// `--ca`, required: the PEM certificates that anchor the server's
     /// chain.
@@ -415,19 +433,17 @@ pub struct Conn {
     pub cert: PathBuf,
     /// `--key`, required: the client's PKCS#8 PEM private key file.
     pub key: PathBuf,
-    /// `--total-wait`, whole seconds over zero, default 300: the whole
-    /// command's deadline.
-    #[allow(dead_code)]
+    /// `--total-wait`, whole seconds from the command class's minimum (51
+    /// for a read) to `MAX_WAIT`, default 300: the whole command's
+    /// deadline.
     pub total_wait: Duration,
-    /// `--idle-wait`, whole seconds over zero, default the command class's
-    /// (60 for a read).
-    #[allow(dead_code)]
+    /// `--idle-wait`, whole seconds from the command class's minimum (51
+    /// for a read) to `MAX_WAIT`, default the command class's (60 for a
+    /// read).
     pub idle_wait: Duration,
     /// `--json`.
-    #[allow(dead_code)]
     pub json: bool,
     /// `--verbose`.
-    #[allow(dead_code)]
     pub verbose: bool,
 }
 
@@ -770,7 +786,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
                 return Ok(Command::Help);
             };
             Ok(Command::RemoteStatus(RemoteStatus {
-                conn: given.conn(READ_IDLE_WAIT)?,
+                conn: given.conn(READ_IDLE_WAIT, MIN_READ_WAIT)?,
             }))
         }
         _ => Err(usage("unknown remote command (argument 2)")),
@@ -996,12 +1012,14 @@ impl Given {
     }
 
     /// The connection flags of a remote command, `--idle-wait`
-    /// `idle_default` when not given (the command class's). Every value
-    /// must be UTF-8, the paths' included
-    /// (`docs/proposals/operator-cli-remote.md`, "HTTP", "Arguments"). The
-    /// flags are read in a fixed order, so the first one missing or refused
-    /// in that order is the one named.
-    fn conn(&mut self, idle_default: Duration) -> Result<Conn, Failure> {
+    /// `idle_default` when not given (the command class's), and both waits
+    /// `min_wait` (the command class's, over its request deadline) to
+    /// `MAX_WAIT`. Every value must be UTF-8, the paths' included
+    /// (`docs/proposals/operator-cli-remote.md`, "HTTP", "Arguments",
+    /// "Timeouts"). The flags are read in a fixed order, so the first one
+    /// missing or refused in that order is the one named. Nothing here
+    /// reads a file.
+    fn conn(&mut self, idle_default: Duration, min_wait: Duration) -> Result<Conn, Failure> {
         let endpoint = Endpoint::parse(&self.required_text(ENDPOINT)?)
             .map_err(|err| usage(format!("{ENDPOINT} is refused: {err}")))?;
         let ca = self.required_text(CA)?.into();
@@ -1015,8 +1033,8 @@ impl Given {
             None => ServerName::of_host(endpoint.host()),
         };
         Ok(Conn {
-            total_wait: self.seconds(TOTAL_WAIT, DEFAULT_TOTAL_WAIT.as_secs())?,
-            idle_wait: self.seconds(IDLE_WAIT, idle_default.as_secs())?,
+            total_wait: self.remote_wait(TOTAL_WAIT, DEFAULT_TOTAL_WAIT, min_wait)?,
+            idle_wait: self.remote_wait(IDLE_WAIT, idle_default, min_wait)?,
             json: self.take(JSON).is_some(),
             verbose: self.take(VERBOSE).is_some(),
             endpoint,
@@ -1043,6 +1061,26 @@ impl Given {
                      form"
                 ))
             })
+    }
+
+    /// A remote command's wait: whole seconds over zero, `default` when
+    /// not given, and from `min` to [`MAX_WAIT`] ("a wait out of range" is
+    /// a usage error).
+    fn remote_wait(
+        &mut self,
+        flag: &str,
+        default: Duration,
+        min: Duration,
+    ) -> Result<Duration, Failure> {
+        let wait = self.seconds(flag, default.as_secs())?;
+        if wait < min || wait > MAX_WAIT {
+            return Err(usage(format!(
+                "{flag} is out of range: {} to {} seconds for this command",
+                min.as_secs(),
+                MAX_WAIT.as_secs()
+            )));
+        }
+        Ok(wait)
     }
 
     fn key(&mut self, flag: &str) -> Result<Option<RecoveryPublicKey>, Failure> {
