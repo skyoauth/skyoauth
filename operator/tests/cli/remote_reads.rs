@@ -1,0 +1,805 @@
+//! The remote reads (docs/proposals/operator-cli-remote.md, S9b PR 1a:
+//! `remote operations list` and `get`, `remote trust-sources list` and
+//! `get`), run as a process.
+//!
+//! Portable: their usage errors (exit 2, before any file is read: the
+//! files named do not exist, and a read would be exit 3), the IDs checked
+//! as path values, and the help. Unix: each read against `exchange`'s
+//! in-process TLS server answering the instance read and then the read's
+//! request on the same connection: the request's exact bytes (the
+//! instance's or the tenant's path, `after` alone as its query, never a
+//! `limit`), the page or the object printed (`--json` too, its strings
+//! escaped), `next`, and each failure's exit code: 1 for the server's
+//! catalogue and another instance, 6 for a body not of its route's shape,
+//! a `next` that is no ID, a body over 1 MiB, the instance read's
+//! `Connection: close`. Every run is checked as `super::remote::remote`
+//! checks one: the endpoint, the server name, a path and the key file
+//! never printed.
+
+use std::ffi::OsString;
+
+use super::{
+    HINT, Run,
+    remote::{ENDPOINT, INSTANCE, remote, usage},
+};
+
+/// A file that does not exist: a usage error comes before it is read.
+const NONE: &str = "no-such-file";
+
+/// The four reads, each with the IDs that make it parse.
+const READS: [(&str, &str, &[&str]); 4] = [
+    ("operations", "list", &[]),
+    ("operations", "get", &["--operation", "op_1"]),
+    ("trust-sources", "list", &["--tenant", "ten_a"]),
+    (
+        "trust-sources",
+        "get",
+        &["--tenant", "ten_a", "--source", "src_1"],
+    ),
+];
+
+/// `remote FAMILY COMMAND` with CONN at `endpoint` and the files `ca`,
+/// `cert` and `key`, then `more`.
+fn read(
+    family: &str,
+    command: &str,
+    endpoint: &str,
+    files: [&OsString; 3],
+    more: &[&str],
+) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["remote", family, command, "--endpoint", endpoint]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    for (flag, path) in ["--ca", "--cert", "--key"].into_iter().zip(files) {
+        arguments.push(flag.into());
+        arguments.push(path.clone());
+    }
+    arguments.extend(["--instance-id", INSTANCE].iter().map(OsString::from));
+    arguments.extend(more.iter().map(OsString::from));
+    arguments
+}
+
+/// [`read`] at [`ENDPOINT`] with files that do not exist.
+fn unread(family: &str, command: &str, more: &[&str]) -> Vec<OsString> {
+    let none = OsString::from(NONE);
+    read(family, command, ENDPOINT, [&none, &none, &none], more)
+}
+
+/// The run of a read whose flags parse: off Unix exit 2 with its fixed
+/// text; on Unix exit 3, the first file read and missing.
+fn parsed(family: &str, command: &str) -> Run {
+    if cfg!(unix) {
+        Run {
+            code: 3,
+            stdout: String::new(),
+            stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                .to_owned(),
+        }
+    } else {
+        Run {
+            code: 2,
+            stdout: String::new(),
+            stderr: format!(
+                "skyoauth-operator: remote {family} {command} needs a Unix system: the first \
+                 release is Linux only\n{HINT}"
+            ),
+        }
+    }
+}
+
+// Mutants: `PathValue::parse` not called for an ID flag (a bad ID taken,
+// then exit 3 on the missing files); the bound of 128 bytes off by one; a
+// message that repeats the value.
+#[test]
+fn a_read_refuses_an_id_that_is_not_a_path_value_before_any_file_is_read() {
+    let long = "a".repeat(128);
+    let too_long = "a".repeat(129);
+    for (family, command, ids) in READS {
+        assert_eq!(
+            remote(&unread(family, command, ids), &[]),
+            parsed(family, command),
+            "{family} {command}"
+        );
+        let flags: Vec<&str> = ids.iter().step_by(2).copied().collect();
+        let mut all = flags.clone();
+        if command == "list" {
+            all.push("--after");
+        }
+        if family == "operations" {
+            all.push("--tenant");
+        }
+        for flag in all {
+            let with = |value: &str| {
+                let mut more: Vec<&str> = Vec::new();
+                for pair in ids.chunks(2) {
+                    if pair[0] != flag {
+                        more.extend(pair);
+                    }
+                }
+                let mut arguments = unread(family, command, &more);
+                arguments.extend([OsString::from(flag), OsString::from(value)]);
+                arguments
+            };
+            assert_eq!(
+                remote(&with(&long), &[]),
+                parsed(family, command),
+                "{family} {command} {flag}"
+            );
+            for value in [
+                "Op_1",
+                "op 1",
+                "op/1",
+                "op%2f1",
+                "op.1",
+                "op?after=x",
+                "\u{e9}",
+                too_long.as_str(),
+            ] {
+                assert_eq!(
+                    remote(&with(value), &[]),
+                    usage(&format!(
+                        "{flag} is refused: not 1 to 128 bytes of 0-9, a-z, _ and -"
+                    )),
+                    "{family} {command} {flag} {value}"
+                );
+            }
+        }
+    }
+}
+
+// Mutants: a required ID made optional; a flag of another read taken (a
+// `--limit` among them); the "more than once" check dropped for an ID;
+// the read's first position off by one in a message.
+#[test]
+fn a_read_takes_its_own_flags_each_once() {
+    for (family, command, flag) in [
+        ("operations", "get", "--operation"),
+        ("trust-sources", "list", "--tenant"),
+        ("trust-sources", "get", "--tenant"),
+        ("trust-sources", "get", "--source"),
+    ] {
+        let ids = READS
+            .iter()
+            .find(|read| read.0 == family && read.1 == command)
+            .unwrap()
+            .2;
+        let more: Vec<&str> = ids
+            .chunks(2)
+            .filter(|pair| pair[0] != flag)
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(
+            remote(&unread(family, command, &more), &[]),
+            usage(&format!("{flag} is required")),
+            "{family} {command} {flag}"
+        );
+    }
+    for (family, command, ids) in READS {
+        let name = format!("remote {family} {command}");
+        let others: &[&str] = match (family, command) {
+            ("operations", "list") => &["--operation", "--source", "--limit"],
+            ("operations", "get") => &["--after", "--source", "--limit"],
+            ("trust-sources", "list") => &["--operation", "--source", "--limit"],
+            _ => &["--after", "--operation", "--limit"],
+        };
+        for other in others {
+            let mut arguments = unread(family, command, ids);
+            arguments.extend([OsString::from(*other), OsString::from("x")]);
+            assert_eq!(
+                remote(&arguments, &[]),
+                usage(&format!("{name} has no flag {other}")),
+                "{name} {other}"
+            );
+        }
+        let mut arguments = unread(family, command, ids);
+        arguments.extend(["--tenant", "ten_a", "--tenant", "ten_a"].map(OsString::from));
+        let twice = if family == "trust-sources" {
+            arguments.drain(arguments.len() - 2..);
+            arguments.extend(["--tenant", "ten_a"].map(OsString::from));
+            arguments
+        } else {
+            arguments
+        };
+        assert_eq!(
+            remote(&twice, &[]),
+            usage("--tenant is given more than once"),
+            "{name}"
+        );
+        let mut arguments = unread(family, command, ids);
+        arguments.push("help".into());
+        let position = arguments.len();
+        assert_eq!(
+            remote(&arguments, &[]),
+            usage(&format!("argument {position} is not a flag of {name}")),
+            "{name}"
+        );
+        assert_eq!(
+            remote(&["remote", family, command, "-k", "x"], &[]),
+            usage(&format!("argument 4 is not a flag of {name}")),
+            "{name}"
+        );
+    }
+}
+
+// Mutants: a family without its command taken; another command than
+// `list` and `get` taken; the help's arms of a family dropped; the reads'
+// lines dropped from the help.
+#[test]
+fn a_family_takes_list_or_get_and_the_help() {
+    let help = remote(&["--help"], &[]);
+    assert_eq!(help.code, 0);
+    for text in [
+        "skyoauth-operator remote operations list CONN [--tenant ID]\n      [--after ID]",
+        "skyoauth-operator remote operations get CONN [--tenant ID]\n      --operation ID",
+        "skyoauth-operator remote trust-sources list CONN --tenant ID\n      [--after ID]",
+        "skyoauth-operator remote trust-sources get CONN --tenant ID\n      --source ID",
+        "A list prints one page and sends no limit",
+        "1 to 128\nbytes of 0-9, a-z, _ and -",
+    ] {
+        assert!(help.stdout.contains(text), "{text}: {help:?}");
+    }
+    for arguments in [
+        vec!["remote", "operations", "--help"],
+        vec!["remote", "trust-sources", "-h"],
+        vec!["remote", "operations", "help"],
+        vec!["remote", "operations", "list", "--help"],
+        vec!["remote", "trust-sources", "get", "--tenant", "ten_a", "-h"],
+    ] {
+        assert_eq!(remote(&arguments, &[]), help, "{arguments:?}");
+    }
+    for family in ["operations", "trust-sources"] {
+        for (arguments, message) in [
+            (
+                vec!["remote", family],
+                format!("remote {family} needs a command (argument 3)"),
+            ),
+            (
+                vec!["remote", family, "create"],
+                format!("unknown remote {family} command (argument 3)"),
+            ),
+            (
+                vec!["remote", family, "List"],
+                format!("unknown remote {family} command (argument 3)"),
+            ),
+            (
+                vec!["remote", family, "--tenant"],
+                format!("unknown remote {family} command (argument 3)"),
+            ),
+            (
+                vec!["remote", family, "help", "list"],
+                "the help takes no other argument".to_owned(),
+            ),
+        ] {
+            assert_eq!(remote(&arguments, &[]), usage(&message), "{arguments:?}");
+        }
+    }
+    assert_eq!(
+        remote(&["remote", "operation", "list"], &[]),
+        usage("unknown remote command (argument 2)")
+    );
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::OsString;
+
+    use super::{INSTANCE, read};
+    use crate::{
+        cli::{
+            Run,
+            remote::{
+                UNCHANGED_NEXT, remote,
+                unix::{Files, failed, tls_fixture},
+            },
+        },
+        remote::exchange::{
+            OTHER_INSTANCE, Reply, Script, Seen, Server, good_server, identity, kept_identity,
+            response,
+        },
+    };
+
+    /// A request's digest, base64url of 32 zero bytes.
+    const DIGEST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    /// An operation object, `tenant_id` as given (JSON).
+    fn operation(id: &str, tenant: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","tenant_id":{tenant},"actor_id":"op_actor","kind":"operator_enroll","request_digest":"{DIGEST}","expected_revision":3,"expires_at":1767225600000000,"plan":"{{\"a\":1}}","outcome":"pending","revision":1}}"#
+        )
+    }
+
+    /// The operation's text lines, each after `prefix`.
+    fn operation_text(prefix: &str, id: &str, tenant: &str) -> String {
+        [
+            format!("id: \"{id}\""),
+            format!("tenant_id: {tenant}"),
+            "actor_id: \"op_actor\"".to_owned(),
+            "kind: \"operator_enroll\"".to_owned(),
+            format!("request_digest: \"{DIGEST}\""),
+            "expected_revision: 3".to_owned(),
+            "expires_at: 1767225600000000".to_owned(),
+            "plan: \"{\\\"a\\\":1}\"".to_owned(),
+            "outcome: \"pending\"".to_owned(),
+            "revision: 1".to_owned(),
+        ]
+        .iter()
+        .map(|line| format!("{prefix}{line}\n"))
+        .collect()
+    }
+
+    /// A trust source of `ten_a`, its `name` as given (JSON text).
+    fn source(id: &str, name: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","tenant_id":"ten_a","name":"{name}","kind":"uploaded_jwks","exact_issuer":"https://issuer.example","discovery_url":null,"jwks_keyset_id":"ks_1","cluster_id":null,"token_review_endpoint":null,"ca_bundle_ref":null,"ca_fingerprint":null,"reviewer_credential_ref":null,"review_timeout_ms":null,"audiences":["a","b"],"algorithms":null,"proof_bounds":{{"max":1e15,"n":[true,null]}},"assertion_profile":"reusable_jwt","stale_revocation_acknowledged":false,"replay_mode":"reusable","status":"disabled","revision":7}}"#
+        )
+    }
+
+    /// The request of a read, the connection's last.
+    fn request(host: &str, target: &str) -> Vec<u8> {
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: \
+             close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// A server answering the instance read, then `answer`.
+    fn serve(answer: Vec<u8>) -> Server {
+        let fixture = tls_fixture();
+        Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(INSTANCE), answer]),
+        ))
+    }
+
+    /// Runs `remote FAMILY COMMAND` with `files` against `server`, `more`
+    /// after CONN; the run and what the server saw.
+    fn ask(
+        files: &Files,
+        server: Server,
+        family: &str,
+        command: &str,
+        more: &[&str],
+    ) -> (Run, Seen, String) {
+        let host = server.endpoint();
+        let paths = [&files.ca, &files.cert, &files.key].map(OsString::from);
+        let arguments = read(
+            family,
+            command,
+            &host,
+            [&paths[0], &paths[1], &paths[2]],
+            more,
+        );
+        let mut hidden = files.hidden.clone();
+        hidden.extend([host.clone(), OTHER_INSTANCE.to_owned()]);
+        let run = remote(&arguments, &hidden);
+        (run, server.seen(), host)
+    }
+
+    fn ok(stdout: String) -> Run {
+        Run {
+            code: 0,
+            stdout,
+            stderr: String::new(),
+        }
+    }
+
+    // Mutants: the path built wrong (the tenant's for the instance's, or
+    // the other way round); `after` not sent, or a `limit` sent; a page's
+    // length, an element's member, `next` or `result` printed in another
+    // form or left out; `--json` ignored or its strings not escaped; the
+    // member order changed.
+    #[test]
+    fn each_read_sends_its_request_and_prints_its_answer() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+
+        let page = format!(
+            r#"{{"operations":[{},{}],"next":"op_2"}}"#,
+            operation("op_1", "null"),
+            operation("op_2", "null")
+        );
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &page)),
+            "operations",
+            "list",
+            &[],
+        );
+        assert_eq!(
+            run,
+            ok(format!(
+                "operations: 2\n{}{}next: \"op_2\"\nresult: ok\n",
+                operation_text("operations[0].", "op_1", "null"),
+                operation_text("operations[1].", "op_2", "null")
+            ))
+        );
+        assert_eq!(seen.requests[1], request(&host, "/admin/v1/operations"));
+
+        let page = format!(
+            r#"{{"operations":[{}],"next":null}}"#,
+            operation("op_3", r#""ten_a""#)
+        );
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &page)),
+            "operations",
+            "list",
+            &["--tenant", "ten_a", "--after", "op_2", "--json"],
+        );
+        assert_eq!(
+            run,
+            ok(format!("{},\"result\":\"ok\"}}\n", &page[..page.len() - 1]))
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/tenants/ten_a/operations?after=op_2")
+        );
+
+        let object = operation("op_1", "null");
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &object)),
+            "operations",
+            "get",
+            &["--operation", "op_1"],
+        );
+        assert_eq!(
+            run,
+            ok(format!(
+                "{}result: ok\n",
+                operation_text("", "op_1", "null")
+            ))
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/operations/op_1")
+        );
+
+        let object = operation("op_1", r#""ten_a""#);
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &object)),
+            "operations",
+            "get",
+            &["--tenant", "ten_a", "--operation", "op_1", "--json"],
+        );
+        assert_eq!(
+            run,
+            ok(format!(
+                "{},\"result\":\"ok\"}}\n",
+                &object[..object.len() - 1]
+            ))
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/tenants/ten_a/operations/op_1")
+        );
+
+        // A source's name with a quote, a backslash, a control character,
+        // an accented letter and an emoji: quoted in text, escaped in JSON.
+        let name = "q\\\"b\\\\s\\u001b\u{e9}\u{1f4a1}";
+        let object = source("src_1", name);
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &object)),
+            "trust-sources",
+            "get",
+            &["--tenant", "ten_a", "--source", "src_1"],
+        );
+        assert_eq!(
+            run,
+            ok([
+                "id: \"src_1\"",
+                "tenant_id: \"ten_a\"",
+                "name: \"q\\\"b\\\\s\\u{1b}\\u{e9}\\u{1f4a1}\"",
+                "kind: \"uploaded_jwks\"",
+                "exact_issuer: \"https://issuer.example\"",
+                "discovery_url: null",
+                "jwks_keyset_id: \"ks_1\"",
+                "cluster_id: null",
+                "token_review_endpoint: null",
+                "ca_bundle_ref: null",
+                "ca_fingerprint: null",
+                "reviewer_credential_ref: null",
+                "review_timeout_ms: null",
+                "audiences: [\"a\",\"b\"]",
+                "algorithms: null",
+                "proof_bounds: {\"max\":1e15,\"n\":[true,null]}",
+                "assertion_profile: \"reusable_jwt\"",
+                "stale_revocation_acknowledged: false",
+                "replay_mode: \"reusable\"",
+                "status: \"disabled\"",
+                "revision: 7",
+                "result: ok",
+            ]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect())
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/tenants/ten_a/trust-sources/src_1")
+        );
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &object)),
+            "trust-sources",
+            "get",
+            &["--tenant", "ten_a", "--source", "src_1", "--json"],
+        );
+        let escaped = source("src_1", "q\\\"b\\\\s\\u001b\\u00e9\\ud83d\\udca1");
+        assert_eq!(
+            run,
+            ok(format!(
+                "{},\"result\":\"ok\"}}\n",
+                &escaped[..escaped.len() - 1]
+            ))
+        );
+
+        let page = format!(
+            r#"{{"sources":[{}],"next":"src_1"}}"#,
+            source("src_1", "ci")
+        );
+        let (run, seen, host) = ask(
+            &files,
+            serve(response("200 OK", &page)),
+            "trust-sources",
+            "list",
+            &["--tenant", "ten_a", "--after", "src_0", "--json"],
+        );
+        assert_eq!(
+            run,
+            ok(format!("{},\"result\":\"ok\"}}\n", &page[..page.len() - 1]))
+        );
+        assert_eq!(
+            seen.requests[1],
+            request(&host, "/admin/v1/tenants/ten_a/trust-sources?after=src_0")
+        );
+
+        // An empty page, last or not.
+        for (next, shown) in [("null", "null"), (r#""src_9""#, "\"src_9\"")] {
+            let page = format!(r#"{{"sources":[],"next":{next}}}"#);
+            let (run, seen, host) = ask(
+                &files,
+                serve(response("200 OK", &page)),
+                "trust-sources",
+                "list",
+                &["--tenant", "ten_a"],
+            );
+            assert_eq!(
+                run,
+                ok(format!("sources: 0\nnext: {shown}\nresult: ok\n")),
+                "{next}"
+            );
+            assert_eq!(
+                seen.requests[1],
+                request(&host, "/admin/v1/tenants/ten_a/trust-sources")
+            );
+            assert!(
+                !seen.requests.concat().windows(5).any(|w| w == b"limit"),
+                "{next}"
+            );
+        }
+    }
+
+    // Mutants: a step line left out or out of order; the request's step
+    // not told.
+    #[test]
+    fn verbose_tells_both_requests() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_p256");
+        let page = r#"{"operations":[],"next":null}"#;
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", page)),
+            "operations",
+            "list",
+            &["--verbose"],
+        );
+        let steps: String = [
+            "resolve",
+            "connect",
+            "handshake",
+            "checks",
+            "instance read",
+            "response 200",
+            "request",
+            "response 200",
+        ]
+        .iter()
+        .map(|step| format!("skyoauth-operator: step: {step}\n"))
+        .collect();
+        assert_eq!(
+            run,
+            Run {
+                code: 0,
+                stdout: "operations: 0\nnext: null\nresult: ok\n".to_owned(),
+                stderr: steps,
+            }
+        );
+    }
+
+    /// The exit 6 of `command`'s `message`, with its next line.
+    fn unchanged(command: &str, message: &str) -> Run {
+        Run {
+            code: 6,
+            stdout: String::new(),
+            stderr: format!("skyoauth-operator: {command}: {message}\n{UNCHANGED_NEXT}"),
+        }
+    }
+
+    // Mutants: a member's check dropped (an unknown member, a wrong type,
+    // a value outside its closed set taken); `next` taken whatever it
+    // holds; a get's ID or a page's tenant not compared; the 1 MiB cap off
+    // by one; a shape failure mapped to exit 1, or a catalogue error to 6;
+    // the instance read's `Connection: close` taken.
+    #[test]
+    fn every_failure_of_a_read_has_its_exit() {
+        let fixture = tls_fixture();
+        let files = Files::new(&fixture, "client_ed25519");
+        let shape = "the request was sent, but its response is not of the route's shape";
+        let good = operation("op_1", "null");
+        let list =
+            |objects: &str, next: &str| format!(r#"{{"operations":[{objects}],"next":{next}}}"#);
+        for body in [
+            list(
+                &good.replacen(r#","revision":1}"#, r#","revision":1,"x":1}"#, 1),
+                "null",
+            ),
+            list(
+                &good.replacen(r#""revision":1"#, r#""revision":"1""#, 1),
+                "null",
+            ),
+            list(&good.replacen(r#""pending""#, r#""expired""#, 1), "null"),
+            list(&operation("op_1", r#""ten_a""#), "null"),
+            list(&good, r#""Op_2""#),
+            list(&good, r#""op/2""#),
+            list(&good, &format!(r#""{}""#, "a".repeat(129))),
+            list(&good, "2"),
+            format!(r#"{{"operations":[{good}],"next":null,"limit":100}}"#),
+            format!(r#"{{"operations":[{good}], "next":null}}"#),
+            "[]".to_owned(),
+        ] {
+            let (run, _, _) = ask(
+                &files,
+                serve(response("200 OK", &body)),
+                "operations",
+                "list",
+                &[],
+            );
+            assert_eq!(run, unchanged("remote operations list", shape), "{body}");
+        }
+        for (more, body) in [
+            (["--operation", "op_2"], operation("op_1", "null")),
+            (["--operation", "op_1"], operation("op_1", r#""ten_a""#)),
+        ] {
+            let (run, _, _) = ask(
+                &files,
+                serve(response("200 OK", &body)),
+                "operations",
+                "get",
+                &more,
+            );
+            assert_eq!(run, unchanged("remote operations get", shape), "{more:?}");
+        }
+        let other_tenant = source("src_1", "ci").replacen("ten_a", "ten_b", 1);
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &other_tenant)),
+            "trust-sources",
+            "get",
+            &["--tenant", "ten_a", "--source", "src_1"],
+        );
+        assert_eq!(run, unchanged("remote trust-sources get", shape));
+
+        // The 1 MiB cap: a page of exactly 1 MiB is read, one byte more is
+        // refused before its shape is looked at.
+        let element = source("src_1", "ci");
+        let envelope = r#"{"sources":[],"next":null}"#.len() + element.len();
+        let padded = |length: usize| {
+            let name = "n".repeat(length - envelope + 2);
+            format!(r#"{{"sources":[{}],"next":null}}"#, source("src_1", &name))
+        };
+        let at_cap = padded(1024 * 1024);
+        assert_eq!(at_cap.len(), 1024 * 1024);
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &at_cap)),
+            "trust-sources",
+            "list",
+            &["--tenant", "ten_a", "--json"],
+        );
+        assert_eq!(run.code, 0);
+        assert_eq!(run.stdout.len(), 1024 * 1024 + ",\"result\":\"ok\"\n".len());
+        let over = padded(1024 * 1024 + 1);
+        let (run, _, _) = ask(
+            &files,
+            serve(response("200 OK", &over)),
+            "trust-sources",
+            "list",
+            &["--tenant", "ten_a"],
+        );
+        assert_eq!(
+            run,
+            unchanged(
+                "remote trust-sources list",
+                "the request was sent, but its response is malformed: its body is over the \
+                 client's cap"
+            )
+        );
+
+        for (status, code) in [
+            ("400 Bad Request", "invalid_request"),
+            ("401 Unauthorized", "unauthenticated"),
+            ("403 Forbidden", "forbidden"),
+            ("404 Not Found", "not_found"),
+            ("500 Internal Server Error", "server_error"),
+            ("503 Service Unavailable", "auth_unavailable"),
+        ] {
+            let error = response(status, &format!("{{\"error\":\"{code}\"}}"));
+            let (run, _, _) = ask(
+                &files,
+                serve(error),
+                "trust-sources",
+                "get",
+                &["--tenant", "ten_a", "--source", "src_1"],
+            );
+            assert_eq!(
+                run,
+                failed(
+                    1,
+                    &format!("remote trust-sources get: refused by the server: {code}")
+                ),
+                "{code}"
+            );
+        }
+        let (run, _, _) = ask(
+            &files,
+            serve(response("418 Teapot", "{\"error\":\"teapot\"}")),
+            "operations",
+            "get",
+            &["--operation", "op_1"],
+        );
+        assert_eq!(
+            run,
+            unchanged(
+                "remote operations get",
+                "the request was sent, but its error response is outside the error catalogue"
+            )
+        );
+
+        // The instance read: another instance (exit 1) or a response that
+        // says `Connection: close` (exit 6); the request never sent.
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![kept_identity(OTHER_INSTANCE), Vec::new()]),
+        ));
+        let (run, seen, _) = ask(&files, server, "operations", "list", &[]);
+        assert_eq!(
+            run,
+            failed(
+                1,
+                "remote operations list: the server's instance_id is not --instance-id: this \
+                 endpoint is not the expected installation, or --instance-id is wrong"
+            )
+        );
+        assert_eq!(seen.requests.len(), 1);
+        let server = Server::start(Script::Tls(
+            good_server(&fixture),
+            Reply::Exchanges(vec![identity(INSTANCE), Vec::new()]),
+        ));
+        let (run, seen, _) = ask(&files, server, "operations", "list", &[]);
+        assert_eq!(
+            run,
+            unchanged(
+                "remote operations list",
+                "the instance read was sent, but the server closed the connection, or said it \
+                 would, after a response that was not the connection's last"
+            )
+        );
+        assert_eq!(seen.requests.len(), 1);
+    }
+}

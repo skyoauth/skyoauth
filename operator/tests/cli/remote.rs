@@ -20,20 +20,21 @@ use std::ffi::{OsStr, OsString};
 use super::{HINT, Run, run_up_to};
 
 /// The endpoint and server name given: never printed.
-const ENDPOINT: &str = "sentinel-7f3a.example:8443";
+pub(super) const ENDPOINT: &str = "sentinel-7f3a.example:8443";
 const SERVER_NAME: &str = "name-sentinel-7f3a.example";
 
 /// An instance ID that parses.
-const INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
+pub(super) const INSTANCE: &str = "019a9f3c-5b2e-7c41-9d8e-0000000c1001";
 
 /// The line after the message of exit 6.
 #[cfg(unix)]
-const UNCHANGED_NEXT: &str = "Nothing was changed by this command: it may be run again.\n";
+pub(super) const UNCHANGED_NEXT: &str =
+    "Nothing was changed by this command: it may be run again.\n";
 
 /// Runs the binary with `arguments`, checks it as [`super::run`] does with
 /// the exit codes 0 to 6, and that it prints none of `hidden`, the
 /// endpoint or the server name.
-fn remote<S: AsRef<OsStr>>(arguments: &[S], hidden: &[String]) -> Run {
+pub(super) fn remote<S: AsRef<OsStr>>(arguments: &[S], hidden: &[String]) -> Run {
     let run = run_up_to(None, arguments, 6);
     let mut needles = vec!["sentinel".to_owned(), "7f3a".to_owned()];
     needles.extend_from_slice(hidden);
@@ -64,7 +65,7 @@ fn status(ca: &OsStr, cert: &OsStr, key: &OsStr, more: &[&str]) -> Vec<OsString>
 
 /// A usage error: exit 2, `message` and the usage hint, nothing on
 /// standard output.
-fn usage(message: &str) -> Run {
+pub(super) fn usage(message: &str) -> Run {
     Run {
         code: 2,
         stdout: String::new(),
@@ -393,7 +394,7 @@ fn remote_status_exits_2_off_unix() {
 }
 
 #[cfg(unix)]
-mod unix {
+pub(super) mod unix {
     use std::{
         fs, io,
         net::TcpListener,
@@ -414,7 +415,7 @@ mod unix {
     };
 
     /// The TLS fixture, parsed.
-    fn tls_fixture() -> Value {
+    pub(in crate::cli) fn tls_fixture() -> Value {
         let path = fixtures_dir().join("_tls").join("tls.test-key.json");
         let text = fs::read_to_string(&path).unwrap();
         serde_json::from_str(&text).unwrap()
@@ -433,16 +434,16 @@ mod unix {
     /// A directory with the server's CA, the client's certificate and key
     /// of `client` (mode 0600), and what must never be printed: the
     /// directory's path, the key file's text and each of its lines.
-    struct Files {
+    pub(in crate::cli) struct Files {
         dir: TempDir,
-        ca: PathBuf,
-        cert: PathBuf,
-        key: PathBuf,
-        hidden: Vec<String>,
+        pub(in crate::cli) ca: PathBuf,
+        pub(in crate::cli) cert: PathBuf,
+        pub(in crate::cli) key: PathBuf,
+        pub(in crate::cli) hidden: Vec<String>,
     }
 
     impl Files {
-        fn new(fixture: &Value, client: &str) -> Self {
+        pub(in crate::cli) fn new(fixture: &Value, client: &str) -> Self {
             let dir = TempDir::new();
             let ca = dir.file(
                 "ca.pem",
@@ -507,7 +508,7 @@ mod unix {
         }
     }
 
-    fn failed(code: i32, message: &str) -> Run {
+    pub(in crate::cli) fn failed(code: i32, message: &str) -> Run {
         Run {
             code,
             stdout: String::new(),

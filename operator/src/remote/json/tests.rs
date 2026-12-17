@@ -139,6 +139,13 @@ fn nesting_is_capped() {
     };
     assert!(parse(nested(MAX_DEPTH).as_bytes()).is_some());
     assert_eq!(parse(nested(MAX_DEPTH + 1).as_bytes()), None);
+    // Arrays alone, and objects alone.
+    let arrays = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let objects = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    assert!(parse(arrays(MAX_DEPTH).as_bytes()).is_some());
+    assert_eq!(parse(arrays(MAX_DEPTH + 1).as_bytes()), None);
+    assert!(parse(objects(MAX_DEPTH).as_bytes()).is_some());
+    assert_eq!(parse(objects(MAX_DEPTH + 1).as_bytes()), None);
     assert_eq!(parse("[".repeat(100_000).as_bytes()), None);
 }
 
