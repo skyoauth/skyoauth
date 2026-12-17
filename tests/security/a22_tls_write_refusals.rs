@@ -682,7 +682,10 @@ async fn a22_neg_a_malformed_write_is_the_400_of_its_bytes_before_any_credential
 /// same answers, modulo `date`: the headers change nothing for a caller
 /// they agree with either. None of its answers is a 400 or a 401 (the
 /// cases are well-formed), and its toggle is the 202 of a pending
-/// operation and its egress create the 201 of an entry. Not every answer
+/// operation and its egress create the 201 of an entry; the five tenant
+/// routes it is refused (the requester's cancel, the keyset and trust source
+/// writes) are the same control for `ten_a`'s `trust_admin` ([`TRUST_A`]) on a
+/// fresh stage each, and reach the handler (no 400, 401 or 403). Not every answer
 /// is a success: the tenant approve of `op_a1` is a 500 `server_error`,
 /// because the seeded `op_a1` has the kind `trust_source_create` and a plan
 /// of another shape (`a49_wire`'s `plan`: a requester and a marker), which
@@ -707,6 +710,39 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         runs.push((cases, stage.over_tls(SEC, requests).await));
         stage.finish().await;
     }
+
+    // The tenant routes the instance `security_admin` is refused (403: the
+    // requester's cancel, the keyset and trust source writes) need the
+    // tenant's `trust_admin`: the same control for `ten_a`'s ([`TRUST_A`],
+    // the requester of `op_a1`) on a fresh stage of its own, which reaches
+    // the handler, with and without the headers.
+    let mut trusted = Vec::new();
+    for headers in [Vec::new(), claim_headers(&TlsFixture::load())] {
+        let stage = stage(Some(Arc::new(SequentialIds::new()))).await;
+        let cases: Vec<Case> = cases(&stage, "ten_a")
+            .into_iter()
+            .filter(|case| TRUSTED_ROUTES.contains(&case.route))
+            .collect();
+        assert_eq!(cases.len(), TRUSTED_ROUTES.len());
+        let requests = cases.iter().map(|case| case.request(&headers)).collect();
+        trusted.push((cases, stage.over_tls(TRUST_A, requests).await));
+        stage.finish().await;
+    }
+    let (cases, plain) = &trusted[0];
+    for ((case, plain), claimed) in cases.iter().zip(plain).zip(&trusted[1].1) {
+        let what = format!("{} as ten_a's trust_admin", case.what());
+        same_answer_modulo_date(plain, claimed)
+            .unwrap_or_else(|diff| panic!("{what}: the headers changed the answer:\n{diff}"));
+        assert!(
+            ![
+                StatusCode::BAD_REQUEST,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN
+            ]
+            .contains(&plain.status),
+            "{what}: the request did not reach the handler: {plain:?}"
+        );
+    }
     let (cases, plain) = &runs[0];
     let (_, claimed) = &runs[1];
     for ((case, plain), claimed) in cases.iter().zip(plain).zip(claimed) {
@@ -726,6 +762,17 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         }
     }
 }
+
+/// The write routes of the tenant's `trust_admin` that the instance
+/// `security_admin` is refused (module docs of `admin_http`): the requester's
+/// cancel, the keyset version writes and the trust source writes.
+const TRUSTED_ROUTES: [&str; 5] = [
+    TENANT_CANCEL,
+    KEYSET_VERSIONS,
+    KEYSET_VERSION,
+    TRUST_SOURCES,
+    TRUST_SOURCE,
+];
 
 /// The refusals of the claim-header test on `stage`: each class's one 401
 /// or 403 with every header set on every route, and the ledger unchanged.
@@ -866,7 +913,9 @@ fn toggle_body() -> String {
 /// with no `Content-Length` at all, each over a connection of its own,
 /// write nothing; what `hyper` answers, and whether it closes the
 /// connection, is not asserted (the client reads at most one answer, for at
-/// most 5 s, then drops the connection). The ledger is taken after the
+/// most 5 s, then drops the connection; each connection first answers an
+/// authenticated read, 200, and the request must be written whole to it, so
+/// the listener has seen it). The ledger is taken after the
 /// listener has stopped and joined every connection, so no request still
 /// in flight can write after it. The control: on a new listener of the same
 /// database, the same toggle framed by the harness is the 202 of a pending
@@ -920,9 +969,17 @@ async fn a22_neg_a_write_the_server_cannot_frame_writes_nothing_over_tls() {
         let seen = tokio::task::spawn_blocking(move || {
             let mut tls =
                 open_tls(address, config, Duration::from_secs(5)).expect("a TCP connection");
-            let sent = tls.send(&Request::raw(bytes));
-            let answer = sent.and_then(|()| tls.receive());
-            answer.map(|answer| answer.status)
+            // The handshake completed and the listener serves this
+            // connection: an authenticated read is answered 200 first.
+            let read = tls
+                .exchange(&Request::get(INSTANCE_IDENTITY))
+                .expect("an authenticated read on the connection");
+            assert_eq!(read.status, StatusCode::OK, "{read:?}");
+            // The request left the client whole, so the listener has seen
+            // it (what it answers, or whether it closes, is not asserted).
+            tls.send(&Request::raw(bytes))
+                .expect("the request is written to the connection");
+            tls.receive().map(|answer| answer.status)
         })
         .await
         .expect("the client thread");
