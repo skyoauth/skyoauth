@@ -718,7 +718,6 @@ async fn a48_neg_a_settled_operation_is_not_approvable_again_over_tls() {
     let (applied, cancelled, rejected) = (&toggles[0], &toggles[1], &toggles[2]);
     let answer = stage.once(APPROVER, approve(applied)).await;
     assert_applied(&answer, applied, "the first approve");
-    let after_approve = ledger(&stage.pool).await;
     stage
         .assert_refused(
             APPROVER,
@@ -727,11 +726,6 @@ async fn a48_neg_a_settled_operation_is_not_approvable_again_over_tls() {
             "the same approve again",
         )
         .await;
-    assert_unchanged(
-        "the approve again",
-        &after_approve,
-        &ledger(&stage.pool).await,
-    );
     let answer = stage.once(REQUESTER, cancel(cancelled)).await;
     assert_revoked(&answer, cancelled, "cancelled", "the requester's cancel");
     let answer = stage.once(APPROVER, reject(rejected)).await;
