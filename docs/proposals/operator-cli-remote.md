@@ -970,7 +970,12 @@ and [Exit codes](#exit-codes), applied):
   message names the read: `remote trust-sources get` and its `revision`
   after an `update` or a `disable` (first `remote operations list` for an
   update the server may have gated; a short disable never is), `remote
-  trust-sources list` and the source's `name` after a `create`, `remote
+  trust-sources list` and the source's `name` after a `create` (first
+  `remote operations list --tenant ID`, paged through with `--after`, for an
+  open operation of the create's kind and plan: a create the server gated
+  leaves no source row, so an empty source list proves nothing, and an open
+  operation found means do not repeat it; then the source list, paged
+  through, by name), `remote
   operations get` and its `outcome` after an `approve`, `cancel` or
   `reject`. The command never runs it itself, and never repeats a write:
   one write per invocation, no `Idempotency-Key` in M1a.
