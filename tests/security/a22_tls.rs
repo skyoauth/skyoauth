@@ -80,28 +80,28 @@ use crate::harness::admin_tls::{
 // The fixture
 
 /// The instance ID [`stage`] bootstraps.
-const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f1";
+pub(super) const INSTANCE_ID: &str = "019a9f3c-5b2e-7c41-9d8e-0000000a22f1";
 
 /// The two reads: the instance operation list and the single read of the
 /// seeded `op_i1`.
-const READS: [&str; 2] = [INSTANCE_OPERATIONS, "/admin/v1/operations/op_i1"];
+pub(super) const READS: [&str; 2] = [INSTANCE_OPERATIONS, "/admin/v1/operations/op_i1"];
 
 /// One test's database, the admin listener serving it, and the oneshot
 /// router of the same state.
-struct Stage {
+pub(super) struct Stage {
     db: TestDb,
-    pool: PgPool,
+    pub(super) pool: PgPool,
     /// The listener's own pool, so its requests and the test's oneshot and
     /// ledger reads do not wait on each other.
     served_pool: PgPool,
-    listener: ServedListener,
-    router: axum::Router,
-    tls: Fixture,
+    pub(super) listener: ServedListener,
+    pub(super) router: axum::Router,
+    pub(super) tls: Fixture,
 }
 
 /// The bootstrapped instance, `op_i1`, and the listener (see the module
 /// docs).
-async fn stage() -> Stage {
+pub(super) async fn stage() -> Stage {
     stage_with(DEFAULT_BUNDLES).await
 }
 
@@ -166,13 +166,13 @@ async fn stage_with(bundles: &[(&str, &[&str])]) -> Stage {
 }
 
 impl Stage {
-    fn identity(&self, leaf: &str) -> String {
+    pub(super) fn identity(&self, leaf: &str) -> String {
         credential_identity(&self.tls, leaf)
     }
 
     /// Enrolls `leaf`'s identity as `adm_<leaf>` under `reference` with
     /// `binding`.
-    async fn enroll(
+    pub(super) async fn enroll(
         &self,
         leaf: &str,
         reference: &str,
@@ -183,7 +183,12 @@ impl Stage {
 
     /// The oneshot answer of `GET uri` with the verified peer `peer` (the
     /// fake acceptor's) and `headers`.
-    async fn oneshot(&self, peer: Option<&str>, uri: &str, headers: &[(&str, String)]) -> Answer {
+    pub(super) async fn oneshot(
+        &self,
+        peer: Option<&str>,
+        uri: &str,
+        headers: &[(&str, String)],
+    ) -> Answer {
         get_with(&self.router, peer, uri, headers).await
     }
 
@@ -315,7 +320,7 @@ impl Stage {
         .await
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         self.listener.stop().await;
         self.db.drop([self.pool, self.served_pool]).await;
     }
