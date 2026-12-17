@@ -1,8 +1,10 @@
 //! The values of the connection flags of a `remote` command
 //! (`docs/proposals/operator-cli-remote.md`, "Commands", "HTTP" and
 //! "Timeouts"): `--endpoint HOST:PORT`, `--server-name NAME` and
-//! `--instance-id UUID`, and the default waits. Each is parsed from the
-//! text of its flag alone: no name is resolved, nothing is read.
+//! `--instance-id UUID`, and the default waits; and the path values of
+//! the S9b commands (`--tenant`, `--operation`, `--source`, `--after`,
+//! [`PathValue`]). Each is parsed from the text of its flag alone: no name
+//! is resolved, nothing is read.
 //!
 //! No type here shows its value: `Debug` prints the type's name only, and
 //! no type implements `Display`, so the endpoint, the server name and the
@@ -73,6 +75,9 @@ pub enum ValueError {
     ServerName,
     /// `--instance-id` is not a lowercase hyphenated UUID.
     InstanceId,
+    /// A path value (`--tenant`, `--operation`, `--source`, `--after`) is
+    /// not 1 to 128 bytes of `0-9`, `a-z`, `_` and `-`.
+    PathValue,
 }
 
 impl fmt::Display for ValueError {
@@ -84,6 +89,7 @@ impl fmt::Display for ValueError {
             Self::Port => "the port is not from 1 to 65535 in its shortest decimal form",
             Self::ServerName => "not a DNS name or an IP address",
             Self::InstanceId => "not a UUID in lowercase hexadecimal with its four hyphens",
+            Self::PathValue => "not 1 to 128 bytes of 0-9, a-z, _ and -",
         })
     }
 }
@@ -257,6 +263,58 @@ impl InstanceId {
     }
 
     /// The instance ID's text, to compare byte for byte.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A path value: an ID in a request's path (`{tenant}`, `{operation}`,
+/// `{source}`) or the `after` cursor of a list's query, from `--tenant`,
+/// `--operation`, `--source` or `--after`, or a list's `next`
+/// (`docs/proposals/operator-cli-remote.md`, "HTTP", path values). An
+/// allowlist, not an ID grammar (identity-registry IR-023 and IR-024: a
+/// client never parses an ID or relies on its prefix or length): 1 to
+/// [`MAX_PATH_VALUE_BYTES`] bytes, each of `0-9`, `a-z`, `_` or `-`, so no
+/// `.`, `/`, `%`, `?`, `#`, CR or LF reaches a request line and nothing
+/// needs percent-encoding. Whether it names anything is the server's to
+/// say.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PathValue(String);
+
+/// The longest path value, in bytes.
+pub const MAX_PATH_VALUE_BYTES: usize = 128;
+
+impl fmt::Debug for PathValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PathValue(..)")
+    }
+}
+
+impl PathValue {
+    /// The path value of `text`.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::PathValue`] when `text` is empty, longer than
+    /// [`MAX_PATH_VALUE_BYTES`] or holds a byte outside the allowlist.
+    pub fn parse(text: &str) -> Result<Self, ValueError> {
+        if Self::allows(text.as_bytes()) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(ValueError::PathValue)
+        }
+    }
+
+    /// Whether `bytes` pass the allowlist.
+    pub(crate) fn allows(bytes: &[u8]) -> bool {
+        (1..=MAX_PATH_VALUE_BYTES).contains(&bytes.len())
+            && bytes
+                .iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-'))
+    }
+
+    /// The value's text, as given.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -528,6 +586,56 @@ mod tests {
         }
     }
 
+    // Mutants: the length bounds off by one (an empty value or 129 bytes
+    // taken, 128 refused); each byte class of the allowlist dropped or
+    // widened (upper case, `.`, `/`, `%`, `?`, `#`, CR, LF, a space, a
+    // non-ASCII letter taken).
+    #[test]
+    fn a_path_value_is_1_to_128_allowed_bytes() {
+        let longest = "a".repeat(128);
+        for text in [
+            "a",
+            "0",
+            "_",
+            "-",
+            "op_019a9f3c5b2e7c419d8e0000000c1001",
+            "ten-a_b-0123456789",
+            "abcdefghijklmnopqrstuvwxyz",
+            longest.as_str(),
+        ] {
+            assert_eq!(PathValue::parse(text).unwrap().as_str(), text);
+        }
+        let too_long = "a".repeat(129);
+        for text in [
+            "",
+            too_long.as_str(),
+            "A",
+            "op_X",
+            ".",
+            "..",
+            "a/b",
+            "a%2f",
+            "a?b",
+            "a#b",
+            "a\rb",
+            "a\nb",
+            "a b",
+            "a+b",
+            "a=b",
+            "a&b",
+            "a:b",
+            "a\0",
+            "caf\u{e9}",
+            "a~",
+        ] {
+            assert_eq!(
+                PathValue::parse(text),
+                Err(ValueError::PathValue),
+                "{text:?}"
+            );
+        }
+    }
+
     // Mutant: a `Debug` that prints the value (a derived one).
     #[test]
     fn no_value_is_shown() {
@@ -536,7 +644,10 @@ mod tests {
         let name = ServerName::parse("sentinel-7f3a.example").unwrap();
         let address = ServerName::parse("2001:db8::7f3a").unwrap();
         let instance = InstanceId::parse("7f3a7f3a-5b2e-7c41-9d8e-0000000c1001").unwrap();
+        let value = PathValue::parse("sentinel_7f3a").unwrap();
         let shown = [
+            format!("{value:?}"),
+            format!("{value:#?}"),
             format!("{endpoint:?}"),
             format!("{endpoint:#?}"),
             format!("{v6:?}"),
@@ -552,15 +663,17 @@ mod tests {
                 assert!(!text.contains(needle), "{text}");
             }
         }
-        assert_eq!(shown[0], "Endpoint(..)");
-        assert_eq!(shown[3], "Host(..)");
-        assert_eq!(shown[5], "ServerName(..)");
-        assert_eq!(shown[7], "InstanceId(..)");
+        assert_eq!(shown[0], "PathValue(..)");
+        assert_eq!(shown[2], "Endpoint(..)");
+        assert_eq!(shown[5], "Host(..)");
+        assert_eq!(shown[7], "ServerName(..)");
+        assert_eq!(shown[9], "InstanceId(..)");
         for error in [
             ValueError::Endpoint,
             ValueError::Port,
             ValueError::ServerName,
             ValueError::InstanceId,
+            ValueError::PathValue,
         ] {
             assert!(!error.to_string().is_empty());
         }

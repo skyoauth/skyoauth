@@ -646,7 +646,14 @@ first `--cert` certificate's included), for another instance or for an
 error of the admin catalogue; 6 only for a failure of the exchange (the
 connection, the handshake, the client's checks, a wait run out, a
 malformed or uncatalogued response). Nothing is changed; it never exits
-5. It is in
+5. Four remote reads (Unix only), `remote operations list` and `get` and
+`remote trust-sources list` and `get`, make the same connection and
+instance check, then send their one `GET` on it: the instance's
+operations, or a tenant's with `--tenant`, and a tenant's trust sources.
+A list prints one page and its `next`, the `--after` of the following
+page (`null` after the last); each response must be exactly its route's
+shape, at most 1 MiB. Their exit codes are those of `remote status`. They
+are in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 
 ```bash

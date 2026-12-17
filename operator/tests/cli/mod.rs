@@ -21,6 +21,7 @@
 
 mod online;
 mod remote;
+mod remote_reads;
 mod sign;
 
 use std::{
@@ -64,11 +65,19 @@ const NOW: i64 = EXPIRES_AT - 300_000_000;
 /// The usage hint after every usage error.
 const HINT: &str = "Run `skyoauth-operator --help` for the usage.\n";
 
-/// The start of a `remote status --verbose` step line on standard error.
+/// The start of a remote command's `--verbose` step line on standard
+/// error.
 const STEP_PREFIX: &str = "skyoauth-operator: step: ";
 
 /// The steps a step line may name.
-const STEPS: [&str; 5] = ["resolve", "connect", "handshake", "checks", "instance read"];
+const STEPS: [&str; 6] = [
+    "resolve",
+    "connect",
+    "handshake",
+    "checks",
+    "instance read",
+    "request",
+];
 
 /// Whether `line` is a step line: [`STEP_PREFIX`], then one of [`STEPS`] or
 /// `response` and a three-digit status.
@@ -87,6 +96,7 @@ fn a_step_line_is_matched_whole() {
     for line in [
         "skyoauth-operator: step: resolve",
         "skyoauth-operator: step: instance read",
+        "skyoauth-operator: step: request",
         "skyoauth-operator: step: response 200",
         "skyoauth-operator: step: response 999",
     ] {
@@ -212,11 +222,11 @@ fn run_up_to<S: AsRef<OsStr>>(dir: Option<&Path>, arguments: &[S], highest: i32)
         stdout: String::from_utf8(output.stdout).unwrap(),
         stderr: String::from_utf8(output.stderr).unwrap(),
     };
-    // `remote status --verbose` writes its step lines to standard error,
-    // first, whatever its result: they are not an error. No other run
-    // writes one.
+    // A remote command with `--verbose` writes its step lines to standard
+    // error, first, whatever its result: they are not an error. No other
+    // run writes one.
     let arguments: Vec<&OsStr> = arguments.iter().map(AsRef::as_ref).collect();
-    let verbose_remote = arguments.starts_with(&[OsStr::new("remote"), OsStr::new("status")])
+    let verbose_remote = arguments.first() == Some(&OsStr::new("remote"))
         && arguments.contains(&OsStr::new("--verbose"));
     let mut lines = run.stderr.lines().peekable();
     while verbose_remote && lines.next_if(|line| is_step_line(line)).is_some() {}
