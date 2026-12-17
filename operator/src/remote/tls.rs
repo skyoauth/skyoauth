@@ -19,8 +19,9 @@
 //!   sent as SNI, or an IP address, sent as no SNI.
 //! - The client's certificate: the `--cert` chain and the `--key` key, given
 //!   by a resolver that records that the server asked for it.
-//! - ALPN `http/1.1` alone; no resumption (no session ID, no ticket), no
-//!   early data: each connection is a full handshake with a full check.
+//! - ALPN `http/1.1` alone; no resumption: no PSK, no ticket (a random
+//!   legacy session ID only); no early data: each connection is a full
+//!   handshake with a full check.
 //!
 //! # The key (steps 4 to 6)
 //!

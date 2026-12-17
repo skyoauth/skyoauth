@@ -18,10 +18,10 @@
 //! SEC 1's) is a BIT STRING whose contents start with their count of
 //! unused bits, present and at most 7.
 //!
-//! This parse loads no key and derives no public key: the TLS client (the
-//! next part of S9a) loads the key with its provider, compares its public
-//! key byte for byte with the two canonical forms (step 4) and checks that
-//! it matches the certificate (step 5).
+//! This parse loads no key and derives no public key: the TLS client's
+//! configuration (`super::tls`) loads the key with its provider, compares
+//! its public key byte for byte with the two canonical forms (step 4) and
+//! checks that it matches the certificate (step 5).
 
 /// The kind of an accepted client key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

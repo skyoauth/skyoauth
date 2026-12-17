@@ -22,17 +22,21 @@
 //!   `h2`, or asks for no client certificate, gets no request;
 //! - a client certificate the server refuses ends the read (exit 6);
 //! - the idle and the total wait, before and after the request is sent;
-//! - each malformed response, each status the client never takes, each
-//!   catalogue error with its status (a refusal) and every other error
-//!   body (exit 6); and no error shows the endpoint, an instance ID or a
-//!   byte of the response.
+//!   waits too long for the clock to add;
+//! - a stream that ends mid-response without `close_notify` is cut off;
+//!   a response is read as it arrives, in pieces, up to its caps, and taken
+//!   once complete on a stream left open;
+//! - each malformed response, the header block at its cap and one byte
+//!   over, each status the client never takes, each catalogue error with
+//!   its status (a refusal) and every other error body (exit 6); and no
+//!   error shows the endpoint, an instance ID or a byte of the response.
 //!
 //! Every wait of a test is bounded ([`TEST_WAIT`]).
 
 use std::{
     fs,
     io::{self, Read as _, Write as _},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
     path::PathBuf,
     sync::{
@@ -227,6 +231,13 @@ pub(crate) enum Reply {
     Trickle(Vec<u8>, Duration),
     /// Writes nothing.
     Stall,
+    /// Writes these bytes, then ends the TCP stream without
+    /// `close_notify`.
+    Abrupt(Vec<u8>),
+    /// Writes each piece in its own records, 100 ms apart, then neither
+    /// `close_notify` nor an end: the stream stays open until the client
+    /// closes it.
+    Pieces(Vec<Vec<u8>>),
 }
 
 /// What a server does with its one connection.
@@ -385,6 +396,22 @@ fn serve_tls(socket: &mut TcpStream, config: Arc<ServerConfig>, reply: Reply, se
             }
         }
         Reply::Stall => {}
+        Reply::Abrupt(bytes) => {
+            connection.writer().write_all(&bytes).unwrap();
+            let _ = flush(&mut connection, socket);
+            let _ = socket.shutdown(Shutdown::Write);
+        }
+        Reply::Pieces(pieces) => {
+            for (at, piece) in pieces.iter().enumerate() {
+                if at > 0 {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                connection.writer().write_all(piece).unwrap();
+                if flush(&mut connection, socket).is_err() {
+                    break;
+                }
+            }
+        }
     }
     drain(socket);
 }
@@ -835,6 +862,122 @@ fn each_wait_ends_the_read_in_its_phase() {
     assert!(run4.elapsed >= Duration::from_secs(2) && run4.elapsed < TEST_WAIT);
 }
 
+// Mutants: the deadline computed with `+` (a panic on a total wait the
+// clock cannot add); a wait of `Duration::MAX` refused by a timeout's
+// setter; no idle wait without a deadline.
+#[test]
+fn waits_too_long_for_the_clock_are_no_deadline() {
+    let fixture = fixture();
+    let tls = client(&fixture, "client_ed25519");
+    let endless = Waits {
+        total: Duration::MAX,
+        idle: Duration::MAX,
+    };
+    let run1 = run_with(
+        &tls,
+        Script::Tls(good_server(&fixture), Reply::Whole(identity(INSTANCE))),
+        None,
+        None,
+        endless,
+    );
+    assert_eq!(run1.result.unwrap().instance_id(), INSTANCE);
+    assert_eq!(run1.steps, steps_to(200));
+    // Without a deadline, the idle wait still ends a stalled read.
+    let run2 = run_with(
+        &tls,
+        Script::Tls(good_server(&fixture), Reply::Stall),
+        None,
+        None,
+        Waits {
+            total: Duration::MAX,
+            idle: Duration::from_millis(300),
+        },
+    );
+    assert_eq!(
+        run2.result.unwrap_err(),
+        RemoteError::ReadFailed(ReadFailure::IdleWait)
+    );
+    assert!(run2.elapsed < TEST_WAIT);
+}
+
+// Mutants: an end of the stream without `close_notify` taken as a clean
+// end (the bytes so far parsed as whole), or waited past.
+#[test]
+fn a_stream_cut_mid_response_without_close_notify_is_cut_off() {
+    let fixture = fixture();
+    let tls = client(&fixture, "client_ed25519");
+    let whole = identity(INSTANCE);
+    for end in [0, 20, whole.len() - 1] {
+        let run = run(
+            &tls,
+            Script::Tls(good_server(&fixture), Reply::Abrupt(whole[..end].to_vec())),
+        );
+        assert_eq!(
+            run.result.unwrap_err(),
+            RemoteError::ReadFailed(ReadFailure::CutOff),
+            "{end}"
+        );
+        assert!(run.elapsed < TEST_WAIT, "{end}");
+    }
+    // The whole response, then the stream's end without `close_notify`:
+    // the response is complete before the end is looked at.
+    let run = run(
+        &tls,
+        Script::Tls(good_server(&fixture), Reply::Abrupt(whole.clone())),
+    );
+    assert_eq!(run.result.unwrap().instance_id(), INSTANCE);
+}
+
+// Mutants: the header cap checked on what has arrived so far (a header
+// block at its cap refused while its body is still on its way); the read
+// stopped short of a whole response already received (then waiting on a
+// stream that stays open); the end of the stream waited for once the
+// body is complete.
+#[test]
+fn a_response_is_read_as_it_arrives_up_to_its_caps() {
+    let fixture = fixture();
+    let tls = client(&fixture, "client_ed25519");
+    let waits = Waits {
+        total: TEST_WAIT,
+        idle: Duration::from_secs(2),
+    };
+    let at_cap = padded(8192);
+    let over = padded(8193);
+    for (name, pieces, expected) in [
+        ("whole, the stream left open", vec![at_cap.clone()], Ok(())),
+        (
+            "the header block, then its body",
+            vec![at_cap[..8192].to_vec(), at_cap[8192..].to_vec()],
+            Ok(()),
+        ),
+        (
+            "the header block but its last byte, then the rest",
+            vec![at_cap[..8191].to_vec(), at_cap[8191..].to_vec()],
+            Ok(()),
+        ),
+        (
+            "a header block over its cap, then its body",
+            vec![over[..8193].to_vec(), over[8193..].to_vec()],
+            Err(RemoteError::ReadFailed(ReadFailure::Malformed(
+                Malformed::HeaderTooLarge,
+            ))),
+        ),
+    ] {
+        let run = run_with(
+            &tls,
+            Script::Tls(good_server(&fixture), Reply::Pieces(pieces)),
+            None,
+            None,
+            waits,
+        );
+        let result = run.result.map(|identity| {
+            assert_eq!(identity.instance_id(), INSTANCE, "{name}");
+        });
+        assert_eq!(result, expected, "{name}");
+        assert!(run.elapsed < Duration::from_secs(2), "{name}");
+    }
+}
+
 // Mutants: a refused connection taken for another failure.
 #[test]
 fn a_closed_port_is_not_connected_to() {
@@ -861,6 +1004,43 @@ fn a_closed_port_is_not_connected_to() {
     assert_eq!(steps, [Step::Resolve, Step::Connect]);
 }
 
+/// The good answer, its header block (the empty line's CRLF included)
+/// `block` bytes long: `X-Pad` fields of at most 1000 bytes each, within
+/// the line and field caps.
+fn padded(block: usize) -> Vec<u8> {
+    let good = identity(INSTANCE);
+    let end = good
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 2;
+    let mut out = good[..end].to_vec();
+    let mut size = end + 2;
+    while size < block {
+        let left = block - size;
+        let line = if left <= 1000 {
+            left
+        } else if left - 1000 < 9 {
+            900
+        } else {
+            1000
+        };
+        // "X-Pad: " and its CRLF are 9 bytes.
+        assert!(line >= 9);
+        out.extend_from_slice(format!("X-Pad: {}\r\n", "a".repeat(line - 9)).as_bytes());
+        size += line;
+    }
+    out.extend_from_slice(&good[end..]);
+    assert_eq!(
+        out.windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4,
+        block
+    );
+    out
+}
+
 /// Each response a server may give, with the client's result: its
 /// identity or its error.
 fn responses() -> Vec<(&'static str, Vec<u8>, Result<(), RemoteError>)> {
@@ -878,6 +1058,16 @@ fn responses() -> Vec<(&'static str, Vec<u8>, Result<(), RemoteError>)> {
     vec![
         ("good", identity(INSTANCE), Ok(())),
         ("field names in any case", good_cased, Ok(())),
+        // The whole block, over what the client reads in one go: past the
+        // header cap less the body cap (7169 bytes), at the cap, and one
+        // byte over.
+        ("a header block of 7170 bytes", padded(7170), Ok(())),
+        ("a header block at its cap", padded(8192), Ok(())),
+        (
+            "a header block one byte over its cap",
+            padded(8193),
+            malformed(Malformed::HeaderTooLarge),
+        ),
         (
             "trailing bytes",
             [identity(INSTANCE), b"X".to_vec()].concat(),
@@ -984,6 +1174,11 @@ fn responses() -> Vec<(&'static str, Vec<u8>, Result<(), RemoteError>)> {
             "not found",
             error("404 Not Found", "not_found"),
             Err(RemoteError::Refused("not_found")),
+        ),
+        (
+            "widening not acknowledged",
+            error("422 Unprocessable Content", "widening_not_acknowledged"),
+            Err(RemoteError::Refused("widening_not_acknowledged")),
         ),
         (
             "server error",

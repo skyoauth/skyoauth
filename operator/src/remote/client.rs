@@ -14,7 +14,11 @@
 //! helper thread (the system's resolver has no timeout), waited for at most
 //! the time left; on expiry the command gives up and leaves the thread to
 //! end with the process. Each address is tried in order, each connect for
-//! the time left.
+//! the time left. A total wait too long for the clock to add is no deadline
+//! at all (the command line takes none over [`MAX_WAIT`](super::MAX_WAIT)).
+//! Once the request is handed to the TLS writer it may be on the wire:
+//! a write that then fails, stalls past the idle wait or is taken by none
+//! of the socket is a failure of the read, not "nothing was sent".
 //!
 //! # The handshake and the checks
 //!
@@ -331,29 +335,52 @@ impl std::error::Error for RemoteError {}
 
 /// The command's deadline, and its idle wait.
 struct Deadline {
-    end: Instant,
+    /// `None` when the total wait is too long for the clock to add (the
+    /// command line takes none that long, [`MAX_WAIT`](super::MAX_WAIT)):
+    /// no deadline, as the local client's.
+    end: Option<Instant>,
     idle: Duration,
 }
 
 impl Deadline {
     fn new(waits: Waits) -> Self {
         Self {
-            end: Instant::now() + waits.total,
+            end: Instant::now().checked_add(waits.total),
             idle: waits.idle,
         }
     }
 
-    /// The time left, if any.
+    /// The time left, if any: without a deadline, `Duration::MAX`.
     fn left(&self) -> Option<Duration> {
-        self.end
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
+        match self.end {
+            None => Some(Duration::MAX),
+            Some(end) => end
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero()),
+        }
     }
 
     /// The wait of the next blocking read or write: the lesser of the idle
     /// wait and the time left, if any.
     fn wait(&self) -> Option<Duration> {
         self.left().map(|left| left.min(self.idle))
+    }
+}
+
+/// A connected stream with blocking waits: the TCP socket, or a unit
+/// test's stand-in.
+trait Transport: io::Read + io::Write {
+    fn set_read_timeout(&self, wait: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, wait: Option<Duration>) -> io::Result<()>;
+}
+
+impl Transport for TcpStream {
+    fn set_read_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, wait)
+    }
+
+    fn set_write_timeout(&self, wait: Option<Duration>) -> io::Result<()> {
+        Self::set_write_timeout(self, wait)
     }
 }
 
@@ -415,12 +442,7 @@ pub fn read_instance_identity(
         INSTANCE_IDENTITY_PATH,
         true,
     );
-    connection
-        .writer()
-        .write_all(&request)
-        .map_err(|err| RemoteError::NotSent(NotSent::Io(err.kind())))?;
-    // From here the request may be on the wire: every failure is the read's.
-    flush(&mut connection, &mut socket, &deadline).map_err(read_failure)?;
+    send_request(&mut connection, &mut socket, &deadline, &request)?;
     let mut received = Vec::new();
     let (status, body) = receive(
         &mut connection,
@@ -545,10 +567,26 @@ fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> Result<TcpStream, R
     Err(RemoteError::NotSent(NotSent::Connect(last)))
 }
 
-/// Drives the handshake to its end and sends the client's last flight.
-fn handshake(
+/// Hands `request` to the TLS writer, then sends it. From the moment it is
+/// handed on, the request may be on the wire: every failure after that,
+/// a write that fails or stalls included, is the read's (sent).
+fn send_request<S: Transport>(
     connection: &mut ClientConnection,
-    socket: &mut TcpStream,
+    socket: &mut S,
+    deadline: &Deadline,
+    request: &[u8],
+) -> Result<(), RemoteError> {
+    connection
+        .writer()
+        .write_all(request)
+        .map_err(|err| RemoteError::NotSent(NotSent::Io(err.kind())))?;
+    flush(connection, socket, deadline).map_err(read_failure)
+}
+
+/// Drives the handshake to its end and sends the client's last flight.
+fn handshake<S: Transport>(
+    connection: &mut ClientConnection,
+    socket: &mut S,
     deadline: &Deadline,
 ) -> Result<(), RemoteError> {
     let not_sent = |blocked| match blocked {
@@ -618,9 +656,9 @@ fn blocked_io(err: &io::Error, deadline: &Deadline) -> Blocked {
 }
 
 /// Writes some of the TLS bytes waiting, within the wait.
-fn write_some(
+fn write_some<S: Transport>(
     connection: &mut ClientConnection,
-    socket: &mut TcpStream,
+    socket: &mut S,
     deadline: &Deadline,
 ) -> Result<(), Blocked> {
     let wait = deadline.wait().ok_or(Blocked::Total)?;
@@ -628,6 +666,9 @@ fn write_some(
         .set_write_timeout(Some(wait))
         .map_err(|err| Blocked::Io(err.kind()))?;
     match connection.write_tls(socket) {
+        // Bytes were waiting: a socket that takes none of them would be
+        // asked again at once, until the total wait.
+        Ok(0) => Err(Blocked::Io(io::ErrorKind::WriteZero)),
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(()),
         Err(err) => Err(blocked_io(&err, deadline)),
@@ -635,9 +676,9 @@ fn write_some(
 }
 
 /// Writes every TLS byte waiting.
-fn flush(
+fn flush<S: Transport>(
     connection: &mut ClientConnection,
-    socket: &mut TcpStream,
+    socket: &mut S,
     deadline: &Deadline,
 ) -> Result<(), Blocked> {
     while connection.wants_write() {
@@ -648,9 +689,9 @@ fn flush(
 
 /// Reads some TLS bytes, within the wait, and processes them; a TLS
 /// failure's alert, if any, is sent at once.
-fn read_some(
+fn read_some<S: Transport>(
     connection: &mut ClientConnection,
-    socket: &mut TcpStream,
+    socket: &mut S,
     deadline: &Deadline,
 ) -> Result<(), Blocked> {
     let wait = deadline.wait().ok_or(Blocked::Total)?;
@@ -672,15 +713,20 @@ fn read_some(
 
 /// Reads the response into `received`, bounded, until it is complete: its
 /// status and body.
-fn receive<'a>(
+fn receive<'a, S: Transport>(
     connection: &mut ClientConnection,
-    socket: &mut TcpStream,
+    socket: &mut S,
     deadline: &Deadline,
     received: &'a mut Vec<u8>,
     success_cap: usize,
 ) -> Result<(u16, &'a [u8]), RemoteError> {
     let malformed = |malformed| RemoteError::ReadFailed(ReadFailure::Malformed(malformed));
-    // The most a valid response can be, and one byte more to tell.
+    // The most a valid response can be (the whole header block, then the
+    // larger body cap), and one byte more to tell: what is buffered is
+    // never more than this and one chunk. The parser decides on any input
+    // of that size, so no read goes on past it: a header block still
+    // incomplete at its cap is refused, and a complete response with bytes
+    // after it is refused as trailing bytes.
     let limit = MAX_HEADER_BLOCK_BYTES + success_cap.max(MAX_ERROR_BODY_BYTES) + 1;
     let mut ended = false;
     loop {
@@ -710,7 +756,6 @@ fn receive<'a>(
                 return Err(malformed(Malformed::TrailingBytes));
             }
             Some(_) => break,
-            None if received.len() > limit => return Err(malformed(Malformed::HeaderTooLarge)),
             None if ended => return Err(RemoteError::ReadFailed(ReadFailure::CutOff)),
             None => match read_some(connection, socket, deadline) {
                 Ok(()) => {}
@@ -724,3 +769,6 @@ fn receive<'a>(
         .ok_or(RemoteError::ReadFailed(ReadFailure::CutOff))?;
     Ok((response.status, response.body))
 }
+
+#[cfg(test)]
+mod tests;

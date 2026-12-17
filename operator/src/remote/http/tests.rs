@@ -113,9 +113,23 @@ fn a_status_line_is_http_1_1_and_a_status_the_client_takes() {
             "{status}"
         );
     }
-    for status in ["200 OK", "201 X", "299 X", "400 X", "500 X", "999 X"] {
-        assert!(
-            parse(&response(status, &[], b"")).unwrap().is_some(),
+    // Each digit's place: the status is the number the line gives.
+    for (status, number) in [
+        ("200 OK", 200),
+        ("201 X", 201),
+        ("299 X", 299),
+        ("400 X", 400),
+        ("418 X", 418),
+        ("422 X", 422),
+        ("500 X", 500),
+        ("587 X", 587),
+        ("999 X", 999),
+    ] {
+        assert_eq!(
+            parse(&response(status, &[], b""))
+                .unwrap()
+                .map(|parsed| parsed.status),
+            Some(number),
             "{status}"
         );
     }
@@ -394,6 +408,27 @@ fn an_error_body_is_one_catalogue_code_with_its_status() {
     assert_eq!(
         single_string_member(br#"{"instance_id":"a\\"}"#, "instance_id"),
         None
+    );
+}
+
+// Mutants: `Debug` derived again, or printing the body or a field value.
+#[test]
+fn a_response_debug_shows_its_status_and_length_only() {
+    let input = raw(
+        "HTTP/1.1 503 \r\nContent-Type: application/json\r\nContent-Length: 27\r\nRetry-After: \
+         sentinel-7f3a\r\n\r\n",
+        br#"{"error":"sentinel_7f3a_x"}"#,
+    );
+    let parsed = parse(&input).unwrap().unwrap();
+    assert_eq!(parsed.body, br#"{"error":"sentinel_7f3a_x"}"#);
+    assert_eq!(parsed.retry_after, [&b"sentinel-7f3a"[..]]);
+    assert_eq!(
+        format!("{parsed:?}"),
+        "Response(status 503, body of 27 bytes)"
+    );
+    assert_eq!(
+        format!("{parsed:#?}"),
+        "Response(status 503, body of 27 bytes)"
     );
 }
 

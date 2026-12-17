@@ -232,6 +232,55 @@ fn remote_status_refuses_a_bad_value_before_any_file_is_read() {
     }
 }
 
+// Mutants: the range check dropped (a wait under the read's 51 s minimum,
+// or over `MAX_WAIT`, taken, then exit 3 on the missing files, or a panic
+// on the clock); a bound off by one; the check made after the files are
+// read.
+#[test]
+fn remote_status_refuses_a_wait_out_of_range_before_any_file_is_read() {
+    let none = OsStr::new("no-such-file");
+    for flag in ["--total-wait", "--idle-wait"] {
+        for value in ["1", "50", "1000000001", "9223372036854775807"] {
+            assert_eq!(
+                remote(&status(none, none, none, &[flag, value]), &[]),
+                usage(&format!(
+                    "{flag} is out of range: 51 to 1000000000 seconds for this command"
+                )),
+                "{flag} {value}"
+            );
+        }
+        // Past what a whole number of seconds is parsed as.
+        assert_eq!(
+            remote(
+                &status(none, none, none, &[flag, "9223372036854775808"]),
+                &[]
+            ),
+            usage(&format!(
+                "{flag} is not a whole number of seconds over zero in its shortest decimal form"
+            )),
+            "{flag}"
+        );
+        // Each bound is taken: the files are then read, and the first is
+        // missing (off Unix, the fixed refusal comes first).
+        for value in ["51", "1000000000"] {
+            let run = remote(&status(none, none, none, &[flag, value]), &[]);
+            #[cfg(unix)]
+            assert_eq!(
+                run,
+                Run {
+                    code: 3,
+                    stdout: String::new(),
+                    stderr: "skyoauth-operator: --ca: the file cannot be read (entity not found)\n"
+                        .to_owned(),
+                },
+                "{flag} {value}"
+            );
+            #[cfg(not(unix))]
+            assert_eq!(run.code, 2, "{flag} {value}");
+        }
+    }
+}
+
 // Mutants: the remote command's help or usage arms dropped; `remote`
 // alone taken.
 #[test]
@@ -244,7 +293,8 @@ fn remote_takes_a_command_and_the_help_where_one_is_expected() {
          UUID [--server-name NAME]\n      [--total-wait SECONDS] [--idle-wait SECONDS] [--json] \
          [--verbose]",
         "nothing was changed. It never exits 5.",
-        "--total-wait (default 300) and --idle-wait\n(default 60)",
+        "--total-wait (default 300) and --idle-wait\n(default 60) are whole seconds from 51 (over \
+         the server's 50 s deadline for\na read) to 1000000000.",
     ] {
         assert!(help.stdout.contains(text), "{text}: {help:?}");
     }
@@ -522,9 +572,9 @@ mod unix {
                     "--server-name",
                     "localhost",
                     "--total-wait",
-                    "7",
+                    "51",
                     "--idle-wait",
-                    "3",
+                    "51",
                 ]
             ),
             Run {

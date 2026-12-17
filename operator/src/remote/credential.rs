@@ -44,9 +44,10 @@
 //!   `SEQUENCE` (the certificate's content is the TLS client's to check).
 //!
 //! A refused content is [`CredentialError::Refused`], exit 1. The TLS
-//! client (the next part of S9a) then loads the key with its provider,
-//! compares its public key byte for byte with the two canonical forms and
-//! checks that it matches the certificate (steps 4 and 5).
+//! client's configuration (`super::tls`, `ClientTls::new`) then loads the
+//! key with its provider, compares its public key byte for byte with the
+//! two canonical forms and checks that it matches the certificate (steps 4
+//! and 5), before any connection; each refusal there is also `Refused`.
 //!
 //! # Redaction
 //!
@@ -73,8 +74,9 @@
 //! refused. Not covered (the residuals of the
 //! proposal): the copies the system keeps (the page cache of the file,
 //! swap, a core dump, a hibernation image), registers and stack
-//! temporaries of the decoding, a process killed before the wipes run, and,
-//! from the next part of S9a, the copies the TLS client's provider makes.
+//! temporaries of the decoding, a process killed before the wipes run, and
+//! the copies the TLS client's provider makes of the key it loads (their
+//! wipe is the provider's, not verified here).
 //! The key never comes from the command line, the environment or standard
 //! input.
 

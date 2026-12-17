@@ -416,8 +416,14 @@ const REMOTE_READING_FILE: &str = "remote/credential.rs";
 /// `std::io`'s traits and error kinds, no file.
 const REMOTE_NETWORK_FILE: &str = "remote/client.rs";
 
-/// The remote module's unit tests, which write the files they read.
-const REMOTE_TEST_DIRS: [&str; 3] = ["remote/credential", "remote/http", "remote/tls"];
+/// The remote module's unit tests, which write the files they read, read
+/// the shared fixture or stand in for a socket.
+const REMOTE_TEST_DIRS: [&str; 4] = [
+    "remote/client",
+    "remote/credential",
+    "remote/http",
+    "remote/tls",
+];
 
 /// Whether `path` is a source of the remote module: `src/remote.rs` or a
 /// file under `src/remote/`.
@@ -598,7 +604,8 @@ fn the_local_client_never_names_the_signer() {
 ///   permission, prints, reads the environment, touches the process, uses
 ///   `unsafe` or names the signer, its request, its key or a seed in code;
 /// - its unit tests ([`REMOTE_TEST_DIRS`]), which write the files they
-///   read, are held to none of this.
+///   read, read the shared fixture or stand in for a socket, are held to
+///   none of this.
 ///
 /// The check fails if it does not read the module's `mod.rs`, its
 /// configuration, [`REMOTE_READING_FILE`], [`REMOTE_NETWORK_FILE`], its

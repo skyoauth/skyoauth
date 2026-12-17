@@ -52,7 +52,8 @@ pub use client::{
     read_instance_identity,
 };
 pub use config::{
-    DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, READ_IDLE_WAIT, ServerName, ValueError,
+    DEFAULT_TOTAL_WAIT, Endpoint, Host, InstanceId, MAX_WAIT, MIN_READ_WAIT, READ_IDLE_WAIT,
+    READ_REQUEST_DEADLINE, ServerName, ValueError,
 };
 #[cfg(unix)]
 pub use credential::{

@@ -29,7 +29,10 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use skyoauth_operator::{
     recovery::RecoveryPublicKey,
-    remote::{DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, READ_IDLE_WAIT, ServerName},
+    remote::{
+        DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, MAX_WAIT, MIN_READ_WAIT, READ_IDLE_WAIT,
+        ServerName,
+    },
 };
 
 use super::Failure;
@@ -207,16 +210,18 @@ never taken from the command line or the environment, never printed, and
 wiped from this process's memory once read; that is a best effort: copies
 the system makes (swap, a core dump) are not. No message names a path, the
 endpoint or the server name. --total-wait (default 300) and --idle-wait
-(default 60) are whole seconds over zero. remote status exits 2 on a usage
-error, 3 when a credential file cannot be read as required (missing,
-unreadable, too large, a symbolic link, not a regular file, or the key not
-owned by the effective user or not of mode 0600), 1 when a credential
-file's contents are refused (the key not the first --cert certificate's
-included), when the server answers an error of its catalogue (printed as
-its code) or another instance ID (never printed), and 6 for every other
-failure, before or after the read was sent (the connection, the handshake,
-the client's checks, a wait run out, a response that is malformed or
-outside the catalogue): nothing was changed. It never exits 5.
+(default 60) are whole seconds from 51 (over the server's 50 s deadline for
+a read) to 1000000000. remote status exits 2 on a usage error (a wait out
+of range included, before any file is read), 3 when a credential file
+cannot be read as required (missing, unreadable, too large, a symbolic
+link, not a regular file, or the key not owned by the effective user or not
+of mode 0600), 1 when a credential file's contents are refused (the key
+not the first --cert certificate's included), when the server answers an
+error of its catalogue (printed as its code) or another instance ID (never
+printed), and 6 for every other failure, before or after the read was sent
+(the connection, the handshake, the client's checks, a wait run out, a
+response that is malformed or outside the catalogue):
+nothing was changed. It never exits 5.
 
 Exit codes: 0 every check passed (verify-challenge: the replacement is
 confirmed; sign: the response is written; bootstrap, restore: committed;
@@ -423,11 +428,13 @@ pub struct Conn {
     pub cert: PathBuf,
     /// `--key`, required: the client's PKCS#8 PEM private key file.
     pub key: PathBuf,
-    /// `--total-wait`, whole seconds over zero, default 300: the whole
-    /// command's deadline.
+    /// `--total-wait`, whole seconds from the command class's minimum (51
+    /// for a read) to `MAX_WAIT`, default 300: the whole command's
+    /// deadline.
     pub total_wait: Duration,
-    /// `--idle-wait`, whole seconds over zero, default the command class's
-    /// (60 for a read).
+    /// `--idle-wait`, whole seconds from the command class's minimum (51
+    /// for a read) to `MAX_WAIT`, default the command class's (60 for a
+    /// read).
     pub idle_wait: Duration,
     /// `--json`.
     pub json: bool,
@@ -774,7 +781,7 @@ fn remote(arguments: &[OsString]) -> Result<Command, Failure> {
                 return Ok(Command::Help);
             };
             Ok(Command::RemoteStatus(RemoteStatus {
-                conn: given.conn(READ_IDLE_WAIT)?,
+                conn: given.conn(READ_IDLE_WAIT, MIN_READ_WAIT)?,
             }))
         }
         _ => Err(usage("unknown remote command (argument 2)")),
@@ -1000,12 +1007,14 @@ impl Given {
     }
 
     /// The connection flags of a remote command, `--idle-wait`
-    /// `idle_default` when not given (the command class's). Every value
-    /// must be UTF-8, the paths' included
-    /// (`docs/proposals/operator-cli-remote.md`, "HTTP", "Arguments"). The
-    /// flags are read in a fixed order, so the first one missing or refused
-    /// in that order is the one named.
-    fn conn(&mut self, idle_default: Duration) -> Result<Conn, Failure> {
+    /// `idle_default` when not given (the command class's), and both waits
+    /// `min_wait` (the command class's, over its request deadline) to
+    /// `MAX_WAIT`. Every value must be UTF-8, the paths' included
+    /// (`docs/proposals/operator-cli-remote.md`, "HTTP", "Arguments",
+    /// "Timeouts"). The flags are read in a fixed order, so the first one
+    /// missing or refused in that order is the one named. Nothing here
+    /// reads a file.
+    fn conn(&mut self, idle_default: Duration, min_wait: Duration) -> Result<Conn, Failure> {
         let endpoint = Endpoint::parse(&self.required_text(ENDPOINT)?)
             .map_err(|err| usage(format!("{ENDPOINT} is refused: {err}")))?;
         let ca = self.required_text(CA)?.into();
@@ -1019,8 +1028,8 @@ impl Given {
             None => ServerName::of_host(endpoint.host()),
         };
         Ok(Conn {
-            total_wait: self.seconds(TOTAL_WAIT, DEFAULT_TOTAL_WAIT.as_secs())?,
-            idle_wait: self.seconds(IDLE_WAIT, idle_default.as_secs())?,
+            total_wait: self.remote_wait(TOTAL_WAIT, DEFAULT_TOTAL_WAIT, min_wait)?,
+            idle_wait: self.remote_wait(IDLE_WAIT, idle_default, min_wait)?,
             json: self.take(JSON).is_some(),
             verbose: self.take(VERBOSE).is_some(),
             endpoint,
@@ -1047,6 +1056,26 @@ impl Given {
                      form"
                 ))
             })
+    }
+
+    /// A remote command's wait: whole seconds over zero, `default` when
+    /// not given, and from `min` to [`MAX_WAIT`] ("a wait out of range" is
+    /// a usage error).
+    fn remote_wait(
+        &mut self,
+        flag: &str,
+        default: Duration,
+        min: Duration,
+    ) -> Result<Duration, Failure> {
+        let wait = self.seconds(flag, default.as_secs())?;
+        if wait < min || wait > MAX_WAIT {
+            return Err(usage(format!(
+                "{flag} is out of range: {} to {} seconds for this command",
+                min.as_secs(),
+                MAX_WAIT.as_secs()
+            )));
+        }
+        Ok(wait)
     }
 
     fn key(&mut self, flag: &str) -> Result<Option<RecoveryPublicKey>, Failure> {

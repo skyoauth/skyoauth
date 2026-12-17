@@ -636,9 +636,17 @@ One remote command (Unix only), `remote status`, reads the admin
 listener's instance identity over mutual TLS (TLS 1.3 only, `--ca` alone
 as trust, the client's `--cert` chain and its PKCS#8 `--key`, a key
 matched with the first `--cert` certificate before any connection) and
-compares it byte for byte with `--instance-id`: exit 0 when it matches, 1
-for another instance or an error of the admin catalogue, 6 for every
-other failure (nothing is changed; it never exits 5). It is in
+compares it byte for byte with `--instance-id`. Its exit codes: 0 when
+it matches; 2 for a usage error (a wait out of range, 51 to 1000000000
+seconds, included), before any file is read; 3 when a credential file
+cannot be read as required (its I/O, or its type, owner or permissions),
+or the result cannot be written;
+1 when a credential file's contents are refused (a key that is not the
+first `--cert` certificate's included), for another instance or for an
+error of the admin catalogue; 6 only for a failure of the exchange (the
+connection, the handshake, the client's checks, a wait run out, a
+malformed or uncatalogued response). Nothing is changed; it never exits
+5. It is in
 [the remote client proposal](docs/proposals/operator-cli-remote.md).
 
 ```bash

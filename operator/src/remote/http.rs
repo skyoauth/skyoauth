@@ -137,8 +137,9 @@ impl fmt::Display for Malformed {
     }
 }
 
-/// A complete response.
-#[derive(Debug, PartialEq, Eq)]
+/// A complete response. Its `Debug` prints the status and the body's
+/// length only: never the body or a field's value.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Response<'a> {
     /// The status, 200 to 999 but 204 and 3xx.
     pub(crate) status: u16,
@@ -152,6 +153,17 @@ pub(crate) struct Response<'a> {
     /// Every `Retry-After` value, as given, its OWS removed.
     #[allow(dead_code)]
     pub(crate) retry_after: Vec<&'a [u8]>,
+}
+
+impl fmt::Debug for Response<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Response(status {}, body of {} bytes)",
+            self.status,
+            self.body.len()
+        )
+    }
 }
 
 /// The bytes of a `GET` of `path` on `host` (the server name and the port,
