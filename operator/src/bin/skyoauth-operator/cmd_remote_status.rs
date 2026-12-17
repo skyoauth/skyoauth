@@ -34,16 +34,29 @@
 //! ([`Object`], [`Page`]: anything else is exit 6) and prints its members,
 //! in the response's order, then `result: ok`.
 
+//!
+//! The decisions on a pending operation (S9b, PR 1b-a: `remote operations
+//! approve`, `cancel` and `reject`) share them too: [`run_decide`] reads
+//! the operation on a first connection, shows it for review on standard
+//! error (one line `skyoauth-operator: review: NAME: value` per member, in
+//! the response's order), checks it (an approve's digest, revision and
+//! outcome: a mismatch is exit 1, nothing sent), then sends the decision
+//! on a second connection to the same server certificate ([`decide`]) and
+//! prints the answer's members then `result: applied`. Exit 5 when the
+//! decision was sent and its outcome is unknown, with the read that
+//! reconciles it.
+
 use std::io::{self, Write as _};
 
 use skyoauth_operator::remote::{
-    CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Object, Page,
-    RemoteError, Request, Step, Waits, read_instance_identity, read_route,
+    CertificateChain, ClientKey, ClientTls, CredentialError, CredentialFlag, Decision,
+    DecisionKind, Object, Page, Remote, RemoteError, Request, Step, Waits, decide,
+    read_instance_identity, read_route,
 };
 
 use crate::{
     Failure, Outcome,
-    args::{Conn, Read, RemoteRead, RemoteStatus},
+    args::{Conn, Decide, Read, RemoteDecide, RemoteRead, RemoteStatus},
     show::{quoted, value_text, write_json_members, write_json_object, write_json_string},
 };
 
@@ -134,9 +147,106 @@ pub fn run_read(flags: &RemoteRead) -> Outcome {
     }
 }
 
+/// A decision on a pending operation: the operation read, its review and
+/// checks, then the decision on a second connection; its answer printed.
+pub fn run_decide(flags: &RemoteDecide) -> Outcome {
+    let conn = &flags.conn;
+    let tls = match client(conn) {
+        Ok(tls) => tls,
+        Err(failure) => return failure.into(),
+    };
+    let decision = Decision {
+        tenant: flags.tenant.clone(),
+        operation: flags.operation.clone(),
+        kind: match &flags.decide {
+            Decide::Approve {
+                request_digest,
+                expected_revision,
+            } => DecisionKind::Approve {
+                request_digest: request_digest.clone(),
+                expected_revision: *expected_revision,
+            },
+            Decide::Cancel => DecisionKind::Cancel,
+            Decide::Reject => DecisionKind::Reject,
+        },
+    };
+    let remote = Remote {
+        tls: &tls,
+        endpoint: &conn.endpoint,
+        server_name: &conn.server_name,
+        instance_id: &conn.instance_id,
+        waits: waits(conn),
+    };
+    match decide(&remote, &decision, &mut review, &mut |step| {
+        progress(conn, step);
+    }) {
+        Ok(answer) => Outcome {
+            output: shown(&answer, conn.json, "applied"),
+            result: Ok(()),
+        },
+        Err(error) => decided(&flags.decide, error).into(),
+    }
+}
+
+/// The operation read before a decision, on standard error, one line per
+/// member in the response's order, its strings quoted (the plan's
+/// canonical text included). Best effort: a line that cannot be written
+/// changes nothing; the result is reported on its own.
+fn review(operation: &Object) {
+    let mut lines = String::new();
+    for (name, value) in operation.members() {
+        lines.push_str(&format!(
+            "skyoauth-operator: review: {name}: {}\n",
+            value_text(value)
+        ));
+    }
+    let mut stderr = io::stderr().lock();
+    let _ = stderr
+        .write_all(lines.as_bytes())
+        .and_then(|()| stderr.flush());
+}
+
+/// The failure of a decision: exit 1 for a refusal, with the hint of a
+/// `not_approvable` or a `stale_revision`; exit 5 when it was sent and its
+/// outcome is unknown, with the read that reconciles it; else 6.
+fn decided(decide: &Decide, error: RemoteError) -> Failure {
+    let name = decide.name();
+    let action = name.rsplit(' ').next().unwrap_or(name);
+    let message = format!("{name}: {error}");
+    if error.is_unknown() {
+        return Failure::Unknown(message).with_line(&format!(
+            "Reconcile first: read the operation with remote operations get (the same --operation \
+             and --tenant) before running this command again: an outcome of {} means the {action} \
+             committed; pending means it did not, and it may be run again.",
+            match decide {
+                Decide::Approve { .. } => "applied",
+                Decide::Cancel => "cancelled",
+                Decide::Reject => "rejected",
+            }
+        ));
+    }
+    match error {
+        RemoteError::Refused("not_approvable") => Failure::Refused(message).with_line(&format!(
+            "if an earlier {action} of this operation may have committed, read the operation's \
+             outcome (remote operations get)"
+        )),
+        RemoteError::Refused("stale_revision") => Failure::Refused(message).with_line(
+            "if an earlier attempt of this write may have committed, read the object and compare \
+             its revision and values before writing again",
+        ),
+        _ => refused(name, error),
+    }
+}
+
 /// A get's object: `NAME: value` per member, then `result: ok`; with
 /// `json`, one object of its members and `"result":"ok"`.
 fn object(object: &Object, json: bool) -> String {
+    shown(object, json, "ok")
+}
+
+/// `object`'s members, `NAME: value` each, then `result: <result>`; with
+/// `json`, one object of its members and `"result":"<result>"`.
+fn shown(object: &Object, json: bool, result: &str) -> String {
     let mut out = String::new();
     if json {
         out.push('{');
@@ -144,12 +254,12 @@ fn object(object: &Object, json: bool) -> String {
         if !object.members().is_empty() {
             out.push(',');
         }
-        out.push_str(RESULT_JSON);
+        out.push_str(&format!("\"result\":\"{result}\"}}\n"));
     } else {
         for (name, value) in object.members() {
             out.push_str(&format!("{name}: {}\n", value_text(value)));
         }
-        out.push_str("result: ok\n");
+        out.push_str(&format!("result: {result}\n"));
     }
     out
 }

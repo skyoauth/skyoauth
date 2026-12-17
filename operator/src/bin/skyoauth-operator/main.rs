@@ -51,6 +51,12 @@
 //! `remote trust-sources list` and `get`, each the instance read and then
 //! its one `GET` on the same connection, its response checked against the
 //! route's exact shape and printed. A read changes nothing: none exits 5.
+//! Three remote commands write (S9b, PR 1b-a): `remote operations
+//! approve`, `cancel` and `reject`, each a decision on a pending
+//! operation, sent on a second connection after the operation was read
+//! on a first one, shown for review on standard error and, for an
+//! approve, checked against `--request-digest` and
+//! `--expected-revision`.
 //!
 //! Results go to standard output, errors to standard error, both
 //! deterministic for the same arguments and files (the system clock aside,
@@ -107,7 +113,10 @@ const EXIT_OK: u8 = 0;
 /// An artifact was refused: a check failed, an artifact is not what it
 /// must be, `sign` refused to sign, or a seed file's bytes are not a seed;
 /// for `remote status` and the remote reads, a credential's contents, a
-/// catalogue error of the server, or another instance ID.
+/// catalogue error of the server, or another instance ID; for a remote
+/// decision also an approve whose operation read does not match its flags,
+/// a catalogue 4xx answered to it, and `auth_unavailable` with exactly one
+/// `Retry-After: 1` (not applied, retry later).
 const EXIT_REFUSED: u8 = 1;
 
 /// The command line is wrong: an unknown command or flag, a flag missing,
@@ -137,7 +146,11 @@ const EXIT_NOT_CONFIRMED: u8 = 4;
 /// say so: its output and error output both could not be written, or an
 /// issue whose `--out` could not be written and whose error output could
 /// not be either. `preview`, `status`, `remote status` and the remote
-/// reads never exit 5.
+/// reads never exit 5. A remote decision (`remote operations approve`,
+/// `cancel`, `reject`) exits 5 once it was sent and no complete answer says
+/// whether it applied (`server_error`, another `auth_unavailable`, a
+/// failure or a malformed answer): the next line says to read the
+/// operation's outcome first.
 const EXIT_UNKNOWN: u8 = 5;
 
 /// Nothing was changed by this command: the request was not sent, or the
@@ -274,6 +287,14 @@ fn run(command: Command) -> Outcome {
             flags.read.name()
         ))
         .into(),
+        #[cfg(unix)]
+        Command::RemoteDecide(flags) => cmd_remote_status::run_decide(&flags),
+        #[cfg(not(unix))]
+        Command::RemoteDecide(flags) => Failure::Usage(format!(
+            "{} needs a Unix system: the first release is Linux only",
+            flags.decide.name()
+        ))
+        .into(),
     }
 }
 
@@ -292,6 +313,10 @@ const fn committed(command: &Command) -> Option<&'static str> {
         Command::Restore(_) => Some(
             "the restore committed, but its output cannot be written: run status --reconcile \
              restore",
+        ),
+        Command::RemoteDecide(_) => Some(
+            "the decision committed, but its output cannot be written: read the operation's \
+             outcome with remote operations get",
         ),
         Command::Help
         | Command::VerifyChallenge(_)

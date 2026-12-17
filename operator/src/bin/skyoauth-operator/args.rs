@@ -34,8 +34,9 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use skyoauth_operator::{
     recovery::RecoveryPublicKey,
     remote::{
-        DEFAULT_TOTAL_WAIT, Endpoint, InstanceId, MAX_WAIT, MIN_READ_WAIT, PathValue,
-        READ_IDLE_WAIT, ServerName,
+        APPROVE_IDLE_WAIT, DEFAULT_TOTAL_WAIT, Endpoint, ExpectedRevision, InstanceId, MAX_WAIT,
+        MIN_APPROVE_WAIT, MIN_READ_WAIT, MIN_WRITE_WAIT, PathValue, READ_IDLE_WAIT, RequestDigest,
+        ServerName, WRITE_IDLE_WAIT,
     },
 };
 
@@ -321,6 +322,10 @@ pub enum Command {
     /// `get` (their flags are read on Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     RemoteRead(RemoteRead),
+    /// `remote operations approve`, `cancel` or `reject` (their flags are
+    /// read on Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    RemoteDecide(RemoteDecide),
 }
 
 /// The flags of `verify-challenge`.
@@ -543,6 +548,43 @@ impl Read {
     }
 }
 
+/// The flags of `remote operations approve`, `cancel` or `reject`: a
+/// decision on the pending operation `--operation`, of the instance or of
+/// `--tenant`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteDecide {
+    pub conn: Conn,
+    pub tenant: Option<PathValue>,
+    pub operation: PathValue,
+    pub decide: Decide,
+}
+
+/// Which decision, with what an approve echoes.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum Decide {
+    /// `approve`: `--request-digest` and `--expected-revision`.
+    Approve {
+        request_digest: RequestDigest,
+        expected_revision: ExpectedRevision,
+    },
+    /// `cancel`.
+    Cancel,
+    /// `reject`.
+    Reject,
+}
+
+impl Decide {
+    /// The command, as messages name it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Approve { .. } => "remote operations approve",
+            Self::Cancel => "remote operations cancel",
+            Self::Reject => "remote operations reject",
+        }
+    }
+}
+
 impl Command {
     /// The name of an online command, which needs the Unix socket.
     #[cfg_attr(unix, allow(dead_code))]
@@ -558,7 +600,8 @@ impl Command {
             | Self::Sign(_)
             | Self::VerifyResponse(_)
             | Self::RemoteStatus(_)
-            | Self::RemoteRead(_) => None,
+            | Self::RemoteRead(_)
+            | Self::RemoteDecide(_) => None,
         }
     }
 }
@@ -578,6 +621,9 @@ const OPERATIONS: &str = "operations";
 const TRUST_SOURCES: &str = "trust-sources";
 const LIST: &str = "list";
 const GET: &str = "get";
+const APPROVE: &str = "approve";
+const CANCEL: &str = "cancel";
+const REJECT: &str = "reject";
 
 const CHALLENGE: &str = "--challenge";
 const INSTANCE_ID: &str = "--instance-id";
@@ -608,6 +654,8 @@ const TENANT: &str = "--tenant";
 const AFTER: &str = "--after";
 const OPERATION: &str = "--operation";
 const SOURCE: &str = "--source";
+const REQUEST_DIGEST: &str = "--request-digest";
+const EXPECTED_REVISION: &str = "--expected-revision";
 
 /// The defaults of `--total-wait` and `--idle-wait`, in seconds: the
 /// library's `DEFAULT_TOTAL_WAIT` and `DEFAULT_IDLE_WAIT`, which are Unix
@@ -915,6 +963,9 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
             Err(usage("the help takes no other argument"))
         };
     }
+    if let (OPERATIONS, Some(decision @ (APPROVE | CANCEL | REJECT))) = (family, command.to_str()) {
+        return remote_decide(decision, flags);
+    }
     let (name, ids): (&str, [&'static str; 2]) = match (family, command.to_str()) {
         (OPERATIONS, Some(LIST)) => ("remote operations list", [TENANT, AFTER]),
         (OPERATIONS, Some(GET)) => ("remote operations get", [TENANT, OPERATION]),
@@ -957,6 +1008,58 @@ fn remote_read(family: &str, arguments: &[OsString]) -> Result<Command, Failure>
         },
     };
     Ok(Command::RemoteRead(RemoteRead { conn, read }))
+}
+
+/// A decision on a pending operation (`approve`, `cancel` or `reject`,
+/// `decision`), from its flags: CONN, `--tenant` and `--operation`, and
+/// for an approve `--request-digest` and `--expected-revision`, each
+/// checked here; its waits are its class's (an approve's 131 s at least,
+/// 140 s idle by default; a cancel's and a reject's 51 s and 60 s).
+/// Nothing here reads a file.
+fn remote_decide(decision: &str, arguments: &[OsString]) -> Result<Command, Failure> {
+    let approve = decision == APPROVE;
+    let (name, ids): (&str, &[&'static str]) = match decision {
+        APPROVE => (
+            "remote operations approve",
+            &[TENANT, OPERATION, REQUEST_DIGEST, EXPECTED_REVISION],
+        ),
+        CANCEL => ("remote operations cancel", &[TENANT, OPERATION]),
+        _ => ("remote operations reject", &[TENANT, OPERATION]),
+    };
+    let allowed: Vec<&'static str> = CONN_FLAGS.iter().chain(ids).copied().collect();
+    let Some(mut given) = Given::read_at(
+        name,
+        &allowed,
+        &CONN_SWITCHES,
+        arguments,
+        REMOTE_READ_FIRST_POSITION,
+    )?
+    else {
+        return Ok(Command::Help);
+    };
+    let conn = if approve {
+        given.conn(APPROVE_IDLE_WAIT, MIN_APPROVE_WAIT)?
+    } else {
+        given.conn(WRITE_IDLE_WAIT, MIN_WRITE_WAIT)?
+    };
+    let tenant = given.path_value(TENANT)?;
+    let operation = given.required_path_value(OPERATION)?;
+    let decide = match decision {
+        APPROVE => Decide::Approve {
+            request_digest: RequestDigest::parse(&given.required_text(REQUEST_DIGEST)?)
+                .map_err(|err| usage(format!("{REQUEST_DIGEST} is refused: {err}")))?,
+            expected_revision: ExpectedRevision::parse(&given.required_text(EXPECTED_REVISION)?)
+                .map_err(|err| usage(format!("{EXPECTED_REVISION} is refused: {err}")))?,
+        },
+        CANCEL => Decide::Cancel,
+        _ => Decide::Reject,
+    };
+    Ok(Command::RemoteDecide(RemoteDecide {
+        conn,
+        tenant,
+        operation,
+        decide,
+    }))
 }
 
 /// What `status` asks, from its flags but the socket's: a selector
