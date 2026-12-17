@@ -17,16 +17,15 @@
 //! peer identity and the registry alone, and never on an
 //! `Authorization` bearer token, a session cookie, a forwarded client
 //! certificate header or an email-, user- or role-shaped header. They do
-//! *not* prove that the mTLS leg works: no TLS handshake runs, no client
+//! *not* prove that the mTLS leg works: no TLS handshake runs here, no client
 //! certificate chain is verified against the deployment trust anchor (the
 //! credential's `trust_anchor_ref`), and no presented key is canonicalized
-//! into `public_identity` by the server. Those legs stay open, with slices
-//! S6 (the handshake and the chain against the trust anchor), S7 (the
-//! listener that serves the admin router, and the canonicalization of the
-//! presented key) and S5 (enrolment and the credential state, as the
-//! lead's working split); the admin router is served nowhere until the
-//! in-process rustls listener of S7 serves it (D5; S6 is the handshake and
-//! chain library), and nothing here serves it. The
+//! into `public_identity` by the server. That leg is `a22_tls.rs`'s: the
+//! same requests over a real mutual-TLS handshake against the in-process
+//! admin listener (`admin_http::AdminListener`, S7b), with the
+//! handshake and the chain against the trust anchor, the refusals of
+//! the handshake and the server's canonicalization of the presented
+//! key. Nothing in this file serves the router. The
 //! operator client of the OP harness component, `skyoauth-operator`
 //! (T13.10), does not exist either. The fixture's keys are canonical
 //! identities (`spki-sha256:<hex>`) that [`key`] computes from real Ed25519
@@ -289,9 +288,8 @@
 //! # Not covered here
 //!
 //! - The mTLS legs above (handshake, chain against `trust_anchor_ref`, key
-//!   canonicalization by the server): S6 for the handshake and the chain, S7
-//!   for the canonicalization, S5 for enrolment and credential state (the
-//!   lead's split; tasks §13 does not say).
+//!   canonicalization by the server): `a22_tls.rs`, over a real handshake
+//!   against the in-process admin listener.
 //! - The writes other than the operator and trust source routes (approve,
 //!   cancel, reject, the widening toggle, the keyset version writes): no
 //!   test here shows

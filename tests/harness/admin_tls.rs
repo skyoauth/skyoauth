@@ -16,7 +16,10 @@
 //!   nothing), the key always answering with a signer for a scheme the
 //!   listener lists, so every leaf reaches the server's certificate checks
 //!   (the ML-DSA leaf and the mismatched key through a signature that does
-//!   not verify: see [`Claiming`]);
+//!   not verify: see [`Claiming`]); [`client_config_tls12`], the same
+//!   client speaking TLS 1.2 only; and [`client_config_recording`], the
+//!   same client whose key records the signature schemes it is offered
+//!   ([`OfferedSchemes`]);
 //! - [`connect`] and [`open_tls`], whose sockets carry a read and a write
 //!   timeout, so a hung peer fails a test instead of hanging it;
 //! - [`HttpConnection`], a minimal HTTP/1.1 client written by hand over a
@@ -42,11 +45,12 @@
 //! socket timeouts, no sleeps) to show how the client classifies real
 //! handshakes: these are the harness's own, not the admin listener.
 //!
-//! Scaffold only: the stages and the in-process admin listener they talk
-//! to need the service's public serve entry point (S7b-4), which does not
-//! exist yet. These tests test the harness, not the service: no name here matches
-//! `a\d\d_`, and no stage of `tests/conformance/scenarios.toml` lists them
-//! (layout §3).
+//! The stages over the real admin listener (`security::a22_tls`) start it
+//! through the service's serve entry point (`admin_http::AdminListener`,
+//! S7b-4) with `security::tls_fixture`, which names the service's types;
+//! this module names none of `admin_http`'s. These tests test the harness,
+//! not the service: no name here matches `a\d\d_`, and no stage of
+//! `tests/conformance/scenarios.toml` lists them (layout §3).
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -467,30 +471,57 @@ impl ResolvesClientCert for Presenting {
 /// the mismatched key's: a stage on either leaf must expect the server's
 /// refusal, never a completed handshake. The public key and algorithm are
 /// the key's own.
+///
+/// With a recorder ([`client_config_recording`]) it first records the
+/// `offered` list `rustls` passes it, as passed, before any filter.
 #[derive(Debug)]
-struct Claiming(Arc<dyn SigningKey>);
+struct Claiming {
+    key: Arc<dyn SigningKey>,
+    recorder: Option<OfferedSchemes>,
+}
 
 impl SigningKey for Claiming {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        if let Some(recorder) = &self.recorder {
+            recorder.record(offered);
+        }
         let offered: Vec<SignatureScheme> = offered
             .iter()
             .copied()
             .filter(|scheme| TLS13_SCHEMES.contains(scheme))
             .collect();
-        if let Some(signer) = self.0.choose_scheme(&offered) {
+        if let Some(signer) = self.key.choose_scheme(&offered) {
             return Some(signer);
         }
         let scheme = *offered.first()?;
-        let own = self.0.choose_scheme(&OWN_SCHEMES)?;
+        let own = self.key.choose_scheme(&OWN_SCHEMES)?;
         Some(Box::new(Claimed { scheme, own }))
     }
 
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
-        self.0.public_key()
+        self.key.public_key()
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
-        self.0.algorithm()
+        self.key.algorithm()
+    }
+}
+
+/// What a recording client's key was offered: one list per call of its
+/// `choose_scheme`, that is one per handshake in which the server asked
+/// for a certificate, each the schemes `rustls` passed on from the
+/// server's CertificateRequest, in its order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OfferedSchemes(Arc<std::sync::Mutex<Vec<Vec<SignatureScheme>>>>);
+
+impl OfferedSchemes {
+    fn record(&self, offered: &[SignatureScheme]) {
+        self.0.lock().expect("the record").push(offered.to_vec());
+    }
+
+    /// Every list recorded so far, in order.
+    pub(crate) fn lists(&self) -> Vec<Vec<SignatureScheme>> {
+        self.0.lock().expect("the record").clone()
     }
 }
 
@@ -518,6 +549,41 @@ pub(crate) fn client_config(
     fixture: &Fixture,
     presentation: Option<&Presentation>,
 ) -> Arc<ClientConfig> {
+    build_client_config(fixture, presentation, &version::TLS13, None)
+}
+
+/// [`client_config`] speaking TLS 1.2 only: the same provider, clock,
+/// roots, ALPN offer and presentation, and no TLS 1.3.
+pub(crate) fn client_config_tls12(
+    fixture: &Fixture,
+    presentation: Option<&Presentation>,
+) -> Arc<ClientConfig> {
+    build_client_config(fixture, presentation, &version::TLS12, None)
+}
+
+/// [`client_config`] whose key records the schemes it is offered
+/// ([`OfferedSchemes`]): what the server's CertificateRequest listed, once
+/// `rustls` has dropped the ones TLS 1.3 forbids in a CertificateVerify.
+pub(crate) fn client_config_recording(
+    fixture: &Fixture,
+    presentation: &Presentation,
+) -> (Arc<ClientConfig>, OfferedSchemes) {
+    let recorder = OfferedSchemes::default();
+    let config = build_client_config(
+        fixture,
+        Some(presentation),
+        &version::TLS13,
+        Some(recorder.clone()),
+    );
+    (config, recorder)
+}
+
+fn build_client_config(
+    fixture: &Fixture,
+    presentation: Option<&Presentation>,
+    protocol: &'static rustls::SupportedProtocolVersion,
+    recorder: Option<OfferedSchemes>,
+) -> Arc<ClientConfig> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let key = presentation.map(|presentation| {
         let signing = provider
@@ -531,12 +597,15 @@ pub(crate) fn client_config(
             });
         Arc::new(CertifiedKey::new(
             fixture.chain(&presentation.chain),
-            Arc::new(Claiming(signing)),
+            Arc::new(Claiming {
+                key: signing,
+                recorder,
+            }),
         ))
     });
     let mut config = ClientConfig::builder_with_details(provider, fixture.clock())
-        .with_protocol_versions(&[&version::TLS13])
-        .expect("the default provider speaks TLS 1.3")
+        .with_protocol_versions(&[protocol])
+        .expect("the default provider speaks the version")
         .with_root_certificates(fixture.roots(&["server_ca"]))
         .with_client_cert_resolver(Arc::new(Presenting(key)));
     config.alpn_protocols = vec![HTTP_1_1.to_vec()];
@@ -1934,7 +2003,7 @@ fn serve_one(config: Arc<ServerConfig>) -> (SocketAddr, std::thread::JoinHandle<
 }
 
 /// The alert the server sent, from a refused exchange.
-fn alert_of(result: &Result<Answer, HttpError>) -> rustls::AlertDescription {
+pub(crate) fn alert_of(result: &Result<Answer, HttpError>) -> rustls::AlertDescription {
     let Err(HttpError::Refused(error)) = result else {
         panic!("no refusal: {result:?}");
     };
@@ -2012,12 +2081,30 @@ fn the_client_speaks_tls_1_3_only_and_trusts_server_ca() {
 
 /// A WebPKI client verifier of the default provider over the stages'
 /// client CAs, client authentication required, whose CertificateRequest
-/// lists the listener's schemes ([`LISTENER_SCHEMES`], no ML-DSA) and which
-/// records every chain it is asked to verify.
+/// lists `schemes` (the listener's, [`LISTENER_SCHEMES`], no ML-DSA, unless
+/// a test says otherwise) and which records every chain it is asked to
+/// verify.
 #[derive(Debug)]
 struct Recording {
     inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    schemes: Vec<SignatureScheme>,
     seen: std::sync::Mutex<Vec<Vec<CertificateDer<'static>>>>,
+}
+
+impl Recording {
+    /// Over `client_ca` and `client_ca_2`, listing `schemes`.
+    fn new(fixture: &Fixture, schemes: &[SignatureScheme]) -> Self {
+        Self {
+            inner: rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(fixture.roots(&["client_ca", "client_ca_2"])),
+                Arc::new(aws_lc_rs::default_provider()),
+            )
+            .build()
+            .expect("a client verifier"),
+            schemes: schemes.to_vec(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl rustls::server::danger::ClientCertVerifier for Recording {
@@ -2059,7 +2146,7 @@ impl rustls::server::danger::ClientCertVerifier for Recording {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        LISTENER_SCHEMES.to_vec()
+        self.schemes.clone()
     }
 }
 
@@ -2116,15 +2203,7 @@ fn real_refusals_of_the_client_are_refusals() {
         ),
     ];
     for (name, refusal) in cases {
-        let recording = Arc::new(Recording {
-            inner: rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(fixture.roots(&["client_ca", "client_ca_2"])),
-                Arc::new(aws_lc_rs::default_provider()),
-            )
-            .build()
-            .expect("a client verifier"),
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
+        let recording = Arc::new(Recording::new(&fixture, &LISTENER_SCHEMES));
         let (address, handle) = serve_one(in_process_server(
             &fixture,
             &[&version::TLS13],
@@ -2160,4 +2239,96 @@ fn real_refusals_of_the_client_are_refusals() {
             }
         }
     }
+}
+
+/// The recording client's key records the schemes `rustls` offers it, once
+/// per handshake, as the server's CertificateRequest listed them less the
+/// three RSA PKCS#1 ones TLS 1.3 forbids in a CertificateVerify: a server
+/// listing the listener's ten gives [`TLS13_SCHEMES`], in the listener's
+/// order, and a server listing two others in another order gives those
+/// two in that order, so the record is the server's list, not a constant.
+/// The handshakes complete (the record changes nothing). Mutants "no
+/// record" (the recorder left out of `Claiming`) and "record a constant"
+/// ([`TLS13_SCHEMES`] recorded whatever is offered) fail here.
+#[test]
+fn the_recording_client_records_the_offered_schemes() {
+    let fixture = Fixture::load();
+    let reordered = [
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::ED25519,
+    ];
+    let cases: [(&[SignatureScheme], Vec<SignatureScheme>); 2] = [
+        (&LISTENER_SCHEMES, TLS13_SCHEMES.to_vec()),
+        (
+            &reordered,
+            vec![
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ED25519,
+            ],
+        ),
+    ];
+    for (listed, offered) in cases {
+        let recording = Arc::new(Recording::new(&fixture, listed));
+        let (address, handle) = serve_one(in_process_server(
+            &fixture,
+            &[&version::TLS13],
+            Some(Arc::clone(&recording) as _),
+        ));
+        let (config, recorder) =
+            client_config_recording(&fixture, &Presentation::leaf("client_ed25519"));
+        assert_eq!(recorder.lists(), Vec::<Vec<SignatureScheme>>::new());
+        let mut tls = open_tls(address, config, IO_TIMEOUT).expect("a connection");
+        let answer = tls
+            .exchange(&Request::get("/"))
+            .unwrap_or_else(|error| panic!("{listed:?}: {error:?}"));
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{listed:?}");
+        drop(tls);
+        let served = handle.join().expect("the server thread");
+        assert!(matches!(served, Served::Answered), "{served:?}");
+        assert_eq!(recorder.lists(), [offered], "{listed:?}");
+    }
+}
+
+/// [`client_config_tls12`] speaks TLS 1.2 only: against a server of both
+/// versions it negotiates TLS 1.2 (and `http/1.1`) and reads the answer;
+/// a TLS 1.3-only server refuses its ClientHello with a `protocol_version`
+/// alert, a refusal by the server.
+#[test]
+fn the_tls_1_2_client_speaks_tls_1_2_only() {
+    let fixture = Fixture::load();
+    let (address, handle) = serve_one(in_process_server(
+        &fixture,
+        &[&version::TLS13, &version::TLS12],
+        None,
+    ));
+    let mut tls =
+        open_tls(address, client_config_tls12(&fixture, None), IO_TIMEOUT).expect("a connection");
+    let answer = tls.exchange(&Request::get("/")).expect("an answer");
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        tls.stream().conn.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
+    assert_eq!(tls.stream().conn.alpn_protocol(), Some(HTTP_1_1));
+    drop(tls);
+    let served = handle.join().expect("the server thread");
+    assert!(matches!(served, Served::Answered), "{served:?}");
+
+    let (address, handle) = serve_one(in_process_server(&fixture, &[&version::TLS13], None));
+    let presentation = Presentation::leaf("client_ed25519");
+    let mut tls = open_tls(
+        address,
+        client_config_tls12(&fixture, Some(&presentation)),
+        IO_TIMEOUT,
+    )
+    .expect("a connection");
+    let result = tls.exchange(&Request::get("/"));
+    assert_eq!(alert_of(&result), rustls::AlertDescription::ProtocolVersion);
+    drop(tls);
+    let served = handle.join().expect("the server thread");
+    assert!(
+        matches!(served, Served::Failed(rustls::Error::PeerIncompatible(_))),
+        "{served:?}"
+    );
 }

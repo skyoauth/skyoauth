@@ -1939,3 +1939,41 @@ fn the_tls_acceptor_dependency_is_pinned_in_the_service_manifest_only() {
         .unwrap();
     assert!(!operator_entry.contains("tokio-rustls"));
 }
+
+/// The manifest lines of the admin listener's HTTP server dependencies
+/// (docs/proposals/s7-admin-listener.md, 4 and 7.5 item 6): `hyper`'s
+/// HTTP/1.1 server connection, for its `header_read_timeout` and
+/// `graceful_shutdown`, and `hyper-util`'s tokio adapter, each without default
+/// features and with exactly the features the listener uses, in this crate's
+/// manifest only (the operator and the scenarios package name neither).
+/// A feature added there, a default turned on or a version changed would
+/// otherwise show in no build. The lock file has exactly one package of each
+/// (`axum` and `hyper-util` list them too, so no claim is made about who
+/// lists them).
+#[test]
+fn the_http_server_dependencies_are_pinned_in_the_service_manifest_only() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dependency_lines = |manifest: &str| -> Vec<String> {
+        manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter(|line| line.contains("hyper"))
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let service = fs::read_to_string(root.join("service/Cargo.toml")).unwrap();
+    assert_eq!(
+        dependency_lines(&service),
+        [
+            r#"hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }"#,
+            r#"hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }"#,
+        ],
+    );
+    for other in ["operator/Cargo.toml", "tests/Cargo.toml"] {
+        let manifest = fs::read_to_string(root.join(other)).unwrap();
+        assert_eq!(dependency_lines(&manifest), Vec::<String>::new(), "{other}");
+    }
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    assert_eq!(lock.matches("name = \"hyper\"").count(), 1);
+    assert_eq!(lock.matches("name = \"hyper-util\"").count(), 1);
+}
