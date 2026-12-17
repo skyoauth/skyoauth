@@ -78,13 +78,15 @@ pub(crate) const TLS_KEY_FILE_VAR: &str = "SKYOAUTH_ADMIN_TLS_KEY_FILE";
 /// bundles) with a P-256 or Ed25519 key. A client that knows an anchor's
 /// name can send a crafted chain at the intermediate cap (3) that costs a
 /// signature check against that anchor for each partial path, before it
-/// is authenticated; with 16 bundles that each hold an anchor of the name,
-/// the handshake's pass costs about 20 ms per call with P-256 anchors,
-/// 10 ms with Ed25519, 54 ms with P-384, 90 ms with P-521 and 77 ms with
-/// RSA-8192, and the pass after the handshake about the same again
-/// (measured in #398, release build, 4 vCPUs;
-/// `docs/proposals/s7-admin-listener.md`, 7.3, "Cost"). P-256 or Ed25519
-/// anchors keep the worst case per crafted handshake under about 40 ms.
+/// is authenticated. Measured in #398 (release build, 4 vCPUs, 16 bundles
+/// each holding one anchor of the name, the chain at the cap; medians, not
+/// a bound): the handshake's pass costs a median of about 20 ms per call
+/// with P-256 anchors, 10 ms with Ed25519, 54 ms with P-384, 90 ms with
+/// P-521 and 77 ms with RSA-8192, and the pass after the handshake about
+/// the same again (`docs/proposals/s7-admin-listener.md`, 7.3, "Cost").
+/// These are medians of one measurement, not a latency ceiling: the
+/// earlier measurement's worst case per crafted handshake, both passes,
+/// was about 175 ms (P-521), and a slower or busier host costs more.
 pub(crate) const TRUST_ANCHORS_FILE_VAR: &str = "SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE";
 /// Environment variable holding the admin listener's connection limit, TCP
 /// connections at once, handshakes included: 1 to 1024; unset or empty is

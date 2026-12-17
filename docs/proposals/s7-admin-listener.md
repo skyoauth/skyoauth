@@ -80,7 +80,7 @@ a stricter role or database setting "unless S7 takes the minimum".
 | --- | --- | --- | --- |
 | `SKYOAUTH_ADMIN_ADDR` | bind address; unset: not served (one INFO line) | none (**ruled (lead, 2026-12-12)**) | resolves; not `SKYOAUTH_ADDR`'s address; WARN on a wildcard (10) |
 | `SKYOAUTH_ADMIN_TLS_CERT_FILE`, `..._KEY_FILE` | server chain and key, PEM | required with the address | PEM read as `audit_sink/config.rs` reads it |
-| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` | JSON object: each `trust_anchor_ref` to one CA bundle file (12) | required with the address | refs pass `is_valid_trust_anchor_ref`; no CA in two refs' bundles; advice (S7b-4): prefer P-256 or Ed25519 CA keys (pre-auth cost, 7.3 "Cost") |
+| `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` | JSON object: each `trust_anchor_ref` to one CA bundle file (12) | required with the address | refs pass `is_valid_trust_anchor_ref`; no CA in two refs' bundles; advice (S7b-4): prefer P-256 or Ed25519 CA keys (pre-auth cost: measured medians, not a ceiling, 7.3 "Cost") |
 | `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` | `lock_timeout` of writes and reads | 5000 | 1..=60000, at most the statement bound |
 | `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of writes and reads | 30000 | 1..=300000 |
 | `SKYOAUTH_ADMIN_MAX_CONNECTIONS` | TCP connections at once, handshakes included | 64 | 1..=1024 (`local_transport/mod.rs`:645) |
@@ -1256,13 +1256,16 @@ collection after the handshake: 4.8 to 81 ms; a normal verification
 S7b-4 (as built) keeps the verification on the runtime and does not
 limit same-name anchors; it gives operators advice instead, in the docs
 of `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` (`admin_http/config/listener.rs`):
-prefer P-256 or Ed25519 keys for the client CA anchors. A crafted chain
-at the cap with 16 bundles costs about 20 ms (P-256), 10 ms (Ed25519),
-54 ms (P-384), 90 ms (P-521) or 77 ms (RSA-8192) per call for the
-handshake's pass, and the pass after the handshake about the same, so
-P-256 or Ed25519 anchors keep the worst case per crafted handshake under
-about 40 ms. Advice, not a requirement: every key type the chain
-algorithms take is still accepted.
+prefer P-256 or Ed25519 keys for the client CA anchors. It quotes the
+medians above for the handshake's pass of a crafted chain at the cap
+(release build, 4 vCPUs, 16 bundles each holding one anchor of the name,
+the chain at the 3-intermediate cap): about 20 ms (P-256), 10 ms
+(Ed25519), 54 ms (P-384), 90 ms (P-521) and 77 ms (RSA-8192) per call,
+and the pass after the handshake about the same again. They are medians
+of a measurement, not a latency ceiling: the earlier measurement's worst
+case per crafted handshake, both passes, was about 175 ms (P-521), and a
+slower or busier host costs more. Advice, not a requirement: every key
+type the chain algorithms take is still accepted.
 
 The collection of the references after the handshake stops at a budget
 error as well (review of PR #393, second round), so

@@ -55,9 +55,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use runtime_server::{RuntimeDb, all_output, server_command};
+use runtime_server::{RuntimeDb, all_output, run, server_command};
 use skyoauth_service::{identity::canonical_public_identity, persistence::PgPool};
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::{Connection, PgConnection};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -446,14 +446,6 @@ impl Drop for Running {
             let _ = self.child.wait();
         }
     }
-}
-
-/// Runs `sql`, fixed test SQL, on `pool`.
-async fn run(pool: &PgPool, sql: &str) {
-    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap_or_else(|err| panic!("{sql}: {err}"));
 }
 
 /// Whether the instance security policy row exists (the mirror's write).
@@ -956,32 +948,62 @@ async fn the_in_flight_cap_follows_the_pool() {
     runtime.drop().await;
 }
 
+/// The status line and the body of `answer` (its head's fields left out:
+/// `date` differs between two answers).
+fn status_and_body(answer: &str) -> (&str, &str) {
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((answer, ""));
+    (head.lines().next().unwrap_or_default(), body)
+}
+
 /// Sends `first` on a new admin connection, signals SIGTERM 300 ms later,
 /// sends `rest` 1 s after the signal and asserts that the request is then
-/// answered and the exit is 0. The request holds no pool connection at the
-/// signal (its head or body is still arriving), so the pool's close does
-/// not wait for it: only `main`'s join of the admin listener's task keeps
-/// the process alive until it is answered.
+/// answered as it is while the server serves, and the exit is 0. The
+/// request holds no pool connection at the signal (its head or body is
+/// still arriving), so the pool's close does not wait for it: only
+/// `main`'s join of the admin listener's task keeps the process alive
+/// until it is answered.
+///
+/// The control is the same request, `first` and `rest` sent at once, on
+/// another connection before the signal: the probe's status line and body
+/// must be the control's. So a server that answered the probe at the
+/// signal with anything else, a 503 and a close among them, fails it, and
+/// so does one whose connection is gone by the time `rest` is written (the
+/// write must succeed). Mutants run by hand (S7b-4): `main` not joining
+/// the admin listener's task (the write or the read fails), and the probe's
+/// answer replaced in this helper by `HTTP/1.1 503 Service Unavailable`
+/// with a `connection: close` and the 503's body (the comparison fails).
 async fn partial_request_at_sigterm_is_answered(first: &[u8], rest: &[u8]) {
     let runtime = RuntimeDb::create().await;
     let fixture = Fixture::load();
     let files = AdminFiles::new(&fixture);
     let (mut server, admin) = probe_server(&runtime, &files, &[]);
+
+    let mut control = AdminClient::connect(admin).await;
+    control.write_raw(&[first, rest].concat()).await.unwrap();
+    let control = tokio::time::timeout(Duration::from_secs(30), control.read_until_closed())
+        .await
+        .expect("the control is answered");
+    let control = String::from_utf8_lossy(&control).into_owned();
+    assert!(control.starts_with("HTTP/1.1 "), "{control:?}");
+    assert!(!control.starts_with("HTTP/1.1 503"), "{control:?}");
+
     let mut client = AdminClient::connect(admin).await;
     client.write_raw(first).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     server.sigterm();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // Under a `main` that does not join the task, the process is gone: the
-    // write may fail, and the read below finds no answer.
-    let _ = client.write_raw(rest).await;
+    client
+        .write_raw(rest)
+        .await
+        .expect("the connection is still open 1 s into the drain");
     let answer = tokio::time::timeout(Duration::from_secs(30), client.read_until_closed())
         .await
         .expect("the connection ends within the grace");
     let answer = String::from_utf8_lossy(&answer).into_owned();
-    assert!(
-        answer.starts_with("HTTP/1.1 "),
-        "the request is answered: {answer:?}\n{}",
+    assert_eq!(
+        status_and_body(&answer),
+        status_and_body(&control),
+        "the request is answered as while serving: {answer:?}\n{}",
         server.logs()
     );
     assert_eq!(
@@ -995,7 +1017,7 @@ async fn partial_request_at_sigterm_is_answered(first: &[u8], rest: &[u8]) {
 }
 
 /// A request head partly sent at SIGTERM and completed 1 s later is
-/// answered, and the exit is 0.
+/// answered as while serving, and the exit is 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_request_head_partly_sent_at_sigterm_is_answered() {
@@ -1007,7 +1029,8 @@ async fn a_request_head_partly_sent_at_sigterm_is_answered() {
 }
 
 /// A request body partly sent at SIGTERM and completed 1 s later is
-/// answered, and the exit is 0.
+/// answered as while serving (the control sends the body whole), and the
+/// exit is 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires SKYOAUTH_IT_DATABASE_URL"]
 async fn a_request_body_partly_sent_at_sigterm_is_answered() {
