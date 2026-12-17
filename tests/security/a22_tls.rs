@@ -62,7 +62,7 @@ use skyoauth_service::{
     },
 };
 
-use super::ledger::{assert_unchanged, ledger};
+use super::ledger::{Ledger, assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_2_REF, CLIENT_CA_REF, DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, ServedListener,
     enroll, enroll_with_credential_status, exchanges, exchanges_across, oneshot_router,
@@ -291,12 +291,16 @@ impl Stage {
 
     /// `leaf`'s reads over one connection that stays open across `lever`:
     /// [`READS`] before it, [`READS`] again after, on the same connection.
+    /// The middle result is the ledger the lever returns: taken right after
+    /// the change and before the second batch, so a write by any refusal
+    /// that follows (the first one included) is a difference from it.
     async fn reads_across(
         &self,
         leaf: &'static str,
-        lever: impl Future<Output = ()> + Send + 'static,
+        lever: impl Future<Output = Ledger> + Send + 'static,
     ) -> (
         Vec<Result<Answer, HttpError>>,
+        Ledger,
         Vec<Result<Answer, HttpError>>,
     ) {
         let config = client_config(&self.tls, Some(&Presentation::leaf(leaf)));
@@ -807,15 +811,15 @@ async fn a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls() {
             (revoked.status, revoked.revoked_at),
             (Status::Disabled, Some(at(2)))
         );
+        ledger(&pool).await
     };
-    let (before, after) = stage.reads_across("client_ed25519", lever).await;
+    let (before, changed, after) = stage.reads_across("client_ed25519", lever).await;
     let presentation = Presentation::leaf("client_ed25519");
     stage.check_reads(&presentation, before, false).await;
     stage.check_unauthenticated(&presentation, after).await;
-    let before = ledger(&stage.pool).await;
     stage.assert_unauthenticated_presenting(&presentation).await;
     let after = ledger(&stage.pool).await;
-    assert_unchanged("the revoked credential's refused reads", &before, &after);
+    assert_unchanged("the revoked credential's refused reads", &changed, &after);
     stage.assert_reads("client_ca2_ed25519").await;
     stage.finish().await;
 }
@@ -864,18 +868,18 @@ async fn a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_
             .await
             .unwrap();
         assert_eq!(disabled.status, Status::Disabled);
+        ledger(&pool).await
     };
-    let (before, after) = stage.reads_across("client_ed25519", lever).await;
+    let (before, changed, after) = stage.reads_across("client_ed25519", lever).await;
     let presentation = Presentation::leaf("client_ed25519");
     stage.check_reads(&presentation, before, false).await;
     stage.check_unauthenticated(&presentation, after).await;
-    let before = ledger(&stage.pool).await;
     stage.assert_unauthenticated_presenting(&presentation).await;
     stage
         .assert_unauthenticated_presenting(&created_disabled)
         .await;
     let after = ledger(&stage.pool).await;
-    assert_unchanged("the refused reads", &before, &after);
+    assert_unchanged("the refused reads", &changed, &after);
     stage.assert_reads("client_ca2_ed25519").await;
     stage.finish().await;
 }
@@ -919,12 +923,12 @@ async fn a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_th
         .await
         .unwrap();
         assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+        ledger(&pool).await
     };
-    let (before, open) = stage.reads_across("client_ed25519", lever).await;
+    let (before, ledger_before, open) = stage.reads_across("client_ed25519", lever).await;
     stage
         .check_reads(&Presentation::leaf("client_ed25519"), before, false)
         .await;
-    let ledger_before = ledger(&stage.pool).await;
     let fresh = stage.reads_as("client_ed25519", &READS).await;
     let auditor = stage.reads_as("client_p256", &READS).await;
     for (connection, off) in [("the open connection", open), ("a new handshake", fresh)] {

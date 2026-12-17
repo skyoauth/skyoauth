@@ -67,7 +67,9 @@ use skyoauth_service::{
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use super::wire_fixture::{Answer, FixedClock, at};
-use crate::harness::admin_tls::{Fixture, HttpError, IO_TIMEOUT, Request, open_tls};
+use crate::harness::admin_tls::{
+    Fixture, HttpConnection, HttpError, IO_TIMEOUT, Request, TlsStream, open_tls,
+};
 
 /// The trust anchor reference of `client_ca`'s bundle (the reference the
 /// A22 wire tests' credentials name).
@@ -241,6 +243,24 @@ pub(crate) fn oneshot_router(pool: &PgPool) -> Router {
     admin_router(AdminState::new(pool.clone(), Arc::new(FixedClock)))
 }
 
+/// Each of `requests` over `tls`, in order; the first error ends the run
+/// (it is the last result), so a request after a failed one is never sent.
+fn run_requests(
+    tls: &mut HttpConnection<TlsStream>,
+    requests: &[Request],
+) -> Vec<Result<Answer, HttpError>> {
+    let mut results = Vec::new();
+    for request in requests {
+        let result = tls.exchange(request);
+        let failed = result.is_err();
+        results.push(result);
+        if failed {
+            break;
+        }
+    }
+    results
+}
+
 /// Each of `requests` over one connection to `address` with `config`, on a
 /// blocking thread (the listener serves on the test's runtime); the first
 /// error ends the connection, which is closed before this returns.
@@ -251,16 +271,7 @@ pub(crate) async fn exchanges(
 ) -> Vec<Result<Answer, HttpError>> {
     tokio::task::spawn_blocking(move || {
         let mut tls = open_tls(address, config, IO_TIMEOUT).expect("a TCP connection");
-        let mut results = Vec::new();
-        for request in &requests {
-            let result = tls.exchange(request);
-            let failed = result.is_err();
-            results.push(result);
-            if failed {
-                break;
-            }
-        }
-        results
+        run_requests(&mut tls, &requests)
     })
     .await
     .expect("the client thread")
@@ -268,40 +279,35 @@ pub(crate) async fn exchanges(
 
 /// One connection to `address` with `config` across a change: the
 /// `before` requests, then `lever` (run to completion on the test's runtime
-/// from the blocking thread, the connection still open), then the `after`
-/// requests over the same connection, which is closed before this returns.
-/// The `after` requests are not sent when a `before` request failed (that
-/// error is in the first vector, the second is empty).
-pub(crate) async fn exchanges_across(
+/// from the blocking thread, the connection still open; what it returns,
+/// the middle result, is the caller's, e.g. the ledger taken right after
+/// the change), then the `after` requests over the same connection, which
+/// is closed before this returns. The `after` requests are not sent when a
+/// `before` request failed (that error is in the first vector, the second
+/// is empty): a caller checks both lengths, so no batch passes vacuously.
+pub(crate) async fn exchanges_across<T: Send + 'static>(
     address: SocketAddr,
     config: Arc<ClientConfig>,
     before: Vec<Request>,
-    lever: impl Future<Output = ()> + Send + 'static,
+    lever: impl Future<Output = T> + Send + 'static,
     after: Vec<Request>,
 ) -> (
     Vec<Result<Answer, HttpError>>,
+    T,
     Vec<Result<Answer, HttpError>>,
 ) {
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let mut tls = open_tls(address, config, IO_TIMEOUT).expect("a TCP connection");
-        let mut run = |requests: &[Request]| {
-            let mut results = Vec::new();
-            for request in requests {
-                let result = tls.exchange(request);
-                let failed = result.is_err();
-                results.push(result);
-                if failed {
-                    break;
-                }
-            }
-            results
-        };
-        let first = run(&before);
+        let first = run_requests(&mut tls, &before);
         let intact = first.len() == before.len() && first.iter().all(Result::is_ok);
-        runtime.block_on(lever);
-        let second = if intact { run(&after) } else { Vec::new() };
-        (first, second)
+        let changed = runtime.block_on(lever);
+        let second = if intact {
+            run_requests(&mut tls, &after)
+        } else {
+            Vec::new()
+        };
+        (first, changed, second)
     })
     .await
     .expect("the client thread")
