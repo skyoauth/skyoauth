@@ -597,8 +597,9 @@ mod tests {
     }
 
     /// The client offers X25519MLKEM768 first and the sink (`rustls`'s
-    /// `aws-lc-rs` defaults, which offer it last) follows the client's
-    /// order, so a TLS 1.3 handshake uses the hybrid group.
+    /// `aws-lc-rs` defaults, which offer it first too with this crate's
+    /// `prefer-post-quantum` feature) supports it, so a TLS 1.3 handshake
+    /// uses the hybrid group.
     #[tokio::test]
     async fn a_tls_1_3_sink_negotiates_the_hybrid_post_quantum_group() {
         let (result, acceptor) = against("server_localhost", Behaviour::Clean, None).await;

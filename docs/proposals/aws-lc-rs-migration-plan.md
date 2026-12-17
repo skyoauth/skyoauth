@@ -523,15 +523,16 @@ lines, which state what PR 1 did.
       `config.rs`, and `a_tls_1_3_sink_negotiates_the_hybrid_post_quantum_group`
       in `validate.rs` shows a TLS 1.3 handshake with a `rustls` sink
       negotiating it; TLS 1.2 uses the classical groups only);
-    - the **database client** offers it **last**, the provider's own
-      order: `sqlx` builds its `rustls` configuration itself, from
+    - the **database client** offered it **last** at `8a26088`, the
+      provider's own order; since the O13 PR (#383) it offers it first,
+      then X25519, through a direct `rustls` line with
+      `prefer-post-quantum` (the owner's default, 2026-12-13). `sqlx` builds its `rustls` configuration itself, from
       `rustls::crypto::aws_lc_rs::default_provider()` (`sqlx-core` 0.9.1
       `src/net/tls/tls_rustls.rs`:118-128), and no crate in the build
-      enables `rustls`'s `prefer-post-quantum`. Offering it first there
-      needs a direct `rustls` line with `prefer-post-quantum` in
-      `service/Cargo.toml`, which this plan does not list: a follow-up
-      for the owner, open (tasks §13, "Database TLS offers
-      X25519MLKEM768 last");
+      enabled `rustls`'s `prefer-post-quantum` at that commit. Offering it
+      first there needs a direct `rustls` line with `prefer-post-quantum`
+      in `service/Cargo.toml`, which this plan did not list (tasks §13,
+      "Database TLS offers X25519MLKEM768 first");
     - the **operator's** TLS client does not exist yet: `operator/` has
       no `rustls` edge at `8a26088`, so PR 1 changed nothing there; its
       order is S9a's (section 5).
