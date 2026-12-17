@@ -268,7 +268,7 @@ fn remote_status_parses_conn_with_its_defaults() {
     let v6 = conn(&[
         "--verbose",
         "--idle-wait",
-        "7",
+        "57",
         "--key",
         "k",
         "--instance-id",
@@ -278,7 +278,7 @@ fn remote_status_parses_conn_with_its_defaults() {
         "--endpoint",
         "[::1]:443",
         "--total-wait",
-        "11",
+        "111",
         "--ca",
         "a",
     ]);
@@ -286,7 +286,7 @@ fn remote_status_parses_conn_with_its_defaults() {
     assert_eq!([v6.ca, v6.cert, v6.key], ["a", "c", "k"].map(PathBuf::from));
     assert_eq!(
         (v6.total_wait, v6.idle_wait),
-        (Duration::from_secs(11), Duration::from_secs(7))
+        (Duration::from_secs(111), Duration::from_secs(57))
     );
     assert_eq!((v6.json, v6.verbose), (false, true));
     let mut given = required.to_vec();

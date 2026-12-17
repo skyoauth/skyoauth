@@ -625,6 +625,11 @@ fn every_error() -> Vec<CredentialError> {
             ContentProblem::NotPkcs8,
             ContentProblem::KeyKind,
             ContentProblem::NotCertificate,
+            ContentProblem::KeyNotLoadable,
+            ContentProblem::PublicKeyForm,
+            ContentProblem::KeyMismatch,
+            ContentProblem::CertificateUnreadable,
+            ContentProblem::NotTrustAnchor,
         ] {
             errors.push(CredentialError::Refused { flag, problem });
         }

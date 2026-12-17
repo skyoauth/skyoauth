@@ -113,7 +113,46 @@ A `remote` command family in the existing binary, built on a library
    reads and checks the credential, then exits 6 with no connection made.
    PR B: the `rustls` edge, the key steps 4 to 6 of
    [key loading](#client-credential-and-key-loading), the TLS and HTTP/1.1 clients and the
-   instance binding.
+   instance binding. **PR B built:** `operator/src/remote/tls.rs`,
+   `http.rs` and `client.rs`; `remote status` now reads the instance
+   identity, and PR A's placeholder exit 6 ("no TLS client yet: no
+   connection was made") is gone. Its decisions where this note was
+   silent: no `tls12` feature (below: a narrowing of the pinned line
+   under the TLS-1.3-only ruling, not a silent gap); the client offers
+   X25519MLKEM768
+   then X25519, exactly; the key is loaded by the kind its PKCS#8
+   algorithm gave (`any_eddsa_type` for Ed25519, `any_ecdsa_type` for
+   P-256), and a `keys_match` mismatch is a refused `--key` (exit 1),
+   any other `keys_match` error a refused `--cert`; step 6 is met by
+   never making an owned `PrivateKeyDer`: the provider reads the DER
+   borrowed from the key's own buffer, wiped on drop once the
+   configuration is built (the residuals below stand); the certificates
+   after the first in `--cert` are not validated by the client, only sent
+   as given, in order (the server's chain check decides on them); the
+   header caps include each line's CRLF; a `Content-Length` with leading
+   zeros is taken (digits only, as the grammar says); a 200 alone is the
+   instance read's success (another 2xx, a body that is not exactly
+   `{"instance_id":"<lowercase UUID>"}`, is exit 6); a refused client
+   certificate, which TLS 1.3 reports after the client's last flight,
+   is exit 6, nothing changed; `remote status` never exits 5, a read
+   changing nothing; `--verbose` writes its step lines
+   (`skyoauth-operator: step: <name>`) to standard error, so standard
+   output holds the result alone, `--json`'s included; the server's
+   end-entity certificate is not recorded yet: its recording, for the
+   same-certificate check of a second connection, is deferred to S9b,
+   which has the first command with one (`remote status` makes a single
+   connection); `--total-wait` and `--idle-wait` of a read are whole
+   seconds from 51 (both must exceed the read's request deadline, 50 s,
+   [Timeouts](#timeouts)) to 1,000,000,000 (the client's own cap: the
+   note sets none, and that one is far below what the clock can add), a
+   wait out of either bound a usage error before any file is read; a
+   total wait the clock still cannot add (the library's callers may pass
+   `Duration::MAX`) is no deadline, as the local client's. Tested against
+   in-process `rustls` servers on 127.0.0.1 at the fixture's clock; a
+   TLS 1.2 and a TLS 1.1 server are canned ServerHello records (the
+   `rustls` server here has no TLS 1.2), each answered by one
+   `protocol_version` alert; a hung system resolver (waited for on a
+   helper thread for at most the time left) is not tested.
 2. **S9b, reads and writes** of the routes the S4 write router and S5 add
    (S7, with S6 folded into S7b, then puts them on the wire), each a thin command over one
    route. **The first families in two PRs** (lead ruling, 2026-12-17):
@@ -127,6 +166,24 @@ A `remote` command family in the existing binary, built on a library
    contract gaps listed under [Open questions](#open-questions) (item 6);
    and S7, the listener being served. Which of its routes exist today
    and which are open: [The S9b routes today](#the-s9b-routes-today).
+   **For S9b, from the review of S9a PR B** (not built in S9a):
+   - "Sent" for a write begins at the first `write_tls` that returns more
+     than zero for a record carrying it ([Timeouts](#timeouts), the phase
+     table). S9a's read takes the conservative boundary, the hand-over to
+     the TLS writer (any later failure is the read's, exit 6 either way);
+     S9b must count the bytes `write_tls` returns, and hand a body over in
+     turns with the flushes: `rustls` buffers at most 64 KiB, so a 64 KiB
+     body and its header cannot be handed over in one call.
+   - The `Connection` field is a token list: `keep-alive, close` holds
+     `close`. S9a keeps the field but no command reads it yet; S9b's
+     second request on a connection must parse the list, not compare the
+     whole value.
+   - Bytes before the request: a server that writes before the request is
+     sent (an early response, a stray byte) must be checked for before
+     each write's bytes are handed over, not only read after it.
+   - A connect budget per address: S9a gives each address's connect the
+     whole time left, so a first address that hangs takes it all; S9b
+     should split the connect budget over the resolved addresses.
 3. **S9c, the signer seam**, with every OS and hardware adapter
    **unsupported** in M1a unless the user decides otherwise
    ([S9c](#s9c-the-signer-seam)).
@@ -292,8 +349,17 @@ needs no `tokio` and no `tokio-rustls`. The change to `operator/Cargo.toml`
 is exactly this line:
 
 ```toml
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 ```
+
+Without `tls12` (S9a PR B): the line first proposed carried it, but the
+client is TLS 1.3 only (ruled below, [TLS configuration](#tls-configuration))
+and the operator builds without it, with the same one-edge lock change.
+Dropping it narrows the pinned line under that TLS-1.3-only ruling: the
+operator can no longer even build a TLS 1.2 handshake, which the ruling
+forbids anyway, and nothing the ruling allows is lost (not a silent gap).
+`tls12` stays on in a `--workspace` build all the same, through the
+service's lines.
 
 The provider is `aws-lc-rs`, not the `ring` of the line approved on
 2026-12-04: the owner's ruling 1 (2026-12-11, "Option A, one crypto
@@ -322,8 +388,9 @@ never ships `ring`. Still without `logging` and without
   build's features do not change except that the service's direct `rustls`
   line turns on `prefer-post-quantum` (the database client's key exchange
   order), which a `--workspace` build then also gives the operator; a build
-  of the operator alone gets exactly `aws-lc-rs`, `std` and `tls12` (no
-  `logging`, no `prefer-post-quantum`, no `ring`). It also turns on `zeroize`'s `alloc`
+  of the operator alone gets exactly `aws-lc-rs` and `std` (no `tls12`, no
+  `logging`, no `prefer-post-quantum`, no `ring`; checked in S9a PR B with
+  `cargo tree -p skyoauth-operator -e features`). It also turns on `zeroize`'s `alloc`
   feature in that build (through `rustls-pki-types`, and `aws-lc-rs`
   depends on `zeroize` with its defaults), so the operator manifest's
   comment that its `zeroize` is "Without `alloc`" must be amended with the
@@ -335,7 +402,11 @@ never ships `ring`. Still without `logging` and without
   line and no `tokio-rustls`, `tokio`, `hyper` or `ureq` line; the lock
   file has one `name = "rustls"` package and the `skyoauth-operator` entry
   lists `"rustls"` and not `"tokio-rustls"`. The service's own pin test
-  keeps passing (the operator still has no `tokio-rustls` line).
+  keeps passing (the operator still has no `tokio-rustls` line). Built in
+  S9a PR B as the `operator` target's
+  `remote::the_tls_dependency_is_pinned_in_the_operator_manifest`
+  (`operator/tests/remote/mod.rs`), which also pins the operator's lock
+  entry to its five edges.
 - **User decision** (lead, 2026-12-03): a new direct dependency edge of
   `operator/` widens the workstation client's trust surface (then `ring`'s
   C and assembly, a TLS stack, the PEM decoder), so it goes to the user.
@@ -384,8 +455,10 @@ never ships `ring`. Still without `logging` and without
   `rustls::pki_types::pem`). `--server-name` defaults to the endpoint
   host. The chain anchor is the credential's `trust_anchor_ref`; the client
   does not interpret it, the server compares it (D5).
-- `resumption = Resumption::disabled()`: no session ID, no ticket, so each
-  connection is a full handshake with a full certificate check.
+- `resumption = Resumption::disabled()`: no resumption: no PSK, no ticket
+  (a random legacy session ID only, as TLS 1.3's middlebox compatibility
+  sends), so each connection is a full handshake with a full certificate
+  check.
 - `enable_early_data = false` (rustls's default, set explicitly and pinned
   by a test): no request byte travels as 0-RTT data.
 - ALPN offers `http/1.1` only. After the handshake the negotiated protocol
@@ -397,8 +470,15 @@ never ships `ring`. Still without `logging` and without
   ALPN as above; the server asked for a client certificate (the client's
   certificate resolver records that it was asked; a handshake without a
   certificate request is a failure for a credentialed command, **(pick)**);
+  the request offered a signature scheme the client's key can sign with
+  (S9a PR B: the resolver asks the key's `choose_scheme`; with none,
+  `rustls` would send an empty certificate, and a listener whose client
+  authentication is optional could answer without the credential, so the
+  resolver gives nothing and the client sends no request, exit 6);
   the server's end-entity certificate is recorded (DER) for the
-  same-certificate check below. A failure of any check is exit 6.
+  same-certificate check below (deferred to S9b: S9a's one command makes
+  one connection, so PR B records nothing). A failure of any check is
+  exit 6.
 - **A fatal TLS alert** received before any response byte: in TLS 1.3 the
   server checks the client certificate after the client's last handshake
   flight, so a refusal of the client certificate arrives as an alert after
@@ -696,10 +776,11 @@ have committed; the client cannot say what), after a read exit 6.
 ### Timeouts
 
 (lead, 2026-12-03, item 8) **(pick: names and defaults as D2's)**
-`--total-wait SECONDS` and `--idle-wait SECONDS`, whole seconds over zero,
-defaults 100 and 10. **The defaults are placeholders until S7** (lead,
-2026-12-03, N12): D2's defaults fit the local transport's limits, and the
-listener's own deadlines are not defined yet; S7 fixes them.
+`--total-wait SECONDS` and `--idle-wait SECONDS`, whole seconds over zero
+(now bounded per class: **Range**, below), defaults 100 and 10. **The
+defaults are placeholders until S7** (lead, 2026-12-03, N12): D2's
+defaults fit the local transport's limits, and the listener's own
+deadlines are not defined yet; S7 fixes them.
 **S7's numbers** (ruled (lead, 2026-12-12): S7 fixes them, and both waits
 must exceed the server's request deadline; the numbers are proposed in
 [the S7 listener note](s7-admin-listener.md), not yet decided): the
@@ -720,10 +801,17 @@ a keyset version create 90 s, an approve 130 s, at the default bounds. So
 margin: reads and the other writes (cancel, reject, updates, the other
 creates) 60 s, keyset version create 100 s, approve 140 s (the longest
 class a command's phases reach decides it). A deployment that raises the
-listener's bounds raises them in step. A 503 answered at the deadline is,
-for a write, a **final unknown outcome** (no `Retry-After`): the client
-never retries it automatically and reports exit 5; for a read it is
-retryable (`Retry-After: 1`). The server tells the two kinds of write
+listener's bounds raises them in step. **Range** (S9a PR B, from the
+two rulings above): a command's `--total-wait` and `--idle-wait` are each
+at least its class's request deadline plus 1 s (51 s for a read, the only
+class S9a has) and at most 1,000,000,000 s (the client's own cap: this
+note sets none; it keeps every deadline a point the clock can add); a
+wait outside is "a wait out of range", exit 2 before any file is read
+([Exit codes](#exit-codes)). No short-wait exception is kept. A 503
+answered at the deadline is, for a write, a **final unknown outcome** (no
+`Retry-After`): the client never retries it automatically and reports
+exit 5; for a read it is retryable (`Retry-After: 1`). The server tells
+the two kinds of write
 503 apart (API-162; [the S7 listener note](s7-admin-listener.md), 7.3):
 a write 503 **with** `Retry-After: 1` means nothing was applied (a
 serialization failure or deadlock, a lock or statement bound, the
