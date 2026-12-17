@@ -45,7 +45,7 @@
 //! (by the test session) on A22's planned M1a stage and count for nothing
 //! until it says otherwise.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use axum::http::StatusCode;
 use ed25519_dalek::SigningKey;
@@ -56,14 +56,17 @@ use skyoauth_service::{
     admin_http::{ADMIN_ROUTES, INSTANCE_OPERATION, INSTANCE_OPERATIONS},
     persistence::{
         PgPool,
-        registry::{AdminRole, BootstrapRequest, bootstrap_instance},
+        registry::{
+            self, AdminRole, AdminRoleBindingChanges, BootstrapRequest, Status, bootstrap_instance,
+        },
     },
 };
 
 use super::ledger::{assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_2_REF, CLIENT_CA_REF, DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, ServedListener,
-    enroll, exchanges, oneshot_router, same_answer_modulo_date,
+    enroll, enroll_with_credential_status, exchanges, exchanges_across, oneshot_router,
+    same_answer_modulo_date,
 };
 use super::wire_fixture::{
     Answer, SeededOperation, assert_wire_error, at, get_with, key, seed_operation, wire_error,
@@ -220,9 +223,22 @@ impl Stage {
     /// [`Stage::assert_reads`] presenting `presentation` (the identity is
     /// its key's leaf's).
     async fn assert_reads_presenting(&self, presentation: &Presentation) {
+        let answers = self.reads_presenting(presentation, &READS).await;
+        self.check_reads(presentation, answers, true).await;
+    }
+
+    /// `answers`, the results of [`READS`] for `presentation`, are 200 with
+    /// the seeded operation and, when `against_oneshot`, each the oneshot
+    /// answer of its key's identity modulo `date` (not for answers read
+    /// before a change that the oneshot, asked now, already sees).
+    async fn check_reads(
+        &self,
+        presentation: &Presentation,
+        answers: Vec<Result<Answer, HttpError>>,
+        against_oneshot: bool,
+    ) {
         let who = format!("{:?}", presentation.chain);
         let identity = self.identity(presentation.key);
-        let answers = self.reads_presenting(presentation, &READS).await;
         assert_eq!(answers.len(), READS.len(), "{who}: {answers:?}");
         for (uri, answer) in READS.iter().zip(answers) {
             let answer = answer.unwrap_or_else(|error| panic!("{uri} as {who}: {error:?}"));
@@ -236,6 +252,9 @@ impl Stage {
                 json
             };
             assert_eq!(operation["id"], "op_i1", "{uri} as {who}");
+            if !against_oneshot {
+                continue;
+            }
             let oneshot = self.oneshot(Some(&identity), uri, &[]).await;
             same_answer_modulo_date(&answer, &oneshot)
                 .unwrap_or_else(|diff| panic!("{uri} as {who}: TLS != oneshot:\n{diff}"));
@@ -246,9 +265,19 @@ impl Stage {
     /// 401, each the oneshot answer of no peer modulo `date`: the handshake
     /// completed and authentication refused.
     async fn assert_unauthenticated_presenting(&self, presentation: &Presentation) {
+        let answers = self.reads_presenting(presentation, &READS).await;
+        self.check_unauthenticated(presentation, answers).await;
+    }
+
+    /// `answers`, the results of [`READS`] for `presentation`, are the
+    /// catalogue's 401, each the oneshot answer of no peer modulo `date`.
+    async fn check_unauthenticated(
+        &self,
+        presentation: &Presentation,
+        answers: Vec<Result<Answer, HttpError>>,
+    ) {
         let who = format!("{:?}", presentation.chain);
         let unauthenticated = wire_error("unauthenticated");
-        let answers = self.reads_presenting(presentation, &READS).await;
         assert_eq!(answers.len(), READS.len(), "{who}: {answers:?}");
         for (uri, answer) in READS.iter().zip(answers) {
             let what = format!("{uri} as {who}");
@@ -258,6 +287,28 @@ impl Stage {
             same_answer_modulo_date(&answer, &no_peer)
                 .unwrap_or_else(|diff| panic!("{what}: TLS != oneshot no peer:\n{diff}"));
         }
+    }
+
+    /// `leaf`'s reads over one connection that stays open across `lever`:
+    /// [`READS`] before it, [`READS`] again after, on the same connection.
+    async fn reads_across(
+        &self,
+        leaf: &'static str,
+        lever: impl Future<Output = ()> + Send + 'static,
+    ) -> (
+        Vec<Result<Answer, HttpError>>,
+        Vec<Result<Answer, HttpError>>,
+    ) {
+        let config = client_config(&self.tls, Some(&Presentation::leaf(leaf)));
+        let requests = || READS.iter().map(|uri| Request::get(uri)).collect();
+        exchanges_across(
+            self.listener.address(),
+            config,
+            requests(),
+            lever,
+            requests(),
+        )
+        .await
     }
 
     async fn finish(self) {
@@ -722,4 +773,183 @@ async fn a22_pos_the_cross_certified_chain_authorizes_under_either_reference() {
         stage.assert_unauthenticated_presenting(other).await;
         stage.finish().await;
     }
+}
+
+/// A credential revoked after it read is the 401 of no peer over TLS, at
+/// the next request of the same connection and on a fresh one:
+/// `client_ed25519` (under `client_ca`) and `client_ca2_ed25519` (under
+/// `client_ca_2`) are enrolled as instance `security_admin`s and read (200,
+/// the oneshot answer); `client_ed25519` reads on one connection, then
+/// `crd_client_ed25519` is revoked with that connection open, and its next
+/// reads on it are the catalogue's 401, the oneshot no-peer answer modulo
+/// `date` (the authorization is per request, not per connection). A new
+/// handshake gets the same 401, with every table and the audit chain's head
+/// unchanged by the refused reads, while the other credential still reads.
+/// The revoked credential's operator keeps its enabled identity and
+/// binding, so the refusal is the credential's.
+#[tokio::test]
+async fn a22_neg_a_revoked_credential_is_the_401_of_no_peer_over_tls() {
+    let stage = stage().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, sec).await;
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    stage.assert_reads("client_ed25519").await;
+    stage.assert_reads("client_ca2_ed25519").await;
+    let pool = stage.pool.clone();
+    let lever = async move {
+        let revoked =
+            registry::test_support::revoke_admin_credential(&pool, "crd_client_ed25519", at(2))
+                .await
+                .unwrap();
+        assert_eq!(
+            (revoked.status, revoked.revoked_at),
+            (Status::Disabled, Some(at(2)))
+        );
+    };
+    let (before, after) = stage.reads_across("client_ed25519", lever).await;
+    let presentation = Presentation::leaf("client_ed25519");
+    stage.check_reads(&presentation, before, false).await;
+    stage.check_unauthenticated(&presentation, after).await;
+    let before = ledger(&stage.pool).await;
+    stage.assert_unauthenticated_presenting(&presentation).await;
+    let after = ledger(&stage.pool).await;
+    assert_unchanged("the revoked credential's refused reads", &before, &after);
+    stage.assert_reads("client_ca2_ed25519").await;
+    stage.finish().await;
+}
+
+/// A credential created disabled, and the credential of a disabled
+/// identity, are the 401 of no peer over TLS: `client_p256`'s credential is
+/// created disabled (its identity and instance `security_admin` binding are
+/// enabled) and is refused at once; `client_ed25519` reads (200) on a
+/// connection that stays open while its identity `adm_client_ed25519` is
+/// disabled, and its next reads on that connection are the same 401, as are
+/// those of a new handshake, each answer the oneshot no-peer answer modulo
+/// `date`; the untouched `client_ca2_ed25519` still reads. The tables and
+/// the audit chain's head are unchanged by every refusal.
+#[tokio::test]
+async fn a22_neg_a_credential_created_disabled_or_of_a_disabled_identity_is_the_401_of_no_peer() {
+    let stage = stage().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, sec).await;
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    stage.assert_reads("client_ed25519").await;
+    enroll_with_credential_status(
+        &stage.pool,
+        "client_p256",
+        &stage.identity("client_p256"),
+        CLIENT_CA_REF,
+        sec,
+        Status::Disabled,
+    )
+    .await;
+    let created_disabled = Presentation::leaf("client_p256");
+    let before = ledger(&stage.pool).await;
+    stage
+        .assert_unauthenticated_presenting(&created_disabled)
+        .await;
+    let after = ledger(&stage.pool).await;
+    assert_unchanged(
+        "the created-disabled credential's refused reads",
+        &before,
+        &after,
+    );
+    let pool = stage.pool.clone();
+    let lever = async move {
+        let disabled = registry::test_support::disable_admin_identity(&pool, "adm_client_ed25519")
+            .await
+            .unwrap();
+        assert_eq!(disabled.status, Status::Disabled);
+    };
+    let (before, after) = stage.reads_across("client_ed25519", lever).await;
+    let presentation = Presentation::leaf("client_ed25519");
+    stage.check_reads(&presentation, before, false).await;
+    stage.check_unauthenticated(&presentation, after).await;
+    let before = ledger(&stage.pool).await;
+    stage.assert_unauthenticated_presenting(&presentation).await;
+    stage
+        .assert_unauthenticated_presenting(&created_disabled)
+        .await;
+    let after = ledger(&stage.pool).await;
+    assert_unchanged("the refused reads", &before, &after);
+    stage.assert_reads("client_ca2_ed25519").await;
+    stage.finish().await;
+}
+
+/// A disabled role binding is the 403 of a usable credential without the
+/// role over TLS, at the next request of the same connection and on a fresh
+/// one: `client_ed25519` reads as an instance `security_admin` (200) on a
+/// connection that stays open while `rb_client_ed25519` is disabled, and its
+/// next reads on that connection, like those of a new handshake, are the
+/// catalogue's `forbidden`, the oneshot answer of its identity modulo
+/// `date` and the same bytes as `client_p256`, an enabled credential
+/// enrolled as an instance `auditor` (not a 401: the credential is still
+/// usable), with the tables and audit head unchanged by the refused reads;
+/// `client_ca2_ed25519`, a `security_admin` under the other CA, still reads.
+#[tokio::test]
+async fn a22_neg_a_disabled_binding_is_the_403_of_a_usable_credential_without_the_role_over_tls() {
+    let stage = stage().await;
+    let sec = Some((AdminRole::SecurityAdmin, None));
+    stage.enroll("client_ed25519", CLIENT_CA_REF, sec).await;
+    stage
+        .enroll("client_ca2_ed25519", CLIENT_CA_2_REF, sec)
+        .await;
+    stage
+        .enroll(
+            "client_p256",
+            CLIENT_CA_REF,
+            Some((AdminRole::Auditor, None)),
+        )
+        .await;
+    stage.assert_reads("client_ed25519").await;
+    let pool = stage.pool.clone();
+    let lever = async move {
+        let binding = registry::test_support::update_admin_role_binding(
+            &pool,
+            "rb_client_ed25519",
+            1,
+            &AdminRoleBindingChanges {
+                status: Status::Disabled,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((binding.status, binding.revision), (Status::Disabled, 2));
+    };
+    let (before, open) = stage.reads_across("client_ed25519", lever).await;
+    stage
+        .check_reads(&Presentation::leaf("client_ed25519"), before, false)
+        .await;
+    let ledger_before = ledger(&stage.pool).await;
+    let fresh = stage.reads_as("client_ed25519", &READS).await;
+    let auditor = stage.reads_as("client_p256", &READS).await;
+    for (connection, off) in [("the open connection", open), ("a new handshake", fresh)] {
+        assert_eq!(off.len(), READS.len(), "{connection}: {off:?}");
+        let identity = stage.identity("client_ed25519");
+        for ((uri, off), auditor) in READS.iter().zip(off).zip(&auditor) {
+            let what = format!("{uri} on {connection}");
+            let off = off.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            let auditor = auditor
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_wire_error(&off, &wire_error("forbidden"), &what);
+            let oneshot = stage.oneshot(Some(&identity), uri, &[]).await;
+            same_answer_modulo_date(&off, &oneshot)
+                .unwrap_or_else(|diff| panic!("{what}: TLS != oneshot:\n{diff}"));
+            same_answer_modulo_date(&off, auditor)
+                .unwrap_or_else(|diff| panic!("{what}: not the role-less 403:\n{diff}"));
+        }
+    }
+    let ledger_after = ledger(&stage.pool).await;
+    assert_unchanged(
+        "the disabled binding's refused reads",
+        &ledger_before,
+        &ledger_after,
+    );
+    stage.assert_reads("client_ca2_ed25519").await;
+    stage.finish().await;
 }
