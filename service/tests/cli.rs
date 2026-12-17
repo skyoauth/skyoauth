@@ -283,18 +283,11 @@ fn migrate_rejects_a_fragment_without_printing_it() {
 const MIGRATE_SECRET: &str = "Mg-pxqzw";
 const RUNTIME_SECRET: &str = "Rt-kvjnh";
 
-/// [`run`] with a 1-second acquire timeout.
+/// [`run`] with a 1-second acquire timeout, which `env` can override.
 fn run_split(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_skyoauth-service"));
-    database_env::remove_database_settings(&mut command)
-        .args(args)
-        .env("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")
-        .env("NO_COLOR", "1")
-        .env("RUST_LOG", "info");
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    command.output().unwrap()
+    let mut overrides = vec![("SKYOAUTH_DATABASE_ACQUIRE_TIMEOUT_SECS", "1")];
+    overrides.extend_from_slice(env);
+    run(args, &overrides)
 }
 
 fn split_migrate_url() -> String {
