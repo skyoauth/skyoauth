@@ -1414,6 +1414,9 @@ tests = [
   "nextest:skyoauth-scenarios/pg/security::a49_wire::a49_neg_an_unserved_policy_path_or_method_is_the_routers_answer",
   "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_pos_each_reader_reads_its_own_tenants_operations_over_tls",
   "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_other_tenants_path_is_the_403_of_a_tenant_that_does_not_exist_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_revoked_credential_or_disabled_identity_of_a_tenant_admin_is_the_401_of_no_peer",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_disabled_binding_of_a_tenant_admin_is_the_403_of_no_tenant_over_tls",
+  "nextest:skyoauth-scenarios/pg/security::a49_tls::a49_neg_a_binding_on_a_disabled_tenant_is_the_403_of_no_binding_over_tls",
 ]
 
 [[scenario.stage]]
