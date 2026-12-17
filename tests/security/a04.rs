@@ -15,7 +15,7 @@
 //! keyset write path and the second-approver flow's public library
 //! (`skyoauth_service::trust`: `validate_upload`, `submit_create_version`,
 //! `submit_enable_version` and `disable_version`; and
-//! `skyoauth_service::operation`), which have no endpoint yet: the gated
+//! `skyoauth_service::operation`), whose endpoints (`admin_http::keysets`) these tests do not drive: the gated
 //! positive and the live kid and upload tests below. The fixture is local ([`fixture`]):
 //! tenants `ten_a` and `ten_b`, each with a workload, a keyset `ks_<t>`
 //! with one enabled version `kv_old_<t>` (window `T0` to `T2`), a second
@@ -242,7 +242,7 @@
 //! create, an enable, a re-enable) and a trust source write count as
 //! widening and need an IR-054 second-approver approval while
 //! `widening_second_approver` is on. The registry does not enforce it; the
-//! second-approver flow exists as a library with no endpoint
+//! second-approver flow exists as a library behind endpoints these tests do not drive
 //! (`skyoauth_service::operation`, `skyoauth_service::trust`; no task ID
 //! names it; nearest owners T13.3, which names OQ-API-14, T13.2, T13.8,
 //! T11.6, T10.4 and T10.2; docs/proposals/second-approver-gated-writes.md).
@@ -319,8 +319,8 @@
 //!   for a new or re-enabled version, which the ruling above counts as
 //!   widening (ADR-008 item 12; OQ-ADR008-3; IR-054). The registry writes
 //!   no event and does not tell widening from narrowing; the flow's library
-//!   does both (the gated positive), but with no endpoint it is not the
-//!   audited endpoint this asks for.
+//!   does both (the gated positive), but these tests do not go through the
+//!   audited endpoint this asks for (`admin_http::keysets`).
 //!
 //! Open owner question, not claimed either: that the rotation is
 //! independent of human-provider changes (T11.6's last clause). Human
