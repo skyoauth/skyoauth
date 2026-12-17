@@ -695,6 +695,10 @@ pub(super) mod unix {
             )
         );
         assert!(server.seen().request.is_empty());
+        // A port nothing accepts on: the refusal is this case's subject, so
+        // no listener is kept. A test of another binary that binds this
+        // ephemeral port between the drop and the connect would turn the
+        // refusal into a connection; that race is accepted.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = listener.local_addr().unwrap().to_string();
         drop(listener);
@@ -798,10 +802,11 @@ pub(super) mod unix {
     /// step selects this test; its notice fails that step); it is reported
     /// as not tried, with a NOTICE, otherwise, and as the root of a user
     /// namespace that cannot give the file UID 65534. First the control:
-    /// the same key, untouched (mode 0600, the effective user's), reaches
-    /// the connect, so the refusal is the owner's and not a key the binary
-    /// refuses anyway. A symbolic link, owned by root, to that file is
-    /// refused as a link.
+    /// the same key, untouched (mode 0600, the effective user's), is read
+    /// through a served handshake (exit 0, the instance ID printed), so the
+    /// refusal is the owner's and not a key the binary refuses anyway, and
+    /// no closed port is relied on, which a parallel test could bind. A
+    /// symbolic link, owned by root, to that file is refused as a link.
     ///
     /// Mutants: the expected owner taken from the file's own metadata
     /// instead of the effective user (any file then passes); the owner
@@ -812,13 +817,16 @@ pub(super) mod unix {
     fn a_key_file_of_another_owner_is_exit_3() {
         let fixture = tls_fixture();
         let files = Files::new(&fixture, "client_ed25519");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = listener.local_addr().unwrap().to_string();
-        drop(listener);
+        let server = serve(&fixture, answer());
         assert_eq!(
-            files.run_at(&closed, &[]),
-            unchanged("nothing was sent: the endpoint cannot be connected to (connection refused)")
+            files.run_at(&server.endpoint(), &[]),
+            Run {
+                code: 0,
+                stdout: format!("instance_id: \"{INSTANCE}\"\nresult: ok\n"),
+                stderr: String::new(),
+            }
         );
+        assert!(server.seen().handshake);
 
         // EINVAL from the change of owner: the root of a user namespace
         // that maps no UID 65534 (a container's root, not the system's). It
