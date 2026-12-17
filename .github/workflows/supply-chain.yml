@@ -1,0 +1,59 @@
+name: Supply chain
+
+# cargo-deny (deny.toml). Pull requests and pushes to main check licences,
+# bans and sources; a weekly schedule (and manual dispatch) checks advisories,
+# which can turn red without any change in this repository. Advisories are not
+# part of the pull-request job so that a new upstream advisory does not block
+# unrelated merges. No ignore entries (deny.toml).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  deny:
+    name: cargo-deny (licenses bans sources)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check licenses, bans and sources
+        run: cargo deny --locked check licenses bans sources
+
+  # A separate job, so that a manual run reports advisories even when the
+  # job above fails, and the other way round.
+  advisories:
+    name: cargo-deny (advisories)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check advisories
+        run: cargo deny --locked check advisories
