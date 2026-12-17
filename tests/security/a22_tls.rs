@@ -17,8 +17,9 @@
 //! own pool of [`SERVED_CONNECTIONS`] connections, its trust anchors
 //! `client_ca` ([`CLIENT_CA_REF`]) and `client_ca_2` ([`CLIENT_CA_2_REF`]),
 //! or, for the anchor reference tests ([`stage_with`]), the references
-//! `ops-a`, `ops-b` and `ops-c` of the service's own tests over the
-//! cross-certified chain's roots (`cross_root_a`, `cross_root_b`). A
+//! `ops-a` (`client_ca` and `client_ca_2`), `ops-b` and `ops-c` (these
+//! stages' names, not the service's tests') over the cross-certified
+//! chain's roots (`cross_root_b` and `cross_root_a`). A
 //! credential's `trust_anchor_ref` is opaque to the registry and compared
 //! byte for byte with the references the presented chain verified under,
 //! once per request, before the credential is authenticated (the anchored
@@ -44,7 +45,7 @@
 //! (by the test session) on A22's planned M1a stage and count for nothing
 //! until it says otherwise.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use ed25519_dalek::SigningKey;
@@ -62,15 +63,14 @@ use skyoauth_service::{
 use super::ledger::{assert_unchanged, ledger};
 use super::tls_fixture::{
     CLIENT_CA_2_REF, CLIENT_CA_REF, DEFAULT_BUNDLES, MIN_SERVED_CONNECTIONS, ServedListener,
-    enroll, oneshot_router, same_answer_modulo_date,
+    enroll, exchanges, oneshot_router, same_answer_modulo_date,
 };
 use super::wire_fixture::{
     Answer, SeededOperation, assert_wire_error, at, get_with, key, seed_operation, wire_error,
 };
 use crate::harness::admin_tls::{
-    Fixture, HttpError, IO_TIMEOUT, LISTENER_SCHEMES, Presentation, Request, TLS13_SCHEMES,
-    alert_of, client_config, client_config_recording, client_config_tls12, credential_identity,
-    open_tls,
+    Fixture, HttpError, LISTENER_SCHEMES, Presentation, Request, TLS13_SCHEMES, alert_of,
+    client_config, client_config_recording, client_config_tls12, credential_identity,
 };
 
 // ---------------------------------------------------------------------------
@@ -266,31 +266,6 @@ impl Stage {
     }
 }
 
-/// Each request over one connection to `address` with `config`, on a
-/// blocking thread; the first error ends the connection, and the
-/// connection is closed before this returns.
-async fn exchanges(
-    address: SocketAddr,
-    config: Arc<ClientConfig>,
-    requests: Vec<Request>,
-) -> Vec<Result<Answer, HttpError>> {
-    tokio::task::spawn_blocking(move || {
-        let mut tls = open_tls(address, config, IO_TIMEOUT).expect("a TCP connection");
-        let mut results = Vec::new();
-        for request in &requests {
-            let result = tls.exchange(request);
-            let failed = result.is_err();
-            results.push(result);
-            if failed {
-                break;
-            }
-        }
-        results
-    })
-    .await
-    .expect("the client thread")
-}
-
 /// The one result of a single exchange.
 fn only(mut results: Vec<Result<Answer, HttpError>>) -> Result<Answer, HttpError> {
     assert_eq!(results.len(), 1, "{results:?}");
@@ -307,9 +282,19 @@ fn only(mut results: Vec<Result<Answer, HttpError>>) -> Result<Answer, HttpError
 const ADMIN_JWT: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZG1fZmlyc3QiLCJlbWFpbCI6ImFkbWluQGV4YW1wbGUudGVzdCIsImVtYWlsX3ZlcmlmaWVkIjp0cnVlLCJyb2xlcyI6WyJzZWN1cml0eV9hZG1pbiJdLCJza3lvYXV0aF9hZG1pbiI6dHJ1ZX0.";
 
 /// The leaf whose certificate the forwarded-certificate header carries:
-/// enrolled as an instance `security_admin` by the test that sends it (a
-/// leaf under no configured bundle, so only a header could present it).
+/// enrolled as an instance `security_admin` by the test that sends it, whose
+/// listener trusts its issuer (`client_ca_p384`, [`FORWARDING_BUNDLES`]), so
+/// the same certificate that the header carries completes a real handshake
+/// and reads as an instance `security_admin` first: the refusals that follow
+/// are then of how the certificate is presented, not of who issued it.
 const FORWARDED_LEAF: &str = "client_p384_ca_p256";
+
+/// [`DEFAULT_BUNDLES`] with `client_ca_p384` added to [`CLIENT_CA_REF`]'s
+/// bundle.
+const FORWARDING_BUNDLES: &[(&str, &[&str])] = &[
+    (CLIENT_CA_REF, &["client_ca", "client_ca_p384"]),
+    (CLIENT_CA_2_REF, &["client_ca_2"]),
+];
 
 /// `text` percent-encoded as Envoy's `X-Forwarded-Client-Cert` `Cert=`
 /// carries a PEM: every byte but an ASCII letter, digit, `-`, `.`, `_` or
@@ -423,7 +408,7 @@ async fn a22_neg_an_unregistered_but_valid_chain_is_the_same_401_as_no_peer() {
 /// as a verified peer.
 #[tokio::test]
 async fn a22_neg_a_registered_credential_without_the_role_is_one_403() {
-    let stage = stage().await;
+    let stage = stage_with(FORWARDING_BUNDLES).await;
     let forbidden = wire_error("forbidden");
     let unauthenticated = wire_error("unauthenticated");
     stage
@@ -441,6 +426,10 @@ async fn a22_neg_a_registered_credential_without_the_role_is_one_403() {
             Some((AdminRole::SecurityAdmin, None)),
         )
         .await;
+    // The certificate the header will carry is a real, trusted client
+    // certificate: presented in the handshake it reads (200, an instance
+    // `security_admin`).
+    stage.assert_reads(FORWARDED_LEAF).await;
     let forwarded = stage.identity(FORWARDED_LEAF);
     for uri in READS {
         let control = stage.oneshot(Some(&forwarded), uri, &[]).await;
@@ -650,7 +639,9 @@ fn cross_leaf_via(via: &'static str) -> Presentation {
 /// that no credential names (`client_ed25519` under `ops-a`, not
 /// enrolled) and of no peer, byte for byte modulo `date`; on a fresh
 /// database the same identity enrolled under `ops-b` reads (200, the
-/// oneshot answer).
+/// oneshot answer). The reference is compared byte for byte: a credential
+/// under a prefix of the verified reference (or the reverse), or under it
+/// in another case, gets the same 401 (the last part).
 #[tokio::test]
 async fn a22_neg_a_credential_registered_under_reference_a_is_a_401_when_only_reference_b_verifies_the_chain()
  {
@@ -681,6 +672,27 @@ async fn a22_neg_a_credential_registered_under_reference_a_is_a_401_when_only_re
     let stage = stage_with(bundles).await;
     stage.enroll("client_cross_leaf", "ops-b", sec).await;
     stage.assert_reads_presenting(&presented).await;
+    stage.finish().await;
+
+    // The credential's reference is compared with the verified ones byte
+    // for byte: not as a prefix in either direction (`CLIENT_CA_REF` is a
+    // prefix of `CLIENT_CA_2_REF`, the references of the default bundles:
+    // `client_ca2_ed25519` verifies under the longer only, `client_ed25519`
+    // under the shorter only) and not ignoring case. Each is the 401 of a
+    // credential no reference matches. Mutants "starts_with either way" and
+    // "eq_ignore_ascii_case" in `AdminPeer::check_anchor` survive without
+    // these three.
+    let stage = stage_with(DEFAULT_BUNDLES).await;
+    for (leaf, reference) in [
+        ("client_ed25519", CLIENT_CA_2_REF),
+        ("client_ca2_ed25519", CLIENT_CA_REF),
+        ("client_p256", "DEPLOYMENT/OPERATOR-CA"),
+    ] {
+        stage.enroll(leaf, reference, sec).await;
+        stage
+            .assert_unauthenticated_presenting(&Presentation::leaf(leaf))
+            .await;
+    }
     stage.finish().await;
 }
 

@@ -45,7 +45,8 @@
 //! socket timeouts, no sleeps) to show how the client classifies real
 //! handshakes: these are the harness's own, not the admin listener.
 //!
-//! The stages over the real admin listener (`security::a22_tls`) start it
+//! The stages over the real admin listener (`security::a22_tls` and
+//! `security::a49_tls`) start it
 //! through the service's serve entry point (`admin_http::AdminListener`,
 //! S7b-4) with `security::tls_fixture`, which names the service's types;
 //! this module names none of `admin_http`'s. These tests test the harness,

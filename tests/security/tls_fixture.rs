@@ -1,5 +1,6 @@
 //! The real admin listener for the stages over mutual TLS
-//! (`security::a22_tls`; docs/proposals/s7-admin-listener.md, 7.5 step 6):
+//! (`security::a22_tls` and `security::a49_tls`;
+//! docs/proposals/s7-admin-listener.md, 7.5 step 6):
 //! a helper module of the `pg` target, not a scenario (no test, no name
 //! matching `a\d\d_`). It names the service's types, which the client
 //! harness `harness::admin_tls` does not.
@@ -32,8 +33,8 @@
 //!   answer a TLS exchange is compared with ([`same_answer_modulo_date`]).
 //! - [`exchanges`]: requests over one connection of the blocking client of
 //!   `harness::admin_tls`, on a blocking thread, the connection closed
-//!   before it returns (used by `security::a49_tls`; `security::a22_tls`
-//!   keeps its own copy).
+//!   before it returns (used by `security::a22_tls` and
+//!   `security::a49_tls`).
 //!
 //! The server runs on the system clock (`AdminTls::new`), the client on
 //! the fixture's: `harness::admin_tls` says why no stage outcome differs.
@@ -78,8 +79,9 @@ pub(crate) const DEFAULT_BUNDLES: &[(&str, &[&str])] = &[
     (CLIENT_CA_2_REF, &["client_ca_2"]),
 ];
 /// The fewest connections the pool of the listener's state may hold: the
-/// listener caps its requests in flight at the pool's size less 2, and the
-/// service's listener refuses a smaller pool (the lead's ruling).
+/// listener caps its requests in flight at the pool's size less 2 (at
+/// least 1: `BoundAdminListener::serve` clamps it), and `main` refuses a
+/// pool below its `ADMIN_MIN_POOL_SIZE`; a stage's pool keeps that floor.
 pub(crate) const MIN_SERVED_CONNECTIONS: u32 = 3;
 
 /// A directory only this process's user can enter, removed with what it
