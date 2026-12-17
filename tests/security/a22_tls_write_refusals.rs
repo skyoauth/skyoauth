@@ -56,10 +56,7 @@
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use axum::{
-    body::{Body, to_bytes},
-    http::{Method, StatusCode},
-};
+use axum::http::{Method, StatusCode};
 use ed25519_dalek::SigningKey;
 use rustls::{AlertDescription, ClientConfig};
 use serde_json::json;
@@ -70,7 +67,7 @@ use skyoauth_service::{
         INSTANCE_IDENTITY, INSTANCE_REJECT, INSTANCE_SECURITY_POLICY, KEYSET_VERSION,
         KEYSET_VERSIONS, OPERATOR, OPERATOR_CREDENTIAL, OPERATOR_CREDENTIALS, OPERATOR_ROLE,
         OPERATOR_ROLES, OPERATORS, TENANT_APPROVE, TENANT_CANCEL, TENANT_REJECT, TRUST_SOURCE,
-        TRUST_SOURCES, test_support::with_admin_peer,
+        TRUST_SOURCES,
     },
     ids::{IdGenerator, test_support::SequentialIds},
     persistence::{
@@ -81,7 +78,6 @@ use skyoauth_service::{
         },
     },
 };
-use tower::ServiceExt;
 
 use super::a49_wire::{
     OPS, assert_operation, keyset_writes, operator_writes, seed_keysets, seed_op, source_writes,
@@ -92,7 +88,7 @@ use super::tls_fixture::{
     CLIENT_CA_REF, MIN_SERVED_CONNECTIONS, ServedListener, enroll, exchanges, oneshot_router,
     same_answer_modulo_date,
 };
-use super::wire_fixture::{Answer, assert_wire_error, at, get_with, key, wire_error};
+use super::wire_fixture::{Answer, assert_wire_error, at, get_with, key, wire_error, write_with};
 use crate::harness::admin_tls::{
     Fixture as TlsFixture, HttpError, Presentation, Request, alert_of, client_config,
     credential_identity, open_tls,
@@ -311,26 +307,15 @@ impl Stage {
         case: &Case,
         headers: &[(&'static str, String)],
     ) -> Answer {
-        let mut request = axum::http::Request::builder()
-            .method(&case.method)
-            .uri(&case.uri)
-            .header("content-type", "application/json");
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        let mut request = request.body(Body::from(case.body.clone())).unwrap();
-        if let Some(peer) = peer {
-            request = with_admin_peer(request, peer);
-        }
-        let response = self.router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        Answer {
-            status,
+        write_with(
+            &self.router,
+            peer,
+            &case.method,
+            &case.uri,
+            &case.body,
             headers,
-            body,
-        }
+        )
+        .await
     }
 
     /// Stops the listener, joining its task and so every connection it
@@ -733,15 +718,20 @@ async fn a22_neg_no_token_claim_or_forwarded_certificate_header_authenticates_or
         let what = format!("{} as ten_a's trust_admin", case.what());
         same_answer_modulo_date(plain, claimed)
             .unwrap_or_else(|diff| panic!("{what}: the headers changed the answer:\n{diff}"));
-        assert!(
-            ![
-                StatusCode::BAD_REQUEST,
-                StatusCode::UNAUTHORIZED,
-                StatusCode::FORBIDDEN
-            ]
-            .contains(&plain.status),
-            "{what}: the request did not reach the handler: {plain:?}"
-        );
+        // The answer of the handler the request reached, per route: the
+        // `trust_admin`'s cancel of its own `op_a1`, the keyset and trust
+        // source creations and the keyset version's disable applied, and
+        // the disable of `tsrc_a1`, a source the stage does not seed, the
+        // handler's 404 (where the instance `security_admin` is the 403).
+        let (status, member, value) = match case.route {
+            TENANT_CANCEL => (StatusCode::OK, "outcome", "cancelled"),
+            KEYSET_VERSIONS | TRUST_SOURCES => (StatusCode::CREATED, "result", "applied"),
+            KEYSET_VERSION => (StatusCode::OK, "result", "applied"),
+            TRUST_SOURCE => (StatusCode::NOT_FOUND, "error", "not_found"),
+            route => panic!("a trusted route without an expected answer: {route}"),
+        };
+        assert_eq!(plain.status, status, "{what}: {plain:?}");
+        assert_eq!(plain.json()[member], value, "{what}: {plain:?}");
     }
     let (cases, plain) = &runs[0];
     let (_, claimed) = &runs[1];

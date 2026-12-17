@@ -173,7 +173,7 @@ fn unwrap_all(results: Vec<Result<Answer, HttpError>>, count: usize, who: &str) 
 const TOGGLE_BODY: &str = r#"{"widening_second_approver":true,"expected_revision":1}"#;
 
 /// `PATCH` of the toggle with the one `application/json` `Content-Type`.
-fn toggle() -> Request {
+pub(crate) fn toggle() -> Request {
     toggle_with(TOGGLE_BODY.as_bytes().to_vec())
 }
 
@@ -181,12 +181,12 @@ fn toggle_with(body: Vec<u8>) -> Request {
     Request::patch(INSTANCE_SECURITY_POLICY, body).header("Content-Type", "application/json")
 }
 
-fn operation_uri(id: &str) -> String {
+pub(crate) fn operation_uri(id: &str) -> String {
     INSTANCE_OPERATION.replace("{operation}", id)
 }
 
 /// The approval of `operation`, echoing its digest and revision.
-fn approve(operation: &Value) -> Request {
+pub(crate) fn approve(operation: &Value) -> Request {
     let body = json!({
         "request_digest": operation["request_digest"],
         "expected_revision": operation["expected_revision"],
@@ -209,7 +209,7 @@ fn approve(operation: &Value) -> Request {
 /// revision 1, of kind `instance_security_policy_update`, of the instance
 /// (`tenant_id` null). The operation is returned.
 #[track_caller]
-fn assert_pending(answer: &Answer, actor: &str, what: &str) -> Value {
+pub(crate) fn assert_pending(answer: &Answer, actor: &str, what: &str) -> Value {
     assert_eq!(
         answer.status,
         StatusCode::ACCEPTED,
@@ -248,7 +248,7 @@ fn assert_pending(answer: &Answer, actor: &str, what: &str) -> Value {
 
 /// `answer` is a 200 JSON body: its value is returned.
 #[track_caller]
-fn assert_ok(answer: &Answer, what: &str) -> Value {
+pub(crate) fn assert_ok(answer: &Answer, what: &str) -> Value {
     assert_eq!(answer.status, StatusCode::OK, "{what}: {:?}", answer.body);
     assert_eq!(
         answer.header(header::CONTENT_TYPE).as_deref(),
