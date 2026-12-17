@@ -542,7 +542,8 @@ trust anchor reference from the trust anchors file.
 | `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS`      | `lock_timeout` of every admin transaction: 1 to 60000, default 5000, at most the statement bound                                                                             |
 | `SKYOAUTH_ADMIN_STATEMENT_TIMEOUT_MS` | `statement_timeout` of every admin transaction: 1 to 300000, default 30000; below 5000 it also needs `SKYOAUTH_ADMIN_LOCK_TIMEOUT_MS` set to at most it                        |
 
-- Without `SKYOAUTH_ADMIN_ADDR`, setting `SKYOAUTH_ADMIN_TLS_CERT_FILE`,
+- Without `SKYOAUTH_ADMIN_ADDR`, setting (to a non-empty value; an empty
+  value counts as unset) `SKYOAUTH_ADMIN_TLS_CERT_FILE`,
   `SKYOAUTH_ADMIN_TLS_KEY_FILE`, `SKYOAUTH_ADMIN_TRUST_ANCHORS_FILE` or
   `SKYOAUTH_ADMIN_MAX_CONNECTIONS` refuses the start, naming
   `SKYOAUTH_ADMIN_ADDR`. The two timeouts are the exception: without the
@@ -584,16 +585,18 @@ trust anchor reference from the trust anchors file.
   (`h2` and `http/1.1`, say, negotiates `http/1.1`); a client that offers
   no ALPN, or a list without `http/1.1`, is not served.
 - The client must present a certificate chain that verifies under one of
-  the bundles, with at most 3 intermediates; each certificate it sends
-  (the leaf and its intermediates) that has an extended key usage
-  extension must list `clientAuth`. Its leaf's key must
+  the bundles, with at most 3 intermediates; each certificate of the
+  verified path (the leaf and its intermediates) that has an extended key
+  usage extension must list `clientAuth`; other certificates it sends
+  alongside are ignored. Its leaf's key must
   be Ed25519 or ECDSA P-256 (any other leaf key is refused at the
   handshake); the CAs of its chain may sign with Ed25519, ECDSA P-256,
   P-384 or P-521, or RSA (PKCS#1 or PSS) of 2048 to 8192 bits. ML-DSA is
   refused everywhere.
 - After the handshake, an unknown path or method is answered 404 without
-  any credential check. A request to an admin route needs an admin
-  credential enrolled with the leaf's key whose `trust_anchor_ref` is a
+  any credential check. A request to an admin route that reaches
+  authentication (a malformed path, query or body is answered 400 before
+  the credential is looked up) needs an admin credential enrolled with the leaf's key whose `trust_anchor_ref` is a
   reference the chain verified under, and that is usable (enabled,
   unrevoked, of an enabled operator); otherwise it is answered 401. A
   usable credential without a role binding that grants the request is
