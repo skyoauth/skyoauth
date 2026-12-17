@@ -695,14 +695,21 @@ point cases of `jwk/point.rs`).
   only, `Resumption::disabled()`, no early data, ALPN `http/1.1`) are
   S9a's, in the client note.
   With this line (no `prefer-post-quantum`) and the provider's default
-  groups, the client would also offer X25519MLKEM768, last (the
-  database client's order since PR 1, not the audit sink's, which
-  reorders to put it first; section 4), and verify P-521 server
-  signatures. The S7 listener decides which groups and signatures are
-  available, but not which of the client's groups wins: a `rustls`
-  server takes the first group in the client's order that it supports
-  (read in `rustls` 0.23.46 `server/hs.rs`), so a client offering the
-  hybrid group last negotiates X25519 with a listener that enables both
+  groups, the client's order depends on the build, as for any
+  `default_provider()` caller: a build of the operator alone keeps the
+  provider's order, X25519MLKEM768 last (the database client's order
+  from PR 1 until the O13 PR, #383); a `--workspace` build gets
+  `prefer-post-quantum` from the service's direct `rustls` line through
+  feature unification, and offers it first, then X25519 (the database
+  client's order since #383; [the client note](operator-cli-remote.md),
+  "Features"). The audit sink's order does not depend on the build: its
+  `tls_provider()` puts the hybrid group first (section 4). Either way
+  the client verifies P-521 server signatures. The S7 listener decides
+  which groups and signatures are available, but not which of the
+  client's groups wins: a `rustls` server takes the first group in the
+  client's order that it supports (read in `rustls` 0.23.46
+  `server/hs.rs`), so a client offering the hybrid group last (the
+  operator-only build) negotiates X25519 with a listener that enables both
   ([the S7 note](s7-admin-listener.md), 7.1 item 3 and question 16,
   O13). The S9a
   code has not landed (no `rustls` edge in `operator/` at `8a26088`),
