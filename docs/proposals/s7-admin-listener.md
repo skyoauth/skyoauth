@@ -737,9 +737,11 @@ section 2 and 4. Still open, each with a recommendation:
 7. **Prefer X25519MLKEM768 on the admin listener after PR 1?** For the
    owner, informational (item 13); recommended: decide with PR 1.
    Default accepted with PR 1 (#356; see question 16, O13, in 7.6):
-   the listener enables exactly X25519MLKEM768 and X25519, does not
-   refuse a classical client that offers X25519, and refuses a NIST-only
-   client (P-256 and P-384 only); hybrid-only stays open.
+   the listener enables X25519MLKEM768 and X25519 and does not refuse a
+   classical client that offers X25519; hybrid-only stays open. The
+   refusal of a NIST-only client (P-256 and P-384 only) that follows
+   from the two-group list is the lead's default for the owner to
+   confirm: the owner's O11-13 default did not name NIST-only clients.
 
 Questions 8 to 16, on S7b, are in 7.6: 8 to 15 ruled by the lead
 (2026-12-12), 16 the owner's.
@@ -895,8 +897,9 @@ The acceptor's flow, in order:
    HelloRetryRequest, and `[P-256, P-384]` is refused with
    `NoKxGroupsInCommon`.
 
-   **Decision: NIST-only clients are refused** (the default; owner-visible,
-   O13, 7.6 question 16). The admin listener serves operator clients
+   **NIST-only clients are refused** (the lead's default for the owner to
+   confirm: the owner's O11-13 default did not name NIST-only clients;
+   owner-visible, O13, 7.6 question 16). The admin listener serves operator clients
    only: the remote operator client (S9a) and other `rustls` clients on
    the `aws-lc-rs` defaults, which all offer X25519. This is about key
    exchange, not identities: the rule that every algorithm is allowed
@@ -1655,8 +1658,9 @@ The instance-identity route (section 6, step 5) is independent of these.
     note](operator-cli-remote.md) leaves its order to S9a); a client that
     lists X25519 first negotiates X25519, even if it also lists the
     hybrid group second; the listener does **not** refuse classical
-    clients that offer X25519. **Decided with that default
-    (owner-visible):** classical NIST-only clients (offering neither
+    clients that offer X25519. **The lead's default for the
+    owner to confirm (the owner's O11-13 default did not name NIST-only
+    clients; owner-visible):** classical NIST-only clients (offering neither
     X25519MLKEM768 nor X25519, such as P-256 and P-384 only) are
     refused, since the listener serves operator clients only, which
     offer X25519 (7.1 item 3). A key exchange choice, not an identity
