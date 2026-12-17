@@ -45,8 +45,8 @@
 //! socket timeouts, no sleeps) to show how the client classifies real
 //! handshakes: these are the harness's own, not the admin listener.
 //!
-//! The stages over the real admin listener (`security::a22_tls` and
-//! `security::a49_tls`) start it
+//! The stages over the real admin listener (`security::a22_tls`,
+//! `security::a22_tls_writes` and `security::a49_tls`) start it
 //! through the service's serve entry point (`admin_http::AdminListener`,
 //! S7b-4) with `security::tls_fixture`, which names the service's types;
 //! this module names none of `admin_http`'s. These tests test the harness,
@@ -672,6 +672,14 @@ impl Request {
             method: "POST",
             body: Some(body),
             ..Self::get(target)
+        }
+    }
+
+    /// A `PATCH` with `body`, framed like [`Request::post`].
+    pub(crate) fn patch(target: &str, body: Vec<u8>) -> Self {
+        Self {
+            method: "PATCH",
+            ..Self::post(target, body)
         }
     }
 
@@ -1608,6 +1616,13 @@ fn requests_are_framed_by_the_harness() {
         post.encode(),
         b"POST /v1/admin/tenants HTTP/1.1\r\nHost: localhost\r\n\
           Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    );
+    let patch = Request::patch("/v1/admin/policy", b"{\"a\":1}".to_vec())
+        .header("Content-Type", "application/json");
+    assert_eq!(
+        patch.encode(),
+        b"PATCH /v1/admin/policy HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}"
     );
     for (name, value) in [
         ("Host", "elsewhere"),
