@@ -425,8 +425,9 @@ impl CertificateChain {
                 problem: ContentProblem::OtherSection,
             });
         }
-        let mut buffer = vec![0_u8; MAX_CERTIFICATE_FILE_BYTES + 1];
-        let length = read_file(path, flag, false, &mut buffer)?;
+        // Wiped on every return: a key file given as `--cert` is read here too.
+        let mut buffer = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES + 1]);
+        let length = read_file(path, flag, false, &mut *buffer)?;
         let certificates = decode_certificates(&buffer[..length])
             .map_err(|problem| CredentialError::Refused { flag, problem })?;
         Ok(Self { certificates })
@@ -453,17 +454,19 @@ fn decode_certificates(text: &[u8]) -> Result<Vec<Vec<u8>>, ContentProblem> {
     if sections.len() > MAX_CERTIFICATES {
         return Err(ContentProblem::TooManyCertificates);
     }
+    // One scratch array for every section, wiped on return (a key file given
+    // as `--cert` is decoded here before it is refused).
+    let mut scratch = Zeroizing::new([0_u8; MAX_CERTIFICATE_FILE_BYTES]);
     sections
         .iter()
         .map(|section| {
             if section.label != b"CERTIFICATE" {
                 return Err(ContentProblem::OtherSection);
             }
-            let mut der = vec![0_u8; section.body.len() / 4 * 3 + 3];
-            let length = pem::decode(section.body, &mut der).map_err(content_problem)?;
-            der.truncate(length);
-            if der::is_one_sequence(&der) {
-                Ok(der)
+            let length = pem::decode(section.body, &mut *scratch).map_err(content_problem)?;
+            let der = &scratch[..length];
+            if der::is_one_sequence(der) {
+                Ok(der.to_vec())
             } else {
                 Err(ContentProblem::NotCertificate)
             }

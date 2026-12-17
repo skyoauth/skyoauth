@@ -41,6 +41,7 @@ pub(crate) enum KeyRefusal {
 }
 
 const INTEGER: u8 = 0x02;
+const BIT_STRING: u8 = 0x03;
 const OCTET_STRING: u8 = 0x04;
 const OBJECT_IDENTIFIER: u8 = 0x06;
 const SEQUENCE: u8 = 0x30;
@@ -117,7 +118,7 @@ pub(crate) fn pkcs8_kind(der: &[u8]) -> Result<KeyKind, KeyRefusal> {
 
 /// Whether `der` is a SEC 1 (RFC 5915) `ECPrivateKey` of P-256: version 1,
 /// a 32-octet scalar, then only the optional curve (P-256) and the optional
-/// constructed `[1]` public key.
+/// constructed `[1]` public key, which holds one BIT STRING.
 fn p256_private_key(der: &[u8]) -> bool {
     let Some(body) = only(der, SEQUENCE) else {
         return false;
@@ -134,7 +135,9 @@ fn p256_private_key(der: &[u8]) -> bool {
         }
         rest = after;
     }
-    scalar.len() == P256_SCALAR_OCTETS && (rest.is_empty() || only(rest, CONTEXT_1).is_some())
+    scalar.len() == P256_SCALAR_OCTETS
+        && (rest.is_empty()
+            || only(rest, CONTEXT_1).is_some_and(|key| only(key, BIT_STRING).is_some()))
 }
 
 /// Whether `der` is one whole DER `SEQUENCE` and nothing after it: the
@@ -268,8 +271,25 @@ mod tests {
         if let Some(curve) = curve {
             body.extend(tlv(CONTEXT_0, &tlv(OBJECT_IDENTIFIER, curve)));
         }
-        body.extend(tlv(CONTEXT_1, &tlv(0x03, &[0, 4, 1, 2])));
+        body.extend(tlv(CONTEXT_1, &tlv(BIT_STRING, &[0, 4, 1, 2])));
         tlv(SEQUENCE, &body)
+    }
+
+    /// A P-256 SEC 1 key, as PKCS#8, whose `[1]` wrapper holds `inside`.
+    fn sec1_with_wrapper(inside: &[u8]) -> Vec<u8> {
+        pkcs8(
+            ID_EC_PUBLIC_KEY,
+            &tlv(OBJECT_IDENTIFIER, SECP256R1),
+            &tlv(
+                SEQUENCE,
+                &[
+                    &tlv(INTEGER, &[1])[..],
+                    &tlv(OCTET_STRING, &[1; 32]),
+                    &tlv(CONTEXT_1, inside),
+                ]
+                .concat(),
+            ),
+        )
     }
 
     fn ec(curve: &[u8], scalar_octets: usize) -> Vec<u8> {
@@ -399,6 +419,15 @@ mod tests {
                         &[&tlv(INTEGER, &[0])[..], &tlv(OCTET_STRING, &[1; 32])].concat(),
                     ),
                 ),
+            ),
+            ("SEC 1 with an empty [1] wrapper", sec1_with_wrapper(&[])),
+            (
+                "SEC 1 with a [1] wrapper holding an OCTET STRING",
+                sec1_with_wrapper(&tlv(OCTET_STRING, &[0, 4, 1, 2])),
+            ),
+            (
+                "SEC 1 with a [1] wrapper holding two BIT STRINGS",
+                sec1_with_wrapper(&[tlv(BIT_STRING, &[0, 4]), tlv(BIT_STRING, &[0, 4])].concat()),
             ),
             (
                 "SEC 1 with a trailing NULL",
