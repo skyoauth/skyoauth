@@ -1416,6 +1416,13 @@ mod tests {
         let mut audit_sink_order = aws_lc_rs::default_provider().kx_groups;
         audit_sink_order.retain(|group| group.name() != NamedGroup::X25519MLKEM768);
         audit_sink_order.insert(0, aws_lc_rs::kx_group::X25519MLKEM768);
+        // The provider's own order with the hybrid group last: what a
+        // client got from `default_provider()` before the service's
+        // `prefer-post-quantum` feature moved the hybrid group first (the
+        // feature changes that default, so it is built here, not read).
+        let mut hybrid_last = aws_lc_rs::default_provider().kx_groups;
+        hybrid_last.retain(|group| group.name() != NamedGroup::X25519MLKEM768);
+        hybrid_last.push(aws_lc_rs::kx_group::X25519MLKEM768);
         for (groups, expected) in [
             // Hybrid first.
             (
@@ -1428,7 +1435,7 @@ mod tests {
             ),
             // Classical first.
             (
-                aws_lc_rs::default_provider().kx_groups,
+                hybrid_last,
                 (Some(NamedGroup::X25519), Some(HandshakeKind::Full)),
             ),
             (

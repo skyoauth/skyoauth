@@ -271,7 +271,10 @@ by the lead)"; `docs/contracts/identity-registry.md`:876-881).
   sink's client. Client authentication mandatory; ALPN `http/1.1` only; no
   tickets, no stateful resumption, no early data; the provider's default
   suites. Owner-informational, not decided here: the `aws-lc-rs`
-  defaults offer X25519MLKEM768 last ([aws-lc-rs
+  provider's own order offers X25519MLKEM768 last, and first only in a
+  build with `rustls`'s `prefer-post-quantum` (the service's direct
+  `rustls` line turns it on for a workspace build; the listener's pin is
+  in code, S7b-3) ([aws-lc-rs
   plan](aws-lc-rs-migration-plan.md), PR 1 "Behaviour that changes");
   TLS is outside the algorithm policy (U4,
   `docs/proposals/signature-algorithm-policy.md`). What the listener's
