@@ -468,11 +468,11 @@ async fn a22_neg_the_binary_of_a_tenant_trust_admin_on_another_tenant_is_forbidd
 
     let before = ledger(&stage.pool).await;
     for tenant in ["ten_zzz", "ten_b"] {
-        let run = workstation.run(&["trust-sources", "list"], &["--tenant", tenant]);
+        let run = workstation.run(&["trust-sources", "list"], &["--tenant", tenant, "--json"]);
         assert_eq!(run, refused("trust-sources list", "forbidden"), "{tenant}");
         let run = workstation.run(
             &["trust-sources", "get"],
-            &["--tenant", tenant, "--source", "tsrc_a22"],
+            &["--tenant", tenant, "--source", "tsrc_a22", "--json"],
         );
         assert_eq!(run, refused("trust-sources get", "forbidden"), "{tenant}");
     }
