@@ -1243,7 +1243,14 @@ that bundle). The residual is bounded by bundles × 16 partial paths;
 offloading the verification to `spawn_blocking` or limiting same-name
 anchors across bundles is an S7b-4 decision after measurement (a task
 row of `docs/skyoauth-tasks.md`); the configuration does not refuse
-same-name anchors across bundles today.
+same-name anchors across bundles today. Measured at the cap of 3
+(release build, 4 vCPUs, median of 25 calls; the ignored unit test
+`a_measurement_of_the_pre_auth_cost`): the 256 checks over 16 bundles
+cost 19 ms per call with a P-256 anchor key, 54 ms with P-384, 90 ms
+with P-521, 5.4 ms with RSA-2048, 77 ms with RSA-8192 and 9.6 ms with
+Ed25519 (one bundle, 16 checks: 0.34 to 5.5 ms; the reference
+collection after the handshake: 4.8 to 81 ms; a normal verification
+0.064 ms; a chain matching no anchor name 0.30 ms over 16 bundles).
 
 The collection of the references after the handshake stops at a budget
 error as well (review of PR #393, second round), so
@@ -1268,14 +1275,15 @@ handshakes per source) and **handshake sub-budget** (proposed a quarter
 of the connection limit, 16 by default), both in `serve_router`'s
 accept arm after the connection slot (pick):
 
-- A source is the peer's IP address, the port ignored, an IPv4-mapped
-  IPv6 address read as IPv4 (pick; IPv6 by full address, not /64, since
-  the address is private-network only, item 10; kept at /128 for now,
-  lead, 2026-12-12, and /64 grouping for non-mapped IPv6 is a task row to
-  decide before S7b-4 serves). Caveat: behind SNAT or an L4 balancer
-  without PROXY protocol every client is one source, and the per-source
-  cap acts as a global cap of 4 handshakes in flight.
-- A per-source count (a map from address to count behind a guard that
+- A source is the peer's IPv4 address, the port ignored, an IPv4-mapped
+  IPv6 address read as IPv4, and any other IPv6 address by its /64 prefix
+  (ruled by the lead, 2026-12-17, as the lead's default for the owner to
+  confirm; it replaces the /128 kept on 2026-12-12). Caveat: hosts that
+  share a /64 share its 4 slots, the same caveat as SNAT or an L4
+  balancer without PROXY protocol, behind which every client is one
+  source and the per-source cap acts as a global cap of 4 handshakes in
+  flight.
+- A per-source count (a map from source to count behind a guard that
   the handshake's end drops, success, refusal, timeout or stop; an entry
   removed at zero, so the map holds only sources mid-handshake) and a
   second semaphore of `max(1, max_connections / 4)` permits, taken with
@@ -1302,6 +1310,8 @@ limit and never exceeds it. A stream takes its slot, then its source's
 count, then a sub-budget permit; the count and the permit are dropped
 together when the handshake ends. One consequence: under a connection
 limit below 8 the sub-budget is 1, so handshakes run one at a time.
+Since the /64 ruling (2026-12-17) the counts are keyed by a `Source`
+(`source_of`), an IPv4 address or the high 64 bits of an IPv6 address.
 
 **In-flight request cap** (item 11, proposed `max(1,
 SKYOAUTH_DATABASE_MAX_CONNECTIONS - 2)`, 8 by default). **Ruled (lead,

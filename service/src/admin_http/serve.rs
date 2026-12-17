@@ -44,8 +44,9 @@
 //! cap, 4 handshakes in flight per source by default) and a permit of the
 //! handshake sub-budget (`max(1, max_connections / 4)` handshakes in flight
 //! from all sources, 16 by default; derived from the connection limit, not
-//! a limit of its own). A source is the peer's IP address, the port
-//! ignored, an IPv4-mapped IPv6 address read as IPv4 ([`source_of`]); only
+//! a limit of its own). A source is the peer's IPv4 address, or the /64
+//! prefix of its IPv6 one, the port ignored, an IPv4-mapped IPv6 address
+//! read as IPv4 ([`source_of`]); only
 //! the admission and the handshake's ticket (to give the count back) hold
 //! it, never a request. Over either cap the stream is closed at once, as
 //! over the connection limit: a stream waiting for its turn would hold a
@@ -188,7 +189,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     fmt, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::RangeInclusive,
     pin::Pin,
     sync::{
@@ -565,12 +566,29 @@ impl ServeLimits {
     }
 }
 
-/// The source of a peer address for the per-source handshake cap: its IP
-/// address, the port ignored, an IPv4-mapped IPv6 address
-/// (`::ffff:a.b.c.d`) read as the IPv4 address; any other IPv6 address
-/// whole (no prefix grouping: the listener's network is private).
-fn source_of(peer: SocketAddr) -> IpAddr {
-    peer.ip().to_canonical()
+/// A source of the per-source handshake cap: an IPv4 address, or the /64
+/// prefix of an IPv6 one (its high 64 bits), so the addresses of one IPv6
+/// host's /64 count as one source (the note's 7.3, ruled 2026-12-17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    /// An IPv4 address, or an IPv4-mapped IPv6 one read as IPv4.
+    V4(Ipv4Addr),
+    /// The high 64 bits of any other IPv6 address.
+    V6Prefix64(u64),
+}
+
+/// The source of a peer address for the per-source handshake cap: the
+/// port ignored, an IPv4 address whole, an IPv4-mapped IPv6 address
+/// (`::ffff:a.b.c.d`) read as the IPv4 address, and any other IPv6
+/// address by its /64 prefix (an IPv4-compatible or NAT64 one included).
+fn source_of(peer: SocketAddr) -> Source {
+    match peer.ip().to_canonical() {
+        IpAddr::V4(address) => Source::V4(address),
+        IpAddr::V6(address) => {
+            let [a, b, c, d, e, f, g, h, ..] = address.octets();
+            Source::V6Prefix64(u64::from_be_bytes([a, b, c, d, e, f, g, h]))
+        }
+    }
 }
 
 /// The handshakes in flight by source: a count per source, taken in the
@@ -580,7 +598,7 @@ fn source_of(peer: SocketAddr) -> IpAddr {
 #[derive(Clone)]
 struct HandshakeSources {
     cap: usize,
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    counts: Arc<Mutex<HashMap<Source, usize>>>,
 }
 
 impl HandshakeSources {
@@ -593,7 +611,7 @@ impl HandshakeSources {
 
     /// One more handshake of `source`, or `None` when `cap` of its
     /// handshakes are already in flight.
-    fn enter(&self, source: IpAddr) -> Option<SourceHandshake> {
+    fn enter(&self, source: Source) -> Option<SourceHandshake> {
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         if counts.get(&source).copied().unwrap_or(0) >= self.cap {
             return None;
@@ -607,7 +625,7 @@ impl HandshakeSources {
 
     /// The handshakes of `source` in flight, `None` when it has no entry.
     #[cfg(test)]
-    fn count(&self, source: IpAddr) -> Option<usize> {
+    fn count(&self, source: Source) -> Option<usize> {
         self.counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -619,8 +637,8 @@ impl HandshakeSources {
 /// One handshake's count of its source; dropping it gives the count back
 /// and removes the source's entry at zero.
 struct SourceHandshake {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    source: IpAddr,
+    counts: Arc<Mutex<HashMap<Source, usize>>>,
+    source: Source,
 }
 
 impl Drop for SourceHandshake {
@@ -3128,13 +3146,16 @@ mod tests {
         served.shutdown().await.unwrap();
     }
 
-    /// A source is the peer's IP address: the port ignored, an IPv4-mapped
-    /// IPv6 address read as the IPv4 one, any other IPv6 address whole (an
-    /// IPv4-compatible or NAT64 one included, and no prefix grouping).
+    /// A source is the peer's IPv4 address or its IPv6 address's /64, the
+    /// port ignored, an IPv4-mapped IPv6 address read as the IPv4 one, any
+    /// other IPv6 address by its /64 (an IPv4-compatible or NAT64 one
+    /// included). Mutant "the mapped address not folded" (`peer.ip()` for
+    /// `peer.ip().to_canonical()` in [`source_of`]) fails this test and
+    /// [`the_addresses_of_one_source_share_its_cap`].
     #[test]
     fn a_source_is_the_peers_address_and_a_mapped_one_reads_as_ipv4() {
         let of = |peer: &str| source_of(peer.parse().unwrap());
-        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        let v4 = Source::V4("192.0.2.7".parse().unwrap());
         for peer in [
             "192.0.2.7:443",
             "192.0.2.7:50000",
@@ -3143,19 +3164,50 @@ mod tests {
         ] {
             assert_eq!(of(peer), v4, "{peer}");
         }
-        for kept in [
-            "2001:db8::7",
-            "::1",
-            "fe80::1",
-            "::192.0.2.7",
-            "64:ff9b::c000:207",
+        assert_ne!(of("192.0.2.7:1"), of("192.0.2.8:1"), "IPv4 whole");
+        for (kept, prefix) in [
+            ("2001:db8::7", 0x2001_0db8_0000_0000),
+            ("2001:db8:1:2:3:4:5:6", 0x2001_0db8_0001_0002),
+            ("::1", 0),
+            ("fe80::1", 0xfe80_0000_0000_0000),
+            ("::192.0.2.7", 0),
+            ("64:ff9b::c000:207", 0x0064_ff9b_0000_0000),
         ] {
-            let address: IpAddr = kept.parse().unwrap();
-            assert!(address.is_ipv6());
-            assert_eq!(of(&format!("[{kept}]:443")), address, "{kept}");
-            assert_eq!(of(&format!("[{kept}]:1")), address, "{kept}");
+            assert!(kept.parse::<IpAddr>().unwrap().is_ipv6());
+            assert_eq!(
+                of(&format!("[{kept}]:443")),
+                Source::V6Prefix64(prefix),
+                "{kept}"
+            );
+            assert_eq!(
+                of(&format!("[{kept}]:1")),
+                Source::V6Prefix64(prefix),
+                "{kept}"
+            );
         }
-        assert_ne!(of("[2001:db8::7]:1"), of("[2001:db8::8]:1"));
+    }
+
+    /// The /64 is the IPv6 source: the addresses of one /64 are one source
+    /// (here differing in all of the low 64 bits), and an address differing
+    /// in bit 64 (the lowest of the prefix) or in its /48 is another.
+    /// Mutant "keyed by the full /128" (the whole address the key) fails
+    /// "the same /64"; mutant "keyed by the /48" (the prefix's low 16 bits
+    /// zeroed) fails "bit 64 differs". Both fail
+    /// [`the_addresses_of_one_source_share_its_cap`] too.
+    #[test]
+    fn an_ipv6_source_is_its_64_prefix() {
+        let of = |peer: &str| source_of(peer.parse().unwrap());
+        let host = of("[2001:db8:1:2::7]:443");
+        assert_eq!(of("[2001:db8:1:2::8]:1"), host, "the same /64");
+        assert_eq!(
+            of("[2001:db8:1:2:ffff:ffff:ffff:ffff]:1"),
+            host,
+            "the same /64, every low bit set"
+        );
+        assert_ne!(of("[2001:db8:1:3::7]:443"), host, "bit 64 differs");
+        assert_ne!(of("[2001:db8:1:2::7]:443"), of("[2001:db8:1:1::7]:443"));
+        assert_ne!(of("[2001:db8:2:2::7]:443"), host, "another /48");
+        assert_ne!(of("[2001:db8:1:2::7]:443"), of("[::ffff:192.0.2.7]:443"));
     }
 
     /// The refusals of a full in-flight cap are logged in aggregate: the
@@ -3192,8 +3244,8 @@ mod tests {
     #[test]
     fn a_sources_entry_is_removed_when_its_last_handshake_ends() {
         let sources = HandshakeSources::new(2);
-        let one: IpAddr = "192.0.2.1".parse().unwrap();
-        let two: IpAddr = "192.0.2.2".parse().unwrap();
+        let one = Source::V4("192.0.2.1".parse().unwrap());
+        let two = Source::V4("192.0.2.2".parse().unwrap());
         let first = sources.enter(one).unwrap();
         let second = sources.enter(one).unwrap();
         assert_eq!(sources.count(one), Some(2));
@@ -3210,6 +3262,52 @@ mod tests {
         assert_eq!(sources.count(one), None, "removed at zero");
         assert_eq!(sources.count(two), Some(1));
         drop(other);
+        assert!(
+            sources
+                .counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    /// The cap counts a source as [`source_of`] reads it: two addresses of
+    /// one /64 share its slots and one of another /64 does not, an
+    /// IPv4-mapped address shares the IPv4 address's, and a /64 whose last
+    /// handshake ends has its entry removed.
+    #[test]
+    fn the_addresses_of_one_source_share_its_cap() {
+        let sources = HandshakeSources::new(2);
+        let enter = |peer: &str| sources.enter(source_of(peer.parse().unwrap()));
+        let first = enter("[2001:db8:1:2::7]:443").unwrap();
+        let second = enter("[2001:db8:1:2::8]:443").expect("the /64 has a slot left");
+        assert!(
+            enter("[2001:db8:1:2::9]:443").is_none(),
+            "the /64 is at its cap"
+        );
+        let other = enter("[2001:db8:1:3::7]:443").expect("another /64 counts apart");
+        let v4 = enter("192.0.2.7:443").unwrap();
+        let mapped = enter("[::ffff:192.0.2.7]:1").expect("the IPv4 address has a slot left");
+        assert!(
+            enter("192.0.2.7:2").is_none(),
+            "mapped and IPv4 are one source"
+        );
+        assert!(
+            enter("[::ffff:192.0.2.7]:3").is_none(),
+            "and the cap holds both ways"
+        );
+        let prefix = source_of("[2001:db8:1:2::1]:1".parse().unwrap());
+        assert_eq!(sources.count(prefix), Some(2));
+        drop(first);
+        drop(second);
+        assert_eq!(
+            sources.count(prefix),
+            None,
+            "the /64's entry is removed at zero"
+        );
+        let again = enter("[2001:db8:1:2::9]:443").expect("the /64's slots are free again");
+        assert_eq!(sources.count(prefix), Some(1));
+        drop((again, other, v4, mapped));
         assert!(
             sources
                 .counts
