@@ -558,7 +558,9 @@ async fn a32_neg_a_second_bootstrap_over_the_socket_is_conflict_and_writes_nothi
 
 /// A connector that hands out one connection opened before: the test
 /// opens every connection first, so the barrier releases requests whose
-/// connections the transport has already accepted.
+/// connections have opened. That proves only that the clients connected: the
+/// transport may accept after the barrier, and it serializes the
+/// transactions of one transport anyway.
 struct Preconnected(Mutex<Option<UnixStream>>);
 
 impl Connector for Preconnected {
