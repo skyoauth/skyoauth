@@ -37,9 +37,10 @@
 //! the local socket (`security::a32_local`) and of
 //! `harness::local_client_round_trip`: every table's rows and the audit chain
 //! head, which a refusal must leave as they were. `security::tls_fixture`
-//! is a helper module of the A22 and A49 tests over real mutual TLS
+//! is a helper module of the A22, A48 and A49 tests over real mutual TLS
 //! (`security::a22_tls`, `security::a22_tls_writes`,
-//! `security::a22_tls_write_refusals`, `security::a49_tls`): the admin
+//! `security::a22_tls_write_refusals`, `security::a48_tls`,
+//! `security::a49_tls`): the admin
 //! listener started
 //! through the service's serve entry point on a test's database, the
 //! enrollment of a fixture leaf's identity, requests over one TLS
@@ -196,6 +197,8 @@ mod security {
     mod a43;
     #[path = "a48.rs"]
     mod a48;
+    #[path = "a48_tls.rs"]
+    mod a48_tls;
     #[path = "a49.rs"]
     mod a49;
     #[path = "a49_tls.rs"]

@@ -1,6 +1,6 @@
 //! The real admin listener for the stages over mutual TLS
-//! (`security::a22_tls`, `security::a22_tls_write_refusals` and
-//! `security::a49_tls`;
+//! (`security::a22_tls`, `security::a22_tls_write_refusals`,
+//! `security::a48_tls` and `security::a49_tls`;
 //! docs/proposals/s7-admin-listener.md, 7.5 step 6):
 //! a helper module of the `pg` target, not a scenario (no test, no name
 //! matching `a\d\d_`). It names the service's types, which the client
@@ -16,7 +16,8 @@
 //!   by default [`DEFAULT_BUNDLES`]: [`CLIENT_CA_REF`], the bundle of
 //!   `client_ca`, and [`CLIENT_CA_2_REF`], that of `client_ca_2`), bound
 //!   on `127.0.0.1:0`, serving
-//!   `AdminState::new(pool, FixedClock)` (the wire tests' router clock) on
+//!   `AdminState::new(pool, FixedClock)` (the wire tests' router clock;
+//!   [`ServedListener::start_with_clock`] takes another) on
 //!   a task of the test's runtime, on a pool of at least
 //!   [`MIN_SERVED_CONNECTIONS`] connections. [`ServedListener::stop`] resolves the
 //!   shutdown future and joins that task, which returns once the drain
@@ -59,6 +60,7 @@ use serde_json::{Map, Value};
 use skyoauth_service::{
     admin_http::{AdminListener, AdminState, admin_router},
     ids::IdGenerator,
+    operation::Clock,
     persistence::{
         PgPool,
         registry::{
@@ -160,6 +162,26 @@ impl ServedListener {
         bundles: &[(&str, &[&str])],
         ids: Option<Arc<dyn IdGenerator>>,
     ) -> Self {
+        Self::start_with(pool, bundles, ids, Arc::new(FixedClock)).await
+    }
+
+    /// [`ServedListener::start`] whose state reads `clock` instead of the
+    /// wire tests' (`security::a48_tls`: a listener at an operation's
+    /// expiry, on the same database).
+    pub(crate) async fn start_with_clock(
+        pool: &PgPool,
+        bundles: &[(&str, &[&str])],
+        clock: Arc<dyn Clock + Send>,
+    ) -> Self {
+        Self::start_with(pool, bundles, None, clock).await
+    }
+
+    async fn start_with(
+        pool: &PgPool,
+        bundles: &[(&str, &[&str])],
+        ids: Option<Arc<dyn IdGenerator>>,
+        clock: Arc<dyn Clock + Send>,
+    ) -> Self {
         let connections = pool.options().get_max_connections();
         assert!(
             connections >= MIN_SERVED_CONNECTIONS,
@@ -216,7 +238,7 @@ impl ServedListener {
             panic!("one bound address: {addrs:?}")
         };
         let (stop, stopped) = oneshot::channel::<()>();
-        let mut state = AdminState::new(pool.clone(), Arc::new(FixedClock));
+        let mut state = AdminState::new(pool.clone(), clock);
         if let Some(ids) = ids {
             state = state.with_ids(ids);
         }
