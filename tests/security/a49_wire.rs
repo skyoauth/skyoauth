@@ -93,9 +93,9 @@
 //! their `trust_admin` binding check and their read of a source and of a
 //! page by the path's tenant (`admin_http::sources::read`,
 //! `admin_http::sources::list`), not the
-//! mTLS leg: no TLS handshake runs and no certificate chain is verified
-//! (slices S5 to S7; the router is served nowhere until S7 serves it; S6 is the handshake
-//! and chain library). The keys are
+//! mTLS leg: no TLS handshake runs here and no certificate chain is
+//! verified; `a49_tls.rs` runs the two reads that bear on tenancy over a
+//! real handshake against the in-process admin listener (S7b). The keys are
 //! canonical identities (`spki-sha256:<hex>`) that [`key`] computes from
 //! real Ed25519 `SubjectPublicKeyInfo`s with the service's own
 //! `identity::canonical_public_identity`.
@@ -518,9 +518,9 @@
 //! # Not covered here
 //!
 //! - The mTLS leg (handshake, chain against `trust_anchor_ref`, key
-//!   canonicalization by the server): S6 for the handshake and the chain, S7
-//!   for the canonicalization, S5 for enrolment and credential state (the
-//!   lead's split; tasks §13 does not say).
+//!   canonicalization by the server): `a22_tls.rs` for the handshake, the
+//!   chain and the canonicalization; `a49_tls.rs` for two of this file's
+//!   reads over a real handshake.
 //! - The other writes: the router exposes no write of a tenant's object but
 //!   the keyset version and trust source writes (none of `admin`'s audited
 //!   workload writes, no keyset write; the operator writes are an instance

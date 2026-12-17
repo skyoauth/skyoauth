@@ -34,8 +34,13 @@
 //! seeding. `security::ledger` is a helper module of the A22 wire tests, of
 //! the A65 tests and of `demo::m1a_6`, `demo::m1a_5`, `demo::m1a_3`,
 //! `demo::m1a_4`, `demo::m1a_2` and `demo::m1a_1`: every table's rows and the audit chain
-//! head, which a refusal must leave as they were. None of them is a
-//! scenario. A scenario's tests
+//! head, which a refusal must leave as they were. `security::tls_fixture`
+//! is a helper module of the A22 and A49 tests over real mutual TLS
+//! (`security::a22_tls`, `security::a49_tls`): the admin listener started
+//! through the service's serve entry point on a test's database, the
+//! enrollment of a fixture leaf's identity, requests over one TLS
+//! connection, and the comparison of a TLS answer with the oneshot one.
+//! None of them is a scenario. A scenario's tests
 //! may be in more than one module: a `security::aNN_wire` module drives the
 //! admin read router of `skyoauth_service::admin_http` with an
 //! already-verified peer, next to `security::aNN`. Some modules hold
@@ -79,8 +84,7 @@
 //! directory (on a database): the bootstrap, a signed restore and their
 //! reconcile, the page walk over more than a page with a tie, and every
 //! operation state; `harness::admin_tls` is the client side of the A22
-//! and A49 stages over real mutual TLS (a scaffold until the service's
-//! serve entry point, S7b-4, exists): the reader of
+//! and A49 stages over real mutual TLS: the reader of
 //! `_tls/tls.test-key.json` by entry name, a blocking `rustls` client at
 //! the fixture's clock, sockets with read and write timeouts, a
 //! hand-written HTTP/1.1 client and a leaf's credential identity, with
@@ -144,6 +148,8 @@ mod security {
     mod a05;
     #[path = "a22.rs"]
     mod a22;
+    #[path = "a22_tls.rs"]
+    mod a22_tls;
     #[path = "a22_wire.rs"]
     mod a22_wire;
     #[path = "a24.rs"]
@@ -166,6 +172,8 @@ mod security {
     mod a48;
     #[path = "a49.rs"]
     mod a49;
+    #[path = "a49_tls.rs"]
+    mod a49_tls;
     #[path = "a49_wire.rs"]
     mod a49_wire;
     #[path = "a50.rs"]
@@ -188,6 +196,8 @@ mod security {
     mod selection_fixture;
     #[path = "source_rows.rs"]
     pub(crate) mod source_rows;
+    #[path = "tls_fixture.rs"]
+    mod tls_fixture;
     #[path = "wire_fixture.rs"]
     pub(crate) mod wire_fixture;
 }
